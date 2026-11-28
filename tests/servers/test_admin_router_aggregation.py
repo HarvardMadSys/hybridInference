@@ -45,7 +45,9 @@ def test_admin_router_has_expected_route_count() -> None:
 
     Bump this number deliberately when adding/removing admin routes.
     """
-    expected = 177  # includes role-quota, provider-key verification/probe, key min-role (db+env), service accounts
+    # includes role-quota, provider-key verification/probe, key min-role (db+env),
+    # service accounts, organizations
+    expected = 185
     # (incl. disable/enable/enable-env and the by-ref disable/enable pair used
     # by the quota dashboard), visibility, concurrency,
     # global + per-model routewise settings/probes/decisions, routing-weight,

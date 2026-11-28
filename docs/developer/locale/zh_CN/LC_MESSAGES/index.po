@@ -297,3 +297,9 @@ msgstr ""
 "列出了所有提交过改动的人。发现 bug 或有问题，请提交到 `issue tracker "
 "<https://github.com/HarvardMadSys/hybridInference/issues>`_。"
 
+msgid "Let an organization see and manage its own members"
+msgstr "让机构自己查看和管理它的成员"
+
+msgid ":doc:`organizations`"
+msgstr ":doc:`organizations`"
+
