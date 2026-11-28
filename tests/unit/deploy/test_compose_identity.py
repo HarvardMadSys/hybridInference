@@ -42,10 +42,6 @@ _DEPLOYMENT_MARKERS = (
     "2d8ab84a",  # ...and its security key
 )
 
-# The upstream project's own repository. It identifies the software, not a
-# deployment of it, so it is the one value allowed to survive as a default.
-_PROJECT_REPO_VAR = "NEXT_PUBLIC_GITHUB_URL"
-
 
 def _compose() -> dict:
     return yaml.safe_load(COMPOSE.read_text())
@@ -71,8 +67,7 @@ def test_no_compose_default_names_a_deployment() -> None:
     offenders = {
         name: default
         for name, default in _compose_defaults().items()
-        if name != _PROJECT_REPO_VAR
-        and any(marker in default.lower() for marker in _DEPLOYMENT_MARKERS)
+        if any(marker in default.lower() for marker in _DEPLOYMENT_MARKERS)
     }
     assert not offenders, (
         "these compose defaults would brand a fresh clone as someone else's "
