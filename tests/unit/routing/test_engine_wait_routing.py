@@ -644,6 +644,9 @@ async def test_extension_off_does_no_extra_whole_prompt_work(monkeypatch):
     an extended wait, so none of them may run when the switch is off.
     """
     monkeypatch.setattr(offload, "OFFLOAD_ENGINE_WAIT_EXTENSION", False)
+    # Locality is a separate whole-prompt reader and is on by default; disable
+    # it here so the count isolates the work attributable to engine waiting.
+    monkeypatch.setattr(prefill_load, "LOCALITY_ENABLED", False, raising=False)
     counts = _count_prompt_passes(monkeypatch)
     engine = _Engine("engine", answered=True)
     reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
@@ -743,6 +746,8 @@ async def test_a_fallback_with_no_offload_deadline_sizes_no_wait(monkeypatch):
     could offload. Checking only that an offload policy exists would compute an
     anchor and a strict estimate for a wait that can never be armed.
     """
+    # Isolate the engine-wait feature from locality's own anchor work.
+    monkeypatch.setattr(prefill_load, "LOCALITY_ENABLED", False, raising=False)
     counts = _count_prompt_passes(monkeypatch)
     first = _Engine("first", fail_with=RuntimeError("503"))
     second = _Engine("second", answered=True)
