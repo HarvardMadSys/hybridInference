@@ -564,6 +564,40 @@ _COLUMN_CASTS = {
 _ALL_ACCOUNT_KEYS_LOCK = "hashtextextended('hybridinference:api-keys', 0)"
 
 
+async def _refuse_claimed_account(conn: asyncpg.Connection, user_id: str) -> None:
+    """Refuse a write to an account under a hard-delete claim.
+
+    Raises ``HardDeleteStateChanged`` for a claimed account; returns otherwise,
+    and the caller's own statement still decides whether the account existed.
+
+    The account row is read under the row lock, so the answer is taken with the
+    lock the write would take anyway: a claim installed after this read cannot
+    race the write, because the claim itself takes the same lock. A missing row
+    is not a claim, and no claim can be installed on a row that is not there.
+
+    The account-mutating writers that do not read the account row themselves
+    use this, so a pending erasure claim refuses the write whatever column it
+    names: the account is being erased, so nothing about it may change. This
+    matches every other store, which refuses any work for an account marked
+    ``hard_delete_pending`` (see ``batch_store._lock_owner``).
+
+    Not every write to the ``users`` table goes through here. The state
+    machine's own writes (``update_user_fields``, ``suspend_user``,
+    ``delete_user``, ``resume_user``, approve, reject) carry their own claim
+    guard, the startup role seeding carries an equivalent predicate in its
+    own statement, and the phone and email binding statements carry
+    ``status = 'active'``. ``update_user_last_login`` is the one account write
+    with no claim guard: the login route requires an ``active`` account, so a
+    claimed account cannot reach it, and it writes a timestamp rather than an
+    identity field.
+    """
+    row = await conn.fetchrow(
+        "SELECT hard_delete_pending FROM users WHERE id = $1 FOR UPDATE", user_id
+    )
+    if row is not None and row["hard_delete_pending"]:
+        raise HardDeleteStateChanged(f"Account {user_id} has a hard-delete in progress.")
+
+
 async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
     """Hold off other writes to *account_id*'s keys until this transaction ends.
 
@@ -1556,17 +1590,10 @@ class PostgresOperationalStore(
                     )
                 if row["hard_delete_pending"]:
                     # Lost a race with a claim installed since the check above.
-                    if row["hard_delete_claimed_at"] is None:
-                        await conn.execute(
-                            "UPDATE users SET hard_delete_claimed_at = NOW() "
-                            "WHERE id = $1 AND hard_delete_pending = TRUE "
-                            "AND hard_delete_claimed_at IS NULL",
-                            user_id,
-                        )
-                        raise HardDeleteStateChanged(
-                            f"Account {user_id} has a claim from before claim leases; "
-                            "its lease was stamped now, so recovery must wait for the grace period."
-                        )
+                    # A claim installed by this build always carries a lease;
+                    # a legacy NULL one was stamped by that caller's pre-check.
+                    # Never stamp inside this transaction: the raise below
+                    # would roll the stamp back and the NULL would persist.
                     stale = await self._hard_delete_claim_is_stale(
                         conn, row["hard_delete_claimed_at"]
                     )
@@ -1680,53 +1707,80 @@ class PostgresOperationalStore(
         audit = audit_columns(
             admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
         )
-        async with self._pool.acquire() as conn, conn.transaction():
-            row = await conn.fetchrow(
-                "SELECT status, hard_delete_pending, hard_delete_claim_token, "
-                "hard_delete_claimed_at FROM users WHERE id = $1 FOR UPDATE",
+        async with self._pool.acquire() as conn:
+            # A pending claim with a NULL lease was written by the previous
+            # release, before the lease columns existed. Stamp it outside the
+            # claim transaction so the stamp commits even though this request
+            # is refused. Treating NULL as "never stale" would make a plain
+            # resume say "hard-delete in progress" forever and a stale-claim
+            # recovery say "grace period not reached" forever. The next
+            # attempt runs the grace period from this stamp.
+            check = await conn.fetchrow(
+                "SELECT status, hard_delete_pending, hard_delete_claimed_at "
+                "FROM users WHERE id = $1",
                 user_id,
             )
-            if row is None or row["status"] != "deleted":
-                raise HardDeleteStateChanged(
-                    f"Account {user_id} is no longer soft-deleted and cannot be resumed."
-                )
-            if row["hard_delete_pending"]:
-                claim_started_at = row["hard_delete_claimed_at"]
-                stale = await self._hard_delete_claim_is_stale(conn, claim_started_at)
-                if recover_stale_claim and not stale:
-                    raise HardDeleteStateChanged(
-                        f"Account {user_id} claim has not reached the recovery grace period."
-                    )
-                if not stale:
-                    raise HardDeleteStateChanged(
-                        f"Account {user_id} has a hard-delete in progress."
-                    )
-                if not recover_stale_claim:
-                    raise HardDeleteRecoveryAvailable(
-                        f"Account {user_id} has a stale hard-delete claim."
-                    )
-                cleared = await conn.fetchrow(
-                    "UPDATE users SET status = 'active', hard_delete_pending = FALSE, "
-                    "hard_delete_claim_token = NULL, hard_delete_claimed_at = NULL, "
-                    "hard_delete_claim_recovered = FALSE "
-                    "WHERE id = $1 AND status = 'deleted' AND hard_delete_pending = TRUE "
-                    "AND hard_delete_claim_token = $2 RETURNING id",
+            if (
+                check is not None
+                and check["hard_delete_pending"]
+                and check["hard_delete_claimed_at"] is None
+            ):
+                await conn.execute(
+                    "UPDATE users SET hard_delete_claimed_at = NOW() "
+                    "WHERE id = $1 AND hard_delete_pending = TRUE AND hard_delete_claimed_at IS NULL",
                     user_id,
-                    row["hard_delete_claim_token"],
                 )
-                if cleared is None:
+                raise HardDeleteStateChanged(
+                    f"Account {user_id} has a claim from before claim leases; "
+                    "its lease was stamped now, so recovery must wait for the grace period."
+                )
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status, hard_delete_pending, hard_delete_claim_token, "
+                    "hard_delete_claimed_at FROM users WHERE id = $1 FOR UPDATE",
+                    user_id,
+                )
+                if row is None or row["status"] != "deleted":
                     raise HardDeleteStateChanged(
-                        f"Account {user_id} changed during stale-claim recovery."
+                        f"Account {user_id} is no longer soft-deleted and cannot be resumed."
                     )
-            else:
-                await conn.execute("UPDATE users SET status = 'active' WHERE id = $1", user_id)
-            await insert_audit_row(
-                conn,
-                columns=audit,
-                action="resume_user",
-                details={"admin_id": admin_id, "email": email, "reason": reason},
-                success=True,
-            )
+                if row["hard_delete_pending"]:
+                    claim_started_at = row["hard_delete_claimed_at"]
+                    stale = await self._hard_delete_claim_is_stale(conn, claim_started_at)
+                    if recover_stale_claim and not stale:
+                        raise HardDeleteStateChanged(
+                            f"Account {user_id} claim has not reached the recovery grace period."
+                        )
+                    if not stale:
+                        raise HardDeleteStateChanged(
+                            f"Account {user_id} has a hard-delete in progress."
+                        )
+                    if not recover_stale_claim:
+                        raise HardDeleteRecoveryAvailable(
+                            f"Account {user_id} has a stale hard-delete claim."
+                        )
+                    cleared = await conn.fetchrow(
+                        "UPDATE users SET status = 'active', hard_delete_pending = FALSE, "
+                        "hard_delete_claim_token = NULL, hard_delete_claimed_at = NULL, "
+                        "hard_delete_claim_recovered = FALSE "
+                        "WHERE id = $1 AND status = 'deleted' AND hard_delete_pending = TRUE "
+                        "AND hard_delete_claim_token = $2 RETURNING id",
+                        user_id,
+                        row["hard_delete_claim_token"],
+                    )
+                    if cleared is None:
+                        raise HardDeleteStateChanged(
+                            f"Account {user_id} changed during stale-claim recovery."
+                        )
+                else:
+                    await conn.execute("UPDATE users SET status = 'active' WHERE id = $1", user_id)
+                await insert_audit_row(
+                    conn,
+                    columns=audit,
+                    action="resume_user",
+                    details={"admin_id": admin_id, "email": email, "reason": reason},
+                    success=True,
+                )
 
     async def hard_delete_user(
         self,
@@ -3205,6 +3259,7 @@ class PostgresOperationalStore(
         )
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
+            await _refuse_claimed_account(conn, user_id)
             await conn.execute(sql, *params)
             quota = {
                 name: fields[name]
@@ -3707,8 +3762,13 @@ class PostgresOperationalStore(
             )
 
     async def mark_user_email_verified(self, user_id: str) -> None:
-        """Set ``email_verified = TRUE`` on the user."""
-        async with self._pool.acquire() as conn:
+        """Set ``email_verified = TRUE`` on the user.
+
+        A pending hard-delete claim refuses the write: the account is being
+        erased and its identity must not change while that runs.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _refuse_claimed_account(conn, user_id)
             await conn.execute("UPDATE users SET email_verified = TRUE WHERE id = $1", user_id)
 
     async def delete_user_verification_tokens(self, user_id: str) -> None:
@@ -4115,10 +4175,12 @@ class PostgresOperationalStore(
 
         The size bound is in the UPDATE's WHERE, so it is measured on the
         document as it is when the write lands, other keys' concurrent writes
-        included.
+        included. A pending hard-delete claim refuses the write: the account
+        is being erased and nothing about it may change.
         """
         updated = f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true)"
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _refuse_claimed_account(conn, user_id)
             if max_total_bytes is None:
                 status = await conn.execute(
                     f"UPDATE users SET preferences = {updated} WHERE id = $1",
@@ -4144,7 +4206,8 @@ class PostgresOperationalStore(
 
     async def delete_user_preference(self, user_id: str, key: str) -> bool:
         """Remove one preference key in place, leaving every other key as it is."""
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _refuse_claimed_account(conn, user_id)
             status = await conn.execute(
                 f"UPDATE users SET preferences = {_PREFERENCES_OBJECT} - $2::text WHERE id = $1",
                 user_id,
@@ -4165,9 +4228,11 @@ class PostgresOperationalStore(
         the latest row version when a concurrent update holds the row: an
         older choice cannot overwrite a newer one by landing second. A stored
         ``chosen_at`` that is not an ISO 8601 timestamp counts as no choice
-        (the CASE keeps the cast from running on it).
+        (the CASE keeps the cast from running on it). A pending hard-delete
+        claim refuses the write: a claimed account's preferences cannot change.
         """
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _refuse_claimed_account(conn, user_id)
             updated = await conn.fetchval(
                 f"UPDATE users SET preferences = jsonb_set({_PREFERENCES_OBJECT}, "
                 "ARRAY[$2::text], $3::jsonb, true) "
@@ -4199,8 +4264,16 @@ class PostgresOperationalStore(
             return await conn.fetchval("SELECT avatar_data_url FROM users WHERE id = $1", user_id)
 
     async def set_user_avatar(self, user_id: str, avatar_data_url: str | None) -> None:
-        """Replace the user's portrait; None removes it."""
-        async with self._pool.acquire() as conn:
+        """Replace the user's portrait; None removes it.
+
+        The account row is locked before the write, and a pending hard-delete
+        claim refuses it: the account is being erased, so nothing about it may
+        change — the portrait included. The portrait is not written through
+        :meth:`update_user_fields`, so the guard is stated here rather than
+        inherited.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _refuse_claimed_account(conn, user_id)
             await conn.execute(
                 "UPDATE users SET avatar_data_url = $1 WHERE id = $2", avatar_data_url, user_id
             )

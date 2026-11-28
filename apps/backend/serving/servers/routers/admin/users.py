@@ -1982,20 +1982,19 @@ async def hard_delete_user(
 
         # Wipe operational rows + write the new hard-delete audit row,
         # atomically. The purge re-checks the claim token under the row lock,
-        # so a superseded worker writes nothing.
+        # so a superseded worker writes nothing. It runs *without* the
+        # heartbeat: it deletes the very row a renewal would renew, and a
+        # renewal that lands after the commit must not cancel its post-commit
+        # cache invalidation and pool reset or turn a finished deletion into a
+        # 409. The explicit renewal above still fences this stage's entry.
         await op_store.renew_hard_delete_user_claim(user_id, claim_token)
-        await _run_hard_delete_stage_with_heartbeat(
-            op_store.hard_delete_user(
-                user_id,
-                claim_token=claim_token,
-                admin_id=admin_id,
-                reason=payload.reason,
-                email=email,
-                actor=actor,
-            ),
-            op_store=op_store,
-            user_id=user_id,
+        await op_store.hard_delete_user(
+            user_id,
             claim_token=claim_token,
+            admin_id=admin_id,
+            reason=payload.reason,
+            email=email,
+            actor=actor,
         )
     except HardDeleteStateChanged as exc:
         await _release_unfenced_new_claim(
