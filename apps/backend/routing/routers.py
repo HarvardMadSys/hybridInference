@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
 
+from routing import prefill_load
 from routing.backends import LeafBackend
 from routing.completion_outcome import CompletionOutcome
 from routing.dispatch import EndpointBinding, binding_for_adapter, execution_adapter
@@ -41,7 +42,6 @@ from routing.offload import (
     abandoned_for_offload,
 )
 from routing.prefill_load import (
-    LOCALITY_ENABLED,
     PrefillLease,
     PrefillLoadTracker,
     _env_int,
@@ -893,6 +893,18 @@ def adapter_in_endpoint_scope(adapter: BaseAdapter, scope: frozenset[str] | None
         endpoint_id_for_adapter(adapter) in scope
         or getattr(adapter.config, "provider", None) in scope
     )
+
+
+def _locality_enabled() -> bool:
+    """Read the live locality switch at call time.
+
+    ``prefill_load._load_settings`` is registered as an ``on_change`` listener,
+    so Admin's configuration notifications rebind ``prefill_load.LOCALITY_ENABLED``.
+    Importing that name here would freeze the import-time value: a runtime
+    toggle would leave prompt anchors off on non-priority endpoints until a
+    restart, while selection itself had already started using the new value.
+    """
+    return prefill_load.LOCALITY_ENABLED
 
 
 def _locality_could_act(router: FixedRouter, model_id: str) -> bool:
@@ -2335,13 +2347,15 @@ class FixedRouter:
             if ordinary:
                 allowed = ordinary
 
-        affinity_key: str | None = None
-        if AFFINITY_ENABLED:
-            affinity_key = req_ctx.get().get("affinity_key") or None
+        # The caller key is prefill evidence, not a pin. Read it even when
+        # sticky routing is switched off: ``current_affinity_key`` exists for
+        # that case, and locality/load accounting would otherwise go blind
+        # because ``ROUTING_AFFINITY_ENABLED=0`` silently disabled both.
+        affinity_key = current_affinity_key()
         # The key whose pin this selection follows and records: none for a
         # dispatch that must leave the caller's pin alone, which still hands the
         # caller's key to the prefill-aware draw below.
-        pin_key = affinity_key if use_affinity else None
+        pin_key = affinity_key if AFFINITY_ENABLED and use_affinity else None
 
         # Set when a pin is passed over for backlog, so this selection does not
         # simply hand the caller straight back to the endpoint it was moved off.
@@ -2808,7 +2822,7 @@ class FixedRouter:
         # locality reads it on every endpoint, so it is computed whenever
         # locality is on.
         anchors = _PromptAnchor(
-            messages, needed=LOCALITY_ENABLED and _locality_could_act(self, model_id)
+            messages, needed=_locality_enabled() and _locality_could_act(self, model_id)
         )
         primary = None
         primary_claim = None
@@ -3143,7 +3157,7 @@ class FixedRouter:
         # locality reads it on every endpoint, so it is computed whenever
         # locality is on.
         anchors = _PromptAnchor(
-            messages, needed=LOCALITY_ENABLED and _locality_could_act(self, model_id)
+            messages, needed=_locality_enabled() and _locality_could_act(self, model_id)
         )
         primary = None
         primary_claim = None
