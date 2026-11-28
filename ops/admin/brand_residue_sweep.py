@@ -50,11 +50,6 @@ ATTRIBUTION: dict[str, str] = {
         "for why each neutral default is what it is"
     ),
     "docs/developer/router-tutorial.md": "the clone URL, same as installation.md",
-    "docs/developer/about.md": (
-        "the lab, the citation, and the flagship deployment — the page whose "
-        "job is naming the origin"
-    ),
-    "docs/developer/locale/zh_CN/LC_MESSAGES/about.po": ("the same page, inside its translation"),
     "docs/developer/_extra/404.html": "the source-repository link, same as index.rst",
     "docs/developer/_extra/_redirects": (
         "retired URLs kept alive — the old page names are facts of the site's history"
@@ -87,12 +82,15 @@ ATTRIBUTION: dict[str, str] = {
     ),
     "docs/developer/index.rst": (
         "the repository and issue-tracker URLs — a published doc site that "
-        "cannot name its own source is the defect, not the naming"
+        "cannot name its own source is the defect, not the naming — and, in "
+        "About the project, the lab and its citation"
     ),
     "docs/developer/routing.md": (
         "links the MIT-licensed RouteWise package repository, cited the way a dependency is"
     ),
-    "docs/developer/locale/zh_CN/LC_MESSAGES/index.po": "the same URLs, inside their translation",
+    "docs/developer/locale/zh_CN/LC_MESSAGES/index.po": (
+        "the same URLs, and the lab and its citation, inside their translation"
+    ),
     "docs/developer/locale/zh_CN/LC_MESSAGES/routing.po": "the same URL, inside its translation",
     "CLAUDE.md": (
         "links to the public sibling cloud-agent repository, cited the way a dependency is"
@@ -131,7 +129,6 @@ GUARDS: dict[str, str] = {
 # plus a clean --strict run is the criterion-② acceptance.**
 ALLOWLIST: dict[str, str] = {
     "docs/agents/": "historical design docs — review before direct publication",
-    "docs/reviews/": "review records — review before direct publication",
     "ops/": "operator scripts — step-2 classification per ownership inventory",
     "deploy/": "deployment defaults — neutral-defaults flip wave",
     "apps/frontend/": "compile-time branding defaults — neutral-defaults flip wave",

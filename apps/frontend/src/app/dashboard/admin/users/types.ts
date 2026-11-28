@@ -25,6 +25,8 @@ export interface UserRow {
   reviewed_by: string | null;
   signup_reason: string | null;
   admin_note: string | null;
+  /** Admin-created API-key-only account; absent from an older gateway. */
+  is_service_account?: boolean;
   created_at: string;
   last_login_at: string | null;
   has_key: boolean;
@@ -40,6 +42,8 @@ export interface UserRow {
   usage_alltime_tokens: number | null;
   /** The organization the account is a member of and its role there; absent from an older gateway. */
   organization?: OrganizationRef | null;
+  /** The user tags that apply to the account; absent from an older gateway. */
+  tags?: string[];
 }
 
 export interface CostHistoryPoint {
@@ -94,6 +98,10 @@ export type QuotaStateFilter = 'near' | 'over' | 'custom' | 'default';
 
 export interface FilterState {
   status: UserStatus | null;
+  /** Account tier. Null lists every tier. */
+  role: UserRole | null;
+  /** True lists only service accounts. Null lists every account. */
+  serviceAccount?: true | null;
   search: string;
   sortBy: SortBy;
   minCostToday: number | null;
@@ -104,6 +112,8 @@ export interface FilterState {
   anomaly: boolean | null;
   /** The id of an organization, or `none` for the accounts that have none. */
   organization?: string | null;
+  /** Only the users this user tag applies to. */
+  tag: string | null;
   view: string | null; // built-in or saved-view id
 }
 
