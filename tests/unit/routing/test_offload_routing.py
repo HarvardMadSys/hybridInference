@@ -232,12 +232,12 @@ def test_engine_wait_adds_a_prefill_allowance_to_the_base(monkeypatch):
 
 
 def test_the_engine_wait_extension_is_off_until_the_staging_evidence_is_in():
-    """The behaviour change ships dark.
+    """The behaviour change is opt-in, not on by default.
 
-    Extending the first-token wait holds a cold prompt of 18k tokens or more
-    for up to eight seconds instead of the configured base, and the rate
-    behind it is calibrated from one staging model. An operator turns it on
-    with the setting once their own evidence supports it.
+    Extending the first-token wait holds a cold prompt for longer than the
+    configured base, up to the ceiling. The default rate is calibrated from
+    one measured model, not a fleet-wide staging result, so an operator turns
+    this on only after qualifying their own traffic.
     """
     assert offload.OFFLOAD_ENGINE_WAIT_EXTENSION is False
     policy = _policy(wait_seconds=0.05)
@@ -262,24 +262,55 @@ def test_engine_wait_extension_can_be_disabled_without_restarting_routing(monkey
     assert policy.engine_wait_seconds(18_319) == policy.wait_seconds
 
 
-def test_a_changed_setting_reloads_without_a_restart(monkeypatch):
+def test_a_changed_setting_reaches_the_router_through_notification(monkeypatch):
     """Turning the setting off takes effect on the next request.
 
-    The controls are read through the configuration layer's change hook, so
-    an administrator who turns the extension off -- the rollback -- gets the
-    base wait back without a restart or a route edit.
+    The runtime path is the configuration layer's change notification: Admin
+    stores a value, ``app_config._notify()`` runs the listeners, and the next
+    routing decision reads the module constant the listener refreshed. Calling
+    the loader directly would let a deleted ``on_change`` registration pass
+    every test while the rollback silently stopped working.
     """
+    from serving.config import app_config
+
     values = {"ROUTING_OFFLOAD_ENGINE_WAIT_EXTENSION": "true"}
     monkeypatch.setattr(offload, "config_value", lambda name, default=None: values.get(name))
-    offload._load_engine_wait_settings()
     try:
+        app_config._notify()
         policy = _policy(wait_seconds=0.3)
+        assert offload.OFFLOAD_ENGINE_WAIT_EXTENSION is True
         assert policy.engine_wait_seconds(18_319) > policy.wait_seconds
 
-        # The administrator turns it off: the next reload restores the base.
+        # The administrator turns it off: notification restores the base wait.
         values["ROUTING_OFFLOAD_ENGINE_WAIT_EXTENSION"] = "false"
-        offload._load_engine_wait_settings()
+        app_config._notify()
+        assert offload.OFFLOAD_ENGINE_WAIT_EXTENSION is False
         assert policy.engine_wait_seconds(18_319) == policy.wait_seconds
+    finally:
+        monkeypatch.setattr(offload, "config_value", lambda name, default=None: None)
+        app_config._notify()
+
+
+def test_fractional_engine_wait_controls_validate_and_parse(monkeypatch):
+    """Admin accepts the fractional values the loader already parses."""
+    from serving.config import app_config
+    from serving.config.app_config_registry import static_entry
+
+    keys = (
+        "ROUTING_OFFLOAD_PREFILL_RATE_TOKENS_PER_SEC",
+        "ROUTING_OFFLOAD_MAX_ENGINE_WAIT_SECONDS",
+    )
+    for key in keys:
+        entry = static_entry(key)
+        assert entry is not None and entry.type == "float"
+        assert app_config._value_problem(entry, "2.5") is None
+        assert app_config._value_problem(entry, "0") is not None
+
+    monkeypatch.setattr(offload, "config_value", lambda name, default=None: "2.5")
+    try:
+        offload._load_engine_wait_settings()
+        assert offload.OFFLOAD_PREFILL_RATE_TOKENS_PER_SEC == 2.5
+        assert offload.OFFLOAD_MAX_WAIT_SECONDS == 2.5
     finally:
         monkeypatch.setattr(offload, "config_value", lambda name, default=None: None)
         offload._load_engine_wait_settings()

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
 
+from routing import offload
 from routing.backends import LeafBackend
 from routing.completion_outcome import CompletionOutcome
 from routing.dispatch import EndpointBinding, binding_for_adapter, execution_adapter
@@ -35,6 +36,7 @@ from routing.endpoint_health import (
 from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
 from routing.engine_wait import EngineWaitExpired, FirstTokenWatch
 from routing.offload import (
+    OFFLOAD_ENGINE_WAIT,
     OFFLOAD_LAST_RESORT,
     FallbackOrder,
     OffloadPolicy,
@@ -910,12 +912,15 @@ class _PromptAnchor:
     """One request's prompt anchor, computed the first time an attempt needs it.
 
     The anchor is stored with the prefix hint so that a later turn can prove it
-    contains this prompt, and the only reader of that proof is the priority of
-    a dispatch to the same endpoint (``FixedRouter._dispatch_priority``). It
-    costs a pass over the whole prompt -- about 10 ms for a 3 MB history -- so a
-    request whose attempts reach no priority-scheduling endpoint never computes
-    it, and its hints carry none: the strict check then refuses to discount
-    against them, the direction that forgoes a discount rather than grants one.
+    contains this prompt. Two callers read that proof: the scheduling priority
+    of a dispatch to the same endpoint (``FixedRouter._dispatch_priority``), and
+    the un-cached estimate that sizes an extended first-token wait
+    (``FixedRouter._engine_wait_tokens``). It costs a pass over the whole prompt
+    -- about 10 ms for a 3 MB history -- so when neither caller needs it, no
+    anchor is computed and the hints carry none: the strict check then refuses
+    to discount against them, the direction that forgoes a discount rather than
+    grants one. The wait's reader is opt-in: with the engine-wait extension off,
+    it never asks for an anchor.
     """
 
     __slots__ = ("_anchor", "_computed", "_messages", "_needed")
@@ -1387,8 +1392,10 @@ class FixedRouter:
 
         ``wait_seconds`` remains the configured base/queue budget. For an engine
         wait, ``engine_wait_seconds`` and ``engine_wait_uncached_tokens`` report
-        the effective deadline actually armed for the abandoned attempt so
-        staging telemetry cannot mistake a calibrated wait for the base wait.
+        the deadline actually armed for the attempt that expired and sent the
+        request here. They are passed from its ``EngineWaitExpired``, not from
+        the offload attempt: the offload route is chosen after the expiry and
+        has a different (or no) wait of its own.
         """
         logger.info(
             "route_offload",
@@ -1405,6 +1412,28 @@ class FixedRouter:
                 ),
             },
         )
+
+    @staticmethod
+    def _expired_wait_fields(reason: str, attempts: Sequence[_RouteAttempt]) -> dict[str, Any]:
+        """Return the expired attempt's wait fields for a ``route_offload`` event.
+
+        Only an engine-wait offload has an expired attempt to describe. The
+        reason names the attempt that sent the request to the offload route;
+        ``attempts`` holds every dispatch of this request, so the last engine
+        wait is the one that placed it. A queue-wait or last-resort offload
+        reports no engine wait at all, rather than one from an earlier attempt
+        that has since been answered or replaced.
+        """
+        if reason != OFFLOAD_ENGINE_WAIT:
+            return {}
+        for attempt in reversed(attempts):
+            error = attempt.error
+            if isinstance(error, EngineWaitExpired):
+                return {
+                    "engine_wait_seconds": error.wait_seconds,
+                    "engine_wait_uncached_tokens": error.uncached_prefill_tokens,
+                }
+        return {}
 
     # -- engine waits (see routing.engine_wait) -----------------------------
 
@@ -2748,6 +2777,8 @@ class FixedRouter:
         affinity_key: str | None,
         fingerprint: str | None = None,
         messages: Sequence[dict[str, Any]] | None = None,
+        *,
+        uncached_tokens: int | None = None,
     ) -> int | None:
         """Scheduling priority for one dispatch, ranked on *this* endpoint's work.
 
@@ -2776,10 +2807,16 @@ class FixedRouter:
         the caller has been talking to is not resident on a fallback that has
         never seen this conversation, and that fallback really is facing the
         cold prefill.
+
+        ``uncached_tokens`` reuses an estimate an extended engine wait already
+        made for *this* attempt: the two readers need the same strict answer,
+        so computing it twice would verify the same anchor twice. It is ``None``
+        when no wait sized this attempt, and the priority then computes its own
+        estimate as before.
         """
         if not _schedules_by_priority(execution):
             return None
-        return priority_for_prefill(
+        estimate = (
             self._prefill_load.uncached_estimate(
                 endpoint_id,
                 prefill_tokens,
@@ -2787,7 +2824,10 @@ class FixedRouter:
                 fingerprint=fingerprint,
                 messages=messages,
             )
+            if uncached_tokens is None
+            else uncached_tokens
         )
+        return priority_for_prefill(estimate)
 
     async def chat_completion(
         self,
@@ -3027,7 +3067,12 @@ class FixedRouter:
                     continue
                 if offload_reason is not None:
                     self._log_offload(
-                        model_id, adapter, offload_reason, offload_policy, failed_attempts
+                        model_id,
+                        adapter,
+                        offload_reason,
+                        offload_policy,
+                        failed_attempts,
+                        **self._expired_wait_fields(offload_reason, attempts),
                     )
                 fallback_report = _DispatchReport(self._prefill_load)
                 try:
@@ -3212,11 +3257,18 @@ class FixedRouter:
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
         )
-        # The anchor is stored with the prefix hint, so the next turn can prove
-        # it still contains this prompt. The wait that sizes on the un-cached
-        # prefill reads that proof, so the anchor is computed here whenever a
-        # watch can be armed -- not only for priority-scheduling endpoints.
-        if primary_plan.policy is not None and primary_plan.deadline is not None:
+        # The anchor is stored with the prefix hint so the next turn can prove
+        # it still contains this prompt. Only the extended wait needs it on a
+        # route that does not schedule by priority. Read the switch per request
+        # (it can be rolled back at runtime) and ask for the anchor before this
+        # lease stores one: a watch on this attempt sizes its strict estimate
+        # from that proof. A later fallback that arms a watch asks for it in
+        # its own branch, before its lease stores its hint.
+        wait_extension = offload.OFFLOAD_ENGINE_WAIT_EXTENSION
+        primary_watch_planned = (
+            primary_plan.policy is not None and primary_plan.deadline is not None
+        )
+        if wait_extension and primary_watch_planned:
             anchors.need()
         # As in chat_completion: outside the routing transaction.
         lease.anchor = anchors.for_endpoint(execution)
@@ -3227,13 +3279,11 @@ class FixedRouter:
         primary_report.attach(lease)
         try:
             primary_endpoint_id = endpoint_id_for_adapter(primary)
-            # The wait is sized on the un-cached prefill, so the prompt anchor
-            # is computed here -- but only when a watch can actually be armed,
-            # and only once for the request. A request with nowhere to offload
-            # has no wait to size, and pays for no anchor.
-            primary_watch_planned = (
-                primary_plan.policy is not None and primary_plan.deadline is not None
-            )
+            # With the extension off this is zero work: the base wait is what
+            # dev used, and neither the anchor nor the strict estimate is read
+            # just to log a number. With it on, one strict estimate sizes the
+            # watch and is reused by the priority below.
+            primary_sized = wait_extension and primary_watch_planned
             primary_uncached_tokens = (
                 self._engine_wait_tokens(
                     primary_endpoint_id,
@@ -3242,9 +3292,10 @@ class FixedRouter:
                     fingerprint,
                     messages,
                 )
-                if primary_watch_planned
+                if primary_sized
                 else 0
             )
+            primary_priority_uncached = primary_uncached_tokens if primary_sized else None
             if primary_plan.reason is not None:
                 # The wait the abandoned attempt ran under is logged when it
                 # expires (``route_engine_wait_expired``), not here: this
@@ -3275,6 +3326,7 @@ class FixedRouter:
                         affinity_key,
                         fingerprint,
                         messages,
+                        uncached_tokens=primary_priority_uncached,
                     ),
                     req_ctx.UPSTREAM_QUEUE_DEADLINE: primary_plan.deadline,
                     req_ctx.UPSTREAM_DISPATCH_WATCH: primary_report,
@@ -3424,35 +3476,27 @@ class FixedRouter:
                 fallback_claim = self._health_registry.begin_dispatch(adapter_endpoint_id)
                 if fallback_claim is None:
                     continue
-                # The wait is sized on the un-cached prefill, so the prompt
-                # anchor is computed here -- but only when a watch can
-                # actually be armed, and only once for the request.
-                fallback_watch_planned = offload_policy is not None and offload_reason is None
-                fallback_uncached_tokens = (
-                    self._engine_wait_tokens(
-                        adapter_endpoint_id,
-                        prefill_tokens,
-                        affinity_key,
-                        fingerprint,
-                        messages,
-                    )
-                    if fallback_watch_planned
-                    else 0
-                )
                 if offload_reason is not None:
                     # The wait the abandoned attempt ran under is logged when it
-                    # expires (``route_engine_wait_expired``), not here.
+                    # expires (``route_engine_wait_expired``). The offload
+                    # event carries that attempt's numbers too, not the
+                    # offload route's (which has no watch of its own).
                     self._log_offload(
                         model_id,
                         adapter,
                         offload_reason,
                         offload_policy,
                         failed_attempts,
+                        **self._expired_wait_fields(offload_reason, attempts),
                     )
                 fallback_report = _DispatchReport(self._prefill_load)
                 try:
                     # The offload attempt queues normally and is not watched:
-                    # there is nowhere left to send it.
+                    # there is nowhere left to send it. A watch is planned only
+                    # when the attempt has a queue deadline: `_queue_deadline`
+                    # returns None when the offload route cannot serve this
+                    # caller or cannot fit the prompt, and there is nothing to
+                    # offload to then.
                     queue_deadline = (
                         None
                         if offload_reason is not None
@@ -3461,6 +3505,26 @@ class FixedRouter:
                             offload_policy,
                             refused_window=refused_window,
                         )
+                    )
+                    fallback_watch_planned = (
+                        queue_deadline is not None and offload_policy is not None
+                    )
+                    fallback_sized = wait_extension and fallback_watch_planned
+                    if fallback_sized:
+                        anchors.need()
+                    fallback_uncached_tokens = (
+                        self._engine_wait_tokens(
+                            adapter_endpoint_id,
+                            prefill_tokens,
+                            affinity_key,
+                            fingerprint,
+                            messages,
+                        )
+                        if fallback_sized
+                        else 0
+                    )
+                    fallback_priority_uncached = (
+                        fallback_uncached_tokens if fallback_sized else None
                     )
                     fallback_watch = self._watch_for(
                         adapter,
@@ -3480,6 +3544,7 @@ class FixedRouter:
                                 affinity_key,
                                 fingerprint,
                                 messages,
+                                uncached_tokens=fallback_priority_uncached,
                             ),
                             req_ctx.UPSTREAM_QUEUE_DEADLINE: queue_deadline,
                             req_ctx.UPSTREAM_DISPATCH_WATCH: fallback_report,

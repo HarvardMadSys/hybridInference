@@ -105,27 +105,37 @@ OFFLOAD_LAST_RESORT = "last_resort"
 
 #: Whether cold-prefill engine waits are extended beyond the configured base.
 #:
-#: Off by default until the staging evidence is in. The extension holds a
-#: cold prompt of 18k tokens or more for up to eight seconds instead of the
-#: configured base, and the rate behind it is calibrated from one staging
-#: model -- so the behaviour change ships dark, and an operator turns it on
-#: with the setting once their own evidence supports it. Setting it to ``0``
-#: is the rollback control: the next requests keep the admin-configured
-#: first-token wait, without a restart or route edit.
+#: Off by default. The extension holds a cold prompt for longer than the
+#: configured base (up to the ceiling below), so enabling it changes
+#: time-to-first-token on a wedged engine. The default rate is calibrated from
+#: one measured model only, not from a fleet-wide staging run: staging must
+#: qualify latency and offload behaviour on the model and traffic it will
+#: serve before an operator turns this on. Setting it to ``0`` is the rollback
+#: control: the next requests keep the admin-configured first-token wait,
+#: without a restart or route edit. With the extension off no request pays for
+#: an anchor or an un-cached estimate solely to size a wait.
 OFFLOAD_ENGINE_WAIT_EXTENSION: bool = False
 
 #: Tokens per second used to convert un-cached prefill into engine-wait budget.
 #: The formula is additive, ``base + uncached / rate``, so changing the base
-#: wait does not silently change the prefill calibration. At 2,560 tokens/s, a
-#: 0.3 s base still budgets 7.46 s for the measured 18.3k/1.79 s tail, while a
-#: 2 s base receives the same 7.16 s prefill allowance instead of reaching the
-#: cap at roughly 12k tokens.
+#: wait does not silently change the prefill calibration. At 2,560 tokens/s an
+#: 18.3k-token cold prefill adds about 7.15 s whatever the base; a 2 s base
+#: reaches the 8 s ceiling at 15,360 un-cached tokens, not at ~12k as the old
+#: proportional formula would have it.
 OFFLOAD_PREFILL_RATE_TOKENS_PER_SEC: float = 2_560.0
 
 #: Ceiling on the extended engine wait, so an engine that is genuinely wedged
 #: still fails over. Also bounds the extra latency a cold prompt may add before
 #: the fallback the policy already had. The configured base itself is never
 #: shortened by this ceiling.
+#:
+#: Staging qualification: at a 0.8 s base the ceiling applies from 18,432
+#: un-cached tokens; at the ~7.2k tokens/s measured in
+#: ``serving.adapters.profiles`` (138 s for a 1M-token prompt), a cold prompt
+#: above ~58k tokens still cannot finish inside 8 s. Those attempts discard
+#: the wait they spent and add it to time-to-first-token on the fallback, so
+#: staging should track expired waits at the ceiling before enabling this.
+#: The ceiling is deliberately not raised without that evidence.
 OFFLOAD_MAX_WAIT_SECONDS: float = 8.0
 
 

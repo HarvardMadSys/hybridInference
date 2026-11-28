@@ -1051,7 +1051,9 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "ROUTING_OFFLOAD_PREFILL_RATE_TOKENS_PER_SEC",
         "routing",
         "Tokens per second of un-cached prefill the engine wait budgets for.",
-        type="int",
+        # parsed as a float for a fractional calibration (e.g. 2.5); an int
+        # entry would be refused by Admin even though the loader accepts it.
+        type="float",
         default="2560",
         minimum=1,
     ),
@@ -1059,7 +1061,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "ROUTING_OFFLOAD_MAX_ENGINE_WAIT_SECONDS",
         "routing",
         "Ceiling on the extended first-token wait, in seconds.",
-        type="int",
+        type="float",
         default="8",
         minimum=1,
     ),

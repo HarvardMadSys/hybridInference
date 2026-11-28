@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from routing import offload, prefill_load, routers as routers_module
 from routing.engine_wait import FirstTokenWatch
 from routing.offload import (
     OFFLOAD_ENGINE_WAIT,
@@ -24,7 +25,11 @@ from routing.offload import (
     OFFLOAD_QUEUE_WAIT,
     OffloadPolicy,
 )
-from routing.prefill_load import conversation_fingerprint, prompt_anchor
+from routing.prefill_load import (
+    conversation_fingerprint,
+    estimate_prefill_tokens,
+    prompt_anchor,
+)
 from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
@@ -310,19 +315,24 @@ async def test_a_cold_prefill_longer_than_the_base_wait_is_not_cancelled_mid_pre
 
 
 @needs_timeout
-async def test_a_short_prompt_still_offloads_at_the_base_wait():
-    """The correction must not hold a short request for a prefill it does not have."""
+async def test_a_short_prompt_still_offloads_near_the_base_wait():
+    """A small but nonzero prompt gets only a small allowance, not a cold wait."""
+    messages = _prompt(128)
+    tokens = estimate_prefill_tokens(messages)
+    assert tokens > 0
     engine = _Engine("engine", answered=True, delay=0.3)
     reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
     policy = _policy(wait_seconds=0.1)
     router = _router([(engine, 1.0), (reserved, 1.0)], policy)
 
-    chunks = await _collect(router.stream_chat_completion(MODEL, MESSAGES))
+    chunks = await _collect(router.stream_chat_completion(MODEL, messages))
 
     assert _content(chunks) == "reserved"
     assert engine.cancelled == 1
     (watch,) = engine.watches
-    assert watch.wait_seconds == pytest.approx(policy.wait_seconds)
+    assert watch.uncached_prefill_tokens == tokens
+    assert watch.wait_seconds == pytest.approx(policy.engine_wait_seconds(tokens))
+    assert watch.wait_seconds < 0.2
 
 
 @needs_timeout
@@ -591,6 +601,165 @@ def _remember(router: FixedRouter, endpoint_id: str, tokens: int) -> None:
     )
 
 
+def _count_prompt_passes(monkeypatch):
+    """Count the two whole-prompt hash passes without changing their answers."""
+    counts = {"anchors": 0, "holds": 0}
+    real_anchor = prefill_load.prompt_anchor
+    real_holds = prefill_load._anchor_holds
+
+    def anchor(messages):
+        counts["anchors"] += 1
+        return real_anchor(messages)
+
+    def holds(messages, stored):
+        counts["holds"] += 1
+        return real_holds(messages, stored)
+
+    monkeypatch.setattr(routers_module, "prompt_anchor", anchor)
+    monkeypatch.setattr(prefill_load, "_anchor_holds", holds)
+    return counts
+
+
+def _count_strict_estimates(router: FixedRouter):
+    """Record calls that ask ``uncached_estimate`` to verify the anchor."""
+    calls = []
+    original = router.prefill_load.uncached_estimate
+
+    def spy(endpoint_id, tokens, affinity_key=None, **kwargs):
+        if kwargs.get("messages") is not None:
+            calls.append((endpoint_id, tokens, kwargs.get("fingerprint")))
+        return original(endpoint_id, tokens, affinity_key, **kwargs)
+
+    router.prefill_load.uncached_estimate = spy
+    return calls
+
+
+@needs_timeout
+async def test_extension_off_does_no_extra_whole_prompt_work(monkeypatch):
+    """The dark-cost finding: a disabled extension must not size anything.
+
+    With the extension off the wait is the configured base, which is logged
+    without reading the prompt. Both whole-prompt passes -- the anchor and its
+    verification on the next turn -- and the strict estimate exist only to size
+    an extended wait, so none of them may run when the switch is off.
+    """
+    monkeypatch.setattr(offload, "OFFLOAD_ENGINE_WAIT_EXTENSION", False)
+    counts = _count_prompt_passes(monkeypatch)
+    engine = _Engine("engine", answered=True)
+    reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
+    policy = _policy(wait_seconds=0.1)
+    router = _router([(engine, 1.0), (reserved, 1.0)], policy)
+    strict = _count_strict_estimates(router)
+    req_ctx.set({"affinity_key": "u1"})
+
+    await _collect(router.stream_chat_completion(MODEL, _prompt(24_000)))
+    await _collect(router.stream_chat_completion(MODEL, _prompt(24_576)))
+
+    assert counts == {"anchors": 0, "holds": 0}
+    assert strict == []
+    assert [watch.wait_seconds for watch in engine.watches] == [0.1, 0.1]
+
+
+def _fork(tokens: int, *, edited: bool = False) -> list[dict[str, Any]]:
+    """Two turns with the same opening fingerprint but an edited last turn."""
+    return [
+        {"role": "system", "content": "You are a careful assistant."},
+        {"role": "user", "content": "Opening that never changes."},
+        {"role": "assistant", "content": "Understood."},
+        {"role": "user", "content": ("y" if edited else "x") * (tokens * 4)},
+    ]
+
+
+@needs_timeout
+async def test_an_edited_fork_with_the_same_fingerprint_is_charged_cold():
+    """The mutation-control regression for ``messages=messages``.
+
+    The fingerprint reads only the opening, so this fork passes the cheap
+    identity check. Only the stored anchor proves that the remembered prompt is
+    still a prefix of this one; without the messages argument the estimate
+    would read warm, the short wait would cancel the cold prefill, and the
+    request would be offloaded -- the original defect.
+    """
+    engine = _Engine("engine", answered=True, delay=0.5)
+    reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
+    policy = _policy(wait_seconds=0.1)
+    router = _router([(engine, 1.0), (reserved, 1.0)], policy)
+    req_ctx.set({"affinity_key": "u1"})
+    first = _fork(20_000)
+    second = _fork(20_000, edited=True)
+    assert conversation_fingerprint(first) == conversation_fingerprint(second)
+    assert prompt_anchor(first) != prompt_anchor(second)
+
+    await _collect(router.stream_chat_completion(MODEL, first))
+    tokens = estimate_prefill_tokens(second)
+    # A loose estimate really would discount this fork; the strict one must not.
+    assert (
+        router.prefill_load.uncached_estimate(
+            "m:engine-api", tokens, "u1", fingerprint=conversation_fingerprint(second)
+        )
+        < tokens
+    )
+
+    chunks = await _collect(router.stream_chat_completion(MODEL, second))
+
+    assert _content(chunks) == "engine"
+    assert engine.cancelled == 0
+    watch = engine.watches[-1]
+    assert watch.uncached_prefill_tokens == tokens
+    assert watch.wait_seconds == pytest.approx(policy.engine_wait_seconds(tokens))
+
+
+@needs_timeout
+async def test_a_priority_attempt_reuses_the_waits_strict_estimate(monkeypatch):
+    """One strict estimate per attempt, even when both readers need it.
+
+    A priority-scheduling endpoint reads the un-cached estimate too. When an
+    extended wait already measured it on this endpoint, priority must reuse
+    that answer instead of verifying the same anchor a second time.
+    """
+    counts = _count_prompt_passes(monkeypatch)
+    engine = _Engine("engine", answered=True)
+    engine.config.priority_scheduling = True
+    reserved = _Engine("reserved", route_id="offload", answered=True, prelude=False)
+    policy = _policy(wait_seconds=0.1)
+    router = _router([(engine, 1.0), (reserved, 1.0)], policy)
+    strict = _count_strict_estimates(router)
+    req_ctx.set({"affinity_key": "u1"})
+
+    await _collect(router.stream_chat_completion(MODEL, _prompt(4_000)))
+    await _collect(router.stream_chat_completion(MODEL, _prompt(4_016)))
+
+    assert len(strict) == 2
+    assert all(fingerprint is not None for _, _, fingerprint in strict)
+    assert counts == {"anchors": 2, "holds": 1}
+    assert all(wait.wait_seconds > policy.wait_seconds for wait in engine.watches)
+
+
+@needs_timeout
+async def test_a_fallback_with_no_offload_deadline_sizes_no_wait(monkeypatch):
+    """A ``None`` queue deadline means no fallback watch, and no prompt work.
+
+    The offload route's circuit is open, so neither the primary nor a fallback
+    could offload. Checking only that an offload policy exists would compute an
+    anchor and a strict estimate for a wait that can never be armed.
+    """
+    counts = _count_prompt_passes(monkeypatch)
+    first = _Engine("first", fail_with=RuntimeError("503"))
+    second = _Engine("second", answered=True)
+    reserved = _Engine("reserved", route_id="offload", answered=True)
+    router = _router([(first, 1.0), (second, 1.0), (reserved, 1.0)], _policy(0.05))
+    strict = _count_strict_estimates(router)
+    for _ in range(10):
+        router.endpoint_health_registry.record_failure("m:reserved-api", reason="test")
+
+    chunks = await _collect(router.stream_chat_completion(MODEL, _prompt(24_000)))
+
+    assert _content(chunks) == "second"
+    assert all(watch is None for watch in first.watches + second.watches)
+    assert strict == []
+    assert counts == {"anchors": 0, "holds": 0}
+
+
 @needs_timeout
 async def test_a_warm_continuation_keeps_the_base_wait():
     """A real cache hit prefills its delta, so it is sized on the delta.
@@ -650,8 +819,8 @@ async def test_an_unrelated_conversation_does_not_shorten_the_wait():
 
     The hint belongs to conversation A. Conversation B shares only the API key,
     so its prompt is a cold prefill and must be given the whole budget. Sized on
-    the caller-scoped hint it would have received ~0.11 s, been cancelled at
-    0.3 s, and re-prefilled cold on the offload route -- the original defect,
+    the caller-scoped hint it would have received ~0.33 s with the additive
+    rate, been cancelled at 0.3 s, and re-prefilled cold on the offload route -- the original defect,
     reached through the evidence gap rather than the deadline.
     """
     engine = _Engine("engine", answered=True, delay=0.3)
@@ -710,8 +879,9 @@ async def test_the_adaptive_wait_does_not_extend_the_queue_wait():
 
     assert _content(chunks) == "reserved"
     assert _routing(chunks)[-1]["offload"] == OFFLOAD_QUEUE_WAIT
-    # The engine budget for this prompt is ~1.27 s; the queue left at 0.05 s.
-    assert policy.engine_wait_seconds(100_000) > 1.0
+    # The engine budget for this prompt reaches the 8 s ceiling; the queue
+    # wait is still the configured base and left at 0.05 s.
+    assert policy.engine_wait_seconds(100_000) == pytest.approx(OFFLOAD_MAX_WAIT_SECONDS)
     assert elapsed < 0.6
     held.release(status_code=200)
 
@@ -808,25 +978,58 @@ async def test_a_warm_continuation_through_the_router_keeps_the_short_wait():
 
 
 @needs_timeout
-async def test_the_expired_attempt_logs_its_own_wait(caplog):
-    """The telemetry describes the attempt that expired.
+async def test_the_expired_attempt_logs_its_own_wait(caplog, monkeypatch):
+    """Both telemetry events describe the attempt that expired.
 
-    The offload route is chosen after the expiry, so logging the wait at the
-    offload would report the target's numbers rather than the abandoned
-    attempt's.
+    The offload route is chosen after the expiry, so logging its own numbers
+    would report a route that never ran under a wait. Lowering the ceiling just
+    for this test keeps the expiry real without sleeping for the full eight
+    seconds; the fields still describe the deadline that actually armed.
     """
+    monkeypatch.setattr(offload, "OFFLOAD_MAX_WAIT_SECONDS", 0.2)
     engine = _Engine("engine", answered=False, delay=0.0)
     reserved = _Engine("reserved", route_id="offload", answered=True)
     policy = _policy(wait_seconds=0.1)
     router = _router([(engine, 1.0), (reserved, 1.0)], policy)
     req_ctx.set({"affinity_key": "u1"})
+    expected_wait = policy.engine_wait_seconds(24_576)
 
     with caplog.at_level(logging.INFO):
-        await _collect(router.stream_chat_completion(MODEL, _prompt(24_576)))
+        chunks = await _collect(router.stream_chat_completion(MODEL, _prompt(24_576)))
 
-    records = [r for r in caplog.records if r.getMessage() == "route_engine_wait_expired"]
-    assert records, "the expired attempt logged nothing"
-    fields = records[0].__dict__
-    assert fields["endpoint_id"] == "m:engine-api"
-    assert fields["engine_wait_uncached_tokens"] == 24_576
-    assert fields["engine_wait_seconds"] == pytest.approx(policy.engine_wait_seconds(24_576))
+    assert _content(chunks) == "reserved"
+    expired = [r for r in caplog.records if r.getMessage() == "route_engine_wait_expired"]
+    offloads = [r for r in caplog.records if r.getMessage() == "route_offload"]
+    assert expired and offloads
+    expired_fields = expired[0].__dict__
+    offload_fields = offloads[-1].__dict__
+    assert expired_fields["endpoint_id"] == "m:engine-api"
+    assert offload_fields["endpoint_id"] == "m:reserved-api"
+    assert offload_fields["reason"] == OFFLOAD_ENGINE_WAIT
+    assert offload_fields["wait_seconds"] == policy.wait_seconds
+    for fields in (expired_fields, offload_fields):
+        assert fields["engine_wait_uncached_tokens"] == 24_576
+        assert fields["engine_wait_seconds"] == pytest.approx(expected_wait)
+
+
+@needs_timeout
+async def test_a_queue_wait_offload_reports_no_engine_wait(caplog):
+    """A queue expiry must not borrow engine-wait numbers from another event."""
+    limiter = UpstreamConcurrencyLimiter(initial_limit=1, max_limit=1, acquire_timeout=10.0)
+    reset_upstream_limiter(limiter)
+    engine = _Engine("engine", answered=True, local=False)
+    reserved = _Engine("reserved", route_id="offload", answered=True)
+    router = _router([(engine, 1.0), (reserved, 1.0)], _policy(wait_seconds=0.05))
+    held = await limiter.acquire("engine", KEY, base_url=engine.config.base_url)
+
+    with caplog.at_level(logging.INFO):
+        chunks = await _collect(router.stream_chat_completion(MODEL, _prompt(100_000)))
+
+    assert _content(chunks) == "reserved"
+    offloads = [r for r in caplog.records if r.getMessage() == "route_offload"]
+    assert offloads
+    fields = offloads[-1].__dict__
+    assert fields["reason"] == OFFLOAD_QUEUE_WAIT
+    assert fields["engine_wait_seconds"] is None
+    assert fields["engine_wait_uncached_tokens"] is None
+    held.release(status_code=200)
