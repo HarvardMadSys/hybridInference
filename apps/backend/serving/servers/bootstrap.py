@@ -12,7 +12,6 @@ import asyncio
 import contextlib
 import datetime as dt
 import functools
-import os
 import random
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -26,7 +25,7 @@ from routing.manager import RoutingManager
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving import spend_ledger
-from serving.auto_mode import AutoMode, _auto_mode_from_document
+from serving.auto_mode import AutoMode, auto_mode_from_document
 from serving.batch.model_limits import BatchModelLimits
 from serving.config import app_config, live as live_config
 from serving.config.app_config_store import AppConfigStore, connect as connect_app_config
@@ -51,6 +50,10 @@ from serving.servers.routewise_compat import (
     apply_routewise_settings_to_router,
 )
 from serving.setup_state import init_setup_state
+from serving.storage.accounting_schema import (
+    AccountingSchemaUnavailable,
+    require_accounting_schema,
+)
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
@@ -268,12 +271,15 @@ async def _refresh_route_state_snapshots(
     interval_seconds: float = 10.0,
     router: Any | None = None,
     apply_removals: Callable[[], Awaitable[None]] | None = None,
+    services: Any | None = None,
 ) -> None:
     """Periodically reload disabled/removed routes so workers converge after admin edits.
 
     ``apply_removals`` is what boot could not do: take deleted config routes
     out of the route table. It runs once, after the first reload that
-    succeeds, and again on the next one if it fails.
+    succeeds, and again on the next one if it fails. ``services`` lets the
+    same pass drop a config model the stored catalog no longer lists, which
+    is how a model removed on another process leaves this one.
     """
     refresh_state = _EffectiveRouteRefreshState()
     while True:
@@ -287,6 +293,16 @@ async def _refresh_route_state_snapshots(
             if apply_removals is not None:
                 await apply_removals()
                 apply_removals = None
+            if services is not None:
+                # Its own try: a catalog read must not skip route-state reloads.
+                try:
+                    from serving.servers.routers.admin.provider_routes import (
+                        retire_models_removed_from_catalog,
+                    )
+
+                    await retire_models_removed_from_catalog(services)
+                except Exception:
+                    logger.warning("Catalog model retirement failed", exc_info=True)
             if changed:
                 _report_route_weight_divergence(router)
         except Exception:
@@ -675,6 +691,7 @@ def _start_live_config(pool: Any) -> None:
         return
     from serving.config import instances
     from serving.servers import restart
+    from serving.shared_spend import mode as spend_mode
 
     reporter = instances.InstanceReporter(
         pool=pool,
@@ -684,6 +701,7 @@ def _start_live_config(pool: Any) -> None:
             **live_config.COORDINATOR.capabilities(),
             "groups": {**live_config.COORDINATOR.capabilities()["groups"], "routing.runtime": [1]},
             "details": instances.default_details(),
+            spend_mode.CAPABILITY: spend_mode.capability(),
         },
     )
     live_config.COORDINATOR.start(reporter)
@@ -742,8 +760,34 @@ def _init_db_logger() -> DatabaseLogger | None:
         return None
 
 
+async def _shared_db_key_providers(pool: Any) -> frozenset[str] | None:
+    """Return the providers whose Keys-tab keys boot will inject, read ahead of the catalog.
+
+    Without a database there are no Keys-tab keys. ``None`` when the read
+    fails: the registry then keeps a route its cleared key setting left without
+    a key, for :func:`dynamic_keys.apply_db_keys_at_boot` to fill, rather than
+    drop a model on a transient error.
+    """
+    if pool is None:
+        return frozenset()
+    from serving.adapters.dynamic_keys import providers_with_shared_db_keys
+
+    try:
+        return await providers_with_shared_db_keys(PostgresOperationalStore(pool))
+    except Exception:
+        logger.warning(
+            "Could not read which providers have Keys-tab keys before registering the "
+            "model catalog; routes whose key setting was cleared are kept for the boot "
+            "key injection",
+            exc_info=True,
+        )
+        return None
+
+
 async def _init_router_and_models(
     router: FixedRouter,
+    *,
+    shared_db_key_providers: frozenset[str] | None = None,
 ) -> tuple[dict, list[ModelRegistrationInfo]]:
     """Register the models of the Admin/database catalog: all of them, or none.
 
@@ -757,6 +801,9 @@ async def _init_router_and_models(
     and the console asks an administrator to configure the deployment. Never
     a part of it: that would drop the models after the bad entry, and the
     RouteWise settings of those before it, without a word.
+
+    *shared_db_key_providers* is :func:`_shared_db_key_providers`, passed to
+    the registry so a route left with no key at all is not registered.
 
     Returns:
         Tuple of (embedding adapters dict, list of ModelRegistrationInfo).
@@ -775,11 +822,12 @@ async def _init_router_and_models(
             embedding_adapters=embedding_adapters,
             continue_on_missing_env=True,
             report=load_report,
+            shared_db_key_providers=shared_db_key_providers,
         )
     except Exception as exc:
         # Registration is all or nothing, so nothing of the catalog is served.
         logger.error(
-            "The model catalog (MODEL_CATALOG in Admin > Settings) was not registered: "
+            "The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not registered: "
             f"{str(exc) or repr(exc)}. No model from it is served until an administrator "
             "corrects it; the console asks one to configure the deployment meanwhile."
         )
@@ -814,7 +862,7 @@ def _load_auto_mode(router: FixedRouter) -> AutoMode | None:
     try:
         stored_models = get_document("models")
         if stored_models is not None:
-            return _auto_mode_from_document(stored_models, router.routes)
+            return auto_mode_from_document(stored_models, router.routes)
         return None
     except Exception as exc:
         logger.warning(f"Auto mode is off: failed to load the auto section: {exc}")
@@ -926,6 +974,39 @@ def _alert_history_fence_secret() -> str | None:
         return None
 
 
+async def _bind_accounting_policy(operational_store: Any) -> None:
+    """Validate and bind the native unit before registering or starting monetary work."""
+    from serving.accounting import bind_accounting_policy, load_accounting_policy
+    from serving.config.distribution import (
+        DistributionConfigError,
+        get_active_distribution_config,
+    )
+
+    # The ledger's currency is the persisted policy; the site configuration
+    # (SITE_CONFIGURATION, ``accounting.currency``, USD when absent) declares
+    # the one this deployment expects. They must agree: a database migrated
+    # to CNY never serves as USD, nor the reverse.
+    accounting_policy = await load_accounting_policy(operational_store)
+    try:
+        distribution = get_active_distribution_config()
+    except DistributionConfigError as exc:
+        raise RuntimeError(
+            "SITE_CONFIGURATION does not validate, so the accounting currency it declares "
+            "cannot be checked against the database's; correct it with "
+            "`python -m serving.config.manage set SITE_CONFIGURATION <json>` before starting"
+        ) from exc
+    expected_currency = distribution.accounting.currency if distribution is not None else "USD"
+    if accounting_policy.currency != expected_currency:
+        raise RuntimeError(
+            f"The database's accounting currency is {accounting_policy.currency} but "
+            f"SITE_CONFIGURATION declares {expected_currency}: set its "
+            f'"accounting": {{"currency": "{accounting_policy.currency}"}} '
+            "(`python -m serving.config.manage set SITE_CONFIGURATION <json>`), or run the "
+            "offline currency migration first"
+        )
+    bind_accounting_policy(accounting_policy)
+
+
 async def initialize() -> AppServices:
     """Initialize application services.
 
@@ -940,12 +1021,6 @@ async def initialize() -> AppServices:
     load_dotenv()
     setup_logging()
     load_backend_extensions()
-
-    if os.environ.get("EXPERIMENT_MODE"):
-        logger.warning(
-            "EXPERIMENT_MODE env var is set but no longer has any effect — "
-            "the flag was removed; fallback routing is now always on."
-        )
 
     # The database-backed configuration comes before everything that reads a
     # setting, and it re-applies LOG_LEVEL/LOG_FORMAT from what it loaded.
@@ -993,6 +1068,28 @@ async def initialize() -> AppServices:
                 # Checked again on the pool everything else uses: the
                 # configuration load may have run without the database.
                 await require_schema(db_logger.pool)
+                # The native accounting columns and triggers come from their own
+                # revision; verify them read-only so a database that reached a
+                # head this code does not know cannot start without a ledger.
+                await require_accounting_schema(db_logger.pool)
+                # Bind the policy before any scheduler, router warm-up or instance
+                # capability snapshot can observe the process default (USD).
+                policy_reader = CachedOperationalStore(
+                    PostgresOperationalStore(db_logger.pool), InMemoryCache()
+                )
+                try:
+                    await _bind_accounting_policy(policy_reader)
+                except (ValueError, RuntimeError) as exc:
+                    raise AccountingSchemaUnavailable(str(exc)) from exc
+                # The spend accounting mode, once, for this process's life.
+                from serving.shared_spend import mode as spend_mode
+
+                await spend_mode.load(db_logger.pool)
+                logger.info(
+                    "Spend accounting mode: %s",
+                    spend_mode.current(),
+                    extra={"event": "spend_accounting_mode", "mode": spend_mode.current()},
+                )
                 logger.info("Database logger initialized successfully")
                 # Start broadcast email scheduler. Tear it down if rehydration
                 # fails to avoid a half-initialized scheduler running in background.
@@ -1034,6 +1131,21 @@ async def initialize() -> AppServices:
                             register_responses_retention_job(sched, db_logger.pool)
                             # The rows of ended console sessions, hourly.
                             session_retention.register_retention_job(sched, db_logger.pool)
+                            # The user tags' automatic rules (``unattended``),
+                            # every ten minutes.
+                            from serving.admin.user_tag_detector import (
+                                register_detector_job,
+                            )
+
+                            register_detector_job(sched, db_logger.pool)
+
+                            # The OpenInfra rollups, weekly archives and
+                            # retention, every five minutes.
+                            from serving.openinfra.maintenance import (
+                                register_maintenance_job,
+                            )
+
+                            register_maintenance_job(sched, db_logger.pool)
 
                             # Failed-request alerter: one job, paused while
                             # neither SLACK_WEBHOOK_URL nor
@@ -1159,11 +1271,13 @@ async def initialize() -> AppServices:
                                 f"{stop_exc}"
                             )
                 break
-            except (ErasureFenceUnavailable, SchemaNotReady):
+            except (ErasureFenceUnavailable, SchemaNotReady, AccountingSchemaUnavailable):
                 # A pinned secret mismatch is a privacy-boundary violation, and
                 # a schema this code cannot run on needs the migrations: neither
-                # is transient. Propagate instead of retrying and eventually
-                # starting without a logger.
+                # is transient. Nor is a ledger without its native accounting
+                # columns: serving would degrade to an unusable ledger.
+                # Propagate instead of retrying and eventually starting without
+                # a logger.
                 await db_logger.cleanup()
                 raise
             except Exception as exc:
@@ -1180,13 +1294,23 @@ async def initialize() -> AppServices:
                     )
                     db_logger = None
 
+    if db_logger is None:
+        await _bind_accounting_policy(None)
+
     # Administrator writes and the refresh loop use the logger's pool.
     if db_logger and db_logger.pool:
         app_config.attach(AppConfigStore(db_logger.pool))
     _start_live_config(db_logger.pool if db_logger else None)
 
-    # Models into router
-    embedding_adapters, model_infos = await _init_router_and_models(router)
+    # Models into router. Which providers hold Keys-tab keys is read first: a
+    # catalog route whose key setting an administrator cleared serves on them,
+    # and one that would get none is not registered at all.
+    embedding_adapters, model_infos = await _init_router_and_models(
+        router,
+        shared_db_key_providers=await _shared_db_key_providers(
+            db_logger.pool if db_logger else None
+        ),
+    )
 
     # Routing manager (optional)
     routing_manager = _apply_routing_manager(router)
@@ -1302,6 +1426,12 @@ async def initialize() -> AppServices:
         )
         await pg_operational.initialize()
         operational_store = CachedOperationalStore(pg_operational, InMemoryCache())
+        from serving.shared_spend import ledger as shared_ledger, mode as spend_mode
+
+        if spend_mode.is_shared():
+            # Fail closed at startup: every admission and cost reaches one
+            # ledger through this store, or the process does not start.
+            shared_ledger.ledger_for(operational_store)
         log_store = PostgresLogStore(
             db_logger.pool,
             store_full_prompts=settings.db_store_full_content,
@@ -1310,17 +1440,20 @@ async def initialize() -> AppServices:
         logger.info("Operational store initialized (Postgres + in-memory cache)")
         logger.info("Log store initialized (Postgres)")
 
+        from serving.storage.postgres_operational import reconcile_key_quota_copies
         from serving.storage.project_backfill import backfill_projects
 
         async def _run_project_backfill() -> None:
             try:
                 async with db_logger.pool.acquire() as conn:
                     accounts = await backfill_projects(conn)
+                    key_quotas = await reconcile_key_quota_copies(conn)
                 logger.info(
                     "project_backfill_complete",
                     extra={
                         "event": "project_backfill_complete",
                         "accounts": accounts,
+                        "key_quotas_reconciled": key_quotas,
                     },
                 )
             except Exception:
@@ -1435,6 +1568,7 @@ async def initialize() -> AppServices:
     # a failure here should not prevent the server from starting.
     restored_routewise_model_ids: set[str] = set()
     route_state_resolver: RouteStateResolver | None = None
+    provider_route_services: AppServices | None = None
     # Set when boot could not take deleted config routes out of the table, so
     # the route-state refresh loop does it once the states can be read.
     late_route_removals: Callable[[], Awaitable[None]] | None = None
@@ -1715,6 +1849,7 @@ async def initialize() -> AppServices:
                     model_router_registry,
                     router=router,
                     apply_removals=late_route_removals,
+                    services=provider_route_services,
                 )
             )
             _BACKGROUND_TASKS.add(route_state_refresh_task)
@@ -1817,7 +1952,11 @@ async def initialize() -> AppServices:
     source_models = configured_source_models(router, embedding_adapters)
     bind_pricing_snapshot_provider(None)
     if source_models:
-        pricing_sync = PricingSyncService(operational_store, source_models)
+        from serving.accounting import get_accounting_policy
+
+        pricing_sync = PricingSyncService(
+            operational_store, source_models, currency=get_accounting_policy().currency
+        )
         await pricing_sync.initialize()
         bind_pricing_snapshot_provider(pricing_sync.snapshot)
 
@@ -1985,6 +2124,12 @@ async def shutdown(services: AppServices) -> None:
     Args:
         services: The services container returned by :func:`initialize`.
     """
+    # Where a release handoff stood, for its record: a process sealed before
+    # its stop has nothing in flight (serving/servers/handoff.py).
+    from serving.servers import handoff
+
+    handoff.log_at_shutdown()
+
     # The batch worker first: its in-flight requests run through the whole
     # serving stack (router, pricing, stores), so it stops before any of that
     # is torn down.

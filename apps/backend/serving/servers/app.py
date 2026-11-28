@@ -9,7 +9,9 @@ from fastapi import FastAPI
 
 from ..config.settings import get_settings
 from ..utils.logging import attach_quiet_access_filter
-from . import bootstrap, restart
+from . import allocator, bootstrap, restart
+from .handoff import HandoffMiddleware
+from .idle_connection import install_idle_connection_timeout
 from .middleware.body_limit import RequestBodyLimitMiddleware
 from .middleware.cors import SettingsCORSMiddleware
 from .middleware.error import FallbackErrorMiddleware, install_error_handlers
@@ -17,7 +19,9 @@ from .middleware.exception_handler import install_exception_handlers
 from .middleware.proxy_trust import KubernetesProxyTrustMiddleware
 from .middleware.request_id import RequestIdMiddleware
 from .middleware.request_log import RequestLogMiddleware
+from .middleware.security_headers import NoSniffMiddleware
 from .middleware.timeout import TimeoutMiddleware
+from .middleware.trailing_slash import TrailingSlashRedirectMiddleware
 from .routers import (
     admin,
     agent_grants,
@@ -32,12 +36,16 @@ from .routers import (
     completions,
     embeddings,
     files,
+    handoff,
     health,
     identity,
     internal,
     internal_lookups,
+    key_authorization,
     models,
+    openinfra,
     playground,
+    playground_mcp,
     projects,
     public_stats,
     qdrant_proxy,
@@ -47,6 +55,8 @@ from .routers import (
     setup,
     site_config,
     site_updates,
+    sso_routes,
+    two_factor_routes,
     user_routes,
 )
 
@@ -60,6 +70,9 @@ async def lifespan(app: FastAPI):
     # Attach after uvicorn's own logging setup, which would otherwise wipe filters
     # added at import time. LOG_LEVEL=DEBUG disables suppression.
     attach_quiet_access_filter()
+    # Before the first request body: a large buffer is unmapped when freed
+    # instead of growing the heap for good (serving/servers/allocator.py).
+    allocator.pin_mmap_threshold()
 
     # Loads dotenv and the database-backed configuration, then refuses to start
     # without the authentication secrets, before it opens stores or starts tasks.
@@ -109,6 +122,10 @@ CORS_OPTIONS: dict[str, Any] = {
 
 def create_app() -> FastAPI:
     """Create and configure a FastAPI app instance with modular routers."""
+    # Before any connection is accepted. Uvicorn's keep-alive timer stops at
+    # the first byte of a request and does not resume until the response
+    # completes, so a client that goes quiet mid-request would hold the socket.
+    install_idle_connection_timeout()
     app = FastAPI(
         title="OpenRouter-Compatible API Server",
         description="Unified API server supporting VLLM, DeepSeek, Gemini models",
@@ -123,6 +140,11 @@ def create_app() -> FastAPI:
     # response it did not write, so streams are unaffected.
     app.add_middleware(RequestBodyLimitMiddleware)
 
+    # A trailing slash on /v1 and /anthropic gets the console's bare-path 308
+    # instead of Starlette's absolute 307: outside the body limit, as the
+    # console redirects before reading a body, and inside CORS.
+    app.add_middleware(TrailingSlashRedirectMiddleware)
+
     # CORS: use specific origins when credentials are enabled. The origins are
     # read per request (CORS_ALLOWED_ORIGINS is database-backed).
     app.add_middleware(SettingsCORSMiddleware, **CORS_OPTIONS)
@@ -134,6 +156,16 @@ def create_app() -> FastAPI:
     app.add_middleware(FallbackErrorMiddleware)
     app.add_middleware(RequestIdMiddleware)
 
+    # Counts every request for a release handoff, from before anything else
+    # runs for it to after its body has closed, and refuses requests once the
+    # process is sealed (serving/servers/handoff.py). Pure ASGI: it touches the
+    # response start only. Inside NoSniff, so its own refusal gets that header.
+    app.add_middleware(HandoffMiddleware)
+
+    # Outermost, so every response gets it, error answers included. It only
+    # adds a header to the response start; bodies, streams too, pass untouched.
+    app.add_middleware(NoSniffMiddleware)
+
     # Error handlers
     install_error_handlers(app)
 
@@ -142,6 +174,7 @@ def create_app() -> FastAPI:
 
     # Routers
     app.include_router(health.router)
+    app.include_router(handoff.router)
     app.include_router(models.router)
     app.include_router(completions.router)
     app.include_router(embeddings.router)
@@ -157,16 +190,21 @@ def create_app() -> FastAPI:
     app.include_router(site_config.router)
     app.include_router(site_updates.router)
     app.include_router(public_stats.router)
+    app.include_router(openinfra.router)
     app.include_router(compat.router)
     app.include_router(billing.router)
     app.include_router(admin.router)
     app.include_router(auth_routes.router)
+    app.include_router(sso_routes.router)
+    app.include_router(two_factor_routes.router)
     app.include_router(setup.router)
     app.include_router(user_routes.router)
     app.include_router(projects.router)
     app.include_router(internal.router)
     app.include_router(playground.router)
+    app.include_router(playground_mcp.router)
     app.include_router(identity.router)
+    app.include_router(key_authorization.router)
     app.include_router(agent_grants.router)
     app.include_router(internal_lookups.router)
     app.include_router(alert_history_ingest.router)

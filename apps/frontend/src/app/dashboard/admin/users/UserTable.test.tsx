@@ -1,21 +1,77 @@
 // @vitest-environment jsdom
 import { chooseOption } from '@/test-utils/select';
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import toast from 'react-hot-toast';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import { UserTable } from './UserTable';
 import type { UserRow } from './types';
 
+const cnyConfig = { ...buildTimeSiteConfig, accounting: { currency: 'CNY' as const } };
+
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
+
+/** The administrator's single sign-on confirmation; none unless a test sets one. */
+const adminSso = vi.hoisted(() => ({
+  current: null as null | {
+    provider: { id: string; name: string };
+    purpose: 'admin_action';
+    confirmed: boolean;
+    draft: string | null;
+    settle: (error?: unknown) => void;
+    returnTo: string;
+    userId: string;
+  },
+}));
+vi.mock('@/components/features/admin/confirm/adminSsoReauth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/features/admin/confirm/adminSsoReauth')>()),
+  useAdminSsoReauth: () => adminSso.current,
+  useSpendAdminSso:
+    () =>
+    async <T,>(write: () => Promise<T>): Promise<T> => {
+      try {
+        const result = await write();
+        adminSso.current?.settle();
+        return result;
+      } catch (error) {
+        adminSso.current?.settle(error);
+        throw error;
+      }
+    },
+}));
+
+/** Back from the provider, confirmed: the next guarded action needs no password. */
+function confirmedSso() {
+  const settle = vi.fn();
+  adminSso.current = {
+    provider: { id: 'okta', name: 'Okta' },
+    purpose: 'admin_action',
+    confirmed: true,
+    draft: null,
+    settle,
+    returnTo: '/dashboard/admin/users',
+    userId: 'u-admin',
+  };
+  return settle;
+}
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
+  // The projects panel loads on its own; these tests are about the rest.
+  getUserProjects: vi.fn(() => new Promise(() => {})),
   listModelVisibility: vi.fn(),
+  resetUserTwoFactor: vi.fn(),
   updateUser: vi.fn(),
 }));
 
-import { getUserDetail, listModelVisibility, updateUser as apiUpdateUser } from '@/lib/api/admin';
+import {
+  getUserDetail,
+  listModelVisibility,
+  resetUserTwoFactor,
+  updateUser as apiUpdateUser,
+} from '@/lib/api/admin';
 import type { UpdateUserData, UserDetail } from '@/lib/api/admin';
 
 const baseUser: UserRow = {
@@ -66,10 +122,13 @@ function tableProps(
       provider: null,
       activeWithinHours: null,
       anomaly: null,
+      tag: null,
+      role: null,
       view: null,
     },
     onSortChange: vi.fn(),
     onApprove: vi.fn(async () => undefined),
+    onApproveMany: vi.fn(async () => undefined),
     onReject: vi.fn(async () => undefined),
     onUpdate: vi.fn(async () => undefined),
     onSuspend: vi.fn(async () => undefined),
@@ -552,8 +611,10 @@ describe('UserTable admin note', () => {
       fireEvent.change(quotaInput, { target: { value } });
       fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
       await waitFor(() => {
+        // The native amount, sent with the currency the detail was read in.
         expect(onUpdate).toHaveBeenCalledWith('user-1', {
-          quota_daily_cost_usd: Number(value),
+          quota_daily_cost: Number(value),
+          currency: 'USD',
         });
       });
       // The refetched value shows once the save is done and its draft is gone.
@@ -658,6 +719,96 @@ describe('UserDetailPanel activity stats gating', () => {
     expect(getUserDetail).toHaveBeenLastCalledWith('user-1', { includeActivityStats: true });
     expect(screen.getAllByText('Avg turns')).toHaveLength(2); // header + computed tile
     expect(screen.getByText('50%')).toBeInTheDocument();
+  });
+});
+
+describe('UserDetailPanel two-factor authentication', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('has nothing to remove for an account without an authenticator app', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ two_factor_enabled: false }));
+
+    renderTable(baseUser);
+    await expand();
+
+    expect(screen.getByText('Two-factor').nextSibling).toHaveTextContent('off');
+    expect(screen.queryByRole('button', { name: 'Remove authenticator' })).not.toBeInTheDocument();
+  });
+
+  it('removes a lost device’s authenticator once the administrator confirms', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ two_factor_enabled: true }));
+    vi.mocked(resetUserTwoFactor).mockResolvedValue({ user_id: 'user-1', removed: true });
+
+    renderTable(baseUser);
+    await expand();
+    expect(screen.getByText('Two-factor').nextSibling).toHaveTextContent('on');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove authenticator' }));
+
+    expect(dialog()).toHaveTextContent('Remove the authenticator app of user@example.com?');
+    // Without an authenticator of their own, the administrator gives a password.
+    clickInDialog('Remove');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to remove the authenticator.',
+    );
+    expect(resetUserTwoFactor).not.toHaveBeenCalled();
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+      target: { value: 'Hunter2hunter2' },
+    });
+    clickInDialog('Remove');
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Remove authenticator' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(resetUserTwoFactor).toHaveBeenCalledExactlyOnceWith('user-1', 'Hunter2hunter2');
+  });
+});
+
+describe('removing an authenticator, confirmed through single sign-on', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ two_factor_enabled: true }));
+  });
+  afterEach(() => {
+    adminSso.current = null;
+    cleanup();
+  });
+
+  it('spends the confirmation once the gateway removes it', async () => {
+    const settle = confirmedSso();
+    vi.mocked(resetUserTwoFactor).mockResolvedValue({ user_id: 'user-1', removed: true });
+    renderTable(baseUser);
+    await expand();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove authenticator' }));
+    expect(within(dialog()).queryByLabelText('Your password')).not.toBeInTheDocument();
+    clickInDialog('Remove');
+
+    await waitFor(() => expect(resetUserTwoFactor).toHaveBeenCalledWith('user-1', undefined));
+    await waitFor(() => expect(settle).toHaveBeenCalledWith());
+  });
+
+  it('spends it when the gateway refuses, keeping the reason in the dialog', async () => {
+    const settle = confirmedSso();
+    const refusal = Object.assign(new Error('Confirm your identity first.'), { statusCode: 400 });
+    vi.mocked(resetUserTwoFactor).mockRejectedValue(refusal);
+    renderTable(baseUser);
+    await expand();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove authenticator' }));
+    clickInDialog('Remove');
+
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Confirm your identity first.',
+    );
+    expect(settle).toHaveBeenCalledWith(refusal);
   });
 });
 
@@ -782,7 +933,10 @@ describe('UserTable account settings: in place, written by Save', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     saveAccount();
     await waitFor(() =>
-      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', { quota_daily_cost_usd: 25 }),
+      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
+        quota_daily_cost: 25,
+        currency: 'USD',
+      }),
     );
   });
 
@@ -804,7 +958,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     });
     saveAccount();
     await waitFor(() =>
-      expect(onUpdate).toHaveBeenCalledWith('user-1', { quota_daily_cost_usd: 0 }),
+      expect(onUpdate).toHaveBeenCalledWith('user-1', { quota_daily_cost: 0, currency: 'USD' }),
     );
     expect(onUpdate).toHaveBeenCalledTimes(1);
   });
@@ -999,8 +1153,143 @@ describe('UserTable account settings: in place, written by Save', () => {
 
     saveAccount();
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(2));
-    expect(onUpdate).toHaveBeenLastCalledWith('user-1', { quota_daily_cost_usd: 250 });
+    expect(onUpdate).toHaveBeenLastCalledWith('user-1', {
+      quota_daily_cost: 250,
+      currency: 'USD',
+    });
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+});
+
+describe('UserTable account settings in a CNY runtime', () => {
+  // The native quota (700 CNY) is what an admin reads, edits, reviews and
+  // sends; `quota_daily_usd` (100) is the legacy USD figure and never shows.
+  const cnyDetail = (overrides: Partial<UserDetail> = {}) =>
+    detailFixture({
+      currency: 'CNY',
+      role: 'free',
+      quota_daily: 700,
+      quota_daily_usd: 100,
+      max_concurrent_requests: null,
+      ...overrides,
+    });
+
+  function renderCnyTable(onUpdate: (userId: string, patch: UpdateUserData) => Promise<void>) {
+    return render(
+      <SiteConfigProvider initialConfig={cnyConfig}>
+        <UserTable {...tableProps(baseUser, { onUpdate })} />
+      </SiteConfigProvider>,
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(getUserDetail).mockResolvedValue(cnyDetail());
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('shows the native quota, with its currency', async () => {
+    renderCnyTable(vi.fn(async () => undefined));
+    await expand();
+
+    // The panel edits in place, so the quota is the native amount and the
+    // legacy USD figure is never the field's value or label.
+    expect(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' })).toHaveValue(700);
+    expect(screen.queryByLabelText('Daily quota (USD)')).toBeNull();
+    expect(screen.getByText('¥700.00/d')).toBeInTheDocument();
+  });
+
+  it('sends the native quota in CNY, and Discard keeps the saved amount', async () => {
+    const onUpdate = vi.fn(async () => undefined);
+    renderCnyTable(onUpdate);
+    await expand();
+
+    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' });
+    expect(quota).toHaveValue(700);
+    fireEvent.change(quota, { target: { value: '800' } });
+    expect(screen.getByText('1 unsaved change')).toBeVisible();
+    expect(onUpdate).not.toHaveBeenCalled();
+
+    vi.mocked(getUserDetail).mockResolvedValueOnce(cnyDetail({ quota_daily: 800 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(onUpdate).toHaveBeenCalledWith('user-1', { quota_daily_cost: 800, currency: 'CNY' });
+    await waitFor(() =>
+      expect(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' })).toHaveValue(800),
+    );
+  });
+
+  it('Discard keeps the saved native quota and writes nothing', async () => {
+    const onUpdate = vi.fn(async () => undefined);
+    renderCnyTable(onUpdate);
+    await expand();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' }), {
+      target: { value: '900' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to account settings' }));
+    expect(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' })).toHaveValue(700);
+    expect(onUpdate).not.toHaveBeenCalled();
+  });
+
+  it('shows the saved native quota when the refetch after a save fails', async () => {
+    const onUpdate = vi.fn(async () => undefined);
+    renderCnyTable(onUpdate);
+    await expand();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' }), {
+      target: { value: '850' },
+    });
+    vi.mocked(getUserDetail).mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
+
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith('user-1', {
+        quota_daily_cost: 850,
+        currency: 'CNY',
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' })).toHaveValue(850),
+    );
+  });
+
+  it('assumes no USD default for an unset CNY quota and asks for a CNY amount', async () => {
+    // Lowering the role saves on the click; raising one asks for the password.
+    vi.mocked(getUserDetail).mockResolvedValue(
+      cnyDetail({ quota_daily: null, quota_daily_usd: null, role: 'internal' }),
+    );
+    const onUpdate = vi.fn(async () => undefined);
+    renderCnyTable(onUpdate);
+    await expand();
+
+    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' });
+    // An unset CNY quota is empty, not the gateway's 100 USD default.
+    expect(quota).toHaveValue(null);
+    expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
+
+    // Typing and emptying it again is still no change: nothing is sent.
+    fireEvent.change(quota, { target: { value: '5' } });
+    // A number typed in is a native CNY draft, offered for saving like any other.
+    expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeEnabled();
+    fireEvent.change(quota, { target: { value: '' } });
+    expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
+
+    chooseOption('Role', 'pro');
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro' }));
+  });
+
+  it('explains an emptied quota in CNY', async () => {
+    renderCnyTable(vi.fn(async () => undefined));
+    await expand();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' }), {
+      target: { value: '' },
+    });
+    expect(screen.getByText('Enter a daily quota in CNY. Use 0 to allow no spend.')).toBeVisible();
   });
 });
 
@@ -1083,6 +1372,161 @@ describe('UserTable suspension message', () => {
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(2));
     expect(onUpdate).toHaveBeenLastCalledWith('user-1', { suspension_message: 'Contact support' });
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+});
+
+describe('UserTable opening the account a link names', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('opens the account once the list shows it', async () => {
+    const onOpenedFromLink = vi.fn();
+    // Still loading: nothing to open yet.
+    const { rerender } = renderTable(baseUser, {
+      users: [],
+      openUserId: 'user-1',
+      onOpenedFromLink,
+    });
+    expect(getUserDetail).not.toHaveBeenCalled();
+    expect(onOpenedFromLink).not.toHaveBeenCalled();
+
+    rerender(<UserTable {...tableProps(baseUser, { openUserId: 'user-1', onOpenedFromLink })} />);
+
+    expect(await screen.findByRole('textbox', { name: 'Admin note' })).toBeInTheDocument();
+    expect(getUserDetail).toHaveBeenCalledWith('user-1');
+    expect(onOpenedFromLink).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the account closed after the admin closes it, when the list is fetched again', async () => {
+    const { rerender } = renderTable(baseUser, { openUserId: 'user-1' });
+    await screen.findByRole('textbox', { name: 'Admin note' });
+
+    fireEvent.click(screen.getByText('user@example.com'));
+    expect(screen.queryByRole('textbox', { name: 'Admin note' })).toBeNull();
+
+    // A refetch hands the table a new list holding the same account.
+    rerender(<UserTable {...tableProps({ ...baseUser }, { openUserId: 'user-1' })} />);
+
+    expect(screen.queryByRole('textbox', { name: 'Admin note' })).toBeNull();
+    expect(getUserDetail).toHaveBeenCalledTimes(1);
+  });
+
+  const other: UserRow = {
+    ...baseUser,
+    id: 'user-2',
+    email: 'other@example.com',
+    user_name: 'Other',
+  };
+
+  it('keeps a late answer for the linked account out of the row the admin opened instead', async () => {
+    let answerLinked!: (detail: UserDetail) => void;
+    vi.mocked(getUserDetail).mockImplementation((userId: string) =>
+      userId === 'user-1'
+        ? new Promise<UserDetail>((resolve) => {
+            answerLinked = resolve;
+          })
+        : Promise.resolve(
+            detailFixture({ id: 'user-2', email: 'other@example.com', admin_note: 'Other note' }),
+          ),
+    );
+    renderTable(baseUser, { users: [baseUser, other], openUserId: 'user-1' });
+    await waitFor(() => expect(getUserDetail).toHaveBeenCalledWith('user-1'));
+
+    // The admin opens another account before the linked one has loaded.
+    fireEvent.click(screen.getByText('other@example.com'));
+    expect(await screen.findByRole('textbox', { name: 'Admin note' })).toHaveValue('Other note');
+
+    await act(async () => answerLinked(detailFixture({ admin_note: 'Linked note' })));
+
+    expect(screen.getByRole('textbox', { name: 'Admin note' })).toHaveValue('Other note');
+  });
+
+  it('keeps the row the admin opened instead when the linked account fails late', async () => {
+    let failLinked!: (error: Error) => void;
+    vi.mocked(getUserDetail).mockImplementation((userId: string) =>
+      userId === 'user-1'
+        ? new Promise<UserDetail>((_, reject) => {
+            failLinked = reject;
+          })
+        : Promise.resolve(detailFixture({ id: 'user-2', email: 'other@example.com' })),
+    );
+    renderTable(baseUser, { users: [baseUser, other], openUserId: 'user-1' });
+    await waitFor(() => expect(getUserDetail).toHaveBeenCalledWith('user-1'));
+
+    fireEvent.click(screen.getByText('other@example.com'));
+    await screen.findByRole('textbox', { name: 'Admin note' });
+
+    await act(async () => failLinked(new Error('Not found')));
+
+    expect(screen.getByRole('textbox', { name: 'Admin note' })).toBeInTheDocument();
+    // Its failure no longer concerns anything on screen.
+    expect(toast.error).not.toHaveBeenCalledWith(
+      expect.stringContaining('Could not open this user'),
+    );
+  });
+
+  it('says when the account a link names cannot be loaded', async () => {
+    vi.mocked(getUserDetail).mockRejectedValue(new Error('Request failed (500)'));
+    renderTable(baseUser, { openUserId: 'user-1' });
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Could not open this user: Request failed (500)'),
+    );
+    expect(screen.getByText('user@example.com').closest('tr')).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+  });
+
+  it('says when a clicked account cannot be loaded', async () => {
+    vi.mocked(getUserDetail).mockRejectedValue(new Error('Request failed (500)'));
+    renderTable(baseUser);
+
+    fireEvent.click(screen.getByText('user@example.com'));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith('Could not open this user: Request failed (500)'),
+    );
+    expect(screen.getByText('user@example.com').closest('tr')).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+  });
+
+  it('waits for a write in flight before opening the account a link names', async () => {
+    let finish!: () => void;
+    const onApprove = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const pending: UserRow = { ...other, status: 'pending_approval' };
+    const props = { users: [pending, baseUser], onApprove };
+    const { rerender } = renderTable(baseUser, props);
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+
+    // A link names an account while the approval is still running.
+    rerender(<UserTable {...tableProps(baseUser, { ...props, openUserId: 'user-1' })} />);
+    expect(getUserDetail).not.toHaveBeenCalled();
+
+    finish();
+    expect(await screen.findByRole('textbox', { name: 'Admin note' })).toBeInTheDocument();
+    expect(getUserDetail).toHaveBeenCalledWith('user-1');
+  });
+
+  it('opens no account when no link names one', () => {
+    renderTable(baseUser);
+
+    expect(getUserDetail).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox', { name: 'Admin note' })).toBeNull();
   });
 });
 
@@ -1411,5 +1855,146 @@ describe('UserTable independent account drafts', () => {
     await waitFor(() =>
       expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', { max_concurrent_requests: 4 }),
     );
+  });
+});
+
+describe('UserTable batch approval', () => {
+  const pending = (id: string, email: string): UserRow => ({
+    ...baseUser,
+    id,
+    email,
+    status: 'pending_approval',
+  });
+  const userA = pending('user-a', 'a@example.com');
+  const userB = pending('user-b', 'b@example.com');
+  const activeC: UserRow = { ...baseUser, id: 'user-c', email: 'c@example.com' };
+  const SELECT_ALL = 'Select all pending users on this page';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('offers a checkbox on pending rows only, and none on a page without them', () => {
+    const { unmount } = renderTable(userA, { users: [userA, activeC, userB] });
+
+    expect(screen.getByRole('checkbox', { name: 'Select a@example.com' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Select b@example.com' })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'Select c@example.com' })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: SELECT_ALL })).toBeInTheDocument();
+    unmount();
+
+    renderTable(activeC, { users: [activeC] });
+    expect(screen.queryByRole('checkbox')).toBeNull();
+  });
+
+  it('selects rows without opening them, and selects or clears the whole page', () => {
+    renderTable(userA, { users: [userA, userB] });
+    const all = screen.getByRole('checkbox', { name: SELECT_ALL }) as HTMLInputElement;
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select a@example.com' }));
+    expect(screen.getByText('1 pending user selected')).toBeInTheDocument();
+    expect(getUserDetail).not.toHaveBeenCalled();
+    expect(all.checked).toBe(false);
+    expect(all.indeterminate).toBe(true);
+
+    fireEvent.click(all);
+    expect(screen.getByText('2 pending users selected')).toBeInTheDocument();
+    expect(all.checked).toBe(true);
+    expect(all.indeterminate).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }));
+    expect(screen.queryByRole('button', { name: 'Approve selected' })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Select a@example.com' })).not.toBeChecked();
+  });
+
+  it('names the users it will approve, approves them in one call, then clears the selection', async () => {
+    const onApproveMany = vi.fn(async () => undefined);
+    renderTable(userA, { users: [userA, activeC, userB], onApproveMany });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: SELECT_ALL }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+
+    const confirm = screen.getByRole('dialog', { name: 'Approve 2 users?' });
+    const listed = within(within(confirm).getByRole('list', { name: 'Users to approve' }))
+      .getAllByRole('listitem')
+      .map((item) => item.textContent);
+    expect(listed).toEqual(['a@example.com', 'b@example.com']);
+    expect(onApproveMany).not.toHaveBeenCalled();
+
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Approve 2' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onApproveMany).toHaveBeenCalledExactlyOnceWith(['user-a', 'user-b']);
+    expect(screen.queryByRole('button', { name: 'Approve selected' })).toBeNull();
+  });
+
+  it('keeps a failed approval in its confirmation, with the selection intact', async () => {
+    const onApproveMany = vi.fn(async () => {
+      throw new Error('Database not configured');
+    });
+    renderTable(userA, { users: [userA, userB], onApproveMany });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select b@example.com' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+    const confirm = screen.getByRole('dialog', { name: 'Approve b@example.com?' });
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Approve' }));
+
+    expect(await within(confirm).findByRole('alert')).toHaveTextContent('Database not configured');
+    expect(onApproveMany).toHaveBeenCalledExactlyOnceWith(['user-b']);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByText('1 pending user selected')).toBeInTheDocument();
+  });
+
+  it('drops a row from the selection once it is no longer pending', () => {
+    const props = tableProps(userA, { users: [userA, userB] });
+    const { rerender } = render(<UserTable {...props} />);
+    fireEvent.click(screen.getByRole('checkbox', { name: SELECT_ALL }));
+    expect(screen.getByText('2 pending users selected')).toBeInTheDocument();
+
+    // A refetch shows user-a approved, here or by another admin.
+    rerender(<UserTable {...props} users={[{ ...userA, status: 'active' }, userB]} />);
+
+    expect(screen.getByText('1 pending user selected')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'Select a@example.com' })).toBeNull();
+  });
+
+  it('approves only the rows still pending when the list changed under the dialog', async () => {
+    const onApproveMany = vi.fn(async () => undefined);
+    const props = tableProps(userA, { users: [userA, userB], onApproveMany });
+    const { rerender } = render(<UserTable {...props} />);
+    fireEvent.click(screen.getByRole('checkbox', { name: SELECT_ALL }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+
+    rerender(<UserTable {...props} users={[{ ...userA, status: 'active' }, userB]} />);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' }));
+
+    await waitFor(() => expect(onApproveMany).toHaveBeenCalledExactlyOnceWith(['user-b']));
+  });
+
+  it('holds the selection controls while the approval runs', async () => {
+    let finish: () => void = () => undefined;
+    const onApproveMany = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderTable(userA, { users: [userA, userB], onApproveMany });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select a@example.com' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: 'Select b@example.com' })).toBeDisabled(),
+    );
+    expect(screen.getByRole('checkbox', { name: SELECT_ALL })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Approve selected' })).toBeDisabled();
+
+    finish();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByRole('checkbox', { name: 'Select b@example.com' })).toBeEnabled();
   });
 });

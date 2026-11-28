@@ -3,10 +3,11 @@
 import math
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import (
     BaseModel,
+    EmailStr,
     Field,
     SecretStr,
     StrictBool,
@@ -16,12 +17,26 @@ from pydantic import (
     model_validator,
 )
 
+from serving.accounting import get_accounting_policy
+from serving.accounting_api import (
+    Currency,
+    MoneyInput,
+    MoneyResponse,
+    NativeOnlyFields,
+    accounting_currency,
+    native_amount,
+)
 from serving.adapters.reasoning_effort import stored_effort_map, validate_effort_map
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
+from serving.schemas_auth import SsoIdentity, normalize_login_name
+from serving.user_tags import (
+    MAX_WINDOW_HOURS as USER_TAG_MAX_WINDOW_HOURS,
+    TAG_NAME_PATTERN as USER_TAG_NAME_PATTERN,
+)
 
 
-class CreateAPIKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
+class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
     """Request payload for creating a new API key."""
 
     user_id: str = Field(..., min_length=1, max_length=255, description="Unique user identifier")
@@ -59,8 +74,68 @@ class CreateAPIKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
             raise ValueError("user_id must contain only alphanumeric, dash, underscore, or dot")
         return v
 
+    quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
+    quota_monthly_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
 
-class CreateAPIKeyResponse(BaseModel):  # type: ignore[no-any-unimported]
+
+class CreateServiceAccountRequest(MoneyInput):  # type: ignore[no-any-unimported]
+    """Request payload for creating a service account (admin only).
+
+    A service account is a user row with no email and an unknowable
+    password, used only through the API key this creation issues.
+    """
+
+    name: str = Field(
+        ..., min_length=1, max_length=255, description="Display name, e.g. 'Nightly eval bot'"
+    )
+    login_name: str | None = Field(
+        None,
+        max_length=64,
+        description="Unique login name (3-32 letters, digits, '.', '_' or '-', starting "
+        "with a letter or digit; stored lowercased); derived from the name when omitted",
+    )
+    role: Literal["free", "pro", "internal"] = Field(
+        "free", description="Account role; service accounts never hold the admin role"
+    )
+    quota_daily_cost_usd: Decimal = Field(
+        Decimal("1000.00"), ge=0, description="Daily cost quota in USD"
+    )
+    quota_monthly_cost_usd: Decimal | None = Field(
+        None, ge=0, description="Monthly cost quota in USD (optional)"
+    )
+    expires_at: datetime | None = Field(None, description="API key expiration timestamp (optional)")
+    notes: str | None = Field(None, description="Admin notes stored on the issued key")
+    password: str | None = Field(
+        None,
+        description="The signed-in administrator's password: creating an account "
+        "with a live credential always needs it (403 for the admin token)",
+    )
+
+    @field_validator("login_name")
+    @classmethod
+    def _check_login_name(cls, value: str | None) -> str | None:
+        """The same rule as every other login name; blank means "derive it"."""
+        if value is None or not value.strip():
+            return None
+        return normalize_login_name(value)
+
+
+class CreateServiceAccountResponse(MoneyResponse):  # type: ignore[no-any-unimported]
+    """Response payload for successful service-account creation."""
+
+    user_id: str
+    login_name: str
+    name: str
+    role: str
+    api_key: str = Field(..., description="Plaintext API key (shown only once)")
+    key_prefix: str = Field(..., description="First 12 characters for identification")
+    warning: str = Field(
+        default="⚠️ Save this API key now. It cannot be retrieved later.",
+        description="Security warning",
+    )
+
+
+class CreateAPIKeyResponse(MoneyResponse):  # type: ignore[no-any-unimported]
     """Response payload for successful API key creation."""
 
     api_key: str = Field(..., description="Plaintext API key (shown only once)")
@@ -77,8 +152,11 @@ class CreateAPIKeyResponse(BaseModel):  # type: ignore[no-any-unimported]
         description="Security warning",
     )
 
+    quota_daily_cost: Decimal | None = None
+    quota_monthly_cost: Decimal | None = None
 
-class APIKeyListItem(BaseModel):  # type: ignore[no-any-unimported]
+
+class APIKeyListItem(MoneyResponse):  # type: ignore[no-any-unimported]
     """Single API key item in list view."""
 
     user_id: str
@@ -96,6 +174,11 @@ class APIKeyListItem(BaseModel):  # type: ignore[no-any-unimported]
     project_id: str | None = None
     project_name: str | None = None
 
+    quota_daily_cost: Decimal | None = None
+    quota_monthly_cost: Decimal | None = None
+    usage_today: Decimal | None = None
+    usage_month: Decimal | None = None
+
 
 class ListAPIKeysResponse(BaseModel):  # type: ignore[no-any-unimported]
     """Response payload for listing API keys."""
@@ -104,7 +187,7 @@ class ListAPIKeysResponse(BaseModel):  # type: ignore[no-any-unimported]
     keys: list[APIKeyListItem]
 
 
-class APIKeyDetailUsage(BaseModel):  # type: ignore[no-any-unimported]
+class APIKeyDetailUsage(MoneyResponse):  # type: ignore[no-any-unimported]
     """Detailed usage statistics for a user."""
 
     today: dict[str, Any] = Field(
@@ -119,7 +202,7 @@ class APIKeyDetailUsage(BaseModel):  # type: ignore[no-any-unimported]
     last_request_at: datetime | None = Field(None, description="Timestamp of last request")
 
 
-class APIKeyDetailResponse(BaseModel):  # type: ignore[no-any-unimported]
+class APIKeyDetailResponse(MoneyResponse):  # type: ignore[no-any-unimported]
     """Response payload for detailed API key view."""
 
     user_id: str
@@ -135,8 +218,11 @@ class APIKeyDetailResponse(BaseModel):  # type: ignore[no-any-unimported]
     metadata: dict[str, Any] | None
     usage: APIKeyDetailUsage
 
+    quota_daily_cost: Decimal | None = None
+    quota_monthly_cost: Decimal | None = None
 
-class UpdateAPIKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
+
+class UpdateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
     """Request payload for updating an API key."""
 
     user_name: str | None = Field(None, max_length=255)
@@ -147,8 +233,11 @@ class UpdateAPIKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
     notes: str | None = None
     metadata: dict[str, Any] | None = None
 
+    quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
+    quota_monthly_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
 
-class UpdateAPIKeyResponse(BaseModel):  # type: ignore[no-any-unimported]
+
+class UpdateAPIKeyResponse(MoneyResponse):  # type: ignore[no-any-unimported]
     """Response payload for successful update."""
 
     user_id: str
@@ -169,7 +258,7 @@ class RevokeAPIKeyResponse(BaseModel):  # type: ignore[no-any-unimported]
 # ========================================
 
 
-class UserListItem(BaseModel):
+class UserListItem(MoneyResponse):
     """Single user item in admin user list.
 
     Includes API key status and usage data via LEFT JOIN. ``email`` is None
@@ -190,6 +279,8 @@ class UserListItem(BaseModel):
     reviewed_by: str | None = None
     # Free-text use case submitted at signup; helps admins review pending users.
     signup_reason: str | None = None
+    # Admin-created API-key-only account (no email, no browser sign-in).
+    is_service_account: bool = False
     # Free-text admin-only annotation about the user (any status).
     admin_note: str | None = None
     created_at: datetime
@@ -204,6 +295,12 @@ class UserListItem(BaseModel):
     # All-time request count and token total (back the requests/tokens sorts).
     usage_alltime_requests: int | None = 0
     usage_alltime_tokens: int | None = 0
+    # The user tags that apply to the account (serving.user_tags), by name.
+    tags: list[str] = Field(default_factory=list)
+
+    usage_today: Decimal | None = None
+    usage_month: Decimal | None = None
+    usage_alltime: Decimal | None = None
 
 
 class StatusCounts(BaseModel):
@@ -217,12 +314,24 @@ class StatusCounts(BaseModel):
     deleted: int = 0
 
 
+class RoleCounts(BaseModel):
+    """How many accounts are in each tier (always unfiltered)."""
+
+    free: int = 0
+    pro: int = 0
+    internal: int = 0
+    admin: int = 0
+
+
 class ListUsersResponse(BaseModel):
     """Response payload for listing users."""
 
     total: int
     users: list[UserListItem]
     status_counts: StatusCounts = Field(default_factory=StatusCounts)
+    role_counts: RoleCounts = Field(default_factory=RoleCounts)
+    # Not a tier: each service account also holds one of the tiers above.
+    service_account_count: int = 0
 
 
 # ========================================
@@ -230,12 +339,14 @@ class ListUsersResponse(BaseModel):
 # ========================================
 
 
-class UserCostHistoryPoint(BaseModel):
+class UserCostHistoryPoint(MoneyResponse):
     """One day of per-user cost data."""
 
     day: str  # "YYYY-MM-DD" UTC
     cost_usd: Decimal = Field(default=Decimal("0"))
     requests: int = 0
+
+    cost: Decimal | None = None
 
 
 class UserCostHistoryResponse(BaseModel):
@@ -346,7 +457,94 @@ class BulkUserAutomationScoresResponse(BaseModel):
     scores: dict[str, UserAutomationScore]  # keyed by user_id
 
 
-class SummaryUserItem(BaseModel):
+class DuplicateAccountEvidence(BaseModel):
+    """One kind of evidence that two accounts may belong to one person.
+
+    ``kind`` is one of :data:`serving.analytics.duplicate_accounts.SIGNAL_WEIGHTS`,
+    counted once per pair at ``weight``. ``addresses`` are the IPv4 addresses
+    or IPv6 /64s it was seen on, for the kinds drawn on an address (empty for
+    the others); ``detail`` says what it shows, in one sentence.
+    """
+
+    kind: str
+    weight: int
+    addresses: list[str] = Field(default_factory=list)
+    detail: str
+
+
+class DuplicateAccountLink(BaseModel):
+    """The evidence between one pair of accounts, and its total weight."""
+
+    user_ids: list[str]
+    weight: int
+    evidence: list[DuplicateAccountEvidence]
+
+
+class DuplicateAccountMember(BaseModel):
+    """An account in a duplicate-account group, with its requests in the window."""
+
+    user_id: str
+    email: str | None = None
+    login_name: str | None = None
+    phone: str | None = None
+    user_name: str | None = None
+    role: str = "free"
+    status: str = "active"
+    created_at: datetime | None = None
+    requests: int = 0
+
+
+class DuplicateAccountGroup(BaseModel):
+    """Accounts that may belong to one person, with every link between them.
+
+    ``score`` is the sum of the weights of every linked pair in the group,
+    including pairs too weak to have merged on their own; ``signals`` the kinds
+    of evidence found, strongest first; ``address_only`` whether all of it is
+    shared addresses, with no timing, identity or behaviour (as often a
+    household or an office as one person);
+    ``members`` oldest account first, and ``links`` heaviest first.
+    """
+
+    score: int
+    user_ids: list[str]
+    signals: list[str]
+    address_only: bool = False
+    members: list[DuplicateAccountMember]
+    links: list[DuplicateAccountLink]
+
+
+class OversizedAccountComponent(BaseModel):
+    """Accounts linked into a component too large to be one person's.
+
+    Shared infrastructure that slipped the per-address limits; listed so the
+    limit is visible rather than silent.
+    """
+
+    user_ids: list[str]
+
+
+class DuplicateAccountScanResponse(BaseModel):
+    """The result of a duplicate-account scan over the last ``days`` days.
+
+    ``accounts_scanned`` counts the accounts active in the window (operator,
+    internal and service accounts aside). ``shared_addresses`` and
+    ``shared_browsers`` count the addresses and browsers set aside as shared by
+    too many accounts. ``total_groups`` is how many groups scored at least the
+    requested minimum; ``groups`` lists the first ``limit`` of them, highest
+    score first.
+    """
+
+    days: int
+    since: datetime
+    accounts_scanned: int
+    shared_addresses: int
+    shared_browsers: int
+    total_groups: int
+    groups: list[DuplicateAccountGroup]
+    oversized: list[OversizedAccountComponent]
+
+
+class SummaryUserItem(MoneyResponse):
     """User entry inside a summary card (sub-set of UserListItem)."""
 
     id: str
@@ -359,6 +557,10 @@ class SummaryUserItem(BaseModel):
     avg_prior_7d_usd: Decimal = Field(default=Decimal("0"))
     quota_daily_usd: float | None = None
     multiplier: float | None = None  # today / avg, anomaly card only
+
+    today_cost: Decimal | None = None
+    avg_prior_7d: Decimal | None = None
+    quota_daily: float | None = None
 
 
 class SummaryCard(BaseModel):
@@ -393,6 +595,56 @@ class ApproveUserResponse(BaseModel):
     message: str
 
 
+#: Most users one batch approval takes: the Users tab's largest page.
+BATCH_APPROVE_MAX_USERS = 500
+
+
+class BatchApproveUsersRequest(BaseModel):
+    """Request payload for approving several pending registrations at once."""
+
+    user_ids: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=BATCH_APPROVE_MAX_USERS,
+        description="Users to approve, in the order to report them; duplicates are ignored",
+    )
+    note: str | None = Field(None, max_length=500, description="Optional approval note")
+
+    @field_validator("user_ids")
+    @classmethod
+    def _distinct_and_not_blank(cls, user_ids: list[str]) -> list[str]:
+        cleaned = [user_id.strip() for user_id in user_ids]
+        if not all(cleaned):
+            raise ValueError("user_ids must not contain blank IDs")
+        return list(dict.fromkeys(cleaned))
+
+
+class BatchApprovedUser(BaseModel):
+    """One account a batch approval activated."""
+
+    user_id: str
+    email: str | None
+    phone: str | None = None
+
+
+class BatchApproveSkippedUser(BaseModel):
+    """One requested account a batch approval left unchanged, and why."""
+
+    user_id: str
+    reason: Literal["not_found", "not_pending"]
+    status: str | None = Field(
+        None, description="The account's status now; null when there is no such account"
+    )
+
+
+class BatchApproveUsersResponse(BaseModel):
+    """What a batch approval did with each requested user, in request order."""
+
+    approved: list[BatchApprovedUser]
+    skipped: list[BatchApproveSkippedUser]
+    message: str
+
+
 class RejectUserRequest(BaseModel):
     """Request payload for rejecting a user registration."""
 
@@ -411,7 +663,30 @@ class RejectUserResponse(BaseModel):
     message: str
 
 
-class UserDetailResponse(BaseModel):
+class UserTagMembership(BaseModel):
+    """One of an account's user-tag memberships, for its detail view."""
+
+    tag: str
+    source: Literal["manual", "auto", "dismissed"]
+    assigned_at: datetime
+    assigned_by: str | None = None
+    system: bool = False
+
+
+class UserTagLimits(BaseModel):
+    """The limits the account's applied user tags hold it to, combined (strictest wins).
+
+    Amounts are in ``currency``; null where no tag sets the limit.
+    """
+
+    quota_daily_cost: Decimal | None = None
+    quota_monthly_cost: Decimal | None = None
+    max_concurrent_requests: int | None = None
+    allowed_models: list[str] | None = None
+    currency: str = "USD"
+
+
+class UserDetailResponse(MoneyResponse):
     """Detailed user info including usage analytics.
 
     ``email`` is None for the account created by first-run setup, which has a
@@ -429,6 +704,9 @@ class UserDetailResponse(BaseModel):
     phone_verified: bool = False
     created_at: datetime
     last_login_at: datetime | None = None
+    two_factor_enabled: bool = Field(
+        False, description="The account has an authenticator app (see /auth/two-factor)"
+    )
     # Key info
     has_key: bool = False
     key_prefix: str | None = None
@@ -447,6 +725,12 @@ class UserDetailResponse(BaseModel):
     admin_note: str | None = None
     # Admin-authored message shown to the user on login while suspended.
     suspension_message: str | None = None
+    # The single sign-on identities linked to the account.
+    sso_identities: list[SsoIdentity] = Field(default_factory=list)
+    # The account's user-tag memberships (dismissed ones included) and the
+    # limits the applied ones set.
+    tag_memberships: list[UserTagMembership] = Field(default_factory=list)
+    tag_limits: UserTagLimits = Field(default_factory=UserTagLimits)
     # Mean conversation depth across this user's chat requests (all-time).
     # ``avg_turns`` is the average message count, ``avg_user_turns`` the average
     # user-message count; both None when the user has no chat-style requests.
@@ -461,8 +745,31 @@ class UserDetailResponse(BaseModel):
     # ``avg_turns`` above).
     ask_question_fraction: float | None = None
 
+    quota_daily: float | None = None
+    quota_monthly: float | None = None
+    usage_today: float | None = None
+    usage_month: float | None = None
 
-class UpdateUserRequest(BaseModel):
+
+class ResetUserTwoFactorRequest(BaseModel):
+    """Remove another account's authenticator."""
+
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when their own account has "
+        "no authenticator to confirm with",
+    )
+
+
+class ResetUserTwoFactorResponse(BaseModel):
+    """What removing the authenticator did."""
+
+    user_id: str
+    removed: bool = Field(description="False when the account had none")
+
+
+class UpdateUserRequest(MoneyInput):
     """Request payload for updating user/key settings."""
 
     role: str | None = Field(
@@ -485,8 +792,11 @@ class UpdateUserRequest(BaseModel):
         description="The signed-in administrator's password: needed to raise the role",
     )
 
+    quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
+    quota_monthly_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
 
-class UpdateUserResponse(BaseModel):
+
+class UpdateUserResponse(MoneyResponse):
     """Response payload for successful user update."""
 
     user_id: str
@@ -529,6 +839,12 @@ class ListAuditLogResponse(BaseModel):
 
     total: int
     entries: list[AuditLogEntry]
+
+
+class ListAuditActionsResponse(BaseModel):
+    """Every distinct action recorded in the audit log, sorted."""
+
+    actions: list[str]
 
 
 # ========================================
@@ -877,7 +1193,7 @@ class AdminRequestPerfTrendResponse(BaseModel):
     truncated: bool = False
 
 
-class AdminRecentRequestItem(BaseModel):
+class AdminRecentRequestItem(MoneyResponse):
     """A single API request log entry (admin view, includes user identity)."""
 
     request_id: str
@@ -953,6 +1269,8 @@ class AdminRecentRequestItem(BaseModel):
     # The batch whose worker ran this request (``api_logs.batch_job_id``); None
     # for every request a caller made directly.
     batch_job_id: str | None = None
+
+    cost: float | None = None
 
 
 class AdminRecentRequestsResponse(BaseModel):
@@ -1293,8 +1611,21 @@ class SetProviderDisabledResponse(BaseModel):
     )
 
 
-class RuntimeSettingItem(BaseModel):
-    """A single runtime setting with current value and metadata."""
+class RuntimeSettingItem(NativeOnlyFields):
+    """A single runtime setting with current value and metadata.
+
+    A role's daily quota (``user_daily_quota_*``) is stored in USD; on a
+    non-USD ledger it is also shown in the ledger currency (``amount`` and its
+    bounds, with ``currency``).
+    """
+
+    native_fields: ClassVar[tuple[str, ...]] = (
+        "currency",
+        "amount",
+        "default_amount",
+        "min_amount",
+        "max_amount",
+    )
 
     key: str
     value: Any
@@ -1303,6 +1634,31 @@ class RuntimeSettingItem(BaseModel):
     description: str
     min: float | None = None
     max: float | None = None
+    #: Changing it needs the signed-in administrator's confirmation: a recent
+    #: authenticator code, the account's password, or a fresh single sign-on.
+    security_relevant: bool = False
+
+    currency: Currency | None = None
+    amount: float | None = None
+    default_amount: float | None = None
+    min_amount: float | None = None
+    max_amount: float | None = None
+
+    @model_validator(mode="after")
+    def native_quota_setting(self) -> "RuntimeSettingItem":
+        """Expose role quotas and bounds in the deployment accounting unit."""
+        if self.key.startswith("user_daily_quota_") and get_accounting_policy().native:
+            self.currency = accounting_currency()
+            for source, target in (
+                ("value", "amount"),
+                ("default_value", "default_amount"),
+                ("min", "min_amount"),
+                ("max", "max_amount"),
+            ):
+                converted = native_amount(getattr(self, source))
+                setattr(self, target, None if converted is None else float(converted))
+            self.description = self.description.replace("USD", self.currency)
+        return self
 
 
 class ListSettingsResponse(BaseModel):
@@ -1315,6 +1671,28 @@ class UpdateSettingRequest(BaseModel):
     """Request payload for updating a runtime setting."""
 
     value: Any
+    currency: Currency | None = None
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password: needed to change a "
+        "security-relevant setting (security_relevant on its item) when the account has "
+        "no authenticator app",
+    )
+
+
+class UpdateSettingsRequest(BaseModel):
+    """Several runtime settings written together, confirmed once."""
+
+    values: dict[str, Any] = Field(min_length=1, max_length=64)
+    #: The accounting unit role quotas among *values* are given in.
+    currency: Currency | None = None
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password: needed when values change a "
+        "security-relevant setting and the account has no authenticator app",
+    )
 
 
 class TestAlertRequest(BaseModel):
@@ -1334,6 +1712,25 @@ class TestAlertResponse(BaseModel):
     channel: Literal["slack", "wecom"]
     sent: Literal[True] = True
     test_id: str
+
+
+class TestEmailRequest(BaseModel):
+    """Send a fixed test message through the saved email settings."""
+
+    to: EmailStr | None = Field(
+        None,
+        description="Where to send the test. Omit it to send the test to your own account's address.",
+    )
+
+
+class TestEmailResponse(BaseModel):
+    """The selected transport accepted the test message."""
+
+    sent: Literal[True] = True
+    #: The address the test went to.
+    to: str
+    #: The transport that carried it: ``smtp``, ``cloudflare`` or an extension's name.
+    provider: str
 
 
 class SnoozeAlertsRequest(BaseModel):
@@ -1945,7 +2342,7 @@ class RuntimeModelCapabilities(BaseModel):
         return self
 
 
-class CreateProviderRouteRequest(BaseModel):
+class CreateProviderRouteRequest(MoneyInput):
     """Request payload for adding one runtime provider route candidate."""
 
     route_type: Literal["quota", "concurrency", "on_demand"]
@@ -1971,6 +2368,7 @@ class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
     strategy: Literal["fixed", "routewise"] = "fixed"
     required_role: Literal["free", "pro", "internal", "admin"] = "admin"
     pricing: dict[str, str] = Field(..., min_length=1)
+    prices: dict[str, str] | None = Field(default=None, exclude=True)
 
     @field_validator("model_id")
     @classmethod
@@ -2238,6 +2636,10 @@ __all__ = [
     "ApproveUserRequest",
     "ApproveUserResponse",
     "AuditLogEntry",
+    "BatchApproveSkippedUser",
+    "BatchApproveUsersRequest",
+    "BatchApproveUsersResponse",
+    "BatchApprovedUser",
     "BatchModelLimitItem",
     "BulkUserCostHistoryResponse",
     "CreateAPIKeyRequest",
@@ -2253,6 +2655,7 @@ __all__ = [
     "ListAPIKeysResponse",
     "ListAllProviderRoutesResponse",
     "ListAllRouteWeightsResponse",
+    "ListAuditActionsResponse",
     "ListAuditLogResponse",
     "ListBatchModelLimitsResponse",
     "ListModelVisibilityResponse",
@@ -2335,7 +2738,7 @@ __all__ = [
 # ── Broadcast Email Schemas ────────────────────────────────────────────────
 
 
-class BroadcastPreviewRequest(BaseModel):
+class BroadcastPreviewRequest(MoneyInput):
     template_key: str | None = None
     template_vars: dict = Field(default_factory=dict)
     subject: str = Field("", description="Required when template_key is None")
@@ -2361,6 +2764,8 @@ class BroadcastPreviewRequest(BaseModel):
         ge=0,
         description="Only include users who have spent more than this many USD today (UTC).",
     )
+
+    min_spend_today: Decimal | None = Field(default=None, ge=0, exclude=True)
 
 
 class BroadcastPreviewResponse(BaseModel):
@@ -2532,7 +2937,7 @@ class ProviderObservabilityResponse(BaseModel):
 # ============================================================
 
 
-class ProviderTokenUsageRow(BaseModel):  # type: ignore[no-any-unimported]
+class ProviderTokenUsageRow(MoneyResponse):  # type: ignore[no-any-unimported]
     provider: str
     provider_display_name: str | None = None
     model_id: str
@@ -2543,14 +2948,18 @@ class ProviderTokenUsageRow(BaseModel):  # type: ignore[no-any-unimported]
     cost_usd: float
     request_count: int
 
+    cost: float | None = None
 
-class ProviderTokenUsageTotals(BaseModel):  # type: ignore[no-any-unimported]
+
+class ProviderTokenUsageTotals(MoneyResponse):  # type: ignore[no-any-unimported]
     input_tokens: int
     output_tokens: int
     cached_tokens: int
     reasoning_tokens: int
     cost_usd: float
     request_count: int
+
+    cost: float | None = None
 
 
 class ProviderTokenUsageWindow(BaseModel):  # type: ignore[no-any-unimported]
@@ -2666,6 +3075,10 @@ class DeleteProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimpo
 
     provider: str
     deleted_keys: int
+    # Catalog entries a built-in provider's deletion removed; always zero for
+    # a custom provider, whose deletion touches no catalog.
+    removed_routes: int = 0
+    removed_models: int = 0
 
 
 class ProviderApiKeyItem(BaseModel):  # type: ignore[no-any-unimported]
@@ -2793,6 +3206,28 @@ class EnableProviderEnvKeyResponse(BaseModel):  # type: ignore[no-any-unimported
     id: str
     provider: str
     pools_updated: int
+
+
+class RemoveProviderEnvKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request body for removing an env-sourced provider API key.
+
+    Same addressing as disable: the key has no row id of its own.
+    """
+
+    provider: str = Field(..., min_length=1, max_length=64)
+    env_key_id: str = Field(..., min_length=1, max_length=128)
+
+
+class RemoveProviderEnvKeyResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """Response for ``POST /admin/provider-keys/remove-env``."""
+
+    id: str
+    provider: str
+    pools_updated: int
+    cleared_settings: list[str] = Field(
+        default_factory=list,
+        description=("Setting names whose saved value was cleared. Never includes secret values."),
+    )
 
 
 class SetProviderApiKeyStatusResponse(BaseModel):  # type: ignore[no-any-unimported]
@@ -3046,3 +3481,182 @@ class ClearAuthBlockResponse(BaseModel):  # type: ignore[no-any-unimported]
             "discarded either way."
         ),
     )
+
+
+class UnlinkSsoIdentityRequest(BaseModel):
+    """Remove a single sign-on identity from a user's account.
+
+    ``password`` is the signed-in administrator's own.
+    """
+
+    password: str | None = Field(default=None, max_length=1024)
+
+
+class UnlinkSsoIdentityResponse(BaseModel):
+    """Result of removing a single sign-on identity from a user's account."""
+
+    user_id: str
+    message: str
+
+
+# ========================================
+# User tags (serving.user_tags)
+# ========================================
+
+#: The most an amount may be: NUMERIC(20, 8) holds twelve integer digits.
+_USER_TAG_MAX_AMOUNT = Decimal("999999999999")
+
+#: The most model ids one allowlist holds.
+_USER_TAG_MAX_ALLOWED_MODELS = 1000
+
+#: The most accounts one request adds.
+_USER_TAG_MAX_MEMBERS_PER_ADD = 1000
+
+UserTagMemberSource = Literal["manual", "auto", "dismissed"]
+
+
+# ── schemas ──────────────────────────────────────────────────────────────────
+
+
+class UserTagItem(BaseModel):
+    """One tag: what it is, the limits it holds its members to, its rule, its members."""
+
+    name: str
+    description: str
+    system: bool = Field(description="Shipped with the gateway; cannot be deleted")
+    quota_daily_cost: Decimal | None = Field(
+        None, description="Daily cost quota for each member, in `currency`; null sets none"
+    )
+    quota_monthly_cost: Decimal | None = Field(
+        None, description="Monthly cost quota for each member, in `currency`; null sets none"
+    )
+    currency: Currency
+    max_concurrent_requests: int | None = Field(
+        None, description="Concurrent requests each member may have in flight; null sets none"
+    )
+    allowed_models: list[str] | None = Field(
+        None, description="The only models members may use; null allows every model"
+    )
+    auto_enabled: bool
+    auto_window_hours: int
+    auto_min_active_hours: int
+    amounts_need_review: bool = Field(
+        False,
+        description="An amount was saved in a currency the ledger has no rate for; "
+        "it is enforced as 0 until re-entered",
+    )
+    manual_members: int = 0
+    auto_members: int = 0
+    dismissed_members: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class ListUserTagsResponse(BaseModel):
+    """Every tag, built-in first."""
+
+    tags: list[UserTagItem]
+    currency: Currency
+
+
+class UserTagWriteFields(BaseModel):
+    """What an administrator may set on a tag. On an update, only what is sent changes."""
+
+    description: str | None = Field(None, max_length=500)
+    quota_daily_cost: Decimal | None = Field(None, ge=0, le=_USER_TAG_MAX_AMOUNT)
+    quota_monthly_cost: Decimal | None = Field(None, ge=0, le=_USER_TAG_MAX_AMOUNT)
+    currency: Currency | None = Field(
+        None, description="The currency the amounts were read in; required with an amount"
+    )
+    max_concurrent_requests: int | None = Field(None, ge=1, le=100_000)
+    allowed_models: list[str] | None = Field(
+        None, min_length=1, max_length=_USER_TAG_MAX_ALLOWED_MODELS
+    )
+    auto_enabled: bool | None = None
+    auto_window_hours: int | None = Field(None, ge=1, le=USER_TAG_MAX_WINDOW_HOURS)
+    auto_min_active_hours: int | None = Field(None, ge=1, le=USER_TAG_MAX_WINDOW_HOURS)
+
+
+class CreateUserTagRequest(UserTagWriteFields):
+    """A new tag. Unset limits set none; the rule is off unless enabled."""
+
+    name: str = Field(..., pattern=USER_TAG_NAME_PATTERN.pattern)
+
+
+class UpdateUserTagRequest(UserTagWriteFields):
+    """Changes to a tag. ``null`` clears a limit; the other fields cannot be null."""
+
+
+class UserTagMember(BaseModel):
+    """An account's membership of a tag."""
+
+    user_id: str
+    email: str | None = None
+    login_name: str | None = None
+    phone: str | None = None
+    user_name: str | None = None
+    status: str | None = None
+    source: UserTagMemberSource
+    assigned_at: datetime
+    assigned_by: str | None = Field(
+        None, description="The administrator's user id; null for the automatic rule"
+    )
+
+
+class ListUserTagMembersResponse(BaseModel):
+    """A page of a tag's memberships, applied ones first."""
+
+    total: int
+    members: list[UserTagMember]
+
+
+class AddUserTagMembersRequest(BaseModel):
+    """Accounts to give the tag to by hand."""
+
+    user_ids: list[str] = Field(..., min_length=1, max_length=_USER_TAG_MAX_MEMBERS_PER_ADD)
+
+
+class AddUserTagMembersResponse(BaseModel):
+    """What adding did: who gained the tag (or now holds it by hand), who already did."""
+
+    added: list[str]
+    unchanged: list[str]
+    unknown: list[str]
+
+
+class RemoveUserTagMemberResponse(BaseModel):
+    """What taking the tag away did."""
+
+    user_id: str
+    previous_source: UserTagMemberSource
+    dismissed: bool = Field(
+        description="Kept as dismissed, so the automatic rule counts only later requests"
+    )
+
+
+class UserTagMatch(BaseModel):
+    """An account an automatic rule matches now."""
+
+    user_id: str
+    email: str | None = None
+    login_name: str | None = None
+    phone: str | None = None
+    user_name: str | None = None
+    status: str | None = None
+    active_hours: int
+    member_source: UserTagMemberSource | None = None
+
+
+class UserTagPreviewResponse(BaseModel):
+    """The accounts a rule of these bounds matches now."""
+
+    window_hours: int
+    min_active_hours: int
+    matched: list[UserTagMatch]
+    truncated: bool = False
+
+
+class UserTagDetectResponse(BaseModel):
+    """What running a tag's rule now did."""
+
+    added: list[str]

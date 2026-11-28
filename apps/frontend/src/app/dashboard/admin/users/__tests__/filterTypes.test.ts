@@ -12,6 +12,8 @@ describe('filterStateFromUrl / filterStateToUrl', () => {
       quotaState: 'near' as const,
       provider: 'anthropic',
       anomaly: true,
+      tag: 'unattended',
+      role: 'admin' as const,
       view: null,
     };
     const url = filterStateToUrl(state);
@@ -39,5 +41,39 @@ describe('filterStateFromUrl / filterStateToUrl', () => {
     const params = new URLSearchParams('?status=banana');
     const parsed = filterStateFromUrl(params);
     expect(parsed.status).toBeNull();
+  });
+
+  it('round-trips a tier and ignores an unknown one', () => {
+    const url = filterStateToUrl({ ...DEFAULT_FILTER_STATE, role: 'internal' });
+    expect(filterStateFromUrl(new URLSearchParams(url)).role).toBe('internal');
+    expect(filterStateFromUrl(new URLSearchParams('role=banana')).role).toBeNull();
+  });
+
+  it('round-trips the service-account filter', () => {
+    const url = filterStateToUrl({ ...DEFAULT_FILTER_STATE, serviceAccount: true });
+    expect(url).toBe('service_account=true');
+    expect(filterStateFromUrl(new URLSearchParams(url)).serviceAccount).toBe(true);
+    expect(filterStateFromUrl(new URLSearchParams('service_account=no')).serviceAccount).toBeNull();
+  });
+});
+
+describe('currency-bound amount filters', () => {
+  it('drops legacy USD thresholds when opened in CNY', () => {
+    const parsed = filterStateFromUrl(
+      new URLSearchParams('min_cost_today=5&min_cost_month=20&status=active'),
+      'CNY',
+    );
+    expect(parsed.minCostToday).toBeNull();
+    expect(parsed.minCostMonth).toBeNull();
+    expect(parsed.status).toBe('active');
+  });
+
+  it('round-trips a CNY threshold and refuses it in USD', () => {
+    const params = new URLSearchParams(
+      filterStateToUrl({ ...DEFAULT_FILTER_STATE, minCostToday: 5 }, 'CNY'),
+    );
+    expect(params.get('currency')).toBe('CNY');
+    expect(filterStateFromUrl(params, 'CNY').minCostToday).toBe(5);
+    expect(filterStateFromUrl(params, 'USD').minCostToday).toBeNull();
   });
 });

@@ -4,7 +4,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
 import { ConfigEntryField } from '@/components/features/configuration/ConfigEntryField';
+import { EmailDeliveryFields } from '@/components/features/configuration/EmailDeliveryFields';
 import {
+  EMAIL_CATEGORY,
+  emailProviderEntry,
+} from '@/components/features/configuration/emailDeliveryDrafts';
+import {
+  applicableEntries,
   buildPatch,
   errorForKey,
   groupEntries,
@@ -13,7 +19,7 @@ import {
   type ConfigDrafts,
 } from '@/components/features/configuration/configDrafts';
 import { Button } from '@/components/ui/Button';
-import { listRuntimeSettings, updateRuntimeSetting } from '@/lib/api/admin';
+import { listRuntimeSettings, updateRuntimeSetting, updateRuntimeSettings } from '@/lib/api/admin';
 import { getConfig, patchConfig, type ConfigEntry, type ConfigResponse } from '@/lib/api/config';
 import { getErrorMessage } from '@/lib/utils/errors';
 
@@ -45,8 +51,10 @@ type SignupValues = Partial<Record<SignupKey, boolean>>;
  * Step 2: who may sign up, then the settings this deployment needs now — every
  * entry the registry marks for setup, and anything required that has no value.
  * Sign-up comes first on the page and in the save, because it decides whether
- * the email (SMTP) settings are required. One "Save and continue" writes the
- * sign-up settings, then the configuration batch.
+ * the email settings are required. The email transport is a choice, SMTP or
+ * Cloudflare, shown as the same card as on Settings, and only the chosen
+ * one's settings are shown and saved. Settings has the test email. One
+ * "Save and continue" writes the sign-up settings, then the configuration batch.
  */
 export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) => void }) {
   const router = useRouter();
@@ -57,6 +65,8 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
     {},
   );
   const [signupDraft, setSignupDraft] = useState<SignupValues>({});
+  // The sign-up switches the backend guards: changing one needs the password.
+  const [signupGuarded, setSignupGuarded] = useState<ReadonlySet<SignupKey>>(new Set());
   const [drafts, setDrafts] = useState<ConfigDrafts>({});
   const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -80,16 +90,19 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
     if (settingsResult.status === 'fulfilled') {
       const values: SignupValues = {};
       const descriptions: Partial<Record<SignupKey, string>> = {};
+      const guarded = new Set<SignupKey>();
       for (const { key } of SIGNUP_SETTINGS) {
         const item = settingsResult.value.settings.find((setting) => setting.key === key);
         if (item) {
           values[key] = item.value === true;
           descriptions[key] = item.description;
+          if (item.security_relevant === true) guarded.add(key);
         }
       }
       setSignup(values);
       setSignupDraft(values);
       setSignupDescriptions(descriptions);
+      setSignupGuarded(guarded);
     }
     setConfig(configResult.value);
   }, []);
@@ -98,12 +111,27 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
     void load();
   }, [load]);
 
-  // The entries this step shows are fixed when it loads; a save moves on.
+  // The entries this step offers are fixed when it loads; a save moves on. Of
+  // those, it shows the ones that apply to the choices made on it so far: the
+  // SMTP settings while SMTP is the email transport, Cloudflare's while it is.
+  const offered = useMemo(
+    () => (config ? config.entries.filter((entry) => entry.setup || entry.missing) : []),
+    [config],
+  );
   const groups = useMemo(() => {
     if (!config) return [];
-    const wanted = config.entries.filter((entry) => entry.setup || entry.missing);
-    return groupEntries(config.categories, wanted);
-  }, [config]);
+    const wanted = new Set(offered.map((entry) => entry.key));
+    const shown = applicableEntries(config.entries, drafts).filter((entry) =>
+      wanted.has(entry.key),
+    );
+    return groupEntries(config.categories, shown);
+  }, [config, drafts, offered]);
+  // The email card chooses among the transports itself, so it is given every
+  // transport's settings this step offers, the ones not chosen included.
+  const emailEntries = useMemo(
+    () => offered.filter((entry) => entry.category === EMAIL_CATEGORY),
+    [offered],
+  );
 
   const onDraftChange = useCallback((key: string, draft: ConfigDraft | undefined) => {
     setDrafts((prev) => {
@@ -115,6 +143,16 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
     setEntryErrors((prev) => withoutKeys(prev, [key]));
   }, []);
 
+  /** The sign-up switches this save changes, with their new values. */
+  const changedSignup = (): Partial<Record<SignupKey, boolean>> => {
+    const changed: Partial<Record<SignupKey, boolean>> = {};
+    for (const { key } of SIGNUP_SETTINGS) {
+      const wanted = signupDraft[key];
+      if (wanted !== undefined && wanted !== signup[key]) changed[key] = wanted;
+    }
+    return changed;
+  };
+
   const save = async () => {
     const entries = groups.flatMap((group) => group.entries);
     const { values, errors } = buildPatch(entries, drafts);
@@ -124,7 +162,11 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
       return;
     }
     const guarded = guardedKeys(entries, Object.keys(values));
-    if (guarded.length > 0 && !password) {
+    const signupChanges = changedSignup();
+    const signupNeedsPassword = (Object.keys(signupChanges) as SignupKey[]).some((key) =>
+      signupGuarded.has(key),
+    );
+    if ((guarded.length > 0 || signupNeedsPassword) && !password) {
       setSaveError('Enter your password to save these settings.');
       return;
     }
@@ -134,13 +176,23 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
     const keys = Object.keys(values);
     let wrote = false;
     try {
-      for (const { key } of SIGNUP_SETTINGS) {
-        const wanted = signupDraft[key];
-        if (wanted === undefined || wanted === signup[key]) continue;
-        const updated = await updateRuntimeSetting(key, wanted);
+      if (signupNeedsPassword) {
+        // Guarded switches are written together, behind one confirmation.
+        const updated = await updateRuntimeSettings(signupChanges, password);
         wrote = true;
-        // Saved: a retry after a later failure must not send it again.
-        setSignup((prev) => ({ ...prev, [key]: updated.value === true }));
+        // Saved: a retry after a later failure must not send them again.
+        setSignup((prev) => {
+          const next = { ...prev };
+          for (const item of updated) next[item.key as SignupKey] = item.value === true;
+          return next;
+        });
+      } else {
+        for (const [key, wanted] of Object.entries(signupChanges) as [SignupKey, boolean][]) {
+          const updated = await updateRuntimeSetting(key, wanted);
+          wrote = true;
+          // Saved: a retry after a later failure must not send it again.
+          setSignup((prev) => ({ ...prev, [key]: updated.value === true }));
+        }
       }
       // The configuration response is read after the sign-up settings were
       // written, so its `missing` list already reflects them.
@@ -193,7 +245,8 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
   const signupKeys = SIGNUP_SETTINGS.filter(({ key }) => signupDraft[key] !== undefined);
   const pendingEntries = groups.flatMap((group) => group.entries);
   const needsPassword =
-    guardedKeys(pendingEntries, Object.keys(buildPatch(pendingEntries, drafts).values)).length > 0;
+    guardedKeys(pendingEntries, Object.keys(buildPatch(pendingEntries, drafts).values)).length >
+      0 || (Object.keys(changedSignup()) as SignupKey[]).some((key) => signupGuarded.has(key));
 
   return (
     // A form, so Enter continues, and one browsers do not offer to remember:
@@ -217,8 +270,8 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
             Sign-up
           </h2>
           <p className="mt-0.5 text-[13px] text-gray-500">
-            With both on, new users verify their email, so the email (SMTP) settings below become
-            required.
+            With both on, new users verify their email, so the settings of the email transport
+            chosen below become required.
           </p>
           <div className="mt-1 divide-y divide-gray-100">
             {signupKeys.map(({ key, label, fallbackDescription }) => {
@@ -275,16 +328,30 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
               <p className="mt-0.5 text-[13px] text-gray-500">{group.description}</p>
             ) : null}
             <div className="mt-1 divide-y divide-gray-100">
-              {group.entries.map((entry) => (
-                <ConfigEntryField
-                  key={entry.key}
-                  entry={entry}
-                  draft={drafts[entry.key]}
-                  onChange={onDraftChange}
-                  serverError={entryErrors[entry.key]}
+              {group.id === EMAIL_CATEGORY && emailProviderEntry(emailEntries) ? (
+                // No status or test here: nothing is saved yet, and the
+                // sign-up switches above say why the settings are required.
+                <EmailDeliveryFields
+                  entries={emailEntries}
+                  drafts={drafts}
+                  onDraftChange={onDraftChange}
+                  errors={entryErrors}
                   disabled={saving}
+                  layout="stacked"
+                  showStatus={false}
                 />
-              ))}
+              ) : (
+                group.entries.map((entry) => (
+                  <ConfigEntryField
+                    key={entry.key}
+                    entry={entry}
+                    draft={drafts[entry.key]}
+                    onChange={onDraftChange}
+                    serverError={entryErrors[entry.key]}
+                    disabled={saving}
+                  />
+                ))
+              )}
             </div>
           </section>
         ))
@@ -296,8 +363,8 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
             Your password
           </label>
           <p className="mt-0.5 text-[12px] text-gray-500">
-            The public URLs and mail settings decide where users and their sign-in links go, so
-            saving them needs the password you just set.
+            Who may sign up, the public URLs and the mail settings decide who gets in and where
+            users and their sign-in links go, so saving them needs the password you just set.
           </p>
           <input
             id="setup-confirm-password"

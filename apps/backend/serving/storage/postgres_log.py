@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
+import time
 from typing import TYPE_CHECKING, Any, Literal
 
+from serving.accounting import get_accounting_policy
 from serving.analytics.automation_score import score_users_from_logs
+from serving.analytics.duplicate_accounts import (
+    SCAN_BUDGET_SEC,
+    ScannedWindow,
+    gather_duplicate_scan,
+)
 from serving.storage import (
     admin_view_results,
     alert_history_store,
@@ -39,6 +47,7 @@ from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
+    from decimal import Decimal
 
     import asyncpg
 
@@ -84,6 +93,7 @@ _GRANT_METRIC_COLUMNS = {
     "cache_write": "cache_write_tokens",
     "reasoning": "reasoning_tokens",
     "spent_usd": "cost_usd",
+    "spent_amount": "COALESCE(cost_amount, cost_usd)",
 }
 
 #: How long a user's dashboard usage (``get_user_usage_detail``) is answered from
@@ -94,6 +104,10 @@ _GRANT_METRIC_COLUMNS = {
 USER_USAGE_CACHE_TTL_SEC = 30.0
 #: Users whose usage is kept at once; the least recently computed goes first.
 USER_USAGE_CACHE_ENTRIES = 4096
+
+#: How long a duplicate-account scan's result is reused for the same window and
+#: bounds: repeated clicks and a second administrator cost one scan, not two.
+DUPLICATE_SCAN_CACHE_TTL_SEC = 30.0
 
 # What :meth:`PostgresLogStore.log_request` writes to ``api_logs``: the columns,
 # and their values over the statement's parameters, in the same order.
@@ -108,7 +122,8 @@ _LOG_COLUMNS = """
     tools, upstream_cost_usd,
     num_turns, num_user_turns, num_tool_calls,
     last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash,
-    served_model_id, served_endpoint_id, agent_job_id, batch_job_id, key_id, project_id
+    served_model_id, served_endpoint_id, agent_job_id, batch_job_id, key_id, project_id,
+    cost_amount, accounting_currency
 """
 _LOG_VALUES = """
     $1, $2, $3,
@@ -121,7 +136,8 @@ _LOG_VALUES = """
     $26::jsonb, $27,
     $28, $29, $30,
     $31, $32, $33,
-    $34, $35, $36, $37, $38, $39
+    $34, $35, $36, $37, $38, $39,
+    $40, $41
 """
 
 
@@ -151,6 +167,14 @@ class PostgresLogStore(LogStore):
         self._user_usage: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
             USER_USAGE_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
         )
+        # A window's scan, by its ``days``: a report's other bounds only
+        # filter it. Few are kept, since each holds the whole scan.
+        self._duplicate_scans: SingleFlightCache[ScannedWindow] = SingleFlightCache(
+            DUPLICATE_SCAN_CACHE_TTL_SEC, max_entries=4
+        )
+        # One duplicate-account scan at a time in this process, whatever its
+        # bounds, so scans never hold more than one general-pool connection.
+        self._duplicate_scan_lock = asyncio.Lock()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -300,7 +324,10 @@ class PostgresLogStore(LogStore):
             response_str = None
             request_payload_str = None
 
-        cost_usd = calculate_cost(usage, pricing)
+        calculated_cost = calculate_cost(usage, pricing)
+        policy = get_accounting_policy()
+        # On a USD ledger the float itself, as before; natively, both exactly.
+        cost_usd, cost_amount = policy.usd_and_native(calculated_cost)
         # Conversation shape is derived metadata (like token counts), so it is
         # always recorded — independent of full-content storage — letting the
         # admin list query read cheap integer columns instead of the payload.
@@ -399,6 +426,9 @@ class PostgresLogStore(LogStore):
                     (sanitized_metadata or {}).get("batch_job_id"),
                     (sanitized_metadata or {}).get("api_key_id"),
                     (sanitized_metadata or {}).get("project_id"),
+                    # Native accounting amount + currency (USD compatibility above)
+                    cost_amount,
+                    policy.currency,
                 ),
             )
         if fenced:
@@ -531,7 +561,7 @@ class PostgresLogStore(LogStore):
                        cache_read_tokens,
                        cache_write_tokens,
                        reasoning_tokens,
-                       cost_usd,
+                       cost_usd, cost_amount, accounting_currency,
                        ttft_ms,
                        latency_ms,
                        status_code,
@@ -643,6 +673,23 @@ class PostgresLogStore(LogStore):
             )
         return {row["user_id"]: float(row["cost"]) for row in rows}
 
+    async def get_batch_usage_amount(
+        self, user_ids: list[str], period: Literal["today", "month"]
+    ) -> dict[str, Decimal]:
+        """Return exact native request totals, including sub-USD-precision costs."""
+        if not user_ids:
+            return {}
+        trunc = "day" if period == "today" else "month"
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT user_id, COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost "
+                "FROM api_logs WHERE user_id = ANY($1::text[]) "
+                f"AND timestamp >= (date_trunc('{trunc}', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
+                "GROUP BY user_id",
+                user_ids,
+            )
+        return {row["user_id"]: row["cost"] for row in rows}
+
     async def get_user_detail_usage(
         self, user_id: str, *, include_activity_stats: bool = False
     ) -> dict[str, Any]:
@@ -663,7 +710,8 @@ class PostgresLogStore(LogStore):
         async with self.pool.acquire() as conn:
             today = await conn.fetchrow(
                 """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost, COUNT(*) AS reqs
+                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
+                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
                 FROM api_logs
                 WHERE user_id = $1
                   AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
@@ -672,7 +720,8 @@ class PostgresLogStore(LogStore):
             )
             month = await conn.fetchrow(
                 """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost, COUNT(*) AS reqs
+                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
+                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
                 FROM api_logs
                 WHERE user_id = $1
                   AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
@@ -704,8 +753,10 @@ class PostgresLogStore(LogStore):
 
         return {
             "usage_today_usd": float(today["cost"]) if today else 0.0,
+            "usage_today_amount": today.get("cost_amount") if today else 0.0,
             "usage_today_requests": int(today["reqs"]) if today else 0,
             "usage_month_usd": float(month["cost"]) if month else 0.0,
+            "usage_month_amount": month.get("cost_amount") if month else 0.0,
             "usage_month_requests": int(month["reqs"]) if month else 0,
             "models_used": [r["model_id"] for r in models_rows],
             "last_request_at": last_req["ts"] if last_req and last_req["ts"] else None,
@@ -786,12 +837,49 @@ class PostgresLogStore(LogStore):
             records = await score_users_from_logs(conn, days=days, user_ids=user_ids)
         return {r["user_id"]: r for r in records}
 
+    async def scan_duplicate_accounts(
+        self, *, days: int, min_score: int, limit: int
+    ) -> dict[str, Any]:
+        """Return the groups of accounts that may belong to one person.
+
+        See :mod:`serving.analytics.duplicate_accounts`. Besides ``api_logs`` it
+        reads the account tables of the same database (``users``,
+        ``admin_audit_log``, ``login_events`` and ``browser_session_accounts``),
+        on one general-pool connection and within one time budget for the
+        whole scan. A process runs one scan at a time. A window scanned in the
+        last half minute is reported again from that scan, at any *min_score*
+        and *limit*.
+
+        Raises:
+            TimeoutError: The budget ran out, waiting for another scan to
+                finish or between statements.
+            asyncpg.QueryCanceledError: The database cancelled a statement
+                that ran past the budget.
+        """
+        window = await self._duplicate_scans.get(days, lambda: self._scan_window(days))
+        return window.report(min_score=min_score, limit=limit)
+
+    async def _scan_window(self, days: int) -> ScannedWindow:
+        # The wait for another scan spends this one's budget, so a request
+        # queued behind it gives up within the budget rather than start late.
+        deadline = time.monotonic() + SCAN_BUDGET_SEC
+        async with asyncio.timeout(SCAN_BUDGET_SEC):
+            await self._duplicate_scan_lock.acquire()
+        try:
+            async with self.pool.acquire() as conn:
+                return await gather_duplicate_scan(
+                    conn, days=days, budget_sec=deadline - time.monotonic()
+                )
+        finally:
+            self._duplicate_scan_lock.release()
+
     async def get_key_detail_usage(self, user_id: str) -> dict[str, Any]:
         """Return usage detail for admin key-detail view."""
         async with self.pool.acquire() as conn:
             today = await conn.fetchrow(
                 """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost, COUNT(*) AS reqs
+                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
+                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
                 FROM api_logs
                 WHERE user_id = $1
                   AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
@@ -800,7 +888,8 @@ class PostgresLogStore(LogStore):
             )
             month = await conn.fetchrow(
                 """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost, COUNT(*) AS reqs
+                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
+                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
                 FROM api_logs
                 WHERE user_id = $1
                   AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
@@ -823,10 +912,12 @@ class PostgresLogStore(LogStore):
         return {
             "today": {
                 "cost_usd": float(today["cost"]) if today else 0.0,
+                "cost_amount": today.get("cost_amount") if today else 0.0,
                 "requests": int(today["reqs"]) if today else 0,
             },
             "this_month": {
                 "cost_usd": float(month["cost"]) if month else 0.0,
+                "cost_amount": month.get("cost_amount") if month else 0.0,
                 "requests": int(month["reqs"]) if month else 0,
             },
             "models_used": [r["model_id"] for r in models_rows],

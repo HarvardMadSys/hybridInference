@@ -423,6 +423,118 @@
     "source": "Forgot Password",
     "text": "忘记密码"
   },
+  "auth.key_authorize.allow": {
+    "source": "Allow",
+    "text": "允许"
+  },
+  "auth.key_authorize.cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "auth.key_authorize.check_failed": {
+    "source": "This request could not be checked: {reason}",
+    "text": "无法核验这个请求：{reason}"
+  },
+  "auth.key_authorize.choose_account": {
+    "source": "Choose the account {app} gets an API key for",
+    "text": "选择要让 {app} 获得 API key 的账户"
+  },
+  "auth.key_authorize.explain_key": {
+    "source": "{app} will get a new API key for this account. The application keeps the key and uses it to make requests for you; what it uses counts against this account’s usage and quota.",
+    "text": "{app} 将获得这个账户的一个新 API key。应用会保存这个 key，并用它代你发出请求；它产生的用量计入这个账户的用量和额度。"
+  },
+  "auth.key_authorize.explain_revoke": {
+    "source": "You can revoke the key at any time on your API keys page.",
+    "text": "你可以随时在 API key 页面吊销这个 key。"
+  },
+  "auth.key_authorize.failed_title": {
+    "source": "Cannot create an API key",
+    "text": "无法创建 API key"
+  },
+  "auth.key_authorize.incomplete": {
+    "source": "This link is incomplete. Please start again from the application.",
+    "text": "这个链接不完整，请回到应用里重新发起。"
+  },
+  "auth.key_authorize.invalid": {
+    "source": "This link is not valid. Please start again from the application.",
+    "text": "这个链接无效，请回到应用里重新发起。"
+  },
+  "auth.key_authorize.key_limit": {
+    "source": "This account already holds as many API keys as it may. Revoke one on the API keys page, then press Allow again.",
+    "text": "这个账户的 API key 数量已达上限。请先在 API key 页面吊销一个，然后再点一次“允许”。"
+  },
+  "auth.key_authorize.not_allowed": {
+    "source": "This link is not valid for this deployment. Please start again from the application.",
+    "text": "这个链接在本站无效，请回到应用里重新发起。"
+  },
+  "auth.key_authorize.not_offered": {
+    "source": "This deployment does not let applications create API keys.",
+    "text": "本站不允许应用创建 API key。"
+  },
+  "auth.key_authorize.open_keys": {
+    "source": "Open API keys",
+    "text": "打开 API key 页面"
+  },
+  "auth.key_authorize.recheck": {
+    "source": "I have verified my email",
+    "text": "我已完成邮箱验证"
+  },
+  "auth.key_authorize.refused_inactive": {
+    "source": "The account is not active, so no application can get an API key for it.",
+    "text": "这个账户当前不可用，任何应用都不能为它获取 API key。"
+  },
+  "auth.key_authorize.refused_pending": {
+    "source": "The account is waiting for an administrator to approve it. Once it is approved, start again from the application.",
+    "text": "这个账户还在等待管理员审核。审核通过后，请回到应用里重新发起。"
+  },
+  "auth.key_authorize.refused_suspended": {
+    "source": "The account is suspended, so no application can get an API key for it.",
+    "text": "这个账户已被停用，任何应用都不能为它获取 API key。"
+  },
+  "auth.key_authorize.refused_title": {
+    "source": "This account cannot create API keys",
+    "text": "这个账户不能创建 API key"
+  },
+  "auth.key_authorize.resend": {
+    "source": "Resend verification email",
+    "text": "重新发送验证邮件"
+  },
+  "auth.key_authorize.resent": {
+    "source": "A new verification email is on its way to {email}.",
+    "text": "新的验证邮件正在发往 {email}。"
+  },
+  "auth.key_authorize.signed_in_as": {
+    "source": "Signed in as {account}",
+    "text": "当前登录账户：{account}"
+  },
+  "auth.key_authorize.still_unverified": {
+    "source": "This email address is not verified yet. Open the link in the verification email, then try again.",
+    "text": "这个邮箱地址还没有完成验证。请打开验证邮件里的链接，然后再试一次。"
+  },
+  "auth.key_authorize.title": {
+    "source": "Allow {app} to create an API key?",
+    "text": "允许 {app} 创建 API key 吗？"
+  },
+  "auth.key_authorize.try_again": {
+    "source": "Try again",
+    "text": "再试一次"
+  },
+  "auth.key_authorize.use_another": {
+    "source": "Use another account",
+    "text": "使用其他账户"
+  },
+  "auth.key_authorize.verify_body": {
+    "source": "Before an application can get an API key for this account, confirm that {email} is yours: open the link in the verification email, then come back to this page.",
+    "text": "在应用获得这个账户的 API key 之前，需要先确认 {email} 是你的邮箱：请打开验证邮件里的链接，然后回到这个页面。"
+  },
+  "auth.key_authorize.verify_body_no_email": {
+    "source": "Before an application can get an API key for this account, verify its email address, then come back to this page.",
+    "text": "在应用获得这个账户的 API key 之前，需要先验证这个账户的邮箱地址，然后回到这个页面。"
+  },
+  "auth.key_authorize.verify_title": {
+    "source": "Verify your email to continue",
+    "text": "请先验证邮箱再继续"
+  },
   "auth.legal.see": {
     "source": "See",
     "text": "详见"
@@ -826,6 +938,122 @@
   "auth.signup.username_label": {
     "source": "Nickname",
     "text": "昵称"
+  },
+  "auth.sso.back": {
+    "source": "Back to log in",
+    "text": "返回登录"
+  },
+  "auth.sso.button": {
+    "source": "Log in with SSO",
+    "text": "SSO 登录"
+  },
+  "auth.sso.completing": {
+    "source": "Signing you in…",
+    "text": "正在登录…"
+  },
+  "auth.sso.continue": {
+    "source": "Continue",
+    "text": "继续"
+  },
+  "auth.sso.divider": {
+    "source": "or",
+    "text": "或"
+  },
+  "auth.sso.email_label": {
+    "source": "Work or school email",
+    "text": "工作或学校邮箱"
+  },
+  "auth.sso.error.browser_full": {
+    "source": "This browser is already signed in to the maximum number of accounts. Sign one of them out first.",
+    "text": "这个浏览器登录的账号数已达上限，请先退出其中一个。"
+  },
+  "auth.sso.error.cancelled": {
+    "source": "Single sign-on was cancelled.",
+    "text": "已取消 SSO 登录。"
+  },
+  "auth.sso.error.email_in_use": {
+    "source": "The email of this organization account already belongs to another account here. Sign in to that account to connect it.",
+    "text": "这个机构账号的邮箱已经属于另一个平台账号。请登录那个账号再关联。"
+  },
+  "auth.sso.error.email_untrusted": {
+    "source": "We could not confirm the email of this organization account. Contact your administrator.",
+    "text": "无法确认这个机构账号的邮箱，请联系管理员。"
+  },
+  "auth.sso.error.expired": {
+    "source": "The sign-in took too long. Start again.",
+    "text": "登录已超时，请重新开始。"
+  },
+  "auth.sso.error.failed": {
+    "source": "Single sign-on failed. Try again later.",
+    "text": "SSO 登录失败，请稍后再试。"
+  },
+  "auth.sso.error.identity_conflict": {
+    "source": "This account is already connected to a different identity from the same organization. Contact your administrator.",
+    "text": "这个账号已经关联了同一机构的另一个身份，请联系管理员。"
+  },
+  "auth.sso.error.identity_in_use": {
+    "source": "This organization account is already connected to another account.",
+    "text": "这个机构账号已经关联了另一个平台账号。"
+  },
+  "auth.sso.error.inactive": {
+    "source": "This account is not active. Please contact support.",
+    "text": "这个账号当前不可用，请联系支持人员。"
+  },
+  "auth.sso.error.no_account": {
+    "source": "This organization account has no account here yet. Contact your administrator.",
+    "text": "这个机构账号还没有对应的平台账号，请联系管理员。"
+  },
+  "auth.sso.error.pending": {
+    "source": "Your registration is pending admin approval.",
+    "text": "注册已提交，正在等待审批。"
+  },
+  "auth.sso.error.rate_limited": {
+    "source": "Too many sign-in attempts. Please try again later.",
+    "text": "登录尝试过于频繁，请稍后再试。"
+  },
+  "auth.sso.error.suspended": {
+    "source": "This account is suspended.",
+    "text": "这个账号已被停用。"
+  },
+  "auth.sso.error.unavailable": {
+    "source": "Single sign-on is unavailable right now. Use another sign-in method.",
+    "text": "SSO 登录暂时不可用，请改用其他方式登录。"
+  },
+  "auth.sso.link_body": {
+    "source": "{email} will be able to sign in to this account through {name}.",
+    "text": "关联后，{email} 可以通过 {name} 登录当前账号。"
+  },
+  "auth.sso.link_cancel": {
+    "source": "Not now",
+    "text": "暂不关联"
+  },
+  "auth.sso.link_confirm": {
+    "source": "Connect",
+    "text": "关联"
+  },
+  "auth.sso.link_keys_hint": {
+    "source": "If you did not create this account yourself, review its API keys after connecting.",
+    "text": "如果这个账号不是你自己创建的，关联后请检查账号下的 API key。"
+  },
+  "auth.sso.link_notice": {
+    "source": "An account already exists for this email. Sign in the way you usually do to connect your {name} account.",
+    "text": "这个邮箱已有账号。请用原来的方式登录一次，完成和 {name} 账号的关联。"
+  },
+  "auth.sso.link_title": {
+    "source": "Connect your {name} account?",
+    "text": "关联 {name} 账号？"
+  },
+  "auth.sso.linked_toast": {
+    "source": "Single sign-on connected.",
+    "text": "SSO 账号已关联。"
+  },
+  "auth.sso.not_available": {
+    "source": "Your organization has not set up single sign-on here. Use another sign-in method.",
+    "text": "你的机构还没有开通 SSO 登录，请改用其他方式登录。"
+  },
+  "auth.sso.subtitle": {
+    "source": "Enter your work or school email. We will send you to your organization to sign in.",
+    "text": "输入工作或学校邮箱，我们会带你去所在机构的登录页。"
   },
   "auth.validation.combined_max": {
     "source": "Combined use case and discovery response is too long (max 2000 characters)",
@@ -1587,6 +1815,10 @@
     "source": "Batches",
     "text": "批处理"
   },
+  "batches.detail.refresh_failed": {
+    "source": "Could not refresh this batch ({error}). The details below are from the last successful update.",
+    "text": "无法刷新此批处理（{error}）。下方显示的是上次成功更新时的详情。"
+  },
   "batches.detail.cancel_semantics": {
     "source": "Cancelling stops requests that have not started; requests already running finish and are billed. Results so far stay available to download.",
     "text": "取消后，尚未开始的请求不再执行；正在执行的请求会完成并计费。已有结果仍可下载。"
@@ -2003,6 +2235,10 @@
     "source": "Batches",
     "text": "批次"
   },
+  "batches.toast.cancel_finishing": {
+    "source": "This batch is already finishing and can no longer be cancelled.",
+    "text": "该批次已在收尾，无法再取消。"
+  },
   "batches.toast.cancelled": {
     "source": "Batch cancelled.",
     "text": "批次已取消。"
@@ -2295,6 +2531,10 @@
     "source": "Stats",
     "text": "统计"
   },
+  "chrome.footer.openinfra": {
+    "source": "OpenInfra",
+    "text": "OpenInfra"
+  },
   "chrome.footer.status": {
     "source": "Status",
     "text": "服务状态"
@@ -2343,9 +2583,9 @@
     "source": "Stats",
     "text": "统计"
   },
-  "chrome.header.status": {
-    "source": "Status",
-    "text": "服务状态"
+  "chrome.header.openinfra": {
+    "source": "OpenInfra",
+    "text": "OpenInfra"
   },
   "chrome.language.label": {
     "source": "Interface language",
@@ -2480,16 +2720,16 @@
     "text": "API key"
   },
   "dashboard.key_detail.budget_invalid": {
-    "source": "Enter an amount in USD, such as 5 or 12.50, or leave it blank.",
-    "text": "请输入美元金额，例如 5 或 12.50；留空表示不限。"
+    "source": "Enter an amount in {currency}, such as 5 or 12.50, or leave it blank.",
+    "text": "请输入 {currency} 金额，例如 5 或 12.50；留空表示不限。"
   },
   "dashboard.key_detail.created": {
     "source": "Created {date}",
     "text": "创建于 {date}"
   },
   "dashboard.key_detail.daily_budget": {
-    "source": "Daily budget (USD)",
-    "text": "每日预算（美元）"
+    "source": "Daily budget ({currency})",
+    "text": "每日预算（{currency}）"
   },
   "dashboard.key_detail.last_used": {
     "source": "Last used {date}",
@@ -2512,8 +2752,8 @@
     "text": "模型"
   },
   "dashboard.key_detail.monthly_budget": {
-    "source": "Monthly budget (USD)",
-    "text": "每月预算（美元）"
+    "source": "Monthly budget ({currency})",
+    "text": "每月预算（{currency}）"
   },
   "dashboard.key_detail.no_limit": {
     "source": "No limit",
@@ -2586,6 +2826,1086 @@
   "dashboard.keys.more_actions": {
     "source": "Actions for {name}",
     "text": "{name} 的操作"
+  },
+  "openinfra.ago.hours": {
+    "source": "{count}h ago",
+    "text": "{count} 小时前"
+  },
+  "openinfra.ago.just_now": {
+    "source": "just now",
+    "text": "刚刚"
+  },
+  "openinfra.ago.minutes": {
+    "source": "{count}m ago",
+    "text": "{count} 分钟前"
+  },
+  "openinfra.ago.never": {
+    "source": "never",
+    "text": "从未"
+  },
+  "openinfra.ago.seconds": {
+    "source": "{count}s ago",
+    "text": "{count} 秒前"
+  },
+  "openinfra.chart.cache_hit.desc": {
+    "source": "Prefix-cache hit rate in percent: 100 × cached prefill tokens / (cached + new), averaged over each point’s interval. Idle intervals with no tokens are left blank.",
+    "text": "前缀缓存命中率（百分比）：100 × 命中缓存的预填充 token /（命中 + 新算），按每个点的时间段取平均。没有 token 的空闲时段留空。"
+  },
+  "openinfra.chart.cache_hit.title": {
+    "source": "Cache hit",
+    "text": "缓存命中"
+  },
+  "openinfra.chart.cache_source.desc": {
+    "source": "Cached prompt tokens per minute by source: the GPU radix cache vs the host cache.",
+    "text": "每分钟命中缓存的提示词 token，按来源分：GPU 上的基数树缓存与主机缓存。"
+  },
+  "openinfra.chart.cache_source.title": {
+    "source": "Cache source",
+    "text": "缓存来源"
+  },
+  "openinfra.chart.cache_source.unit": {
+    "source": "tokens/min",
+    "text": "token/分钟"
+  },
+  "openinfra.chart.chunked.desc": {
+    "source": "Wall time of one prefill chunk in seconds, not the whole request. Long prompts are split so decode can run between chunks; each chunk is one sample. The full prefill is the prefill series on TTFT.",
+    "text": "一个预填充分块的耗时（秒），不是整个请求。长提示词会被切成块，让解码能在块之间运行；每个分块是一个样本。完整的预填充见 TTFT 图里的预填充曲线。"
+  },
+  "openinfra.chart.chunked.title": {
+    "source": "Chunked prefill",
+    "text": "分块预填充"
+  },
+  "openinfra.chart.chunked.unit": {
+    "source": "s / chunk",
+    "text": "秒/块"
+  },
+  "openinfra.chart.close": {
+    "source": "Close",
+    "text": "关闭"
+  },
+  "openinfra.chart.cpu.desc": {
+    "source": "Host CPU utilization in percent and 1-minute load average from /proc. Load1 is not a percent. Each point is the mean of the per-second samples in its interval.",
+    "text": "主机 CPU 利用率（百分比）和来自 /proc 的 1 分钟平均负载。load1 不是百分比。每个点是其时间段内每秒样本的平均值。"
+  },
+  "openinfra.chart.cpu.title": {
+    "source": "CPU",
+    "text": "CPU"
+  },
+  "openinfra.chart.cpu.unit": {
+    "source": "% util · load (dimensionless)",
+    "text": "利用率 % · 负载（无量纲）"
+  },
+  "openinfra.chart.csv": {
+    "source": "CSV",
+    "text": "CSV"
+  },
+  "openinfra.chart.csv_label": {
+    "source": "CSV: {chart}",
+    "text": "CSV：{chart}"
+  },
+  "openinfra.chart.dcgm_dram.desc": {
+    "source": "DCGM DRAM/HBM active time in percent: memory-pipe utilization × 100.",
+    "text": "DCGM 统计的显存（DRAM/HBM）活跃时间百分比：内存管线利用率 × 100。"
+  },
+  "openinfra.chart.dcgm_dram.title": {
+    "source": "DCGM DRAM",
+    "text": "DCGM 显存活跃"
+  },
+  "openinfra.chart.dcgm_nvlink.desc": {
+    "source": "NVLink transmit and receive throughput in gigabytes per second.",
+    "text": "NVLink 发送和接收吞吐量，单位为 GB/秒。"
+  },
+  "openinfra.chart.dcgm_nvlink.title": {
+    "source": "DCGM NVLink",
+    "text": "DCGM NVLink"
+  },
+  "openinfra.chart.dcgm_pcie.desc": {
+    "source": "PCIe transmit and receive throughput in gigabytes per second.",
+    "text": "PCIe 发送和接收吞吐量，单位为 GB/秒。"
+  },
+  "openinfra.chart.dcgm_pcie.title": {
+    "source": "DCGM PCIe",
+    "text": "DCGM PCIe"
+  },
+  "openinfra.chart.dcgm_tensor.desc": {
+    "source": "DCGM tensor-pipe active time in percent: fraction of time Tensor Cores were busy, × 100.",
+    "text": "DCGM 统计的 Tensor 管线活跃时间百分比：Tensor Core 忙碌时间的占比 × 100。"
+  },
+  "openinfra.chart.dcgm_tensor.title": {
+    "source": "DCGM tensor",
+    "text": "DCGM Tensor"
+  },
+  "openinfra.chart.e2e.desc": {
+    "source": "End-to-end request latency in seconds, from arrival to completion, over requests finished in each point’s interval.",
+    "text": "端到端请求延迟（秒），从到达到完成，统计每个点的时间段内完成的请求。"
+  },
+  "openinfra.chart.e2e.title": {
+    "source": "E2E latency",
+    "text": "端到端延迟"
+  },
+  "openinfra.chart.empty": {
+    "source": "No samples",
+    "text": "暂无样本"
+  },
+  "openinfra.chart.gpu_clock.desc": {
+    "source": "SM clock frequency in megahertz.",
+    "text": "SM 时钟频率，单位为 MHz。"
+  },
+  "openinfra.chart.gpu_clock.title": {
+    "source": "GPU clocks",
+    "text": "GPU 时钟"
+  },
+  "openinfra.chart.gpu_membw.desc": {
+    "source": "Memory-controller / HBM bandwidth utilization in percent from nvidia-smi. This is not VRAM occupancy.",
+    "text": "来自 nvidia-smi 的显存控制器（HBM）带宽利用率百分比。这不是显存占用。"
+  },
+  "openinfra.chart.gpu_membw.title": {
+    "source": "GPU memory bandwidth",
+    "text": "GPU 显存带宽"
+  },
+  "openinfra.chart.gpu_power.desc": {
+    "source": "GPU board power draw in watts.",
+    "text": "GPU 板卡功耗，单位为瓦。"
+  },
+  "openinfra.chart.gpu_power.title": {
+    "source": "GPU power",
+    "text": "GPU 功耗"
+  },
+  "openinfra.chart.gpu_sm.desc": {
+    "source": "SM (streaming multiprocessor) utilization in percent from nvidia-smi. Each point is the mean of the per-second samples in its interval.",
+    "text": "来自 nvidia-smi 的 SM（流式多处理器）利用率百分比。每个点是其时间段内每秒样本的平均值。"
+  },
+  "openinfra.chart.gpu_sm.title": {
+    "source": "GPU SM",
+    "text": "GPU SM"
+  },
+  "openinfra.chart.gpu_temp.desc": {
+    "source": "GPU temperature in degrees Celsius.",
+    "text": "GPU 温度，单位为摄氏度。"
+  },
+  "openinfra.chart.gpu_temp.title": {
+    "source": "GPU temperature",
+    "text": "GPU 温度"
+  },
+  "openinfra.chart.gpu_vram.desc": {
+    "source": "GPU VRAM used as a percent of the card’s total memory.",
+    "text": "已用显存占这张卡总显存的百分比。"
+  },
+  "openinfra.chart.gpu_vram.title": {
+    "source": "GPU VRAM",
+    "text": "GPU 显存"
+  },
+  "openinfra.chart.help": {
+    "source": "Hover for values · scroll to zoom · drag to pan · double-click to reset",
+    "text": "悬停查看数值 · 滚轮缩放 · 拖动平移 · 双击复原"
+  },
+  "openinfra.chart.hicache.desc": {
+    "source": "Host (CPU DRAM) hierarchical KV cache fill in percent. 100% means the host cache is full and further GPU evictions may drop or overwrite.",
+    "text": "主机（CPU 内存）上分层 KV 缓存的占用百分比。100% 表示主机缓存已满，之后 GPU 驱逐的数据可能被丢弃或覆盖。"
+  },
+  "openinfra.chart.hicache.title": {
+    "source": "HiCache host",
+    "text": "HiCache 主机缓存"
+  },
+  "openinfra.chart.hicache_traffic.desc": {
+    "source": "HiCache movement in tokens per minute: backup GPU→host, load-back host→GPU, and device KV slots freed by eviction.",
+    "text": "HiCache 每分钟搬运的 token：备份（GPU→主机）、回载（主机→GPU），以及驱逐释放的设备 KV 槽位。"
+  },
+  "openinfra.chart.hicache_traffic.title": {
+    "source": "HiCache traffic",
+    "text": "HiCache 流量"
+  },
+  "openinfra.chart.hicache_traffic.unit": {
+    "source": "tokens/min",
+    "text": "token/分钟"
+  },
+  "openinfra.chart.http_errors.desc": {
+    "source": "HTTP 4xx and 5xx responses per minute from the engine’s metrics counters.",
+    "text": "引擎指标计数器统计的每分钟 HTTP 4xx 和 5xx 响应数。"
+  },
+  "openinfra.chart.http_errors.title": {
+    "source": "HTTP errors",
+    "text": "HTTP 错误"
+  },
+  "openinfra.chart.http_errors.unit": {
+    "source": "responses/min",
+    "text": "响应/分钟"
+  },
+  "openinfra.chart.itl.desc": {
+    "source": "Inter-token latency after the first token, in milliseconds per output token (decode streaming speed).",
+    "text": "首个 token 之后的 token 间延迟，单位为毫秒/输出 token（解码的流式速度）。"
+  },
+  "openinfra.chart.itl.title": {
+    "source": "ITL",
+    "text": "ITL"
+  },
+  "openinfra.chart.itl.unit": {
+    "source": "ms / token",
+    "text": "毫秒/token"
+  },
+  "openinfra.chart.kv.desc": {
+    "source": "KV cache fill in percent: 100 × used tokens / token capacity.",
+    "text": "KV 缓存占用百分比：100 × 已用 token / token 容量。"
+  },
+  "openinfra.chart.kv.title": {
+    "source": "KV cache",
+    "text": "KV 缓存"
+  },
+  "openinfra.chart.ram.desc": {
+    "source": "Host RAM in use, in gigabytes, from (MemTotal − MemAvailable) / 1024.",
+    "text": "主机已用内存（GB），按 (MemTotal − MemAvailable) / 1024 计算。"
+  },
+  "openinfra.chart.ram.title": {
+    "source": "Host RAM",
+    "text": "主机内存"
+  },
+  "openinfra.chart.ram.unit": {
+    "source": "GB",
+    "text": "GB"
+  },
+  "openinfra.chart.requests.desc": {
+    "source": "Count of requests currently running vs waiting in the engine queue. Each point is the mean of its interval, so a brief peak is flattened.",
+    "text": "引擎中正在运行与排队等待的请求数。每个点是其时间段内的平均值，短暂的峰值会被拉平。"
+  },
+  "openinfra.chart.requests.title": {
+    "source": "Requests",
+    "text": "请求"
+  },
+  "openinfra.chart.requests.unit": {
+    "source": "requests",
+    "text": "请求数"
+  },
+  "openinfra.chart.reset": {
+    "source": "Reset",
+    "text": "复原"
+  },
+  "openinfra.chart.retracts.desc": {
+    "source": "Requests retracted to the queue per second because the KV cache ran out of space (vLLM calls them preemptions). A spike means cache pressure.",
+    "text": "每秒因 KV 缓存空间不足而被撤回队列的请求数（vLLM 称之为抢占）。数值陡增说明缓存吃紧。"
+  },
+  "openinfra.chart.retracts.title": {
+    "source": "KV retracts",
+    "text": "KV 撤回"
+  },
+  "openinfra.chart.retracts.unit": {
+    "source": "requests",
+    "text": "请求数"
+  },
+  "openinfra.chart.rpm.desc": {
+    "source": "Completed requests per minute from the engine request counter (or prefill log lines if the counter is missing).",
+    "text": "每分钟完成的请求数，来自引擎的请求计数器（没有计数器时来自预填充日志）。"
+  },
+  "openinfra.chart.rpm.title": {
+    "source": "Requests / min",
+    "text": "每分钟请求"
+  },
+  "openinfra.chart.rpm.unit": {
+    "source": "requests/min",
+    "text": "请求/分钟"
+  },
+  "openinfra.chart.shape.desc": {
+    "source": "Mean token counts per request in each point’s interval: the full prompt, the uncached (computed) prompt, and the generation length.",
+    "text": "每个点的时间段内每个请求的平均 token 数：完整提示词、未命中缓存（需要计算）的提示词，以及生成长度。"
+  },
+  "openinfra.chart.shape.title": {
+    "source": "Request shape",
+    "text": "请求形态"
+  },
+  "openinfra.chart.shape.unit": {
+    "source": "tokens / request",
+    "text": "token/请求"
+  },
+  "openinfra.chart.spec_length.desc": {
+    "source": "Speculative decoding accept length in tokens per verify step, including the bonus token.",
+    "text": "投机解码的接受长度，单位为每次验证接受的 token 数，包括额外奖励的那个 token。"
+  },
+  "openinfra.chart.spec_length.title": {
+    "source": "Spec accept length",
+    "text": "投机解码接受长度"
+  },
+  "openinfra.chart.spec_length.unit": {
+    "source": "tokens / verify",
+    "text": "token/次验证"
+  },
+  "openinfra.chart.spec_rate.desc": {
+    "source": "Speculative accept rate in percent: 100 × accepted draft tokens / proposed draft tokens.",
+    "text": "投机解码接受率（百分比）：100 × 被接受的草稿 token / 提出的草稿 token。"
+  },
+  "openinfra.chart.spec_rate.title": {
+    "source": "Spec accept rate",
+    "text": "投机解码接受率"
+  },
+  "openinfra.chart.tokens.desc": {
+    "source": "Total tokens per minute: cached prefill + uncached prefill + decode.",
+    "text": "每分钟 token 总数：命中缓存的预填充 + 未命中缓存的预填充 + 解码。"
+  },
+  "openinfra.chart.tokens.title": {
+    "source": "Total tokens/min",
+    "text": "每分钟 token 总数"
+  },
+  "openinfra.chart.tokens.unit": {
+    "source": "tokens/min",
+    "text": "token/分钟"
+  },
+  "openinfra.chart.ttft.desc": {
+    "source": "Time to first token in seconds, averaged over each point’s interval. Queue is the wait before compute, prefill is the prefill forward pass, and the total is TTFT (queue + prefill plus scheduling and tokenizing).",
+    "text": "首 token 延迟（秒），按每个点的时间段取平均。排队是开始计算前的等待，预填充是预填充前向计算，总计就是 TTFT（排队 + 预填充，再加上调度和分词）。"
+  },
+  "openinfra.chart.ttft.title": {
+    "source": "TTFT",
+    "text": "TTFT"
+  },
+  "openinfra.chart.unit": {
+    "source": "Unit",
+    "text": "单位"
+  },
+  "openinfra.chart.waiting.desc": {
+    "source": "Uncached tokens waiting in the prefill queue (token count, not requests).",
+    "text": "预填充队列里等待的未命中缓存 token（是 token 数，不是请求数）。"
+  },
+  "openinfra.chart.waiting.title": {
+    "source": "Waiting tokens",
+    "text": "等待中的 token"
+  },
+  "openinfra.chart.waiting.unit": {
+    "source": "tokens",
+    "text": "token"
+  },
+  "openinfra.chart.zoom": {
+    "source": "Zoom",
+    "text": "放大"
+  },
+  "openinfra.chart.zoom_label": {
+    "source": "Zoom: {chart}",
+    "text": "放大：{chart}"
+  },
+  "openinfra.deploy.empty": {
+    "source": "No engine has reported yet.",
+    "text": "还没有引擎上报数据。"
+  },
+  "openinfra.deploy.title": {
+    "source": "Deployment",
+    "text": "部署"
+  },
+  "openinfra.deploy.waiting": {
+    "source": "{count} waiting",
+    "text": "{count} 个排队中"
+  },
+  "openinfra.deploy_line": {
+    "source": "{name} · GPU {gpus} · {host}",
+    "text": "{name} · GPU {gpus} · {host}"
+  },
+  "openinfra.engine.kpis": {
+    "source": "Engine figures",
+    "text": "推理引擎指标"
+  },
+  "openinfra.engine.subtitle": {
+    "source": "SGLang and vLLM serving",
+    "text": "SGLang 与 vLLM 推理服务"
+  },
+  "openinfra.engine.title": {
+    "source": "Engine",
+    "text": "推理引擎"
+  },
+  "openinfra.engine_card.backup": {
+    "source": "backup/min",
+    "text": "备份/分钟"
+  },
+  "openinfra.engine_card.cache_hit": {
+    "source": "cache hit",
+    "text": "缓存命中"
+  },
+  "openinfra.engine_card.cached_prefill_min": {
+    "source": "cached prefill/min",
+    "text": "缓存预填充/分钟"
+  },
+  "openinfra.engine_card.chunked": {
+    "source": "chunked prefill",
+    "text": "分块预填充"
+  },
+  "openinfra.engine_card.decode_min": {
+    "source": "decode/min",
+    "text": "解码/分钟"
+  },
+  "openinfra.engine_card.device_cache": {
+    "source": "device cache/min",
+    "text": "设备缓存/分钟"
+  },
+  "openinfra.engine_card.e2e": {
+    "source": "e2e",
+    "text": "端到端"
+  },
+  "openinfra.engine_card.engine_util": {
+    "source": "engine util",
+    "text": "引擎利用率"
+  },
+  "openinfra.engine_card.evict": {
+    "source": "evict/min",
+    "text": "驱逐/分钟"
+  },
+  "openinfra.engine_card.generation_tokens": {
+    "source": "gen toks",
+    "text": "生成 token"
+  },
+  "openinfra.engine_card.gpus": {
+    "source": "GPU {indexes}",
+    "text": "GPU {indexes}"
+  },
+  "openinfra.engine_card.hicache": {
+    "source": "HiCache",
+    "text": "HiCache"
+  },
+  "openinfra.engine_card.host_cache": {
+    "source": "host cache/min",
+    "text": "主机缓存/分钟"
+  },
+  "openinfra.engine_card.http_errors": {
+    "source": "HTTP err/min",
+    "text": "HTTP 错误/分钟"
+  },
+  "openinfra.engine_card.in_queue": {
+    "source": "in queue",
+    "text": "排队中"
+  },
+  "openinfra.engine_card.itl": {
+    "source": "ITL",
+    "text": "ITL"
+  },
+  "openinfra.engine_card.kv_fill": {
+    "source": "KV fill",
+    "text": "KV 占用"
+  },
+  "openinfra.engine_card.kv_tokens": {
+    "source": "KV tokens",
+    "text": "KV token"
+  },
+  "openinfra.engine_card.loadback": {
+    "source": "load-back/min",
+    "text": "回载/分钟"
+  },
+  "openinfra.engine_card.prefill": {
+    "source": "prefill",
+    "text": "预填充"
+  },
+  "openinfra.engine_card.prefill_min": {
+    "source": "prefill/min",
+    "text": "预填充/分钟"
+  },
+  "openinfra.engine_card.prompt_tokens": {
+    "source": "prompt toks",
+    "text": "提示词 token"
+  },
+  "openinfra.engine_card.queue": {
+    "source": "queue",
+    "text": "排队"
+  },
+  "openinfra.engine_card.queued": {
+    "source": "queued",
+    "text": "排队中"
+  },
+  "openinfra.engine_card.retracts": {
+    "source": "retracts",
+    "text": "撤回"
+  },
+  "openinfra.engine_card.rpm": {
+    "source": "req/min",
+    "text": "请求/分钟"
+  },
+  "openinfra.engine_card.running": {
+    "source": "running",
+    "text": "运行中"
+  },
+  "openinfra.engine_card.spec_accept": {
+    "source": "spec accept",
+    "text": "投机接受长度"
+  },
+  "openinfra.engine_card.spec_rate": {
+    "source": "spec rate",
+    "text": "投机接受率"
+  },
+  "openinfra.engine_card.total_min": {
+    "source": "total tok/min",
+    "text": "总 token/分钟"
+  },
+  "openinfra.engine_card.ttft": {
+    "source": "TTFT",
+    "text": "TTFT"
+  },
+  "openinfra.engine_card.uncached_prompt": {
+    "source": "uncached prompt",
+    "text": "未缓存提示词"
+  },
+  "openinfra.engine_card.unknown_model": {
+    "source": "unknown model",
+    "text": "未知模型"
+  },
+  "openinfra.error": {
+    "source": "OpenInfra could not be loaded. Try again in a few minutes.",
+    "text": "OpenInfra 加载失败，请过几分钟再试。"
+  },
+  "openinfra.export.cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "openinfra.export.days": {
+    "source": "Days",
+    "text": "天数"
+  },
+  "openinfra.export.desc": {
+    "source": "Download up to 30 days of hourly rollups, the current snapshot and the served totals as JSON. Administrators only.",
+    "text": "以 JSON 下载最多 30 天的小时汇总、当前快照和服务量合计。仅限管理员。"
+  },
+  "openinfra.export.download": {
+    "source": "Download JSON",
+    "text": "下载 JSON"
+  },
+  "openinfra.export.downloading": {
+    "source": "Exporting…",
+    "text": "正在导出…"
+  },
+  "openinfra.export.open": {
+    "source": "Export",
+    "text": "导出"
+  },
+  "openinfra.export.title": {
+    "source": "Export data",
+    "text": "导出数据"
+  },
+  "openinfra.fleet.busy": {
+    "source": "busy",
+    "text": "繁忙"
+  },
+  "openinfra.fleet.degraded": {
+    "source": "degraded",
+    "text": "异常"
+  },
+  "openinfra.fleet.empty": {
+    "source": "No node has reported yet.",
+    "text": "还没有节点上报数据。"
+  },
+  "openinfra.fleet.healthy": {
+    "source": "healthy",
+    "text": "正常"
+  },
+  "openinfra.fleet.node_meta": {
+    "source": "{region} · {gpus} GPU · {util} · CPU {cpu} · load {load} · RAM {used}/{total} GB",
+    "text": "{region} · {gpus} 张 GPU · {util} · CPU {cpu} · 负载 {load} · 内存 {used}/{total} GB"
+  },
+  "openinfra.fleet.offline": {
+    "source": "offline",
+    "text": "离线"
+  },
+  "openinfra.fleet.title": {
+    "source": "GPU fleet",
+    "text": "GPU 集群"
+  },
+  "openinfra.footer": {
+    "source": "Refreshed every {seconds} seconds · hover a chart for values · Ctrl or ⌘ + scroll to zoom · drag to pan · double-click to reset · Zoom opens a chart larger",
+    "text": "每 {seconds} 秒刷新 · 悬停图表查看数值 · 按住 Ctrl 或 ⌘ 滚动以缩放 · 拖动平移 · 双击复原 · 点“放大”查看大图"
+  },
+  "openinfra.gpu.kpis": {
+    "source": "GPU figures",
+    "text": "GPU 指标"
+  },
+  "openinfra.gpu.subtitle": {
+    "source": "SM, memory, power and interconnect",
+    "text": "SM、显存、功耗与互联"
+  },
+  "openinfra.gpu.title": {
+    "source": "GPU",
+    "text": "GPU"
+  },
+  "openinfra.gpu_card.bar": {
+    "source": "Utilization {percent}",
+    "text": "利用率 {percent}"
+  },
+  "openinfra.gpu_card.dram": {
+    "source": "DRAM",
+    "text": "显存活跃"
+  },
+  "openinfra.gpu_card.mem_engine": {
+    "source": "mem eng",
+    "text": "显存带宽"
+  },
+  "openinfra.gpu_card.power": {
+    "source": "power",
+    "text": "功耗"
+  },
+  "openinfra.gpu_card.sm_clock": {
+    "source": "SM clk",
+    "text": "SM 时钟"
+  },
+  "openinfra.gpu_card.temp": {
+    "source": "temp",
+    "text": "温度"
+  },
+  "openinfra.gpu_card.tensor": {
+    "source": "tensor",
+    "text": "Tensor"
+  },
+  "openinfra.gpu_card.util": {
+    "source": "util",
+    "text": "利用率"
+  },
+  "openinfra.gpu_card.vram": {
+    "source": "VRAM",
+    "text": "显存"
+  },
+  "openinfra.history_error": {
+    "source": "The charts could not be refreshed; they show the last history loaded.",
+    "text": "图表未能刷新，显示的是上次加载的历史数据。"
+  },
+  "openinfra.host.kpis": {
+    "source": "Host figures",
+    "text": "主机指标"
+  },
+  "openinfra.host.subtitle": {
+    "source": "CPU and system memory",
+    "text": "CPU 与系统内存"
+  },
+  "openinfra.host.title": {
+    "source": "Host",
+    "text": "主机"
+  },
+  "openinfra.kpi.cache_hit": {
+    "source": "Cache hit",
+    "text": "缓存命中"
+  },
+  "openinfra.kpi.cache_hit_hint": {
+    "source": "{range} · prefix cache",
+    "text": "{range} · 前缀缓存"
+  },
+  "openinfra.kpi.cpu": {
+    "source": "CPU",
+    "text": "CPU"
+  },
+  "openinfra.kpi.cpu_hint": {
+    "source": "{range} · load {load}",
+    "text": "{range} · 负载 {load}"
+  },
+  "openinfra.kpi.kv_fill": {
+    "source": "KV fill",
+    "text": "KV 占用"
+  },
+  "openinfra.kpi.kv_fill_hint": {
+    "source": "{range} · {tokens} tokens",
+    "text": "{range} · {tokens} token"
+  },
+  "openinfra.kpi.memory_hint": {
+    "source": "{range} · {used} / {total} GB",
+    "text": "{range} · {used} / {total} GB"
+  },
+  "openinfra.kpi.queue": {
+    "source": "Queue",
+    "text": "排队"
+  },
+  "openinfra.kpi.queue_hint": {
+    "source": "{range} · {running} running",
+    "text": "{range} · {running} 个运行中"
+  },
+  "openinfra.kpi.ram": {
+    "source": "RAM",
+    "text": "内存"
+  },
+  "openinfra.kpi.sm": {
+    "source": "SM util",
+    "text": "SM 利用率"
+  },
+  "openinfra.kpi.sm_hint": {
+    "source": "{range} · tensor {tensor}",
+    "text": "{range} · Tensor {tensor}"
+  },
+  "openinfra.kpi.tokens": {
+    "source": "Prefill + decode",
+    "text": "预填充 + 解码"
+  },
+  "openinfra.kpi.tokens_hint": {
+    "source": "{range} · tokens / min",
+    "text": "{range} · token/分钟"
+  },
+  "openinfra.kpi.vram": {
+    "source": "VRAM",
+    "text": "显存"
+  },
+  "openinfra.loading": {
+    "source": "Loading OpenInfra…",
+    "text": "正在加载 OpenInfra…"
+  },
+  "openinfra.meta_description": {
+    "source": "Live GPU, host and inference-engine metrics from the servers behind {app_name}.",
+    "text": "{app_name} 背后服务器的实时 GPU、主机和推理引擎指标。"
+  },
+  "openinfra.meta_title": {
+    "source": "OpenInfra | {app_name}",
+    "text": "OpenInfra | {app_name}"
+  },
+  "openinfra.range.24h": {
+    "source": "24h",
+    "text": "24 小时"
+  },
+  "openinfra.range.24h_title": {
+    "source": "20-minute averages",
+    "text": "每 20 分钟平均"
+  },
+  "openinfra.range.15m": {
+    "source": "15m",
+    "text": "15 分钟"
+  },
+  "openinfra.range.15m_title": {
+    "source": "5-second averages",
+    "text": "每 5 秒平均"
+  },
+  "openinfra.range.2h": {
+    "source": "2h",
+    "text": "2 小时"
+  },
+  "openinfra.range.2h_title": {
+    "source": "1-minute averages",
+    "text": "每分钟平均"
+  },
+  "openinfra.range.7d": {
+    "source": "7d",
+    "text": "7 天"
+  },
+  "openinfra.range.7d_title": {
+    "source": "hourly averages",
+    "text": "每小时平均"
+  },
+  "openinfra.range.avg_days": {
+    "source": "{days}d avg",
+    "text": "{days} 天平均"
+  },
+  "openinfra.range.avg_hours": {
+    "source": "{hours}h avg",
+    "text": "{hours} 小时平均"
+  },
+  "openinfra.range.avg_minutes": {
+    "source": "{minutes}m avg",
+    "text": "{minutes} 分钟平均"
+  },
+  "openinfra.range.live": {
+    "source": "live",
+    "text": "实时"
+  },
+  "openinfra.refresh": {
+    "source": "Refresh",
+    "text": "刷新"
+  },
+  "openinfra.refresh_error": {
+    "source": "The latest numbers could not be loaded; the page shows the last ones.",
+    "text": "最新数据未能加载，页面显示的是上一次的数据。"
+  },
+  "openinfra.refreshing": {
+    "source": "Refreshing…",
+    "text": "正在刷新…"
+  },
+  "openinfra.requests.anonymized": {
+    "source": "anonymized · no prompts",
+    "text": "已匿名 · 不含提示词"
+  },
+  "openinfra.requests.col_batch": {
+    "source": "batch",
+    "text": "批大小"
+  },
+  "openinfra.requests.col_cache": {
+    "source": "cache",
+    "text": "缓存"
+  },
+  "openinfra.requests.col_decode": {
+    "source": "decode",
+    "text": "解码速度"
+  },
+  "openinfra.requests.col_e2e": {
+    "source": "e2e",
+    "text": "端到端"
+  },
+  "openinfra.requests.col_in": {
+    "source": "in",
+    "text": "输入"
+  },
+  "openinfra.requests.col_model": {
+    "source": "model",
+    "text": "模型"
+  },
+  "openinfra.requests.col_out": {
+    "source": "out",
+    "text": "输出"
+  },
+  "openinfra.requests.col_out_title": {
+    "source": "Generated tokens until the request leaves the decode batch, from generation throughput × time / running",
+    "text": "请求离开解码批次前生成的 token 数，按生成吞吐量 × 时间 / 运行中请求数估算"
+  },
+  "openinfra.requests.col_prefill": {
+    "source": "prefill",
+    "text": "预填充"
+  },
+  "openinfra.requests.col_spec": {
+    "source": "spec",
+    "text": "投机解码"
+  },
+  "openinfra.requests.col_time": {
+    "source": "time",
+    "text": "时间"
+  },
+  "openinfra.requests.col_tpot": {
+    "source": "TPOT",
+    "text": "TPOT"
+  },
+  "openinfra.requests.col_ttft": {
+    "source": "TTFT",
+    "text": "TTFT"
+  },
+  "openinfra.requests.col_uncached": {
+    "source": "uncached",
+    "text": "未缓存"
+  },
+  "openinfra.requests.count": {
+    "source": "{count} anonymized · no prompts",
+    "text": "{count} 条，已匿名 · 不含提示词"
+  },
+  "openinfra.requests.empty": {
+    "source": "No per-request metadata yet for this deployment. Rows appear after the next reporter flush from engine logs.",
+    "text": "这个部署还没有单个请求的数据。下次上报程序从引擎日志上报后，这里就会出现。"
+  },
+  "openinfra.requests.help": {
+    "source": "Per-request shape and latency from engine logs. No prompts, completions, IP addresses or request ids. Out is generated tokens until the request leaves the decode batch (from generation throughput × time / running).",
+    "text": "来自引擎日志的单个请求形态和延迟。不含提示词、生成内容、IP 地址或请求 ID。输出是请求离开解码批次前生成的 token 数（按生成吞吐量 × 时间 / 运行中请求数估算）。"
+  },
+  "openinfra.requests.title": {
+    "source": "Recent requests",
+    "text": "最近的请求"
+  },
+  "openinfra.series.backup": {
+    "source": "backup",
+    "text": "备份"
+  },
+  "openinfra.series.device": {
+    "source": "device",
+    "text": "设备"
+  },
+  "openinfra.series.evict": {
+    "source": "evict",
+    "text": "驱逐"
+  },
+  "openinfra.series.generation": {
+    "source": "generation",
+    "text": "生成"
+  },
+  "openinfra.series.host": {
+    "source": "host",
+    "text": "主机"
+  },
+  "openinfra.series.load1": {
+    "source": "load1",
+    "text": "负载 1 分钟"
+  },
+  "openinfra.series.loadback": {
+    "source": "load-back",
+    "text": "回载"
+  },
+  "openinfra.series.prefill": {
+    "source": "prefill",
+    "text": "预填充"
+  },
+  "openinfra.series.prompt": {
+    "source": "prompt",
+    "text": "提示词"
+  },
+  "openinfra.series.queue": {
+    "source": "queue",
+    "text": "排队"
+  },
+  "openinfra.series.queued": {
+    "source": "queued",
+    "text": "排队中"
+  },
+  "openinfra.series.running": {
+    "source": "running",
+    "text": "运行中"
+  },
+  "openinfra.series.rx": {
+    "source": "RX",
+    "text": "接收"
+  },
+  "openinfra.series.ttft": {
+    "source": "TTFT",
+    "text": "TTFT"
+  },
+  "openinfra.series.tx": {
+    "source": "TX",
+    "text": "发送"
+  },
+  "openinfra.series.uncached": {
+    "source": "uncached",
+    "text": "未缓存"
+  },
+  "openinfra.series.used_gb": {
+    "source": "used GB",
+    "text": "已用 GB"
+  },
+  "openinfra.series.util": {
+    "source": "util %",
+    "text": "利用率 %"
+  },
+  "openinfra.served.cache": {
+    "source": "cache",
+    "text": "缓存"
+  },
+  "openinfra.served.day": {
+    "source": "Last 24 hours",
+    "text": "最近 24 小时"
+  },
+  "openinfra.served.day_window": {
+    "source": "1 day",
+    "text": "1 天"
+  },
+  "openinfra.served.decode": {
+    "source": "decode",
+    "text": "解码"
+  },
+  "openinfra.served.hit": {
+    "source": "Window cache hit {percent}",
+    "text": "窗口内缓存命中率 {percent}"
+  },
+  "openinfra.served.hour": {
+    "source": "Last hour",
+    "text": "最近 1 小时"
+  },
+  "openinfra.served.hour_window": {
+    "source": "60 min",
+    "text": "60 分钟"
+  },
+  "openinfra.served.mix": {
+    "source": "Token mix: cache {cache}, prefill {prefill}, decode {decode}",
+    "text": "token 构成：缓存 {cache}，预填充 {prefill}，解码 {decode}"
+  },
+  "openinfra.served.no_prefill": {
+    "source": "No prefill tokens in this window",
+    "text": "这个窗口内没有预填充 token"
+  },
+  "openinfra.served.prefill": {
+    "source": "prefill",
+    "text": "预填充"
+  },
+  "openinfra.served.requests": {
+    "source": "requests",
+    "text": "请求"
+  },
+  "openinfra.served.subtitle": {
+    "source": "Requests and tokens delivered · last hour and last 24 hours",
+    "text": "已交付的请求和 token · 最近 1 小时与最近 24 小时"
+  },
+  "openinfra.served.title": {
+    "source": "Served",
+    "text": "服务量"
+  },
+  "openinfra.served.tokens": {
+    "source": "tokens",
+    "text": "token"
+  },
+  "openinfra.status.degraded": {
+    "source": "degraded",
+    "text": "异常"
+  },
+  "openinfra.status.idle": {
+    "source": "idle",
+    "text": "空闲"
+  },
+  "openinfra.status.offline": {
+    "source": "offline",
+    "text": "离线"
+  },
+  "openinfra.status.online": {
+    "source": "online",
+    "text": "在线"
+  },
+  "openinfra.status.unknown": {
+    "source": "unknown",
+    "text": "未知"
+  },
+  "openinfra.subtitle": {
+    "source": "Live GPU, host and inference-engine metrics from this deployment’s own servers.",
+    "text": "这个部署自有服务器的实时 GPU、主机和推理引擎指标。"
+  },
+  "openinfra.tabs.deployments": {
+    "source": "Deployments",
+    "text": "部署"
+  },
+  "openinfra.tabs.range": {
+    "source": "Time range",
+    "text": "时间范围"
+  },
+  "openinfra.title": {
+    "source": "OpenInfra",
+    "text": "OpenInfra"
+  },
+  "openinfra.unavailable": {
+    "source": "OpenInfra is not published for this site.",
+    "text": "这个站点没有公开 OpenInfra。"
+  },
+  "openinfra.updated": {
+    "source": "Updated {ago}",
+    "text": "{ago}更新"
+  },
+  "settings.reauth.sso_button": {
+    "source": "Confirm with {name}",
+    "text": "去 {name} 确认身份"
+  },
+  "settings.reauth.sso_confirmed": {
+    "source": "Identity confirmed. You can continue.",
+    "text": "身份已确认，可以继续。"
+  },
+  "settings.reauth.sso_required": {
+    "source": "Confirm your identity with {name} to continue.",
+    "text": "请先去 {name} 确认身份，再继续。"
+  },
+  "settings.sso.connect": {
+    "source": "Connect an SSO account",
+    "text": "关联 SSO 账号"
+  },
+  "settings.sso.connected_on": {
+    "source": "Connected {date}",
+    "text": "关联于 {date}"
+  },
+  "settings.sso.connected_toast": {
+    "source": "Single sign-on connected.",
+    "text": "SSO 账号已关联。"
+  },
+  "settings.sso.description": {
+    "source": "Organization accounts that can sign in to this account.",
+    "text": "可以登录当前账号的机构账号。"
+  },
+  "settings.sso.disconnect": {
+    "source": "Disconnect",
+    "text": "解除关联"
+  },
+  "settings.sso.disconnected_toast": {
+    "source": "Single sign-on disconnected.",
+    "text": "已解除 SSO 关联。"
+  },
+  "settings.sso.dismiss_error": {
+    "source": "Dismiss",
+    "text": "关闭"
+  },
+  "settings.sso.empty": {
+    "source": "No organization account is connected.",
+    "text": "还没有关联机构账号。"
+  },
+  "settings.sso.last_method": {
+    "source": "This is the only way to sign in to this account. Set a password before disconnecting it.",
+    "text": "这是当前账号唯一的登录方式。请先设置密码，再解除关联。"
+  },
+  "settings.sso.needs_password": {
+    "source": "Set a password before changing single sign-on.",
+    "text": "请先设置密码，再修改 SSO 关联。"
+  },
+  "settings.sso.title": {
+    "source": "Single sign-on",
+    "text": "SSO 登录"
+  },
+  "settings.sso.unavailable_badge": {
+    "source": "No longer available",
+    "text": "已不可用"
   },
   "dashboard.keys.col_actions": {
     "source": "Actions",
@@ -2715,22 +4035,6 @@
     "source": "API key renamed.",
     "text": "API key 已重命名。"
   },
-  "dashboard.keys.reveal_needs_password": {
-    "source": "Showing a saved key needs your password. Set one in Settings, or regenerate the key to see a new one.",
-    "text": "显示已保存的 key 需要你的密码。请先在设置中设置密码，或者重新生成这个 key 来查看新的 key。"
-  },
-  "dashboard.keys.reveal_password": {
-    "source": "Password",
-    "text": "密码"
-  },
-  "dashboard.keys.reveal_prompt": {
-    "source": "Enter your password to see this key in full.",
-    "text": "输入密码，查看完整的 key。"
-  },
-  "dashboard.keys.reveal_title": {
-    "source": "Confirm it's you",
-    "text": "确认是你本人"
-  },
   "dashboard.keys.revoke": {
     "source": "Revoke",
     "text": "吊销"
@@ -2792,8 +4096,12 @@
     "text": "模型"
   },
   "dashboard.models.col_price": {
-    "source": "USD / 1M tokens",
-    "text": "美元 / 百万 token"
+    "source": "{currency} / 1M tokens",
+    "text": "{currency} / 百万 token"
+  },
+  "dashboard.models.col_price_any": {
+    "source": "Price / 1M tokens",
+    "text": "价格 / 百万 token"
   },
   "dashboard.models.copied_toast": {
     "source": "Model ID copied to clipboard",
@@ -3028,7 +4336,7 @@
     "text": "根据请求日志估算出的内部成本。“今天”和“本月”都从 UTC 时间 00:00 开始算，也就是每日额度重置的时刻。这不是账单，只是让你心里有数。"
   },
   "dashboard.usage.footnote": {
-    "source": "All prompts and responses are logged and may be open-sourced after anonymization. Free within plan limits; dollar amounts are attribution from logs, not invoices.",
+    "source": "All prompts and responses are logged and may be open-sourced after anonymization. Free within plan limits; amounts are attribution from logs, not invoices.",
     "text": "所有提示词和回复都会被记录，匿名化处理后可能会开源。套餐额度内免费；这里的金额只是根据日志做的成本归属，不是账单。"
   },
   "dashboard.usage.help_label": {
@@ -4201,10 +5509,6 @@
     "source": "9. Changes to These Terms",
     "text": "9. 条款变更"
   },
-  "console.nav.projects": {
-    "source": "Projects",
-    "text": "项目"
-  },
   "dashboard.keys.project_label": {
     "source": "Project",
     "text": "项目"
@@ -4233,13 +5537,9 @@
     "source": "Project created.",
     "text": "项目已创建。"
   },
-  "dashboard.projects.daily_budget": {
-    "source": "Daily {amount}",
-    "text": "每日 {amount}"
-  },
   "dashboard.projects.daily_label": {
-    "source": "Daily budget (USD)",
-    "text": "每日预算（美元）"
+    "source": "Daily budget ({currency})",
+    "text": "每日预算（{currency}）"
   },
   "dashboard.projects.default_badge": {
     "source": "Default",
@@ -4249,29 +5549,13 @@
     "source": "Edit Project",
     "text": "编辑项目"
   },
-  "dashboard.projects.empty": {
-    "source": "No projects yet.",
-    "text": "暂无项目。"
-  },
   "dashboard.projects.invalid_limits": {
     "source": "Enter non-negative budgets and a positive whole concurrency limit.",
     "text": "请输入非负预算和正整数并发限制。"
   },
-  "dashboard.projects.key_count": {
-    "source": "{count} key(s)",
-    "text": "{count} 个密钥"
-  },
-  "dashboard.projects.load_failed": {
-    "source": "Failed to load projects. Please try again later.",
-    "text": "无法加载项目，请稍后重试。"
-  },
-  "dashboard.projects.monthly_budget": {
-    "source": "Monthly {amount}",
-    "text": "每月 {amount}"
-  },
   "dashboard.projects.monthly_label": {
-    "source": "Monthly budget (USD)",
-    "text": "每月预算（美元）"
+    "source": "Monthly budget ({currency})",
+    "text": "每月预算（{currency}）"
   },
   "dashboard.projects.name_label": {
     "source": "Name",
@@ -4281,17 +5565,9 @@
     "source": "Name is required.",
     "text": "请输入名称。"
   },
-  "dashboard.projects.no_daily_budget": {
-    "source": "No daily budget",
-    "text": "未设置每日预算"
-  },
   "dashboard.projects.no_limit": {
     "source": "No limit",
     "text": "无限制"
-  },
-  "dashboard.projects.no_monthly_budget": {
-    "source": "No monthly budget",
-    "text": "未设置每月预算"
   },
   "dashboard.projects.spend_month": {
     "source": "{amount} this month",
@@ -4301,21 +5577,9 @@
     "source": "{amount} today",
     "text": "今日 {amount}"
   },
-  "dashboard.projects.subtitle": {
-    "source": "Group API keys under a shared budget and model allowlist. Keys without a project use your Default project.",
-    "text": "将 API 密钥分组，共享预算和模型允许列表。未指定项目的密钥使用默认项目。"
-  },
-  "dashboard.projects.title": {
-    "source": "Projects",
-    "text": "项目"
-  },
   "dashboard.projects.updated_toast": {
     "source": "Project updated.",
     "text": "项目已更新。"
-  },
-  "common.edit": {
-    "source": "Edit",
-    "text": "编辑"
   },
   "dashboard.keys.project_default": {
     "source": "Default",
@@ -4364,5 +5628,205 @@
   "dashboard.projects.pick_a_model": {
     "source": "Pick at least one model, or allow all models.",
     "text": "至少选择一个模型，或允许全部模型。"
+  },
+  "dashboard.key_detail.project_limits": {
+    "source": "Project {name} limits this key too, together with its other keys: {summary}.",
+    "text": "项目 {name} 的限额也作用于这个 Key，与项目里的其他 Key 共用：{summary}。"
+  },
+  "dashboard.keys.add_key": {
+    "source": "Add key",
+    "text": "添加 Key"
+  },
+  "dashboard.keys.archived_projects": {
+    "source": "Archived projects",
+    "text": "已归档的项目"
+  },
+  "dashboard.keys.new_project": {
+    "source": "New project",
+    "text": "新建项目"
+  },
+  "dashboard.keys.project_actions": {
+    "source": "Actions for {name}",
+    "text": "{name} 的操作"
+  },
+  "dashboard.keys.project_empty": {
+    "source": "No keys in this project yet.",
+    "text": "这个项目里还没有 Key。"
+  },
+  "dashboard.projects.concurrency_cap": {
+    "source": "Up to {count} at once",
+    "text": "最多同时 {count} 个"
+  },
+  "dashboard.projects.create_intro": {
+    "source": "A project groups keys under one budget and model allowlist. Keys you create without picking a project go to Default.",
+    "text": "项目把多个 Key 归到同一份预算和模型白名单下。创建 Key 时不选项目，就会放进 Default。"
+  },
+  "dashboard.projects.edit_limits": {
+    "source": "Edit limits",
+    "text": "编辑限额"
+  },
+  "dashboard.projects.models_count": {
+    "source": "{count} model(s)",
+    "text": "{count} 个模型"
+  },
+  "dashboard.projects.spend_month_of": {
+    "source": "{amount} of {budget} this month",
+    "text": "本月 {amount} / {budget}"
+  },
+  "dashboard.projects.spend_today_of": {
+    "source": "{amount} of {budget} today",
+    "text": "今日 {amount} / {budget}"
+  },
+  "dashboard.projects.load_failed": {
+    "source": "Failed to load projects. Please try again later.",
+    "text": "无法加载项目，请稍后重试。"
+  },
+  "dashboard.keys.default_project_hint": {
+    "source": "Your keys share the Default project, which has no limits of its own.",
+    "text": "你的 Key 都在 Default 项目里，这个项目目前没有设自己的限额。"
+  },
+  "dashboard.keys.default_project_limits": {
+    "source": "Set limits for Default",
+    "text": "为 Default 设置限额"
+  },
+  "two_factor.cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "two_factor.code.hint": {
+    "source": "Six digits from your authenticator app. Without your device, enter one of your recovery codes.",
+    "text": "验证器应用中的 6 位数字。设备不在身边时，可以输入一个恢复码。"
+  },
+  "two_factor.code.label": {
+    "source": "Authentication code",
+    "text": "验证码"
+  },
+  "two_factor.codes.copied": {
+    "source": "Copied",
+    "text": "已复制"
+  },
+  "two_factor.codes.copy": {
+    "source": "Copy",
+    "text": "复制"
+  },
+  "two_factor.codes.done": {
+    "source": "I have saved them",
+    "text": "我已保存"
+  },
+  "two_factor.codes.keep": {
+    "source": "Save these recovery codes somewhere safe, away from your phone. Each one works once in place of a code from the app, and they are not shown again.",
+    "text": "请把这些恢复码保存在安全的地方，不要只存在手机里。每个恢复码可以代替验证器的验证码使用一次，之后不会再显示。"
+  },
+  "two_factor.codes.label": {
+    "source": "Recovery codes",
+    "text": "恢复码"
+  },
+  "two_factor.prompt.environment_changed": {
+    "source": "This session was verified in a different browser or app. Enter a code to keep using it here.",
+    "text": "这个登录状态是在另一个浏览器或应用中验证的。请输入验证码，才能在这里继续使用。"
+  },
+  "two_factor.prompt.stale": {
+    "source": "This change needs a code from the last few minutes. Enter one to continue.",
+    "text": "这项更改需要最近几分钟内输入过的验证码。请输入验证码以继续。"
+  },
+  "two_factor.prompt.title": {
+    "source": "Two-factor authentication",
+    "text": "两步验证"
+  },
+  "two_factor.prompt.unverified": {
+    "source": "Enter a code from your authenticator app to continue.",
+    "text": "请输入验证器应用中的验证码以继续。"
+  },
+  "two_factor.remove.body": {
+    "source": "The authenticator app and every recovery code stop working for this account.",
+    "text": "此账户的验证器应用和所有恢复码都将失效。"
+  },
+  "two_factor.remove.busy": {
+    "source": "Turning off…",
+    "text": "关闭中…"
+  },
+  "two_factor.remove.confirm": {
+    "source": "Turn off",
+    "text": "关闭"
+  },
+  "two_factor.remove.keep": {
+    "source": "Keep it on",
+    "text": "保持开启"
+  },
+  "two_factor.remove.title": {
+    "source": "Turn off two-factor authentication?",
+    "text": "关闭两步验证？"
+  },
+  "two_factor.settings.begin": {
+    "source": "Add authenticator app",
+    "text": "添加验证器应用"
+  },
+  "two_factor.settings.description": {
+    "source": "A code from an authenticator app on your phone, asked for before administrator access. A copied session or password is not enough without it.",
+    "text": "使用管理员权限前，需要输入手机上验证器应用的验证码。没有它，仅凭被复制的登录状态或密码无法使用管理员权限。"
+  },
+  "two_factor.settings.few_codes": {
+    "source": "Few recovery codes are left. Make a new set, so that losing your device does not lock you out.",
+    "text": "恢复码所剩不多。请生成一组新的，以免丢失设备后无法登录管理后台。"
+  },
+  "two_factor.settings.needs_password": {
+    "source": "Adding an authenticator app is confirmed with your password, and this account has none. Set a password first.",
+    "text": "添加验证器应用需要用密码确认，而此账户还没有密码。请先设置密码。"
+  },
+  "two_factor.settings.new_codes": {
+    "source": "New recovery codes",
+    "text": "生成新的恢复码"
+  },
+  "two_factor.settings.on": {
+    "source": "Authenticator app added. Recovery codes left: {count}",
+    "text": "已添加验证器应用。剩余恢复码：{count}"
+  },
+  "two_factor.settings.on_badge": {
+    "source": "On",
+    "text": "已开启"
+  },
+  "two_factor.settings.password": {
+    "source": "Your password",
+    "text": "你的密码"
+  },
+  "two_factor.settings.remove": {
+    "source": "Turn off",
+    "text": "关闭"
+  },
+  "two_factor.settings.replace": {
+    "source": "Change authenticator app",
+    "text": "更换验证器应用"
+  },
+  "two_factor.settings.required": {
+    "source": "Administrator access is off for this account until it has an authenticator app.",
+    "text": "此账户添加验证器应用之前，无法使用管理员权限。"
+  },
+  "two_factor.settings.title": {
+    "source": "Two-Factor Authentication",
+    "text": "两步验证"
+  },
+  "two_factor.setup.confirm": {
+    "source": "Turn on",
+    "text": "开启"
+  },
+  "two_factor.setup.manual": {
+    "source": "Cannot scan it? Enter this key in the app:",
+    "text": "无法扫描？请在应用中手动输入此密钥："
+  },
+  "two_factor.setup.qr_title": {
+    "source": "QR code for your authenticator app",
+    "text": "用于验证器应用的二维码"
+  },
+  "two_factor.setup.scan": {
+    "source": "Scan this code with an authenticator app, such as Duo Mobile, Google Authenticator or 1Password. Then enter the six digits the app shows.",
+    "text": "用验证器应用（如 Duo Mobile、Google Authenticator 或 1Password）扫描此二维码，然后输入应用显示的 6 位数字。"
+  },
+  "two_factor.verify": {
+    "source": "Verify",
+    "text": "验证"
+  },
+  "two_factor.verifying": {
+    "source": "Verifying…",
+    "text": "验证中…"
   }
 }

@@ -8,6 +8,7 @@ import toast from 'react-hot-toast';
 import UsersTab from './index';
 import {
   approveUser,
+  batchApproveUsers,
   getUserDetail,
   listModelVisibility,
   listUsers,
@@ -18,6 +19,50 @@ import {
 } from '@/lib/api/admin';
 
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
+
+/** The administrator's single sign-on confirmation; none unless a test sets one. */
+const adminSso = vi.hoisted(() => ({
+  current: null as null | {
+    provider: { id: string; name: string };
+    purpose: 'admin_action';
+    confirmed: boolean;
+    draft: string | null;
+    settle: (error?: unknown) => void;
+    returnTo: string;
+    userId: string;
+  },
+}));
+vi.mock('@/components/features/admin/confirm/adminSsoReauth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/features/admin/confirm/adminSsoReauth')>()),
+  useAdminSsoReauth: () => adminSso.current,
+  useSpendAdminSso:
+    () =>
+    async <T,>(write: () => Promise<T>): Promise<T> => {
+      try {
+        const result = await write();
+        adminSso.current?.settle();
+        return result;
+      } catch (error) {
+        adminSso.current?.settle(error);
+        throw error;
+      }
+    },
+}));
+
+/** Back from the provider, confirmed: the next guarded action needs no password. */
+function confirmedSso() {
+  const settle = vi.fn();
+  adminSso.current = {
+    provider: { id: 'okta', name: 'Okta' },
+    purpose: 'admin_action',
+    confirmed: true,
+    draft: null,
+    settle,
+    returnTo: '/dashboard/admin/users',
+    userId: 'u-admin',
+  };
+  return settle;
+}
 vi.mock('next/navigation', () => {
   const search = new URLSearchParams();
   const router = { replace: vi.fn() };
@@ -31,15 +76,19 @@ vi.mock('@/lib/api/admin', () => ({
   listUsers: vi.fn(),
   getBulkUsageTotals: vi.fn(),
   getUserDetail: vi.fn(),
+  // The projects panel loads on its own; these tests are about the rest.
+  getUserProjects: vi.fn(() => new Promise(() => {})),
   listModelVisibility: vi.fn(),
   updateUser: vi.fn(),
   approveUser: vi.fn(),
+  batchApproveUsers: vi.fn(),
   rejectUser: vi.fn(),
   deleteUser: vi.fn(),
   resumeUser: vi.fn(),
   hardDeleteUser: vi.fn(),
 }));
 vi.mock('./SummaryCards', () => ({ SummaryCards: () => null }));
+vi.mock('./UserTagsPanel', () => ({ UserTagsPanel: () => null }));
 vi.mock('./SavedViews', () => ({ SavedViews: () => null }));
 vi.mock('./FilterBar', () => ({ FilterBar: () => null }));
 vi.mock('./hooks/useUserCostHistory', () => ({ useBulkCostHistory: () => ({ data: {} }) }));
@@ -252,4 +301,97 @@ it('shows a failed rejection inside its confirmation instead of a toast', async 
   expect(rejectUser).toHaveBeenCalledTimes(2);
   expect(rejectUser).toHaveBeenLastCalledWith('fixture-user', 'not a student');
   expect(toast.success).toHaveBeenCalledWith('Rejected fixture@example.test');
+});
+
+function mockPendingList(...ids: string[]) {
+  vi.mocked(listUsers).mockResolvedValue({
+    total: ids.length,
+    users: ids.map((id) => ({
+      ...listedUser('pending_approval'),
+      id,
+      email: `${id}@example.test`,
+    })),
+    status_counts: {
+      all: ids.length,
+      active: 0,
+      pending_approval: ids.length,
+      suspended: 0,
+      rejected: 0,
+      deleted: 0,
+    },
+  });
+}
+
+it('approves the selected users in one request and names the ones left out', async () => {
+  mockPendingList('ann', 'bob', 'cat');
+  vi.mocked(batchApproveUsers).mockResolvedValue({
+    approved: [
+      { user_id: 'ann', email: 'ann@example.test' },
+      { user_id: 'cat', email: 'cat@example.test' },
+    ],
+    skipped: [{ user_id: 'bob', reason: 'not_pending', status: 'active' }],
+    message: 'Approved 2 users. 1 not approved: no longer pending or not found.',
+  });
+  renderUsers();
+
+  fireEvent.click(
+    await screen.findByRole('checkbox', { name: 'Select all pending users on this page' }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+  const dialog = screen.getByRole('dialog', { name: 'Approve 3 users?' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve 3' }));
+
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Approved 2 users'));
+  expect(toast.error).toHaveBeenCalledWith('Not approved, no longer pending: bob@example.test');
+  expect(vi.mocked(batchApproveUsers).mock.calls).toEqual([[['ann', 'bob', 'cat']]]);
+  expect(approveUser).not.toHaveBeenCalled();
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+});
+
+it('says in the confirmation when none of the selected users could be approved', async () => {
+  mockPendingList('ann');
+  vi.mocked(batchApproveUsers).mockResolvedValue({
+    approved: [],
+    skipped: [{ user_id: 'ann', reason: 'not_pending', status: 'rejected' }],
+    message: 'Approved 0 users. 1 not approved: no longer pending or not found.',
+  });
+  renderUsers();
+
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Select ann@example.test' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+  const dialog = screen.getByRole('dialog', { name: 'Approve ann@example.test?' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+    'None of the selected users was approved: ann@example.test is no longer pending.',
+  );
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(toast.error).not.toHaveBeenCalled();
+});
+
+it('spends a single sign-on confirmation on a raised role, so the next one asks again', async () => {
+  const settle = confirmedSso();
+  mockList('active');
+  vi.mocked(getUserDetail)
+    .mockResolvedValueOnce(detail())
+    .mockResolvedValueOnce(detail({ role: 'admin' }));
+  vi.mocked(updateUser).mockResolvedValueOnce({
+    user_id: 'fixture-user',
+    updated_fields: ['role'],
+    message: 'ok',
+  });
+  renderUsers();
+
+  fireEvent.click(await screen.findByText('fixture@example.test'));
+  await screen.findByRole('combobox', { name: 'Role' });
+  chooseOption('Role', 'admin');
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(within(dialog).queryByLabelText('Your password')).not.toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(vi.mocked(updateUser).mock.calls).toEqual([['fixture-user', { role: 'admin' }]]);
+  expect(settle).toHaveBeenCalledWith();
+  adminSso.current = null;
 });

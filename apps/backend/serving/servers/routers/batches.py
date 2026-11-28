@@ -42,10 +42,7 @@ This router owns admission and the HTTP shapes:
   retired Message Batches API (``/v1/messages/batches``) stored, which are
   read, cancelled, deleted and downloaded here like any other.
 
-Design records: ``docs/agents/specs/2026-10-25-batch-inference-design.md``,
-``docs/agents/specs/2026-10-26-batch-api-expansion-design.zh.md``,
-``docs/agents/specs/2026-10-27-batch-default-availability-amendment.zh.md`` and
-``docs/agents/specs/2026-10-28-unified-batch-api-amendment.zh.md``.
+User documentation: ``docs/developer/batches.md``.
 """
 
 from __future__ import annotations
@@ -83,6 +80,7 @@ from serving.batch.schemas import (
     BatchResult,
     BatchResultResponse,
     BatchResultsPage,
+    BatchRetryFailed,
     BatchUsage,
 )
 from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item
@@ -102,6 +100,7 @@ from serving.servers.routers.files import content_disposition, jsonl_download
 from serving.storage.batch_store import (
     PHASE_SEALED,
     PHASE_VALIDATING,
+    RETRYABLE_ITEM_ERROR_CODES,
     SURFACE_OPENAI_FILE,
     SURFACE_OPENAI_INLINE,
     TARGET_MESSAGES,
@@ -581,6 +580,15 @@ async def create_batch(
     )
     if replay is not None:
         return batch_object(replay, config)
+    if key is not None:
+        # The key belongs to the account, not to one input method: a key that
+        # already named a batch made the other way is a different request.
+        # Answered early here, before the requests are validated; the create
+        # transaction checks it again under the owner's admission lock, which
+        # is what holds when two creates with the key race.
+        other = SURFACE_OPENAI_INLINE if file_mode else SURFACE_OPENAI_FILE
+        if await store.find_idempotent(owner_id=owner, api_surface=other, key=key) is not None:
+            raise admission.conflict_error()
 
     _may_create(request, user_ctx, config)
     if version is not None and version not in config.anthropic_versions:
@@ -699,6 +707,73 @@ async def cancel_batch(
     if row is None:
         raise _not_found(batch_id)
     return batch_object(row, config)
+
+
+@router.post("/v1/batches/{batch_id}/retry-failed", response_model=BatchRetryFailed)
+async def retry_failed_batch(
+    request: Request,
+    batch_id: str,
+    user_ctx: dict = Depends(verify_batch_management_identity),
+    store=Depends(get_batch_store),
+    services=Depends(get_services),
+) -> BatchRetryFailed:
+    """Retry a finished batch's requests that failed for a transient reason.
+
+    A new batch holds only those requests, with their original ``custom_id`` and
+    body; its metadata names the source in ``retried_from``. Completed requests
+    are neither rerun nor billed again, and the source batch is unchanged.
+    """
+    store, config = _surface(store)
+    _may_create(request, user_ctx, config)
+    owner = _owner(user_ctx)
+    source = await store.get_batch(batch_id, user_id=owner)
+    if source is None:
+        raise _not_found(batch_id)
+    if source["status"] not in TERMINAL_BATCH_STATUSES:
+        raise HTTPException(
+            409,
+            f"Batch '{batch_id}' is {source['status']}; only a finished batch can be retried",
+        )
+    items, skipped = await store.retryable_failed_items(batch_id, RETRYABLE_ITEM_ERROR_CODES)
+    if not items:
+        raise HTTPException(
+            409,
+            f"Batch '{batch_id}' has no failed requests that may pass on a new attempt",
+        )
+    metadata = dict(source.get("metadata") or {})
+    metadata["retried_from"] = batch_id
+    row = await admission.create(
+        store,
+        batch_id=f"batch_{uuid.uuid4().hex}",
+        user_id=owner,
+        key_hash=user_ctx.get("auth_key_hash"),
+        endpoint=source["endpoint"],
+        model_ids=sorted({item["model_id"] for item in items}),
+        items=items,
+        metadata=metadata,
+        completion_window_seconds=config.completion_window_seconds,
+        api_surface=SURFACE_OPENAI_INLINE,
+        target=source["target"],
+        protocol_profile=source["protocol_profile"],
+        retention_seconds=config.retention_seconds,
+        max_active=config.max_active_per_user,
+        max_queued=config.max_queued_per_user,
+    )
+    logger.info(
+        "Batch %s retried from %s: %d request(s) retried, %d skipped",
+        row["id"],
+        batch_id,
+        len(items),
+        skipped,
+        extra={"user_id": owner},
+    )
+    admission.wake_worker(services)
+    return BatchRetryFailed(
+        id=row["id"],
+        source_batch_id=batch_id,
+        retried=len(items),
+        skipped=skipped,
+    )
 
 
 @router.delete("/v1/batches/{batch_id}", response_model=BatchDeleted)

@@ -41,20 +41,16 @@ ATTRIBUTION: dict[str, str] = {
         "names the deployment this gateway runs for, and points at it as a "
         "worked example — true, useful to a reader, and not a leak"
     ),
-    "deploy/docker/docker-compose.yml": (
-        "NEXT_PUBLIC_GITHUB_URL defaults to this repository, which is where "
-        "the console's source link should point"
-    ),
     "apps/frontend/src/config/branding.ts": (
-        "the same default, and comments naming this deployment as the example "
-        "for why each neutral default is what it is"
+        "the console's source link defaults to this repository, and comments "
+        "name this deployment as the example for why each neutral default is "
+        "what it is"
+    ),
+    "distributions/example/deploy/docker-compose.demo.yml": (
+        "the example's SITE_BRANDING links the console's source to this "
+        "repository, as the neutral console does"
     ),
     "docs/developer/router-tutorial.md": "the clone URL, same as installation.md",
-    "docs/developer/about.md": (
-        "the lab, the citation, and the flagship deployment — the page whose "
-        "job is naming the origin"
-    ),
-    "docs/developer/locale/zh_CN/LC_MESSAGES/about.po": ("the same page, inside its translation"),
     "docs/developer/_extra/404.html": "the source-repository link, same as index.rst",
     "docs/developer/_extra/_redirects": (
         "retired URLs kept alive — the old page names are facts of the site's history"
@@ -87,12 +83,15 @@ ATTRIBUTION: dict[str, str] = {
     ),
     "docs/developer/index.rst": (
         "the repository and issue-tracker URLs — a published doc site that "
-        "cannot name its own source is the defect, not the naming"
+        "cannot name its own source is the defect, not the naming — and, in "
+        "About the project, the lab and its citation"
     ),
     "docs/developer/routing.md": (
         "links the MIT-licensed RouteWise package repository, cited the way a dependency is"
     ),
-    "docs/developer/locale/zh_CN/LC_MESSAGES/index.po": "the same URLs, inside their translation",
+    "docs/developer/locale/zh_CN/LC_MESSAGES/index.po": (
+        "the same URLs, and the lab and its citation, inside their translation"
+    ),
     "docs/developer/locale/zh_CN/LC_MESSAGES/routing.po": "the same URL, inside its translation",
     "CLAUDE.md": (
         "links to the public sibling cloud-agent repository, cited the way a dependency is"
@@ -131,7 +130,6 @@ GUARDS: dict[str, str] = {
 # plus a clean --strict run is the criterion-② acceptance.**
 ALLOWLIST: dict[str, str] = {
     "docs/agents/": "historical design docs — review before direct publication",
-    "docs/reviews/": "review records — review before direct publication",
     "ops/": "operator scripts — step-2 classification per ownership inventory",
     "deploy/": "deployment defaults — neutral-defaults flip wave",
     "apps/frontend/": "compile-time branding defaults — neutral-defaults flip wave",
