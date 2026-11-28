@@ -7,12 +7,15 @@ import logging
 import re
 import secrets
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
+import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
+from serving import organizations
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import native_quota_updates, primary_amounts
+from serving.analytics import duplicate_accounts
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import sso_accounts
 from serving.auth.two_factor import admin_two_factor_required, has_authenticator
@@ -42,6 +45,7 @@ from serving.schemas_admin import (
     CreateServiceAccountResponse,
     DeleteUserRequest,
     DeleteUserResponse,
+    DuplicateAccountScanResponse,
     HardDeleteUserRequest,
     HardDeleteUserResponse,
     ListAuditActionsResponse,
@@ -73,6 +77,7 @@ from serving.schemas_admin import (
     UserTurnAverages,
 )
 from serving.schemas_auth import normalize_login_name
+from serving.schemas_organization import OrganizationRef
 from serving.servers.auth import generate_api_key, hash_api_key, log_admin_action
 from serving.servers.deps import (
     AppServices,
@@ -111,6 +116,28 @@ def _user_label(user_row: dict) -> str:
     )
 
 
+def _membership_ref(membership: Any) -> OrganizationRef | None:
+    """The organization of an account, from its membership; None for none."""
+    if not membership:
+        return None
+    return OrganizationRef(
+        id=membership["organization_id"],
+        name=membership["organization_name"],
+        role=membership["role"],
+    )
+
+
+def _organization_of(row: Any) -> OrganizationRef | None:
+    """The organization of an account, from a row that carries its membership; None for none."""
+    if not row or not row.get("organization_id"):
+        return None
+    return OrganizationRef(
+        id=row["organization_id"],
+        name=row["organization_name"],
+        role=row["organization_role"],
+    )
+
+
 @router.get("/users", response_model=ListUsersResponse)
 async def list_users(
     request: Request,
@@ -136,6 +163,7 @@ async def list_users(
     active_within_hours: int | None = Query(None, ge=1),
     anomaly: bool | None = None,
     include_usage_totals: bool = True,
+    organization_id: str | None = Query(None, max_length=64),
     tag: str | None = Query(None, max_length=32),
     role: Literal["free", "pro", "internal", "admin"] | None = None,
     service_account: bool | None = None,
@@ -170,6 +198,9 @@ async def list_users(
     - anomaly: when ``true``, keep only users whose today's spend is
       anomalously high vs. their prior 7-day average (today >= $1, history
       >= 3 days, today >= 5x avg).
+    - organization_id: keep the members of one organization, or with ``none``
+      the accounts in no organization. Each row has ``organization``, its
+      id, name and the role of the account there, or null.
     - tag: keep only users a user tag applies to (``unattended``, say).
     - role: keep only accounts in that tier (``free``, ``pro``, ``internal``,
       ``admin``). ``role_counts`` still counts every tier, unfiltered.
@@ -203,6 +234,7 @@ async def list_users(
         active_within_hours=active_within_hours,
         anomaly=anomaly,
         include_usage_totals=include_usage_totals,
+        organization_id=organization_id,
         tag=tag,
         role=role,
         service_account=service_account,
@@ -256,6 +288,7 @@ async def list_users(
                 has_key=row.get("key_prefix") is not None,
                 key_prefix=row.get("key_prefix"),
                 key_status=row.get("key_status"),
+                organization=_organization_of(row),
                 usage_today_usd=Decimal(str(row.get("usage_today", 0))),
                 usage_month_usd=Decimal(str(row.get("usage_month", 0))),
                 usage_alltime_usd=Decimal(str(row.get("usage_alltime", 0))),
@@ -502,6 +535,48 @@ async def admin_get_bulk_user_automation_scores(
         days=days,
         scores={uid: _automation_score_item(rec) for uid, rec in raw.items()},
     )
+
+
+@router.get("/users/duplicate-accounts", response_model=DuplicateAccountScanResponse)
+async def admin_scan_duplicate_accounts(
+    days: int = duplicate_accounts.DEFAULT_DAYS,
+    min_score: int = duplicate_accounts.MERGE_THRESHOLD,
+    limit: int = duplicate_accounts.DEFAULT_LIMIT,
+    admin_id: str = Depends(verify_admin_access),
+    log_store=Depends(get_log_store),
+) -> DuplicateAccountScanResponse:
+    """Groups of accounts that may belong to one person, with the evidence for each.
+
+    A read-only sweep of the last ``days`` days of registrations, sign-ins and
+    requests, plus the console's multi-account browsers and email aliases
+    (:mod:`serving.analytics.duplicate_accounts`). It reads the whole window's
+    request log, so the admin UI runs it on demand from a button.
+
+    Query params:
+    - ``days``: 1..90 inclusive (default 14)
+    - ``min_score``: leave out groups scoring below it (default 5, the merge
+      threshold; 1..100)
+    - ``limit``: list at most this many groups, highest score first (1..500,
+      default 100); ``total_groups`` says how many there were
+    """
+    if not log_store:
+        raise HTTPException(500, "Log store not configured")
+    if days < 1 or days > duplicate_accounts.MAX_DAYS:
+        raise HTTPException(422, f"days must be between 1 and {duplicate_accounts.MAX_DAYS}")
+    if min_score < 1 or min_score > 100:
+        raise HTTPException(422, "min_score must be between 1 and 100")
+    if limit < 1 or limit > duplicate_accounts.MAX_LIMIT:
+        raise HTTPException(422, f"limit must be between 1 and {duplicate_accounts.MAX_LIMIT}")
+
+    try:
+        report = await log_store.scan_duplicate_accounts(
+            days=days, min_score=min_score, limit=limit
+        )
+    except (TimeoutError, asyncpg.QueryCanceledError) as exc:
+        # A statement ran past the pool's timeout: the window holds too many
+        # requests to sweep in one go.
+        raise HTTPException(504, "The scan did not finish in time. Try a shorter window.") from exc
+    return DuplicateAccountScanResponse.model_validate(report)
 
 
 @router.get("/users/summary", response_model=UsersSummaryResponse)
@@ -1022,6 +1097,7 @@ async def get_user_detail(
         admin_note=user_row.get("admin_note"),
         suspension_message=user_row.get("suspension_message"),
         sso_identities=await sso_accounts.identity_summaries(op_store, user_id),
+        organization=_membership_ref(await organizations.membership_of(op_store, user_id)),
         tag_memberships=tag_memberships,
         tag_limits=tag_limits,
         avg_turns=avg_turns,
@@ -1251,6 +1327,15 @@ async def update_user(
         await op_store.suspend_user(user_id, **fields)
     elif user_table_updates:
         await op_store.update_user_fields(user_id, **user_table_updates)
+        if new_status == "active" or user_table_updates.get("suspension_message"):
+            # Made active here, by the platform: if an organization had
+            # removed this member, that removal is over, and the account's
+            # next suspension is not the organization's to undo. The same when
+            # the platform writes why the account is suspended: an account
+            # cannot be suspended twice, so this is how the platform takes a
+            # removal over, and the organization's restore would otherwise
+            # make the account active and erase the reason.
+            await organizations.forget_removal(op_store, user_id)
 
     # Update key-level fields. ``key_fields`` (with the native amounts added by
     # ``native_quota_updates`` above) was validated before any write, so a
@@ -1281,10 +1366,15 @@ async def update_user(
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")
 
+    audit_details: dict[str, object] = {"updated_fields": updated, "values": payload_dict}
+    if new_role is not None:
+        # The role before this write, so a reader can tell a grant from a save
+        # that sent the role it already had (the admin-activity alerts do).
+        audit_details["previous_role"] = current_role
     await log_admin_action(
         op_store,
         action="update_user",
-        details=_serialize_for_audit({"updated_fields": updated, "values": payload_dict}),
+        details=_serialize_for_audit(audit_details),
         actor=actor,
         target=AuditTarget.user(user_id),
     )
@@ -1362,6 +1452,7 @@ async def list_audit_actions(
 async def list_audit_log(
     action: str | None = None,
     target_user_id: str | None = None,
+    organization_id: str | None = None,
     limit: int = 50,
     offset: int = 0,
     admin_id: str = Depends(verify_admin_access),
@@ -1377,6 +1468,7 @@ async def list_audit_log(
     Query Parameters:
     - action: Filter by action type (e.g. approve_user, reject_user)
     - target_user_id: Filter by affected user (matches ``target_user_id``)
+    - organization_id: Only the rows that belong to this organization
     - limit: Max results (default: 50)
     - offset: Pagination offset
 
@@ -1385,8 +1477,9 @@ async def list_audit_log(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
+    scope = {"organization_id": organization_id} if organization_id else {}
     total, rows = await op_store.list_audit_log(
-        action=action, target_user_id=target_user_id, limit=limit, offset=offset
+        action=action, target_user_id=target_user_id, limit=limit, offset=offset, **scope
     )
 
     entries = []
@@ -1412,6 +1505,7 @@ async def list_audit_log(
                 source_ip=row.get("source_ip"),
                 target_type=row.get("target_type"),
                 target_id=row.get("target_id"),
+                organization_id=row.get("organization_id"),
             )
         )
 

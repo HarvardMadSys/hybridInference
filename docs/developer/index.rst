@@ -75,6 +75,8 @@ Where to start
      - :doc:`sso`
    * - Let an application create an API key on a user's account
      - :doc:`api-key-authorization`
+   * - Let an organization see and manage its own members
+     - :doc:`organizations`
    * - Send a patch
      - :doc:`contributing`
    * - Identify a version or plan an upgrade
@@ -129,6 +131,7 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    rag-chat
    sso
    api-key-authorization
+   organizations
 
 .. toctree::
    :maxdepth: 2
@@ -151,6 +154,7 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    trusted-proxies-and-client-ips
    automation-score
    user-tags
+   duplicate-accounts
 
 .. toctree::
    :maxdepth: 2

@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING, Any, cast
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from serving.config.app_config import config_value
 from serving.config.app_config_registry import static_entry
@@ -113,11 +113,12 @@ class RoutingConfig(BaseModel):  # type: ignore[no-any-unimported]
         local_deployment: List of local deployment configurations.
         remote_deployment: List of remote deployment configurations.
 
-        routing_parameter: DEPRECATED — move per-strategy params into
-            ``router_params`` per model in ``models.yaml``.  Kept for one
-            release so existing ``routing.yaml`` files keep loading and so
-            ``RoutingManager`` (which reads ``local_fraction`` from this
-            block) keeps working.
+        routing_parameter: Deployment-wide parameters of the weight
+            strategy ``RoutingManager`` applies when ``default_router`` is
+            ``"fixed"``; ``None`` keeps each one at its default. This is the
+            only place ``local_fraction`` takes effect: a model's
+            ``router_params`` select and configure that model's own router,
+            and ``FixedRouter`` does not read a ``local_fraction`` there.
     """
 
     default_router: str = Field(default="fixed")
@@ -127,8 +128,8 @@ class RoutingConfig(BaseModel):  # type: ignore[no-any-unimported]
     local_deployment: list[Deployment] = Field(default_factory=list)
     remote_deployment: list[Deployment] = Field(default_factory=list)
 
-    # Deprecated block.  Defaults to None so that its presence in YAML is
-    # detectable for the warning below.
+    # None when the policy omits the block; RoutingManager then applies
+    # RoutingParameter's defaults.
     routing_parameter: RoutingParameter | None = Field(default=None)
 
     @field_validator("timeout", "health_check")
@@ -157,17 +158,6 @@ class RoutingConfig(BaseModel):  # type: ignore[no-any-unimported]
         if problem is not None:
             raise ValueError(problem)
         return v
-
-    @model_validator(mode="after")
-    def _warn_legacy_parameter(self) -> RoutingConfig:
-        """Log a deprecation warning (once per load) for ``routing_parameter``."""
-        if self.routing_parameter is not None:
-            _logger.warning(
-                "routing.yaml uses the deprecated 'routing_parameter' block; migrate to "
-                "per-model 'router'/'router_params' in models.yaml. It will be removed in "
-                "a future release."
-            )
-        return self
 
 
 def _drop_unset_deployments(expanded: dict[str, Any]) -> dict[str, Any]:

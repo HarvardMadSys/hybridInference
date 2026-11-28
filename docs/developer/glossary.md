@@ -99,6 +99,23 @@ API key authorization
   receives an API key on the user's own account. [API Key
   Authorization](api-key-authorization.md) explains how to allow an application.
 
+Organization
+: A record that owns SSO connections and the accounts of its members, with a
+  monthly limit and its own administrators. [Organizations](organizations.md)
+  explains how to set one up.
+
+SSO connection
+: One entry of `SSO_PROVIDERS`, seen from the organization that owns it. A
+  connection belongs to one organization at most.
+
+Member
+: An account that belongs to an organization: it has an email in the `domains`
+  of an SSO connection of the organization, and a link through that connection.
+
+Organization administrator
+: A member that sees the usage of the organization's members and manages
+  them. The role is separate from the `admin` role of the deployment.
+
 ## Deployments
 
 Distribution
@@ -112,13 +129,8 @@ Overlay
 
 Manifest
 : The retired configuration file `distributions/<name>/distribution.yaml`. Its
-  settings now live in Admin's `SITE_CONFIGURATION` document and startup no
-  longer reads it; `python -m serving.config.manage import-legacy` imports an
-  old one once.
-
-Dry run and active
-: The modes of the retired `DISTRIBUTION_CONFIG_MODE` setting: `active`
-  applied a manifest, and the dry run (`dark`) only compared it.
+  settings now live in Admin's `SITE_CONFIGURATION` document; nothing reads the
+  file.
 
 Operational store
 : The Postgres tables that hold accounts, API keys and everything changed in

@@ -37,7 +37,9 @@ This router owns admission and the HTTP shapes:
   ``Idempotency-Key`` replays are answered before that, the quota and the caps
   (``serving.batch.admission``);
 - a batch belongs to its owner, whichever of the owner's keys asks; an
-  administrator may read, cancel and delete anyone's. Listing shows the
+  administrator may read, cancel and delete anyone's, and each such access to
+  another owner's batch is audited against that owner
+  (:func:`~serving.servers.routers.files.audit_other_owner`). Listing shows the
   caller's own batches, every target and input alike -- including those the
   retired Message Batches API (``/v1/messages/batches``) stored, which are
   read, cancelled, deleted and downloaded here like any other.
@@ -93,10 +95,16 @@ from serving.servers.deps import (
     get_batch_file_store,
     get_batch_store,
     get_model_visibility_resolver,
+    get_operational_store,
     get_router,
     get_services,
 )
-from serving.servers.routers.files import content_disposition, jsonl_download
+from serving.servers.routers.files import (
+    audit_other_owner,
+    audited_change,
+    content_disposition,
+    jsonl_download,
+)
 from serving.storage.batch_store import (
     PHASE_SEALED,
     PHASE_VALIDATING,
@@ -182,6 +190,28 @@ def _lookup_scope(user_ctx: dict[str, Any]) -> str | None:
 
 def _not_found(batch_id: str) -> HTTPException:
     return HTTPException(404, f"Batch '{batch_id}' not found")
+
+
+async def _change_target(
+    store: Any, batch_id: str, scope: str | None
+) -> tuple[str, dict[str, Any]]:
+    """Whose batch a cancel or delete reaches, and the details its audit row names.
+
+    The caller's own, unless an administrator's scope reaches every owner's:
+    then the batch's owner, read with the filter the change itself uses, and
+    the status it found, which tells a cancel from a no-op on a batch that
+    has finished.
+
+    Raises:
+        HTTPException: 404 when an administrator names no batch.
+    """
+    details: dict[str, Any] = {"batch_id": batch_id}
+    if scope is not None:
+        return scope, details
+    found = await store.get_batch(batch_id)
+    if found is None:
+        raise _not_found(batch_id)
+    return found["user_id"], {**details, "status": found["status"]}
 
 
 def _epoch(value: Any) -> int | None:
@@ -317,6 +347,14 @@ def _envelope_error(exc: ValidationError, decoded: Any) -> str:
     return f"Invalid batch request body: {_describe(exc)}"
 
 
+def _nested_too_deeply() -> HTTPException:
+    """The 400 for a create body nested past :data:`admission.MAX_JSON_DEPTH`."""
+    return HTTPException(
+        400,
+        f"Request body nests arrays and objects more than {admission.MAX_JSON_DEPTH} levels deep",
+    )
+
+
 def _parse_create_body(raw: bytes | bytearray) -> tuple[BatchCreateRequest, Any]:
     """Decode and validate the create body, parsing the JSON once."""
     try:
@@ -325,8 +363,12 @@ def _parse_create_body(raw: bytes | bytearray) -> tuple[BatchCreateRequest, Any]
             parse_constant=admission.reject_json_constant,
             parse_float=admission.finite_json_float,
         )
-    except (ValueError, RecursionError) as exc:
+    except RecursionError:
+        raise _nested_too_deeply() from None
+    except ValueError as exc:
         raise HTTPException(400, "Request body is not valid JSON") from exc
+    if admission.nests_too_deeply(decoded):
+        raise _nested_too_deeply()
     if admission.has_invalid_unicode(decoded):
         raise HTTPException(400, "Request body holds a string that is not valid Unicode")
     if isinstance(decoded, dict) and "anthropic_version" in decoded:
@@ -514,6 +556,29 @@ def _may_create(request: Request, user_ctx: dict[str, Any], config: BatchConfig)
     enforce_daily_quota(request, user_ctx)
 
 
+def _request_digest(payload: BatchCreateRequest, surface: str, version: str | None) -> str:
+    """What an ``Idempotency-Key`` replay must ask for again: the request, never who asks."""
+    # The version is part of what is asked for, so it is part of the digest --
+    # but only where there is one: a non-Messages digest keeps exactly the
+    # parts it had before versions existed, so records written then still replay.
+    versioned = {"anthropic_version": version} if version is not None else {}
+    if payload.input_file_id is not None:
+        return admission.request_digest(
+            surface,
+            input_file_id=payload.input_file_id,
+            endpoint=payload.endpoint,
+            completion_window=payload.completion_window,
+            metadata=payload.metadata,
+            **versioned,
+        )
+    return admission.request_digest(
+        surface,
+        requests=[entry.model_dump(mode="json") for entry in payload.requests or []],
+        metadata=payload.metadata,
+        **versioned,
+    )
+
+
 async def _key_names_a_batch(store: Any, owner: str, key: str) -> bool:
     """Whether the owner already used *key* for a batch, by either input method."""
     for surface in (SURFACE_OPENAI_INLINE, SURFACE_OPENAI_FILE):
@@ -540,7 +605,7 @@ async def create_batch(
         # Nothing to replay: refuse a caller who may not create before making
         # them upload the body.
         _may_create(request, user_ctx, config)
-        await admission.precheck_active(store, owner, config)
+        await admission.precheck_caps(store, owner, config)
     elif not may_use_batch(user_ctx.get("role"), config) and not await _key_names_a_batch(
         store, owner, key
     ):
@@ -555,32 +620,16 @@ async def create_batch(
     file_mode = payload.input_file_id is not None
     surface = SURFACE_OPENAI_FILE if file_mode else SURFACE_OPENAI_INLINE
     version = _anthropic_version(request, payload)
-    # The version is part of what is asked for, so it is part of the digest --
-    # but only where there is one: a non-Messages digest keeps exactly the
-    # parts it had before versions existed, so records written then still replay.
-    versioned = {"anthropic_version": version} if version is not None else {}
-    if file_mode:
-        digest = admission.request_digest(
-            surface,
-            input_file_id=payload.input_file_id,
-            endpoint=payload.endpoint,
-            completion_window=payload.completion_window,
-            metadata=payload.metadata,
-            **versioned,
-        )
-    else:
-        digest = admission.request_digest(
-            surface,
-            requests=[entry.model_dump(mode="json") for entry in payload.requests or []],
-            metadata=payload.metadata,
-            **versioned,
-        )
-    replay = await admission.find_replay(
-        store, owner=owner, surface=surface, key=key, digest=digest
-    )
-    if replay is not None:
-        return batch_object(replay, config)
+    digest = None
     if key is not None:
+        # Only a create with a key is compared with an earlier one, so only then
+        # is the digest -- a canonical copy of the whole body -- computed.
+        digest = _request_digest(payload, surface, version)
+        replay = await admission.find_replay(
+            store, owner=owner, surface=surface, key=key, digest=digest
+        )
+        if replay is not None:
+            return batch_object(replay, config)
         # The key belongs to the account, not to one input method: a key that
         # already named a batch made the other way is a different request.
         # Answered early here, before the requests are validated; the create
@@ -599,7 +648,7 @@ async def create_batch(
         # Not with an Idempotency-Key: a concurrent create with the same key may
         # have just filled the cap, and the insert transaction answers that
         # with the first create's batch, not a refusal.
-        await admission.precheck_active(store, owner, config)
+        await admission.precheck_caps(store, owner, config)
     common = {
         "batch_id": f"batch_{uuid.uuid4().hex}",
         "user_id": owner,
@@ -609,6 +658,7 @@ async def create_batch(
         "idempotency": {"key": key, "digest": digest} if key else None,
         "max_active": config.max_active_per_user,
         "max_queued": config.max_queued_per_user,
+        "max_per_hour": config.max_creates_per_hour,
         "protocol_profile": version,
     }
     if file_mode:
@@ -679,33 +729,52 @@ async def list_batches(
 @router.get("/v1/batches/{batch_id}", response_model=BatchObject)
 async def retrieve_batch(
     batch_id: str,
+    request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
+    op_store=Depends(get_operational_store),
 ) -> BatchObject:
     """Return a batch: its status and request counts."""
     store, config = _surface(store)
     row = await store.get_batch(batch_id, user_id=_lookup_scope(user_ctx))
     if row is None:
         raise _not_found(batch_id)
+    await audit_other_owner(
+        request,
+        op_store,
+        user_ctx,
+        row["user_id"],
+        action="batch.jobs.read",
+        details={"batch_id": batch_id},
+    )
     return batch_object(row, config)
 
 
 @router.post("/v1/batches/{batch_id}/cancel", response_model=BatchObject)
 async def cancel_batch(
     batch_id: str,
+    request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
+    op_store=Depends(get_operational_store),
 ) -> BatchObject:
     """Stop a batch: queued requests are cancelled, running ones finish.
 
     The batch is ``cancelling`` until its running requests are done, then
     ``cancelled``. A batch that already finished, or is sealing its results, is
-    returned unchanged.
+    returned unchanged. Another owner's batch is audited before it is
+    cancelled (:func:`~serving.servers.routers.files.audited_change`).
     """
     store, config = _surface(store)
-    row = await store.cancel_batch(batch_id, user_id=_lookup_scope(user_ctx))
-    if row is None:
-        raise _not_found(batch_id)
+    scope = _lookup_scope(user_ctx)
+    owner, details = await _change_target(store, batch_id, scope)
+    # The action the admin console's cancel records, written before the cancel.
+    async with audited_change(
+        request, op_store, user_ctx, owner, action="batch.jobs.cancel", details=details
+    ):
+        row = await store.cancel_batch(batch_id, user_id=scope)
+        if row is None:
+            raise _not_found(batch_id)
     return batch_object(row, config)
 
 
@@ -758,6 +827,7 @@ async def retry_failed_batch(
         retention_seconds=config.retention_seconds,
         max_active=config.max_active_per_user,
         max_queued=config.max_queued_per_user,
+        max_per_hour=config.max_creates_per_hour,
     )
     logger.info(
         "Batch %s retried from %s: %d request(s) retried, %d skipped",
@@ -779,31 +849,44 @@ async def retry_failed_batch(
 @router.delete("/v1/batches/{batch_id}", response_model=BatchDeleted)
 async def delete_batch(
     batch_id: str,
+    request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
+    op_store=Depends(get_operational_store),
 ) -> BatchDeleted:
-    """Delete a batch unless one of its requests still holds a live lease."""
+    """Delete a batch unless one of its requests still holds a live lease.
+
+    Another owner's batch is audited before it is deleted
+    (:func:`~serving.servers.routers.files.audited_change`).
+    """
     store, _config = _surface(store)
-    try:
-        deleted = await store.delete_batch(batch_id, user_id=_lookup_scope(user_ctx))
-    except BatchDeleteInProgress:
-        raise HTTPException(
-            409,
-            f"Batch '{batch_id}' has a running request; cancel the batch and wait for its "
-            "running requests to finish before deleting it",
-        ) from None
-    if not deleted:
-        raise _not_found(batch_id)
+    scope = _lookup_scope(user_ctx)
+    owner, details = await _change_target(store, batch_id, scope)
+    async with audited_change(
+        request, op_store, user_ctx, owner, action="batch.jobs.delete", details=details
+    ):
+        try:
+            deleted = await store.delete_batch(batch_id, user_id=scope)
+        except BatchDeleteInProgress:
+            raise HTTPException(
+                409,
+                f"Batch '{batch_id}' has a running request; cancel the batch and wait for its "
+                "running requests to finish before deleting it",
+            ) from None
+        if not deleted:
+            raise _not_found(batch_id)
     return BatchDeleted(id=batch_id)
 
 
 @router.get("/v1/batches/{batch_id}/results", response_model=BatchResultsPage)
 async def list_batch_results(
     batch_id: str,
+    request: Request,
     after: str | None = Query(None, description="Id of the last result of the previous page"),
     limit: int = Query(100, ge=1, le=1000),
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
+    op_store=Depends(get_operational_store),
 ) -> BatchResultsPage:
     """Page through a batch's requests in submission order, with their outcomes.
 
@@ -813,7 +896,8 @@ async def list_batch_results(
     """
     store, _config = _surface(store)
     cursor = _results_cursor(after)
-    if await store.get_batch(batch_id, user_id=_lookup_scope(user_ctx)) is None:
+    batch = await store.get_batch(batch_id, user_id=_lookup_scope(user_ctx))
+    if batch is None:
         raise _not_found(batch_id)
     rows, more = await store.result_page(
         batch_id, after=cursor or 0, limit=limit, max_bytes=RESULTS_PAGE_BYTES
@@ -826,6 +910,23 @@ async def list_batch_results(
         if decoded >= _RESULTS_YIELD_BYTES:
             decoded = 0
             await asyncio.sleep(0)
+    if page:
+        # As the admin console audits a page of prompts: each page that
+        # returns results, naming the results it returned.
+        await audit_other_owner(
+            request,
+            op_store,
+            user_ctx,
+            batch["user_id"],
+            action="batch.results.read",
+            details={
+                "batch_id": batch_id,
+                "after": after,
+                "first_id": page[0].id,
+                "last_id": page[-1].id,
+                "results": len(page),
+            },
+        )
     return BatchResultsPage(
         data=page,
         has_more=more,
@@ -847,6 +948,7 @@ async def export_batch_results(
     request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
+    op_store=Depends(get_operational_store),
 ) -> StreamingResponse:
     """Download every result of a finished batch as JSONL (the OpenAI output-line shape)."""
     store, _config = _surface(store)
@@ -855,8 +957,17 @@ async def export_batch_results(
         raise _not_found(batch_id)
     if not results_final(row):
         raise HTTPException(409, f"Batch '{batch_id}' has not finished; its results are not final")
+    await audit_other_owner(
+        request,
+        op_store,
+        user_ctx,
+        row["user_id"],
+        action="batch.results.download",
+        details={"batch_id": batch_id},
+    )
     return jsonl_download(
         request,
         stream_lines(store=store, batch_id=batch_id, kind="all"),
         headers={"content-disposition": content_disposition(f"{batch_id}.jsonl")},
+        owner=_owner(user_ctx),
     )

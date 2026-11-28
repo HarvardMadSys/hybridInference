@@ -345,7 +345,16 @@ async def test_breakdown_cache_is_keyed_by_filters(monkeypatch):
     }
 
     async def _load(
-        _db_logger, *, days, user_id, session_id, model_id, request_type, source, batch_id
+        _db_logger,
+        *,
+        days,
+        user_id,
+        session_id,
+        model_id,
+        request_type,
+        source,
+        batch_id,
+        hours=None,
     ):
         return by_key[(days, user_id, session_id, model_id, request_type, source, batch_id)]
 
@@ -378,6 +387,31 @@ async def test_breakdown_cache_is_keyed_by_filters(monkeypatch):
     assert await _get() is by_key[(7, None, None, None, None, None, None)]
     assert await _get(source="batch") is by_key[(7, None, None, None, None, "batch", None)]
     assert loader.await_count == 9
+
+
+@pytest.mark.asyncio
+async def test_breakdown_cache_is_keyed_by_hours(monkeypatch):
+    """An hour's summary must not be served for the day it sits inside."""
+    db_logger = _db_logger()
+
+    async def _load(_db_logger, *, days, hours=None, **_kwargs):
+        return AdminRequestPerfBreakdownResponse(
+            generated_at=datetime.now(UTC), days=days, hours=hours, groups=[]
+        )
+
+    loader = AsyncMock(side_effect=_load)
+    monkeypatch.setattr(metrics, "_load_request_perf_breakdown", loader)
+
+    day = await metrics._get_cached_request_perf_breakdown(db_logger, days=1, **_NO_FILTERS)
+    hour = await metrics._get_cached_request_perf_breakdown(
+        db_logger, days=1, hours=1, **_NO_FILTERS
+    )
+    six = await metrics._get_cached_request_perf_breakdown(
+        db_logger, days=1, hours=6, **_NO_FILTERS
+    )
+
+    assert (day.hours, hour.hours, six.hours) == (None, 1, 6)
+    assert loader.await_count == 3
 
 
 @pytest.mark.asyncio
