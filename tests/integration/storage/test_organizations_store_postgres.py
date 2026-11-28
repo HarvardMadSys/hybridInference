@@ -1296,6 +1296,69 @@ async def test_a_charge_is_added_to_the_counter_of_the_members_organization_only
     assert month["cost_usd"] == Decimal("1.750000")
 
 
+async def test_an_attach_enrolls_pending_and_suspended_accounts_and_no_deleted_one(store):
+    op_store, _pool = store
+    pending = await _account(op_store, "z1", status="pending_approval")
+    suspended = await _account(op_store, "z2", status="suspended")
+    deleted = await _account(op_store, "z3", status="deleted")
+
+    await _organization(op_store, "z", ("itest-z", [pending, suspended, deleted]))
+
+    assert await op_store.get_organization_membership(pending) is not None
+    assert await op_store.get_organization_membership(suspended) is not None
+    assert await op_store.get_organization_membership(deleted) is None
+
+
+async def test_one_batch_charges_two_organizations_each_in_the_month_of_its_cost(store):
+    op_store, pool = store
+    first, second = await _account(op_store, "x1"), await _account(op_store, "x2")
+    await _organization(op_store, "x", ("itest-x", [first]), limit=Decimal("100"))
+    await _organization(op_store, "y", ("itest-y", [second]), limit=Decimal("100"))
+    today = datetime.now(UTC).date()
+    last_month = (today.replace(day=1) - timedelta(days=1)).isoformat()
+
+    def charge(user_id: str, day: str, cost: str) -> CostIncrement:
+        return CostIncrement(user_id=user_id, day=day, api_key_id=None, cost_usd=Decimal(cost))
+
+    async def counters() -> dict[tuple[str, str], Decimal]:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT scope_id, period, cost_usd FROM spend_counters "
+                "WHERE scope_id IN ('o:o-itest-x', 'o:o-itest-y')"
+            )
+        return {(row["scope_id"], row["period"]): row["cost_usd"] for row in rows}
+
+    try:
+        # The two orders a batch can come in: the counters are written in a
+        # fixed order whatever it is, so two batches cannot deadlock.
+        await op_store.increment_user_costs(
+            [
+                charge(second, today.isoformat(), "2"),
+                charge(first, today.isoformat(), "1"),
+                # A cost of a request that began before the month turned.
+                charge(first, last_month, "5"),
+            ]
+        )
+        await op_store.increment_user_costs(
+            [charge(first, today.isoformat(), "1"), charge(second, today.isoformat(), "2")]
+        )
+        written = await counters()
+        x_month = await op_store.get_organization_month_spend("o-itest-x")
+        y_month = await op_store.get_organization_month_spend("o-itest-y")
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM user_daily_cost WHERE user_id LIKE 'u-org-x%'")
+
+    this_month = f"m:{today.isoformat()[:7]}"
+    assert written == {
+        ("o:o-itest-x", this_month): Decimal("2.000000"),
+        ("o:o-itest-x", f"m:{last_month[:7]}"): Decimal("5.000000"),
+        ("o:o-itest-y", this_month): Decimal("4.000000"),
+    }
+    # The month the limit is compared with does not count the month before.
+    assert (x_month["cost_usd"], y_month["cost_usd"]) == (Decimal("2.000000"), Decimal("4.000000"))
+
+
 # -- what an organization is shown of a member -----------------------------------------
 
 
