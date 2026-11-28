@@ -1286,8 +1286,8 @@ export function RequestsTab({
       )}
 
       {/* Per-endpoint latency/throughput summary. Takes the filters below it but
-          not the lookback: it measures its own fixed 24h window, since TTFT and
-          decode throughput average away over a week. */}
+          not the lookback: it has its own window selector (24h by default, down
+          to 1h), since TTFT and decode throughput average away over a week. */}
       {isBatch ? null : (
         <RequestPerformancePanel
           userFilter={debouncedUserFilter}
@@ -1300,8 +1300,8 @@ export function RequestsTab({
         />
       )}
 
-      {/* Requests sent to a model's offload route, over the same fixed 24h and
-          under the same filters as the performance summary above. */}
+      {/* Requests sent to a model's offload route, over a fixed 24h and under
+          the same filters as the performance summary above. */}
       {isBatch ? null : (
         <OffloadedRequestsPanel
           userFilter={debouncedUserFilter}

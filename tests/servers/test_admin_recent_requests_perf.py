@@ -11,7 +11,7 @@ Verifies the perf-oriented changes from issue #348:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -847,6 +847,64 @@ async def test_perf_summary_days_clamped(admin_client_capture, query_string, exp
     _query, args = calls["fetch"][0]
     assert args[0] == expected_days
     assert resp.json()["days"] == expected_days
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query_string", "expected_hours"),
+    [("?hours=1", 1), ("?hours=6", 6), ("?hours=99", 24), ("?hours=0", 1), ("?hours=6&days=30", 6)],
+)
+@pytest.mark.parametrize("path", ["performance", "performance/trend"])
+async def test_perf_hours_window_narrows_the_day(
+    admin_client_capture, path, query_string, expected_hours
+):
+    """``hours`` bounds the scan to that many hours, inside a one-day lookback."""
+    client, calls, _logger = admin_client_capture
+    before = datetime.now(UTC)
+    resp = await client.get(f"/admin/recent-requests/{path}{query_string}")
+    after = datetime.now(UTC)
+    assert resp.status_code == 200, resp.text
+
+    query, args = calls["fetch"][0]
+    assert args[0] == 1
+    assert "l.timestamp >= $2" in query
+    start = args[1]
+    assert before - timedelta(hours=expected_hours) <= start
+    assert start <= after - timedelta(hours=expected_hours)
+    body = resp.json()
+    assert body["days"] == 1
+    assert body["hours"] == expected_hours
+
+
+@pytest.mark.asyncio
+async def test_perf_without_hours_reports_none(admin_client_capture):
+    client, calls, _logger = admin_client_capture
+    resp = await client.get("/admin/recent-requests/performance?days=7")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["hours"] is None
+    query, _args = calls["fetch"][0]
+    assert "l.timestamp >= $2" not in query
+
+
+@pytest.mark.parametrize(
+    ("days", "hours", "expected"),
+    [(1, 1, 5), (1, 6, 15), (1, 3, 15), (1, 12, 60), (1, 24, 60), (1, None, 60), (7, None, 360)],
+)
+def test_perf_trend_bucket_width(days, hours, expected):
+    from serving.servers.routers.admin.metrics import _trend_bucket_minutes
+
+    assert _trend_bucket_minutes(days, hours) == expected
+
+
+def test_perf_trend_grid_covers_an_hours_window():
+    """An hour in 5-minute buckets is 13 slots: twelve full ones and the current one."""
+    from serving.servers.routers.admin.metrics import _trend_grid
+
+    now = datetime(2026, 11, 28, 10, 7, tzinfo=UTC)
+    grid = _trend_grid(now, 1, 5, hours=1)
+    assert len(grid) == 13
+    assert grid[0] == datetime(2026, 11, 28, 9, 5, tzinfo=UTC)
+    assert grid[-1] == datetime(2026, 11, 28, 10, 5, tzinfo=UTC)
 
 
 @pytest.mark.asyncio

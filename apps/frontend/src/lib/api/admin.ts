@@ -1097,12 +1097,15 @@ export interface AdminRequestPerfGroup {
 interface AdminRequestPerfBreakdownResponse {
   generated_at: string;
   days: number;
+  // The sub-day window in hours when one was asked for (`days` is then 1).
+  hours?: number | null;
   groups: AdminRequestPerfGroup[];
   truncated: boolean;
 }
 
 export async function getRecentRequestsPerformance({
   days,
+  hours,
   userId,
   sessionId,
   modelId,
@@ -1112,6 +1115,8 @@ export async function getRecentRequestsPerformance({
   refresh = false,
 }: RequestSourceFilter & {
   days?: number;
+  // A sub-day window, 1–24 hours; takes precedence over `days`.
+  hours?: number;
   userId?: string;
   sessionId?: string;
   modelId?: string;
@@ -1122,6 +1127,7 @@ export async function getRecentRequestsPerformance({
 } = {}): Promise<AdminRequestPerfBreakdownResponse> {
   const params = new URLSearchParams();
   if (days != null) params.set('days', String(days));
+  if (hours != null) params.set('hours', String(hours));
   if (userId) params.set('user_id', userId);
   if (sessionId) params.set('session_id', sessionId);
   if (modelId) params.set('model_id', modelId);
@@ -1224,6 +1230,8 @@ export interface AdminRequestPerfTrendSeries {
 export interface AdminRequestPerfTrendResponse {
   generated_at: string;
   days: number;
+  // The sub-day window in hours when one was asked for (`days` is then 1).
+  hours?: number | null;
   bucket_minutes: number;
   series: AdminRequestPerfTrendSeries[];
   truncated: boolean;
@@ -1231,6 +1239,7 @@ export interface AdminRequestPerfTrendResponse {
 
 export async function getRecentRequestsPerformanceTrend({
   days,
+  hours,
   userId,
   sessionId,
   modelId,
@@ -1242,6 +1251,9 @@ export async function getRecentRequestsPerformanceTrend({
   refresh = false,
 }: RequestSourceFilter & {
   days?: number;
+  // A sub-day window, 1–24 hours; takes precedence over `days` and buckets
+  // finer (5 minutes for an hour, 15 for up to six).
+  hours?: number;
   userId?: string;
   sessionId?: string;
   modelId?: string;
@@ -1255,6 +1267,7 @@ export async function getRecentRequestsPerformanceTrend({
 } = {}): Promise<AdminRequestPerfTrendResponse> {
   const params = new URLSearchParams();
   if (days != null) params.set('days', String(days));
+  if (hours != null) params.set('hours', String(hours));
   if (userId) params.set('user_id', userId);
   if (sessionId) params.set('session_id', sessionId);
   if (modelId) params.set('model_id', modelId);

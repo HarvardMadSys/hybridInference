@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AdminRequestPerfGroup } from '@/lib/api/admin';
 import { RequestPerformancePanel, routeKeyOf } from './RequestPerformancePanel';
-import { bucketLabel, buildTrendPoints } from './EndpointTrendCharts';
+import { bucketLabel, bucketWidthLabel, buildTrendPoints } from './EndpointTrendCharts';
+import { chooseOption } from '@/test-utils/select';
 
 vi.mock('@/lib/api/admin', () => ({
   getRecentRequestsPerformance: vi.fn(),
@@ -201,6 +202,36 @@ describe('RequestPerformancePanel', () => {
       ),
     );
     expect(screen.getByText(/over the last 24h/)).toBeInTheDocument();
+  });
+
+  it('lets the admin choose the window, sending hours below a day', async () => {
+    render(<RequestPerformancePanel {...defaultProps} />);
+    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(1));
+    // The default asks in days and never sends hours.
+    expect(vi.mocked(getRecentRequestsPerformance).mock.calls[0][0]).not.toHaveProperty('hours');
+
+    chooseOption('Performance window', '1h');
+    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(2));
+    const hourCall = vi.mocked(getRecentRequestsPerformance).mock.calls[1][0];
+    expect(hourCall).toMatchObject({ hours: 1 });
+    expect(hourCall).not.toHaveProperty('days');
+    expect(await screen.findByText(/over the last 1h/)).toBeInTheDocument();
+
+    // A route opened under the hour charts the same hour.
+    fireEvent.click(await screen.findByRole('button', { name: /last 1h trend for/ }));
+    await waitFor(() =>
+      expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledWith(
+        expect.objectContaining({ hours: 1 }),
+      ),
+    );
+
+    chooseOption('Performance window', '7d');
+    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(3));
+    const weekCall = vi.mocked(getRecentRequestsPerformance).mock.calls[2][0];
+    expect(weekCall).toMatchObject({ days: 7 });
+    expect(weekCall).not.toHaveProperty('hours');
+    // Changing the window closes the open route: its chart described the hour.
+    await waitFor(() => expect(screen.queryByTestId('endpoint-trend-ttft')).toBeNull());
   });
 
   it('reloads on a refresh key change and asks the backend to skip its cache', async () => {
@@ -751,5 +782,15 @@ describe('routeKeyOf', () => {
     expect(routeKeyOf({ model_id: 'glm-4.6', endpoint_id: 'glm-4.6:local-12003' })).toBe(
       routeKeyOf({ model_id: 'glm-4.6', endpoint_id: 'glm-4.6:local-12003' }),
     );
+  });
+});
+
+describe('bucketWidthLabel', () => {
+  it('names each trend bucket width in words', () => {
+    expect(bucketWidthLabel(5)).toBe('5-minute');
+    expect(bucketWidthLabel(15)).toBe('15-minute');
+    expect(bucketWidthLabel(60)).toBe('hourly');
+    expect(bucketWidthLabel(360)).toBe('6-hour');
+    expect(bucketWidthLabel(1440)).toBe('daily');
   });
 });
