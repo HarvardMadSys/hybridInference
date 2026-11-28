@@ -27,6 +27,12 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_log import RequestLogMiddleware
 from serving.servers.routers import compat, completions, health, models
 from serving.stream import done_sentinel, make_final_usage_chunk
+from tests.fixtures.completions import (
+    DummyAdapter,
+    VisibilityResolver,
+    _mk_cfg,
+    _wait_for_db_log_kwargs,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -44,27 +50,6 @@ def disable_auth_for_completions_tests(monkeypatch):
     monkeypatch.setattr("serving.servers.auth.is_user_auth_enabled", lambda: False)
     yield
     get_settings.cache_clear()
-
-
-class DummyAdapter(BaseAdapter):
-    stream_calls = 0
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        content = params.get("content", "Test response")
-        resp = self.format_response(content=content, model=self.config.id)
-        return resp
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        type(self).stream_calls += 1
-        # Emit role and content chunks then final usage
-        yield self.format_stream_chunk(model=self.config.id, content="Test ")
-        yield self.format_stream_chunk(model=self.config.id, content="response")
-        yield make_final_usage_chunk(
-            model=self.config.id, messages=messages, total_content="Test response"
-        )
-        yield done_sentinel()
 
 
 def test_token_usage_sanity_allows_reasoning_counted_inside_completion():
@@ -221,26 +206,6 @@ class RoutingAwareAdapter(BaseAdapter):
         yield self.format_stream_chunk(model=self.config.id, content="Synthetic ")
         yield self.format_stream_chunk(model=self.config.id, content="response")
         yield done_sentinel()
-
-
-class VisibilityResolver:
-    def __init__(self, overrides: dict[str, str]):
-        self._overrides = overrides
-
-    async def get_effective_required_role(self, model_id: str, default_role: str) -> str:
-        return self._overrides.get(model_id, default_role)
-
-
-def _mk_cfg(model_id: str) -> ModelConfig:
-    return ModelConfig(
-        id=model_id,
-        name=model_id,
-        provider="test",
-        base_url="http://test",
-        context_length=8192,
-        max_output_length=4096,
-        supported_params=["temperature", "top_p", "max_tokens"],
-    )
 
 
 @pytest.fixture
@@ -2098,16 +2063,6 @@ async def _get_db_log_ttft(mock_log_store, timeout: float = 2.0) -> tuple[bool, 
             return True, kwargs.get("ttft_ms")
         await asyncio.sleep(0.05)
     return False, None
-
-
-async def _wait_for_db_log_kwargs(mock_log_store, timeout: float = 2.0) -> dict[str, Any] | None:
-    """Wait for the background DB log task and return kwargs."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if mock_log_store.log_request.call_count > 0:
-            return mock_log_store.log_request.call_args.kwargs
-        await asyncio.sleep(0.05)
-    return None
 
 
 @pytest.mark.asyncio

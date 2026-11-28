@@ -38,7 +38,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.registry import register_from_models_text
 from serving.servers.routers import anthropic_messages, completions, models, responses
-from tests.unit.serving.servers.routers.test_completions import VisibilityResolver
+from tests.fixtures.completions import VisibilityResolver
 from tests.unit.serving.servers.test_auto_mode_surfaces import _SettingsStore
 
 if TYPE_CHECKING:

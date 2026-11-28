@@ -34,7 +34,7 @@ from serving.servers.concurrency import UserConcurrencyLimiter, static_limits_pr
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, compat, completions, models, responses
-from tests.unit.serving.servers.routers.test_completions import VisibilityResolver
+from tests.fixtures.completions import VisibilityResolver
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator

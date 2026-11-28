@@ -10,7 +10,7 @@ import pytest
 from routing.routers import FixedRouter
 from serving.model_access import DISABLED_MODELS_PREFERENCE_KEY
 from serving.servers.deps import get_embedding_adapters, get_router
-from tests.unit.serving.servers.routers.test_completions import DummyAdapter, _mk_cfg
+from tests.fixtures.completions import DummyAdapter, _mk_cfg
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
