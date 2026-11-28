@@ -43,6 +43,8 @@ export interface AdminUser {
   usage_alltime_usd: number;
   usage_alltime_requests: number | null;
   usage_alltime_tokens: number | null;
+  /** The user tags that apply to the account; absent from an older gateway. */
+  tags?: string[];
 }
 
 type UserSortBy =
@@ -63,11 +65,22 @@ interface StatusCounts {
   deleted: number;
 }
 
+export interface UserRoleCounts {
+  free: number;
+  pro: number;
+  internal: number;
+  admin: number;
+}
+
 interface ListUsersResponse {
   currency?: 'USD' | 'CNY';
   total: number;
   users: AdminUser[];
   status_counts: StatusCounts;
+  /** Absent from a gateway that predates the tier filter. */
+  role_counts?: UserRoleCounts;
+  /** Service accounts, unfiltered; absent from an older gateway. */
+  service_account_count?: number;
 }
 
 interface ApproveRejectResponse {
@@ -92,6 +105,12 @@ interface ListUsersOptions {
   activeWithinHours?: number;
   anomaly?: boolean;
   includeUsageTotals?: boolean;
+  /** Only the users a user tag applies to. */
+  tag?: string;
+  /** Only accounts in this tier. */
+  role?: 'free' | 'pro' | 'internal' | 'admin';
+  /** Only service accounts. */
+  serviceAccount?: boolean;
 }
 
 export async function listUsers(opts: ListUsersOptions = {}): Promise<ListUsersResponse> {
@@ -112,6 +131,11 @@ export async function listUsers(opts: ListUsersOptions = {}): Promise<ListUsersR
   if (opts.anomaly !== undefined) params.set('anomaly', String(opts.anomaly));
   if (opts.includeUsageTotals !== undefined) {
     params.set('include_usage_totals', String(opts.includeUsageTotals));
+  }
+  if (opts.tag) params.set('tag', opts.tag);
+  if (opts.role) params.set('role', opts.role);
+  if (opts.serviceAccount !== undefined) {
+    params.set('service_account', String(opts.serviceAccount));
   }
   const resp = await fetchWithAuth(API_BASE, `/admin/users?${params.toString()}`);
   return jsonOrThrow<ListUsersResponse>(resp);
@@ -162,6 +186,36 @@ export async function getUserFilterProviders(): Promise<ListUserFilterProvidersR
 export async function getUsersSummary(): Promise<UsersSummary> {
   const resp = await fetchWithAuth(API_BASE, '/admin/users/summary');
   return jsonOrThrow<UsersSummary>(resp);
+}
+
+/** A service account created by an administrator: key-only, no sign-in. */
+export interface CreateServiceAccountData {
+  name: string;
+  login_name?: string;
+  role?: 'free' | 'pro' | 'internal';
+  password?: string;
+}
+
+export interface CreateServiceAccountResponse {
+  user_id: string;
+  login_name: string;
+  name: string;
+  role: string;
+  /** Plaintext API key, returned only by this creation call. */
+  api_key: string;
+  key_prefix: string;
+  warning: string;
+}
+
+export async function createServiceAccount(
+  data: CreateServiceAccountData,
+): Promise<CreateServiceAccountResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/service-accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  return jsonOrThrow<CreateServiceAccountResponse>(resp);
 }
 
 export async function approveUser(userId: string, note?: string): Promise<ApproveRejectResponse> {
@@ -263,6 +317,10 @@ export interface UserDetail {
   ask_question_fraction: number | null;
   /** The identities that can sign in to the account; absent from an older gateway. */
   sso_identities?: UserSsoIdentity[];
+  /** The account's user-tag memberships, dismissed ones included; absent from an older gateway. */
+  tag_memberships?: UserTagMembership[];
+  /** The limits the account's applied tags hold it to, combined (strictest wins). */
+  tag_limits?: UserTagLimits;
 }
 
 /**
@@ -437,6 +495,71 @@ export async function getBulkAutomationScores(
   const params = new URLSearchParams({ user_ids: userIds.join(','), days: String(days) });
   const resp = await fetchWithAuth(API_BASE, `/admin/users/automation-scores?${params.toString()}`);
   return jsonOrThrow<BulkAutomationScoresResponse>(resp);
+}
+
+/** One kind of evidence that two accounts may belong to one person. */
+export interface DuplicateAccountEvidence {
+  kind: string;
+  weight: number;
+  /** The IPv4 addresses or IPv6 /64s it was seen on; empty for identity and behaviour. */
+  addresses: string[];
+  detail: string;
+}
+
+/** The evidence between one pair of accounts. */
+export interface DuplicateAccountLink {
+  user_ids: string[];
+  weight: number;
+  evidence: DuplicateAccountEvidence[];
+}
+
+export interface DuplicateAccountMember {
+  user_id: string;
+  email: string | null;
+  login_name: string | null;
+  phone: string | null;
+  user_name: string | null;
+  role: string;
+  status: string;
+  created_at: string | null;
+  /** Requests the account sent in the scan window. */
+  requests: number;
+}
+
+/** Accounts that may belong to one person; members oldest first, links heaviest first. */
+export interface DuplicateAccountGroup {
+  score: number;
+  user_ids: string[];
+  signals: string[];
+  /** Only shared addresses, with no timing, identity or behaviour: as often a household or an office. */
+  address_only: boolean;
+  members: DuplicateAccountMember[];
+  links: DuplicateAccountLink[];
+}
+
+export interface DuplicateAccountScan {
+  days: number;
+  since: string;
+  accounts_scanned: number;
+  shared_addresses: number;
+  shared_browsers: number;
+  total_groups: number;
+  groups: DuplicateAccountGroup[];
+  /** Components too large to be one person's, set aside as shared infrastructure. */
+  oversized: { user_ids: string[] }[];
+}
+
+/**
+ * Scan the last `days` days for accounts that may belong to one person. It
+ * reads the whole window's request log, so the console runs it on demand.
+ */
+export async function scanDuplicateAccounts(days = 14): Promise<DuplicateAccountScan> {
+  const params = new URLSearchParams({ days: String(days) });
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/users/duplicate-accounts?${params.toString()}`,
+  );
+  return jsonOrThrow<DuplicateAccountScan>(resp);
 }
 
 export interface UpdateUserData {
@@ -974,12 +1097,15 @@ export interface AdminRequestPerfGroup {
 interface AdminRequestPerfBreakdownResponse {
   generated_at: string;
   days: number;
+  // The sub-day window in hours when one was asked for (`days` is then 1).
+  hours?: number | null;
   groups: AdminRequestPerfGroup[];
   truncated: boolean;
 }
 
 export async function getRecentRequestsPerformance({
   days,
+  hours,
   userId,
   sessionId,
   modelId,
@@ -989,6 +1115,8 @@ export async function getRecentRequestsPerformance({
   refresh = false,
 }: RequestSourceFilter & {
   days?: number;
+  // A sub-day window, 1–24 hours; takes precedence over `days`.
+  hours?: number;
   userId?: string;
   sessionId?: string;
   modelId?: string;
@@ -999,6 +1127,7 @@ export async function getRecentRequestsPerformance({
 } = {}): Promise<AdminRequestPerfBreakdownResponse> {
   const params = new URLSearchParams();
   if (days != null) params.set('days', String(days));
+  if (hours != null) params.set('hours', String(hours));
   if (userId) params.set('user_id', userId);
   if (sessionId) params.set('session_id', sessionId);
   if (modelId) params.set('model_id', modelId);
@@ -1101,6 +1230,8 @@ export interface AdminRequestPerfTrendSeries {
 export interface AdminRequestPerfTrendResponse {
   generated_at: string;
   days: number;
+  // The sub-day window in hours when one was asked for (`days` is then 1).
+  hours?: number | null;
   bucket_minutes: number;
   series: AdminRequestPerfTrendSeries[];
   truncated: boolean;
@@ -1108,6 +1239,7 @@ export interface AdminRequestPerfTrendResponse {
 
 export async function getRecentRequestsPerformanceTrend({
   days,
+  hours,
   userId,
   sessionId,
   modelId,
@@ -1119,6 +1251,9 @@ export async function getRecentRequestsPerformanceTrend({
   refresh = false,
 }: RequestSourceFilter & {
   days?: number;
+  // A sub-day window, 1–24 hours; takes precedence over `days` and buckets
+  // finer (5 minutes for an hour, 15 for up to six).
+  hours?: number;
   userId?: string;
   sessionId?: string;
   modelId?: string;
@@ -1132,6 +1267,7 @@ export async function getRecentRequestsPerformanceTrend({
 } = {}): Promise<AdminRequestPerfTrendResponse> {
   const params = new URLSearchParams();
   if (days != null) params.set('days', String(days));
+  if (hours != null) params.set('hours', String(hours));
   if (userId) params.set('user_id', userId);
   if (sessionId) params.set('session_id', sessionId);
   if (modelId) params.set('model_id', modelId);
@@ -2254,6 +2390,187 @@ export async function unmuteAlertType(alertType: string): Promise<AlertTypeMute>
 }
 
 // ========================================
+// User tags
+// ========================================
+
+/** How an account came to carry a tag: by hand, by the automatic rule, or dismissed from it. */
+export type UserTagSource = 'manual' | 'auto' | 'dismissed';
+
+export interface UserTagMembership {
+  tag: string;
+  source: UserTagSource;
+  assigned_at: string;
+  /** The administrator's user id; `null` for the automatic rule. */
+  assigned_by: string | null;
+  system?: boolean;
+}
+
+export interface UserTagLimits {
+  quota_daily_cost: number | string | null;
+  quota_monthly_cost: number | string | null;
+  max_concurrent_requests: number | null;
+  allowed_models: string[] | null;
+  currency: string;
+}
+
+/**
+ * A user tag: a group of accounts and the limits it holds them to. Each limit
+ * is a ceiling over the account's own (the strictest applies); `null` sets none.
+ */
+export interface UserTag {
+  name: string;
+  description: string;
+  /** Shipped with the gateway (`unattended`): cannot be deleted. */
+  system: boolean;
+  quota_daily_cost: number | string | null;
+  quota_monthly_cost: number | string | null;
+  currency: 'USD' | 'CNY';
+  max_concurrent_requests: number | null;
+  /** The only models members may use; `null` allows every model. */
+  allowed_models: string[] | null;
+  /** Given automatically to accounts with requests in `auto_min_active_hours` of the last `auto_window_hours` hours. */
+  auto_enabled: boolean;
+  auto_window_hours: number;
+  auto_min_active_hours: number;
+  /** An amount was saved in a currency the ledger has no rate for: enforced as 0 until re-entered. */
+  amounts_need_review?: boolean;
+  manual_members: number;
+  auto_members: number;
+  dismissed_members: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** What a create or update sets. On an update only what is sent changes; `null` clears a limit. */
+export interface UserTagWrite {
+  description?: string;
+  quota_daily_cost?: number | null;
+  quota_monthly_cost?: number | null;
+  /** The currency the amounts were read in; required with an amount. */
+  currency?: 'USD' | 'CNY';
+  max_concurrent_requests?: number | null;
+  allowed_models?: string[] | null;
+  auto_enabled?: boolean;
+  auto_window_hours?: number;
+  auto_min_active_hours?: number;
+}
+
+export interface UserTagMember {
+  user_id: string;
+  email: string | null;
+  login_name: string | null;
+  phone: string | null;
+  user_name: string | null;
+  status: string | null;
+  source: UserTagSource;
+  assigned_at: string;
+  assigned_by: string | null;
+}
+
+export interface UserTagMatch {
+  user_id: string;
+  email: string | null;
+  login_name: string | null;
+  phone: string | null;
+  user_name: string | null;
+  status: string | null;
+  active_hours: number;
+  member_source: UserTagSource | null;
+}
+
+export interface UserTagPreview {
+  window_hours: number;
+  min_active_hours: number;
+  matched: UserTagMatch[];
+  truncated: boolean;
+}
+
+const tagPath = (name: string) => `/admin/user-tags/${encodeURIComponent(name)}`;
+
+export async function listUserTags(): Promise<{ tags: UserTag[]; currency: 'USD' | 'CNY' }> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-tags');
+  return readJson(resp);
+}
+
+export async function createUserTag(data: UserTagWrite & { name: string }): Promise<UserTag> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-tags', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  return readJson(resp);
+}
+
+export async function updateUserTag(name: string, data: UserTagWrite): Promise<UserTag> {
+  const resp = await fetchWithAuth(API_BASE, tagPath(name), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  return readJson(resp);
+}
+
+export async function deleteUserTag(name: string): Promise<void> {
+  const resp = await fetchWithAuth(API_BASE, tagPath(name), { method: 'DELETE' });
+  if (!resp.ok) await readJson(resp);
+}
+
+export async function listUserTagMembers(
+  name: string,
+  opts: { sources?: UserTagSource[]; limit?: number; offset?: number } = {},
+): Promise<{ total: number; members: UserTagMember[] }> {
+  const params = new URLSearchParams();
+  for (const source of opts.sources ?? []) params.append('source', source);
+  params.set('limit', String(opts.limit ?? 100));
+  params.set('offset', String(opts.offset ?? 0));
+  const resp = await fetchWithAuth(API_BASE, `${tagPath(name)}/members?${params.toString()}`);
+  return readJson(resp);
+}
+
+export async function addUserTagMembers(
+  name: string,
+  userIds: string[],
+): Promise<{ added: string[]; unchanged: string[]; unknown: string[] }> {
+  const resp = await fetchWithAuth(API_BASE, `${tagPath(name)}/members`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_ids: userIds }),
+  });
+  return readJson(resp);
+}
+
+export async function removeUserTagMember(
+  name: string,
+  userId: string,
+): Promise<{ user_id: string; previous_source: UserTagSource; dismissed: boolean }> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `${tagPath(name)}/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' },
+  );
+  return readJson(resp);
+}
+
+export async function previewUserTagRule(
+  name: string,
+  bounds: { windowHours?: number; minActiveHours?: number } = {},
+): Promise<UserTagPreview> {
+  const params = new URLSearchParams();
+  if (bounds.windowHours !== undefined) params.set('window_hours', String(bounds.windowHours));
+  if (bounds.minActiveHours !== undefined) {
+    params.set('min_active_hours', String(bounds.minActiveHours));
+  }
+  const qs = params.toString();
+  const resp = await fetchWithAuth(API_BASE, `${tagPath(name)}/preview${qs ? `?${qs}` : ''}`);
+  return readJson(resp);
+}
+
+export async function runUserTagRule(name: string): Promise<{ added: string[] }> {
+  const resp = await fetchWithAuth(API_BASE, `${tagPath(name)}/detect`, { method: 'POST' });
+  return readJson(resp);
+}
+
+// ========================================
 // Per-Role Daily Quota
 // ========================================
 
@@ -2846,6 +3163,16 @@ type RouteCapabilityEdit =
   | { capabilities: RuntimeModelCapabilities; reset_capabilities?: undefined }
   | { capabilities?: undefined; reset_capabilities: true };
 
+/**
+ * The signed-in administrator's confirmation of a route save that sends the
+ * provider's stored keys to a host, port or scheme none of its routes uses:
+ * the password, or `''` when a code or a fresh single sign-on confirms
+ * instead. Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
+ */
+interface RouteSaveConfirmation {
+  password?: string;
+}
+
 interface UpdateProviderRoutePayload {
   upstream_provider: string;
   openrouter_provider?: string | null;
@@ -2986,7 +3313,7 @@ export async function updateProviderRouteStrategy(
 }
 
 export async function createProviderRouteModel(
-  payload: CreateProviderRouteModelPayload,
+  payload: CreateProviderRouteModelPayload & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(API_BASE, '/admin/routing/provider-route-models', {
     method: 'POST',
@@ -3010,7 +3337,7 @@ export async function verifyProviderRouteModel(
 export async function updateProviderRoute(
   modelId: string,
   routeId: string,
-  payload: UpdateProviderRoutePayload & RouteCapabilityEdit,
+  payload: UpdateProviderRoutePayload & RouteCapabilityEdit & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3030,6 +3357,7 @@ export async function updateProviderRoute(
         concurrency_limit: payload.concurrency_limit ?? null,
         ...(payload.capabilities ? { capabilities: payload.capabilities } : {}),
         ...(payload.reset_capabilities ? { reset_capabilities: true } : {}),
+        ...(payload.password !== undefined ? { password: payload.password } : {}),
       }),
     },
   );
@@ -3065,7 +3393,7 @@ export async function verifyProviderRoute(
 
 export async function createProviderRouteCandidate(
   modelId: string,
-  payload: CreateProviderRoutePayload,
+  payload: CreateProviderRoutePayload & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3082,7 +3410,7 @@ export async function createProviderRouteCandidate(
 export async function updateProviderRouteCandidate(
   modelId: string,
   routeId: string,
-  payload: UpdateProviderRouteCandidatePayload & RouteCapabilityEdit,
+  payload: UpdateProviderRouteCandidatePayload & RouteCapabilityEdit & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3301,6 +3629,8 @@ export interface UpdateProviderDefinitionPayload {
 interface DeleteProviderDefinitionResponse {
   provider: string;
   deleted_keys: number;
+  removed_routes?: number;
+  removed_models?: number;
 }
 
 export async function listProviderDefinitions(): Promise<ListProviderDefinitionsResponse> {
@@ -3416,6 +3746,13 @@ interface EnableProviderEnvKeyResponse {
   id: string;
   provider: string;
   pools_updated: number;
+}
+
+interface RemoveProviderEnvKeyResponse {
+  id: string;
+  provider: string;
+  pools_updated: number;
+  cleared_settings: string[];
 }
 
 interface SetProviderApiKeyStatusResponse {
@@ -3544,6 +3881,18 @@ export async function enableProviderEnvKey(
     body: JSON.stringify({ provider, env_key_id: envKeyId }),
   });
   return jsonOrThrow<EnableProviderEnvKeyResponse>(resp);
+}
+
+export async function removeProviderEnvKey(
+  provider: string,
+  envKeyId: string,
+): Promise<RemoveProviderEnvKeyResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/provider-keys/remove-env', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider, env_key_id: envKeyId }),
+  });
+  return jsonOrThrow<RemoveProviderEnvKeyResponse>(resp);
 }
 
 export async function setProviderKeyStatus(

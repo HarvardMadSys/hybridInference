@@ -174,15 +174,15 @@ async def _until(predicate, *, timeout: float = 5.0) -> None:
 
 
 async def _advisory_waiters(pool) -> int:
-    """How many sessions wait for an advisory lock in this test's own database.
+    """Count the sessions waiting for an advisory lock in this test's database.
 
-    ``pg_locks`` shows the whole server, and the tier's workers share one: a
-    test in another worker's database may be waiting for a lock of its own.
+    ``pg_locks`` covers the whole server, and the other xdist workers' databases
+    are on it: a waiter in a test running there must not count here.
     """
     async with pool.acquire() as conn:
         return await conn.fetchval(
-            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
-            "WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database()"
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
         )
 
 

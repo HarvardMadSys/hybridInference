@@ -3,7 +3,7 @@
 The columns, the ``accounting_sync_amounts`` trigger function and its triggers
 come from migration ``0022_ledger_currency``; the service issues no DDL. A
 later revision that adds a table with money adds it here too
-(``0023_orgs``: the limits of an organization, and the limit it
+(``0029_orgs``: the limits of an organization, and the limit it
 sets for a member). This
 module names them for the readers, the writers and the offline currency
 migration, and checks them read-only at startup, so a database whose schema

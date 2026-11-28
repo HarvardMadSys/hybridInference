@@ -68,6 +68,14 @@ class UserAlreadyExistsError(AuthenticationError):
         super().__init__(f"Email {email} already registered")
 
 
+class LoginNameTakenError(UserFacingError):
+    """Another account already holds this login name (compared case-insensitively)."""
+
+    def __init__(self, login_name: str):
+        self.login_name = login_name
+        super().__init__(f"Login name '{login_name}' is already in use")
+
+
 class WeakPasswordError(AuthenticationError):
     """Password doesn't meet security requirements."""
 
@@ -131,6 +139,20 @@ class TwoFactorRequiredError(AuthenticationError):
         self.reason = reason
         self.action = action
         super().__init__(f"Two-factor verification required ({reason})")
+
+
+class AdminConfirmationRequiredError(AuthenticationError):
+    """A change needs the signed-in administrator to confirm it, and the request did not.
+
+    Raised before any proof is checked, so asking costs no sign-in attempt. The
+    console then asks for a password, or for the code or fresh single sign-on
+    the account confirms with instead, and sends the request again with it.
+    ``action`` names the change, as the start of a sentence.
+    """
+
+    def __init__(self, action: str):
+        self.action = action
+        super().__init__(f"{action} needs the administrator's confirmation")
 
 
 # User management errors

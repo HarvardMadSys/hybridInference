@@ -3,7 +3,7 @@
 import { useRouter } from 'next/navigation';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
   OffloadRoute,
@@ -47,6 +47,11 @@ import {
 } from '@/lib/api/admin';
 import type { Change } from '@/components/features/admin/confirm/ChangeList';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
@@ -69,8 +74,16 @@ import {
   type DeclaredChoice,
 } from './RouteCapabilityFields';
 import type { OffloadQueueInfo } from './OffloadRoutePanel';
-import { RoutewiseSettingsPanel } from './RoutewiseSettingsPanel';
 import { RoutewiseDecisionsPanel } from './RoutewiseDecisionsPanel';
+import {
+  OPENROUTER_PROVIDER_AUTO,
+  openRouterProviderLabel,
+  providerLabel,
+  routeOpenRouterProvider,
+  routePrimaryProvider,
+  routePrimaryUpstreamProvider,
+  routeTargetLabel,
+} from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
 
 type RouteForm = {
@@ -135,7 +148,6 @@ const emptyCreateForm: CreateRouteForm = {
   ...emptyCapabilityDraft,
 };
 
-const OPENROUTER_PROVIDER_AUTO = '';
 const OPENROUTER_PROVIDER_CUSTOM = '__custom__';
 const OPENROUTER_ROUTING_AUTO = 'auto';
 const OPENROUTER_ROUTING_SORT_PREFIX = 'sort:';
@@ -175,6 +187,15 @@ const MODEL_ROLE_OPTIONS: Array<{ value: Role; label: string }> = [
 // edit, disable or delete was refused.
 function routeErrorMessage(err: unknown) {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
+}
+
+/**
+ * Whether the gateway asks the administrator to confirm a route save: it would
+ * send the provider's stored keys to a host, port or scheme none of the
+ * provider's routes uses.
+ */
+function asksForConfirmation(err: unknown) {
+  return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
 }
 
 function routeKey(route: Pick<ProviderRoute, 'model_id' | 'route_id'>) {
@@ -440,13 +461,6 @@ function optionSupportsRouteType(option: ProviderRouteOption, routeType: Provide
   return option.route_types ? option.route_types.includes(routeType) : true;
 }
 
-function routePrimaryProvider(route: ProviderRoute) {
-  if (route.provider === route.upstream_provider && route.key_provider === 'openrouter') {
-    return 'openrouter';
-  }
-  return route.provider;
-}
-
 // Mirrors the gateway's endpoint comparison closely enough to tell whether an
 // edit still points at the route's current endpoint.
 function canonicalEndpointUrl(value: string) {
@@ -459,13 +473,6 @@ function canonicalEndpointUrl(value: string) {
   } catch {
     return trimmed.replace(/\/+$/, '');
   }
-}
-
-function routePrimaryUpstreamProvider(route: ProviderRoute) {
-  if (route.upstream_provider !== 'openrouter' && route.key_provider === 'openrouter') {
-    return 'openrouter';
-  }
-  return route.upstream_provider;
 }
 
 // A route edit's capability change: set new values, or return to the defaults.
@@ -512,45 +519,6 @@ const ROUTE_EDIT_FIELD_LABELS: Record<string, string> = {
 
 function shownRouteValue(value: unknown): string {
   return value === null || value === undefined || value === '' ? '(default)' : String(value);
-}
-
-function routeOpenRouterProvider(route: ProviderRoute) {
-  if (route.openrouter_provider) return route.openrouter_provider;
-  if (route.upstream_provider !== 'openrouter' && route.key_provider === 'openrouter') {
-    return route.upstream_provider;
-  }
-  return OPENROUTER_PROVIDER_AUTO;
-}
-
-function providerLabel(providerOptions: ProviderRouteOption[], provider: string) {
-  return optionFor(providerOptions, provider)?.label ?? provider;
-}
-
-function openRouterProviderLabel(options: OpenRouterProviderOption[], provider: string) {
-  return options.find((option) => option.provider === provider)?.label ?? provider;
-}
-
-function routeTargetLabel(
-  route: ProviderRoute,
-  providerOptions: ProviderRouteOption[],
-  openRouterOptions: OpenRouterProviderOption[],
-) {
-  const targetProvider = routePrimaryProvider(route);
-  const targetUpstreamProvider = routePrimaryUpstreamProvider(route);
-  const targetOpenRouterProvider = routeOpenRouterProvider(route);
-  if (targetUpstreamProvider === 'openrouter') {
-    if (targetOpenRouterProvider) {
-      return `OpenRouter · ${openRouterProviderLabel(openRouterOptions, targetOpenRouterProvider)}`;
-    }
-    return 'OpenRouter';
-  }
-  if (targetProvider !== targetUpstreamProvider) {
-    return `${providerLabel(providerOptions, targetProvider)} → ${providerLabel(
-      providerOptions,
-      targetUpstreamProvider,
-    )}`;
-  }
-  return providerLabel(providerOptions, targetProvider);
 }
 
 function ensureOpenRouterProviderOption(options: OpenRouterProviderOption[], provider: string) {
@@ -705,14 +673,10 @@ function createProviderOptionsFor(
   );
 }
 
-interface ProviderRoutesTabProps {
-  showRoutewiseSettings?: boolean;
-}
-
 // Why a control that would drop an unsaved draft is unavailable for now.
 const HELD_FOR_DRAFTS = 'Save or discard the unsaved changes first';
 
-export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRoutesTabProps = {}) {
+export function ProviderRoutesTab() {
   const router = useRouter();
   const money = useMoney();
   const toast = useAccountToast();
@@ -766,6 +730,11 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
   const [keysLoading, setKeysLoading] = useState(false);
   const [createKeysLoading, setCreateKeysLoading] = useState(false);
   const confirmation = useConfirmAction();
+  // A save that sends a provider's keys to a new host is confirmed in a
+  // dialog; the password typed there, if any.
+  const savePassword = useRef('');
+  const confirmsWithoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   // Fixed weights, the routing policy and a concurrency limit are edited in
   // place; Save writes their drafts.
   const [weightsError, setWeightsError] = useState<string | null>(null);
@@ -1747,6 +1716,63 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     setEditingRoute(null);
   };
 
+  /**
+   * Save a route, with `save(password)` making the write. When the gateway asks
+   * the administrator to confirm -- the route would send the provider's stored
+   * keys to a host, port or scheme none of its routes uses -- the dialog asks
+   * for the password, or the code or single sign-on the account confirms with,
+   * and saves again with the answer; its failures stay in the dialog. Resolves
+   * to why the first save failed otherwise, as `confirmation.perform` does.
+   */
+  const performRouteSave = async (
+    save: (password?: string) => Promise<void>,
+    baseUrl: string,
+  ): Promise<string | null> => {
+    let asked = false;
+    const failure = await confirmation.perform({
+      run: async () => {
+        try {
+          await save();
+        } catch (err) {
+          if (!asksForConfirmation(err)) throw new Error(routeErrorMessage(err));
+          asked = true;
+        }
+      },
+    });
+    if (!asked) return failure;
+    savePassword.current = '';
+    confirmation.request({
+      title: "Send the provider's keys to a new address?",
+      confirmLabel: 'Save route',
+      busyLabel: 'Saving…',
+      body: (
+        <div className="space-y-2">
+          <p>
+            Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which sends
+            the provider&apos;s stored API keys to a host, port or scheme none of its routes uses
+            yet.
+            {confirmsWithoutPassword ? null : ' Confirm with your password.'}
+          </p>
+          <ReauthPassword valueRef={savePassword} label="Your password" />
+        </div>
+      ),
+      run: async () => {
+        const given = savePassword.current;
+        if (!given && !confirmsWithoutPassword) {
+          throw new Error('Enter your password to save this route.');
+        }
+        try {
+          // An empty password: a code or a fresh single sign-on confirms instead.
+          await spendSso(() => save(given));
+        } catch (err) {
+          throw new Error(routeErrorMessage(err));
+        }
+        savePassword.current = '';
+      },
+    });
+    return null;
+  };
+
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!editingRoute || !editRoutePayload) return;
@@ -1775,34 +1801,33 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     // One request saves everything: a target edit carries the capability
     // change, and the gateway restores both if either fails. The editor closes once
     // the route is saved; a failure keeps it, and its drafts, open.
-    const failure = await confirmation.perform({
-      run: async () => {
-        let updated: ProviderRoute;
-        try {
-          if (connectionChanged) {
-            const body = { ...payload, ...capabilitySave };
-            updated =
-              target.source === 'runtime'
-                ? await updateProviderRouteCandidate(target.model_id, target.route_id, body)
-                : await updateProviderRoute(target.model_id, target.route_id, body);
-          } else if (capabilitySave && 'capabilities' in capabilitySave) {
-            updated = await updateProviderRouteCapabilities(
-              target.model_id,
-              target.route_id,
-              capabilitySave.capabilities,
-            );
-          } else {
-            updated = await resetProviderRouteCapabilities(target.model_id, target.route_id);
-          }
-        } catch (err) {
-          throw new Error(routeErrorMessage(err));
-        }
-        if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
-        updateRoute(updated);
-        setEditingRoute(null);
-        toast.success('Provider route updated');
-      },
-    });
+    const save = async (password?: string) => {
+      let updated: ProviderRoute;
+      if (connectionChanged) {
+        const body = {
+          ...payload,
+          ...capabilitySave,
+          ...(password === undefined ? {} : { password }),
+        };
+        updated =
+          target.source === 'runtime'
+            ? await updateProviderRouteCandidate(target.model_id, target.route_id, body)
+            : await updateProviderRoute(target.model_id, target.route_id, body);
+      } else if (capabilitySave && 'capabilities' in capabilitySave) {
+        updated = await updateProviderRouteCapabilities(
+          target.model_id,
+          target.route_id,
+          capabilitySave.capabilities,
+        );
+      } else {
+        updated = await resetProviderRouteCapabilities(target.model_id, target.route_id);
+      }
+      if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
+      updateRoute(updated);
+      setEditingRoute(null);
+      toast.success('Provider route updated');
+    };
+    const failure = await performRouteSave(save, payload.base_url);
     if (failure) setRouteEditError(failure);
   };
 
@@ -1845,23 +1870,23 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     const targetModel = selectedModel;
     setCreateError(null);
     // The form closes once the model or route exists; a failure keeps it, and its values, open.
-    const failure = await confirmation.perform({
-      run: async () => {
-        const created = modelPayload
-          ? await createProviderRouteModel(modelPayload)
-          : await createProviderRouteCandidate(targetModel, routePayload);
-        setRoutes((current) => [...current, created]);
-        if (model) {
-          router.refresh();
-          setSelectedModel(created.model_id);
-          resetInlineDrafts();
-        }
-        setAddingRoute(false);
-        setCreatingModel(false);
-        setVerifiedCreateSignature(null);
-        toast.success(model ? 'Model created' : 'Provider route added');
-      },
-    });
+    const save = async (password?: string) => {
+      const confirmed = password === undefined ? {} : { password };
+      const created = modelPayload
+        ? await createProviderRouteModel({ ...modelPayload, ...confirmed })
+        : await createProviderRouteCandidate(targetModel, { ...routePayload, ...confirmed });
+      setRoutes((current) => [...current, created]);
+      if (model) {
+        router.refresh();
+        setSelectedModel(created.model_id);
+        resetInlineDrafts();
+      }
+      setAddingRoute(false);
+      setCreatingModel(false);
+      setVerifiedCreateSignature(null);
+      toast.success(model ? 'Model created' : 'Provider route added');
+    };
+    const failure = await performRouteSave(save, routePayload.base_url);
     if (failure) setCreateError(failure);
   };
 
@@ -1965,19 +1990,15 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
   const weightsChanged = weightChanges.length > 0;
   const strategyChanged = draftStrategy !== null && draftStrategy !== strategy;
   const inlineChanged = weightsChanged || strategyChanged || limitsChanged;
-  // The offload and RouteWise panels keep drafts for the selected model too, and
-  // drop them when it changes; they report whether a draft is unsaved, a
+  // The offload panel keeps drafts for the selected model too, and drops
+  // them when it changes; it reports whether a draft is unsaved, a
   // confirmation open or a write running.
-  const [panelEditing, setPanelEditing] = useState({ offload: false, routewise: false });
+  const [panelEditing, setPanelEditing] = useState({ offload: false });
   const onOffloadEditingChange = useCallback(
     (active: boolean) => setPanelEditing((prev) => ({ ...prev, offload: active })),
     [],
   );
-  const onRoutewiseEditingChange = useCallback(
-    (active: boolean) => setPanelEditing((prev) => ({ ...prev, routewise: active })),
-    [],
-  );
-  const panelOpen = panelEditing.offload || panelEditing.routewise;
+  const panelOpen = panelEditing.offload;
   // Switching model, directly or by creating one, would drop any unsaved draft.
   // The route and create dialogs are modal, but their drafts belong
   // to this model too, as do an open confirmation and a write still running.
@@ -1989,9 +2010,8 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     createFormOpen ||
     confirmation.open ||
     confirmation.busy;
-  // So would switching the routing policy: it unmounts the panel of the current
-  // policy (Queue offload for fixed, RouteWise parameters for routewise) and
-  // swaps the table's weights for limits or back.
+  // So would switching the routing policy: it unmounts the offload panel of
+  // the current policy and swaps the table's weights for limits or back.
   const policyHeld = weightsChanged || limitsChanged || panelOpen;
 
   // Reset config and Delete discard what the route had, so they ask first. Each
@@ -2326,7 +2346,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
             searchable
             searchPlaceholder="Search models…"
             emptyText="No models match"
-            // Unsaved weight, policy, limit, capability, offload or RouteWise drafts
+            // Unsaved weight, policy, limit, capability or offload drafts
             // belong to this model; save or discard them before switching.
             disabled={modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
@@ -2419,21 +2439,6 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
           }
           onChange={onOffloadChange}
           onEditingChange={onOffloadEditingChange}
-        />
-      )}
-
-      {showRoutewiseSettings && isRoutewise && (
-        <RoutewiseSettingsPanel
-          modelId={selectedModel}
-          endpoints={selectedRoutes.map((route) => ({
-            endpointId: route.endpoint_id,
-            label: `${route.route_type} · ${routeTargetLabel(
-              route,
-              providerSelectBaseOptions,
-              openRouterSelectOptions,
-            )}`,
-          }))}
-          onEditingChange={onRoutewiseEditingChange}
         />
       )}
 

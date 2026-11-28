@@ -3,6 +3,7 @@
 import json
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -82,6 +83,13 @@ from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage.base import USER_PREFERENCES_MAX_BYTES
 from serving.storage.utils import coerce_json_object
+from serving.user_tags import (
+    TAG_QUOTA_DAILY_KEY,
+    TAG_QUOTA_MONTHLY_KEY,
+    apply_tag_quotas,
+    tag_concurrency_cap,
+    within_tag_cap,
+)
 from serving.utils import password as password_utils
 from serving.utils.email import is_email_enabled, send_password_changed_email
 from serving.utils.logging import get_logger
@@ -546,6 +554,79 @@ async def update_locale_preference(
     return kept
 
 
+@dataclass(frozen=True)
+class IssuedKey:
+    """An API key just created on an account. ``api_key`` is the only full copy returned."""
+
+    api_key: str
+    key_prefix: str
+    #: The project the key belongs to.
+    project: dict[str, Any]
+    created_at: datetime
+
+
+async def issue_account_key(
+    op_store: Any,
+    *,
+    user_id: str,
+    role: str,
+    name: str | None,
+    project_id: str | None = None,
+    notes: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> IssuedKey:
+    """Create an ordinary API key on an account, the way ``POST /user/api-keys`` does.
+
+    The key goes to *project_id*, or to the account's Default project. It takes
+    the account's quota (the role default seeds only an account's first key),
+    counts against :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept
+    encrypted so its owner can reveal it later. API key authorization creates
+    its keys here too, so a key an application receives is the same kind of key
+    as one its owner made by hand. Callers check who may create a key.
+
+    Raises:
+        ProjectNotFoundError: The project is not an active one of the account's.
+        APIKeyLimitReachedError: The account already holds the most active keys it may.
+    """
+    if project_id:
+        project = await op_store.get_project(user_id, project_id)
+    else:
+        project = await op_store.get_default_project(user_id)
+    if not project:
+        raise ProjectNotFoundError("Project not found")
+
+    api_key = generate_api_key()
+    key_hash = hash_api_key(api_key)
+    key_prefix = api_key[:12]
+    try:
+        rt = get_runtime_settings_instance()
+    except RuntimeError:
+        rt = None
+    default_quota = await get_default_daily_quota_for_role(role, rt)
+
+    row = await op_store.create_key(
+        key_hash=key_hash,
+        key_prefix=key_prefix,
+        user_id=user_id,
+        account_id=user_id,
+        quota_daily_cost_usd=default_quota,
+        api_key_encrypted=encrypt_api_key(api_key),
+        inherit_account_quota=True,
+        name=name,
+        max_active_keys=MAX_ACTIVE_API_KEYS_PER_ACCOUNT,
+        project_id=project["id"],
+        notes=notes,
+        metadata=json.dumps(metadata) if metadata is not None else None,
+    )
+    created_at = row.get("created_at") if isinstance(row, dict) else None
+    return IssuedKey(
+        api_key=api_key,
+        key_prefix=key_prefix,
+        project=project,
+        created_at=created_at or datetime.now(UTC),
+    )
+
+
 @router.post("/api-keys", response_model=APIKeyResponse, status_code=201)
 async def create_api_key(
     request: Request,
@@ -581,37 +662,13 @@ async def create_api_key(
         raise HTTPException(status_code=403, detail="Email is not verified.")
 
     name = _clean_key_name(payload.name if payload else None)
-    project_id = payload.project_id if payload else None
-    if project_id:
-        project = await op_store.get_project(current_user["user_id"], project_id)
-    else:
-        project = await op_store.get_default_project(current_user["user_id"])
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    project_id = project["id"]
-
-    # Generate new API key
-    api_key = generate_api_key()
-    key_hash = hash_api_key(api_key)
-    key_prefix = api_key[:12]
     try:
-        rt = get_runtime_settings_instance()
-    except RuntimeError:
-        rt = None
-    default_quota = await get_default_daily_quota_for_role(current_user["role"], rt)
-
-    try:
-        row = await op_store.create_key(
-            key_hash=key_hash,
-            key_prefix=key_prefix,
+        issued = await issue_account_key(
+            op_store,
             user_id=current_user["user_id"],
-            account_id=current_user["user_id"],
-            quota_daily_cost_usd=default_quota,
-            api_key_encrypted=encrypt_api_key(api_key),
-            inherit_account_quota=True,
+            role=current_user["role"],
             name=name,
-            max_active_keys=MAX_ACTIVE_API_KEYS_PER_ACCOUNT,
-            project_id=project_id,
+            project_id=payload.project_id if payload else None,
         )
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Project not found") from exc
@@ -631,22 +688,21 @@ async def create_api_key(
         action="create_key",
         details={
             "actor": "user",
-            "key_prefix": key_prefix,
+            "key_prefix": issued.key_prefix,
             "name": name,
         },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(current_user["user_id"]),
     )
 
-    created_at = row.get("created_at") if isinstance(row, dict) else None
     return APIKeyResponse(
-        api_key=api_key,
-        key_prefix=key_prefix,
+        api_key=issued.api_key,
+        key_prefix=issued.key_prefix,
         name=name,
-        project_id=project_id,
-        project_name=project["name"],
+        project_id=issued.project["id"],
+        project_name=issued.project["name"],
         warning="Save this API key now. It will not be shown again.",
-        created_at=created_at or datetime.now(UTC),
+        created_at=issued.created_at,
     )
 
 
@@ -1194,9 +1250,9 @@ async def get_usage(
         raise HTTPException(status_code=500, detail="Database not available")
 
     # Resolve per-user concurrency cap (applies regardless of API-key state).
-    # A per-user override wins over the role's cap, as in
-    # ``UserConcurrencyLimiter.try_acquire``, so the dashboard shows the cap
-    # the limiter enforces.
+    # A per-user override wins over the role's cap, and a user tag's cap holds
+    # either, as in ``UserConcurrencyLimiter.try_acquire``, so the dashboard
+    # shows the cap the limiter enforces.
     max_concurrency = current_user.get("max_concurrent_requests")
     if max_concurrency is None:
         try:
@@ -1208,6 +1264,7 @@ async def get_usage(
             rt,
             is_admin=bool(current_user.get("is_admin", False)),
         )
+    max_concurrency = within_tag_cap(int(max_concurrency), tag_concurrency_cap(current_user))
 
     # Get user's quota
     key_row = await op_store.get_active_key_by_account(current_user["user_id"])
@@ -1235,9 +1292,29 @@ async def get_usage(
             ),
         )
 
-    quota_daily_cost_usd = key_row.get("quota_daily_cost_usd")
+    # The key's copy of the account quota, held to the account's user tags'
+    # quotas, as the gate holds it (serving.user_tags): the console must not
+    # show a budget the gateway refuses.
+    held = apply_tag_quotas(
+        {
+            "quota_daily_cost_usd": key_row.get("quota_daily_cost_usd"),
+            "quota_daily_cost_amount": key_row.get("quota_daily_cost_amount"),
+            "quota_monthly_cost_usd": key_row.get("quota_monthly_cost_usd"),
+            "quota_monthly_cost_amount": key_row.get("quota_monthly_cost_amount"),
+            TAG_QUOTA_DAILY_KEY: current_user.get(TAG_QUOTA_DAILY_KEY),
+            TAG_QUOTA_MONTHLY_KEY: current_user.get(TAG_QUOTA_MONTHLY_KEY),
+        }
+    )
+    quota_daily_cost_usd = held["quota_daily_cost_usd"]
     daily_limit = 1000.0 if quota_daily_cost_usd is None else float(quota_daily_cost_usd)
-    monthly_limit = None
+    # The monthly limit is reported where a user tag sets one; the account's
+    # own is not shown here, as before tags.
+    monthly_limit = (
+        float(held["quota_monthly_cost_usd"])
+        if current_user.get(TAG_QUOTA_MONTHLY_KEY) is not None
+        and held["quota_monthly_cost_usd"] is not None
+        else None
+    )
     quota_reset_at = _get_daily_quota_reset_at()
 
     # Fetch usage from log store (for period breakdown) and op store (for today's quota counter)
@@ -1283,7 +1360,7 @@ async def get_usage(
     native_quota = {}
     policy = get_accounting_policy()
     if policy.native:
-        native_daily = key_row.get("quota_daily_cost_amount")
+        native_daily = held.get("quota_daily_cost_amount")
         if native_daily is None:
             native_daily = policy.from_usd(daily_limit)
         native_spent = await op_store.get_user_cost_today_amount(current_user["user_id"])

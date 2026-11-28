@@ -608,7 +608,7 @@ platform administrator with thin routes below `/admin/organizations/{id}`.
 
 ## 12. Data model
 
-One expand revision, `0023_orgs`. The previous release does not read the new tables or the
+One expand revision, `0029_orgs`. The previous release does not read the new tables or the
 new column.
 
 ```sql

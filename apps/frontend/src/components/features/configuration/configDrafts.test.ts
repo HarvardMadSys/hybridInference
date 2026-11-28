@@ -3,8 +3,11 @@ import { describe, expect, it } from 'vitest';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import {
+  applicableEntries,
+  appliesNow,
   buildPatch,
   canMarkSecret,
+  categoryOf,
   draftError,
   errorForKey,
   groupEntries,
@@ -13,7 +16,12 @@ import {
   isLocked,
   looksSecret,
   matchesQuery,
+  matchingChoice,
+  sectionOf,
   settleDraft,
+  splitGroups,
+  withoutMootDrafts,
+  type ConfigSectionSplit,
 } from './configDrafts';
 
 function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
@@ -110,6 +118,19 @@ describe('the PATCH body', () => {
 
     expect(values).toEqual({});
     expect(errors).toEqual({ PORT: 'Enter a whole number.', RATIO: 'Enter a number.' });
+  });
+
+  it('holds back an edit its editor says is not valid yet, even one at the saved value', () => {
+    const catalog = entry({ key: 'MODEL_CATALOG', type: 'text', value: '{"a": 1}' });
+    const draft = { kind: 'value' as const, value: '{"a": 1}', error: 'a: Enter a number.' };
+
+    expect(isDirty(catalog, draft)).toBe(true);
+    expect(settleDraft(catalog, draft)).toBe(draft);
+    expect(draftError(catalog, draft)).toBe('a: Enter a number.');
+    expect(buildPatch([catalog], { MODEL_CATALOG: draft })).toEqual({
+      values: {},
+      errors: { MODEL_CATALOG: 'a: Enter a number.' },
+    });
   });
 
   it('ignores an edit back to the current value', () => {
@@ -253,6 +274,102 @@ describe('grouping and search', () => {
     ]);
   });
 
+  describe('a section split from its category', () => {
+    const tuning: ConfigSectionSplit = {
+      id: 'routing:advanced',
+      category: 'routing',
+      keys: new Set(['REQUEST_TIMEOUT_SECONDS', 'CIRCUIT_FAILURE_THRESHOLD', 'GONE_FROM_BACKEND']),
+      label: (categoryLabel) => `${categoryLabel} (advanced)`,
+    };
+    const groups = groupEntries(
+      [
+        { id: 'providers', label: 'Providers', description: 'Keys.' },
+        { id: 'routing', label: 'Routing', description: 'Route selection.' },
+      ],
+      [
+        entry({ key: 'ZAI_API_KEY', category: 'providers' }),
+        entry({ key: 'ENABLE_ROUTEWISE', category: 'routing' }),
+        entry({ key: 'REQUEST_TIMEOUT_SECONDS', category: 'routing' }),
+        // Added by a later backend, and named by no split.
+        entry({ key: 'ROUTING_NEW_SWITCH', category: 'routing' }),
+        entry({ key: 'CIRCUIT_FAILURE_THRESHOLD', category: 'routing' }),
+      ],
+    );
+
+    it('takes its settings into a group of their own, right after the rest of the category', () => {
+      const split = splitGroups(groups, [tuning]);
+
+      expect(
+        split.map((group) => [group.id, group.label, group.entries.map((e) => e.key)]),
+      ).toEqual([
+        ['providers', 'Providers', ['ZAI_API_KEY']],
+        ['routing', 'Routing', ['ENABLE_ROUTEWISE', 'ROUTING_NEW_SWITCH']],
+        [
+          'routing:advanced',
+          'Routing (advanced)',
+          ['REQUEST_TIMEOUT_SECONDS', 'CIRCUIT_FAILURE_THRESHOLD'],
+        ],
+      ]);
+      expect(split[2].description).toBe('Route selection.');
+      expect(split.map(categoryOf)).toEqual(['providers', 'routing', 'routing']);
+      // The category's own group is not marked as split.
+      expect(split[1].category).toBeUndefined();
+      expect(split[2].category).toEqual({ id: 'routing', label: 'Routing' });
+    });
+
+    it('says which group a setting is edited in', () => {
+      expect(sectionOf({ key: 'REQUEST_TIMEOUT_SECONDS', category: 'routing' }, [tuning])).toBe(
+        'routing:advanced',
+      );
+      // A setting the split does not name stays with its category, a new one included.
+      expect(sectionOf({ key: 'ROUTING_NEW_SWITCH', category: 'routing' }, [tuning])).toBe(
+        'routing',
+      );
+      // A key the split names, but in another category, is not taken.
+      expect(sectionOf({ key: 'REQUEST_TIMEOUT_SECONDS', category: 'batch' }, [tuning])).toBe(
+        'batch',
+      );
+      expect(sectionOf({ key: 'ZAI_API_KEY', category: 'providers' }, [])).toBe('providers');
+    });
+
+    it('drops a group left with nothing, and changes nothing without a split', () => {
+      const allTuning: ConfigSectionSplit = {
+        ...tuning,
+        keys: new Set(['ENABLE_ROUTEWISE', 'REQUEST_TIMEOUT_SECONDS', 'ROUTING_NEW_SWITCH']),
+      };
+      const onlyTuning = splitGroups(
+        groups
+          .filter((group) => group.id === 'routing')
+          .map((group) => ({
+            ...group,
+            entries: group.entries.filter((e) => e.key !== 'CIRCUIT_FAILURE_THRESHOLD'),
+          })),
+        [allTuning],
+      );
+      expect(onlyTuning.map((group) => group.id)).toEqual(['routing:advanced']);
+
+      const none = splitGroups(groups, [{ ...tuning, keys: new Set(['NOT_THERE']) }]);
+      expect(none.map((group) => group.id)).toEqual(['providers', 'routing']);
+      expect(splitGroups(groups, [])).toEqual(groups);
+    });
+
+    it('describes a part in its own words when it has them', () => {
+      const policy: ConfigSectionSplit = {
+        ...tuning,
+        id: 'routing:policy',
+        keys: new Set(['ENABLE_ROUTEWISE']),
+        label: () => 'Routing policy',
+        description: 'The default router.',
+      };
+      const split = splitGroups(groups, [policy, tuning]);
+      const describe = (id: string) => split.find((group) => group.id === id)?.description;
+      expect(describe('routing:policy')).toBe('The default router.');
+      expect(split.find((group) => group.id === 'routing:policy')?.label).toBe('Routing policy');
+      // Without words of its own, a part keeps its category's.
+      expect(describe('routing:advanced')).toBe('Route selection.');
+    });
+  });
+
   it('matches the name, description, category and models', () => {
     const provider = entry({
       key: 'ZAI_API_KEY',
@@ -265,6 +382,9 @@ describe('grouping and search', () => {
     expect(matchesQuery(provider, 'GLM-4')).toBe(true);
     expect(matchesQuery(provider, 'providers', 'Providers')).toBe(true);
     expect(matchesQuery(provider, 'smtp')).toBe(false);
+    // And whatever else a page shows it under, such as a plain name.
+    expect(matchesQuery(provider, 'z.ai key', '', ['Z.ai API key'])).toBe(false);
+    expect(matchesQuery(provider, 'z.ai api', '', ['Z.ai API key'])).toBe(true);
   });
 });
 
@@ -305,5 +425,83 @@ describe('error details', () => {
     expect(looksSecret(name)).toBe(true);
     // The form upper-cases a name as it is typed; the rule does not depend on it.
     expect(looksSecret(name.toLowerCase())).toBe(true);
+  });
+});
+
+describe('settings that apply to one choice', () => {
+  const provider = entry({
+    key: 'EMAIL_PROVIDER',
+    value: 'smtp',
+    choices: ['smtp', 'cloudflare'],
+  });
+  const host = entry({
+    key: 'SMTP_HOST',
+    value: 'mx.test',
+    applies_when: { key: 'EMAIL_PROVIDER', values: ['smtp'] },
+  });
+  const account = entry({
+    key: 'CLOUDFLARE_ACCOUNT_ID',
+    applies_when: { key: 'EMAIL_PROVIDER', values: ['cloudflare'] },
+  });
+  const sender = entry({ key: 'SMTP_FROM_EMAIL', value: 'noreply@example.test' });
+  const entries = [provider, host, account, sender];
+
+  it('follows the choice as the editor shows it, unsaved edit included', () => {
+    expect(appliesNow(host, entries, {})).toBe(true);
+    expect(appliesNow(account, entries, {})).toBe(false);
+    const cloudflare = { EMAIL_PROVIDER: { kind: 'value', value: 'cloudflare' } } as const;
+    expect(appliesNow(host, entries, cloudflare)).toBe(false);
+    expect(appliesNow(account, entries, cloudflare)).toBe(true);
+    // No condition, or a deciding setting the page does not have: it applies.
+    expect(appliesNow(sender, entries, cloudflare)).toBe(true);
+    expect(appliesNow(account, [account], {})).toBe(true);
+  });
+
+  it('keeps a refused value in sight whichever choice is made', () => {
+    const refused = { ...account, invalid: 'must be the 32 hexadecimal digits' };
+    expect(applicableEntries([provider, host, refused, sender], {}).map((e) => e.key)).toEqual([
+      'EMAIL_PROVIDER',
+      'SMTP_HOST',
+      'CLOUDFLARE_ACCOUNT_ID',
+      'SMTP_FROM_EMAIL',
+    ]);
+    expect(applicableEntries(entries, {}).map((e) => e.key)).toEqual([
+      'EMAIL_PROVIDER',
+      'SMTP_HOST',
+      'SMTP_FROM_EMAIL',
+    ]);
+  });
+
+  it('matches a choice as the backend does, ignoring case unless told otherwise', () => {
+    const level = entry({ key: 'LOG_LEVEL', choices: ['DEBUG', 'INFO'], case_sensitive: false });
+    expect(matchingChoice(level, 'info')).toBe('INFO');
+    expect(matchingChoice(level, 'verbose')).toBeUndefined();
+    const algorithm = entry({ key: 'JWT_ALGORITHM', choices: ['HS256'], case_sensitive: true });
+    expect(matchingChoice(algorithm, 'hs256')).toBeUndefined();
+    expect(matchingChoice(algorithm, 'HS256')).toBe('HS256');
+
+    // A deciding setting with no value holds its default.
+    const unset = { ...provider, value: null, default: 'smtp' };
+    expect(appliesNow(host, [unset, host, account], {})).toBe(true);
+    expect(appliesNow(account, [unset, host, account], {})).toBe(false);
+
+    // A deciding setting stored in another case still decides.
+    const mode = entry({ key: 'MODE', value: 'FAST', choices: ['fast', 'safe'] });
+    const tuned = entry({ key: 'FAST_ONLY', applies_when: { key: 'MODE', values: ['fast'] } });
+    expect(appliesNow(tuned, [mode, tuned], {})).toBe(true);
+  });
+
+  it('drops the edits a saved choice made moot, and no others', () => {
+    const saved = [{ ...provider, value: 'cloudflare' }, host, account, sender];
+    const drafts = {
+      SMTP_HOST: { kind: 'value', value: 'smtp.new.test' },
+      SMTP_FROM_EMAIL: { kind: 'value', value: 'mail@example.test' },
+    } as const;
+
+    expect(withoutMootDrafts(drafts, saved, ['EMAIL_PROVIDER'])).toEqual({
+      SMTP_FROM_EMAIL: { kind: 'value', value: 'mail@example.test' },
+    });
+    // A save that did not touch the choice leaves its edits alone.
+    expect(withoutMootDrafts(drafts, saved, ['SMTP_FROM_EMAIL'])).toBe(drafts);
   });
 });

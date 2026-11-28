@@ -47,6 +47,14 @@ export function bucketLabel(iso: string, bucketMinutes: number, days: number): s
   return `${at.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${time}`;
 }
 
+/** A bucket width in words, as the caption above the charts states it. */
+export function bucketWidthLabel(bucketMinutes: number): string {
+  if (bucketMinutes === 1440) return 'daily';
+  if (bucketMinutes === 60) return 'hourly';
+  if (bucketMinutes > 60 && bucketMinutes % 60 === 0) return `${bucketMinutes / 60}-hour`;
+  return `${bucketMinutes}-minute`;
+}
+
 export function buildTrendPoints(
   series: AdminRequestPerfTrendSeries,
   bucketMinutes = 60,
@@ -151,7 +159,7 @@ export function EndpointTrendCharts({
     <div className="space-y-2">
       <p className="text-[11px] text-gray-500">
         {series.endpoint_id} — {series.request_count.toLocaleString()} requests across {measured} of{' '}
-        {points.length} {bucketMinutes === 60 ? 'hourly' : `${bucketMinutes}-minute`} buckets
+        {points.length} {bucketWidthLabel(bucketMinutes)} buckets
       </p>
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <TrendChart
