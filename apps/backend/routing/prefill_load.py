@@ -827,13 +827,15 @@ class PrefillLoadTracker:
                 return total
             if fingerprint is not None and fingerprint != hint.fingerprint:
                 return total
-            if messages is not None and not (
-                hint.anchor is not None and _anchor_holds(messages, hint.anchor)
-            ):
-                # Shares the opening but does not contain the measured prompt:
-                # a fork or a retry, whose divergent suffix is a cold prefill.
-                return total
-            return max(total - hint.tokens, 0)
+            remembered_tokens = hint.tokens
+            anchor = hint.anchor
+        # The anchor walk can be milliseconds for a megabyte-scale prompt, so
+        # it happens with a copy of the hint, never under the accounting lock.
+        if messages is not None and not (anchor is not None and _anchor_holds(messages, anchor)):
+            # Shares the opening but does not contain the measured prompt:
+            # a fork or a retry, whose divergent suffix is a cold prefill.
+            return total
+        return max(total - remembered_tokens, 0)
 
     @property
     def elephant_tokens(self) -> int:

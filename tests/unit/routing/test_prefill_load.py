@@ -2643,6 +2643,25 @@ def test_anchor_is_verified_once_for_the_best_candidate(monkeypatch):
 
 
 @pytest.mark.unit
+def test_anchor_walk_does_not_hold_the_accounting_lock(monkeypatch):
+    """The strict estimate reads the hint under the lock, then hashes outside."""
+    messages = [{"role": "user", "content": "hello"}]
+    t = PrefillLoadTracker()
+    _remember(t, "warm", 5_000, fingerprint="conv-a", messages=messages)
+    original = prefill_load._anchor_holds
+
+    def unlocked(messages, anchor):
+        assert not t._lock._is_owned()
+        return original(messages, anchor)
+
+    monkeypatch.setattr(prefill_load, "_anchor_holds", unlocked)
+    assert (
+        t.uncached_estimate("warm", 10_000, "caller", fingerprint="conv-a", messages=messages)
+        == 5_000
+    )
+
+
+@pytest.mark.unit
 def test_single_candidate_never_walks_the_prompt(monkeypatch):
     """The one-endpoint short circuit stays free of prompt hashing."""
     calls = []
