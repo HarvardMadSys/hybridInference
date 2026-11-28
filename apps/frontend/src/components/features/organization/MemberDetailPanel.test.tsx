@@ -252,6 +252,25 @@ describe('what an organization administrator may do to a member', () => {
       restore: false,
     });
   });
+
+  it('restores a member it removed that has become an administrator of the platform since', () => {
+    // The gateway restores any account the organization removed: the removal is its own.
+    expect(memberActions({ ...LEI, protected: true, status: 'suspended', removed: true })).toEqual({
+      limit: false,
+      access: false,
+      remove: false,
+      restore: true,
+    });
+    // Suspended by the platform administrator: still not the organization's to undo.
+    expect(memberActions({ ...LEI, protected: true, status: 'suspended', removed: false })).toEqual(
+      {
+        limit: false,
+        access: false,
+        remove: false,
+        restore: false,
+      },
+    );
+  });
 });
 
 describe('one member, opened in place', () => {

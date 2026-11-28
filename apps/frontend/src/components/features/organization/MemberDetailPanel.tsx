@@ -45,9 +45,10 @@ export function memberActions(member: OrganizationMember): {
   // The limit, the models, the keys and the removal of an administrator are
   // the platform administrator's: the gateway refuses each. It marks such a
   // member, an administrator of the platform too, which the role here does
-  // not show.
+  // not show. A removal stays the organization's to undo: an account it
+  // removed can have become an administrator of the platform since.
   if (member.protected ?? member.role === 'admin') {
-    return { limit: false, access: false, remove: false, restore: false };
+    return { limit: false, access: false, remove: false, restore: member.removed };
   }
   return {
     limit: true,

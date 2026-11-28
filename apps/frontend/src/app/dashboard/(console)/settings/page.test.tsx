@@ -709,7 +709,7 @@ describe('the single sign-on section', () => {
     // A second refusal has the same status: the code beside the sentence tells them apart.
     sso.unlinkSsoIdentity.mockRejectedValue(
       new APIError('USER_ALREADY_EXISTS', 'Whatever the gateway says now.', 409, {
-        refusal: 'last_sign_in',
+        refusal: 'last_sign_in_method',
       }),
     );
     renderSettings(false, true);

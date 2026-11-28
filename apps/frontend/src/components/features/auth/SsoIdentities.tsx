@@ -126,7 +126,7 @@ export function unlinkRefusal(error: unknown, t: Translate, ssoOnly: boolean): s
       'This single sign-on belongs to your organization and cannot be disconnected.',
     );
   }
-  if (code === 'last_sign_in') return lastMethod(t, ssoOnly);
+  if (code === 'last_sign_in_method') return lastMethod(t, ssoOnly);
   return ssoRefusalMessage(error) ?? getErrorMessage(error);
 }
 
