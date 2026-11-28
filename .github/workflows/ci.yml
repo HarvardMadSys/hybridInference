@@ -1223,9 +1223,7 @@ jobs:
         # migrations. The previous release's image must start there and keep
         # serving the accounts, keys and requests the smoke above created.
         # `make demo-previous` starts it through `make rollback`'s own code:
-        # the pinned-artifact overlay, the base file's pass-through of the
-        # configuration selectors an older image reads, and the deploy
-        # acceptance.
+        # the pinned-artifact overlay and the deploy acceptance.
         env:
           PREVIOUS_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           GHCR_TOKEN: ${{ github.token }}
