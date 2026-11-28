@@ -5,17 +5,26 @@ from __future__ import annotations
 import asyncio
 import json as _json
 import logging
+import re
+import secrets
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
+import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
+from serving.accounting import get_accounting_policy
+from serving.accounting_api import native_quota_updates, primary_amounts
+from serving.analytics import duplicate_accounts
 from serving.audit import AuditActor, AuditTarget
+from serving.auth import sso_accounts
+from serving.auth.two_factor import admin_two_factor_required, has_authenticator
 from serving.config.provider_labels import resolve_display_names
 from serving.config.settings import ROLE_RANK, get_settings
 from serving.exceptions import (
     HardDeleteRecoveryAvailable,
     HardDeleteStateChanged,
+    LoginNameTakenError,
 )
 from serving.model_access import (
     DISABLED_MODELS_PREFERENCE_KEY,
@@ -27,25 +36,38 @@ from serving.schemas_admin import (
     ApproveUserResponse,
     AuditLogEntry,
     AutomationSignal,
+    BatchApprovedUser,
+    BatchApproveSkippedUser,
+    BatchApproveUsersRequest,
+    BatchApproveUsersResponse,
     BulkUserAskQuestionFractionsResponse,
     BulkUserAutomationScoresResponse,
     BulkUserCostHistoryResponse,
     BulkUserTurnAveragesResponse,
     BulkUserUsageTotalsResponse,
+    CreateServiceAccountRequest,
+    CreateServiceAccountResponse,
     DeleteUserRequest,
     DeleteUserResponse,
+    DuplicateAccountScanResponse,
     HardDeleteUserRequest,
     HardDeleteUserResponse,
+    ListAuditActionsResponse,
     ListAuditLogResponse,
     ListUserFilterProvidersResponse,
     ListUsersResponse,
     RejectUserRequest,
     RejectUserResponse,
+    ResetUserTwoFactorRequest,
+    ResetUserTwoFactorResponse,
     ResumeUserRequest,
     ResumeUserResponse,
+    RoleCounts,
     StatusCounts,
     SummaryCard,
     SummaryUserItem,
+    UnlinkSsoIdentityRequest,
+    UnlinkSsoIdentityResponse,
     UpdateUserRequest,
     UpdateUserResponse,
     UserAskQuestionFraction,
@@ -58,7 +80,8 @@ from serving.schemas_admin import (
     UsersSummaryResponse,
     UserTurnAverages,
 )
-from serving.servers.auth import log_admin_action
+from serving.schemas_auth import normalize_login_name
+from serving.servers.auth import generate_api_key, hash_api_key, log_admin_action
 from serving.servers.deps import (
     AppServices,
     get_admin_audit_actor,
@@ -74,7 +97,11 @@ from serving.servers.deps import (
 from serving.servers.routers.admin._common import _serialize_for_audit
 from serving.servers.routers.admin.providers import _enumerate_routable_providers
 from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.servers.routers.admin.user_tags import tag_memberships_payload
+from serving.storage import sso as sso_store
 from serving.storage.base import HardDeleteClaim, HardDeleteRecoveryMode
+from serving.utils import password as password_utils
+from serving.utils.jwt import generate_ulid
 
 router = APIRouter(prefix="/admin")
 logger = logging.getLogger(__name__)
@@ -239,11 +266,15 @@ async def list_users(
     # Phase 1 admin Users redesign — new filters
     min_cost_today: Decimal | None = Query(None, ge=0),
     min_cost_month: Decimal | None = Query(None, ge=0),
+    currency: Literal["USD", "CNY"] | None = None,
     quota_state: Literal["near", "over", "custom", "default"] | None = None,
     provider: str | None = None,
     active_within_hours: int | None = Query(None, ge=1),
     anomaly: bool | None = None,
     include_usage_totals: bool = True,
+    tag: str | None = Query(None, max_length=32),
+    role: Literal["free", "pro", "internal", "admin"] | None = None,
+    service_account: bool | None = None,
     admin_id: str = Depends(verify_admin_access),
     op_store=Depends(get_operational_store),
 ) -> ListUsersResponse:
@@ -262,7 +293,11 @@ async def list_users(
     - limit: Max results (default: 100)
     - offset: Pagination offset
     - min_cost_today / min_cost_month: filter to users whose today/month spend
-      meets the threshold (USD).
+      meets the threshold, in ``currency`` when given and USD otherwise.
+    - currency: the unit the console read the thresholds in. Only a request
+      with a threshold is refused (409) when it differs from the ledger's: the
+      rest of the list does not depend on it, so a console loaded before the
+      ledger's currency changed can still open it.
     - quota_state: ``default`` / ``custom`` filter on whether the user's active
       key has a quota override; ``near`` / ``over`` use today's spend vs quota.
     - provider: keep only users who hit ``provider`` in api_logs in the last
@@ -271,11 +306,25 @@ async def list_users(
     - anomaly: when ``true``, keep only users whose today's spend is
       anomalously high vs. their prior 7-day average (today >= $1, history
       >= 3 days, today >= 5x avg).
+    - tag: keep only users a user tag applies to (``unattended``, say).
+    - role: keep only accounts in that tier (``free``, ``pro``, ``internal``,
+      ``admin``). ``role_counts`` still counts every tier, unfiltered.
+    - service_account: ``true`` keeps only service accounts, ``false`` only
+      the rest. ``service_account_count`` counts them, unfiltered.
+
+    Each user carries ``tags``, the user tags that apply to it.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
+
+    if currency is not None and (min_cost_today is not None or min_cost_month is not None):
+        policy = get_accounting_policy()
+        if currency != policy.currency:
+            raise HTTPException(409, "Accounting currency changed; reload the filters")
+        min_cost_today = None if min_cost_today is None else policy.to_usd(min_cost_today)
+        min_cost_month = None if min_cost_month is None else policy.to_usd(min_cost_month)
 
     total, rows, sc = await op_store.list_users(
         status=status,
@@ -290,6 +339,9 @@ async def list_users(
         active_within_hours=active_within_hours,
         anomaly=anomaly,
         include_usage_totals=include_usage_totals,
+        tag=tag,
+        role=role,
+        service_account=service_account,
     )
 
     status_counts = StatusCounts(
@@ -300,10 +352,22 @@ async def list_users(
         rejected=sc.get("rejected", 0),
         deleted=sc.get("deleted", 0),
     )
+    roles = sc.get("roles") or {}
+    role_counts = RoleCounts.model_validate(
+        {name: int(roles.get(name) or 0) for name in RoleCounts.model_fields}
+    )
+    service_account_count = int(sc.get("service_accounts") or 0)
 
     if not rows:
-        return ListUsersResponse(total=total, users=[], status_counts=status_counts)
+        return ListUsersResponse(
+            total=total,
+            users=[],
+            status_counts=status_counts,
+            role_counts=role_counts,
+            service_account_count=service_account_count,
+        )
 
+    tags_by_user = await op_store.get_tags_for_users([row["id"] for row in rows])
     users = []
     for row in rows:
         users.append(
@@ -321,6 +385,7 @@ async def list_users(
                 reviewed_at=row.get("reviewed_at"),
                 reviewed_by=row.get("reviewed_by"),
                 signup_reason=row.get("signup_reason"),
+                is_service_account=bool(row.get("is_service_account", False)),
                 admin_note=row.get("admin_note"),
                 created_at=row["created_at"],
                 last_login_at=row.get("last_login_at"),
@@ -332,10 +397,18 @@ async def list_users(
                 usage_alltime_usd=Decimal(str(row.get("usage_alltime", 0))),
                 usage_alltime_requests=row.get("usage_alltime_requests", 0),
                 usage_alltime_tokens=row.get("usage_alltime_tokens", 0),
+                tags=tags_by_user.get(row["id"], []),
+                **primary_amounts(row),
             )
         )
 
-    return ListUsersResponse(total=total, users=users, status_counts=status_counts)
+    return ListUsersResponse(
+        total=total,
+        users=users,
+        status_counts=status_counts,
+        role_counts=role_counts,
+        service_account_count=service_account_count,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -412,6 +485,7 @@ async def admin_get_bulk_user_cost_history(
                 day=p["day"],
                 cost_usd=Decimal(str(p["cost_usd"])),
                 requests=p["requests"],
+                **primary_amounts(p),
             )
             for p in points
         ]
@@ -566,6 +640,48 @@ async def admin_get_bulk_user_automation_scores(
     )
 
 
+@router.get("/users/duplicate-accounts", response_model=DuplicateAccountScanResponse)
+async def admin_scan_duplicate_accounts(
+    days: int = duplicate_accounts.DEFAULT_DAYS,
+    min_score: int = duplicate_accounts.MERGE_THRESHOLD,
+    limit: int = duplicate_accounts.DEFAULT_LIMIT,
+    admin_id: str = Depends(verify_admin_access),
+    log_store=Depends(get_log_store),
+) -> DuplicateAccountScanResponse:
+    """Groups of accounts that may belong to one person, with the evidence for each.
+
+    A read-only sweep of the last ``days`` days of registrations, sign-ins and
+    requests, plus the console's multi-account browsers and email aliases
+    (:mod:`serving.analytics.duplicate_accounts`). It reads the whole window's
+    request log, so the admin UI runs it on demand from a button.
+
+    Query params:
+    - ``days``: 1..90 inclusive (default 14)
+    - ``min_score``: leave out groups scoring below it (default 5, the merge
+      threshold; 1..100)
+    - ``limit``: list at most this many groups, highest score first (1..500,
+      default 100); ``total_groups`` says how many there were
+    """
+    if not log_store:
+        raise HTTPException(500, "Log store not configured")
+    if days < 1 or days > duplicate_accounts.MAX_DAYS:
+        raise HTTPException(422, f"days must be between 1 and {duplicate_accounts.MAX_DAYS}")
+    if min_score < 1 or min_score > 100:
+        raise HTTPException(422, "min_score must be between 1 and 100")
+    if limit < 1 or limit > duplicate_accounts.MAX_LIMIT:
+        raise HTTPException(422, f"limit must be between 1 and {duplicate_accounts.MAX_LIMIT}")
+
+    try:
+        report = await log_store.scan_duplicate_accounts(
+            days=days, min_score=min_score, limit=limit
+        )
+    except (TimeoutError, asyncpg.QueryCanceledError) as exc:
+        # A statement ran past the pool's timeout: the window holds too many
+        # requests to sweep in one go.
+        raise HTTPException(504, "The scan did not finish in time. Try a shorter window.") from exc
+    return DuplicateAccountScanResponse.model_validate(report)
+
+
 @router.get("/users/summary", response_model=UsersSummaryResponse)
 async def admin_get_users_summary(
     admin_id: str = Depends(verify_admin_access),
@@ -592,6 +708,7 @@ async def admin_get_users_summary(
                     avg_prior_7d_usd=Decimal(str(u.get("avg_prior_7d_usd", 0))),
                     quota_daily_usd=u.get("quota_daily_usd"),
                     multiplier=u.get("multiplier"),
+                    **primary_amounts(u),
                 )
                 for u in card_raw["top"]
             ],
@@ -627,9 +744,126 @@ async def admin_get_user_cost_history(
                 day=p["day"],
                 cost_usd=Decimal(str(p["cost_usd"])),
                 requests=p["requests"],
+                **primary_amounts(p),
             )
             for p in raw
         ],
+    )
+
+
+#: What a login name derived from a one- or two-character display name is
+#: padded with to reach the three-character minimum ("CI" becomes "ci-svc").
+_DERIVED_LOGIN_NAME_SUFFIX = "-svc"
+#: The longest login name :func:`normalize_login_name` accepts.
+_LOGIN_NAME_MAX_LENGTH = 32
+
+
+def derive_service_login_name(name: str) -> str | None:
+    """A valid login name made from display name *name*, or None when it has nothing to use.
+
+    Runs of anything but ASCII letters and digits become one ``-``; the result
+    is cut to the 32-character maximum and, below the 3-character minimum,
+    padded with :data:`_DERIVED_LOGIN_NAME_SUFFIX`. None for a name with no
+    ASCII letter or digit at all (the caller asks for a login name then).
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    slug = slug[:_LOGIN_NAME_MAX_LENGTH].rstrip("-")
+    if not slug:
+        return None
+    if len(slug) < 3:
+        slug += _DERIVED_LOGIN_NAME_SUFFIX
+    return normalize_login_name(slug)
+
+
+@router.post("/service-accounts", response_model=CreateServiceAccountResponse, status_code=201)
+async def create_service_account(
+    request: Request,
+    payload: CreateServiceAccountRequest,
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    op_store=Depends(get_operational_store),
+) -> CreateServiceAccountResponse:
+    """Create a service account and issue its first API key.
+
+    A service account is a user row with no email and an unknowable random
+    password, flagged ``is_service_account``: browser sign-in refuses it and
+    it acts only through its API keys. Minting a lasting credential for a
+    new account needs the signed-in administrator to confirm it
+    (:func:`confirm_administrator`: a ``password``, an authenticator code or a
+    fresh single sign-on; 400 when missing or wrong, 403 for the admin token,
+    as for key creation).
+
+    ``login_name`` is checked like every login name (422); without one it is
+    derived from ``name``. 409 when another account holds it, including one
+    created concurrently. The account and its key are written together or
+    not at all.
+
+    Returns the plaintext API key ONLY ONCE. Save it immediately.
+
+    Requires: Admin authentication (JWT)
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+
+    # Settled before the administrator is asked to confirm, so a bad or taken
+    # name does not spend a password attempt or a single sign-on confirmation.
+    # The schema has already checked a given login name (normalize_login_name).
+    login_name = payload.login_name or derive_service_login_name(payload.name)
+    if login_name is None:
+        raise HTTPException(
+            422,
+            f"The name '{payload.name.strip()}' has no letters or digits to make a login name "
+            "from; enter a login name (3-32 letters, digits, '.', '_' or '-').",
+        )
+    if await op_store.get_user_by_login_name(login_name):
+        raise HTTPException(409, f"Login name '{login_name}' is already in use")
+
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password,
+        action=f"Creating service account {payload.name}",
+    )
+
+    user_id = generate_ulid()
+    # Nobody knows this password: it exists only so the row satisfies the
+    # same shape as a person's, and sign-in refuses service accounts anyway.
+    password_hash = await password_utils.hash_password_async(secrets.token_urlsafe(32))
+    plaintext_key = generate_api_key()
+    # The account, its role, its Default project and its key in one
+    # transaction: a failure leaves nothing to block a retry, and of two
+    # concurrent creates of one name the unique index lets one through.
+    try:
+        await op_store.create_service_account(
+            user_id=user_id,
+            login_name=login_name,
+            password_hash=password_hash,
+            user_name=payload.name.strip(),
+            role=payload.role,
+            key_hash=hash_api_key(plaintext_key),
+            key_prefix=plaintext_key[:12],
+            quota_daily_cost_usd=payload.quota_daily_cost_usd,
+            quota_monthly_cost_usd=payload.quota_monthly_cost_usd,
+            expires_at=payload.expires_at,
+            notes=payload.notes,
+            **native_quota_updates(payload),
+        )
+    except LoginNameTakenError as exc:
+        raise HTTPException(409, f"Login name '{login_name}' is already in use") from exc
+
+    await log_admin_action(
+        op_store,
+        action="create_service_account",
+        details={"login_name": login_name, "role": payload.role, "key_prefix": plaintext_key[:12]},
+        actor=actor,
+        target=AuditTarget.user(user_id),
+    )
+    return CreateServiceAccountResponse(
+        user_id=user_id,
+        login_name=login_name,
+        name=payload.name.strip(),
+        role=payload.role,
+        api_key=plaintext_key,
+        key_prefix=plaintext_key[:12],
     )
 
 
@@ -699,6 +933,78 @@ async def approve_user(
         status="active",
         message=f"User {_user_label(user_row)} has been approved.",
     )
+
+
+@router.post("/users/batch-approve", response_model=BatchApproveUsersResponse)
+async def batch_approve_users(
+    payload: BatchApproveUsersRequest,
+    background_tasks: BackgroundTasks,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    op_store=Depends(get_operational_store),
+) -> BatchApproveUsersResponse:
+    """Approve several pending user registrations at once.
+
+    One guarded update activates every listed user still in
+    ``pending_approval``. Each one approved gets its own ``approve_user``
+    audit entry and approval email, as a single approval does. A listed user
+    that does not exist or is no longer pending is left unchanged and
+    reported under ``skipped``, so a selection made before another admin
+    acted never overrides that decision. Up to ``BATCH_APPROVE_MAX_USERS``
+    IDs per request; a repeated ID counts once.
+
+    Requires: Admin authentication (JWT or ADMIN_TOKEN)
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+
+    user_ids = payload.user_ids
+    note = payload.note
+    approved_rows = {
+        row["id"]: row
+        for row in await op_store.approve_users(user_ids, admin_id=admin_id, note=note)
+    }
+
+    approved: list[BatchApprovedUser] = []
+    skipped: list[BatchApproveSkippedUser] = []
+    for user_id in user_ids:
+        row = approved_rows.get(user_id)
+        if row is not None:
+            approved.append(
+                BatchApprovedUser(user_id=user_id, email=row["email"], phone=row.get("phone"))
+            )
+            continue
+        current = await op_store.get_user_by_id(user_id)
+        skipped.append(
+            BatchApproveSkippedUser(
+                user_id=user_id,
+                reason="not_pending" if current else "not_found",
+                status=current["status"] if current else None,
+            )
+        )
+
+    for user in approved:
+        await log_admin_action(
+            op_store,
+            action="approve_user",
+            details={"email": user.email, "note": note, "batch_size": len(approved)},
+            actor=actor,
+            target=AuditTarget.user(user.user_id),
+        )
+
+    from serving.utils.email import is_email_enabled, send_approval_email
+
+    if is_email_enabled():
+        for user in approved:
+            if user.email:
+                # Off the event loop, as in approve_user above.
+                background_tasks.add_task(send_approval_email, user.email)
+
+    count = len(approved)
+    message = f"Approved {count} user{'' if count == 1 else 's'}."
+    if skipped:
+        message += f" {len(skipped)} not approved: no longer pending or not found."
+    return BatchApproveUsersResponse(approved=approved, skipped=skipped, message=message)
 
 
 @router.post("/users/{user_id}/reject", response_model=RejectUserResponse)
@@ -837,6 +1143,7 @@ async def get_user_detail(
     key_row = await op_store.get_active_key_by_account(user_id)
     has_key = key_row is not None
 
+    native_detail = {}
     usage_today_usd = 0.0
     usage_today_req = 0
     usage_month_usd = 0.0
@@ -860,12 +1167,23 @@ async def get_user_detail(
         avg_user_turns = detail.get("avg_user_turns")
         ask_question_fraction = detail.get("ask_question_fraction")
         if has_key:
+            native_detail.update(primary_amounts(detail))
             usage_today_usd = detail.get("usage_today_usd", 0.0)
             usage_today_req = detail.get("usage_today_requests", 0)
             usage_month_usd = detail.get("usage_month_usd", 0.0)
             usage_month_req = detail.get("usage_month_requests", 0)
             models_used = detail.get("models_used", [])
             last_request_at = detail.get("last_request_at")
+
+    if key_row:
+        for field in ("daily", "monthly"):
+            value = key_row.get(f"quota_{field}_cost_amount")
+            if value is not None:
+                native_detail[f"quota_{field}"] = value
+
+    tag_memberships, tag_limits = tag_memberships_payload(
+        await op_store.get_user_tag_memberships(user_id)
+    )
 
     return UserDetailResponse(
         id=user_row["id"],
@@ -879,6 +1197,7 @@ async def get_user_detail(
         email_verified=user_row["email_verified"],
         created_at=user_row["created_at"],
         last_login_at=user_row.get("last_login_at"),
+        two_factor_enabled=has_authenticator(await op_store.get_two_factor(user_id)),
         has_key=has_key,
         key_prefix=key_row["key_prefix"] if key_row else None,
         # ``is not None``: a quota of 0 is a limit, not an unset one.
@@ -898,9 +1217,82 @@ async def get_user_detail(
         max_concurrent_requests=user_row.get("max_concurrent_requests"),
         admin_note=user_row.get("admin_note"),
         suspension_message=user_row.get("suspension_message"),
+        sso_identities=await sso_accounts.identity_summaries(op_store, user_id),
+        tag_memberships=tag_memberships,
+        tag_limits=tag_limits,
         avg_turns=avg_turns,
         avg_user_turns=avg_user_turns,
         ask_question_fraction=ask_question_fraction,
+        **native_detail,
+    )
+
+
+@router.post(
+    "/users/{user_id}/sso-identities/{identity_id}/unlink",
+    response_model=UnlinkSsoIdentityResponse,
+)
+async def unlink_user_sso_identity(
+    request: Request,
+    user_id: str,
+    identity_id: str,
+    payload: UnlinkSsoIdentityRequest | None = None,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    op_store=Depends(get_operational_store),
+) -> UnlinkSsoIdentityResponse:
+    """Remove a single sign-on identity from a user's account.
+
+    For an identity linked to the wrong account, or one that blocks the
+    account from linking its replacement. Only the link goes: the account's
+    sessions and API keys are untouched, so this is not how access is cut
+    off (suspend the account for that). An account left with no password
+    has no way in until it resets its password or links again.
+
+    Asks the administrator to confirm (a recent code, or the password of an
+    account without an authenticator), like the other changes to how an
+    account signs in. There is no endpoint that links an identity for a user:
+    a link is only ever made by the account's owner signing in at the provider.
+
+    Requires: Admin authentication (JWT or ADMIN_TOKEN)
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+
+    user_row = await op_store.get_user_by_id(user_id)
+    if not user_row:
+        raise HTTPException(404, f"User '{user_id}' not found")
+    held = {row["id"]: row for row in await op_store.list_user_identities(user_id)}
+    identity = held.get(identity_id)
+    if identity is None:
+        raise HTTPException(404, "No such single sign-on on this account")
+
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password if payload else None,
+        action=f"Unlinking single sign-on from {_user_label(user_row)}",
+    )
+    outcome = await op_store.unlink_user_identity(
+        identity_id=identity_id, user_id=user_id, keep_last_sign_in=False
+    )
+    if outcome != sso_store.UNLINKED:
+        # Removed by another request since the lookup above: this one did
+        # nothing, so it records nothing and does not say it did.
+        raise HTTPException(404, "No such single sign-on on this account")
+    await log_admin_action(
+        op_store,
+        action="unlink_sso_identity",
+        details={
+            "email": identity.get("email"),
+            "sso_provider": identity["provider_id"],
+            "issuer": identity["issuer"],
+        },
+        actor=actor,
+        target=AuditTarget.user(user_id),
+    )
+    return UnlinkSsoIdentityResponse(
+        user_id=user_id,
+        message=f"Single sign-on unlinked from {_user_label(user_row)}.",
     )
 
 
@@ -976,6 +1368,9 @@ async def update_user(
         for k, v in payload_dict.items()
         if k in ("quota_daily_cost_usd", "quota_monthly_cost_usd")
     }
+    # Native quota writes travel alongside their USD compatibility columns; the
+    # database trigger keeps the pair consistent and stores both.
+    key_fields.update(native_quota_updates(payload))
     if key_fields:
         if new_status == "suspended":
             raise HTTPException(
@@ -989,6 +1384,21 @@ async def update_user(
     # keys and, as admin, everything: an account whose password a caller knows,
     # raised by a stolen session or the admin token, would otherwise keep it.
     current_role = user_row.get("role") or "free"
+    # Administrator access here needs a second factor, so an account is given
+    # the role only once it has one: otherwise the role would be waiting for
+    # whoever signs in to that account and adds a device first.
+    if (
+        new_role == "admin"
+        and current_role != "admin"
+        and admin_two_factor_required()
+        and not has_authenticator(await op_store.get_two_factor(user_id))
+    ):
+        raise HTTPException(
+            409,
+            f"{_user_label(user_row)} has not set up two-factor authentication, which "
+            "administrators need here. Ask them to add an authenticator app first, on the "
+            "console page /dashboard/settings#two-factor.",
+        )
     if new_role is not None and ROLE_RANK.get(new_role, 0) > ROLE_RANK.get(current_role, 0):
         await confirm_administrator(
             request,
@@ -1058,7 +1468,9 @@ async def update_user(
                 "Account state changed before the update. Refresh and retry.",
             ) from None
 
-    # Update key-level fields
+    # Update key-level fields. ``key_fields`` (with the native amounts added by
+    # ``native_quota_updates`` above) was validated before any write, so a
+    # suspended account or a user without an active key is refused here.
     if key_fields:
         await op_store.update_key(user_id, **key_fields)
         updated.extend(key_fields)
@@ -1085,10 +1497,15 @@ async def update_user(
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")
 
+    audit_details: dict[str, object] = {"updated_fields": updated, "values": payload_dict}
+    if new_role is not None:
+        # The role before this write, so a reader can tell a grant from a save
+        # that sent the role it already had (the admin-activity alerts do).
+        audit_details["previous_role"] = current_role
     await log_admin_action(
         op_store,
         action="update_user",
-        details=_serialize_for_audit({"updated_fields": updated, "values": payload_dict}),
+        details=_serialize_for_audit(audit_details),
         actor=actor,
         target=AuditTarget.user(user_id),
     )
@@ -1098,6 +1515,68 @@ async def update_user(
         updated_fields=updated,
         message=f"Updated {', '.join(updated)} for user {user_id}.",
     )
+
+
+@router.post("/users/{user_id}/two-factor/reset", response_model=ResetUserTwoFactorResponse)
+async def reset_user_two_factor(
+    request: Request,
+    user_id: str,
+    payload: ResetUserTwoFactorRequest | None = None,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    op_store=Depends(get_operational_store),
+) -> ResetUserTwoFactorResponse:
+    """Remove another account's authenticator and recovery codes, for an owner who lost both.
+
+    The account signs in with its password and adds a device again; until
+    then, where the deployment requires a second factor of administrators, an
+    administrator account has no administrator access. Taking away somebody's
+    second factor is how an attacker would get past it, so this asks the
+    administrator doing it to confirm (a recent code, or the password of an
+    account without an authenticator) and is refused for the admin token.
+
+    Your own authenticator is changed from Settings, with a code from it: 409
+    here.
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+    if user_id == get_admin_user_id(request):
+        raise HTTPException(
+            409, "Change your own authenticator from Settings, with a code from it."
+        )
+    user_row = await op_store.get_user_by_id(user_id)
+    if not user_row:
+        raise HTTPException(404, f"User '{user_id}' not found")
+
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password if payload else None,
+        action=f"Removing the authenticator of {_user_label(user_row)}",
+    )
+    removed = await op_store.delete_two_factor(user_id)
+    await log_admin_action(
+        op_store,
+        action="two_factor.reset",
+        details={"removed": removed},
+        actor=actor,
+        target=AuditTarget.user(user_id),
+    )
+    return ResetUserTwoFactorResponse(user_id=user_id, removed=removed)
+
+
+@router.get("/audit-log/actions", response_model=ListAuditActionsResponse)
+async def list_audit_actions(
+    admin_id: str = Depends(verify_admin_access),
+    op_store=Depends(get_operational_store),
+) -> ListAuditActionsResponse:
+    """List every distinct action recorded in the audit log, for the action filter.
+
+    Requires: Admin authentication (JWT or ADMIN_TOKEN)
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+    return ListAuditActionsResponse(actions=await op_store.list_audit_actions())
 
 
 @router.get("/audit-log", response_model=ListAuditLogResponse)

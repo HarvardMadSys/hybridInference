@@ -37,7 +37,13 @@ from serving.servers.routers.admin.provider_routes import (
     PROVIDER_TARGETS,
     _validate_base_url,
 )
-from serving.utils.metadata_addresses import refuse_metadata_socket
+from serving.utils.admin_upstreams import admin_upstream_socket
+from serving.utils.upstream_errors import (
+    MAX_ERROR_BODY_BYTES,
+    connection_failure,
+    error_message,
+    one_line,
+)
 
 router = APIRouter(prefix="/admin")
 
@@ -191,9 +197,10 @@ def _is_config_managed_provider(
 
     Deliberately excludes ``dynamic_keys.get_known_providers()``: custom
     providers register themselves there, so consulting it would misclassify a
-    custom provider as built-in and make it un-editable and un-deletable.
-    Built-in providers are read-only in this registry — they are managed via
-    config/models.yaml, the Routing tab, and the Keys tab.
+    custom provider as built-in and take the custom delete path for it.
+    Built-in providers are not editable in this registry — they are managed
+    via the model catalog, the Routing tab, and the Keys tab — but they can
+    be deleted, which removes their catalog routes (see the delete endpoint).
     """
     return provider in _config_managed_provider_names(config_specs)
 
@@ -354,6 +361,134 @@ def _declared_route_owner(route: dict[str, Any]) -> str | None:
     return None
 
 
+def _route_provider_slug(
+    route: dict[str, Any],
+    raw_model_provider: str,
+    model_provider: str | None,
+) -> str:
+    """The registry slug one catalog route belongs to, as the specs build it.
+
+    A route's own ``provider:`` label wins; without one the route kind decides
+    (with the model's provider for a generic ``openai_compat`` kind), and a
+    declared credential owner in route metadata owns the route instead,
+    unless the route is relabelled or pinned to OpenRouter.
+    """
+    raw_kind = str(route.get("kind") or raw_model_provider or "").strip()
+    provider, _adapter_kind = _provider_spec_from_route_kind(raw_kind, model_provider)
+    route_label = str(route.get("provider") or "").strip()
+    if route_label:
+        return route_label
+    _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
+    if not pinned_provider:
+        owner = _declared_route_owner(route)
+        if owner is not None and owner != provider:
+            return owner
+    return provider
+
+
+def _remove_provider_from_document(
+    document: dict[str, Any], provider_slug: str
+) -> tuple[dict[str, Any], int, int]:
+    """Return the catalog without one provider's routes, and what was removed.
+
+    Every route the provider owns is dropped; a model left with no route is
+    dropped with it, as is a model with no ``route:`` whose synthesized route
+    is the provider's. Any other key stays, and the input is not changed.
+    """
+    models = document.get("models")
+    if not isinstance(models, list):
+        return document, 0, 0
+    kept: list[Any] = []
+    removed_routes = 0
+    removed_models = 0
+    for model in models:
+        if not isinstance(model, dict):
+            kept.append(model)
+            continue
+        raw_model_provider = str(model.get("provider") or "").strip()
+        model_provider = (
+            dynamic_keys.normalize_key_provider(raw_model_provider) if raw_model_provider else None
+        )
+        # A falsy `route` means the loader synthesizes one from the model's
+        # provider, exactly as _configured_provider_specs reads it; decide
+        # that route's ownership through the same slug function. A non-list
+        # truthy value is not a route list the registry would accept, so the
+        # model is left alone rather than guessed at.
+        declared = model.get("route")
+        if declared and not isinstance(declared, list):
+            kept.append(model)
+            continue
+        synthesized = not declared
+        routes = (
+            declared if isinstance(declared, list) and declared else [{"kind": raw_model_provider}]
+        )
+        remaining = [
+            route
+            for route in routes
+            if not (
+                isinstance(route, dict)
+                and _route_provider_slug(route, raw_model_provider, model_provider) == provider_slug
+            )
+        ]
+        removed_routes += len(routes) - len(remaining)
+        if len(remaining) == len(routes):
+            kept.append(model)
+        elif remaining and not synthesized:
+            kept.append({**model, "route": remaining})
+        else:
+            removed_models += 1
+    if not removed_routes and not removed_models:
+        return document, 0, 0
+    return {**document, "models": kept}, removed_routes, removed_models
+
+
+async def _remove_provider_from_catalog(
+    provider_slug: str, *, updated_by: str | None
+) -> tuple[int, int]:
+    """Drop one provider's routes from the stored model catalog.
+
+    Mirrors ``_remove_model_from_catalog`` in provider_routes: the database
+    row then wins over a catalog the environment still holds, so the next
+    start does not register the provider's routes again. A catalog that does
+    not name the provider is left as it is.
+
+    Raises:
+        HTTPException: The catalog names the provider and cannot be saved.
+    """
+    from serving.config import app_config
+    from serving.config.documents import DocumentError, check, encode, parse
+
+    raw = app_config.configured_value("MODEL_CATALOG") or ""
+    try:
+        document = parse(raw) if raw.strip() else {}
+        updated, removed_routes, removed_models = _remove_provider_from_document(
+            document, provider_slug
+        )
+        if removed_routes or removed_models:
+            check("models", updated)
+    except DocumentError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"The model catalog cannot be updated: {exc}",
+        ) from None
+    if not removed_routes and not removed_models:
+        return 0, 0
+    if app_config.attached_store() is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Configuration storage is unavailable: the database is not connected.",
+        )
+    try:
+        await app_config.update(
+            {"MODEL_CATALOG": encode(updated)},
+            updated_by=updated_by,
+            expected_version=app_config.source_version(),
+        )
+    except app_config.ConfigUpdateError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    return removed_routes, removed_models
+
+
 def _strip_chat_completions(base_url: str) -> None:
     lowered = base_url.rstrip("/").lower()
     if lowered.endswith("/chat/completions"):
@@ -368,8 +503,7 @@ def _chat_completions_url(base_url: str) -> str:
 
 
 def _safe_preview(value: str) -> str:
-    text = " ".join(value.replace("\x00", "").split())
-    return text[:160] if text else ""
+    return one_line(value)
 
 
 def _route_adapters(route: Any) -> list[Any]:
@@ -590,8 +724,9 @@ async def _probe_openai_compat(
             aiohttp.ClientSession(
                 timeout=timeout,
                 # The host is resolved again here; refuse it if it now answers
-                # with a cloud metadata address that _validate_base_url never saw.
-                connector=aiohttp.TCPConnector(socket_factory=refuse_metadata_socket),
+                # with an address _validate_base_url would have refused (cloud
+                # metadata, or private while the deployment forbids that).
+                connector=aiohttp.TCPConnector(socket_factory=admin_upstream_socket),
             ) as session,
             session.post(
                 _chat_completions_url(cleaned_base_url),
@@ -606,16 +741,26 @@ async def _probe_openai_compat(
                 allow_redirects=False,
             ) as response,
         ):
+            if 300 <= response.status < 400:
+                # Not followed, and where it points is not shown: it may name
+                # an internal address the administrator never typed.
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Provider answered with a redirect (HTTP {response.status}), which "
+                    "the probe does not follow. Use the Base URL it redirects to.",
+                )
             if response.status >= 400:
-                body = _safe_preview(await response.text())
+                message = error_message(
+                    await response.content.read(MAX_ERROR_BODY_BYTES), secret=key
+                )
                 if response.status in {401, 403}:
                     detail = "Authentication failed. Check the API key."
                 elif response.status == 404:
                     detail = "Endpoint not found. Check that Base URL excludes /chat/completions."
                 else:
-                    detail = f"Provider probe failed with HTTP {response.status}"
-                if body:
-                    detail = f"{detail} {body}"
+                    detail = f"Provider probe failed with HTTP {response.status}."
+                if message:
+                    detail = f"{detail} Provider said: {message}"
                 raise HTTPException(status_code=400, detail=detail)
 
             buffer = b""
@@ -672,7 +817,9 @@ async def _probe_openai_compat(
             detail="Probe timed out. Check provider availability or model id.",
         ) from exc
     except aiohttp.ClientError as exc:
-        raise HTTPException(status_code=400, detail=f"Provider probe failed: {exc}") from exc
+        raise HTTPException(
+            status_code=400, detail=connection_failure(exc, prefix="Provider probe failed")
+        ) from exc
 
 
 @router.get("/provider-definitions", response_model=ListProviderDefinitionsResponse)
@@ -799,6 +946,12 @@ async def create_provider_definition(
         await op_store.delete_provider_definition(provider)
         raise
     provider_registry.register_provider_definition(row)
+    # Re-creating a slug a built-in deletion disabled must not leave it
+    # silently off: a fresh definition is an explicit decision to serve it.
+    if await op_store.clear_provider_disabled(provider):
+        resolver = getattr(services, "disabled_provider_resolver", None)
+        if resolver is not None:
+            resolver.clear_disabled(provider)
     # A newly known provider starts with no cached tier declarations, and
     # ``add_key_to_provider`` below reconciles against that cache — load first so a
     # reserved row for this slug (one that outlived an earlier definition) is
@@ -951,43 +1104,75 @@ async def delete_provider_definition(
     op_store=Depends(get_operational_store),
     services=Depends(get_services),
 ) -> DeleteProviderDefinitionResponse:
-    """Delete an unused custom provider definition and its stored keys.
+    """Delete a provider definition, its stored keys, and its catalog routes.
 
-    Built-in providers are read-only here: they are defined in
-    config/models.yaml and cannot be deleted from the admin registry.
+    A custom provider must be unused, as before. A built-in (config-managed)
+    provider is removed from the stored model catalog instead: its routes are
+    dropped, models left without a route are dropped with them, its stored
+    keys are deleted, and it is disabled so live routing stops using it at
+    once. The catalog edit is what makes the removal survive a restart.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
 
     provider_slug = _validate_provider_slug(provider)
     config_specs = _configured_provider_specs()
-    if _is_config_managed_provider(provider_slug, config_specs):
-        raise HTTPException(
-            status_code=409,
-            detail="Built-in providers are defined in config/models.yaml and cannot be deleted here.",
-        )
     row = await op_store.get_provider_definition(provider_slug)
-    if row is None:
-        raise HTTPException(status_code=404, detail="provider not found")
 
-    models = _merge_config_models_by_provider(
-        _models_by_provider(services),
-        config_specs,
-    ).get(provider_slug, set())
-    if models:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"{row.display_name} is used by {len(models)} model(s). "
-                "Remove those routes in Routing before deleting this provider."
-            ),
+    if not _is_config_managed_provider(provider_slug, config_specs):
+        if row is None:
+            raise HTTPException(status_code=404, detail="provider not found")
+        models = _merge_config_models_by_provider(
+            _models_by_provider(services),
+            config_specs,
+        ).get(provider_slug, set())
+        if models:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{row.display_name} is used by {len(models)} model(s). "
+                    "Remove those routes in Routing before deleting this provider."
+                ),
+            )
+        deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
+        deleted = await op_store.delete_provider_definition(provider_slug)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="provider not found")
+        provider_registry.unregister_provider_definition(provider_slug)
+        await log_admin_action(
+            op_store,
+            action="provider_definition.delete",
+            actor=actor,
+            target=AuditTarget.provider(provider_slug),
+            details={
+                "provider": provider_slug,
+                "display_name": row.display_name,
+                "deleted_keys": deleted_keys,
+            },
         )
+        return DeleteProviderDefinitionResponse(provider=provider_slug, deleted_keys=deleted_keys)
 
+    # Built-in: remove the catalog routes first, so a refused catalog write
+    # leaves keys, routing, and the registry untouched. Disable immediately
+    # after that write, before anything else can fail, so the provider stops
+    # serving even if a later step raises; every later step is idempotent,
+    # so a retry converges.
+    removed_routes, removed_models = await _remove_provider_from_catalog(
+        provider_slug, updated_by=actor.id or "admin_token"
+    )
+    display_name = row.display_name if row is not None else _display_name(provider_slug)
+    await op_store.set_provider_disabled(provider_slug, actor.id)
+    resolver = getattr(services, "disabled_provider_resolver", None)
+    if resolver is not None:
+        resolver.set_disabled(provider_slug)
     deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
-    deleted = await op_store.delete_provider_definition(provider_slug)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="provider not found")
-    provider_registry.unregister_provider_definition(provider_slug)
+    if row is not None:
+        await op_store.delete_provider_definition(provider_slug)
+        provider_registry.unregister_provider_definition(provider_slug)
+    if getattr(services, "model_router_registry", None) is not None:
+        from serving.servers.routewise_rebuild import rebuild_routewise_routers
+
+        rebuild_routewise_routers(services)
 
     await log_admin_action(
         op_store,
@@ -996,8 +1181,16 @@ async def delete_provider_definition(
         target=AuditTarget.provider(provider_slug),
         details={
             "provider": provider_slug,
-            "display_name": row.display_name,
+            "display_name": display_name,
             "deleted_keys": deleted_keys,
+            "source": "built_in",
+            "removed_routes": removed_routes,
+            "removed_models": removed_models,
         },
     )
-    return DeleteProviderDefinitionResponse(provider=provider_slug, deleted_keys=deleted_keys)
+    return DeleteProviderDefinitionResponse(
+        provider=provider_slug,
+        deleted_keys=deleted_keys,
+        removed_routes=removed_routes,
+        removed_models=removed_models,
+    )

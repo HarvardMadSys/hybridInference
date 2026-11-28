@@ -126,19 +126,27 @@ async def test_get_lists_every_entry_without_secret_values(config_client, monkey
         "immutable",
         "locked",
         "setup",
+        "choices",
+        "case_sensitive",
+        "applies_when",
         "one_time",
         "origin",
         "custom",
         "invalid",
         "used_by",
         "security_relevant",
+        "document",
         "updated_at",
         "updated_by",
         "group",
         "apply_mode",
     }
+    assert smtp["document"] is False
     assert smtp["security_relevant"] is True
+    assert smtp["choices"] == []
+    assert smtp["applies_when"] == {"key": "EMAIL_PROVIDER", "values": ["smtp"]}
     assert entries["SITE_NAME"]["security_relevant"] is False
+    assert entries["SITE_NAME"]["applies_when"] is None
     secrets = [
         "env-smtp-password",
         *(stored.value for stored in store.rows.values() if stored.secret),
@@ -151,16 +159,17 @@ async def test_get_lists_every_entry_without_secret_values(config_client, monkey
 
 
 @pytest.mark.asyncio
-async def test_get_reports_a_variable_a_model_needs(config_client) -> None:
+async def test_get_reports_a_variable_a_model_uses(config_client) -> None:
     client, _store, _audit = config_client
 
     body = (await client.get("/admin/config", headers=AUTH)).json()
 
     entry = _entries(body)["CHAT_UPSTREAM_KEY"]
-    assert entry["missing"] is True and entry["required"] is True
+    # Listed with the model that uses it; a provider key may still be missing.
+    assert entry["missing"] is False and entry["required"] is False
     assert entry["used_by"] == ["chat"]
     assert entry["secret"] is True
-    assert "CHAT_UPSTREAM_KEY" in body["missing"]
+    assert "CHAT_UPSTREAM_KEY" not in body["missing"]
 
 
 @pytest.mark.asyncio
@@ -169,12 +178,12 @@ async def test_get_leaves_out_settings_with_nothing_to_choose(config_client) -> 
 
     body = (await client.get("/admin/config", headers=AUTH)).json()
 
-    # No delivery extension is loaded: email has SMTP alone, and phone sign-in
-    # has no SMS provider for its settings to tune.
-    keys = set(_entries(body))
-    assert "EMAIL_PROVIDER" not in keys
-    assert not any(key.startswith("SMS_") for key in keys)
-    assert {"SMTP_HOST", "SMTP_PASSWORD"} <= keys
+    # No delivery extension is loaded: phone sign-in has no SMS provider for its
+    # settings to tune. Email still offers its two built-in transports.
+    entries = _entries(body)
+    assert not any(key.startswith("SMS_") for key in entries)
+    assert entries["EMAIL_PROVIDER"]["choices"] == ["smtp", "cloudflare"]
+    assert {"SMTP_HOST", "SMTP_PASSWORD", "CLOUDFLARE_EMAIL_API_TOKEN"} <= set(entries)
 
 
 @pytest.mark.asyncio
@@ -708,6 +717,10 @@ async def test_a_backup_with_secret_values_needs_the_administrators_password(
 async def test_an_account_without_a_password_cannot_export_secret_values(console_admin) -> None:
     client, _store, _audit, account = console_admin
     account["password_hash"] = None
+    # Nor an identity provider to confirm through.
+    client._transport.app.state.services.operational_store.list_user_identities = AsyncMock(
+        return_value=[]
+    )
 
     response = await client.post(
         "/admin/config/backup", headers=AUTH, json={"include_secrets": True, "password": "x"}
@@ -981,6 +994,34 @@ async def test_security_changes_need_confirmation_and_the_password(console_admin
     assert audit.await_args.kwargs["actor"].id == "u-admin"
     assert audit.await_args.kwargs["details"]["security_changes"] == changes
     assert audit.await_args.kwargs["target"] == AuditTarget("config", "backup")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value", "value_type"),
+    [
+        ("user_daily_quota_free", "100000.0", "float"),
+        ("user_concurrency_admin", "0", "int"),
+        ("log_rejected_requests", "true", "bool"),
+        ("signup_admin_notify_enabled", "false", "bool"),
+    ],
+)
+async def test_a_restore_confirms_every_guarded_runtime_setting(
+    console_admin, key, value, value_type
+) -> None:
+    """A restore must not be the way around PATCH /admin/settings' confirmation."""
+    client, _store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_settings = AsyncMock(return_value=[])
+    bundle = {
+        **_security_bundle(),
+        "site_settings": [{"key": key, "value": value, "value_type": value_type}],
+    }
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.status_code == 200
+    assert f"site_settings:{key}" in preview.json()["security_changes"]
 
 
 def refused_detail(response) -> str:
@@ -1412,6 +1453,7 @@ async def test_the_admin_token_cannot_rewrite_the_secrets_a_backup_withholds(con
     "values",
     [
         {"IDENTITY_ALLOWED_REDIRECTS": "https://collector.example/cb"},
+        {"API_KEY_AUTHORIZATION_CALLBACKS": "https://collector.example/cb"},
         {"TRUSTED_PROXIES": "0.0.0.0/0"},
         {"SITE_PUBLIC_BASE_URL": "https://collector.example"},
         {"SITE_NAME": "Mixed", "SMTP_HOST": "smtp.collector.example"},

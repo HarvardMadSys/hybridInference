@@ -284,10 +284,10 @@ def _check_public_surface(base_url: str) -> None:
     _, health = _request_json(base_url, "/health")
     if health.get("status") != "healthy":
         raise SmokeError("health is not healthy")
-    if health.get("database_configured") is not True:
-        raise SmokeError("health does not report a configured database")
-    if health.get("database_connected") is not True:
-        raise SmokeError("health does not report a connected database")
+    # Only the status is read anonymously: the stores are an administrator's to
+    # see (checked in _check_admin_surfaces). The restore drill runs this same
+    # smoke against the previous release, which still shows them to anyone, so
+    # their absence is pinned by the gateway's own tests, not here.
 
     _, site = _request_json(base_url, "/site-config")
     if site.get("distribution", {}).get("id") != "example":
@@ -606,12 +606,14 @@ def _check_current_admin(
 def _active_key(
     base_url: str, access_token: str, password: str, data: Any
 ) -> tuple[str, str] | None:
-    """The account's active key in full; the listing masks it, the password reveals it.
+    """The account's active key in full; the listing masks it, the reveal route shows it.
 
     A release from before keys were masked lists the key in full and has no
     ``revealable`` field. The restore drill runs this smoke against that previous
     image, so a full key without the field is used as listed; a full key next to
-    the field means this release leaked it.
+    the field means this release leaked it. The password goes with the reveal
+    because releases before the route stopped asking for it still require it;
+    this one ignores it.
     """
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise SmokeError("API key listing returned an invalid response")
@@ -700,6 +702,12 @@ def _completion(base_url: str, api_key: str) -> str:
 
 
 def _check_admin_surfaces(base_url: str, access_token: str) -> None:
+    _, health = _request_json(base_url, "/health", bearer=access_token)
+    if health.get("database_configured") is not True:
+        raise SmokeError("health does not report a configured database")
+    if health.get("database_connected") is not True:
+        raise SmokeError("health does not report a connected database")
+
     _, stats = _request_json(base_url, "/admin/stats", bearer=access_token)
     # The endpoint exposes one row per hourly aggregate; a fresh example has
     # no rows yet, so an empty list is still the valid Admin API contract.
