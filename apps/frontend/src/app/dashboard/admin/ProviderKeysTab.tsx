@@ -1,11 +1,12 @@
 'use client';
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
+import type { ProviderKeysRequest } from '@/components/features/admin/providerSelection';
 import {
   ProviderApiKeyItem,
   ProviderKeyMinRole,
@@ -15,6 +16,7 @@ import {
   enableProviderEnvKey,
   listProviderKeyProviders,
   listProviderKeys,
+  removeProviderEnvKey,
   setProviderEnvKeyMinRole,
   setProviderKeyMinRole,
   setProviderKeyStatus,
@@ -23,10 +25,27 @@ import {
 import { getErrorMessage } from '@/lib/utils/errors';
 import { Select } from '@/components/ui/Select';
 
+import { useLeaveGuard } from './useLeaveGuard';
+
 interface Props {
   refreshKey?: number;
   initialProvider?: string;
+  /**
+   * Keep `initialProvider` when it is not listed, and say that its keys are not
+   * managed here: it was asked for. Off, it is only the provider shown last,
+   * and one no longer listed gives way to the first provider.
+   */
+  keepUnlistedProvider?: boolean;
+  /**
+   * The registry's "Manage keys", on the same page, asked for a provider after
+   * these keys opened. Each new request shows its provider, kept even when it
+   * is not listed, as a choice in the selector would -- unless tier changes are
+   * unsaved or a key change is in flight, which hold the selector too.
+   */
+  request?: ProviderKeysRequest;
   onProviderChange?: (provider: string) => void;
+  /** A key was added or deleted: the registry's key counts change with it. */
+  onKeysChange?: () => void;
 }
 
 const MIN_ROLES: ProviderKeyMinRole[] = ['free', 'pro', 'internal', 'admin'];
@@ -67,7 +86,14 @@ function formatRelative(s: string | null): string {
   return `${d}d ago`;
 }
 
-export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProviderChange }: Props) {
+export function ProviderKeysTab({
+  refreshKey = 0,
+  initialProvider = '',
+  keepUnlistedProvider = true,
+  request,
+  onProviderChange,
+  onKeysChange,
+}: Props) {
   const toast = useAccountToast();
   const confirmation = useConfirmAction();
   const [providers, setProviders] = useState<string[]>([]);
@@ -90,6 +116,10 @@ export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProvid
   const [tierDrafts, setTierDrafts] = useState<Record<string, ProviderKeyMinRole>>({});
   const [tierSaveError, setTierSaveError] = useState<string | null>(null);
 
+  // Whether the provider shown was asked for, so is kept when it is not listed:
+  // as it opened, and again with each request.
+  const askedFor = useRef(keepUnlistedProvider);
+
   const loadProviders = useCallback(async () => {
     try {
       const resp = await listProviderKeyProviders();
@@ -97,8 +127,10 @@ export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProvid
       setProviders(names);
       setProvidersLoaded(true);
       if (names.length > 0) {
-        setSelectedProvider((current) => current || names[0]);
-        setFormProvider((current) => current || names[0]);
+        const pick = (current: string) =>
+          current && (askedFor.current || names.includes(current)) ? current : names[0];
+        setSelectedProvider(pick);
+        setFormProvider(pick);
       }
     } catch (err) {
       toast.error(`Failed to load providers: ${getErrorMessage(err)}`);
@@ -184,6 +216,7 @@ export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProvid
         }
         resetAddForm();
         setAddOpen(false);
+        onKeysChange?.();
         if (provider === selectedProvider) {
           await loadKeys(selectedProvider);
         } else {
@@ -235,6 +268,33 @@ export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProvid
       run: async () => {
         await deleteProviderKey(id);
         toast.success('Key deleted');
+        onKeysChange?.();
+        await loadKeys(provider);
+      },
+    });
+  };
+
+  const requestRemoveEnv = (key: ProviderApiKeyItem) => {
+    const id = key.id;
+    if (!id) return;
+    const provider = selectedProvider;
+    confirmation.request({
+      title: `Delete key ${key.key_prefix}?`,
+      confirmLabel: 'Delete',
+      busyLabel: 'Deleting…',
+      tone: 'danger',
+      body: (
+        <p>
+          The {key.provider} key {keyName(key)} is removed from its pools and its saved setting is
+          cleared. The environment variable does not put it back.
+        </p>
+      ),
+      run: async () => {
+        await removeProviderEnvKey(key.provider, id);
+        toast.success(
+          'Key cleared from configuration. The environment variable does not put it back.',
+        );
+        onKeysChange?.();
         await loadKeys(provider);
       },
     });
@@ -290,8 +350,33 @@ export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProvid
   const tiersTarget = `${selectedProvider} key tiers`;
   const changedTiers = sortedKeys.filter((k) => k.id && draftId(k) in tierDrafts);
   // Unsaved tier changes hold the provider selector and adding a key, which
-  // would switch the page to another provider's keys.
+  // would switch the page to another provider's keys. Leaving the page, for
+  // another Providers page or tab, asks first.
   const tiersChanged = changedTiers.length > 0;
+  useLeaveGuard(changedTiers.length);
+
+  // Each request is followed once, as it is made: one held by unsaved tier
+  // changes is not taken up later, when they are saved.
+  const followed = useRef(0);
+  useEffect(() => {
+    if (!request || request.serial <= followed.current) return;
+    followed.current = request.serial;
+    if (tiersChanged) {
+      toast.error(`Save or discard the tier changes before managing ${request.provider} keys.`);
+      return;
+    }
+    if (confirmation.busy) {
+      toast.error(`Wait for the key change in progress before managing ${request.provider} keys.`);
+      return;
+    }
+    askedFor.current = true;
+    setSelectedProvider(request.provider);
+    setFormProvider(request.provider);
+    setTierDrafts({});
+    setTierSaveError(null);
+    // The registry above may have listed it since these keys opened.
+    void loadProviders();
+  }, [request, tiersChanged, confirmation.busy, loadProviders, toast]);
 
   const changeTierDraft = (key: ProviderApiKeyItem, value: ProviderKeyMinRole) => {
     setTierDrafts((prev) => {
@@ -515,27 +600,38 @@ export function ProviderKeysTab({ refreshKey = 0, initialProvider = '', onProvid
                               reservation only
                             </span>
                           ) : k.source === 'env' ? (
-                            disabled ? (
+                            <>
+                              {disabled ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void setEnvStatus(k, true)}
+                                  disabled={!k.id || confirmation.busy}
+                                  aria-label={`Enable key ${k.key_prefix}`}
+                                  className="rounded-md px-2 py-1 text-[12px] font-medium text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+                                >
+                                  Enable
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void setEnvStatus(k, false)}
+                                  disabled={!k.id || confirmation.busy}
+                                  aria-label={`Disable key ${k.key_prefix}`}
+                                  className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+                                >
+                                  Disable
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => void setEnvStatus(k, true)}
+                                onClick={() => requestRemoveEnv(k)}
                                 disabled={!k.id || confirmation.busy}
-                                aria-label={`Enable key ${k.key_prefix}`}
-                                className="rounded-md px-2 py-1 text-[12px] font-medium text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+                                aria-label={`Delete key ${k.key_prefix}`}
+                                className="rounded-md px-2 py-1 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
                               >
-                                Enable
+                                Delete
                               </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => void setEnvStatus(k, false)}
-                                disabled={!k.id || confirmation.busy}
-                                aria-label={`Disable key ${k.key_prefix}`}
-                                className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
-                              >
-                                Disable
-                              </button>
-                            )
+                            </>
                           ) : (
                             <>
                               <button

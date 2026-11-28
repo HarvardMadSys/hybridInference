@@ -29,7 +29,7 @@ from serving.config.settings import get_settings
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.servers.bootstrap import _EffectiveRouteRefreshState, _reload_effective_route_state
 from serving.servers.deps import AppServices
-from serving.servers.registry import _make_adapter
+from serving.servers.registry import _make_adapter, register_from_models_text
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_routes
 from serving.servers.routers.admin.provider_routes import (
@@ -358,6 +358,7 @@ async def admin_client(monkeypatch):
         return_value=[], side_effect=list_provider_keys_full
     )
     op_store.list_disabled_provider_env_key_hashes = AsyncMock(return_value=set())
+    op_store.list_removed_provider_env_key_hashes = AsyncMock(return_value=set())
     op_store.get_user_by_id = AsyncMock(return_value=None)
     op_store.create_audit_log = AsyncMock()
 
@@ -1849,6 +1850,114 @@ async def test_verify_provider_route_update_does_not_apply(admin_client):
     current_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert current_adapter.config.provider == "chutes"
     assert current_adapter.config.quota == {"limit": 5000}
+    fake_routewise.refresh_route_table.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["same", "registered", "unregistered"])
+async def test_verify_config_route_retains_registered_adapter_for_current_target(
+    admin_client, monkeypatch, destination
+):
+    from serving.config import reasoning_effort_presets as presets
+
+    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    monkeypatch.setattr(presets, "_PRESETS", {})
+    model_id = "example-chat"
+    route_id = f"{model_id}:local-api"
+    provider = "example-hosted"
+    base_url = "http://example-internal.test:8000/v1"
+    adapter = _make_adapter(
+        "deepseek",
+        {
+            "id": model_id,
+            "name": "Example Chat",
+            "provider": "deepseek",
+            "base_url": base_url,
+            "chat_path": "/custom/chat/completions",
+            "endpoint_id": route_id,
+            "provider_model_id": "vendor/example-chat",
+            "api_key": "example-existing-fixture",
+            "route_metadata": {
+                "route_provider": provider,
+                "upstream_provider": provider,
+                "key_provider": provider,
+            },
+        },
+    )
+    dynamic_keys.register_adapter_for_provider(provider, adapter)
+    route_executor.register_route(model_id, [(adapter, 1.0)])
+    op_store.get_provider_key_full.return_value = (provider, "example-candidate-fixture")
+
+    requested_url = base_url if destination == "same" else "https://replacement.example.test/v1"
+    if destination == "registered":
+        peer = _compat_adapter(
+            model_id="example-peer",
+            provider=provider,
+            endpoint_id="example-peer:remote-api",
+            base_url=requested_url,
+            provider_model_id="vendor/example-peer",
+        )
+        dynamic_keys.register_adapter_for_provider(provider, peer)
+        route_executor.register_route("example-peer", [(peer, 1.0)])
+        presets.register_reasoning_effort_preset(
+            provider=provider,
+            adapter_kind="deepseek",
+            provider_model_id="vendor/example-chat",
+            base_url=requested_url,
+            label="Replacement preset",
+            effort_map={"high": "xhigh"},
+        )
+        preview = await client.post(
+            "/admin/routing/reasoning-effort-preset",
+            json={
+                "provider": provider,
+                "base_url": requested_url,
+                "provider_model_id": "vendor/example-chat",
+                "model_route_path": f"{model_id}/{route_id}",
+            },
+            headers=AUTH,
+        )
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["reasoning_effort_map"] == {"high": "xhigh"}
+    validate_url = AsyncMock(wraps=provider_routes._validate_base_url)
+    monkeypatch.setattr(provider_routes, "_validate_base_url", validate_url)
+
+    response = await client.post(
+        f"/admin/routing/provider-route-verifications/{model_id}/{route_id}",
+        json={
+            "upstream_provider": provider,
+            "base_url": requested_url,
+            "api_key_id": "example-key-id",
+            "provider_model_id": "vendor/example-chat",
+        },
+        headers=AUTH,
+    )
+
+    if destination == "same":
+        validate_url.assert_not_awaited()
+    else:
+        validate_url.assert_awaited_once_with(requested_url)
+
+    if destination == "unregistered":
+        assert response.status_code == 422, response.text
+        assert "where no route of that provider sends them" in response.json()["detail"]
+        verify_mock.assert_not_awaited()
+    else:
+        assert response.status_code == 200, response.text
+        verify_mock.assert_awaited_once()
+        candidate = verify_mock.await_args.args[0].adapter
+        assert candidate is not adapter
+        assert candidate.config.base_url == requested_url
+        assert candidate.config.provider == "deepseek"
+        assert candidate.config.provider_profile == "deepseek"
+        assert candidate.config.chat_path == "/custom/chat/completions"
+        assert candidate._key_pool.snapshot_keys() == ["example-candidate-fixture"]
+        expected_endpoint = route_id if destination == "same" else f"{model_id}:deepseek-api"
+        assert candidate.config.endpoint_id == expected_endpoint
+        if destination == "registered":
+            assert candidate.config.reasoning_effort_preset_map == {"high": "xhigh"}
+    assert route_executor.routes[model_id].adapters[0][0] is adapter
+    op_store.upsert_provider_route_config.assert_not_awaited()
     fake_routewise.refresh_route_table.assert_not_called()
 
 
@@ -7729,6 +7838,232 @@ async def test_deleting_the_last_enabled_config_route_is_refused(admin_client):
     assert (await _remove(client, CHUTES)).status_code == 200
 
 
+def _minimax_catalog(*, include_minimax: bool = True) -> dict:
+    models = []
+    if include_minimax:
+        models.append(
+            {
+                "id": "minimax-fast",
+                "provider": "vllm",
+                "base_url": "http://localhost:9/v1",
+                "aliases": ["minimax-alias"],
+            }
+        )
+    models.append({"id": "keep-me", "provider": "vllm", "base_url": "http://localhost:9/v1"})
+    return {"auto": {"enabled": False}, "models": models}
+
+
+async def _store_catalog(document: dict, *, attach: bool = True):
+    from serving.config import app_config
+    from serving.config.documents import encode
+    from tests.fixtures.app_config_store import FakeAppConfigStore, row
+
+    store = FakeAppConfigStore([row("MODEL_CATALOG", encode(document))])
+    await app_config.load(store, bootstrap=False)
+    if attach:
+        app_config.attach(store)
+    return store
+
+
+def _stored_document(store) -> dict:
+    from serving.config.documents import parse
+
+    return parse(store.rows["MODEL_CATALOG"].value)
+
+
+def _share_minimax_alias(route_executor) -> None:
+    route_executor.routes["minimax-alias"] = route_executor.routes["minimax-fast"]
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog(admin_client):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+
+    for route_id in (CHUTES, FEATHERLESS):
+        removed = await _remove(client, route_id)
+        assert removed.status_code == 200, removed.text
+        assert any(
+            row["route_id"] == route_id and row["removed"] for row in removed.json()["routes"]
+        )
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+    _share_minimax_alias(route_executor)
+
+    response = await _remove(client, DEEPINFRA)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["model_id"] == "minimax-fast"
+    assert response.json()["routes"] == []
+    assert "minimax-fast" not in route_executor.routes
+    assert "minimax-alias" not in route_executor.routes
+    assert "MiniMax-Fast" not in route_executor.routes
+    stored = _stored_document(store)
+    assert [model["id"] for model in stored["models"]] == ["keep-me"]
+    assert stored["auto"] == {"enabled": False}
+    op_store.delete_runtime_model_state.assert_awaited_once_with(
+        "minimax-fast",
+        (
+            "model_required_role:minimax-fast",
+            "model_router_strategy:minimax-fast",
+            *model_routewise_setting_keys("minimax-fast"),
+            "model_offload_route:minimax-fast",
+        ),
+    )
+    call = provider_routes.log_admin_action.await_args_list[-1]
+    assert call.kwargs["action"] == "routing.provider_routes.model.delete"
+    assert call.kwargs["details"] == {
+        "model_id": "minimax-fast",
+        "route_id": DEEPINFRA,
+        "source": "config",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, monkeypatch):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+    assert (await _remove(client, CHUTES)).status_code == 200
+    assert (await _remove(client, FEATHERLESS)).status_code == 200
+    _share_minimax_alias(route_executor)
+
+    async def refuse(*_args, **_kwargs):
+        from serving.config.app_config import ConfigUpdateError
+
+        raise ConfigUpdateError(409, "The configuration changed since it was loaded.")
+
+    monkeypatch.setattr("serving.config.app_config.update", refuse)
+
+    response = await _remove(client, DEEPINFRA)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "The configuration changed since it was loaded."
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert "minimax-alias" in route_executor.routes
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_removal_without_storage_leaves_the_model_serving(admin_client):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    document = _minimax_catalog()
+    store = await _store_catalog(document, attach=False)
+    assert (await _remove(client, CHUTES)).status_code == 200
+    assert (await _remove(client, FEATHERLESS)).status_code == 200
+
+    response = await _remove(client, DEEPINFRA)
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == (
+        "Configuration storage is unavailable: the database is not connected."
+    )
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_last_route_still_removes_a_model_absent_from_the_catalog(
+    admin_client,
+):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    document = _minimax_catalog(include_minimax=False)
+    store = await _store_catalog(document)
+    assert (await _remove(client, CHUTES)).status_code == 200
+    assert (await _remove(client, FEATHERLESS)).status_code == 200
+
+    response = await _remove(client, DEEPINFRA)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["routes"] == []
+    assert "minimax-fast" not in route_executor.routes
+    assert _stored_document(store) == document
+    assert store.writes == []
+    op_store.delete_runtime_model_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admin_client):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    _CandidateTable(op_store)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+    await _add_minimax_runtime_route(client, op_store)
+    for route_id in (CHUTES, FEATHERLESS, DEEPINFRA):
+        removed = await _remove(client, route_id)
+        assert removed.status_code == 200, removed.text
+    assert _stored_document(store) == document
+    assert _live_route_ids(route_executor) == [MINIMAX_ROUTE_ID]
+
+    response = await client.delete(
+        f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}",
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["routes"] == []
+    assert "minimax-fast" not in route_executor.routes
+    assert [model["id"] for model in _stored_document(store)["models"]] == ["keep-me"]
+    op_store.delete_runtime_model_state.assert_awaited_once()
+    assert provider_routes.log_admin_action.await_args_list[-1].kwargs["details"]["source"] == (
+        "config"
+    )
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_runtime_model_does_not_edit_the_catalog(admin_client):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    document = {
+        "models": [
+            {
+                "id": "deepseek-v4-flash",
+                "provider": "vllm",
+                "base_url": "http://localhost:9/v1",
+            },
+            {"id": "keep-me", "provider": "vllm", "base_url": "http://localhost:9/v1"},
+        ]
+    }
+    store = await _store_catalog(document)
+    create_response = await client.post(
+        "/admin/routing/provider-route-models",
+        json={
+            "model_id": "deepseek-v4-flash",
+            "strategy": "fixed",
+            "route_type": "on_demand",
+            "upstream_provider": "openrouter",
+            "openrouter_provider": "parasail",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_id": "db-openrouter",
+            "provider_model_id": "deepseek/deepseek-v4-flash",
+            "weight": 1,
+            "pricing": RUNTIME_PRICING,
+            "capabilities": RUNTIME_CAPABILITIES,
+        },
+        headers=AUTH,
+    )
+    assert create_response.status_code == 200, create_response.text
+
+    response = await client.delete(
+        "/admin/routing/provider-route-candidates/deepseek-v4-flash/"
+        "deepseek-v4-flash:openrouter[parasail]-api",
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert "deepseek-v4-flash" not in route_executor.routes
+    assert _stored_document(store) == document
+    assert store.writes == []
+
+
 @pytest.mark.asyncio
 async def test_a_failed_config_route_delete_keeps_the_route(admin_client):
     client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
@@ -9832,3 +10167,205 @@ async def test_a_save_without_a_map_keeps_the_console_map_and_null_returns_to_ya
         YAML_EFFORT_MAP
     )
     assert _stored_capabilities(op_store) == four
+
+
+@pytest.mark.asyncio
+async def test_old_runtime_route_inherits_preset_and_admin_can_clear_only_effort(
+    admin_client, monkeypatch
+):
+    from serving.config import reasoning_effort_presets as presets
+
+    client, op_store, _route_executor, _routewise, _verify = admin_client
+    monkeypatch.setattr(presets, "_PRESETS", {})
+    # This row predates reasoning_effort_map and will not be rewritten.
+    row = _stored_runtime_row(FIRST_ROUTE, RUNTIME_CAPABILITIES)
+    presets.register_reasoning_effort_preset(
+        provider=row["provider"],
+        adapter_kind="openrouter",
+        provider_model_id=row["provider_model_id"],
+        base_url=row["base_url"],
+        label="Verified test preset",
+        effort_map=ROUTE_EFFORT_MAP,
+    )
+    restored = await _restore_runtime_rows(admin_client, [row])
+    adapter = restored[FIRST_ROUTE[0]]
+    assert provider_routes._declared_capabilities(adapter) == RUNTIME_CAPABILITIES
+
+    preview = await client.post(
+        "/admin/routing/reasoning-effort-preset",
+        json={key: row[key] for key in ("provider", "provider_model_id", "base_url")},
+        headers=AUTH,
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["reasoning_effort_map"] == ROUTE_EFFORT_MAP
+
+    path = f"/admin/routing/provider-route-capabilities/{row['model_id']}/{row['route_id']}"
+    # An older console can still edit other capabilities with no map.
+    four = {**RUNTIME_CAPABILITIES, "max_output_length": 4096}
+    inherited = await client.put(path, json=four, headers=AUTH)
+    assert inherited.status_code == 200, inherited.text
+    assert inherited.json()["reasoning_effort_source"] == "preset"
+    assert inherited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
+    assert inherited.json()["capabilities"]["reasoning_effort_map"] == ROUTE_EFFORT_MAP
+
+    override = await client.put(path, json=_with_effort_map(four, YAML_EFFORT_MAP), headers=AUTH)
+    assert override.status_code == 200, override.text
+    assert override.json()["reasoning_effort_source"] == "override"
+    assert override.json()["reasoning_efforts_published"] == ["high"]
+
+    inherited = await client.put(path, json=_with_effort_map(four, None), headers=AUTH)
+    assert inherited.status_code == 200, inherited.text
+    assert inherited.json()["reasoning_effort_source"] == "preset"
+    assert inherited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
+    assert inherited.json()["capabilities"]["max_output_length"] == 4096
+    stored = op_store.capability_rows[(row["model_id"], row["route_id"])]["capabilities"]
+    assert json.loads(stored) == four
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "label", "upstream", "pin", "url"),
+    [
+        ("openai_compat", "analytics-label", "openai_compat", None, "https://effort.example/v1"),
+        (
+            "openrouter[parasail]",
+            "openrouter",
+            "openrouter",
+            "parasail",
+            "https://openrouter.ai/api/v1",
+        ),
+    ],
+)
+async def test_effort_preset_matches_catalog_preview_and_credential_edit(
+    admin_client, monkeypatch, kind, label, upstream, pin, url
+):
+    from serving.adapters.reasoning_effort import upstream_effort
+    from serving.config import reasoning_effort_presets as presets
+
+    client, op_store, route_executor, _routewise, _verify = admin_client
+    monkeypatch.setattr(presets, "_PRESETS", {})
+    presets.register_reasoning_effort_preset(
+        provider=upstream,
+        adapter_kind=kind,
+        provider_model_id="verified",
+        base_url=url,
+        label="Verified preset",
+        effort_map=ROUTE_EFFORT_MAP,
+    )
+    register_from_models_text(
+        route_executor,
+        f"""
+models:
+  - id: effort-preview
+    route:
+      - kind: "{kind}"
+        provider: {label}
+        base_url: {url}
+        provider_model_id: verified
+""",
+    )
+    route = route_executor.routes["effort-preview"]
+    adapter, _weight, route_id = route.raw_adapters[0]
+    assert upstream_effort(adapter.config, "high") == "xhigh"
+
+    target = {
+        "provider_model_id": "verified",
+        "base_url": url,
+        "openrouter_provider": pin,
+    }
+    preview = await client.post(
+        "/admin/routing/reasoning-effort-preset",
+        json={**target, "provider": upstream, "base_url": url.removeprefix("https://")},
+        headers=AUTH,
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["reasoning_effort_map"] == ROUTE_EFFORT_MAP
+    if pin:
+        unpinned = await client.post(
+            "/admin/routing/reasoning-effort-preset",
+            json={**target, "provider": upstream, "openrouter_provider": None},
+            headers=AUTH,
+        )
+        assert unpinned.json() is None
+
+    op_store.get_provider_key_full.return_value = (upstream, "fixture-provider-key")
+    edited = await client.put(
+        f"/admin/routing/provider-routes/effort-preview/{route_id}",
+        json={**target, "upstream_provider": upstream, "api_key_id": "replacement-key"},
+        headers=AUTH,
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["reasoning_effort_source"] == "preset"
+    assert edited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
+    assert upstream_effort(route.raw_adapters[0][0].config, "high") == "xhigh"
+
+
+@pytest.mark.asyncio
+async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client, monkeypatch):
+    from serving.adapters.reasoning_effort import upstream_effort
+    from serving.config import reasoning_effort_presets as presets
+
+    client, _store, route_executor, _routewise, _verify = admin_client
+    monkeypatch.setattr(presets, "_PRESETS", {})
+    original = _route_adapter(route_executor, EFFORT_ROUTE_ID).config
+    original.supported_params = ["reasoning_effort"]
+    original.reasoning_efforts = ["medium", "high"]
+    for model in (original.provider_model_id, "verified-other-model"):
+        presets.register_reasoning_effort_preset(
+            provider="featherless",
+            adapter_kind="featherless",
+            provider_model_id=model,
+            base_url=original.base_url,
+            label="Verified preset",
+            effort_map=ROUTE_EFFORT_MAP,
+        )
+
+    async def edit(model):
+        response = await client.put(
+            f"/admin/routing/provider-routes/{YAML_ROUTE_PATH}",
+            json={
+                "upstream_provider": "featherless",
+                "base_url": original.base_url,
+                "provider_model_id": model,
+            },
+            headers=AUTH,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    switched = await edit("verified-other-model")
+    assert switched["reasoning_effort_source"] == "preset"
+    assert switched["reasoning_efforts_published"] == ["low", "high", "max"]
+    assert (
+        upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "xhigh"
+    )
+
+    # A saved admin override still outranks the new upstream's preset.
+    override = await client.put(
+        EFFORT_CAPABILITIES_PATH,
+        json=_with_effort_map(RUNTIME_CAPABILITIES, {"high": "custom"}),
+        headers=AUTH,
+    )
+    assert override.status_code == 200, override.text
+    preview = await client.post(
+        "/admin/routing/reasoning-effort-preset",
+        json={
+            "provider": "featherless",
+            "base_url": original.base_url,
+            "provider_model_id": original.provider_model_id,
+            "model_route_path": YAML_ROUTE_PATH,
+        },
+        headers=AUTH,
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json() == {"reasoning_efforts_published": ["medium", "high"]}
+    back = await edit(original.provider_model_id)
+    assert back["reasoning_effort_source"] == "override"
+    assert (
+        upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "custom"
+    )
+
+    cleared = await client.delete(EFFORT_CAPABILITIES_PATH, headers=AUTH)
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["reasoning_efforts_published"] == ["medium", "high"]
+    assert upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "high"

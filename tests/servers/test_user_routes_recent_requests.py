@@ -282,6 +282,43 @@ async def test_a_request_for_an_auto_model_shows_the_auto_model_only():
     assert "mid-b" not in (auto.error or "")
 
 
+@pytest.mark.asyncio
+async def test_native_cost_uses_the_stored_primary_amount(monkeypatch):
+    """A CNY row reports its stored cost, not a conversion of ``cost_usd``."""
+    from decimal import Decimal
+
+    from serving import accounting
+    from serving.accounting import AccountingPolicy
+
+    monkeypatch.setattr(
+        accounting,
+        "_policy",
+        AccountingPolicy(
+            currency="CNY",
+            usd_to_currency_rate=Decimal("6.7180"),
+            rate_date="2026-10-23",
+            rate_source="https://example.test/fixed-rate",
+        ),
+    )
+    conn = AsyncMock()
+    conn.fetchrow = AsyncMock(return_value={"total": 1})
+    conn.fetch = AsyncMock(return_value=[_row(cost_amount=6.71)])
+
+    page = await user_routes.get_recent_requests(
+        limit=50,
+        offset=0,
+        model_id=None,
+        key_prefix=None,
+        current_user={"user_id": "user-1"},
+        db_logger=_db_logger(conn),
+        op_store=None,
+    )
+
+    # The row's own primary amount wins over the USD-derived 0.001 * 6.7180.
+    assert page.requests[0].cost == 6.71
+    assert page.requests[0].cost_usd == 0.001
+
+
 def _db_logger(conn):
     """A logger whose pool hands out *conn*, with the transaction the reads run in."""
     transaction = MagicMock()

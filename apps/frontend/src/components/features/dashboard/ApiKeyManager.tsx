@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useRef, useState } from 'react';
-import type { ApiKeyListItem } from '@/lib/api/user';
+import type { ApiKeyListItem, Project } from '@/lib/api/user';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
   useApiKeys,
@@ -20,13 +20,14 @@ import { Button } from '@/components/ui/Button';
 import { InputField } from '@/components/ui/InputField';
 import { KeyActionsMenu } from './KeyActionsMenu';
 import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
-import { useAuth } from '@/components/providers';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
-import { formatUsd } from '@/lib/utils/currency';
+import { useMoney } from '@/lib/hooks/useMoney';
 import { keyDetailHref, limitsSummary } from './keyLimits';
+import { ProjectDialogs, projectHasLimits, projectSummary } from './ProjectDialogs';
+import type { ProjectDialog } from './ProjectDialogs';
 
 function EyeIcon(): JSX.Element {
   return (
@@ -103,12 +104,19 @@ const GRID_COLUMNS =
   'md:grid md:grid-cols-[minmax(0,2.6fr)_auto_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)_auto]';
 
 type KeyAction =
-  | { type: 'create' }
-  | { type: 'rename' | 'regenerate' | 'delete'; key: ApiKeyListItem }
-  // The password reveals a saved key, which is then shown or copied.
-  | { type: 'reveal'; key: ApiKeyListItem; then: 'show' | 'copy' };
+  | { type: 'create'; projectId?: string }
+  | { type: 'rename' | 'regenerate' | 'delete'; key: ApiKeyListItem };
+
+/** Live keys first, then revoked ones, each in the order the server listed them. */
+function liveFirst(keys: ApiKeyListItem[]): ApiKeyListItem[] {
+  return [
+    ...keys.filter((key) => key.status !== 'revoked'),
+    ...keys.filter((key) => key.status === 'revoked'),
+  ];
+}
 
 export function ApiKeyManager(): JSX.Element {
+  const money = useMoney();
   const toast = useAccountToast();
   const router = useRouter();
   const branding = useBranding();
@@ -131,19 +139,15 @@ export function ApiKeyManager(): JSX.Element {
   const [keyValues, setKeyValues] = useState<Record<string, string>>({});
   const [action, setAction] = useState<KeyAction | null>(null);
   const [keyName, setKeyName] = useState('');
-  const [password, setPassword] = useState('');
 
   const [projectId, setProjectId] = useState('');
+  const [projectDialog, setProjectDialog] = useState<ProjectDialog | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
-  const passwordInputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
-  const { state: authState } = useAuth();
-  // An account made by phone has no password to reveal a saved key with.
-  const hasPassword = authState.user?.has_password !== false;
 
   const { data: apiKeysResponse, isLoading: isLoadingKeys, error: apiKeysError } = useApiKeys();
-  const { data: projects } = useProjects();
+  const { data: projects, error: projectsError } = useProjects();
   const createMutation = useCreateApiKey();
   const deleteMutation = useDeleteApiKey();
   const regenerateMutation = useRegenerateApiKey();
@@ -154,12 +158,26 @@ export function ApiKeyManager(): JSX.Element {
     createMutation.isPending ||
     deleteMutation.isPending ||
     regenerateMutation.isPending ||
-    renameMutation.isPending ||
-    revealMutation.isPending;
+    renameMutation.isPending;
 
   const apiKeys = apiKeysResponse?.keys ?? [];
-  const liveKeys = apiKeys.filter((key) => key.status !== 'revoked');
   const revokedKeys = apiKeys.filter((key) => key.status === 'revoked');
+  const projectList = projects ?? [];
+  // Until the projects have loaded, nothing is known about them: show the keys
+  // as a plain list and do not take an absent list for "no projects".
+  const projectsKnown = projects !== undefined && !projectsError;
+  const projectIds = new Set(projectList.map((project) => project.id));
+  // Keys of an archived project, which are revoked and kept for their history.
+  const orphanKeys = projectsKnown
+    ? apiKeys.filter((key) => !key.project_id || !projectIds.has(key.project_id))
+    : [];
+  const defaultProject = projectList.find((project) => project.is_default);
+  // Projects stay out of sight until the account uses them: with only an
+  // unlimited Default project and no keys of an archived one, the page is a
+  // plain list of keys.
+  const grouped =
+    projectsKnown &&
+    (projectList.length > 1 || projectList.some(projectHasLimits) || orphanKeys.length > 0);
 
   function showNewKey(value: string): void {
     setNewApiKey(value);
@@ -168,10 +186,9 @@ export function ApiKeyManager(): JSX.Element {
 
   function openAction(next: KeyAction): void {
     setKeyName(next.type === 'rename' ? (next.key.name ?? '') : '');
-    setPassword('');
 
     if (next.type === 'create') {
-      setProjectId(projects?.find((project) => project.is_default)?.id ?? '');
+      setProjectId(next.projectId ?? projects?.find((project) => project.is_default)?.id ?? '');
     }
     setActionError(null);
     setAction(next);
@@ -179,7 +196,6 @@ export function ApiKeyManager(): JSX.Element {
 
   function closeAction(): void {
     if (submittingRef.current) return;
-    setPassword('');
     setAction(null);
   }
 
@@ -211,13 +227,6 @@ export function ApiKeyManager(): JSX.Element {
             'API Key regenerated successfully! Please save it now.',
           ),
         );
-      } else if (action.type === 'reveal') {
-        const prefix = action.key.key_prefix;
-        const response = await revealMutation.mutateAsync({ keyPrefix: prefix, password });
-        setPassword('');
-        setKeyValues((prev) => ({ ...prev, [prefix]: response.api_key }));
-        if (action.then === 'copy') handleCopyKey(response.api_key);
-        else setRevealedKeys((prev) => new Set(prev).add(prefix));
       } else {
         await deleteMutation.mutateAsync(action.key.key_prefix);
         setNewApiKey(null);
@@ -244,15 +253,9 @@ export function ApiKeyManager(): JSX.Element {
         ? t('dashboard.keys.rename', 'Rename')
         : action?.type === 'regenerate'
           ? t('dashboard.keys.regenerate', 'Regenerate')
-          : action?.type === 'reveal'
-            ? action.then === 'copy'
-              ? t('dashboard.keys.copy', 'Copy key')
-              : t('dashboard.keys.show', 'Show key')
-            : action?.type === 'delete' && action.key.status === 'active'
-              ? t('dashboard.keys.revoke', 'Revoke')
-              : t('dashboard.keys.remove', 'Remove');
-  const actionTitle =
-    action?.type === 'reveal' ? t('dashboard.keys.reveal_title', "Confirm it's you") : actionLabel;
+          : action?.type === 'delete' && action.key.status === 'active'
+            ? t('dashboard.keys.revoke', 'Revoke')
+            : t('dashboard.keys.remove', 'Remove');
   const actionDescription =
     action?.type === 'create'
       ? t(
@@ -266,27 +269,36 @@ export function ApiKeyManager(): JSX.Element {
               'dashboard.keys.confirm_regenerate',
               'Regenerate API Key? The old key will be immediately invalidated. The key keeps its name, limits and spend.',
             )
-          : action?.type === 'reveal'
-            ? t('dashboard.keys.reveal_prompt', 'Enter your password to see this key in full.')
-            : action?.type === 'delete' && action.key.status === 'active'
-              ? t(
-                  'dashboard.keys.confirm_revoke',
-                  'This key will stop working immediately. Its usage history will remain available.',
-                )
-              : t(
-                  'dashboard.keys.confirm_remove',
-                  'Remove this revoked API Key from the dashboard?',
-                );
+          : action?.type === 'delete' && action.key.status === 'active'
+            ? t(
+                'dashboard.keys.confirm_revoke',
+                'This key will stop working immediately. Its usage history will remain available.',
+              )
+            : t('dashboard.keys.confirm_remove', 'Remove this revoked API Key from the dashboard?');
 
   /** The key's full value when this page holds it: revealed here, or from an older gateway. */
   function keyValue(apiKey: ApiKeyListItem): string | null {
     return keyValues[apiKey.key_prefix] ?? apiKey.api_key ?? null;
   }
 
+  /** Fetch a saved key's full value, then show or copy it. */
+  async function reveal(apiKey: ApiKeyListItem, then: 'show' | 'copy'): Promise<void> {
+    if (revealMutation.isPending) return;
+    const prefix = apiKey.key_prefix;
+    try {
+      const response = await revealMutation.mutateAsync(prefix);
+      setKeyValues((prev) => ({ ...prev, [prefix]: response.api_key }));
+      if (then === 'copy') handleCopyKey(response.api_key);
+      else setRevealedKeys((prev) => new Set(prev).add(prefix));
+    } catch (err) {
+      toast.error(getErrorMessage(err));
+    }
+  }
+
   function toggleReveal(apiKey: ApiKeyListItem): void {
     const prefix = apiKey.key_prefix;
     if (!keyValue(apiKey)) {
-      openAction({ type: 'reveal', key: apiKey, then: 'show' });
+      void reveal(apiKey, 'show');
       return;
     }
     setRevealedKeys((prev) => {
@@ -300,7 +312,7 @@ export function ApiKeyManager(): JSX.Element {
   function copyKey(apiKey: ApiKeyListItem): void {
     const value = keyValue(apiKey);
     if (value) handleCopyKey(value);
-    else openAction({ type: 'reveal', key: apiKey, then: 'copy' });
+    else void reveal(apiKey, 'copy');
   }
 
   function handleCopyKey(value: string): void {
@@ -315,9 +327,7 @@ export function ApiKeyManager(): JSX.Element {
 
   function renderRow(apiKey: ApiKeyListItem): JSX.Element {
     const value = keyValue(apiKey);
-    // A saved key is revealed with the password, which an account made by
-    // phone does not have; it can regenerate the key instead.
-    const canReveal = Boolean(value) || (Boolean(apiKey.revealable) && hasPassword);
+    const canReveal = Boolean(value) || Boolean(apiKey.revealable);
     const revealed = revealedKeys.has(apiKey.key_prefix);
     const shownValue = value && revealed ? value : apiKey.key_masked;
     return (
@@ -336,13 +346,13 @@ export function ApiKeyManager(): JSX.Element {
             >
               {apiKey.name ?? t('dashboard.keys.unnamed', 'Unnamed key')}
             </Link>
-            {apiKey.project_name && (
+            {grouped && !projectIds.has(apiKey.project_id ?? '') && apiKey.project_name && (
               <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
                 {apiKey.project_name}
               </span>
             )}
             {apiKey.status === 'active' && (
-              <span className="text-xs text-gray-500">{limitsSummary(apiKey, t)}</span>
+              <span className="text-xs text-gray-500">{limitsSummary(apiKey, t, money.value)}</span>
             )}
           </p>
           <div className="grid grid-cols-[minmax(0,1fr)_1.75rem_1.75rem] items-center gap-2">
@@ -384,15 +394,10 @@ export function ApiKeyManager(): JSX.Element {
           </div>
           {!canReveal && apiKey.status === 'active' && (
             <p className="mt-1 text-xs text-gray-500">
-              {apiKey.revealable
-                ? t(
-                    'dashboard.keys.reveal_needs_password',
-                    'Showing a saved key needs your password. Set one in Settings, or regenerate the key to see a new one.',
-                  )
-                : t(
-                    'dashboard.keys.full_key_once',
-                    'Full key is only shown immediately after creation or regeneration.',
-                  )}
+              {t(
+                'dashboard.keys.full_key_once',
+                'Full key is only shown immediately after creation or regeneration.',
+              )}
             </p>
           )}
         </div>
@@ -427,12 +432,20 @@ export function ApiKeyManager(): JSX.Element {
           </span>
           <span className="whitespace-nowrap">
             {fill(t('dashboard.keys.spent_today', '{amount} today'), {
-              amount: formatUsd(apiKey.spent_today_usd ?? 0),
+              amount: money.format(
+                money.amount(apiKey, 'spent_today') ?? 0,
+                undefined,
+                money.sourceCurrency(apiKey),
+              ),
             })}
           </span>{' '}
           <span className="whitespace-nowrap text-gray-500 md:block">
             {fill(t('dashboard.keys.spent_month', '{amount} this month'), {
-              amount: formatUsd(apiKey.spent_month_usd ?? 0),
+              amount: money.format(
+                money.amount(apiKey, 'spent_month') ?? 0,
+                undefined,
+                money.sourceCurrency(apiKey),
+              ),
             })}
           </span>
         </div>
@@ -483,6 +496,82 @@ export function ApiKeyManager(): JSX.Element {
     );
   }
 
+  function renderTable(keys: ApiKeyListItem[]): JSX.Element {
+    return (
+      <div className={`rounded-lg ring-1 ring-gray-200 ${GRID_COLUMNS}`}>
+        <div className="hidden gap-4 rounded-t-lg bg-gray-50 px-4 py-3 text-xs font-medium uppercase tracking-wide text-gray-500 md:col-span-full md:grid md:grid-cols-subgrid md:items-center">
+          <span>{t('dashboard.keys.col_key', 'API Key')}</span>
+          <span>{t('dashboard.keys.col_status', 'Status')}</span>
+          <span>{t('dashboard.keys.col_created', 'Created')}</span>
+          <span>{t('dashboard.keys.col_last_used', 'Last Used')}</span>
+          <span>{t('dashboard.keys.col_spend', 'Spend (UTC)')}</span>
+          <span className="text-right">{t('dashboard.keys.col_actions', 'Actions')}</span>
+        </div>
+        <div className="divide-y divide-gray-200 md:contents">{keys.map(renderRow)}</div>
+      </div>
+    );
+  }
+
+  function renderProject(project: Project): JSX.Element {
+    const keys = apiKeys.filter((key) => key.project_id === project.id);
+    return (
+      <section key={project.id} aria-label={project.name} className="space-y-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0">
+            <h3 className="flex flex-wrap items-baseline gap-x-2 text-sm">
+              <span className="font-medium text-gray-900">{project.name}</span>
+              {/* Default needs its badge only once it has been renamed. */}
+              {project.is_default && project.name !== 'Default' && (
+                <span className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700">
+                  {t('dashboard.projects.default_badge', 'Default')}
+                </span>
+              )}
+            </h3>
+            <p className="mt-1 text-xs text-gray-500">{projectSummary(project, t, money)}</p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openAction({ type: 'create', projectId: project.id })}
+              disabled={isLoading}
+            >
+              {t('dashboard.keys.add_key', 'Add key')}
+            </Button>
+            <KeyActionsMenu
+              label={fill(t('dashboard.keys.project_actions', 'Actions for {name}'), {
+                name: project.name,
+              })}
+              disabled={isLoading}
+              items={[
+                {
+                  label: t('dashboard.projects.edit_limits', 'Edit limits'),
+                  onSelect: () => setProjectDialog({ mode: 'edit', project }),
+                },
+                ...(project.is_default
+                  ? []
+                  : [
+                      {
+                        label: t('dashboard.projects.archive', 'Archive'),
+                        danger: true,
+                        onSelect: () => setProjectDialog({ mode: 'archive', project }),
+                      },
+                    ]),
+              ]}
+            />
+          </div>
+        </div>
+        {keys.length > 0 ? (
+          renderTable(liveFirst(keys))
+        ) : (
+          <div className="rounded-lg bg-gray-50 px-4 py-4 text-sm text-gray-600 ring-1 ring-inset ring-gray-200">
+            {t('dashboard.keys.project_empty', 'No keys in this project yet.')}
+          </div>
+        )}
+      </section>
+    );
+  }
+
   return (
     <div className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-200 sm:p-6">
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -501,13 +590,22 @@ export function ApiKeyManager(): JSX.Element {
           </p>
         </div>
         {!isLoadingKeys && (
-          <Button
-            onClick={() => openAction({ type: 'create' })}
-            disabled={isLoading}
-            isLoading={createMutation.isPending}
-          >
-            {t('dashboard.keys.create', 'Create API Key')}
-          </Button>
+          <div className="flex shrink-0 gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => setProjectDialog({ mode: 'create' })}
+              disabled={isLoading}
+            >
+              {t('dashboard.keys.new_project', 'New project')}
+            </Button>
+            <Button
+              onClick={() => openAction({ type: 'create' })}
+              disabled={isLoading}
+              isLoading={createMutation.isPending}
+            >
+              {t('dashboard.keys.create', 'Create API Key')}
+            </Button>
+          </div>
         )}
       </div>
 
@@ -543,25 +641,51 @@ export function ApiKeyManager(): JSX.Element {
         <div className="mb-4 text-sm text-gray-500">{t('common.loading', 'Loading...')}</div>
       )}
 
-      {!isLoadingKeys && !apiKeysError && apiKeys.length === 0 && (
+      {!isLoadingKeys && !apiKeysError && !grouped && apiKeys.length === 0 && (
         <div className="rounded-lg bg-gray-50 px-4 py-5 text-sm text-gray-600 ring-1 ring-inset ring-gray-200">
           {t('dashboard.keys.empty', 'No API keys yet. Create one to start using the API.')}
         </div>
       )}
 
-      {apiKeys.length > 0 && (
-        <div className={`rounded-lg ring-1 ring-gray-200 ${GRID_COLUMNS}`}>
-          <div className="hidden gap-4 rounded-t-lg bg-gray-50 px-4 py-3 text-xs font-medium uppercase tracking-wide text-gray-500 md:col-span-full md:grid md:grid-cols-subgrid md:items-center">
-            <span>{t('dashboard.keys.col_key', 'API Key')}</span>
-            <span>{t('dashboard.keys.col_status', 'Status')}</span>
-            <span>{t('dashboard.keys.col_created', 'Created')}</span>
-            <span>{t('dashboard.keys.col_last_used', 'Last Used')}</span>
-            <span>{t('dashboard.keys.col_spend', 'Spend (UTC)')}</span>
-            <span className="text-right">{t('dashboard.keys.col_actions', 'Actions')}</span>
-          </div>
-          <div className="divide-y divide-gray-200 md:contents">
-            {[...liveKeys, ...revokedKeys].map(renderRow)}
-          </div>
+      {projectsError && (
+        <div className="mb-4 rounded-md bg-red-50 px-4 py-3 text-sm text-red-700 ring-1 ring-inset ring-red-200">
+          {t('dashboard.projects.load_failed', 'Failed to load projects. Please try again later.')}
+        </div>
+      )}
+
+      {!grouped && apiKeys.length > 0 && renderTable(liveFirst(apiKeys))}
+
+      {!grouped && projectsKnown && defaultProject && (
+        <p className="mt-3 text-sm text-gray-500">
+          {t(
+            'dashboard.keys.default_project_hint',
+            'Your keys share the Default project, which has no limits of its own.',
+          )}{' '}
+          <button
+            type="button"
+            className="font-medium text-gray-700 underline hover:text-gray-900"
+            onClick={() => setProjectDialog({ mode: 'edit', project: defaultProject })}
+            disabled={isLoading}
+          >
+            {t('dashboard.keys.default_project_limits', 'Set limits for Default')}
+          </button>
+        </p>
+      )}
+
+      {grouped && (
+        <div className="space-y-4">
+          {projectList.map(renderProject)}
+          {orphanKeys.length > 0 && (
+            <section
+              aria-label={t('dashboard.keys.archived_projects', 'Archived projects')}
+              className="space-y-3"
+            >
+              <h3 className="text-sm font-medium text-gray-900">
+                {t('dashboard.keys.archived_projects', 'Archived projects')}
+              </h3>
+              {renderTable(liveFirst(orphanKeys))}
+            </section>
+          )}
         </div>
       )}
 
@@ -575,17 +699,14 @@ export function ApiKeyManager(): JSX.Element {
       )}
       {action && (
         <ConfirmDialog
-          title={actionTitle}
+          title={actionLabel}
           confirmLabel={actionLabel}
           cancelLabel={t('common.cancel', 'Cancel')}
           busyLabel={t('common.loading', 'Loading...')}
           busy={isLoading}
-          tone={editingName || action.type === 'reveal' ? 'default' : 'danger'}
-          confirmDisabled={action.type === 'reveal' && password === ''}
+          tone={editingName ? 'default' : 'danger'}
           error={actionError}
-          initialFocusRef={
-            editingName ? nameInputRef : action.type === 'reveal' ? passwordInputRef : undefined
-          }
+          initialFocusRef={editingName ? nameInputRef : undefined}
           onConfirm={() => void confirmAction()}
           onCancel={closeAction}
         >
@@ -595,28 +716,6 @@ export function ApiKeyManager(): JSX.Element {
               {action.key.name ? `${action.key.name} · ` : ''}
               {action.key.key_masked}
             </p>
-          )}
-          {action.type === 'reveal' && (
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (password !== '') void confirmAction();
-              }}
-            >
-              <InputField
-                ref={passwordInputRef}
-                label={t('dashboard.keys.reveal_password', 'Password')}
-                type="password"
-                value={password}
-                onChange={(event) => {
-                  setPassword(event.target.value);
-                  setActionError(null);
-                }}
-                disabled={isLoading}
-                autoComplete="current-password"
-              />
-              <button type="submit" className="hidden" tabIndex={-1} disabled={isLoading} />
-            </form>
           )}
           {editingName && (
             <form
@@ -637,7 +736,7 @@ export function ApiKeyManager(): JSX.Element {
               <button type="submit" className="hidden" tabIndex={-1} disabled={isLoading} />
             </form>
           )}
-          {action.type === 'create' && (
+          {action.type === 'create' && grouped && (
             <label className="block">
               <span className="text-sm font-medium text-gray-700">
                 {t('dashboard.keys.project_label', 'Project')}
@@ -661,6 +760,7 @@ export function ApiKeyManager(): JSX.Element {
           )}
         </ConfirmDialog>
       )}
+      <ProjectDialogs dialog={projectDialog} onClose={() => setProjectDialog(null)} />
     </div>
   );
 }

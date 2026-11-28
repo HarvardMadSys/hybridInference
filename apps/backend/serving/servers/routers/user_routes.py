@@ -1,14 +1,17 @@
 """User dashboard routes for API key management and usage statistics."""
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from serving.accounting import get_accounting_policy
+from serving.accounting_api import primary_amounts
 from serving.config.runtime_settings import get_runtime_settings_instance
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
-from serving.servers.routers import recent_requests
+from serving.quota import native_limit
 
 if TYPE_CHECKING:
     from serving.config.runtime_settings import RuntimeSettings
@@ -16,6 +19,7 @@ if TYPE_CHECKING:
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
 from serving.audit import AuditTarget
+from serving.auth import sso_accounts
 from serving.exceptions import (
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
@@ -34,7 +38,6 @@ from serving.schemas_auth import (
     APIKeyListResponse,
     APIKeyRegenerateResponse,
     APIKeyResponse,
-    APIKeyRevealRequest,
     APIKeyRevealResponse,
     APIKeyUpdateRequest,
     APIKeyUpdateResponse,
@@ -58,6 +61,7 @@ from serving.servers.auth import (
     hash_api_key,
     log_admin_action,
 )
+from serving.servers.concurrency import get_user_concurrency_for_role
 from serving.servers.deps import (
     get_current_user,
     get_db_logger,
@@ -68,15 +72,21 @@ from serving.servers.deps import (
     get_router,
     user_audit_actor,
 )
+from serving.servers.routers import recent_requests
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage.base import USER_PREFERENCES_MAX_BYTES
+from serving.user_tags import (
+    TAG_QUOTA_DAILY_KEY,
+    TAG_QUOTA_MONTHLY_KEY,
+    apply_tag_quotas,
+    tag_concurrency_cap,
+    within_tag_cap,
+)
 from serving.utils import password as password_utils
 from serving.utils.email import is_email_enabled, send_password_changed_email
 from serving.utils.logging import get_logger
-from serving.utils.login_rate_limit import refusal_worth_recording
 from serving.utils.phone_auth import phone_identity_unverified
-from serving.utils.request_ip import get_client_ip
 from serving.utils.token_utils import optional_token_count
 
 router = APIRouter(prefix="/user", tags=["User Dashboard"])
@@ -195,40 +205,6 @@ async def get_default_daily_quota_for_role(
     return Decimal(str(get_settings().signup_default_daily_quota_usd))
 
 
-async def get_user_concurrency_for_role(
-    role: str,
-    runtime_settings: "RuntimeSettings | None",
-    *,
-    is_admin: bool = False,
-) -> int:
-    """Return the per-user concurrency cap for ``role``.
-
-    Reads the ``user_concurrency_<role>`` runtime setting if registered.
-    Falls back to ``_FALLBACK_LIMITS`` from ``serving.servers.concurrency``
-    when runtime settings are unavailable or the role has no registered
-    setting. An unknown role degrades to the ``free`` fallback.
-
-    Mirrors ``UserConcurrencyLimiter._limit_for``: when ``is_admin`` is
-    true, the admin cap is used regardless of ``role`` so the dashboard
-    matches what the limiter actually enforces.
-    """
-    from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
-    from serving.servers.concurrency import _FALLBACK_LIMITS
-
-    role_key = "admin" if is_admin else (role or "free").lower()
-    setting_key = f"user_concurrency_{role_key}"
-
-    if runtime_settings is not None and setting_key in RUNTIME_SETTINGS_REGISTRY:
-        return await runtime_settings.get_int(setting_key)
-
-    if role_key not in _FALLBACK_LIMITS:
-        logger.warning(
-            "No concurrency runtime setting for role %r — falling back to free-tier cap",
-            role,
-        )
-    return _FALLBACK_LIMITS.get(role_key, _FALLBACK_LIMITS["free"])
-
-
 def mask_key_prefix(key_prefix: str) -> str:
     """Mask an API key using the stored prefix."""
     return f"{key_prefix}{'*' * 20}"
@@ -251,6 +227,13 @@ async def get_current_user_info(
     if not user_row:
         raise UserNotFoundError(current_user["user_id"])
 
+    # Only an account with neither a password nor a verified phone confirms
+    # sensitive actions at its identity provider, so only it is looked up.
+    reauth_provider = (
+        await sso_accounts.account_provider(op_store, user_row["id"])
+        if sso_accounts.confirms_through_provider(user_row)
+        else None
+    )
     return UserInfo(
         id=user_row["id"],
         email=user_row["email"],
@@ -258,6 +241,7 @@ async def get_current_user_info(
         phone=user_row.get("phone"),
         phone_verified=user_row.get("phone_verified", False),
         has_password=bool(user_row.get("password_hash")),
+        sso_reauth_provider=sso_accounts.provider_ref(reauth_provider),
         user_name=user_row["user_name"],
         avatar_url=await op_store.get_user_avatar(user_row["id"]),
         role=user_row["role"] or "free",
@@ -404,6 +388,79 @@ async def update_locale_preference(
     return kept
 
 
+@dataclass(frozen=True)
+class IssuedKey:
+    """An API key just created on an account. ``api_key`` is the only full copy returned."""
+
+    api_key: str
+    key_prefix: str
+    #: The project the key belongs to.
+    project: dict[str, Any]
+    created_at: datetime
+
+
+async def issue_account_key(
+    op_store: Any,
+    *,
+    user_id: str,
+    role: str,
+    name: str | None,
+    project_id: str | None = None,
+    notes: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> IssuedKey:
+    """Create an ordinary API key on an account, the way ``POST /user/api-keys`` does.
+
+    The key goes to *project_id*, or to the account's Default project. It takes
+    the account's quota (the role default seeds only an account's first key),
+    counts against :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept
+    encrypted so its owner can reveal it later. API key authorization creates
+    its keys here too, so a key an application receives is the same kind of key
+    as one its owner made by hand. Callers check who may create a key.
+
+    Raises:
+        ProjectNotFoundError: The project is not an active one of the account's.
+        APIKeyLimitReachedError: The account already holds the most active keys it may.
+    """
+    if project_id:
+        project = await op_store.get_project(user_id, project_id)
+    else:
+        project = await op_store.get_default_project(user_id)
+    if not project:
+        raise ProjectNotFoundError("Project not found")
+
+    api_key = generate_api_key()
+    key_hash = hash_api_key(api_key)
+    key_prefix = api_key[:12]
+    try:
+        rt = get_runtime_settings_instance()
+    except RuntimeError:
+        rt = None
+    default_quota = await get_default_daily_quota_for_role(role, rt)
+
+    row = await op_store.create_key(
+        key_hash=key_hash,
+        key_prefix=key_prefix,
+        user_id=user_id,
+        account_id=user_id,
+        quota_daily_cost_usd=default_quota,
+        api_key_encrypted=encrypt_api_key(api_key),
+        inherit_account_quota=True,
+        name=name,
+        max_active_keys=MAX_ACTIVE_API_KEYS_PER_ACCOUNT,
+        project_id=project["id"],
+        notes=notes,
+        metadata=json.dumps(metadata) if metadata is not None else None,
+    )
+    created_at = row.get("created_at") if isinstance(row, dict) else None
+    return IssuedKey(
+        api_key=api_key,
+        key_prefix=key_prefix,
+        project=project,
+        created_at=created_at or datetime.now(UTC),
+    )
+
+
 @router.post("/api-keys", response_model=APIKeyResponse, status_code=201)
 async def create_api_key(
     request: Request,
@@ -439,37 +496,13 @@ async def create_api_key(
         raise HTTPException(status_code=403, detail="Email is not verified.")
 
     name = _clean_key_name(payload.name if payload else None)
-    project_id = payload.project_id if payload else None
-    if project_id:
-        project = await op_store.get_project(current_user["user_id"], project_id)
-    else:
-        project = await op_store.get_default_project(current_user["user_id"])
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    project_id = project["id"]
-
-    # Generate new API key
-    api_key = generate_api_key()
-    key_hash = hash_api_key(api_key)
-    key_prefix = api_key[:12]
     try:
-        rt = get_runtime_settings_instance()
-    except RuntimeError:
-        rt = None
-    default_quota = await get_default_daily_quota_for_role(current_user["role"], rt)
-
-    try:
-        row = await op_store.create_key(
-            key_hash=key_hash,
-            key_prefix=key_prefix,
+        issued = await issue_account_key(
+            op_store,
             user_id=current_user["user_id"],
-            account_id=current_user["user_id"],
-            quota_daily_cost_usd=default_quota,
-            api_key_encrypted=encrypt_api_key(api_key),
-            inherit_account_quota=True,
+            role=current_user["role"],
             name=name,
-            max_active_keys=MAX_ACTIVE_API_KEYS_PER_ACCOUNT,
-            project_id=project_id,
+            project_id=payload.project_id if payload else None,
         )
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Project not found") from exc
@@ -489,22 +522,21 @@ async def create_api_key(
         action="create_key",
         details={
             "actor": "user",
-            "key_prefix": key_prefix,
+            "key_prefix": issued.key_prefix,
             "name": name,
         },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(current_user["user_id"]),
     )
 
-    created_at = row.get("created_at") if isinstance(row, dict) else None
     return APIKeyResponse(
-        api_key=api_key,
-        key_prefix=key_prefix,
+        api_key=issued.api_key,
+        key_prefix=issued.key_prefix,
         name=name,
-        project_id=project_id,
-        project_name=project["name"],
+        project_id=issued.project["id"],
+        project_name=issued.project["name"],
         warning="Save this API key now. It will not be shown again.",
-        created_at=created_at or datetime.now(UTC),
+        created_at=issued.created_at,
     )
 
 
@@ -547,10 +579,8 @@ async def list_api_keys(
 ) -> APIKeyListResponse:
     """List all API keys owned by the current user, live ones first.
 
-    Every key is masked. A bearer token is all this takes, and one lifted from
-    a browser is good for minutes while an API key lasts until revoked, so the
-    full value of a saved key comes only from
-    ``POST /user/api-keys/{key_prefix}/reveal``, which asks for the password;
+    Every key is masked. The full value of a saved key comes only from
+    ``POST /user/api-keys/{key_prefix}/reveal``, one key at a time and audited;
     ``revealable`` says which keys have one saved.
     """
     if not op_store:
@@ -558,26 +588,35 @@ async def list_api_keys(
 
     rows = await op_store.list_account_keys(current_user["user_id"])
 
-    keys: list[APIKeyListItem] = []
-    for row in rows:
-        keys.append(
-            APIKeyListItem(
-                key_prefix=row["key_prefix"],
-                key_masked=mask_key_prefix(row["key_prefix"]),
+    return APIKeyListResponse(
+        keys=[
+            key_list_item(
+                row,
                 revealable=row["status"] in _REVEALABLE_STATUSES
                 and bool(row.get("api_key_encrypted")),
-                name=row.get("name"),
-                created_at=row["created_at"],
-                last_used_at=row["last_used_at"],
-                status=row["status"],
-                spent_today_usd=float(row.get("spent_today_usd") or 0),
-                spent_month_usd=float(row.get("spent_month_usd") or 0),
-                project_id=row.get("project_id"),
-                project_name=row.get("project_name"),
-                **_key_limits(row),
             )
-        )
-    return APIKeyListResponse(keys=keys)
+            for row in rows
+        ]
+    )
+
+
+def key_list_item(row: dict[str, Any], *, revealable: bool) -> APIKeyListItem:
+    """One ``list_account_keys`` row as the key listings show it: masked, never the key."""
+    return APIKeyListItem(
+        key_prefix=row["key_prefix"],
+        key_masked=mask_key_prefix(row["key_prefix"]),
+        revealable=revealable,
+        name=row.get("name"),
+        created_at=row["created_at"],
+        last_used_at=row["last_used_at"],
+        status=row["status"],
+        spent_today_usd=float(row.get("spent_today_usd") or 0),
+        spent_month_usd=float(row.get("spent_month_usd") or 0),
+        project_id=row.get("project_id"),
+        project_name=row.get("project_name"),
+        **_key_limits(row),
+        **_key_spend_amounts(row),
+    )
 
 
 @router.post("/api-keys/{key_prefix}/reveal", response_model=APIKeyRevealResponse)
@@ -585,43 +624,24 @@ async def reveal_api_key(
     request: Request,
     response: Response,
     key_prefix: str,
-    body: APIKeyRevealRequest,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
     db_logger=Depends(get_db_logger),
 ) -> APIKeyRevealResponse:
-    """Show one of the current user's saved keys in full, once its owner gives the password.
+    """Show one of the current user's saved keys in full.
 
-    The session alone is not enough: its token proves a browser, not a
-    person, and the key it would hand out outlives it. The password is checked
-    as :func:`confirm_account_owner` checks it for every sensitive change,
-    each attempt counting against the sign-in limits. An account without a
-    password (one made by phone) is refused: it can set one, or regenerate the
-    key, which shows the new value once. Every reveal is audited, and so is
-    every one refused for a wrong password -- what a stolen session trying
-    its luck looks like; refusals past the sign-in limit, which come as fast
-    as they are sent, once a minute per address.
+    The session is enough. Asking for the password here protected little: the
+    same session can create or regenerate a key without one. Every reveal is
+    audited.
 
     Raises:
-        HTTPException: 400 without the right password, or for an account
-            without one; 404 when the account has no such key with a saved
-            value; 409 when the saved value cannot be read; 429 when
-            rate-limited.
+        HTTPException: 404 when the account has no such key with a saved
+            value; 409 when the saved value cannot be read.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
     user_id = current_user["user_id"]
-    user_row = await op_store.get_user_by_id(user_id)
-    if not user_row:
-        raise HTTPException(status_code=404, detail="User not found")
-    if not user_row.get("password_hash"):
-        raise HTTPException(
-            status_code=400,
-            detail="Showing a saved key needs your password, and this account has none. "
-            "Set one in Settings, or regenerate the key to see a new one.",
-        )
-
     row = next(
         (
             key
@@ -632,27 +652,6 @@ async def reveal_api_key(
     )
     if row is None or row["status"] not in _REVEALABLE_STATUSES or not row["api_key_encrypted"]:
         raise HTTPException(status_code=404, detail="API key not found")
-
-    try:
-        await confirm_account_owner(
-            request,
-            op_store,
-            user_row,
-            password=body.password,
-            phone_code=None,
-            purpose="reveal_api_key",
-        )
-    except HTTPException as exc:
-        limited = exc.status_code == 429
-        if not limited or refusal_worth_recording(get_client_ip(request), "reveal_key"):
-            await _audit_refused_reveal(
-                request,
-                current_user,
-                db_logger,
-                key_prefix,
-                "rate_limited" if limited else "wrong_password",
-            )
-        raise
 
     try:
         api_key = decrypt_api_key(row["api_key_encrypted"])
@@ -674,25 +673,14 @@ async def reveal_api_key(
     return APIKeyRevealResponse(key_prefix=key_prefix, api_key=api_key)
 
 
-async def _audit_refused_reveal(
-    request: Request,
-    current_user: dict[str, Any],
-    db_logger: Any,
-    key_prefix: str,
-    reason: str,
-) -> None:
-    """Audit a reveal refused at the owner check; a failed write never hides the refusal."""
-    try:
-        await log_admin_action(
-            db_logger,
-            action="reveal_key",
-            details={"actor": "user", "key_prefix": key_prefix, "refused": reason},
-            success=False,
-            actor=user_audit_actor(request, current_user),
-            target=AuditTarget.user(current_user["user_id"]),
-        )
-    except Exception:
-        logger.exception("reveal_key_refusal_audit_failed key_prefix=%s", key_prefix)
+def _key_spend_amounts(row: dict[str, Any]) -> dict[str, Any]:
+    """A key row's spend in the native ledger, on a non-USD deployment."""
+    if not get_accounting_policy().native:
+        return {}
+    return {
+        "spent_today": row.get("spent_today_amount") or 0,
+        "spent_month": row.get("spent_month_amount") or 0,
+    }
 
 
 def _key_limits(row: dict[str, Any]) -> dict[str, Any]:
@@ -702,11 +690,17 @@ def _key_limits(row: dict[str, Any]) -> dict[str, Any]:
         return None if value is None else float(value)
 
     allowed = row.get("allowed_models")
-    return {
+    limits = {
         "budget_daily_usd": usd(row.get("budget_daily_usd")),
         "budget_monthly_usd": usd(row.get("budget_monthly_usd")),
         "allowed_models": None if allowed is None else list(allowed),
     }
+    if get_accounting_policy().native:
+        # The native ledger budgets, exact; a row whose native column predates
+        # it shows the USD budget at the fixed policy rate.
+        for name in ("budget_daily", "budget_monthly"):
+            limits[name] = native_limit(row, f"{name}_amount", f"{name}_usd")
+    return limits
 
 
 async def _canonical_allowlist(
@@ -789,6 +783,11 @@ async def update_api_key(
     for field in ("budget_daily_usd", "budget_monthly_usd"):
         if field in sent:
             changes[field] = getattr(payload, field)
+            native = field.removesuffix("_usd")
+            if native in sent and get_accounting_policy().native:
+                # Sent in the accounting currency: store that exact amount, with
+                # its USD equivalent above.
+                changes[f"{native}_amount"] = getattr(payload, native)
     if "allowed_models" in sent:
         changes["allowed_models"] = (
             None
@@ -812,6 +811,14 @@ async def update_api_key(
         return {"name": row.get("name"), **_key_limits(row)}
 
     old, new = shown(before), shown(after)
+    # The audited fields are the ones shown: a native amount is recorded under
+    # its shown name, beside its USD equivalent.
+    audited = [field for field in changes if field in old]
+    audited += [
+        native
+        for native in ("budget_daily", "budget_monthly")
+        if native in old and f"{native}_usd" in changes
+    ]
     await log_admin_action(
         db_logger,
         # A rename alone keeps the action it has always been audited as.
@@ -820,7 +827,7 @@ async def update_api_key(
             "actor": "user",
             "key_prefix": key_prefix,
             **({"name": new["name"]} if "name" in changes else {}),
-            "changed": {field: {"from": old[field], "to": new[field]} for field in changes},
+            "changed": {field: {"from": old[field], "to": new[field]} for field in audited},
         },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(current_user["user_id"]),
@@ -1077,9 +1084,9 @@ async def get_usage(
         raise HTTPException(status_code=500, detail="Database not available")
 
     # Resolve per-user concurrency cap (applies regardless of API-key state).
-    # A per-user override wins over the role's cap, as in
-    # ``UserConcurrencyLimiter.try_acquire``, so the dashboard shows the cap
-    # the limiter enforces.
+    # A per-user override wins over the role's cap, and a user tag's cap holds
+    # either, as in ``UserConcurrencyLimiter.try_acquire``, so the dashboard
+    # shows the cap the limiter enforces.
     max_concurrency = current_user.get("max_concurrent_requests")
     if max_concurrency is None:
         try:
@@ -1091,6 +1098,7 @@ async def get_usage(
             rt,
             is_admin=bool(current_user.get("is_admin", False)),
         )
+    max_concurrency = within_tag_cap(int(max_concurrency), tag_concurrency_cap(current_user))
 
     # Get user's quota
     key_row = await op_store.get_active_key_by_account(current_user["user_id"])
@@ -1118,13 +1126,34 @@ async def get_usage(
             ),
         )
 
-    quota_daily_cost_usd = key_row.get("quota_daily_cost_usd")
+    # The key's copy of the account quota, held to the account's user tags'
+    # quotas, as the gate holds it (serving.user_tags): the console must not
+    # show a budget the gateway refuses.
+    held = apply_tag_quotas(
+        {
+            "quota_daily_cost_usd": key_row.get("quota_daily_cost_usd"),
+            "quota_daily_cost_amount": key_row.get("quota_daily_cost_amount"),
+            "quota_monthly_cost_usd": key_row.get("quota_monthly_cost_usd"),
+            "quota_monthly_cost_amount": key_row.get("quota_monthly_cost_amount"),
+            TAG_QUOTA_DAILY_KEY: current_user.get(TAG_QUOTA_DAILY_KEY),
+            TAG_QUOTA_MONTHLY_KEY: current_user.get(TAG_QUOTA_MONTHLY_KEY),
+        }
+    )
+    quota_daily_cost_usd = held["quota_daily_cost_usd"]
     daily_limit = 1000.0 if quota_daily_cost_usd is None else float(quota_daily_cost_usd)
-    monthly_limit = None
+    # The monthly limit is reported where a user tag sets one; the account's
+    # own is not shown here, as before tags.
+    monthly_limit = (
+        float(held["quota_monthly_cost_usd"])
+        if current_user.get(TAG_QUOTA_MONTHLY_KEY) is not None
+        and held["quota_monthly_cost_usd"] is not None
+        else None
+    )
     quota_reset_at = _get_daily_quota_reset_at()
 
     # Fetch usage from log store (for period breakdown) and op store (for today's quota counter)
     _zero = {"cost_usd": 0.0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    all_usage = {}
     try:
         if log_store:
             period_key = {"today": "today", "week": "week", "month": "month"}.get(period, "alltime")
@@ -1162,6 +1191,23 @@ async def get_usage(
         spent_today = 0.0
 
     remaining_today = max(0, daily_limit - spent_today)
+    native_quota = {}
+    policy = get_accounting_policy()
+    if policy.native:
+        native_daily = held.get("quota_daily_cost_amount")
+        if native_daily is None:
+            native_daily = policy.from_usd(daily_limit)
+        native_spent = await op_store.get_user_cost_today_amount(current_user["user_id"])
+        native_quota = {
+            "daily_limit": native_daily,
+            "spent_today": native_spent,
+            "remaining_today": max(0, native_daily - native_spent),
+            "spent_month": (
+                all_usage.get("month", {}).get("cost_amount")
+                if log_store
+                else policy.from_usd(spent_month)
+            ),
+        }
 
     return UsageResponse(
         period=period,
@@ -1172,6 +1218,7 @@ async def get_usage(
             spent_today_usd=spent_today,
             spent_month_usd=spent_month,
             remaining_today_usd=remaining_today,
+            **native_quota,
             max_concurrency=max_concurrency,
             reset_at=quota_reset_at,
             reset_timezone="UTC",
@@ -1188,6 +1235,7 @@ async def get_usage(
                 period_data.get("reasoning_tokens_known_requests") or 0
             ),
             cost_usd=float(period_data.get("cost_usd") or 0),
+            **primary_amounts(period_data),
         ),
     )
 
@@ -1279,6 +1327,7 @@ async def change_password(
         password=body.old_password,
         phone_code=body.phone_code,
         purpose="set_password",
+        sid=current_user.get("sid"),
     )
     if not first_password and body.new_password == body.old_password:
         raise HTTPException(
@@ -1371,17 +1420,15 @@ async def get_recent_requests(
 
     async with history_read_connection(db_logger.pool) as conn:
         try:
-            async with conn.transaction(readonly=True):
-                await conn.execute(recent_requests._RECENT_REQUESTS_READ_SETTINGS)
-                # Cached COUNT(*) — see ``get_cached_user_request_count``.
-                rows, total, total_capped = await recent_requests.query_recent_requests(
-                    conn,
-                    user_id=current_user["user_id"],
-                    model_id=model_id,
-                    api_key_id=api_key_id,
-                    limit=limit,
-                    offset=offset,
-                )
+            # Cached COUNT(*) — see ``get_cached_user_request_count``.
+            rows, total, total_capped = await recent_requests.query_recent_requests(
+                conn,
+                user_id=current_user["user_id"],
+                model_id=model_id,
+                api_key_id=api_key_id,
+                limit=limit,
+                offset=offset,
+            )
         except asyncpg.QueryCanceledError as exc:
             # Stopped at its statement timeout: the database is too slow just now.
             raise DatabaseBusyError(

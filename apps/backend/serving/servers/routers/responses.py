@@ -24,9 +24,10 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 
+from serving.observability import detached_tasks
 from serving.request_limits import responses_limit_problem
 from serving.responses_translator import (
     ResponsesStreamTranslator,
@@ -59,13 +60,19 @@ from serving.servers.routers.completions import (
     execute_chat,
     release_unstarted_chat_streams,
 )
-from serving.servers.surface_http import client_origin, timeout_probe
+from serving.servers.streaming_response import ClosingStreamingResponse, close_body
+from serving.servers.surface_http import (
+    ClientDisconnectedError,
+    await_while_connected,
+    client_origin,
+    timeout_probe,
+)
 from serving.storage.responses_store import decode_conversation
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -91,6 +98,8 @@ def _schedule(coro: Any) -> None:
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+    # Counted until saved, so a process is not finished while it saves.
+    detached_tasks.track(task, name="responses_save")
 
 
 #: How the chat request schema reads ``stream`` (``ChatCompletionRequest.stream``).
@@ -142,13 +151,16 @@ class ResponsesResult:
 class ResponsesStream:
     """A streaming request: Responses SSE events, re-framed from the chat stream.
 
-    The chat stream behind it is already primed (its uncommitted failures were
-    raised before this existed). Terminal events are emitted only once the
-    response is stored; an interrupted stream is stored as ``incomplete``.
+    ``chat_stream`` is not yet primed when :func:`execute_responses` returns;
+    :func:`render_responses_http` primes it before starting the HTTP response
+    so uncommitted upstream failures surface with their real HTTP status and a
+    client disconnect during priming cancels the upstream stream immediately.
+    Terminal events are emitted only once the response is stored; an
+    interrupted stream is stored as ``incomplete``.
     """
 
     events: AsyncIterator[bytes]
-    #: The primed chat stream the events re-frame (None if chat answered unary).
+    #: The unprimed chat stream the events re-frame (None if chat answered unary).
     chat_stream: ChatStream | None = None
 
 
@@ -251,12 +263,30 @@ async def create_response(
             response_store=response_store,
         ),
     )
+    return await render_responses_http(result, request, streams=_streams)
+
+
+async def render_responses_http(
+    result: ResponsesResult | ResponsesStream,
+    request: Request,
+    *,
+    streams: list[ChatStream],
+    headers: Mapping[str, str] = _SSE_HEADERS,
+) -> Response:
+    """Return the HTTP response for *result*, priming any stream while watching disconnect."""
     if isinstance(result, ResponsesStream):
         if result.chat_stream is not None:
-            # Closed at the end of the request if the response never started.
-            _streams.append(result.chat_stream)
-        return StreamingResponse(
-            result.events, media_type="text/event-stream", headers=_SSE_HEADERS
+            # Registered before priming so an uncommitted HTTPException still
+            # releases any started stream at the end of the request.
+            streams.append(result.chat_stream)
+            try:
+                await await_while_connected(request, result.chat_stream.prime())
+            except ClientDisconnectedError:
+                await close_body(result.events, quiet=True)
+                await result.chat_stream.aclose()
+                return Response(status_code=499)
+        return ClosingStreamingResponse(
+            result.events, media_type="text/event-stream", headers=dict(headers)
         )
     return JSONResponse(content=result.body)
 
@@ -357,14 +387,13 @@ async def execute_responses(
     outcome = await execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated())
 
     if is_stream:
-        # Pre-stream failures (model not found, role gate, unsupported
-        # modality, an upstream refusal before the first byte) propagate as
-        # ``HTTPException`` here -- before any byte is sent -- so the client gets
-        # a clean JSON error rather than a broken stream.
+        # Pre-stream failures before ``execute_chat`` returns (model not found,
+        # role gate, unsupported modality) propagate as ``HTTPException`` here;
+        # ``render_responses_http`` primes ``chat_stream`` before any byte is
+        # sent so an upstream refusal before the first byte does the same.
         frames = None
         chat_stream = None
         if isinstance(outcome, ChatStream):
-            await outcome.prime()
             frames = outcome.frames()
             chat_stream = outcome
         return ResponsesStream(
@@ -473,6 +502,14 @@ async def _response_events(
         for event in closing:
             yield event.encode()
     finally:
+        # These events own *frames*. Leaving the loop above -- the client gone,
+        # the request cancelled, an error -- does not close it, and its close
+        # is where the chat stream bills what it did and queues its log row.
+        # Closed here, inside the request (shielded, bounded), not whenever the
+        # garbage collector reaches it: a process may be sealed as soon as the
+        # request ends.
+        if frames is not None:
+            await close_body(frames)
         # Early client disconnect / cancellation interrupts the loop before
         # the synchronous persist above runs. Force-finalize and persist
         # best-effort (fire-and-forget — the client is gone) so the partial

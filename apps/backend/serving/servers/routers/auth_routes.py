@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 
 from serving.audit import AuditActor, AuditTarget
+from serving.auth import sso_accounts
 from serving.auth.browser_sessions import (
     MAX_ACCOUNTS_PER_BROWSER,
     BrowserSession,
@@ -34,6 +35,7 @@ from serving.config.settings import get_signup_notify_emails, is_admin_email, se
 from serving.exceptions import AccountSuspendedError, SelfDeleteRefused
 from serving.schemas_auth import (
     AccountsResponse,
+    AccountSummary,
     BindEmailRequest,
     BindEmailResponse,
     DeleteAccountRequest,
@@ -85,7 +87,7 @@ from serving.utils.logging import get_logger
 from serving.utils.login_rate_limit import check_and_record_login, refusal_worth_recording
 from serving.utils.mail_rate_limit import MailKind, check_and_record_mail_request
 from serving.utils.phone_auth import phone_identity_unverified
-from serving.utils.request_ip import get_client_ip, get_client_ip_info
+from serving.utils.request_ip import get_client_ip_info
 from serving.utils.signup_rate_limit import check_and_record_signup
 from serving.utils.turnstile import verify_turnstile_token
 
@@ -409,6 +411,9 @@ async def login(
     A browser presenting a device cookie entry for the identifier, from an
     earlier sign-in, is limited to 5 attempts per 15 minutes of its own instead,
     and the account's recognized browsers to 50 per 15 minutes together.
+    A client whose address could not be resolved is counted per account only,
+    never as one address with every other such client (see
+    :mod:`serving.utils.login_rate_limit`).
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -416,7 +421,8 @@ async def login(
     identifier = body.email
 
     # Record on entry so probing varied passwords cannot bypass the limit.
-    client_ip = get_client_ip(request)
+    client = get_client_ip_info(request)
+    client_ip = client.client_ip
 
     async def _record(
         outcome: str,
@@ -453,7 +459,7 @@ async def login(
         # refuse before counting the attempt or looking the name up. The same
         # for every name; and a recognized browser is never refused this way.
         password_utils.ensure_password_capacity()
-    allowed, reason = await check_and_record_login(identifier, client_ip, device=device)
+    allowed, reason = await check_and_record_login(identifier, client, device=device)
     if not allowed:
         # "ip" is the hourly per-IP window; "email" (this account from this
         # address), "account" (from every address) and "device" (this
@@ -490,6 +496,12 @@ async def login(
 
     if not password_matches:
         await _record("failure", failure_reason="invalid_password", user_id=user_row["id"])
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    # Service accounts are API-key-only: even a somehow-matching password
+    # never opens a browser session for one.
+    if user_row.get("is_service_account"):
+        await _record("failure", failure_reason="service_account", user_id=user_row["id"])
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     # Check account status *before* email verification. A suspended, rejected,
@@ -706,6 +718,7 @@ async def delete_own_account(
         password=body.password,
         phone_code=body.phone_code,
         purpose="delete_account",
+        sid=current_user.get("sid"),
     )
 
     browser = await resolve_browser_session(op_store, request)
@@ -806,6 +819,27 @@ async def refresh(
     )
 
 
+async def _with_sso_providers(
+    op_store: Any, browser: BrowserSession | None, summaries: list[AccountSummary]
+) -> list[AccountSummary]:
+    """Name the provider each account without a password signs in through.
+
+    The chooser sends such an account to its provider to sign in again,
+    rather than asking for a password it does not have.
+    """
+    if browser is None:
+        return summaries
+    without_password = {
+        account["user_id"] for account in browser.accounts if account.get("has_password") is False
+    }
+    for summary in summaries:
+        if summary.id in without_password:
+            summary.sso_provider = sso_accounts.provider_ref(
+                await sso_accounts.account_provider(op_store, summary.id)
+            )
+    return summaries
+
+
 @router.get("/accounts", response_model=AccountsResponse)
 async def list_accounts(
     request: Request,
@@ -823,8 +857,10 @@ async def list_accounts(
     send_pending_cookie(response, browser)
     return AccountsResponse(
         active_user_id=browser.active_user_id if browser else None,
-        accounts=account_summaries(
-            browser, require_verification=await email_verification_required()
+        accounts=await _with_sso_providers(
+            op_store,
+            browser,
+            account_summaries(browser, require_verification=await email_verification_required()),
         ),
         max_accounts=MAX_ACCOUNTS_PER_BROWSER,
     )
@@ -898,7 +934,11 @@ async def remove_account(
         left = None
     return AccountsResponse(
         active_user_id=left.active_user_id if left else None,
-        accounts=account_summaries(left, require_verification=await email_verification_required()),
+        accounts=await _with_sso_providers(
+            op_store,
+            left,
+            account_summaries(left, require_verification=await email_verification_required()),
+        ),
         max_accounts=MAX_ACCOUNTS_PER_BROWSER,
     )
 
@@ -1051,6 +1091,18 @@ async def forgot_password(
     )
 
 
+_RESET_REFUSALS = {
+    "invalid": "Invalid or expired reset token.",
+    "used": "This reset link has already been used.",
+    "expired": "Reset link has expired. Please request a new one.",
+}
+
+
+def _reset_refused(reason: str) -> HTTPException:
+    """The 400 answering a reset link refused for *reason* (a ``ResetRedemption`` outcome)."""
+    return HTTPException(status_code=400, detail=_RESET_REFUSALS[reason])
+
+
 @router.post("/reset-password", response_model=PasswordResetResponse)
 async def reset_password(
     body: ResetPasswordRequest,
@@ -1058,7 +1110,13 @@ async def reset_password(
 ) -> PasswordResetResponse:
     """Reset password using token from email.
 
-    Validates the reset token and updates the user's password.
+    Validates the reset token and updates the user's password. The link is
+    checked twice: first on its own, so a dead link costs no password hash,
+    then again where it is spent (:meth:`redeem_reset_token`), in the
+    transaction that sets the password, retires every link the account holds
+    and ends its sessions. Only that second check decides: of two requests
+    with one link, or with two links of one account, one resets the password
+    and the other is refused.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1071,28 +1129,20 @@ async def reset_password(
     token_row = await op_store.get_reset_token(body.token)
 
     if not token_row:
-        raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
+        raise _reset_refused("invalid")
 
     if token_row["used_at"]:
-        raise HTTPException(status_code=400, detail="This reset link has already been used.")
+        raise _reset_refused("used")
 
     if token_row["expires_at"] < datetime.now(UTC):
-        raise HTTPException(
-            status_code=400, detail="Reset link has expired. Please request a new one."
-        )
+        raise _reset_refused("expired")
 
-    # Update password
     password_hash_str = await password_utils.hash_password_async(body.new_password)
-    await op_store.update_user_fields(token_row["user_id"], password_hash=password_hash_str)
+    redemption = await op_store.redeem_reset_token(body.token, password_hash=password_hash_str)
+    if redemption.outcome != "reset":
+        raise _reset_refused(redemption.outcome)
 
-    # The link is spent, and so is every other one the account still holds:
-    # each was sent to reset the password just replaced.
-    await op_store.delete_user_reset_tokens(token_row["user_id"])
-
-    # Revoke all existing sessions for security
-    await op_store.delete_user_sessions(token_row["user_id"])
-
-    logger.info(f"Password reset completed for user: {token_row['user_id']}")
+    logger.info(f"Password reset completed for user: {redemption.user_id}")
 
     return PasswordResetResponse(
         message="Password has been reset successfully. Please login with your new password."
@@ -1208,6 +1258,7 @@ async def bind_email(
         password=body.password,
         phone_code=body.phone_code,
         purpose="bind_email",
+        sid=current_user.get("sid"),
     )
 
     existing_user = await op_store.get_user_by_email(normalized_email)

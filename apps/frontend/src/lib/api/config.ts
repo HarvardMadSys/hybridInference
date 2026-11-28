@@ -1,9 +1,9 @@
 // Database-backed application configuration (admin) and backend restart.
 //
-// Shapes mirror `GET /admin/config` in
-// docs/agents/specs/2026-10-10-db-backed-config-first-run-setup-design.md.
+// Shapes mirror `GET /admin/config` (`ConfigResponse` in
+// apps/backend/serving/schemas_config.py).
 
-import { fetchWithAuth } from './client';
+import { fetchWithAuth, getAccessToken } from './client';
 import { apiErrorFromResponse, readJson } from './detail';
 import { config as env } from '@/config/env';
 import { APIError } from '@/lib/utils/errors';
@@ -32,6 +32,12 @@ export interface ConfigCategory {
   id: string;
   label: string;
   description: string;
+}
+
+/** The setting `key` decides whether another applies: it does while `key` is one of `values`. */
+export interface ConfigAppliesWhen {
+  key: string;
+  values: string[];
 }
 
 export interface ConfigEntry {
@@ -66,6 +72,22 @@ export interface ConfigEntry {
   /** Shown on the first-run configuration step. */
   setup: boolean;
   /**
+   * The accepted values, in the order to offer them, when the setting is a
+   * choice (`EMAIL_PROVIDER`); empty otherwise. An older backend omits it.
+   */
+  choices?: string[];
+  /**
+   * Whether `choices` are compared exactly. Otherwise case is ignored and the
+   * value is kept as stored, so `LOG_LEVEL=info` is the choice `INFO`.
+   */
+  case_sensitive?: boolean;
+  /**
+   * Set when the setting does something only while another one holds certain
+   * values: the SMTP settings while `EMAIL_PROVIDER` is `smtp`. The console
+   * hides it while another value is selected. An older backend omits it.
+   */
+  applies_when?: ConfigAppliesWhen | null;
+  /**
    * Usually set once, when the gateway is deployed: listed after the settings
    * changed more often. An older backend omits it, and its order stays.
    */
@@ -87,6 +109,13 @@ export interface ConfigEntry {
    * are sent. An older backend omits it, and asks for nothing.
    */
   security_relevant?: boolean;
+  /**
+   * An application document, such as `MODEL_CATALOG`: a JSON object, which
+   * the console edits as one field per value. Its value is still the whole
+   * document's JSON text. An older backend omits it, and the document is
+   * edited as text.
+   */
+  document?: boolean;
   /** When the database row was last written; `null` when there is none. */
   updated_at: string | null;
   updated_by: string | null;
@@ -283,6 +312,37 @@ export async function testAlertNotification(
     body: JSON.stringify(request),
   });
   return readJson<AlertNotificationTestResponse>(resp);
+}
+
+export interface EmailTestRequest {
+  /** Where to send the test; omitted, it goes to your own account's address. */
+  to?: string;
+}
+
+export interface EmailTestResponse {
+  sent: true;
+  /** The address the test went to. */
+  to: string;
+  /** The transport that carried it: `smtp`, `cloudflare` or an extension's name. */
+  provider: string;
+}
+
+/**
+ * Send the gateway's fixed test email through the saved email settings.
+ *
+ * A refusal's message is the backend's own sentence: the settings still
+ * needed, or why the transport did not send (a rejected password, a token
+ * without permission). None of them carries a credential.
+ */
+export async function testEmailDelivery(
+  request: EmailTestRequest = {},
+): Promise<EmailTestResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/email/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(request),
+  });
+  return readJson<EmailTestResponse>(resp);
 }
 
 interface RestartResponse {
@@ -531,12 +591,21 @@ interface BackendHealth {
 /**
  * One liveness probe. Any failure — refused, timed out, or a non-2xx such as
  * the proxy's 502 while the backend is gone — is "down"; it never throws.
+ *
+ * `/health` names the process that answered only to an administrator, so the
+ * probe carries the signed-in administrator's token. A plain `fetch`, not
+ * `fetchWithAuth`: a probe must not refresh the session or ask for a code, and
+ * an expired token only makes the answer anonymous, which still says "up".
  */
 export async function checkBackendHealth(): Promise<BackendHealth> {
   try {
+    const token = getAccessToken();
     const resp = await fetch(`${API_BASE}/health`, {
       cache: 'no-store',
-      headers: { accept: 'application/json' },
+      headers: {
+        accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       signal: AbortSignal.timeout(HEALTH_ATTEMPT_TIMEOUT_MS),
     });
     if (!resp.ok) return { up: false, instance: null };

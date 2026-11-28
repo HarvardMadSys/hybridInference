@@ -110,6 +110,45 @@ def _start_of_month() -> datetime:
     return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
+async def test_role_filter_lists_one_tier_and_counts_every_tier(admin_store):
+    store, pool = admin_store
+    await _user(store, "plain")
+    boss = await _user(store, "boss")
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE users SET role = 'admin' WHERE id = $1", boss)
+
+    total, names = await _listed(store, role="admin")
+    assert (total, names) == (1, ["boss"])
+
+    # Counts cover every account, not the filtered page, and stay present when
+    # the page itself is narrowed to one tier.
+    _total, rows, counts = await store.list_users(search=_DOMAIN, role="free")
+    assert [row["id"] for row in rows] == ["u-adml-plain"]
+    assert all(row["role"] == "free" for row in rows)
+    roles = counts["roles"]
+    assert set(roles) == {"free", "pro", "internal", "admin"}
+    assert roles["admin"] >= 1
+    assert roles["free"] >= 1
+
+
+async def test_service_account_filter_lists_them_and_counts_them(admin_store):
+    store, pool = admin_store
+    await _user(store, "person")
+    bot = await _user(store, "bot")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET role = 'pro', is_service_account = TRUE WHERE id = $1", bot
+        )
+
+    assert await _listed(store, service_account=True) == (1, ["bot"])
+    assert await _listed(store, service_account=False) == (1, ["person"])
+    # It narrows a tier too, and the count covers every account regardless.
+    assert await _listed(store, role="pro", service_account=True) == (1, ["bot"])
+    _total, _rows, counts = await store.list_users(search=_DOMAIN, role="free")
+    assert counts["service_accounts"] >= 1
+    assert set(counts["roles"]) == {"free", "pro", "internal", "admin"}
+
+
 async def test_quota_state_default_and_custom_read_the_active_key(admin_store):
     store, pool = admin_store
     await _key(pool, await _user(store, "inherits"), None)
@@ -251,3 +290,59 @@ async def test_audit_log_filters_by_action_and_target_and_pages_newest_first(adm
 
     total, rows = await store.list_audit_log(target_user_id="u-adml-b")
     assert (total, [row["action"] for row in rows]) == (1, ["itest.suspend"])
+
+
+async def test_audit_actions_lists_each_recorded_action_once_sorted(admin_store):
+    store, _pool = admin_store
+    # Only itest.* actions, which the fixture wipes: rows left in the shared
+    # database would show up in other tests' audit queries.
+    for action in ["itest.z.update", "itest.config.update", "itest.z.update", "itest.approve"]:
+        await store.log_admin_action(admin_ip="203.0.113.9", action=action)
+
+    actions = await store.list_audit_actions()
+
+    assert actions == sorted(set(actions))
+    assert {"itest.z.update", "itest.config.update", "itest.approve"} <= set(actions)
+
+
+# --- batch approval -----------------------------------------------------------
+
+
+async def test_approve_users_approves_only_the_users_still_pending(admin_store):
+    store, pool = admin_store
+    first = await _user(store, "bap-1", status="pending_approval")
+    second = await _user(store, "bap-2", status="pending_approval")
+    active = await _user(store, "bap-active")
+    rejected = await _user(store, "bap-rejected", status="rejected")
+
+    rows = await store.approve_users(
+        [first, active, "u-adml-bap-missing", second, rejected],
+        admin_id="itest-admin",
+        note="cohort",
+    )
+
+    assert sorted((row["id"], row["email"]) for row in rows) == [
+        (first, f"bap-1@{_DOMAIN}"),
+        (second, f"bap-2@{_DOMAIN}"),
+    ]
+    async with pool.acquire() as conn:
+        stored = {
+            row["id"]: row
+            for row in await conn.fetch(
+                "SELECT id, status, reviewed_by, approval_note, reviewed_at FROM users "
+                "WHERE id = ANY($1::text[])",
+                [first, second, active, rejected],
+            )
+        }
+    for user_id in (first, second):
+        assert stored[user_id]["status"] == "active"
+        assert stored[user_id]["reviewed_by"] == "itest-admin"
+        assert stored[user_id]["approval_note"] == "cohort"
+        assert stored[user_id]["reviewed_at"] is not None
+    # An account that was not pending keeps its status and gets no review.
+    assert (stored[active]["status"], stored[active]["reviewed_by"]) == ("active", None)
+    assert (stored[rejected]["status"], stored[rejected]["reviewed_by"]) == ("rejected", None)
+
+    # Nobody is pending any more, and an empty list writes nothing.
+    assert await store.approve_users([first, second], admin_id="itest-admin") == []
+    assert await store.approve_users([], admin_id="itest-admin") == []

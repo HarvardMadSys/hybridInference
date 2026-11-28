@@ -2,6 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 
+import { useMoney } from '@/lib/hooks/useMoney';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
@@ -17,6 +18,7 @@ import {
   Role,
   RouteWeight,
   RouteCapabilities,
+  type RouteEffortPreview,
   RuntimeModelCapabilities,
   clearRouteWeight,
   createProviderRouteModel,
@@ -28,6 +30,7 @@ import {
   listProviderKeys,
   listOpenRouterProviderOptions,
   listProviderRoutes,
+  previewRouteEffortPreset,
   removeProviderRoute,
   restoreProviderRoute,
   setRouteWeight,
@@ -57,6 +60,7 @@ import {
   describeCapabilities,
   emptyCapabilityDraft,
   readCapabilityDraft,
+  readEffortRows,
   sameCapabilities,
   sameCapabilityDraft,
   sameEffortMap,
@@ -65,8 +69,16 @@ import {
   type DeclaredChoice,
 } from './RouteCapabilityFields';
 import type { OffloadQueueInfo } from './OffloadRoutePanel';
-import { RoutewiseSettingsPanel } from './RoutewiseSettingsPanel';
 import { RoutewiseDecisionsPanel } from './RoutewiseDecisionsPanel';
+import {
+  OPENROUTER_PROVIDER_AUTO,
+  openRouterProviderLabel,
+  providerLabel,
+  routeOpenRouterProvider,
+  routePrimaryProvider,
+  routePrimaryUpstreamProvider,
+  routeTargetLabel,
+} from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
 
 type RouteForm = {
@@ -131,7 +143,6 @@ const emptyCreateForm: CreateRouteForm = {
   ...emptyCapabilityDraft,
 };
 
-const OPENROUTER_PROVIDER_AUTO = '';
 const OPENROUTER_PROVIDER_CUSTOM = '__custom__';
 const OPENROUTER_ROUTING_AUTO = 'auto';
 const OPENROUTER_ROUTING_SORT_PREFIX = 'sort:';
@@ -436,13 +447,6 @@ function optionSupportsRouteType(option: ProviderRouteOption, routeType: Provide
   return option.route_types ? option.route_types.includes(routeType) : true;
 }
 
-function routePrimaryProvider(route: ProviderRoute) {
-  if (route.provider === route.upstream_provider && route.key_provider === 'openrouter') {
-    return 'openrouter';
-  }
-  return route.provider;
-}
-
 // Mirrors the gateway's endpoint comparison closely enough to tell whether an
 // edit still points at the route's current endpoint.
 function canonicalEndpointUrl(value: string) {
@@ -455,13 +459,6 @@ function canonicalEndpointUrl(value: string) {
   } catch {
     return trimmed.replace(/\/+$/, '');
   }
-}
-
-function routePrimaryUpstreamProvider(route: ProviderRoute) {
-  if (route.upstream_provider !== 'openrouter' && route.key_provider === 'openrouter') {
-    return 'openrouter';
-  }
-  return route.upstream_provider;
 }
 
 // A route edit's capability change: set new values, or return to the defaults.
@@ -508,45 +505,6 @@ const ROUTE_EDIT_FIELD_LABELS: Record<string, string> = {
 
 function shownRouteValue(value: unknown): string {
   return value === null || value === undefined || value === '' ? '(default)' : String(value);
-}
-
-function routeOpenRouterProvider(route: ProviderRoute) {
-  if (route.openrouter_provider) return route.openrouter_provider;
-  if (route.upstream_provider !== 'openrouter' && route.key_provider === 'openrouter') {
-    return route.upstream_provider;
-  }
-  return OPENROUTER_PROVIDER_AUTO;
-}
-
-function providerLabel(providerOptions: ProviderRouteOption[], provider: string) {
-  return optionFor(providerOptions, provider)?.label ?? provider;
-}
-
-function openRouterProviderLabel(options: OpenRouterProviderOption[], provider: string) {
-  return options.find((option) => option.provider === provider)?.label ?? provider;
-}
-
-function routeTargetLabel(
-  route: ProviderRoute,
-  providerOptions: ProviderRouteOption[],
-  openRouterOptions: OpenRouterProviderOption[],
-) {
-  const targetProvider = routePrimaryProvider(route);
-  const targetUpstreamProvider = routePrimaryUpstreamProvider(route);
-  const targetOpenRouterProvider = routeOpenRouterProvider(route);
-  if (targetUpstreamProvider === 'openrouter') {
-    if (targetOpenRouterProvider) {
-      return `OpenRouter · ${openRouterProviderLabel(openRouterOptions, targetOpenRouterProvider)}`;
-    }
-    return 'OpenRouter';
-  }
-  if (targetProvider !== targetUpstreamProvider) {
-    return `${providerLabel(providerOptions, targetProvider)} → ${providerLabel(
-      providerOptions,
-      targetUpstreamProvider,
-    )}`;
-  }
-  return providerLabel(providerOptions, targetProvider);
 }
 
 function ensureOpenRouterProviderOption(options: OpenRouterProviderOption[], provider: string) {
@@ -701,15 +659,12 @@ function createProviderOptionsFor(
   );
 }
 
-interface ProviderRoutesTabProps {
-  showRoutewiseSettings?: boolean;
-}
-
 // Why a control that would drop an unsaved draft is unavailable for now.
 const HELD_FOR_DRAFTS = 'Save or discard the unsaved changes first';
 
-export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRoutesTabProps = {}) {
+export function ProviderRoutesTab() {
   const router = useRouter();
+  const money = useMoney();
   const toast = useAccountToast();
   const [routes, setRoutes] = useState<ProviderRoute[]>([]);
   const [routeWeights, setRouteWeights] = useState<RouteWeight[]>([]);
@@ -733,6 +688,11 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
   // Restore defaults was chosen: saving returns the route to its defaults even
   // where the values set in the console already equal them.
   const [capabilityRestoreChosen, setCapabilityRestoreChosen] = useState(false);
+  const [effortRestoreChosen, setEffortRestoreChosen] = useState(false);
+  const [effortPreview, setEffortPreview] = useState<{
+    key: string;
+    preview: RouteEffortPreview | null;
+  }>();
   const [addingRoute, setAddingRoute] = useState(false);
   const [creatingModel, setCreatingModel] = useState(false);
   const [newModelId, setNewModelId] = useState('');
@@ -885,6 +845,40 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
       : editingRoute && form.upstreamProvider === 'openrouter'
         ? form.providerModelId.trim()
         : '';
+  const editEffortTargetChanged = Boolean(
+    editingRoute &&
+    (routePrimaryUpstreamProvider(editingRoute) !== form.upstreamProvider ||
+      (form.upstreamProvider === 'openrouter' &&
+        selectedOpenRouterProvider !==
+          resolvedOpenRouterProvider(routeOpenRouterProvider(editingRoute), '')) ||
+      canonicalEndpointUrl(editingRoute.base_url) !== canonicalEndpointUrl(form.baseUrl) ||
+      (editingRoute.provider_model_id ?? '') !== form.providerModelId.trim()),
+  );
+  const previewForm = createFormOpen ? createForm : editEffortTargetChanged ? form : null;
+  const effortProvider = previewForm?.upstreamProvider ?? '';
+  const effortModel = previewForm?.providerModelId.trim() ?? '';
+  const effortUrl = previewForm?.baseUrl.trim() ?? '';
+  const effortPin =
+    effortProvider === 'openrouter'
+      ? createFormOpen
+        ? selectedCreateOpenRouterProvider
+        : selectedOpenRouterProvider
+      : null;
+  const effortRoutePath =
+    !createFormOpen && editingRoute && editEffortTargetChanged
+      ? `${editingRoute.model_id}/${editingRoute.route_id}`
+      : null;
+  const effortPreviewKey = JSON.stringify([
+    effortProvider,
+    effortModel,
+    effortUrl,
+    effortPin,
+    effortRoutePath,
+  ]);
+  const selectedEffort = effortPreview?.key === effortPreviewKey ? effortPreview.preview : null;
+  const selectedEffortPreset = selectedEffort && 'label' in selectedEffort ? selectedEffort : null;
+  const selectedLegacyEffort =
+    selectedEffort && 'reasoning_efforts_published' in selectedEffort ? selectedEffort : null;
   const strategy = selectedRoutes[0]?.strategy ?? 'fixed';
   const isRoutewise = strategy === 'routewise';
   // RouteWise does not use offload routes, and the console refuses to switch a
@@ -1085,7 +1079,8 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     model_id: creatingModel ? newModelIdValue : selectedModel,
     strategy: creatingModel ? newModelStrategy : strategy,
     required_role: creatingModel ? newModelRequiredRole : undefined,
-    pricing: creatingModel ? runtimePricing : undefined,
+    prices: creatingModel ? runtimePricing : undefined,
+    currency: money.currency,
     capabilities: runtimeCapabilities,
     payload: createRoutePayload,
   });
@@ -1126,12 +1121,33 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
   // following its defaults rather than holding a copy of them.
   const editCapabilityReading = readCapabilityDraft(editCapabilityDraft);
   const editCapabilities = editingRoute?.capabilities;
-  const editCapabilityDefaults = editingRoute?.capabilities_baseline ?? editCapabilities;
+  const liveCapabilityDefaults = editingRoute?.capabilities_baseline ?? editCapabilities;
+  const hasConfiguredEffortDefault = Boolean(
+    liveCapabilityDefaults?.reasoning_effort_map && !editingRoute?.reasoning_effort_preset_label,
+  );
+  const editCapabilityDefaults =
+    liveCapabilityDefaults && editEffortTargetChanged && !hasConfiguredEffortDefault
+      ? {
+          ...liveCapabilityDefaults,
+          reasoning_effort_map: selectedEffortPreset?.reasoning_effort_map ?? null,
+        }
+      : liveCapabilityDefaults;
+  const editEffortMap = readEffortRows(editCapabilityDraft.effortRows).map;
+  const draftFromServedCapabilities = editCapabilities
+    ? capabilityDraftFrom({
+        ...editCapabilities,
+        reasoning_effort_map:
+          editingRoute?.reasoning_effort_source === 'preset'
+            ? null
+            : editCapabilities.reasoning_effort_map,
+      })
+    : emptyCapabilityDraft;
   const editCapabilitiesOverridden = Boolean(editingRoute?.capabilities_overridden);
   const editCapabilitiesEdited =
     editCapabilities !== undefined &&
-    (!sameCapabilityDraft(editCapabilityDraft, capabilityDraftFrom(editCapabilities)) ||
-      (capabilityRestoreChosen && editCapabilitiesOverridden));
+    (!sameCapabilityDraft(editCapabilityDraft, draftFromServedCapabilities) ||
+      (capabilityRestoreChosen && editCapabilitiesOverridden) ||
+      effortRestoreChosen);
   // The defaults as Restore defaults puts them, whether or not the form accepts them.
   const editCapabilityDraftIsDefaults =
     editCapabilityDefaults !== undefined &&
@@ -1143,11 +1159,17 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
       editCapabilitiesOverridden &&
       (editCapabilityDraftIsDefaults || (draft && sameCapabilities(draft, editCapabilityDefaults)))
     ) {
-      return draft && sameCapabilities(draft, editCapabilities) && !capabilityRestoreChosen
+      return draft &&
+        sameCapabilities(draft, editCapabilities) &&
+        !capabilityRestoreChosen &&
+        !effortRestoreChosen
         ? null
         : { reset_capabilities: true };
     }
     if (!draft) return null;
+    if (effortRestoreChosen) {
+      return { capabilities: { ...draft, reasoning_effort_map: null } };
+    }
     return sameCapabilities(draft, editCapabilities)
       ? null
       : { capabilities: effortMapToSend(draft, editCapabilityDefaults, editCapabilities) };
@@ -1159,10 +1181,20 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     const changes = capabilityChanges(
       editCapabilities,
       'capabilities' in editCapabilitySave
-        ? editCapabilitySave.capabilities
+        ? {
+            ...editCapabilitySave.capabilities,
+            reasoning_effort_map:
+              editCapabilitySave.capabilities.reasoning_effort_map ??
+              editCapabilityDefaults.reasoning_effort_map,
+          }
         : editCapabilityDefaults,
     );
     // Values set in the console that equal the defaults: only their source changes.
+    if (!changes.length && effortRestoreChosen) {
+      return [
+        { label: 'Reasoning effort', before: 'Custom mapping', after: 'Use default settings' },
+      ];
+    }
     return changes.length > 0 || 'capabilities' in editCapabilitySave
       ? changes
       : [
@@ -1188,11 +1220,20 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
 
   const restoreCapabilityDefaults = () => {
     if (!editCapabilityDefaults) return;
-    setEditCapabilityDraft(capabilityDraftFrom(editCapabilityDefaults));
+    setEditCapabilityDraft(
+      capabilityDraftFrom({
+        ...editCapabilityDefaults,
+        reasoning_effort_map: editingRoute?.reasoning_effort_preset_label
+          ? null
+          : editCapabilityDefaults.reasoning_effort_map,
+      }),
+    );
+    setEffortRestoreChosen(false);
     setCapabilityRestoreChosen(true);
   };
 
   useEffect(() => {
+    setEffortRestoreChosen(false);
     if (!editingRoute) {
       setForm({
         upstreamProvider: '',
@@ -1213,7 +1254,13 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     }
     setEditCapabilityDraft(
       editingRoute.capabilities
-        ? capabilityDraftFrom(editingRoute.capabilities)
+        ? capabilityDraftFrom({
+            ...editingRoute.capabilities,
+            reasoning_effort_map:
+              editingRoute.reasoning_effort_source === 'preset'
+                ? null
+                : editingRoute.capabilities.reasoning_effort_map,
+          })
         : emptyCapabilityDraft,
     );
     setCapabilityRestoreChosen(false);
@@ -1387,6 +1434,30 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     if (!createFormOpen || !createKeyProvider) return;
     void loadCreateKeys(createKeyProvider);
   }, [createFormOpen, createKeyProvider, loadCreateKeys]);
+
+  useEffect(() => {
+    if (!effortProvider || !effortModel || !effortUrl) return undefined;
+    let cancelled = false;
+    const timeout = window.setTimeout(() => {
+      void previewRouteEffortPreset(
+        effortProvider,
+        effortModel,
+        effortUrl,
+        effortPin,
+        effortRoutePath,
+      )
+        .then((preview) => {
+          if (!cancelled) setEffortPreview({ key: effortPreviewKey, preview });
+        })
+        .catch(() => {
+          // The gateway still applies its own default at save time.
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [effortPreviewKey, effortProvider, effortModel, effortUrl, effortPin, effortRoutePath]);
 
   useEffect(() => {
     setDiscoveredOpenRouterProviderOptions([]);
@@ -1715,7 +1786,9 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
           model_id: newModelIdValue,
           strategy: newModelStrategy,
           required_role: newModelRequiredRole,
-          pricing: runtimePricing,
+          // Native prices in the runtime's accounting currency.
+          prices: runtimePricing,
+          currency: money.currency,
           capabilities,
         }
       : null;
@@ -1754,7 +1827,8 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
           model_id: newModelIdValue,
           strategy: newModelStrategy,
           required_role: newModelRequiredRole,
-          pricing: runtimePricing,
+          prices: runtimePricing,
+          currency: money.currency,
           capabilities: runtimeCapabilities,
         });
       } else {
@@ -1841,19 +1915,15 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
   const weightsChanged = weightChanges.length > 0;
   const strategyChanged = draftStrategy !== null && draftStrategy !== strategy;
   const inlineChanged = weightsChanged || strategyChanged || limitsChanged;
-  // The offload and RouteWise panels keep drafts for the selected model too, and
-  // drop them when it changes; they report whether a draft is unsaved, a
+  // The offload panel keeps drafts for the selected model too, and drops
+  // them when it changes; it reports whether a draft is unsaved, a
   // confirmation open or a write running.
-  const [panelEditing, setPanelEditing] = useState({ offload: false, routewise: false });
+  const [panelEditing, setPanelEditing] = useState({ offload: false });
   const onOffloadEditingChange = useCallback(
     (active: boolean) => setPanelEditing((prev) => ({ ...prev, offload: active })),
     [],
   );
-  const onRoutewiseEditingChange = useCallback(
-    (active: boolean) => setPanelEditing((prev) => ({ ...prev, routewise: active })),
-    [],
-  );
-  const panelOpen = panelEditing.offload || panelEditing.routewise;
+  const panelOpen = panelEditing.offload;
   // Switching model, directly or by creating one, would drop any unsaved draft.
   // The route and create dialogs are modal, but their drafts belong
   // to this model too, as do an open confirmation and a write still running.
@@ -1865,9 +1935,8 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     createFormOpen ||
     confirmation.open ||
     confirmation.busy;
-  // So would switching the routing policy: it unmounts the panel of the current
-  // policy (Queue offload for fixed, RouteWise parameters for routewise) and
-  // swaps the table's weights for limits or back.
+  // So would switching the routing policy: it unmounts the offload panel of
+  // the current policy and swaps the table's weights for limits or back.
   const policyHeld = weightsChanged || limitsChanged || panelOpen;
 
   // Reset config and Delete discard what the route had, so they ask first. Each
@@ -1915,6 +1984,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
     }
     const runtime = route.source === 'runtime';
     const lastRoute = selectedRoutes.filter((item) => !item.removed).length === 1;
+    const removesModel = !runtime && lastRoute;
     confirmation.request({
       title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
       body: (
@@ -1923,7 +1993,9 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
             ? lastRoute
               ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
               : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
-            : 'It stops serving now and stays deleted after restarts; models.yaml is not changed. You can bring it back with Restore, together with its edits and weight. Reset config is different: it only discards edits.'}
+            : lastRoute
+              ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
+              : 'It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its edits and weight. Reset config is different: it only discards edits.'}
         </p>
       ),
       confirmLabel: 'Delete',
@@ -1942,7 +2014,11 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
           dropWeightDraft(weightKeyFor(route));
           dropConcurrencyDraft(key);
           toast.success(
-            runtime ? 'Provider route deleted' : 'Config route deleted; Restore brings it back',
+            runtime
+              ? 'Provider route deleted'
+              : removesModel
+                ? 'Model removed from the configuration'
+                : 'Config route deleted; Restore brings it back',
           );
           refreshAfterRouteChange();
         } catch (err) {
@@ -2195,7 +2271,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
             searchable
             searchPlaceholder="Search models…"
             emptyText="No models match"
-            // Unsaved weight, policy, limit, capability, offload or RouteWise drafts
+            // Unsaved weight, policy, limit, capability or offload drafts
             // belong to this model; save or discard them before switching.
             disabled={modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
@@ -2288,21 +2364,6 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
           }
           onChange={onOffloadChange}
           onEditingChange={onOffloadEditingChange}
-        />
-      )}
-
-      {showRoutewiseSettings && isRoutewise && (
-        <RoutewiseSettingsPanel
-          modelId={selectedModel}
-          endpoints={selectedRoutes.map((route) => ({
-            endpointId: route.endpoint_id,
-            label: `${route.route_type} · ${routeTargetLabel(
-              route,
-              providerSelectBaseOptions,
-              openRouterSelectOptions,
-            )}`,
-          }))}
-          onEditingChange={onRoutewiseEditingChange}
         />
       )}
 
@@ -2860,7 +2921,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
                       className="text-[12px] font-medium text-gray-500"
                       htmlFor="new-model-pricing-prompt"
                     >
-                      Prompt $/M
+                      Prompt {money.symbol}/M
                     </label>
                     <input
                       id="new-model-pricing-prompt"
@@ -2885,7 +2946,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
                       className="text-[12px] font-medium text-gray-500"
                       htmlFor="new-model-pricing-completion"
                     >
-                      Completion $/M
+                      Completion {money.symbol}/M
                     </label>
                     <input
                       id="new-model-pricing-completion"
@@ -2910,7 +2971,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
                       className="text-[12px] font-medium text-gray-500"
                       htmlFor="new-model-pricing-cache-read"
                     >
-                      Cache read $/M
+                      Cache read {money.symbol}/M
                     </label>
                     <input
                       id="new-model-pricing-cache-read"
@@ -2934,7 +2995,7 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
                       className="text-[12px] font-medium text-gray-500"
                       htmlFor="new-model-pricing-cache-write"
                     >
-                      Cache write $/M
+                      Cache write {money.symbol}/M
                     </label>
                     <input
                       id="new-model-pricing-cache-write"
@@ -2971,6 +3032,18 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
                       : "This route's own values, started from the model's first route. Providers can serve the same model with a smaller window or without images or tools; set what this one serves."
                   }
                   disabled={confirmation.busy}
+                  effort={{
+                    mappable: true,
+                    defaultMap: selectedEffortPreset?.reasoning_effort_map,
+                    presetLabel: selectedEffortPreset?.label,
+                    onRestore:
+                      createForm.effortRows.length > 0
+                        ? () => {
+                            setCreateForm((current) => ({ ...current, effortRows: [] }));
+                            setVerifiedCreateSignature(null);
+                          }
+                        : undefined,
+                  }}
                 />
               </div>
 
@@ -3549,15 +3622,42 @@ export function ProviderRoutesTab({ showRoutewiseSettings = false }: ProviderRou
                     idPrefix="route-edit"
                     draft={editCapabilityDraft}
                     reading={editCapabilityShownReading}
-                    onChange={(change) =>
-                      setEditCapabilityDraft((current) => ({ ...current, ...change }))
-                    }
+                    onChange={(change) => {
+                      if (change.effortRows) setEffortRestoreChosen(false);
+                      setEditCapabilityDraft((current) => ({ ...current, ...change }));
+                    }}
                     help="The gateway applies these to requests through this route. They do not change what the upstream model can do."
                     disabled={confirmation.busy}
                     effort={{
-                      mappable: editingRoute.reasoning_effort_mappable ?? true,
-                      published: editingRoute.reasoning_efforts_published ?? null,
-                      defaultMap: editCapabilityDefaults?.reasoning_effort_map ?? null,
+                      mappable:
+                        Boolean(selectedEffortPreset) ||
+                        (editingRoute.reasoning_effort_mappable ?? true),
+                      published: editEffortTargetChanged
+                        ? (selectedLegacyEffort?.reasoning_efforts_published ?? null)
+                        : (editingRoute.reasoning_efforts_published ?? null),
+                      defaultMap: editCapabilityDefaults.reasoning_effort_map,
+                      presetLabel:
+                        editEffortTargetChanged && !hasConfiguredEffortDefault
+                          ? selectedEffortPreset?.label
+                          : editingRoute.reasoning_effort_preset_label,
+                      source:
+                        !editEffortMap && selectedLegacyEffort
+                          ? 'configured'
+                          : sameEffortMap(editEffortMap, editCapabilities?.reasoning_effort_map)
+                            ? editingRoute.reasoning_effort_source
+                            : undefined,
+                      onRestore:
+                        !effortRestoreChosen &&
+                        (editingRoute.reasoning_effort_source === 'override' ||
+                          (editCapabilityDraft.effortRows.length > 0 &&
+                            !sameEffortMap(editEffortMap, editCapabilities.reasoning_effort_map)))
+                          ? () => {
+                              setEditCapabilityDraft((current) => ({ ...current, effortRows: [] }));
+                              setEffortRestoreChosen(
+                                editingRoute.reasoning_effort_source === 'override',
+                              );
+                            }
+                          : undefined,
                     }}
                   />
                   {!editCapabilitiesEdited && editCapabilityReading.payload === null && (

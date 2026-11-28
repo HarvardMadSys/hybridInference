@@ -5,9 +5,10 @@ from __future__ import annotations
 import threading
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal, get_args, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
@@ -15,8 +16,11 @@ from httpx import ASGITransport, AsyncClient
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.audit import AuditActor, AuditTarget
+from serving.config.settings import VALID_ROLES
+from serving.schemas_admin import RoleCounts
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
+from serving.servers.routers.admin.users import list_users
 from serving.utils import password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
 
@@ -33,6 +37,7 @@ def mock_stores():
     op_store.list_user_activity_providers = AsyncMock(return_value=[])
     op_store.get_user_by_id = AsyncMock()
     op_store.approve_user = AsyncMock()
+    op_store.approve_users = AsyncMock(return_value=[])
     op_store.reject_user = AsyncMock()
     op_store.delete_user = AsyncMock()
     op_store.resume_user = AsyncMock()
@@ -40,6 +45,7 @@ def mock_stores():
     op_store.release_hard_delete_user_claim = AsyncMock()
     op_store.hard_delete_user = AsyncMock(return_value={})
     op_store.list_audit_log = AsyncMock(return_value=(0, []))
+    op_store.list_audit_actions = AsyncMock(return_value=[])
     op_store.log_admin_action = AsyncMock()
     op_store.update_user_fields = AsyncMock()
     op_store.set_user_preference = AsyncMock(return_value=True)
@@ -47,6 +53,10 @@ def mock_stores():
     op_store.revoke_user_sessions = AsyncMock(return_value=0)
     op_store.suspend_user = AsyncMock()
     op_store.get_active_key_by_account = AsyncMock(return_value=None)
+    op_store.list_user_identities = AsyncMock(return_value=[])
+    op_store.get_two_factor = AsyncMock(return_value=None)
+    op_store.get_tags_for_users = AsyncMock(return_value={})
+    op_store.get_user_tag_memberships = AsyncMock(return_value=[])
 
     log_store = MagicMock()
     log_store.get_batch_usage = AsyncMock(return_value={})
@@ -232,6 +242,81 @@ async def test_list_users_search_combined_with_status(admin_client):
 
 
 @pytest.mark.asyncio
+async def test_list_users_filters_by_role(admin_client):
+    """GET /admin/users?role=admin lists that tier and still counts every tier."""
+    client, op_store, _log_store, _log = admin_client
+
+    sc = {
+        "all": 4,
+        "pending_approval": 0,
+        "active": 4,
+        "suspended": 0,
+        "rejected": 0,
+        "deleted": 0,
+        "roles": {"free": 1, "pro": 2, "internal": 0, "admin": 1},
+    }
+    op_store.list_users.return_value = (1, [_user_row(role="admin")], sc)
+
+    response = await client.get("/admin/users?role=admin", headers=AUTH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert body["users"][0]["role"] == "admin"
+    assert body["role_counts"] == {"free": 1, "pro": 2, "internal": 0, "admin": 1}
+    assert op_store.list_users.await_args.kwargs["role"] == "admin"
+
+
+@pytest.mark.asyncio
+async def test_list_users_filters_service_accounts(admin_client):
+    """GET /admin/users?service_account=true lists them and counts them unfiltered."""
+    client, op_store, _log_store, _log = admin_client
+
+    sc = {
+        "all": 4,
+        "pending_approval": 0,
+        "active": 4,
+        "suspended": 0,
+        "rejected": 0,
+        "deleted": 0,
+        "roles": {"free": 1, "pro": 2, "internal": 0, "admin": 1},
+        "service_accounts": 2,
+    }
+    row = {**_user_row(role="pro"), "is_service_account": True}
+    op_store.list_users.return_value = (2, [row], sc)
+
+    response = await client.get("/admin/users?service_account=true", headers=AUTH)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["service_account_count"] == 2
+    assert body["users"][0]["is_service_account"] is True
+    assert op_store.list_users.await_args.kwargs["service_account"] is True
+    assert op_store.list_users.await_args.kwargs["role"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_users_rejects_an_unknown_role(admin_client):
+    client, op_store, _log_store, _log = admin_client
+
+    response = await client.get("/admin/users?role=banana", headers=AUTH)
+
+    assert response.status_code == 422
+    op_store.list_users.assert_not_awaited()
+
+
+def test_account_tier_lists_match_valid_roles():
+    """RoleCounts and the list filter accept exactly the roles the gateway knows."""
+    assert set(RoleCounts.model_fields) == set(VALID_ROLES)
+
+    accepted: set[str] = set()
+    for option in get_args(get_type_hints(list_users)["role"]):
+        if get_origin(option) is Literal:
+            accepted.update(get_args(option))
+    assert accepted == set(VALID_ROLES)
+
+
+@pytest.mark.asyncio
 async def test_list_users_deleted_count(admin_client):
     """status_counts includes 'deleted' field."""
     client, op_store, _log_store, _log = admin_client
@@ -245,6 +330,62 @@ async def test_list_users_deleted_count(admin_client):
     counts = response.json()["status_counts"]
     assert counts["deleted"] == 1
     assert counts["active"] == 1
+
+
+@pytest.fixture
+def cny_ledger(monkeypatch):
+    from serving import accounting
+
+    policy = accounting.AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic")
+    monkeypatch.setattr(accounting, "_policy", policy)
+    return policy
+
+
+@pytest.mark.asyncio
+async def test_list_users_opens_without_a_threshold_under_a_stale_currency(
+    admin_client, cny_ledger
+):
+    """A console loaded before the ledger moved to CNY still opens the list.
+
+    It names the currency it was loaded under (USD) on every request. With no
+    spend threshold nothing in the request depends on it, so the list is not
+    refused.
+    """
+    client, op_store, _log_store, _log = admin_client
+    op_store.list_users.return_value = (1, [_user_row()], {"all": 1, "active": 1})
+
+    response = await client.get("/admin/users?currency=USD&status=active", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    kwargs = op_store.list_users.await_args.kwargs
+    assert kwargs["min_cost_today"] is None
+    assert kwargs["min_cost_month"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threshold", ["min_cost_today", "min_cost_month"])
+async def test_list_users_refuses_a_threshold_read_under_another_currency(
+    admin_client, cny_ledger, threshold
+):
+    client, op_store, _log_store, _log = admin_client
+
+    response = await client.get(f"/admin/users?currency=USD&{threshold}=5", headers=AUTH)
+
+    assert response.status_code == 409
+    op_store.list_users.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_list_users_reads_a_threshold_in_the_ledger_currency(admin_client, cny_ledger):
+    client, op_store, _log_store, _log = admin_client
+
+    response = await client.get("/admin/users?currency=CNY&min_cost_today=67.18", headers=AUTH)
+
+    assert response.status_code == 200
+    kwargs = op_store.list_users.await_args.kwargs
+    assert kwargs["min_cost_today"] == Decimal("10")
+    assert kwargs["min_cost_month"] is None
 
 
 # ========================================================================
@@ -342,6 +483,29 @@ async def test_list_audit_log_filter_by_action(admin_client):
     op_store.list_audit_log.assert_awaited_once()
     call_kwargs = op_store.list_audit_log.await_args.kwargs
     assert call_kwargs["action"] == "approve_user"
+
+
+@pytest.mark.asyncio
+async def test_list_audit_actions_returns_recorded_actions(admin_client):
+    """GET /admin/audit-log/actions lists every recorded action, e.g. config.update."""
+    client, op_store, _log_store, _log = admin_client
+    op_store.list_audit_actions.return_value = ["approve_user", "config.update"]
+
+    response = await client.get("/admin/audit-log/actions", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json() == {"actions": ["approve_user", "config.update"]}
+    op_store.list_audit_actions.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_list_audit_actions_requires_admin(admin_client):
+    client, op_store, _log_store, _log = admin_client
+
+    response = await client.get("/admin/audit-log/actions")
+
+    assert response.status_code in (401, 403)
+    op_store.list_audit_actions.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -835,6 +999,23 @@ async def test_get_user_detail_returns_admin_note(admin_client):
 
     assert response.status_code == 200
     assert response.json()["admin_note"] == "watch this user"
+    assert response.json()["two_factor_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_get_user_detail_says_whether_the_account_has_an_authenticator(admin_client):
+    """A confirmed authenticator shows; a secret that was only shown does not."""
+    client, op_store, log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    log_store.get_user_detail_usage = AsyncMock(return_value={})
+
+    op_store.get_two_factor.return_value = {"confirmed_at": None}
+    pending = await client.get("/admin/users/u1/detail", headers=AUTH)
+    op_store.get_two_factor.return_value = {"confirmed_at": datetime.now(UTC)}
+    confirmed = await client.get("/admin/users/u1/detail", headers=AUTH)
+
+    assert pending.json()["two_factor_enabled"] is False
+    assert confirmed.json()["two_factor_enabled"] is True
 
 
 @pytest.mark.asyncio
@@ -2474,6 +2655,150 @@ async def test_a_user_automation_score_is_returned_with_its_signals(admin_client
     assert resp.json()["signals"]["ua"]["available"] is False
 
 
+def _duplicate_scan(**overrides: Any) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "days": 14,
+        "since": datetime(2026, 11, 6, 12, tzinfo=UTC),
+        "accounts_scanned": 40,
+        "shared_addresses": 2,
+        "shared_browsers": 0,
+        "total_groups": 1,
+        "groups": [
+            {
+                "score": 6,
+                "user_ids": ["u1", "u2"],
+                "signals": ["signup_burst", "signup_ip"],
+                "members": [
+                    {
+                        "user_id": "u1",
+                        "email": "a@example.org",
+                        "role": "free",
+                        "status": "active",
+                        "created_at": datetime(2026, 11, 20, 10, tzinfo=UTC),
+                        "requests": 12,
+                    },
+                    {"user_id": "u2", "email": "b@example.org", "status": "pending_approval"},
+                ],
+                "links": [
+                    {
+                        "user_ids": ["u1", "u2"],
+                        "weight": 6,
+                        "evidence": [
+                            {
+                                "kind": "signup_burst",
+                                "weight": 3,
+                                "addresses": ["198.51.100.7"],
+                                "detail": "Registered 4 minutes apart from 198.51.100.7",
+                            },
+                            {
+                                "kind": "signup_ip",
+                                "weight": 3,
+                                "addresses": ["198.51.100.7"],
+                                "detail": "Both registered from 198.51.100.7",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+        "oversized": [{"user_ids": [f"x{i}" for i in range(12)]}],
+    }
+    report.update(overrides)
+    return report
+
+
+@pytest.mark.asyncio
+async def test_duplicate_account_scan_returns_the_groups_with_their_evidence(admin_client):
+    client, _op_store, log_store, _log = admin_client
+    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan())
+
+    resp = await client.get("/admin/users/duplicate-accounts", headers=AUTH)
+
+    assert resp.status_code == 200
+    log_store.scan_duplicate_accounts.assert_awaited_once_with(days=14, min_score=5, limit=100)
+    body = resp.json()
+    assert body["accounts_scanned"] == 40
+    assert body["shared_addresses"] == 2
+    [group] = body["groups"]
+    assert group["user_ids"] == ["u1", "u2"]
+    assert group["members"][1] == {
+        "user_id": "u2",
+        "email": "b@example.org",
+        "login_name": None,
+        "phone": None,
+        "user_name": None,
+        "role": "free",
+        "status": "pending_approval",
+        "created_at": None,
+        "requests": 0,
+    }
+    assert group["links"][0]["evidence"][0]["addresses"] == ["198.51.100.7"]
+    assert len(body["oversized"][0]["user_ids"]) == 12
+
+
+@pytest.mark.asyncio
+async def test_duplicate_account_scan_passes_its_bounds_to_the_store(admin_client):
+    client, _op_store, log_store, _log = admin_client
+    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan(days=90))
+
+    resp = await client.get(
+        "/admin/users/duplicate-accounts?days=90&min_score=12&limit=500", headers=AUTH
+    )
+
+    assert resp.status_code == 200
+    log_store.scan_duplicate_accounts.assert_awaited_once_with(days=90, min_score=12, limit=500)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "detail"),
+    [
+        ("days=0", "days must be between 1 and 90"),
+        ("days=91", "days must be between 1 and 90"),
+        ("min_score=0", "min_score must be between 1 and 100"),
+        ("min_score=101", "min_score must be between 1 and 100"),
+        ("limit=0", "limit must be between 1 and 500"),
+        ("limit=501", "limit must be between 1 and 500"),
+    ],
+)
+async def test_duplicate_account_scan_refuses_out_of_range_bounds(admin_client, query, detail):
+    client, _op_store, log_store, _log = admin_client
+    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan())
+
+    resp = await client.get(f"/admin/users/duplicate-accounts?{query}", headers=AUTH)
+
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == detail
+    log_store.scan_duplicate_accounts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), asyncpg.QueryCanceledError("canceled")])
+async def test_a_duplicate_account_scan_that_runs_out_of_time_says_so(admin_client, error):
+    client, _op_store, log_store, _log = admin_client
+    log_store.scan_duplicate_accounts = AsyncMock(side_effect=error)
+
+    resp = await client.get("/admin/users/duplicate-accounts?days=90", headers=AUTH)
+
+    assert resp.status_code == 504
+    assert resp.json()["detail"] == "The scan did not finish in time. Try a shorter window."
+
+
+@pytest.mark.asyncio
+async def test_duplicate_account_scan_is_admin_only(admin_client):
+    client, _op_store, log_store, _log = admin_client
+    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan())
+
+    anonymous = await client.get("/admin/users/duplicate-accounts")
+    wrong = await client.get(
+        "/admin/users/duplicate-accounts", headers={"Authorization": "Bearer not-the-admin"}
+    )
+
+    assert anonymous.status_code == 401
+    assert wrong.status_code in (401, 403)
+    log_store.scan_duplicate_accounts.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_bulk_turn_averages_are_returned_per_user(admin_client):
     client, _op_store, log_store, _log = admin_client
@@ -2741,3 +3066,177 @@ async def test_no_notice_is_queued_without_a_mail_provider(
 
     assert resp.status_code == 200, resp.text
     assert attempts == []
+
+
+# ========================================================================
+# Batch approval
+# ========================================================================
+
+
+def _approved_row(uid: str, *, phone_only: bool = False) -> dict[str, Any]:
+    """A row ``approve_users`` returns for an account it approved."""
+    return {
+        "id": uid,
+        "email": None if phone_only else f"{uid}@example.com",
+        "phone": "+15550100" if phone_only else None,
+        "login_name": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_approves_the_pending_and_reports_the_rest(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    # The store answers in its own order; the response keeps the request's.
+    op_store.approve_users.return_value = [_approved_row("u2"), _approved_row("u1")]
+    current = {"u3": _user_row(uid="u3", status="active"), "u4": None}
+    op_store.get_user_by_id.side_effect = lambda uid: current[uid]
+
+    resp = await client.post(
+        "/admin/users/batch-approve",
+        json={"user_ids": ["u1", "u3", "u2", "u4"]},
+        headers=AUTH,
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["approved"] == [
+        {"user_id": "u1", "email": "u1@example.com", "phone": None},
+        {"user_id": "u2", "email": "u2@example.com", "phone": None},
+    ]
+    assert body["skipped"] == [
+        {"user_id": "u3", "reason": "not_pending", "status": "active"},
+        {"user_id": "u4", "reason": "not_found", "status": None},
+    ]
+    assert body["message"] == "Approved 2 users. 2 not approved: no longer pending or not found."
+    call = op_store.approve_users.await_args
+    assert call.args == (["u1", "u3", "u2", "u4"],)
+    assert call.kwargs["admin_id"]
+    assert call.kwargs["note"] is None
+    # Each approval is audited as a single one is, under its own user.
+    audits = [c.kwargs for c in log_action.await_args_list]
+    assert [a["action"] for a in audits] == ["approve_user", "approve_user"]
+    assert [a["target"] for a in audits] == [AuditTarget.user("u1"), AuditTarget.user("u2")]
+    assert audits[0]["details"] == {"email": "u1@example.com", "note": None, "batch_size": 2}
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_counts_a_repeated_id_once(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    op_store.approve_users.return_value = [_approved_row("u1")]
+
+    resp = await client.post(
+        "/admin/users/batch-approve", json={"user_ids": ["u1", " u1 ", "u1"]}, headers=AUTH
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert op_store.approve_users.await_args.args == (["u1"],)
+    assert [u["user_id"] for u in resp.json()["approved"]] == ["u1"]
+    assert resp.json()["message"] == "Approved 1 user."
+    log_action.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_records_the_note(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    op_store.approve_users.return_value = [_approved_row("u1")]
+
+    resp = await client.post(
+        "/admin/users/batch-approve",
+        json={"user_ids": ["u1"], "note": "Spring cohort"},
+        headers=AUTH,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert op_store.approve_users.await_args.kwargs["note"] == "Spring cohort"
+    assert log_action.await_args.kwargs["details"]["note"] == "Spring cohort"
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_with_nobody_still_pending_changes_nothing(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    op_store.approve_users.return_value = []
+    op_store.get_user_by_id.return_value = _user_row(uid="u1", status="rejected")
+
+    resp = await client.post("/admin/users/batch-approve", json={"user_ids": ["u1"]}, headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["approved"] == []
+    assert resp.json()["skipped"] == [
+        {"user_id": "u1", "reason": "not_pending", "status": "rejected"}
+    ]
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_takes_a_full_page_of_users(admin_client):
+    """The Users tab's largest page (500 rows) fits in one request."""
+    client, op_store, _log_store, _log = admin_client
+    ids = [f"u{i}" for i in range(500)]
+    op_store.approve_users.return_value = [_approved_row(uid) for uid in ids]
+
+    resp = await client.post("/admin/users/batch-approve", json={"user_ids": ids}, headers=AUTH)
+
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["approved"]) == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_ids",
+    [[], [""], ["u1", "  "], [f"u{i}" for i in range(501)]],
+    ids=["empty", "blank", "blank-among-others", "over-the-limit"],
+)
+async def test_batch_approve_refuses_a_bad_list_and_writes_nothing(admin_client, user_ids):
+    client, op_store, _log_store, log_action = admin_client
+
+    resp = await client.post(
+        "/admin/users/batch-approve", json={"user_ids": user_ids}, headers=AUTH
+    )
+
+    assert resp.status_code == 422
+    op_store.approve_users.assert_not_awaited()
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_requires_admin(admin_client):
+    client, op_store, _log_store, _log = admin_client
+
+    resp = await client.post("/admin/users/batch-approve", json={"user_ids": ["u1"]})
+
+    assert resp.status_code in (401, 403)
+    op_store.approve_users.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["email-on", "email-off"])
+async def test_batch_approve_emails_each_approved_user_off_the_event_loop(
+    admin_client, monkeypatch, enabled
+):
+    client, op_store, _log_store, _log = admin_client
+    op_store.approve_users.return_value = [
+        _approved_row("u1"),
+        _approved_row("u2", phone_only=True),  # nowhere to send it
+        _approved_row("u3"),
+    ]
+    loop_thread = threading.get_ident()
+    sent: list[tuple[str, int]] = []
+
+    def send(to: str) -> bool:
+        sent.append((to, threading.get_ident()))
+        return True
+
+    monkeypatch.setattr("serving.utils.email.is_email_enabled", lambda: enabled)
+    monkeypatch.setattr("serving.utils.email.send_approval_email", send)
+
+    resp = await client.post(
+        "/admin/users/batch-approve", json={"user_ids": ["u1", "u2", "u3"]}, headers=AUTH
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["approved"][1] == {"user_id": "u2", "email": None, "phone": "+15550100"}
+    if enabled:
+        assert [to for to, _thread in sent] == ["u1@example.com", "u3@example.com"]
+        assert all(thread != loop_thread for _to, thread in sent)
+    else:
+        assert sent == []

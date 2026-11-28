@@ -22,20 +22,25 @@ model that actually served it -- so the row reports ``provider="auto"``,
 withholds the routing detail, and replaces the error text with the status's
 generic message. Every other row keeps the logged provider, the routing
 metadata and the sanitized error.
+
+:func:`query_recent_requests` owns the read-only transaction and its settings,
+so every caller gets the bounded read without reaching into a private name.
 """
 
 from __future__ import annotations
 
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
+from serving.accounting_api import primary_amounts
 from serving.exceptions import generic_message_for_status, user_safe_error_for_log
 from serving.schemas_auth import RecentRequestItem
 from serving.storage.utils import coerce_json_object, escape_ilike_substring_term
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import AsyncIterator, Iterable
 
 __all__ = [
     "RECENT_REQUESTS_COUNT_CACHE_MAX_ENTRIES",
@@ -186,29 +191,23 @@ async def get_cached_user_request_count(
     return counted
 
 
-async def query_recent_requests(
-    conn: Any,
-    *,
-    user_id: str,
-    model_id: str | None,
-    limit: int,
-    offset: int,
-    api_key_id: int | None = None,
-) -> tuple[list[Any], int, bool]:
-    """Return one page of the user's logged requests, the total, and whether it is capped.
+@asynccontextmanager
+async def _recent_requests_read(conn: Any) -> AsyncIterator[None]:
+    """Own the read-only transaction, statement timeout and planner settings.
 
-    The COUNT is cached; the page itself is always a fresh read. Both use the
-    same filters, so a page and its total always describe the same result set.
-    Both read at most the window: run on *conn* inside the read-only
-    transaction that set :data:`_RECENT_REQUESTS_READ_SETTINGS`.
+    Every read through :func:`query_recent_requests` gets them; a caller never
+    has to remember to apply a private constant itself.
     """
-    where_sql, params = build_user_recent_requests_filters(user_id, model_id, api_key_id)
-    limit_idx = len(params) + 1
-    offset_idx = len(params) + 2
-    page_params = [*params, limit, offset]
+    async with conn.transaction(readonly=True):
+        await conn.execute(_RECENT_REQUESTS_READ_SETTINGS)
+        yield
 
-    total, total_capped = await get_cached_user_request_count(conn, user_id, model_id, api_key_id)
-    rows = await conn.fetch(
+
+async def _fetch_recent_page(
+    conn: Any, where_sql: str, page_params: list[Any], limit_idx: int, offset_idx: int
+) -> list[Any]:
+    """Read one page from the window, with the same SQL and binds as ``dev``."""
+    return await conn.fetch(
         f"""
         SELECT
             request_id, {_SHOWN_MODEL_SQL} AS model_id, provider, timestamp,
@@ -227,6 +226,34 @@ async def query_recent_requests(
         """,
         *page_params,
     )
+
+
+async def query_recent_requests(
+    conn: Any,
+    *,
+    user_id: str,
+    model_id: str | None,
+    limit: int,
+    offset: int,
+    api_key_id: int | None = None,
+) -> tuple[list[Any], int, bool]:
+    """Return one page of the user's logged requests, the total, and whether it is capped.
+
+    The COUNT is cached; the page itself is always a fresh read. Both use the
+    same filters, so a page and its total always describe the same result set.
+    Both read at most the window, in the read-only transaction and under the
+    settings owned by :func:`_recent_requests_read`.
+    """
+    where_sql, params = build_user_recent_requests_filters(user_id, model_id, api_key_id)
+    limit_idx = len(params) + 1
+    offset_idx = len(params) + 2
+    page_params = [*params, limit, offset]
+
+    async with _recent_requests_read(conn):
+        total, total_capped = await get_cached_user_request_count(
+            conn, user_id, model_id, api_key_id
+        )
+        rows = await _fetch_recent_page(conn, where_sql, page_params, limit_idx, offset_idx)
     return rows, total, total_capped
 
 
@@ -266,6 +293,7 @@ def present_recent_requests(
             routewise=None if row["is_auto"] else coerce_json_object(row["routewise"]),
             request_type=row["request_type"],
             key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,
+            **primary_amounts(row),
         )
         for row in rows
     ]

@@ -95,7 +95,13 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
     store.set_user_avatar = AsyncMock()
     store.create_session = AsyncMock()
     store.rotate_session = AsyncMock()
+    # No account here has an authenticator app, so each confirms by password.
+    store.get_session_two_factor = AsyncMock(return_value=None)
+    store.get_two_factor = AsyncMock(return_value=None)
     store.get_active_key_by_account = AsyncMock(return_value=None)
+    store.list_user_identities = AsyncMock(return_value=[])
+    store.get_tags_for_users = AsyncMock(return_value={})
+    store.get_user_tag_memberships = AsyncMock(return_value=[])
     store.approve_user = AsyncMock()
     store.revoke_key = AsyncMock()
     store.log_admin_action = AsyncMock()
@@ -360,7 +366,7 @@ class TestAdminEndpoints:
 
     async def test_broadcast_test_send_without_an_email(self, client, db_logger, monkeypatch):
         sent = MagicMock()
-        monkeypatch.setattr("serving.servers.routers.admin.broadcast.send_email", sent)
+        monkeypatch.setattr("serving.servers.routers.admin.broadcast.deliver_email", sent)
 
         resp = await client.post(
             "/admin/broadcast-email/test",

@@ -11,9 +11,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
 
 from routing.endpoint_health import http_status_of
 from routing.endpoints import endpoint_id_for_adapter
@@ -64,8 +62,14 @@ from serving.servers.routers.routing_info import (
     build_initial_routing_info,
     merge_adapter_routing,
 )
+from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
-from serving.servers.surface_http import client_origin, timeout_probe
+from serving.servers.surface_http import (
+    ClientDisconnectedError,
+    await_while_connected,
+    client_origin,
+    timeout_probe,
+)
 from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.structured_output import conform_reply, requested_format
@@ -198,14 +202,12 @@ _FORCE_STREAMING_KEEPALIVE_S = 15
 
 
 async def _close_stream_quietly(stream: Any) -> None:
-    aclose = getattr(stream, "aclose", None)
-    if not callable(aclose):
+    # Shielded and bounded, like the response's own close around it: a shield
+    # with no deadline here would keep that deadline from ever reaching a hung
+    # upstream close (serving.servers.streaming_response.close_body).
+    if not callable(getattr(stream, "aclose", None)):
         return
-    try:
-        with anyio.CancelScope(shield=True):
-            await aclose()
-    except (Exception, asyncio.CancelledError):
-        pass
+    await close_body(stream, quiet=True)
 
 
 def _pre_commit_error(chunk: str | None) -> tuple[int, str | None] | None:
@@ -254,6 +256,8 @@ async def _streaming_response_with_keepalive(
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls = ToolCallAccumulator()
+    # Per-token logprobs, for a request that asked for them.
+    logprob_tokens: list[Any] = []
     usage: dict[str, Any] | None = None
     finish_reason: str | None = None
     response_id = request_id
@@ -307,11 +311,14 @@ async def _streaming_response_with_keepalive(
             # byte would commit a 200 and downgrade the clean HTTPException
             # (real status code) into a 200-with-error-body.
             error = chunk_json.get("error") if isinstance(chunk_json, dict) else None
-            if isinstance(error, dict):
-                code = error.get("code")
-                status_code = code if isinstance(code, int) else 500
+            frame_error = _pre_commit_error(chunk) if isinstance(error, dict) else None
+            if frame_error is not None:
+                status_code, message = frame_error
                 logger.error(f"Upstream error in stream: {error}", extra={"request_id": request_id})
-                detail = scrub_error_for_user(None, request_id, status_code)
+                # The session already scrubbed the frame's message for the user, and
+                # the streaming path relays it: a "queued, retry later" has to reach
+                # a non-streaming caller too, not a generic server error.
+                detail = message or scrub_error_for_user(None, request_id, status_code)
                 if yielded_any:
                     # A keepalive byte already committed a 200 response --
                     # raising now would abort the connection mid-body with no
@@ -358,6 +365,9 @@ async def _streaming_response_with_keepalive(
                 reasoning_parts.append(reasoning)
             if delta.get("tool_calls"):
                 tool_calls.add(delta["tool_calls"])
+            logprobs = choice.get("logprobs")
+            if isinstance(logprobs, dict) and isinstance(logprobs.get("content"), list):
+                logprob_tokens.extend(logprobs["content"])
     finally:
         reader_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -386,6 +396,8 @@ async def _streaming_response_with_keepalive(
             }
         ],
     }
+    if logprob_tokens:
+        response["choices"][0]["logprobs"] = {"content": logprob_tokens}
     if usage:
         # The client's body only (billing ran in the stream session): give it the
         # totals the response model requires.
@@ -778,6 +790,8 @@ class ChatStream:
         return self._frames()
 
     async def _frames(self) -> AsyncIterator[Any]:
+        if self._tail is None:
+            raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
         try:
             if self._head is not None:
@@ -849,7 +863,7 @@ async def render_chat_http(outcome: ChatOutcome, request: Request, http_response
 
 async def _render_chat_stream(
     stream: ChatStream, request: Request, http_response: Response
-) -> StreamingResponse:
+) -> Response:
     if stream.buffered:
         keepalive_gen = _streaming_response_with_keepalive(
             stream.session_stream(),
@@ -859,7 +873,11 @@ async def _render_chat_stream(
         )
         first_chunk: bytes | None = None
         try:
-            first_chunk = await keepalive_gen.__anext__()
+            first_chunk = await await_while_connected(request, keepalive_gen.__anext__())
+        except ClientDisconnectedError:
+            await _close_stream_quietly(keepalive_gen)
+            await stream.aclose()
+            return Response(status_code=499)
         except StopAsyncIteration:
             first_chunk = None
         except HTTPException:
@@ -894,13 +912,17 @@ async def _render_chat_stream(
             streaming_headers["X-Provider"] = stream.provider_header
 
         stream.adopt(first_chunk, keepalive_gen)
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             stream.frames(),
             media_type="application/json",
             headers=streaming_headers or None,
         )
 
-    await stream.prime()
+    try:
+        await await_while_connected(request, stream.prime())
+    except ClientDisconnectedError:
+        await stream.aclose()
+        return Response(status_code=499)
     # `no-transform` stops intermediary CDNs (e.g. Cloudflare) from buffering
     # the stream to compress it, which collapses TTFT to total latency.
     response_headers = {
@@ -909,7 +931,7 @@ async def _render_chat_stream(
     }
     if stream.provider_header:
         response_headers["X-Provider"] = stream.provider_header
-    return StreamingResponse(
+    return ClosingStreamingResponse(
         stream.frames(),
         media_type="text/event-stream",
         headers=response_headers,
@@ -1303,6 +1325,10 @@ async def execute_chat(
         params["frequency_penalty"] = payload.frequency_penalty
     if payload.presence_penalty is not None:
         params["presence_penalty"] = payload.presence_penalty
+    if payload.logprobs is not None:
+        params["logprobs"] = payload.logprobs
+    if payload.top_logprobs is not None:
+        params["top_logprobs"] = payload.top_logprobs
     if payload.reasoning_effort is not None:
         params["reasoning_effort"] = payload.reasoning_effort
     if payload.thinking is not None:

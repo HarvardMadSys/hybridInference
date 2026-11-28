@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import math
 import re
 import socket
 import time
-from collections.abc import Collection, Mapping, MutableMapping
+from collections.abc import Collection, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -23,13 +22,21 @@ from routing.model_router_registry import StaleRouterStrategyChangeError
 from routing.model_selection import is_auto_model_id
 from routing.protocols import RouteTableRefreshable
 from routing.routers import ManagedRouter
+from serving.accounting import USD, get_accounting_policy
 from serving.adapters import ModelConfig, dynamic_keys, provider_registry
 from serving.adapters.openrouter import openrouter_attribution_headers
-from serving.adapters.reasoning_effort import EFFORT_MAP_FIELD, read_effort_map, stored_effort_map
+from serving.adapters.reasoning_effort import (
+    EFFORT_MAP_FIELD,
+    has_legacy_effort_declaration,
+    inherited_effort_map,
+    read_effort_map,
+    stored_effort_map,
+)
 from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
 from serving.config.batch_routes import default_batch_allowed
 from serving.config.offload_routes import offload_route_setting_key
+from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import (
     ROUTE_TYPE_ORDER,
@@ -37,6 +44,7 @@ from serving.config.settings import (
     get_settings,
     parse_provider_route_types,
 )
+from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_effort_capabilities import adapter_effort_domain
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
@@ -50,6 +58,9 @@ from serving.schemas_admin import (
     ProviderRouteOption,
     RouteCapabilitiesItem,
     RouteCapabilityEdit,
+    RouteEffortPresetItem,
+    RouteEffortPresetTarget,
+    RouteLegacyEffortItem,
     RuntimeModelCapabilities,
     UpdateProviderRouteBatchRequest,
     UpdateProviderRouteCandidateRequest,
@@ -77,8 +88,11 @@ from serving.servers.routewise_compat import (
 from serving.servers.routewise_rebuild import (
     rebuild_routewise_routers as _rebuild_routewise_routers,
 )
+from serving.utils.admin_upstreams import admin_upstream_socket, upstream_refusal
+from serving.utils.ip_classification import parse_ip
 from serving.utils.logging import get_logger
-from serving.utils.metadata_addresses import METADATA_HOSTNAMES, is_metadata_address
+from serving.utils.metadata_addresses import is_metadata_hostname
+from serving.utils.upstream_errors import connection_failure, error_message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -1100,13 +1114,14 @@ def _edited_endpoint_id(
     new target implies, so health learned at one upstream never describes another.
     """
     canonical_url = _canonical_base_url(base_url)
-    if (
-        canonical_url is not None
-        and canonical_url == _canonical_base_url(current_adapter.config.base_url)
-        and _same_upstream_target(target, _upstream_provider(current_adapter))
-    ):
-        return endpoint_id_for_adapter(current_adapter)
-    return _make_provider_id(model_id, target.kind, base_url)
+    kind = target.kind
+    if _same_upstream_target(target, _upstream_provider(current_adapter)):
+        if canonical_url is not None and canonical_url == _canonical_base_url(
+            current_adapter.config.base_url
+        ):
+            return endpoint_id_for_adapter(current_adapter)
+        kind = getattr(current_adapter, "registered_kind", None) or kind
+    return _make_provider_id(model_id, kind, base_url)
 
 
 def _same_upstream_target(target: ProviderTarget, current_provider: str) -> bool:
@@ -1604,6 +1619,10 @@ async def _apply_openrouter_endpoint_pricing(
             cfg["route_metadata"] = route_metadata
         return
     cfg["pricing"] = endpoint_pricing.pricing
+    if get_accounting_policy().native:
+        # OpenRouter quotes USD; on another ledger the route says so, whatever
+        # its model declares. A USD ledger's routes keep the shape they had.
+        cfg["pricing_currency"] = USD
     # OpenRouter's endpoint-specific price is authoritative for this route; a
     # model-level provider schedule must not overwrite it later.
     cfg["pricing_schedule"] = None
@@ -1662,14 +1681,17 @@ class _BaseUrlNotResolved(HTTPException):
     """
 
 
-async def _validate_base_url(base_url: str) -> str:
+def _normalize_base_url(base_url: str) -> str:
     cleaned = base_url.strip()
     if not cleaned:
         raise HTTPException(status_code=422, detail="base_url must not be blank")
-
     if "://" not in cleaned:
-        cleaned = f"https://{cleaned.lstrip('/')}"
+        return f"https://{cleaned.lstrip('/')}"
+    return cleaned
 
+
+async def _validate_base_url(base_url: str) -> str:
+    cleaned = _normalize_base_url(base_url)
     try:
         parsed = urlparse(cleaned)
         _ = parsed.port  # Validate malformed and out-of-range ports before DNS.
@@ -1686,17 +1708,20 @@ async def _validate_base_url(base_url: str) -> str:
         raise HTTPException(status_code=422, detail="base_url must use http or https")
 
     # Admins are trusted to point a route at any upstream, plain-http and
-    # private hosts included (self-hosted engines, on-prem gateways). Only cloud
-    # instance metadata endpoints are refused: no inference upstream lives there,
-    # and they hand out the host's own credentials. This check gives the admin a
-    # clear error; the connection itself is guarded again at connect time (see
-    # serving.utils.metadata_addresses), since the name may resolve differently.
+    # private hosts included (self-hosted engines, on-prem gateways). Cloud
+    # instance metadata endpoints are refused in every spelling, IPv4 carried
+    # in IPv6 included: no inference upstream lives there, and they hand out
+    # the host's own credentials. A deployment may also refuse private and
+    # loopback hosts (ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0, see
+    # serving.utils.admin_upstreams). This check gives the admin a clear
+    # error; the connection itself is guarded again at connect time, since the
+    # name may resolve differently.
     hostname = parsed.hostname.rstrip(".").lower()
-    if hostname in METADATA_HOSTNAMES:
+    if is_metadata_hostname(hostname):
         raise HTTPException(status_code=422, detail="base_url host is not allowed")
 
     try:
-        ip = ipaddress.ip_address(hostname)
+        addresses = [str(parse_ip(hostname))]
     except ValueError:
         try:
             resolved = await asyncio.wait_for(
@@ -1718,25 +1743,23 @@ async def _validate_base_url(base_url: str) -> str:
                 status_code=422,
                 detail="base_url host could not be resolved",
             ) from exc
+        addresses = [str(result[4][0]) for result in resolved]
 
-        for result in resolved:
-            address = result[4][0]
-            try:
-                resolved_ip = ipaddress.ip_address(address)
-            except ValueError:
-                raise HTTPException(
-                    status_code=422,
-                    detail="base_url host resolved to an invalid address",
-                ) from None
-            if is_metadata_address(resolved_ip):
-                raise HTTPException(
-                    status_code=422,
-                    detail="base_url host is not allowed",
-                ) from None
-        return cleaned
-
-    if is_metadata_address(ip):
-        raise HTTPException(status_code=422, detail="base_url host is not allowed")
+    for address in addresses:
+        refusal = upstream_refusal(address)
+        if refusal == "invalid":
+            raise HTTPException(
+                status_code=422,
+                detail="base_url host resolved to an invalid address",
+            )
+        if refusal == "metadata":
+            raise HTTPException(status_code=422, detail="base_url host is not allowed")
+        if refusal == "private":
+            raise HTTPException(
+                status_code=422,
+                detail="base_url host is a private, loopback or link-local address, which this "
+                "deployment does not allow (ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS)",
+            )
     return cleaned
 
 
@@ -2129,12 +2152,8 @@ def _preserve_route_semantics(
     route_metadata["upstream_provider"] = upstream_provider
     route_metadata["openrouter_sort"] = cfg.get("openrouter_sort")
 
-    # The caller already set cfg["provider"] to the upstream this target
-    # implies. For a route relabelled in models.yaml that would silently merge
-    # it back into the upstream's dashboard cohort and leave its own disable
-    # switch inert — and because persisted overrides are replayed through this
-    # path at every boot, the label would not come back on restart. Keep the
-    # label and re-pin the key pool to the (possibly new) upstream.
+    # A route relabelled in models.yaml keeps its dashboard label across
+    # updates and restarts. Its key pool follows the (possibly new) upstream.
     analytics_label = _relabelled_analytics_label(current_adapter)
     if analytics_label is not None:
         cfg["provider"] = analytics_label
@@ -2163,6 +2182,15 @@ def _is_runtime_candidate(adapter) -> bool:
 
 def _is_runtime_created_route(route) -> bool:
     return getattr(route, BASELINE_ENTRIES_ATTR, None) == []
+
+
+def _is_config_model(route) -> bool:
+    """Whether *route* was registered from the model catalog, not created at runtime.
+
+    A runtime model stores an empty baseline. A catalog model has either no
+    baseline yet or the entries the catalog gave it.
+    """
+    return not _is_runtime_created_route(route)
 
 
 def _route_is_runtime_candidate(services, model_id: str, route_id: str) -> bool:
@@ -2786,6 +2814,9 @@ async def _prepare_route_candidate(
 
     template_adapter = entries[0][0]
     cfg = _config_to_dict(template_adapter.config, strip_route_capabilities=True)
+    # Cloned legacy params keep their existing fallback behavior. They are not
+    # an effort declaration about this new upstream.
+    cfg["reasoning_effort_declared"] = False
     cfg.update(
         {
             "id": model_id,
@@ -3026,6 +3057,35 @@ async def _prepare_model_route_candidate(
     )
 
 
+def _effort_catalog_adapter(
+    route, route_id: str, target: ProviderTarget, base_url: str, provider_model_id: str
+):
+    """The original adapter if the edit points at its catalog upstream."""
+    baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
+    if baseline is None:
+        baseline = _raw_route_entries(route)
+    catalog_adapter = next(
+        (
+            adapter
+            for adapter, _weight, endpoint_id in baseline
+            if _route_id_for_entry(adapter, endpoint_id) == route_id
+        ),
+        None,
+    )
+    if catalog_adapter is None or _is_runtime_candidate(catalog_adapter):
+        return None
+    config = catalog_adapter.config
+    url = _canonical_base_url(base_url)
+    if (
+        url is not None
+        and url == _canonical_base_url(config.base_url)
+        and _same_upstream_target(target, _upstream_provider(catalog_adapter))
+        and provider_model_id == (getattr(config, "provider_model_id", None) or config.id)
+    ):
+        return catalog_adapter
+    return None
+
+
 async def _prepare_route_update(
     services,
     op_store,
@@ -3119,6 +3179,16 @@ async def _prepare_route_update(
         current_adapter.config,
         strip_route_capabilities=not (same_target and same_url),
     )
+    # Legacy effort fields come from the catalog target. Preserve their
+    # fallback behavior, but only let them outrank a preset on that target.
+    # Compare against the catalog entry so moving back and replaying saved
+    # edits at startup agree even after several consecutive target edits.
+    catalog_adapter = _effort_catalog_adapter(
+        route, route_id, target, cleaned_base_url, provider_model_id
+    )
+    cfg["reasoning_effort_declared"] = catalog_adapter is not None and getattr(
+        catalog_adapter.config, "reasoning_effort_declared", True
+    )
     deployment_type_declaration = deployment_type_override
     if deployment_type_declaration is None and not (same_target and same_url):
         # Older clients and legacy DB overrides omit this field. A declaration
@@ -3142,9 +3212,15 @@ async def _prepare_route_update(
         concurrency["limit"] = concurrency_limit_override
         cfg["concurrency"] = concurrency
 
-    provider_for_cfg = _model_config_provider_for_target(target)
-    cfg["provider"] = provider_for_cfg
-    _apply_target_adapter_defaults(cfg, target)
+    # The same provider keeps its registered protocol even when moving to
+    # a newly validated URL. Endpoint-specific capabilities are handled above.
+    registered_kind = getattr(current_adapter, "registered_kind", None)
+    if same_target and registered_kind:
+        adapter_kind = registered_kind
+    else:
+        adapter_kind = target.kind
+        cfg["provider"] = _model_config_provider_for_target(target)
+        _apply_target_adapter_defaults(cfg, target)
     _carry_endpoint_facts_if_unmoved(
         cfg,
         current_adapter=current_adapter,
@@ -3163,7 +3239,7 @@ async def _prepare_route_update(
         openrouter_sort=openrouter_sort,
     )
 
-    adapter = _make_adapter(target.kind, cfg)
+    adapter = _make_adapter(adapter_kind, cfg)
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(
@@ -3828,29 +3904,70 @@ def _truncate(value: str, limit: int = 500) -> str:
     return f"{value[:limit]}..."
 
 
-def _verification_error_detail(exc: BaseException) -> str:
+def _route_secrets(adapter: Any) -> list[str]:
+    """Every key a route's request could carry: its configured keys and its pool's."""
+    config = getattr(adapter, "config", None)
+    keys: list[Any] = [getattr(config, "api_key", None), *(getattr(config, "api_keys", None) or [])]
+    pool = getattr(adapter, "_key_pool", None)
+    if pool is not None:
+        keys.extend(pool.snapshot_keys())
+    return [key for key in keys if isinstance(key, str) and key]
+
+
+def _verification_error_detail(exc: BaseException, *, secrets: Sequence[str] = ()) -> str:
+    """Why a route's verification failed, without what an arbitrary upstream answered.
+
+    The upstream is whatever the administrator typed, so its body is quoted
+    only as the message of an API's error envelope, with every key the request
+    could have carried (*secrets*) masked. A connection failure is named by its
+    kind, not by the client library's text, which names the resolved address
+    (:mod:`serving.utils.upstream_errors`). Any other failure is named by its
+    type alone: an adapter's own message can quote the answer it could not
+    parse (Gemini's puts the whole JSON body in a ``ValueError``).
+    """
+    prefix = "Provider verification failed"
     if isinstance(exc, asyncio.TimeoutError):
         return f"Provider verification timed out after {VERIFY_TIMEOUT_SEC:.0f}s"
+    if isinstance(exc, UpstreamRedirectRefused):
+        # Not followed, and where it points is not shown: it may name an
+        # internal address the administrator never typed.
+        return (
+            f"Provider answered with a redirect (HTTP {exc.status}), which verification does "
+            "not follow. Use the Base URL it redirects to."
+        )
     if isinstance(exc, aiohttp.ClientResponseError):
-        body = getattr(exc, "error_body", "")
-        body_text = f": {_truncate(str(body))}" if body else ""
-        return f"Provider verification failed with HTTP {exc.status}{body_text}"
-    return f"Provider verification failed: {_truncate(str(exc) or type(exc).__name__)}"
+        message = error_message(getattr(exc, "error_body", ""), secrets=secrets)
+        return f"{prefix} with HTTP {exc.status}" + (f": {message}" if message else "")
+    if isinstance(exc, aiohttp.ClientError):
+        return connection_failure(exc, prefix=prefix)
+    return f"{prefix} ({type(exc).__name__})."
 
 
 async def _verify_provider_route(update: PreparedRouteUpdate | PreparedRouteCandidate) -> None:
-    """Send a minimal upstream request before accepting a route target change."""
+    """Send a minimal upstream request before accepting a route target change.
+
+    The request runs in a probe session of its own (:func:`serving.http.probe_session`):
+    each socket is opened through :func:`admin_upstream_socket`, so a name that
+    passed ``_validate_base_url`` and now resolves to a refused address --
+    metadata always, private or loopback under
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`` -- is refused when it connects;
+    no pooled connection is reused; and a redirect is reported, not followed,
+    so a validated host cannot send the probe somewhere it was never checked.
+    Inference to saved routes keeps the shared session.
+    """
     try:
-        await asyncio.wait_for(
-            update.adapter.chat_completion(
-                [{"role": "user", "content": "ping"}],
-                max_tokens=1,
-                temperature=0,
-            ),
-            timeout=VERIFY_TIMEOUT_SEC,
-        )
+        async with probe_session(admin_upstream_socket):
+            await asyncio.wait_for(
+                update.adapter.chat_completion(
+                    [{"role": "user", "content": "ping"}],
+                    max_tokens=1,
+                    temperature=0,
+                ),
+                timeout=VERIFY_TIMEOUT_SEC,
+            )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=_verification_error_detail(exc)) from exc
+        detail = _verification_error_detail(exc, secrets=_route_secrets(update.adapter))
+        raise HTTPException(status_code=400, detail=detail) from exc
 
 
 def _url_host(url: str | None) -> str | None:
@@ -4440,6 +4557,24 @@ async def _route_row(
         else getattr(adapter.config, "provider_model_id", None)
     )
     source = "runtime" if is_runtime else ("override" if stored_override else "yaml")
+    capabilities = _config_capabilities(adapter.config)
+    baseline = _baseline_capabilities(adapter.config)
+    preset = inherited_effort_map(adapter.config)
+    published = adapter_effort_domain(adapter)
+    live_route = services.router.routes.get(model_id)
+    overrides = getattr(live_route, CAPABILITY_OVERRIDES_ATTR, None) or {}
+    if overrides.get(route_id, {}).get(EFFORT_MAP_FIELD) and EFFORT_MAP_FIELD in capabilities:
+        effort_source = "override"
+    elif EFFORT_MAP_FIELD in capabilities:
+        effort_source = "configured"
+    elif preset:
+        effort_source = "preset"
+        capabilities[EFFORT_MAP_FIELD] = dict(preset)
+    else:
+        effort_source = "unknown" if published is None else "configured"
+    uses_preset_baseline = bool(preset and EFFORT_MAP_FIELD not in baseline)
+    if uses_preset_baseline:
+        baseline[EFFORT_MAP_FIELD] = dict(preset)
     return ProviderRouteItem(
         model_id=model_id,
         strategy=strategy,
@@ -4469,11 +4604,15 @@ async def _route_row(
         **_batch_fields(services, model_id, route_id, adapter),
         updated_at=stored_override.get("updated_at") if stored_override else None,
         updated_by=stored_override.get("updated_by") if stored_override else None,
-        capabilities=RouteCapabilitiesItem(**_config_capabilities(adapter.config)),
-        capabilities_baseline=RouteCapabilitiesItem(**_baseline_capabilities(adapter.config)),
+        capabilities=RouteCapabilitiesItem(**capabilities),
+        capabilities_baseline=RouteCapabilitiesItem(**baseline),
         capabilities_overridden=isinstance(route_metadata.get(_CAPABILITY_BASELINE), dict),
         reasoning_effort_mappable=bool(getattr(adapter, "forwards_reasoning_effort", False)),
-        reasoning_efforts_published=adapter_effort_domain(adapter),
+        reasoning_efforts_published=published,
+        reasoning_effort_source=effort_source,
+        reasoning_effort_preset_label=(
+            adapter.config.reasoning_effort_preset_label if uses_preset_baseline else None
+        ),
     )
 
 
@@ -4632,6 +4771,43 @@ async def list_all_provider_routes(
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=all_rows,
     )
+
+
+@router.post(
+    "/routing/reasoning-effort-preset",
+    response_model=RouteEffortPresetItem | RouteLegacyEffortItem | None,
+)
+async def preview_reasoning_effort_preset(
+    payload: RouteEffortPresetTarget,
+    _admin_id: str = Depends(verify_admin_access),
+    services=Depends(get_services),
+) -> RouteEffortPresetItem | RouteLegacyEffortItem | None:
+    """Preview the effective effort default without probing the selected upstream."""
+    target = _target_for_provider(
+        _target_provider_from_request(payload.provider, payload.openrouter_provider)
+    )
+    base_url = _normalize_base_url(payload.base_url)
+    provider_model_id = payload.provider_model_id.strip()
+    adapter_kind = target.kind
+    if payload.model_route_path:
+        _model_id, route_id, route = _split_model_route_path(services, payload.model_route_path)
+        catalog_adapter = _effort_catalog_adapter(
+            route, route_id, target, base_url, provider_model_id
+        )
+        if catalog_adapter is not None and has_legacy_effort_declaration(catalog_adapter.config):
+            return RouteLegacyEffortItem(
+                reasoning_efforts_published=adapter_effort_domain(catalog_adapter, legacy=True)
+            )
+        entries = _raw_route_entries(route)
+        current_adapter = entries[_route_index_for_id(entries, route_id)][0]
+        if _same_upstream_target(target, _upstream_provider(current_adapter)):
+            adapter_kind = getattr(current_adapter, "registered_kind", None) or adapter_kind
+    preset = find_reasoning_effort_preset(
+        target.provider, adapter_kind, provider_model_id, base_url
+    )
+    if preset is None:
+        return None
+    return RouteEffortPresetItem(label=preset.label, reasoning_effort_map=dict(preset.effort_map))
 
 
 @router.get(
@@ -6096,6 +6272,21 @@ async def delete_provider_route_candidate(
         deleting_model = len(current_entries) == 1
         if not deleting_model:
             _ensure_not_last_usable_route(services, model_id, route, route_id, "delete")
+        if deleting_model and _is_config_model(route):
+            # The last live route of a catalog model is this runtime route: the
+            # catalog entry is what a restart would serve, so it has to go too.
+            await _finish_router_transition_on_cancellation(
+                _remove_config_model_locked(
+                    services,
+                    op_store,
+                    model_id=model_id,
+                    route=route,
+                    route_id=route_id,
+                    admin_id=admin_id,
+                    actor=actor,
+                )
+            )
+            return _gone_model_response(services, model_id)
         if not deleting_model and _offload_route_id(services, model_id) == route_id:
             # Refused rather than cleared as a side effect: the admin chose this
             # route to take the model's overflow, and deleting it would quietly
@@ -6604,6 +6795,222 @@ async def update_provider_route_batch(
     )
 
 
+def _stored_catalog_model_ids() -> set[str] | None:
+    """Return ids in the latest stored catalog, or None when that set is not known.
+
+    None keeps every live model. A process that has not loaded configuration,
+    or a catalog the validator refuses, must not be treated as an empty catalog:
+    that would drop the deployment's models. A saved empty catalog is an empty set.
+    """
+    from serving.config import app_config
+    from serving.config.documents import DocumentError, parse
+
+    if not app_config.loaded_from_database():
+        return None
+    if app_config.validation_problem("MODEL_CATALOG"):
+        return None
+    raw = app_config.configured_value("MODEL_CATALOG") or ""
+    try:
+        document = parse(raw) if raw.strip() else {}
+    except DocumentError:
+        return None
+    models = document.get("models")
+    if models is None:
+        return set()
+    if not isinstance(models, list):
+        return None
+    found: set[str] = set()
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        model_id = model.get("id")
+        if isinstance(model_id, str) and model_id:
+            found.add(model_id)
+    return found
+
+
+async def _remove_model_from_catalog(model_id: str, *, updated_by: str) -> None:
+    """Drop *model_id* from the stored model catalog.
+
+    The database row then wins over a catalog the environment still holds, so
+    the next start does not register the model and the deployment can stop
+    shipping that file. A catalog that does not list the model is left as it is.
+
+    Raises:
+        HTTPException: The catalog lists the model and cannot be saved. The
+            live model is unchanged, so a refused write does not stop serving.
+    """
+    from serving.config import app_config
+    from serving.config.documents import DocumentError, check, encode, parse, without_model
+
+    raw = app_config.configured_value("MODEL_CATALOG") or ""
+    try:
+        document = parse(raw) if raw.strip() else {}
+        updated, removed = without_model(document, model_id)
+        if removed:
+            check("models", updated)
+    except DocumentError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"The model catalog cannot be updated: {exc}",
+        ) from None
+    if not removed:
+        return
+    if app_config.attached_store() is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Configuration storage is unavailable: the database is not connected.",
+        )
+    try:
+        await app_config.update(
+            {"MODEL_CATALOG": encode(updated)},
+            updated_by=updated_by,
+            expected_version=app_config.source_version(),
+        )
+    except app_config.ConfigUpdateError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+
+
+def _drop_model_aliases(services, model_id: str, route) -> None:
+    """Drop alias route-table entries that still point at a removed model."""
+    routes = services.router.routes
+    keys = [
+        key
+        for key, item in list(routes.items())
+        if key != model_id
+        and (item is route or getattr(item, "canonical_model_id", None) == model_id)
+    ]
+    if not keys:
+        return
+
+    def mutate() -> None:
+        for key in keys:
+            routes.pop(key, None)
+
+    _mutate_router_routes(services, mutate)
+
+
+def _gone_model_response(services, model_id: str) -> ListProviderRoutesResponse:
+    """The route list of a model that was just removed."""
+    return ListProviderRoutesResponse(
+        model_id=model_id,
+        strategy="fixed",
+        provider_options=_provider_options(),
+        openrouter_provider_options=_openrouter_provider_options(services),
+        routes=[],
+    )
+
+
+def _config_model_setting_keys(model_id: str) -> tuple[str, ...]:
+    return (
+        _model_required_role_setting_key(model_id),
+        _model_strategy_setting_key(model_id),
+        *model_routewise_setting_keys(model_id),
+        offload_route_setting_key(model_id),
+    )
+
+
+async def _remove_config_model_locked(
+    services,
+    op_store,
+    *,
+    model_id: str,
+    route,
+    route_id: str,
+    admin_id: str,
+    actor: AuditActor,
+) -> None:
+    """Remove a catalog model from the stored catalog and from this process.
+
+    The caller holds the model's transition lock. The catalog is updated
+    first, and a refusal leaves the model serving. Once the catalog no longer
+    lists it, the live model is dropped even when a later cleanup fails, so a
+    removal that was saved is not left serving until restart.
+    """
+    await _remove_model_from_catalog(model_id, updated_by=admin_id)
+    setting_keys = _config_model_setting_keys(model_id)
+
+    async def persist_and_remove() -> None:
+        try:
+            await op_store.delete_runtime_model_state(model_id, setting_keys)
+        except BaseException:
+            # The catalog already omits the model. Tombstone it here too, so a
+            # cleanup that may have committed is not left serving.
+            try:
+                await _teardown_runtime_model_locked(
+                    services,
+                    op_store,
+                    model_id=model_id,
+                    route=route,
+                    route_id=route_id,
+                    persistence_cleared=False,
+                )
+                _drop_model_aliases(services, model_id, route)
+            except BaseException:
+                logger.error(
+                    "Failed to finish removal of catalog model=%s after a cleanup error",
+                    model_id,
+                    exc_info=True,
+                )
+            raise
+        await _teardown_runtime_model_locked(
+            services,
+            op_store,
+            model_id=model_id,
+            route=route,
+            route_id=route_id,
+            persistence_cleared=True,
+        )
+        _drop_model_aliases(services, model_id, route)
+        await log_admin_action(
+            op_store,
+            action="routing.provider_routes.model.delete",
+            actor=actor,
+            target=AuditTarget.model(model_id),
+            details={"model_id": model_id, "route_id": route_id, "source": "config"},
+        )
+
+    await _finish_router_transition_on_cancellation(persist_and_remove())
+
+
+async def retire_models_removed_from_catalog(services) -> None:
+    """Drop catalog models this process still serves that the stored catalog lacks.
+
+    Runtime-created models are not in the catalog and stay. A catalog that
+    cannot be read drops nothing. Each model is retired under its transition
+    lock, and checked again there, so an edit that put it back is kept.
+    """
+    present = _stored_catalog_model_ids()
+    if present is None:
+        return
+    routes = getattr(getattr(services, "router", None), "routes", None)
+    if not isinstance(routes, dict):
+        return
+    missing = [
+        model_id
+        for model_id, route in list(routes.items())
+        if _is_canonical_model(model_id, route)
+        and _is_config_model(route)
+        and model_id not in present
+    ]
+    for model_id in missing:
+        async with model_router_transition_lock(services, model_id):
+            route = services.router.routes.get(model_id)
+            if route is None or not _is_canonical_model(model_id, route):
+                continue
+            if not _is_config_model(route):
+                continue
+            latest = _stored_catalog_model_ids()
+            if latest is None or model_id in latest:
+                continue
+            await _retire_runtime_model(services, model_id, route)
+            _drop_model_aliases(services, model_id, route)
+            logger.info(
+                "Stopped serving catalog model removed from configuration model=%s",
+                model_id,
+            )
+
+
 @router.post(
     "/routing/provider-route-removals/{model_route_path:path}",
     response_model=ListProviderRoutesResponse,
@@ -6615,13 +7022,15 @@ async def remove_config_provider_route(
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ListProviderRoutesResponse:
-    """Delete a config (models.yaml) route from this deployment, restorably.
+    """Delete a catalog route from this deployment.
 
-    models.yaml is not edited: a persisted removal mark takes the route out of
-    the live table now and again at every start. Its edit override and weight
-    override are kept, so restoring it brings back exactly the route that was
-    deleted. (Reset is different: it discards the edit override and keeps the
-    route.) Runtime-added routes are deleted as candidates instead.
+    A model that still has another route keeps the deleted one as a removal
+    mark: the catalog is not edited, and Restore brings the route back with
+    its edits and weight. (Reset is different: it discards the edit and keeps
+    the route.) Deleting the model's last route removes the model from the
+    stored catalog. It stops serving now and is not registered on the next
+    start, which is what lets a deployment stop shipping a model file.
+    Runtime-added routes are deleted as candidates instead.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -6639,11 +7048,16 @@ async def remove_config_provider_route(
                 detail="Runtime-added provider routes must be deleted as candidates",
             )
         if len(entries) == 1:
-            raise HTTPException(
-                status_code=409,
-                detail=f"route {route_id!r} is the only route of {model_id}; a config model "
-                "keeps at least one",
+            await _remove_config_model_locked(
+                services,
+                op_store,
+                model_id=model_id,
+                route=route,
+                route_id=route_id,
+                admin_id=admin_id,
+                actor=actor,
             )
+            return _gone_model_response(services, model_id)
         if _offload_route_id(services, model_id) == route_id:
             raise HTTPException(
                 status_code=409,

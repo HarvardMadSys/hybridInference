@@ -66,10 +66,34 @@ describe('ConfigurationBanner', () => {
 
     const banner = screen.getByRole('status');
     expect(banner).toHaveTextContent('Ask admin to configure');
+    // The missing settings, on every sub-tab, then the site documents.
     expect(screen.getByRole('link', { name: 'Open Settings' })).toHaveAttribute(
       'href',
-      '/dashboard/admin/settings?tab=models&missing=1',
+      '/dashboard/admin/settings?tab=general&missing=1',
     );
+    // A deployment with no model at all.
+    expect(screen.getByRole('link', { name: 'Open Models' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/routing/models',
+    );
+  });
+
+  it('does not offer Models on Routing → Models', () => {
+    renderBanner({ pathname: '/dashboard/admin/routing/models' });
+
+    expect(screen.getByRole('status')).toHaveTextContent('Ask admin to configure');
+    expect(screen.getByRole('link', { name: 'Open Settings' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open Models' })).not.toBeInTheDocument();
+  });
+
+  it('is a strip under the dashboard bar, and a card on a page of its own width', () => {
+    renderBanner({ pathname: '/dashboard/keys' });
+    expect(screen.getByRole('status')).toHaveClass('border-b');
+    expect(screen.getByRole('status')).not.toHaveClass('rounded-2xl');
+    cleanup();
+
+    renderBanner({ pathname: '/chat' });
+    expect(screen.getByRole('status')).toHaveClass('rounded-2xl');
   });
 
   it('leaves the Settings tab to list the missing settings itself', () => {

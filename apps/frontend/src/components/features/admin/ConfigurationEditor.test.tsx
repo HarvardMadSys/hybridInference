@@ -22,6 +22,7 @@ vi.mock('@/lib/api/config', () => ({
   previewConfigRestore: vi.fn(),
   restoreConfigBackup: vi.fn(),
   testAlertNotification: vi.fn(),
+  testEmailDelivery: vi.fn(),
   restartBackend: vi.fn(),
   waitForBackendRestart: vi.fn(),
   getLiveConfigStatus: vi.fn(),
@@ -36,6 +37,35 @@ vi.mock('react-hot-toast', () => ({
   default: { success: vi.fn(), error: vi.fn() },
 }));
 
+/** The administrator's single sign-on confirmation; none unless a test sets one. */
+const adminSso = vi.hoisted(() => ({
+  current: null as null | {
+    provider: { id: string; name: string };
+    purpose: 'admin_action';
+    confirmed: boolean;
+    draft: string | null;
+    settle: (error?: unknown) => void;
+    returnTo: string;
+    userId: string;
+  },
+}));
+vi.mock('@/components/features/admin/confirm/adminSsoReauth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/features/admin/confirm/adminSsoReauth')>()),
+  useAdminSsoReauth: () => adminSso.current,
+  useSpendAdminSso:
+    () =>
+    async <T,>(write: () => Promise<T>): Promise<T> => {
+      try {
+        const result = await write();
+        adminSso.current?.settle();
+        return result;
+      } catch (error) {
+        adminSso.current?.settle(error);
+        throw error;
+      }
+    },
+}));
+
 import {
   exportConfigBackup,
   getConfig,
@@ -45,10 +75,13 @@ import {
   resetConfigKey,
   restoreConfigBackup,
   testAlertNotification,
+  testEmailDelivery,
   restartBackend,
   waitForBackendRestart,
 } from '@/lib/api/config';
 import toast from 'react-hot-toast';
+
+import type { ConfigSectionSplit } from '@/components/features/configuration/configDrafts';
 
 import {
   AddVariableControl,
@@ -76,6 +109,33 @@ function Editor({ initialMissingOnly }: { initialMissingOnly?: boolean }) {
       ))}
       <ConfigurationBackupSection editor={editor} />
       {editor.backupConfirmation.dialog}
+    </>
+  );
+}
+
+/** Some settings of a category as a section of their own, the way Admin → Settings lists its tuning. */
+function advancedSplit(category: string, keys: string[]): ConfigSectionSplit {
+  return {
+    id: `${category}:advanced`,
+    category,
+    keys: new Set(keys),
+    label: (categoryLabel) => `${categoryLabel} (advanced)`,
+  };
+}
+
+// Constants, as the editor takes them.
+const NETWORK_SPLIT = [advancedSplit('network', ['CORS_ALLOWED_ORIGINS'])];
+const ALERTS_SPLIT = [advancedSplit('alerts', ['FAILED_REQUEST_ALERT_THRESHOLD'])];
+
+/** The editor's sections, with some settings split from their category. */
+function SplitEditor({ sections }: { sections: readonly ConfigSectionSplit[] }) {
+  const editor = useConfigurationEditor({ sections });
+  return (
+    <>
+      {editor.config ? <ConfigurationFilters editor={editor} /> : null}
+      {editor.groups.map((group) => (
+        <ConfigCategorySection key={group.id} editor={editor} categoryId={group.id} />
+      ))}
     </>
   );
 }
@@ -962,6 +1022,126 @@ describe('editing in place', () => {
   });
 });
 
+describe('a section split from its category', () => {
+  const v = (revision: number) => ({ epoch: 'e1', revision });
+
+  /** Render, and wait for the section split off, named `split`. */
+  async function renderSplit(
+    config: ConfigResponse,
+    sections = NETWORK_SPLIT,
+    split = 'Network (advanced)',
+  ) {
+    vi.mocked(getConfig).mockResolvedValue(config);
+    render(<SplitEditor sections={sections} />);
+    await screen.findByRole('region', { name: split });
+  }
+
+  it('saves apart from the rest of its category, on the version its own change was made on', async () => {
+    await renderSplit(makeConfig({ source_version: v(1) }));
+    const network = within(section('Network'));
+    const advanced = within(section('Network (advanced)'));
+    expect(network.queryByLabelText('CORS_ALLOWED_ORIGINS')).toBeNull();
+    expect(advanced.queryByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeNull();
+
+    fireEvent.change(advanced.getByLabelText('CORS_ALLOWED_ORIGINS'), {
+      target: { value: 'https://b.test' },
+    });
+    fireEvent.click(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' }));
+    expect(network.getByText('1 unsaved change')).toBeVisible();
+    expect(advanced.getByText('1 unsaved change')).toBeVisible();
+
+    // The rest of the category is saved alone, as revision 2; revision 3 is
+    // someone else's, which this page has not shown.
+    vi.mocked(patchConfig).mockResolvedValueOnce(
+      makeConfig({ source_version: v(3), saved_version: v(2) }),
+    );
+    save('Network');
+    await waitFor(() => expect(saveButton('Network')).toBeNull());
+    expect(vi.mocked(patchConfig).mock.calls[0]).toEqual([
+      { values: { TRUST_PROXY_HEADERS: true } },
+      { expectedVersion: v(1) },
+    ]);
+    expect(advanced.getByLabelText('CORS_ALLOWED_ORIGINS')).toHaveValue('https://b.test');
+    expect(advanced.getByText('1 unsaved change')).toBeVisible();
+
+    // The split's change continues from what this page committed, not from the newer revision.
+    vi.mocked(patchConfig).mockResolvedValueOnce(
+      makeConfig({ source_version: v(4), saved_version: v(4) }),
+    );
+    save('Network (advanced)');
+    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(patchConfig).mock.calls[1]).toEqual([
+      { values: { CORS_ALLOWED_ORIGINS: 'https://b.test' } },
+      { expectedVersion: v(2) },
+    ]);
+  });
+
+  it('discards only its own changes', async () => {
+    await renderSplit(makeConfig());
+    const network = within(section('Network'));
+    const advanced = within(section('Network (advanced)'));
+    fireEvent.change(advanced.getByLabelText('CORS_ALLOWED_ORIGINS'), {
+      target: { value: 'https://b.test' },
+    });
+    fireEvent.click(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' }));
+
+    fireEvent.click(
+      advanced.getByRole('button', { name: 'Discard changes to Network (advanced)' }),
+    );
+
+    expect(advanced.getByLabelText('CORS_ALLOWED_ORIGINS')).toHaveValue('https://a.test');
+    expect(saveButton('Network (advanced)')).toBeNull();
+    expect(network.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeChecked();
+    expect(network.getByText('1 unsaved change')).toBeVisible();
+    expect(patchConfig).not.toHaveBeenCalled();
+  });
+
+  it("is found by its category's name, not by its own title", async () => {
+    await renderSplit(makeConfig());
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'network' } });
+    expect(section('Network')).toBeInTheDocument();
+    expect(section('Network (advanced)')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'advanced' } });
+    expect(screen.queryByRole('region', { name: 'Network (advanced)' })).toBeNull();
+  });
+
+  it("shows a live group's status once, with the first section that holds its keys", async () => {
+    const base = alertConfig();
+    await renderSplit(
+      {
+        ...base,
+        entries: [
+          ...base.entries.map((item) =>
+            item.category === 'alerts' && item.secret ? { ...item, group: 'alerts.runtime' } : item,
+          ),
+          entry({
+            key: 'FAILED_REQUEST_ALERT_THRESHOLD',
+            category: 'alerts',
+            type: 'int',
+            value: 200,
+            group: 'alerts.runtime',
+          }),
+        ],
+      },
+      ALERTS_SPLIT,
+      'Alerts (advanced)',
+    );
+
+    const statuses = screen.getAllByRole('region', { name: 'Applied configuration' });
+    expect(statuses).toHaveLength(1);
+    expect(section('Alerts')).toContainElement(statuses[0]);
+    // The channel stays with the rest of the category; the threshold is the split's.
+    expect(
+      within(section('Alerts')).getByRole('combobox', { name: 'Notification channel' }),
+    ).toBeInTheDocument();
+    expect(
+      within(section('Alerts (advanced)')).getByLabelText('FAILED_REQUEST_ALERT_THRESHOLD'),
+    ).toHaveValue(200);
+  });
+});
+
 describe('edit flow edge cases', () => {
   /** Email with three stored rows that Reset can remove. */
   function resettableEmail(): ConfigResponse {
@@ -1610,6 +1790,293 @@ describe('forms', () => {
     );
     await waitFor(() => expect(screen.queryByRole('form', { name: 'Add variable' })).toBeNull());
     expect(toast.success).toHaveBeenCalledWith('Added MY_REGION.');
+  });
+});
+
+describe('the email transport', () => {
+  const ACCOUNT = '0123456789abcdef0123456789abcdef';
+
+  function transports(provider: string): ConfigResponse {
+    return makeConfig({
+      entries: [
+        entry({
+          key: 'EMAIL_PROVIDER',
+          category: 'email',
+          value: provider,
+          default: 'smtp',
+          choices: ['smtp', 'cloudflare'],
+        }),
+        entry({
+          key: 'SMTP_HOST',
+          category: 'email',
+          value: 'mx.test',
+          applies_when: { key: 'EMAIL_PROVIDER', values: ['smtp'] },
+        }),
+        entry({
+          key: 'CLOUDFLARE_ACCOUNT_ID',
+          category: 'email',
+          is_set: provider === 'cloudflare',
+          value: provider === 'cloudflare' ? ACCOUNT : null,
+          source: provider === 'cloudflare' ? 'database' : 'default',
+          applies_when: { key: 'EMAIL_PROVIDER', values: ['cloudflare'] },
+        }),
+        entry({ key: 'SMTP_FROM_EMAIL', category: 'email', value: 'noreply@example.test' }),
+      ],
+      missing: [],
+      pending_restart: [],
+    });
+  }
+
+  it("shows only the chosen transport's settings, and saves only those", async () => {
+    await renderTab(transports('smtp'));
+    const email = within(section('Email (SMTP)'));
+    expect(email.getByRole('radio', { name: /^SMTP server/ })).toBeChecked();
+    expect(email.getByLabelText('SMTP host')).toHaveValue('mx.test');
+    expect(email.queryByLabelText('Account ID')).toBeNull();
+
+    fireEvent.change(email.getByLabelText('SMTP host'), { target: { value: 'smtp.new.test' } });
+    fireEvent.click(email.getByRole('radio', { name: /^Cloudflare Email Sending/ }));
+    expect(email.queryByLabelText('SMTP host')).toBeNull();
+    fireEvent.change(email.getByLabelText('Account ID'), {
+      target: { value: ACCOUNT },
+    });
+    // The hidden SMTP edit is neither counted nor sent.
+    expect(email.getByText('2 unsaved changes')).toBeInTheDocument();
+
+    vi.mocked(patchConfig).mockResolvedValueOnce(transports('cloudflare'));
+    fireEvent.click(email.getByRole('button', { name: /^Save changes/ }));
+    await waitFor(() =>
+      expect(patchConfig).toHaveBeenCalledWith({
+        values: { EMAIL_PROVIDER: 'cloudflare', CLOUDFLARE_ACCOUNT_ID: ACCOUNT },
+      }),
+    );
+    await waitFor(() => expect(email.getByLabelText('Account ID')).toHaveValue(ACCOUNT));
+
+    // The saved switch made that SMTP edit moot: back on SMTP, the saved host shows.
+    fireEvent.click(email.getByRole('radio', { name: /^SMTP server/ }));
+    expect(email.getByLabelText('SMTP host')).toHaveValue('mx.test');
+    expect(email.getByText('1 unsaved change')).toBeInTheDocument();
+  });
+
+  it('discards the edits of every transport, shown or not', async () => {
+    await renderTab(transports('smtp'));
+    const email = within(section('Email (SMTP)'));
+
+    fireEvent.change(email.getByLabelText('SMTP host'), { target: { value: 'smtp.new.test' } });
+    fireEvent.click(email.getByRole('radio', { name: /^Cloudflare Email Sending/ }));
+    fireEvent.click(email.getByRole('button', { name: /^Discard changes/ }));
+
+    // Back on the saved transport, with nothing left of the hidden SMTP edit.
+    expect(email.getByRole('radio', { name: /^SMTP server/ })).toBeChecked();
+    expect(email.getByLabelText('SMTP host')).toHaveValue('mx.test');
+    expect(email.queryByText(/unsaved change/)).toBeNull();
+  });
+
+  /** SMTP chosen, with nothing but the host saved, while sign-up needs email verification. */
+  function unfinishedSmtp(): ConfigResponse {
+    const smtp = { key: 'EMAIL_PROVIDER', values: ['smtp'] };
+    const cloudflare = { key: 'EMAIL_PROVIDER', values: ['cloudflare'] };
+    return makeConfig({
+      entries: [
+        entry({
+          key: 'EMAIL_PROVIDER',
+          category: 'email',
+          value: 'smtp',
+          source: 'default',
+          default: 'smtp',
+          choices: ['smtp', 'cloudflare'],
+        }),
+        entry({ key: 'SMTP_HOST', category: 'email', value: 'mx.test', applies_when: smtp }),
+        entry({
+          key: 'SMTP_USER',
+          category: 'email',
+          value: '',
+          is_set: false,
+          required: true,
+          missing: true,
+          applies_when: smtp,
+        }),
+        entry({
+          key: 'SMTP_PASSWORD',
+          category: 'email',
+          secret: true,
+          value: null,
+          is_set: false,
+          required: true,
+          missing: true,
+          applies_when: smtp,
+        }),
+        entry({
+          key: 'CLOUDFLARE_ACCOUNT_ID',
+          category: 'email',
+          value: null,
+          is_set: false,
+          source: 'default',
+          applies_when: cloudflare,
+        }),
+        entry({
+          key: 'SMTP_FROM_EMAIL',
+          category: 'email',
+          value: 'noreply@localhost',
+          source: 'default',
+          default: 'noreply@localhost',
+        }),
+        entry({ key: 'LOG_LEVEL', category: 'general', value: 'INFO' }),
+      ],
+      missing: ['SMTP_USER', 'SMTP_PASSWORD'],
+      pending_restart: [],
+    });
+  }
+
+  it('says what email still needs, why, and how to do without it', async () => {
+    await renderTab(unfinishedSmtp());
+    const email = within(section('Email (SMTP)'));
+
+    expect(
+      email.getByText('Email is not set up yet: SMTP server still needs Username and Password.'),
+    ).toBeInTheDocument();
+    expect(email.getByText(/turn off Require email verification/)).toBeInTheDocument();
+    // The built-in sender is refused by most servers; Cloudflare's wording names onboarding.
+    expect(email.getByRole('note')).toHaveTextContent('Most mail servers refuse mail from');
+    fireEvent.click(email.getByRole('radio', { name: /^Cloudflare Email Sending/ }));
+    expect(email.getByRole('note')).toHaveTextContent(
+      'Cloudflare will not send from noreply@localhost',
+    );
+  });
+
+  it('shows the service choice beside the missing settings under Missing only', async () => {
+    await renderTab(unfinishedSmtp(), { initialMissingOnly: true });
+    const email = within(section('Email (SMTP)'));
+
+    // Not missing itself, but the way out of what is: choosing another service.
+    expect(email.getByRole('radio', { name: /^Cloudflare Email Sending/ })).toBeInTheDocument();
+    expect(email.getByLabelText('Username')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'General' })).toBeNull();
+  });
+
+  it('finds the card by the names it shows', async () => {
+    await renderTab(unfinishedSmtp());
+
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'sender address' } });
+
+    expect(within(section('Email (SMTP)')).getByLabelText('Sender address')).toBeInTheDocument();
+  });
+
+  it('sends a test through the saved settings, to the address typed or the admin', async () => {
+    vi.mocked(testEmailDelivery).mockResolvedValue({
+      sent: true,
+      to: 'admin@example.test',
+      provider: 'cloudflare',
+    });
+    await renderTab(transports('cloudflare'));
+    const email = within(section('Email (SMTP)'));
+
+    fireEvent.click(email.getByRole('button', { name: 'Send test email' }));
+    await waitFor(() =>
+      expect(
+        email.getByText(/Test email sent to admin@example\.test through Cloudflare Email Sending/),
+      ).toBeInTheDocument(),
+    );
+    expect(testEmailDelivery).toHaveBeenLastCalledWith({});
+
+    fireEvent.change(email.getByLabelText('Send to'), { target: { value: 'ops@example.test' } });
+    fireEvent.click(email.getByRole('button', { name: 'Send test email' }));
+    await waitFor(() =>
+      expect(testEmailDelivery).toHaveBeenLastCalledWith({ to: 'ops@example.test' }),
+    );
+  });
+
+  it("shows the backend's reason when the test is not sent", async () => {
+    vi.mocked(testEmailDelivery).mockRejectedValue(
+      new APIError('HTTP_502', 'Cloudflare did not accept the API token.', 502),
+    );
+    await renderTab(transports('cloudflare'));
+    const email = within(section('Email (SMTP)'));
+
+    fireEvent.click(email.getByRole('button', { name: 'Send test email' }));
+
+    expect(await email.findByRole('alert')).toHaveTextContent(
+      'Cloudflare did not accept the API token.',
+    );
+  });
+
+  it('holds the test while the settings it would use are unsaved', async () => {
+    await renderTab(transports('cloudflare'));
+    const email = within(section('Email (SMTP)'));
+
+    fireEvent.change(email.getByLabelText('Sender address'), {
+      target: { value: 'hello@example.test' },
+    });
+
+    expect(email.getByRole('button', { name: 'Send test email' })).toBeDisabled();
+    expect(
+      email.getByText('Save your changes first: the test uses the saved settings.'),
+    ).toBeInTheDocument();
+    expect(testEmailDelivery).not.toHaveBeenCalled();
+  });
+
+  it('refuses an address that is not one before asking the backend', async () => {
+    await renderTab(transports('cloudflare'));
+    const email = within(section('Email (SMTP)'));
+
+    fireEvent.change(email.getByLabelText('Send to'), { target: { value: 'not-an-address' } });
+
+    expect(email.getByRole('button', { name: 'Send test email' })).toBeDisabled();
+    expect(email.getByLabelText('Send to')).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('shows a value stored in another case as the choice the backend reads it as', async () => {
+    await renderTab(
+      makeConfig({
+        entries: [
+          entry({
+            key: 'LOG_LEVEL',
+            category: 'email',
+            value: 'info',
+            default: 'INFO',
+            choices: ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
+            case_sensitive: false,
+          }),
+        ],
+        missing: [],
+        pending_restart: [],
+      }),
+    );
+    const email = within(section('Email (SMTP)'));
+    const level = email.getByRole('combobox', { name: 'LOG_LEVEL' });
+    expect(level).toHaveTextContent('INFO');
+
+    fireEvent.click(level);
+    // The five choices, and no refused-looking extra for the stored `info`.
+    expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
+      'DEBUG',
+      'INFO',
+      'WARNING',
+      'ERROR',
+      'CRITICAL',
+    ]);
+    fireEvent.click(screen.getByRole('option', { name: 'WARNING' }));
+    fireEvent.click(email.getByRole('button', { name: /^Save changes/ }));
+    await waitFor(() =>
+      expect(patchConfig).toHaveBeenCalledWith({ values: { LOG_LEVEL: 'WARNING' } }),
+    );
+  });
+
+  it('names a default only when there is one to go back to', async () => {
+    await renderTab(
+      makeConfig({
+        entries: [
+          entry({ key: 'SMTP_HOST', category: 'email', value: 'mx.test', default: '' }),
+          entry({ key: 'SMTP_FROM_NAME', category: 'email', value: 'Acme', default: 'Gateway' }),
+        ],
+        missing: [],
+        pending_restart: [],
+      }),
+    );
+    const email = within(section('Email (SMTP)'));
+
+    expect(email.getByText('Gateway')).toBeInTheDocument();
+    expect(email.getAllByText(/^Default:/)).toHaveLength(1);
   });
 });
 
@@ -3066,5 +3533,152 @@ describe('security-relevant settings', () => {
       secrets: { MY_REGION: false },
       password: 'admin-password',
     });
+  });
+});
+
+describe('an administrator who confirms through single sign-on', () => {
+  /** Back from the provider, confirmed: no password is asked for. */
+  function confirmedSso() {
+    const settle = vi.fn();
+    adminSso.current = {
+      provider: { id: 'okta', name: 'Okta' },
+      purpose: 'admin_action',
+      confirmed: true,
+      draft: null,
+      settle,
+      returnTo: '/dashboard/admin/settings',
+      userId: 'u-admin',
+    };
+    return settle;
+  }
+
+  function guardedConfig(): ConfigResponse {
+    const base = makeConfig();
+    return {
+      ...base,
+      entries: base.entries.map((item) => ({ ...item, security_relevant: true })),
+    };
+  }
+
+  afterEach(() => {
+    adminSso.current = null;
+  });
+
+  it('spends the confirmation on a guarded save, so the next one asks again', async () => {
+    const settle = confirmedSso();
+    await renderTab(guardedConfig());
+    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
+    save('Email (SMTP)');
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByLabelText('Your password')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Identity confirmed. You can continue.')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(patchConfig).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith();
+  });
+
+  it('sends nothing when one save would need it twice: two resets, or a reset and a change', async () => {
+    const settle = confirmedSso();
+    await renderTab(guardedConfig());
+    const email = within(section('Email (SMTP)'));
+    fireEvent.click(email.getByRole('button', { name: 'Reset SMTP_PASSWORD' }));
+    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
+    save('Email (SMTP)');
+
+    expect(
+      await screen.findByText(/confirms one change at a time\. Save the reset of SMTP_PASSWORD/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(patchConfig).not.toHaveBeenCalled();
+    expect(resetConfigKey).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it('still saves a single guarded reset with it', async () => {
+    const settle = confirmedSso();
+    await renderTab(guardedConfig());
+    const email = within(section('Email (SMTP)'));
+    fireEvent.click(email.getByRole('button', { name: 'Reset SMTP_PORT' }));
+    save('Email (SMTP)');
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(resetConfigKey).toHaveBeenCalledTimes(1));
+    expect(settle).toHaveBeenCalledWith();
+  });
+
+  it('spends it when the gateway refuses the save too', async () => {
+    const settle = confirmedSso();
+    const refusal = new APIError(
+      'BAD_REQUEST',
+      "Confirm your identity with your organization's sign-in first.",
+      400,
+    );
+    vi.mocked(patchConfig).mockRejectedValueOnce(refusal);
+    await renderTab(guardedConfig());
+    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
+    save('Email (SMTP)');
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => expect(settle).toHaveBeenCalledWith(refusal));
+  });
+
+  it('spends it on a backup with secret values, accepted or refused', async () => {
+    const settle = confirmedSso();
+    const refusal = new APIError('BAD_REQUEST', 'Confirm your identity first.', 400);
+    vi.mocked(exportConfigBackup)
+      .mockRejectedValueOnce(refusal)
+      .mockResolvedValueOnce({ schema_version: 1, secrets_included: true });
+    await renderTab();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Backup with secrets' }));
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Download backup with secret values?',
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Download' }));
+    await waitFor(() => expect(settle).toHaveBeenCalledWith(refusal));
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Download' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(settle).toHaveBeenLastCalledWith();
+    expect(settle).toHaveBeenCalledTimes(2);
+  });
+
+  it('spends it on a restore that changes security settings', async () => {
+    const settle = confirmedSso();
+    vi.mocked(restoreConfigBackup).mockResolvedValueOnce({
+      config: makeConfig(),
+      immutable_keys_preserved: [],
+      security_changes: ['app_config:ADMIN_EMAILS'],
+      secrets_not_restored: [],
+    });
+    vi.mocked(previewConfigRestore).mockResolvedValueOnce({
+      security_changes: ['app_config:ADMIN_EMAILS'],
+      secrets_not_restored: [],
+    });
+    await renderTab();
+    const payload = {
+      schema_version: 1,
+      secrets_included: false,
+      app_config: [{ key: 'ADMIN_EMAILS', value: 'mallory@example.com', source: 'admin' }],
+    };
+    const file = new File([JSON.stringify(payload)], 'backup.json', { type: 'application/json' });
+    Object.defineProperty(file, 'text', { value: async () => JSON.stringify(payload) });
+    fireEvent.change(screen.getByLabelText('Select configuration backup file'), {
+      target: { files: [file] },
+    });
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Restore configuration from backup?',
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore configuration' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(restoreConfigBackup).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith();
   });
 });
