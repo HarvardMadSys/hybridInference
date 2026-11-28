@@ -1943,13 +1943,35 @@ async def hard_delete_user(
         # lease expired must learn that here, before it touches the next store,
         # rather than at the final purge.
         if log_store is not None:
-            await op_store.renew_hard_delete_user_claim(user_id, claim_token)
-            await _run_hard_delete_stage_with_heartbeat(
-                log_store.hard_delete_user_data(user_id),
-                op_store=op_store,
-                user_id=user_id,
-                claim_token=claim_token,
+            # A renewal commits before the LogStore opens its transaction, so
+            # a worker stalled between the two had no lock. When both stores
+            # share one pool, guard the stage on a single connection that holds
+            # the claim's row lock and the fence lock throughout: a takeover
+            # cannot slip in, and a resume's fence check cannot slip through.
+            op_pool = getattr(op_store, "pool", None)
+            fence_secret = getattr(log_store, "fence_secret", None)
+            guard = (
+                op_store.hard_delete_claim_guard(user_id, claim_token, fence_secret=fence_secret)
+                if op_pool is not None
+                and fence_secret
+                and getattr(log_store, "pool", None) is op_pool
+                else None
             )
+            if guard is not None:
+                # No heartbeat here: the held row lock already makes a renewal
+                # impossible and a separate one would wait on our own lock.
+                async with guard as guarded_pool:
+                    await log_store.hard_delete_user_data(user_id, pool=guarded_pool)
+            else:
+                # Different databases: keep the independent-transaction path,
+                # whose fence and heartbeat are the best available fence.
+                await op_store.renew_hard_delete_user_claim(user_id, claim_token)
+                await _run_hard_delete_stage_with_heartbeat(
+                    log_store.hard_delete_user_data(user_id),
+                    op_store=op_store,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                )
             fence_established = True
 
         # Purge stored Responses API rows (openai_responses). After the fence,

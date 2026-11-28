@@ -1223,7 +1223,7 @@ class PostgresLogStore(LogStore):
 
     # -- admin: hard-delete user-owned rows ---------------------------------
 
-    async def hard_delete_user_data(self, user_id: str) -> dict[str, int]:
+    async def hard_delete_user_data(self, user_id: str, *, pool: Any = None) -> dict[str, int]:
         """Wipe ``api_logs``, ``user_usage_daily`` and ``email_broadcast_recipients`` for *user_id*.
 
         All DELETEs run in a single transaction.  Returns row counts parsed
@@ -1268,6 +1268,10 @@ class PostgresLogStore(LogStore):
         called. This LogStore deliberately never queries ``users`` because
         the stores may use different databases. The durable claim prevents
         resume while this fence-and-purge transaction is in progress.
+
+        *pool* overrides this store's pool so the caller can run the purge on
+        a connection that already holds the claim's row lock and the fence
+        lock (see ``PostgresOperationalStore.hard_delete_claim_guard``).
         """
         import asyncpg as _asyncpg
 
@@ -1277,7 +1281,7 @@ class PostgresLogStore(LogStore):
             except (ValueError, IndexError):
                 return 0
 
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with (pool or self.pool).acquire() as conn, conn.transaction():
             # Acquire the EXCLUSIVE advisory lock. This blocks until all
             # in-flight shared-lock holders (concurrent log writers and any
             # resume) commit, then prevents new shared lockers from

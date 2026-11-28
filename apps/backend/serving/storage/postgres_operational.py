@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+from contextlib import asynccontextmanager
 from datetime import UTC, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
@@ -46,7 +47,11 @@ from serving.storage.base import (
     ResetRedemption,
     Row,
 )
-from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
+from serving.storage.erasure_fence import (
+    fence_account_advisory_key,
+    fence_account_digest,
+    lock_fence_keys_shared,
+)
 from serving.storage.phone_auth import PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
 from serving.storage.sso import PostgresSsoMixin
@@ -56,7 +61,7 @@ from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
@@ -1059,6 +1064,56 @@ class PostgresOperationalStore(
         """
         pool = SingleConnectionPool(connection)
         return PostgresOperationalStore(pool, request_pool=pool, fence_secret=self._fence_secret)
+
+    @asynccontextmanager
+    async def hard_delete_claim_guard(
+        self, user_id: str, claim_token: str, *, fence_secret: str | None = None
+    ) -> AsyncIterator[Any]:
+        """Hold the claim and erasure-fence locks across a LogStore stage.
+
+        A renewal commits before the LogStore opens its transaction, so a
+        worker stalled between the two has no lock at all: an operator who
+        wrongly confirms it stopped could take over the claim and resume the
+        account, and the old worker would then still establish the fence and
+        purge a live account. When both stores share this pool, the gap is
+        closed here: one connection holds the user row lock (the same lock a
+        takeover and a resume need) and the fence's exclusive advisory lock
+        from the claim check until the LogStore stage commits. The yielded
+        pool runs that stage on this same transaction; callers must not do
+        other work on it concurrently.
+
+        Raises:
+            HardDeleteStateChanged: The claim was already superseded before
+                the guard was taken; the stage must not start.
+        """
+        secret = fence_secret or self._fence_secret
+        if not secret:
+            raise HardDeleteStateChanged(
+                f"Account {user_id} has no erasure-fence secret; a guarded "
+                "hard delete cannot be established."
+            )
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT hard_delete_pending, hard_delete_claim_token "
+                "FROM users WHERE id = $1 FOR UPDATE",
+                user_id,
+            )
+            if (
+                row is None
+                or not row["hard_delete_pending"]
+                or row["hard_delete_claim_token"] != claim_token
+            ):
+                raise HardDeleteStateChanged(
+                    f"Account {user_id} no longer belongs to hard-delete claim {claim_token}."
+                )
+            fence_key = fence_account_digest(user_id, secret)
+            # Resume checks this fence under a shared lock before taking the
+            # user row lock. Holding it exclusively here keeps a resumed
+            # account from escaping the purge while the row lock is held.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1)", fence_account_advisory_key(fence_key)
+            )
+            yield SingleConnectionPool(conn)
 
     # -- lifecycle -----------------------------------------------------------
 

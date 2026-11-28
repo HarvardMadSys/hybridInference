@@ -195,6 +195,19 @@ class CachedOperationalStore(OperationalStore):
         """
         return self._store.on_connection(connection)  # type: ignore[attr-defined]
 
+    def hard_delete_claim_guard(
+        self, user_id: str, claim_token: str, *, fence_secret: str | None = None
+    ) -> Any:
+        """The unwrapped store's lock-holding guard for the LogStore stage (PostgreSQL only).
+
+        Only stores backed by one shared pool can offer it; other stores return
+        None and the caller keeps its independent-transaction path.
+        """
+        guard = getattr(self._store, "hard_delete_claim_guard", None)
+        if guard is None:
+            return None
+        return guard(user_id, claim_token, fence_secret=fence_secret)
+
     # -- lifecycle (delegated, not cached) -----------------------------------
 
     async def initialize(self) -> None:

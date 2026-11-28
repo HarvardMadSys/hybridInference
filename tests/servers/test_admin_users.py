@@ -3321,6 +3321,38 @@ async def test_hard_delete_returns_409_when_its_claim_is_lost_mid_stage(admin_cl
     op_store.release_hard_delete_user_claim.assert_awaited_once_with("u1", "claim-token")
 
 
+@pytest.mark.asyncio
+async def test_committed_final_purge_survives_a_late_renewal(admin_client, fast_heartbeat):
+    """The final purge rechecks its token under the row lock, so a renewal that
+    lands after its commit must not cancel post-commit work or turn a finished
+    deletion into a 409."""
+    client, op_store, log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status="deleted")
+    log_store.account_has_erasure_fence.return_value = False
+    committed = asyncio.Event()
+
+    async def _renew(*_args):
+        if committed.is_set():
+            # The heartbeat found the row the purge just deleted. This is the
+            # race the final stage must be outside the heartbeat for.
+            raise HardDeleteStateChanged("the row is gone: the purge committed")
+
+    op_store.renew_hard_delete_user_claim.side_effect = _renew
+
+    async def _purge(*_args, **_kwargs):
+        committed.set()
+        # Post-commit work: cache invalidation and the pool reset must run.
+        await asyncio.sleep(0.08)
+        return {"users": 1}
+
+    op_store.hard_delete_user.side_effect = _purge
+
+    resp = await client.post("/admin/users/u1/hard-delete", headers=AUTH, json={"confirm": True})
+
+    assert resp.status_code == 200, resp.text
+    op_store.hard_delete_user.assert_awaited_once()
+
+
 # ========================================================================
 # Batch approval
 # ========================================================================
