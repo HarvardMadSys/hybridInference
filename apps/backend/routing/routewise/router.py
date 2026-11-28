@@ -3198,10 +3198,11 @@ class RouteWiseRouter:
             tracked_tokens = self._tracked_prefill_tokens(messages, params)
         affinity_key = req_ctx.get().get("affinity_key") or None
         # Known limitation: these helpers hash the caller's raw messages, while
-        # OpenAICompatAdapter hoists system messages before the wire request,
-        # and a hint has one slot per (affinity_key, endpoint). Shared prefix
-        # normalization and keying are owned by the #1636 locality lane; do not
-        # duplicate those helpers here.
+        # OpenAICompatAdapter hoists system messages before the wire request.
+        # Appending a system message later can therefore leave this raw-message
+        # anchor valid even though the upstream prompt prefix changed. #1636
+        # adds locality selection and anchor checks, but it does not normalize
+        # system messages; that cache-identity issue is tracked separately.
         fingerprint = conversation_fingerprint(
             messages,
             tools=params.get("tools") if params is not None else None,
