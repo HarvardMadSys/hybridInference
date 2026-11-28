@@ -852,7 +852,7 @@ async def test_perf_summary_days_clamped(admin_client_capture, query_string, exp
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("query_string", "expected_hours"),
-    [("?hours=1", 1), ("?hours=6", 6), ("?hours=99", 24), ("?hours=0", 1), ("?hours=6&days=30", 6)],
+    [("?hours=1", 1), ("?hours=6", 6), ("?hours=23", 23), ("?hours=0", 1), ("?hours=6&days=30", 6)],
 )
 @pytest.mark.parametrize("path", ["performance", "performance/trend"])
 async def test_perf_hours_window_narrows_the_day(
@@ -874,6 +874,23 @@ async def test_perf_hours_window_narrows_the_day(
     body = resp.json()
     assert body["days"] == 1
     assert body["hours"] == expected_hours
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_string", ["?hours=24", "?hours=99", "?hours=24&days=30"])
+@pytest.mark.parametrize("path", ["performance", "performance/trend"])
+async def test_perf_a_full_day_of_hours_is_one_day(admin_client_capture, path, query_string):
+    """``hours`` of a day or more is the plain one-day window, not a second form of it."""
+    client, calls, _logger = admin_client_capture
+    resp = await client.get(f"/admin/recent-requests/{path}{query_string}")
+    assert resp.status_code == 200, resp.text
+
+    query, args = calls["fetch"][0]
+    assert args[0] == 1
+    assert "l.timestamp >= $2" not in query
+    body = resp.json()
+    assert body["days"] == 1
+    assert body["hours"] is None
 
 
 @pytest.mark.asyncio

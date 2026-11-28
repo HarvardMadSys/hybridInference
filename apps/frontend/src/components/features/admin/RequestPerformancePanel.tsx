@@ -90,8 +90,11 @@ function sampleSummary(group: AdminRequestPerfGroup): string {
  * week averages a bad afternoon away, and its 7/30/90d trends bucket six hours
  * to a day wide — too coarse to see the swing at all. The panel therefore
  * defaults to a day (an hourly trend), offers one or six hours for a spike
- * happening now (5- and 15-minute buckets), and a week or a month to compare
- * against.
+ * happening now (5- and 15-minute buckets), and a week to compare against.
+ *
+ * No longer window: these scans hold the backend's one perf lock with no
+ * statement budget, so a month-wide percentile scan would queue every other
+ * admin's summary, trend and offload load behind it.
  */
 type PerfWindow = { value: string; label: string; hours?: number; days?: number };
 const PERF_WINDOWS: readonly PerfWindow[] = [
@@ -99,7 +102,6 @@ const PERF_WINDOWS: readonly PerfWindow[] = [
   { value: '6h', label: '6h', hours: 6 },
   { value: '24h', label: '24h', days: 1 },
   { value: '7d', label: '7d', days: 7 },
-  { value: '30d', label: '30d', days: 30 },
 ];
 const DEFAULT_WINDOW = PERF_WINDOWS[2];
 const WINDOW_OPTIONS = PERF_WINDOWS.map(({ value, label }) => ({ value, label }));

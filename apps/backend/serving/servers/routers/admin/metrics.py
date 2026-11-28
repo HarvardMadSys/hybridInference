@@ -1679,9 +1679,12 @@ def _clamp_perf_window(days: int, hours: int | None) -> tuple[int, int | None]:
 
     A given ``hours`` wins, and ``days`` then becomes 1 — the day that bounds the
     scan (see :func:`_perf_window_start`), and the value the response reports.
+    A full day of hours is ``days=1`` exactly, so it shares that form, cache
+    entry and ``hours: null``.
     """
     if hours is not None:
-        return 1, max(1, min(hours, _PERF_MAX_HOURS))
+        hours = max(1, min(hours, _PERF_MAX_HOURS))
+        return 1, (hours if hours < _PERF_MAX_HOURS else None)
     return max(1, min(days, 90)), None
 
 

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminRequestPerfGroup } from '@/lib/api/admin';
 import { RequestPerformancePanel, routeKeyOf } from './RequestPerformancePanel';
 import { bucketLabel, bucketWidthLabel, buildTrendPoints } from './EndpointTrendCharts';
-import { chooseOption } from '@/test-utils/select';
+import { chooseOption, openOptions } from '@/test-utils/select';
 
 vi.mock('@/lib/api/admin', () => ({
   getRecentRequestsPerformance: vi.fn(),
@@ -232,6 +232,15 @@ describe('RequestPerformancePanel', () => {
     expect(weekCall).not.toHaveProperty('hours');
     // Changing the window closes the open route: its chart described the hour.
     await waitFor(() => expect(screen.queryByTestId('endpoint-trend-ttft')).toBeNull());
+  });
+
+  it('offers no window longer than a week', () => {
+    render(<RequestPerformancePanel {...defaultProps} />);
+    const trigger = screen.getByRole('combobox', { name: 'Performance window' });
+    const options = within(openOptions(trigger))
+      .getAllByRole('option')
+      .map((option) => option.textContent);
+    expect(options).toEqual(['1h', '6h', '24h', '7d']);
   });
 
   it('reloads on a refresh key change and asks the backend to skip its cache', async () => {
