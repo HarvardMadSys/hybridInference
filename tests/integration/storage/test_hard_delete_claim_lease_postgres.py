@@ -1,4 +1,4 @@
-"""Hard-delete claim lease semantics against real PostgreSQL (0016).
+"""Hard-delete claim lease semantics against real PostgreSQL (0029).
 
 Covers the exclusion, recovery and fencing rules the lease exists for:
 

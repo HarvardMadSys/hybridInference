@@ -329,6 +329,47 @@ class TestMain:
         assert calls == []
         assert "Nothing was changed" in capsys.readouterr().err
 
+    def test_claimed_account_exits_1_with_guidance_not_a_traceback(self, monkeypatch, capsys):
+        """A claimed account must produce the CLI's message, not an exception dump."""
+        import asyncpg
+
+        from serving.exceptions import HardDeleteStateChanged
+
+        class _Settings:
+            db_user = "u"
+            db_host = "h"
+            db_port = 5432
+            db_name = "d"
+            db_password = "p"
+
+        class _Pool:
+            async def close(self) -> None:
+                pass
+
+        async def _pool(**_kwargs) -> _Pool:
+            return _Pool()
+
+        class _Store:
+            async def get_user_by_login_name(self, name: str) -> dict[str, object]:
+                return {"id": "u1", "login_name": name, "status": "deleted"}
+
+            async def get_user_by_email(self, _email: str) -> None:
+                return None
+
+            async def update_user_fields(self, *_args: object, **_kwargs: object) -> None:
+                raise HardDeleteStateChanged("Account u1 has a hard-delete in progress.")
+
+        monkeypatch.setattr("serving.config.settings.DatabaseSettings", _Settings)
+        monkeypatch.setattr(asyncpg, "create_pool", _pool)
+        monkeypatch.setattr(cli, "AccountStore", lambda pool: _Store())
+        monkeypatch.setattr(cli, "prompt_new_password", lambda _identifier: STRONG)
+
+        assert cli.main(["cli-claim-test"]) == 1
+        err = capsys.readouterr().err
+        assert "permanently deleted" in err
+        assert "hard-delete recovery procedure" in err
+        assert "Traceback" not in err
+
 
 async def test_the_database_is_reached_with_the_db_settings_alone(monkeypatch):
     """An invalid unrelated setting must not stop the recovery tool."""
