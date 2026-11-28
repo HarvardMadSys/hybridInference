@@ -40,6 +40,8 @@ from serving.audit import AuditActor, AuditTarget
 from serving.batch.admission import declared_length_exceeds
 from serving.batch.config import batch_config, may_use_batch
 from serving.batch.delivery import (
+    DOWNLOAD_MIN_BYTES_PER_SECOND,
+    DOWNLOAD_RATE_GRACE_SECONDS,
     DOWNLOAD_RETRY_AFTER_SECONDS,
     DOWNLOAD_SEND_TIMEOUT_SECONDS,
     DownloadInterrupted,
@@ -274,9 +276,12 @@ def jsonl_download(
     :data:`serving.batch.delivery.MAX_DOWNLOADS`), and with none free the
     download is refused 429 before anything is read. The response closes its
     body however it ends, which gives the slot back, and it ends once its
-    client reads nothing of it for ``DOWNLOAD_SEND_TIMEOUT_SECONDS``.
+    client reads nothing of it for ``DOWNLOAD_SEND_TIMEOUT_SECONDS``, or reads
+    it more slowly than ``DOWNLOAD_MIN_BYTES_PER_SECOND`` on average once it is
+    ``DOWNLOAD_RATE_GRACE_SECONDS`` behind that pace.
     """
     send_timeout = None
+    min_send_rate = None
     if owner is not None:
         held = hold_download(body, owner)
         if held is None:
@@ -287,9 +292,15 @@ def jsonl_download(
             )
         body = held
         send_timeout = DOWNLOAD_SEND_TIMEOUT_SECONDS
+        min_send_rate = DOWNLOAD_MIN_BYTES_PER_SECOND or None
     request.scope.setdefault("state", {})[STREAMING_RESPONSE_SCOPE_STATE_KEY] = True
     return ClosingStreamingResponse(
-        body, media_type="application/jsonl", headers=headers, send_timeout=send_timeout
+        body,
+        media_type="application/jsonl",
+        headers=headers,
+        send_timeout=send_timeout,
+        min_send_rate=min_send_rate,
+        send_rate_grace=DOWNLOAD_RATE_GRACE_SECONDS,
     )
 
 

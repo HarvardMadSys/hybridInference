@@ -74,7 +74,7 @@ MAX_DOWNLOAD_SECONDS = 2 * 3600
 #: Downloads rendered from a batch's rows (result files, exports, stored
 #: requests) one process serves at once, in all and per owner. Each renders on
 #: the event loop and holds a page of up to :data:`PAGE_BYTES` while its client
-#: reads, however slowly. The counts are this process's own: a deployment of
+#: reads. The counts are this process's own: a deployment of
 #: several processes serves as many in each.
 MAX_DOWNLOADS = 8
 MAX_DOWNLOADS_PER_OWNER = 2
@@ -84,6 +84,16 @@ DOWNLOAD_RETRY_AFTER_SECONDS = 5
 #: ended, which gives the slot back: a client that stops reading would
 #: otherwise keep it until the stream cap (``STREAM_REQUEST_TIMEOUT_SECONDS``).
 DOWNLOAD_SEND_TIMEOUT_SECONDS = 60.0
+#: So is one whose client reads it, but more slowly than this many bytes a
+#: second on average, once it is :data:`DOWNLOAD_RATE_GRACE_SECONDS` behind
+#: that pace: taking a little now and then keeps clear of the send timeout, and
+#: would keep the slot as long. Only time spent waiting on the client counts
+#: (``serving.servers.streaming_response._Pace``). 16 KiB/s, about 130 kbit/s,
+#: is far below a slow real link, which it never ends whatever the file's
+#: size, and far above the 64 KiB a minute the send timeout alone asks of a
+#: client. 0 turns it off.
+DOWNLOAD_MIN_BYTES_PER_SECOND = 16 * 1024
+DOWNLOAD_RATE_GRACE_SECONDS = 60.0
 
 #: This process's rendered downloads, by owner (see :func:`hold_download`).
 _downloads: Counter[str] = Counter()

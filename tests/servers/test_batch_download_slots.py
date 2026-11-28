@@ -1,13 +1,15 @@
 """Rendered batch downloads are refused, not queued, when the process has no slot free (M27).
 
 A download holding a slot is ended once its client reads nothing of it for a
-while: a client that stopped reading would otherwise keep the slot until the
-stream cap, an hour by default.
+while, or reads it more slowly than a minimum rate: a client that stopped
+reading, or that takes only a little now and then, would otherwise keep the
+slot until the stream cap, an hour by default.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -168,4 +170,78 @@ async def test_a_held_download_goes_out_whole_in_parts(monkeypatch):
     assert all(len(part["body"]) <= SEND_PART_BYTES for part in parts)
     assert b"".join(part["body"] for part in parts) == large + b"end\n"
     assert [part["more_body"] for part in parts] == [True] * (len(parts) - 1) + [False]
+    assert dict(delivery._downloads) == {}
+
+
+@pytest.mark.parametrize(
+    ("floor", "grace", "ended"),
+    [
+        (32 * 1024 * 1024, 0.05, True),
+        (320 * 1024, 0.05, False),
+        (32 * 1024 * 1024, 5.0, False),
+    ],
+    ids=["floor-above-the-client", "floor-below-the-client", "grace-longer-than-the-download"],
+)
+@pytest.mark.asyncio
+async def test_a_client_reading_below_the_minimum_rate_ends_its_download_and_frees_its_slot(
+    monkeypatch, caplog, floor, grace, ended
+):
+    """The same client, taking a 64 KiB part every 20 ms (about 3 MiB/s), under three settings."""
+    monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
+    monkeypatch.setattr(files, "DOWNLOAD_MIN_BYTES_PER_SECOND", floor)
+    monkeypatch.setattr(files, "DOWNLOAD_RATE_GRACE_SECONDS", grace)
+    parts = 8
+    payload = b"x" * (parts * SEND_PART_BYTES)
+    closed: list[bool] = []
+
+    async def body():
+        try:
+            yield payload
+        finally:
+            closed.append(True)
+
+    scope = _scope()
+    response = files.jsonl_download(Request(scope), body(), headers={}, owner=OWNER)
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            await asyncio.sleep(0.02)
+        sent.append(message)
+
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(response(scope, _connected, send), timeout=5)
+
+    bodies = [message for message in sent if message["type"] == "http.response.body"]
+    events = [getattr(record, "event", None) for record in caplog.records]
+    if ended:
+        # Ended mid-download, as when the client goes away: the last part never went.
+        assert len(bodies) < parts
+        assert all(message["more_body"] for message in bodies)
+        assert events.count("stream_send_too_slow") == 1
+    else:
+        assert b"".join(message["body"] for message in bodies) == payload
+        assert bodies[-1]["more_body"] is False
+        assert "stream_send_too_slow" not in events
+    assert "stream_send_timeout" not in events
+    assert closed == [True]
+    assert dict(delivery._downloads) == {}
+
+
+@pytest.mark.asyncio
+async def test_only_a_held_download_is_held_to_the_minimum_rate(monkeypatch):
+    monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
+    held = files.jsonl_download(Request(_scope()), _never(), headers={}, owner=OWNER)
+    assert held.min_send_rate == delivery.DOWNLOAD_MIN_BYTES_PER_SECOND
+    assert held.send_rate_grace == delivery.DOWNLOAD_RATE_GRACE_SECONDS
+    await held.body_iterator.aclose()
+    # An upload, sent as stored, holds no slot and keeps no pace.
+    upload = files.jsonl_download(Request(_scope()), _never(), headers={})
+    assert upload.min_send_rate is None and upload.send_timeout is None
+    # 0 turns the floor off; the send timeout still applies.
+    monkeypatch.setattr(files, "DOWNLOAD_MIN_BYTES_PER_SECOND", 0)
+    unpaced = files.jsonl_download(Request(_scope()), _never(), headers={}, owner=OWNER)
+    assert unpaced.min_send_rate is None
+    assert unpaced.send_timeout == delivery.DOWNLOAD_SEND_TIMEOUT_SECONDS
+    await unpaced.body_iterator.aclose()
     assert dict(delivery._downloads) == {}

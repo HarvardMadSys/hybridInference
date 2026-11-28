@@ -6,19 +6,34 @@ how many ran at once. Now each takes a slot, per owner and per process, given
 back however the download ends, even when its response is never run; and each
 response or request is released as soon as its line is rendered, and sent
 about every ``_SEND_BYTES``, rather than kept until the page ends.
+
+A client that reads, but only a little now and then, kept its slot until the
+stream cap too; a download is now held to a minimum average rate, measured on
+the time it waits on its client. The tests of that run the shipped settings on
+a clock that moves only as the client and the body say.
 """
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import json
+import logging
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
+from starlette.requests import Request
 
 from serving.batch import delivery
+from serving.servers import streaming_response
+from serving.servers.routers import files
+from serving.servers.streaming_response import SEND_PART_BYTES
 from tests.unit.serving.test_batch_delivery_pages import PagedStore
+
+MIB = 1024 * 1024
 
 
 async def _body(lines: int = 2):
@@ -140,3 +155,116 @@ async def test_a_request_export_sends_its_page_in_parts(monkeypatch):
         + b"\n"
         for n in (1, 2, 3)
     )
+
+
+class _Clock:
+    """A monotonic clock that moves only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(streaming_response, "time", SimpleNamespace(monotonic=fake.monotonic))
+    return fake
+
+
+def _scope() -> dict[str, Any]:
+    return {
+        "type": "http",
+        "asgi": {"spec_version": "2.3"},
+        "method": "GET",
+        "path": "/v1/files/file-output/content",
+        "headers": [],
+        "query_string": b"",
+    }
+
+
+async def _connected() -> dict[str, Any]:
+    """An ASGI ``receive`` whose client never goes away."""
+    await asyncio.Event().wait()
+    return {"type": "http.disconnect"}
+
+
+async def _download(body: Any, clock: _Clock, *, seconds_per_part: float) -> list[dict[str, Any]]:
+    """The body parts a client gets of a held download when it takes each in *seconds_per_part*."""
+    scope = _scope()
+    response = files.jsonl_download(Request(scope), body, headers={}, owner="alice")
+    got: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] != "http.response.body":
+            return
+        clock.now += seconds_per_part
+        await anyio.sleep(0)  # the send waits on the client meanwhile
+        got.append(message)
+
+    await response(scope, _connected, send)
+    return got
+
+
+async def _mebibytes(count: int, closed: list[bool] | None = None):
+    try:
+        for _ in range(count):
+            yield b"x" * MIB
+    finally:
+        if closed is not None:
+            closed.append(True)
+
+
+def _ended(caplog) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) in {"stream_send_too_slow", "stream_send_timeout"}
+    ]
+
+
+async def test_a_client_reading_below_the_minimum_rate_is_ended_and_frees_its_slot(clock, caplog):
+    # 16 KiB/s gives a 64 KiB part 4 s. A client taking 4.5 s (about 14 KiB/s)
+    # falls half a second behind on each, and is a minute behind after 120.
+    assert SEND_PART_BYTES / delivery.DOWNLOAD_MIN_BYTES_PER_SECOND == 4.0
+    assert delivery.DOWNLOAD_RATE_GRACE_SECONDS == 60.0
+    closed: list[bool] = []
+    with caplog.at_level(logging.WARNING):
+        got = await _download(_mebibytes(16, closed), clock, seconds_per_part=4.5)
+
+    # Ended about 8 MiB into 16, and the last part never went. (A send takes no
+    # real time on this clock, so one that overruns its allowance still goes:
+    # the download ends at the first send left none, the 129th part, where a
+    # real clock cuts the 121st short.)
+    assert 120 <= len(got) <= 128
+    assert all(part["more_body"] for part in got)
+    [record] = _ended(caplog)
+    assert record.event == "stream_send_too_slow"
+    assert f"after {len(got) * SEND_PART_BYTES} bytes" in record.getMessage()
+    assert closed == [True]
+    assert dict(delivery._downloads) == {}
+
+
+async def test_a_client_reading_above_the_minimum_rate_gets_the_whole_download(clock, caplog):
+    # About 18 KiB/s, far slower than a bad link: it gains half a second a part.
+    with caplog.at_level(logging.WARNING):
+        got = await _download(_mebibytes(16), clock, seconds_per_part=3.5)
+
+    assert b"".join(part["body"] for part in got) == b"x" * (16 * MIB)
+    assert got[-1]["more_body"] is False
+    assert _ended(caplog) == []
+    assert dict(delivery._downloads) == {}
+
+
+async def test_time_spent_rendering_is_not_held_against_the_client(clock):
+    async def slow_to_render():
+        for _ in range(4):
+            clock.now += 600  # ten minutes a MiB, all of it the gateway's own
+            yield b"x" * MIB
+
+    got = await _download(slow_to_render(), clock, seconds_per_part=0.0)
+
+    assert b"".join(part["body"] for part in got) == b"x" * (4 * MIB)
+    assert dict(delivery._downloads) == {}
