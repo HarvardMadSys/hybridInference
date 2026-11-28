@@ -32,7 +32,8 @@ sys.path.insert(0, str(REPO / "apps" / "backend"))
 _INTERPOLATION = re.compile(r"^\$\{(?P<var>[A-Z_]+):?-(?P<default>.*)\}$", re.DOTALL)
 
 # Anything that would identify one particular deployment. Matched
-# case-insensitively against every service's env vars and build args.
+# case-insensitively against every key and value in the Compose files below,
+# variable names aside.
 _DEPLOYMENT_MARKERS = (
     "freeinference",
     "junchengyang",
@@ -41,6 +42,18 @@ _DEPLOYMENT_MARKERS = (
     "13224568",  # the site's Statcounter project
     "2d8ab84a",  # ...and its security key
 )
+
+# The base file and the overlays the Makefile and gateway_ops layer on it. A
+# deployment's own overlay lives in its distribution, with its identity.
+_COMPOSE_FILES = sorted(COMPOSE.parent.glob("docker-compose*.yml"))
+
+# A variable's name is wiring, not something a fresh clone shows, so it is
+# blanked before matching: `${NAME:-default}` keeps only its default, and
+# `$NAME` (or the shell's `$$NAME`) drops out.
+_VARIABLE_NAME = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*")
+
+# Blocks whose keys, or `NAME=` list entries, are variable names.
+_VARIABLE_BLOCKS = frozenset({"environment", "args"})
 
 
 def _compose() -> dict:
@@ -62,45 +75,100 @@ def _compose_defaults() -> dict[str, str]:
     return defaults
 
 
-def _service_values() -> dict[str, str]:
-    """Every service's env vars and build args as written, keyed by where they are.
+def _keys_and_values(
+    node: object, where: str = "", variables: bool = False
+) -> list[tuple[str, str]]:
+    """Every key and scalar in a parsed Compose file, with where it sits.
 
-    A value is checked whole, so a literal counts as well as an
-    interpolation's default: a clone that supplies nothing gets either one.
+    ``variables`` is set inside an ``environment`` or build ``args`` block,
+    whose keys (or ``NAME=`` list entries) are variable names and are left out.
     """
-    values: dict[str, str] = {}
-    for service, spec in _compose()["services"].items():
-        build = spec.get("build")
-        blocks = {
-            "environment": spec.get("environment"),
-            "build.args": build.get("args") if isinstance(build, dict) else None,
-        }
-        for kind, block in blocks.items():
-            entries = (
-                dict(entry.partition("=")[::2] for entry in block)  # `- NAME=value`
-                if isinstance(block, list)
-                else block or {}
-            )
-            for name, value in entries.items():
-                values[f"{service}.{kind}.{name}"] = "" if value is None else str(value)
-    return values
+    found: list[tuple[str, str]] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            here = f"{where}.{key}" if where else str(key)
+            if not variables:
+                found.append((here, str(key)))
+            found += _keys_and_values(value, here, key in _VARIABLE_BLOCKS)
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            if variables and isinstance(item, str):
+                name, _, value = item.partition("=")
+                found += _keys_and_values(value, f"{where}.{name}")
+            else:
+                found += _keys_and_values(item, f"{where}[{index}]")
+    elif node is not None:
+        found.append((where, _VARIABLE_NAME.sub("$", str(node))))
+    return found
 
 
-def test_no_compose_default_names_a_deployment() -> None:
+def _offenders(compose: dict) -> dict[str, str]:
+    """What in a parsed Compose file names a deployment, keyed by where it sits."""
+    return {
+        where: text
+        for where, text in _keys_and_values(compose)
+        if any(marker in text.lower() for marker in _DEPLOYMENT_MARKERS)
+    }
+
+
+@pytest.mark.parametrize("path", _COMPOSE_FILES, ids=lambda path: path.name)
+def test_no_compose_file_names_a_deployment(path: Path) -> None:
     """A clone that supplies nothing must not come up as somebody's site.
 
-    Every service counts, not only the backend and the console build: a value
-    in any of them reaches a fresh clone just the same.
+    All of a Compose file reaches a fresh clone as written: every service's
+    environment, build args, labels, image, command and env_file, and the
+    project, network and volume names. So all of it is checked.
     """
-    offenders = {
-        where: value
-        for where, value in _service_values().items()
-        if any(marker in value.lower() for marker in _DEPLOYMENT_MARKERS)
-    }
+    offenders = _offenders(yaml.safe_load(path.read_text()))
     assert not offenders, (
-        "these compose values would brand a fresh clone as someone else's "
-        f"deployment; move them into a distribution overlay: {offenders}"
+        f"{path.name} would brand a fresh clone as someone else's deployment; "
+        f"move these into a distribution overlay: {offenders}"
     )
+
+
+@pytest.mark.parametrize(
+    ("service", "offender"),
+    [
+        (
+            {"environment": {"SITE_HINT": "${SITE_HINT-https://freeinference.org}"}},
+            "environment.SITE_HINT",
+        ),
+        ({"environment": {"SITE_TAGLINE": "FreeInference"}}, "environment.SITE_TAGLINE"),
+        (
+            {"environment": {"ORIGIN": "https://${HOST:-api.freeinference.org}"}},
+            "environment.ORIGIN",
+        ),
+        ({"environment": ["SITE_NAME=FreeInference", "PASSTHROUGH"]}, "environment.SITE_NAME"),
+        ({"build": {"args": ["NEXT_PUBLIC_SITE=FreeInference"]}}, "build.args.NEXT_PUBLIC_SITE"),
+        (
+            {"labels": {"org.opencontainers.image.vendor": "Harvard MadSys"}},
+            "labels.org.opencontainers.image.vendor",
+        ),
+        ({"labels": {"org.freeinference.site": "true"}}, "labels.org.freeinference.site"),
+        ({"image": "registry.freeinference.org/backend:latest"}, "image"),
+        ({"container_name": "freeinference-backend"}, "container_name"),
+        ({"command": ["serve", "--site", "freeinference"]}, "command[2]"),
+        ({"env_file": "${ENV_FILE:-/srv/freeinference/.env}"}, "env_file"),
+    ],
+)
+def test_a_deployment_is_found_wherever_it_is_named(service: dict, offender: str) -> None:
+    """Each place a fresh clone could get a deployment's name from is caught."""
+    assert list(_offenders({"services": {"svc": service}})) == [f"services.svc.{offender}"]
+
+
+@pytest.mark.parametrize(
+    "service",
+    [
+        {"environment": {"REGION": "${MADSYS_REGION:-}"}},
+        {"environment": {"MADSYS_REGION": "us-east"}},
+        {"environment": ["MADSYS_REGION=us-east", "MADSYS_ZONE"]},
+        {"build": {"args": {"MADSYS_BUILD": "1"}}},
+        {"command": ["sh", "-c", "echo $${MADSYS_SITE} $$MADSYS_ZONE"]},
+    ],
+)
+def test_a_variable_named_after_a_deployment_is_wiring_not_identity(service: dict) -> None:
+    """A clone never sees a variable's name, only its value or default."""
+    assert _offenders({"services": {"svc": service}}) == {}
 
 
 @pytest.mark.parametrize(
