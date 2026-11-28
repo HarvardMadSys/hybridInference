@@ -148,6 +148,17 @@ SSO_ONLY_DETAIL = (
     "This account belongs to an organization and signs in through single sign-on. "
     "It cannot have a password."
 )
+#: What a member is told when it asks to delete its account. Leaving is the
+#: organization's removal, which its administrators make.
+MEMBER_DELETE_DETAIL = (
+    "This account belongs to an organization. Ask an administrator of the organization "
+    "to remove it."
+)
+#: What a member is told when it asks to change its email: the address is what
+#: makes it a member (it is in the domains of the organization's connection).
+MEMBER_EMAIL_DETAIL = (
+    "This account belongs to an organization. Its email address cannot be changed."
+)
 
 
 def is_sso_only(user: Mapping[str, Any], membership: Mapping[str, Any] | None) -> bool:

@@ -473,6 +473,37 @@ async def test_a_member_signs_in_only_through_a_connection_of_its_organization(
     assert location(done)[1].get("sso") == ["complete"]
 
 
+async def test_a_member_neither_deletes_its_account_nor_changes_its_email(
+    app, idp, store, members_sign_straight_in
+):
+    root, headers, _ = await _platform_admin(app, store)
+    await _make_organization(root, headers)
+    alice, alice_headers, alice_id = await _member(app, idp, store)
+    # A change asked for before the account joined, whose link comes after.
+    token = secrets.token_urlsafe(32)
+    await store.create_verification_token(
+        token=token,
+        user_id=alice_id,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        pending_email="alice@elsewhere.org",
+    )
+
+    deleted = await alice.post(
+        "/auth/delete-account", json={"confirm": EMAIL}, headers=alice_headers
+    )
+    bound = await alice.post(
+        "/auth/email/bind", json={"email": "alice@elsewhere.org"}, headers=alice_headers
+    )
+    followed = await alice.get("/auth/verify-email", params={"token": token})
+
+    assert deleted.status_code == 403
+    assert "administrator of the organization" in deleted.json()["detail"]
+    assert bound.status_code == 403
+    assert followed.status_code == 403
+    account = await store.get_user_by_id(alice_id)
+    assert (account["status"], account["email"]) == ("active", EMAIL)
+
+
 async def test_a_member_links_no_identity_of_a_connection_its_organization_does_not_hold(
     app, idp, store, members_sign_straight_in
 ):

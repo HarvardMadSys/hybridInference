@@ -735,6 +735,9 @@ async def delete_own_account(
             detail="An administrator account cannot delete itself. "
             "Ask another administrator to delete it.",
         )
+    if await organizations.signs_in_through_sso_only(op_store, user_row):
+        # The organization owns a member's account: leaving is its removal.
+        raise HTTPException(status_code=403, detail=organizations.MEMBER_DELETE_DETAIL)
 
     identifier = account_identifier(user_row)
     if not identifier or body.confirm.strip().lower() != identifier.lower():
@@ -1045,6 +1048,9 @@ async def verify_email(
     if pending_email:
         owner = await op_store.get_user_by_id(token_row["user_id"])
         previous_email = owner.get("email") if owner else None
+        if owner and await organizations.signs_in_through_sso_only(op_store, owner):
+            # Asked for before the account became a member; it cannot change now.
+            raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
         if not await op_store.bind_user_email(token_row["user_id"], pending_email):
             raise HTTPException(
                 status_code=409,
@@ -1291,6 +1297,9 @@ async def bind_email(
         raise HTTPException(
             status_code=403, detail="Account is not active. Please contact support."
         )
+    if await organizations.signs_in_through_sso_only(op_store, user_row):
+        # A member's address is what keeps it in its organization's domains.
+        raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
 
     if (user_row.get("email") or "").strip().lower() == normalized_email and user_row.get(
         "email_verified"
