@@ -26,13 +26,12 @@ import type {
 import { useOrganizationMember } from '@/lib/hooks';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { AXIS_AMOUNT, RequestsTable, SeriesFigure, SpendByModel, seriesCurrency } from './figures';
 import type { MemberDialog } from './MemberDialogs';
 import { LimitBar, RetryButton, StatCard, useFailedRead } from './parts';
-import { compactNumber, memberStatus, periodLabel, relativeTime } from './text';
+import { compactNumber, errorText, memberStatus, periodLabel, relativeTime } from './text';
 
 /** What an organization administrator may do to a member, from the member's row. */
 export function memberActions(member: OrganizationMember): {
@@ -399,7 +398,7 @@ export function MemberDetailPanel({
           role="alert"
           action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(read.error)}
+          {errorText(t, read.error)}
         </AdminNotice>
       ) : (
         <>

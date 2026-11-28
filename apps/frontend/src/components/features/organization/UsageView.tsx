@@ -28,7 +28,6 @@ import {
 } from '@/lib/hooks';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { RequestsTable } from './figures';
@@ -43,7 +42,7 @@ import {
   useListPosition,
   useOrganizationPeriod,
 } from './parts';
-import { compactNumber, memberName } from './text';
+import { compactNumber, errorText, memberName } from './text';
 
 type UsageKind = 'requests' | 'models' | 'members';
 type StatusChoice = 'all' | 'ok' | 'errors';
@@ -76,9 +75,10 @@ function Failure({
   busy: boolean;
   onRetry: () => void;
 }) {
+  const t = useT();
   return (
     <AdminNotice role="alert" action={<RetryButton busy={busy} onRetry={onRetry} />}>
-      {getErrorMessage(error)}
+      {errorText(t, error)}
     </AdminNotice>
   );
 }

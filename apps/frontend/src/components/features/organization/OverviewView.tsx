@@ -10,7 +10,6 @@ import type { OrganizationPeriod } from '@/lib/api/organization';
 import { useOrganizationOverview } from '@/lib/hooks';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { AXIS_AMOUNT, SeriesFigure, SpendByModel, seriesCurrency } from './figures';
@@ -24,7 +23,7 @@ import {
   useFailedRead,
   useOrganizationPeriod,
 } from './parts';
-import { changePercent, compactNumber, memberName, previousPeriodLabel } from './text';
+import { changePercent, compactNumber, errorText, memberName, previousPeriodLabel } from './text';
 
 type Granularity = 'hour' | 'day';
 
@@ -117,7 +116,7 @@ export function OverviewView() {
           role="alert"
           action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(read.error)}
+          {errorText(t, read.error)}
         </AdminNotice>
       </div>
     );

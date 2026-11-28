@@ -25,7 +25,6 @@ import { Select } from '@/components/ui/Select';
 import type { AuditCategory, AuditEntry, OrganizationPeriod } from '@/lib/api/organization';
 import { useOrganizationAudit } from '@/lib/hooks';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import {
   Pager,
@@ -36,7 +35,7 @@ import {
   useLastPage,
   useListPosition,
 } from './parts';
-import { auditActor, auditDetails, auditEvent, auditTarget } from './text';
+import { auditActor, auditDetails, auditEvent, auditTarget, errorText } from './text';
 
 const PAGE_SIZE = 50;
 const SEARCH_DELAY_MS = 300;
@@ -192,7 +191,7 @@ export function AuditLogView() {
           role="alert"
           action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(read.error)}
+          {errorText(t, read.error)}
         </AdminNotice>
       ) : data.entries.length === 0 ? (
         <AdminEmptyState

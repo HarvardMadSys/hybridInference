@@ -7,6 +7,7 @@ import type {
   OrganizationRequest,
 } from '@/lib/api/organization';
 import type { Formatter } from '@/lib/i18n/useFormatter';
+import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { formatMoney, type Currency } from '@/lib/utils/money';
 
@@ -381,4 +382,46 @@ export function auditTarget(entry: AuditEntry, organizationName: string): string
   if (entry.target_type === 'organization') return organizationName;
   const email = entry.details ? text(entry.details.email) : null;
   return entry.target_email || email || entry.target_user_id || '—';
+}
+
+/**
+ * Why a read or a change of the organization console failed, in the reader's
+ * language where the console knows the reason: no connection, a timeout, a
+ * gateway that is down, failing or busy, a role that went (the routes answer
+ * 403 for that only), something no longer there (404), or a value the gateway
+ * does not take (422). Any other refusal keeps the gateway's own sentence,
+ * which names what to change.
+ */
+export function errorText(t: Translate, error: unknown): string {
+  if (!(error instanceof APIError)) return getErrorMessage(error);
+  switch (error.code) {
+    case 'NETWORK_ERROR':
+      return t('organization.error.network', 'Network error. Please check your connection');
+    case 'TIMEOUT_ERROR':
+      return t('organization.error.timeout', 'Request timeout. Please try again');
+    case 'SERVICE_UNAVAILABLE':
+      return t(
+        'organization.error.unavailable',
+        'Service temporarily unavailable. Please try again shortly',
+      );
+    case 'SERVER_ERROR':
+      return t('organization.error.server', 'Server error. Please try again in a moment');
+    case 'RATE_LIMIT_EXCEEDED':
+      return t('organization.error.rate_limited', 'Too many requests. Please try again later');
+    default:
+      break;
+  }
+  if (error.statusCode === 403) {
+    return t('organization.error.forbidden', 'Organization administrator access required.');
+  }
+  if (error.statusCode === 404) {
+    return t('organization.error.not_found', 'It is no longer there. Reload the page.');
+  }
+  if (error.statusCode === 422) {
+    return t('organization.error.invalid', 'The request was not accepted. Check what you entered.');
+  }
+  if ((error.statusCode ?? 0) >= 500) {
+    return t('organization.error.server', 'Server error. Please try again in a moment');
+  }
+  return getErrorMessage(error);
 }

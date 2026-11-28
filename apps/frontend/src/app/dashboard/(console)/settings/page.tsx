@@ -450,7 +450,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
           ssoOnly
             ? t(
                 'settings.email.description_member',
-                'The email address of this account. Your organization manages it, so it cannot be changed here.',
+                'Managed by your organization. It cannot be changed.',
               )
             : state.user?.email
               ? t(

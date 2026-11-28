@@ -23,13 +23,12 @@ import { useOrganization, useSetDefaultMemberLimit } from '@/lib/hooks';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { readLimit } from './limits';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
 import { LimitBar, RetryButton, useFailedRead } from './parts';
-import { memberName, relativeTime, type StatusTone } from './text';
+import { errorText, memberName, relativeTime, type StatusTone } from './text';
 
 const TERM = 'text-[12px] text-gray-500';
 const VALUE = 'text-[13px] text-gray-900';
@@ -129,7 +128,7 @@ function DefaultLimit({ organization }: { organization: Organization }) {
           : t('organization.settings.default_saved', 'Default monthly limit saved.'),
       );
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(errorText(t, err));
     } finally {
       submitting.current = false;
     }
@@ -209,7 +208,7 @@ export function SettingsView() {
         role="alert"
         action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
       >
-        {getErrorMessage(read.error)}
+        {errorText(t, read.error)}
       </AdminNotice>
     );
   }

@@ -27,7 +27,6 @@ import {
 } from '@/lib/hooks';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { MemberCard, type MemberCardRow } from './MemberCards';
@@ -43,7 +42,7 @@ import {
   useLastPage,
   useListPosition,
 } from './parts';
-import { limitUse, memberName, memberStatus, relativeTime } from './text';
+import { errorText, limitUse, memberName, memberStatus, relativeTime } from './text';
 
 const PAGE_SIZE = 50;
 const SEARCH_DELAY_MS = 300;
@@ -365,7 +364,7 @@ export function MembersView() {
               'organization.members.cards_failed',
               'The members near their limit and the top spenders of today could not be read: {reason}',
             ),
-            { reason: getErrorMessage(summaryRead.error) },
+            { reason: errorText(t, summaryRead.error) },
           )}
         </AdminNotice>
       ) : (
@@ -464,7 +463,7 @@ export function MembersView() {
           role="alert"
           action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(read.error)}
+          {errorText(t, read.error)}
         </AdminNotice>
       ) : (
         <>

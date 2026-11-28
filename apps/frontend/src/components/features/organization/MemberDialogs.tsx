@@ -17,11 +17,10 @@ import {
 } from '@/lib/hooks';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { useMoney } from '@/lib/hooks/useMoney';
-import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { readLimit } from './limits';
-import { memberName } from './text';
+import { errorText, memberName } from './text';
 import { RetryButton, useFailedRead } from './parts';
 
 /**
@@ -131,7 +130,7 @@ function LimitDialog({
       );
       onClose();
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(errorText(t, err));
     } finally {
       submitting.current = false;
     }
@@ -256,7 +255,7 @@ function ModelsDialog({ member, onClose }: { member: OrganizationMember; onClose
       toast.success(t('organization.models_dialog.saved', 'Models saved.'));
       onClose();
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(errorText(t, err));
     } finally {
       submitting.current = false;
     }
@@ -293,7 +292,7 @@ function ModelsDialog({ member, onClose }: { member: OrganizationMember; onClose
           role="alert"
           action={<RetryButton busy={modelsRead.retrying} onRetry={() => void models.refetch()} />}
         >
-          {getErrorMessage(modelsRead.error)}
+          {errorText(t, modelsRead.error)}
         </AdminNotice>
       ) : (
         <div className="max-h-72 space-y-1.5 overflow-y-auto">
@@ -370,7 +369,7 @@ function RevokeKeyDialog({
       toast.success(t('organization.revoke_dialog.done', 'API key revoked.'));
       onClose();
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(errorText(t, err));
     } finally {
       submitting.current = false;
     }
@@ -425,7 +424,7 @@ function RemoveDialog({ member, onClose }: { member: OrganizationMember; onClose
       toast.success(t('organization.remove_dialog.done', 'Member removed.'));
       onClose();
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(errorText(t, err));
     } finally {
       submitting.current = false;
     }
@@ -486,7 +485,7 @@ function RestoreDialog({ member, onClose }: { member: OrganizationMember; onClos
       toast.success(t('organization.restore_dialog.done', 'Member restored.'));
       onClose();
     } catch (err) {
-      setError(getErrorMessage(err));
+      setError(errorText(t, err));
     } finally {
       submitting.current = false;
     }

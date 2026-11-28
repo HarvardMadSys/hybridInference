@@ -4005,7 +4005,7 @@
   },
   "settings.sso.only_method": {
     "source": "This account belongs to an organization. It signs in through single sign-on only.",
-    "text": "这个账号属于一个机构，只能通过单点登录来登录。"
+    "text": "这个账号属于机构，只能用 SSO 登录。"
   },
   "settings.sso.needs_password": {
     "source": "Set a password before changing single sign-on.",
@@ -4013,7 +4013,7 @@
   },
   "settings.sso.organization_identity": {
     "source": "This single sign-on belongs to your organization and cannot be disconnected.",
-    "text": "这个单点登录属于你的机构，不能解除关联。"
+    "text": "这个 SSO 账号属于你的机构，不能解除关联。"
   },
   "settings.sso.title": {
     "source": "Single sign-on",
@@ -5221,6 +5221,38 @@
     "source": "suspended",
     "text": "已停用"
   },
+  "organization.error.network": {
+    "source": "Network error. Please check your connection",
+    "text": "网络出错，请检查网络连接。"
+  },
+  "organization.error.timeout": {
+    "source": "Request timeout. Please try again",
+    "text": "请求超时，请重试。"
+  },
+  "organization.error.unavailable": {
+    "source": "Service temporarily unavailable. Please try again shortly",
+    "text": "服务暂时不可用，请稍后再试。"
+  },
+  "organization.error.server": {
+    "source": "Server error. Please try again in a moment",
+    "text": "服务器出错，请稍后再试。"
+  },
+  "organization.error.rate_limited": {
+    "source": "Too many requests. Please try again later",
+    "text": "请求太多，请稍后再试。"
+  },
+  "organization.error.forbidden": {
+    "source": "Organization administrator access required.",
+    "text": "需要机构管理员权限。"
+  },
+  "organization.error.not_found": {
+    "source": "It is no longer there. Reload the page.",
+    "text": "要找的内容已经不在了，请刷新页面。"
+  },
+  "organization.error.invalid": {
+    "source": "The request was not accepted. Check what you entered.",
+    "text": "请求没有被接受，请检查输入的内容。"
+  },
   "organization.member.last_30_days": {
     "source": "Last 30 days",
     "text": "最近 30 天"
@@ -6002,8 +6034,8 @@
     "text": "已验证的邮箱，用于登录和接收账户通知。"
   },
   "settings.email.description_member": {
-    "source": "The email address of this account. Your organization manages it, so it cannot be changed here.",
-    "text": "这个账号的邮箱地址。它由你的机构管理，不能在这里修改。"
+    "source": "Managed by your organization. It cannot be changed.",
+    "text": "由你的机构管理，不能修改。"
   },
   "settings.email.description_unbound": {
     "source": "Bind an email address to receive notifications and sign in with email.",
@@ -7023,7 +7055,7 @@
   },
   "two_factor.settings.sso_only": {
     "source": "This account signs in through single sign-on and has no password, so it cannot add an authenticator here. Its identity provider asks for a second factor.",
-    "text": "此账户只通过单点登录来登录，没有密码，所以不能在这里添加验证器应用。它的身份提供方会要求第二重验证。"
+    "text": "这个账号只用 SSO 登录，没有密码，不能在这里添加验证器应用；第二重验证由它的身份提供方负责。"
   },
   "two_factor.settings.title": {
     "source": "Two-Factor Authentication",

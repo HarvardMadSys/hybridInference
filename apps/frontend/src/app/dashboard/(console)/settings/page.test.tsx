@@ -203,7 +203,7 @@ describe('a member of an organization, who signs in through single sign-on only'
     // The organization decides its email and its deletion; the gateway refuses both.
     const email = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
     expect(email).toHaveTextContent('carol@example.edu');
-    expect(email).toHaveTextContent('Your organization manages it');
+    expect(email).toHaveTextContent('Managed by your organization');
     expect(within(email).queryByRole('textbox')).not.toBeInTheDocument();
     expect(within(email).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Danger Zone' })).not.toBeInTheDocument();

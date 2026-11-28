@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AuditEntry } from '@/lib/api/organization';
 import type { Formatter } from '@/lib/i18n/useFormatter';
+import { APIError } from '@/lib/utils/errors';
 import {
   auditActor,
   auditDetails,
@@ -8,6 +9,7 @@ import {
   auditTarget,
   changePercent,
   compactNumber,
+  errorText,
   limitUse,
   memberName,
   memberStatus,
@@ -252,5 +254,59 @@ describe('audit rows', () => {
     expect(
       auditTarget(entry('organization.member.join', null, { target_user_id: 'u-9' }), 'X'),
     ).toBe('u-9');
+  });
+});
+
+describe('why a read or a change of the organization console failed', () => {
+  // The slot, so that each case shows which sentence of the catalog it takes.
+  const slot = (key: string) => key;
+
+  it("names the reasons the console knows, in the reader's language", () => {
+    expect(
+      errorText(
+        slot,
+        new APIError('NETWORK_ERROR', 'Network error. Please check your connection', 0),
+      ),
+    ).toBe('organization.error.network');
+    expect(errorText(slot, new APIError('TIMEOUT_ERROR', 'HTTP 504: Gateway Timeout', 504))).toBe(
+      'organization.error.timeout',
+    );
+    expect(errorText(slot, new APIError('SERVICE_UNAVAILABLE', 'HTTP 503', 503))).toBe(
+      'organization.error.unavailable',
+    );
+    expect(errorText(slot, new APIError('RATE_LIMIT_EXCEEDED', 'HTTP 429', 429))).toBe(
+      'organization.error.rate_limited',
+    );
+    expect(errorText(slot, new APIError('UNKNOWN_ERROR', 'Database not available', 500))).toBe(
+      'organization.error.server',
+    );
+    expect(
+      errorText(
+        slot,
+        new APIError('UNKNOWN_ERROR', 'Organization administrator access required.', 403),
+      ),
+    ).toBe('organization.error.forbidden');
+    expect(
+      errorText(slot, new APIError('UNKNOWN_ERROR', 'Not a member of this organization.', 404)),
+    ).toBe('organization.error.not_found');
+    expect(
+      errorText(slot, new APIError('UNKNOWN_ERROR', 'Invalid request: query.search', 422)),
+    ).toBe('organization.error.invalid');
+  });
+
+  it("keeps the gateway's own sentence for a refusal that says what to change", () => {
+    expect(
+      errorText(
+        t,
+        new APIError('UNKNOWN_ERROR', 'Accounting currency changed; reload the filters', 409),
+      ),
+    ).toBe('Accounting currency changed; reload the filters');
+    expect(
+      errorText(
+        t,
+        new APIError('UNKNOWN_ERROR', 'Send monthly_limit_usd, or null for no limit.', 400),
+      ),
+    ).toBe('Send monthly_limit_usd, or null for no limit.');
+    expect(errorText(t, new Error('boom'))).toBe('boom');
   });
 });
