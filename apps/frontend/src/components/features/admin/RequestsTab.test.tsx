@@ -30,6 +30,7 @@ import {
   listRecentRequests,
 } from '@/lib/api/admin';
 import { chooseOption } from '@/test-utils/select';
+import toast from 'react-hot-toast';
 
 function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRecentRequestItem {
   return {
@@ -198,6 +199,25 @@ describe('RequestsTab row expansion', () => {
     expect(releasePointerCaptureSpy).toHaveBeenCalledTimes(1);
     expect(screen.queryByText('Request ID:')).not.toBeInTheDocument();
     expect(getRecentRequestContent).not.toHaveBeenCalled();
+  });
+
+  it("links a row's user to that account on the Users tab, without expanding the row", async () => {
+    render(<RequestsTab />);
+
+    const link = await screen.findByRole('link', { name: /Ada/ });
+    expect(link).toHaveAttribute('href', '/dashboard/admin/users?q=user_1&open=user_1');
+    expect(link).toHaveTextContent('ada@example.com');
+
+    // Nothing here stops the browser from following the link.
+    expect(fireEvent.click(link)).toBe(true);
+
+    // Going to the account neither opens the request nor narrows this list.
+    expect(screen.queryByText('Request ID:')).not.toBeInTheDocument();
+    expect(getRecentRequestContent).not.toHaveBeenCalled();
+    expect(screen.getByRole('textbox', { name: 'Filter by user ID, name, or email…' })).toHaveValue(
+      '',
+    );
+    expect(listRecentRequests).toHaveBeenCalledTimes(1);
   });
 
   it('loads the per-endpoint performance panel with the tab filters', async () => {
@@ -625,9 +645,9 @@ describe('RequestsTab credential state', () => {
     expect(screen.getAllByText('user_1').length).toBeGreaterThan(0);
   });
 
-  it('does not offer the named account as a filter chip', async () => {
-    // Filtering by a user means "this user's requests". These are not: the
-    // row is a refusal of someone holding their key.
+  it('does not present the named account as the one who made the request', async () => {
+    // A request's user links to that account as its requester. This row has
+    // none: it is a refusal of someone holding the account's key.
     mockList([
       makeRequest({
         status_code: 429,
@@ -643,6 +663,7 @@ describe('RequestsTab credential state', () => {
     render(<RequestsTab />);
 
     await screen.findByText('revoked key');
+    expect(screen.queryByRole('link', { name: /user_1/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /user_1/ })).not.toBeInTheDocument();
   });
 
@@ -895,6 +916,23 @@ describe('RequestsTab sources', () => {
     );
   });
 
+  it('closes the export panel and points to the browser downloads list', async () => {
+    vi.mocked(exportRequests).mockResolvedValue(undefined);
+    render(<RequestsTab source="batch" initialBatchId="batch_0123456789abcdef" />);
+
+    await screen.findByText('gpt-4o-mini');
+    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Download requested. Check your browser's downloads.",
+      ),
+    );
+    expect(screen.queryByLabelText('Start date')).not.toBeInTheDocument();
+  });
+
   it('says when there is no batch request', async () => {
     vi.mocked(listRecentRequests).mockResolvedValue({
       requests: [],
@@ -998,6 +1036,9 @@ describe('RequestsTab volume by source', () => {
     expect(bar).toHaveStyle({ height: '100%' });
     const batch = bar.querySelector('[data-segment="batch"]') as HTMLElement;
     expect(batch.style.height).toBe(`${(300 / 340) * 100}%`);
+    // Neutral ink, marked so dark mode can lighten it against the well.
+    const ink = bar.querySelector('[data-segment="interactive"]') as HTMLElement;
+    expect(ink).toHaveClass('bg-gray-900', 'request-volume-ink');
     expect(bar).toHaveAttribute('title', expect.stringContaining('300 batch (7 failed)'));
     // A bar with no batch requests has no batch segment.
     const quiet = screen.getAllByRole('button', { name: /^List the requests of / })[0];
@@ -1034,6 +1075,38 @@ describe('RequestsTab volume by source', () => {
     await waitFor(() => expect(windowOfLastList()).toEqual(BAR));
     fireEvent.click(screen.getByRole('button', { name }));
     await waitFor(() => expect(windowOfLastList()).toBeNull());
+  });
+
+  it('keeps an error-heavy bar red instead of the neutral ink', async () => {
+    const base = metrics('interactive');
+    vi.mocked(getRequestMetrics).mockResolvedValue({
+      ...base,
+      windows: [
+        {
+          ...base.windows[0],
+          buckets: [
+            {
+              start_time: BAR.start,
+              request_count: 10,
+              success_count: 2,
+              error_count: 8,
+              client_disconnect_count: 0,
+              avg_latency_ms: 900,
+              batch_request_count: 0,
+              batch_error_count: 0,
+            },
+          ],
+        },
+      ],
+    });
+    render(<RequestsTab />);
+
+    const bar = await screen.findByRole('button', {
+      name: `List the requests of ${formatRequestWindow(BAR)}`,
+    });
+    const segment = bar.querySelector('[data-segment="interactive"]') as HTMLElement;
+    expect(segment).toHaveClass('bg-red-400');
+    expect(segment).not.toHaveClass('request-volume-ink');
   });
 
   it("keeps an older gateway's bars plain: it counts every request and ignores a stretch", async () => {

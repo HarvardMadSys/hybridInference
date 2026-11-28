@@ -105,6 +105,23 @@ class Settings(BaseSettings):
     # unaffected. Set this to notify a subset of admins (or a shared inbox)
     # without changing who holds the admin role.
     signup_notify_emails: str = ""
+    # Give administrator access only to a console session that has given a code
+    # from the account's authenticator app, and again from wherever the session
+    # turns up next (serving/auth/two_factor.py). Off by default so an upgrade
+    # changes nothing: turn it on once the administrators can enroll, and they
+    # are asked to on their next visit. While it is on, ADMIN_TOKEN, which no
+    # second factor can protect, is answered for reads only. Read from the
+    # environment alone, so a session that holds administrator access cannot
+    # switch it off.
+    admin_two_factor_required: bool = False
+    # How long a code keeps answering for changes that outlast the session
+    # (raising a role, minting a key for another account, exporting secrets,
+    # changing who sees a model) before the console asks for a new one.
+    two_factor_step_up_minutes: int = Field(default=10, ge=1, le=120)
+    # Playground MCP: hostnames explicitly allowed to reach private or loopback
+    # destinations. Empty (the default) permits only globally routable hosts;
+    # cloud metadata endpoints are always refused.
+    playground_mcp_allowed_hosts: str = ""
     user_auth_enabled: bool = True
     api_key_secret: str = ""
 
@@ -204,19 +221,24 @@ class Settings(BaseSettings):
     # on this path is the larger cost of the two. Set false to spend nothing.
     auth_failure_identify_caller: bool = True
 
-    # Cloudflare Turnstile (signup captcha)
-    turnstile_site_key: str = ""
+    # Cloudflare Turnstile (signup captcha). The console has its own site key.
     turnstile_secret_key: str = ""
 
-    # Email (optional). Provider names are validated against the extensions
-    # registered before app_config loads, not a distribution-specific enum.
+    # Email (optional). Provider names are validated against the built-in
+    # transports (smtp, cloudflare) and the extensions registered before
+    # app_config loads, not a distribution-specific enum. No mail service is
+    # assumed: a deployment names its own SMTP server or Cloudflare account.
     email_provider: str = "smtp"
-    smtp_host: str = "smtp.resend.com"
+    smtp_host: str = ""
     smtp_port: int = 587
-    smtp_user: str = "resend"
+    smtp_user: str = ""
     smtp_password: str = ""
+    # The sender of every built-in transport, SMTP and Cloudflare alike.
     smtp_from_email: str = "noreply@localhost"
     smtp_from_name: str = "HybridInference"
+    # Cloudflare Email Sending (EMAIL_PROVIDER=cloudflare).
+    cloudflare_account_id: str = ""
+    cloudflare_email_api_token: str = ""
 
     sms_auth_enabled: bool = False
     sms_provider: str = "none"
@@ -228,6 +250,12 @@ class Settings(BaseSettings):
     sms_otp_send_per_phone_day: int = Field(default=10, ge=1)
     sms_otp_send_per_ip_hour: int = Field(default=20, ge=1)
     sms_otp_send_per_ip_day: int = Field(default=100, ge=1)
+    # Codes sent to clients whose address could not be resolved share one
+    # budget of their own instead of the per-address one, so one such client
+    # cannot use up every other one's allowance; it still caps what an
+    # unresolved flood costs. Each number's own limits apply as ever.
+    sms_otp_send_unresolved_per_hour: int = Field(default=200, ge=1)
+    sms_otp_send_unresolved_per_day: int = Field(default=1000, ge=1)
     sms_otp_max_attempts: int = Field(default=5, ge=1, le=10)
     sms_otp_verify_per_phone_15min: int = Field(default=10, ge=1)
     sms_otp_verify_per_ip_hour: int = Field(default=30, ge=1)
@@ -358,49 +386,12 @@ class Settings(BaseSettings):
     failed_request_alert_rate: float = Field(default=0.10, ge=0.0, le=1.0)
     failed_request_alert_rate_min_count: int = Field(default=10, ge=0)
 
-    # Config file paths. Canonical env names are MODELS_CONFIG_PATH /
-    # ROUTING_CONFIG_PATH; the legacy MODELS_CONFIG / ROUTING_CONFIG names stay
-    # honored, with the canonical name winning when both are set. The field
-    # name itself is the last alias so Settings(models_config_path=...) works
-    # in tests. Empty string means "not configured": callers warn when an
-    # explicit override points at a missing file, but skip the config/*.yaml
-    # defaults silently.
-    models_config_path: str = Field(
-        default="",
-        validation_alias=AliasChoices("MODELS_CONFIG_PATH", "MODELS_CONFIG", "models_config_path"),
-    )
-    routing_config_path: str = Field(
-        default="",
-        validation_alias=AliasChoices(
-            "ROUTING_CONFIG_PATH", "ROUTING_CONFIG", "routing_config_path"
-        ),
-    )
-    # Distribution manifest (serving.config.distribution). Empty path = pure
-    # legacy behavior. Mode "dark" (the default) loads and validates the
-    # manifest and logs what would change while current resolution stays
-    # effective; applying manifest paths requires an explicit
-    # DISTRIBUTION_CONFIG_MODE=active. Values are case-insensitive; anything
-    # else degrades to "dark" with a warning — neither a typo nor a missing
-    # mode can ever activate the manifest.
-    distribution_config_path: str = Field(
-        default="",
-        validation_alias=AliasChoices("DISTRIBUTION_CONFIG_PATH", "distribution_config_path"),
-    )
-    distribution_config_mode: str = Field(
-        default="dark",
-        validation_alias=AliasChoices("DISTRIBUTION_CONFIG_MODE", "distribution_config_mode"),
-    )
-
     # Alerting framework
     alerts_enabled: bool = Field(default=False, alias="ALERTS_ENABLED")
     slack_alerts_webhook_url: str = Field(default="", alias="SLACK_ALERTS_WEBHOOK_URL")
     # WeCom group-bot webhook, an alternative to Slack: one deployment alerts
     # through one channel, and an empty value disables WeCom.
     wecom_alerts_webhook_url: str = Field(default="", alias="WECOM_ALERTS_WEBHOOK_URL")
-    alerts_config_path: str = Field(
-        default="config/alerts.yaml",
-        validation_alias=AliasChoices("ALERTS_CONFIG_PATH", "alerts_config_path"),
-    )
 
     @field_validator(
         "trusted_proxies", "trusted_cloudflare_networks", "trusted_direct_client_networks"
@@ -416,6 +407,18 @@ class Settings(BaseSettings):
         :func:`get_settings`).
         """
         _parse_networks(value, info.field_name or "network")
+        return value
+
+    @field_validator("cloudflare_account_id")
+    @classmethod
+    def _check_cloudflare_account_id(cls, value: str) -> str:
+        """Refuse anything but an account id: it is a segment of every Cloudflare API path.
+
+        Surrounding whitespace, as a pasted id often has, is dropped.
+        """
+        value = value.strip()
+        if value and not re.fullmatch(r"[0-9a-fA-F]{32}", value):
+            raise ValueError("must be the 32 hexadecimal digits Cloudflare shows as the Account ID")
         return value
 
     @field_validator("kubernetes_proxy_namespace", "kubernetes_proxy_service_name")

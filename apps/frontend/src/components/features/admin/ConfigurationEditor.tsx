@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 
 import {
@@ -9,7 +9,12 @@ import {
   NOT_A_LOGIN_FIELD,
 } from '@/components/features/configuration/ConfigEntryField';
 import { ChangeList } from '@/components/features/admin/confirm/ChangeList';
-import { ReauthPassword } from '@/components/features/admin/confirm/ReauthPassword';
+import {
+  ReauthPassword,
+  useConfirmMode,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import {
@@ -44,6 +49,14 @@ import {
   selectedWebhookEntry,
   type AlertChannelChoice,
 } from '@/components/features/configuration/alertNotificationDrafts';
+import { EmailDeliveryFields } from '@/components/features/configuration/EmailDeliveryFields';
+import {
+  EMAIL_CATEGORY,
+  emailFieldMatches,
+  emailProviderEntry,
+  emailTestFailureMessage,
+  type EmailTestResult,
+} from '@/components/features/configuration/emailDeliveryDrafts';
 import { KeyList } from '@/components/features/configuration/KeyList';
 import { LiveConfigStatus } from '@/components/features/configuration/LiveConfigStatus';
 import {
@@ -60,16 +73,22 @@ import {
 } from '@/components/features/configuration/RestartBackend';
 import {
   CUSTOM_KEY_PATTERN,
+  applicableEntries,
   buildPatch,
+  categoryOf as categoryOfGroup,
   errorForKey,
   groupEntries,
   isDirty,
   looksSecret,
   matchesQuery,
+  sectionOf,
+  splitGroups,
   withoutKeys,
+  withoutMootDrafts,
   type ConfigDraft,
   type ConfigDrafts,
   type ConfigGroup,
+  type ConfigSectionSplit,
 } from '@/components/features/configuration/configDrafts';
 import {
   exportConfigBackup,
@@ -79,6 +98,7 @@ import {
   resetConfigKey,
   restoreConfigBackup,
   testAlertNotification,
+  testEmailDelivery,
   type ConfigBackupPayload,
   type ConfigRestorePreview,
   type ConfigEntry,
@@ -205,9 +225,13 @@ function groupKeys(group: ConfigGroup, record: Readonly<Record<string, unknown>>
   return group.entries.map((entry) => entry.key).filter((key) => key in record);
 }
 
+/** No category is split: every one is a single section. */
+const NO_SPLITS: readonly ConfigSectionSplit[] = [];
+
 /**
- * The configuration on Admin → Settings: every database-backed setting,
- * grouped by category, with the categories spread over the page's sub-tabs.
+ * The database-backed configuration, grouped by category: on Admin → Settings
+ * every category but the model catalog, spread over the page's sub-tabs, and
+ * on Admin → Routing → Models the catalog.
  *
  * One editor holds every category's state, so a change waits unsaved while
  * the administrator looks at another sub-tab. Settings are edited in place,
@@ -217,12 +241,41 @@ function groupKeys(group: ConfigGroup, record: Readonly<Record<string, unknown>>
  * page asks the server components to re-render, which re-reads the public site
  * configuration and so updates the "required settings are missing" banner.
  *
+ * A page may also split some settings of a category into a section of their
+ * own (`sections`): Admin → Settings lists a category's tuning settings under
+ * Advanced, and shows each application document on the tab it configures.
+ * Such a section is a group like any category's, with its own Save, Discard,
+ * unsaved count and version, so a save writes only what it shows. A page may
+ * also give settings plain names (`labelOf`), shown with the variable's name.
+ *
  * The components below draw the editor's parts: its notices, its filters, a
  * category, the Add variable form and the backup.
  */
 export function useConfigurationEditor({
   initialMissingOnly = false,
-}: { initialMissingOnly?: boolean } = {}) {
+  excludeCategories,
+  sections = NO_SPLITS,
+  labelOf,
+}: {
+  initialMissingOnly?: boolean;
+  /**
+   * Categories another page edits: this editor neither shows, searches nor
+   * counts them. A constant, so the categories are not regrouped every render.
+   */
+  excludeCategories?: ReadonlySet<string>;
+  /**
+   * Settings edited as a section of their own, apart from the rest of their
+   * category. A constant, like `excludeCategories`.
+   */
+  sections?: readonly ConfigSectionSplit[];
+  /**
+   * The plain name a setting is shown under, with its variable's name beside
+   * it, and found by in a search; `undefined` to show the variable's name
+   * alone. A constant, like `excludeCategories`. Without it, every setting is
+   * shown by its variable's name.
+   */
+  labelOf?: (entry: ConfigEntry) => string | undefined;
+} = {}) {
   const toast = useAccountToast();
   const router = useRouter();
   const [config, setConfig] = useState<ConfigResponse | null>(null);
@@ -244,12 +297,19 @@ export function useConfigurationEditor({
   const [testingAlert, setTestingAlert] = useState(false);
   const alertTestInFlight = useRef(false);
   const [alertTestResult, setAlertTestResult] = useState<AlertTestResult | null>(null);
+  const [testingEmail, setTestingEmail] = useState(false);
+  const emailTestInFlight = useRef(false);
+  const [emailTestResult, setEmailTestResult] = useState<EmailTestResult | null>(null);
   // Restoring a backup overwrites everything, so it is confirmed; so is a
   // download with secret values, which asks for the password. A plain one is not.
   const backupConfirmation = useConfirmAction();
   const backupPassword = useRef('');
   // A save that changes a security-relevant setting asks for it the same way.
   const settingsPassword = useRef('');
+  // An administrator with an authenticator app confirms with its code instead.
+  const withoutPassword = useConfirmsWithoutPassword();
+  const confirmMode = useConfirmMode();
+  const spendSso = useSpendAdminSso();
   const saveInFlight = useRef(false);
   // The version each category's unsaved changes were made on (draftVersions).
   const [draftVersions, setDraftVersions] = useState<DraftVersions>({});
@@ -259,17 +319,24 @@ export function useConfigurationEditor({
   useEffect(() => {
     shownVersion.current = config?.source_version ?? null;
   }, [config]);
+  // The group each setting is edited in: its category, or a section split from it.
+  const groupOfKey = useMemo(
+    () => new Map((config?.entries ?? []).map((entry) => [entry.key, sectionOf(entry, sections)])),
+    [config, sections],
+  );
   const categoryOf = useRef<Map<string, string>>(new Map());
+  const groupOf = useRef<ReadonlyMap<string, string>>(new Map());
   useEffect(() => {
     categoryOf.current = new Map(
       (config?.entries ?? []).map((entry) => [entry.key, entry.category]),
     );
-  }, [config]);
-  /** A change is staged in the categories of `keys`: they keep the version shown now. */
+    groupOf.current = groupOfKey;
+  }, [config, groupOfKey]);
+  /** A change is staged in the groups of `keys`: they keep the version shown now. */
   const noteEdits = useCallback((keys: readonly string[]) => {
     setDraftVersions((prev) =>
       keys.reduce((versions, key) => {
-        const groupId = categoryOf.current.get(key);
+        const groupId = groupOf.current.get(key);
         return groupId === undefined ? versions : noteEdit(versions, groupId, shownVersion.current);
       }, prev),
     );
@@ -300,11 +367,16 @@ export function useConfigurationEditor({
   const applyResponse = useCallback(
     (next: ConfigResponse, writtenKeys: readonly string[]) => {
       setConfig(next);
-      setDrafts((prev) => withoutKeys(prev, writtenKeys));
+      setDrafts((prev) =>
+        withoutMootDrafts(withoutKeys(prev, writtenKeys), next.entries, writtenKeys),
+      );
       setEntryErrors((prev) => withoutKeys(prev, writtenKeys));
       setPendingResets((prev) => withoutKeys(prev, writtenKeys));
       setPendingSecrets((prev) => withoutKeys(prev, writtenKeys));
       if (writtenKeys.some(isAlertWebhook)) setAlertTestResult(null);
+      if (writtenKeys.some((key) => categoryOf.current.get(key) === EMAIL_CATEGORY)) {
+        setEmailTestResult(null);
+      }
       // Re-render the server components: the banner reads site-config there.
       router.refresh();
     },
@@ -322,6 +394,7 @@ export function useConfigurationEditor({
       });
       setEntryErrors((prev) => withoutKeys(prev, [key]));
       if (isAlertWebhook(key)) setAlertTestResult(null);
+      if (categoryOf.current.get(key) === EMAIL_CATEGORY) setEmailTestResult(null);
     },
     [noteEdits],
   );
@@ -338,7 +411,7 @@ export function useConfigurationEditor({
     setEntryErrors((prev) => withoutKeys(prev, ALERT_WEBHOOK_KEYS));
     // A reset staged under the old channel would delete the row the new one writes.
     setPendingResets((prev) => withoutKeys(prev, ALERT_WEBHOOK_KEYS));
-    setGroupErrors((prev) => withoutKeys(prev, [webhookEntries.slack.category]));
+    setGroupErrors((prev) => withoutKeys(prev, [sectionOf(webhookEntries.slack, sections)]));
     setAlertTestResult(null);
   };
 
@@ -368,9 +441,39 @@ export function useConfigurationEditor({
     }
   };
 
+  // Like the alert test, a test email changes no setting, so it goes on the
+  // click. It uses the saved settings: the card holds it while the category
+  // has unsaved changes.
+  const sendEmailTest = async (to: string) => {
+    if (emailTestInFlight.current) return;
+    emailTestInFlight.current = true;
+    setTestingEmail(true);
+    setEmailTestResult(null);
+    try {
+      const result = await testEmailDelivery(to ? { to } : {});
+      setEmailTestResult({ sent: true, to: result.to, provider: result.provider });
+    } catch (e) {
+      setEmailTestResult({ sent: false, message: emailTestFailureMessage(e) });
+    } finally {
+      emailTestInFlight.current = false;
+      setTestingEmail(false);
+    }
+  };
+
+  // Only the settings that apply to the choices shown now: the SMTP settings
+  // while SMTP is the email transport, Cloudflare's while it is. The others are
+  // neither shown, counted nor saved; their edits wait for their transport.
   const groups = useMemo(
-    () => (config ? groupEntries(config.categories, config.entries) : []),
-    [config],
+    () =>
+      config
+        ? splitGroups(
+            groupEntries(config.categories, applicableEntries(config.entries, drafts)).filter(
+              (group) => !excludeCategories?.has(group.id),
+            ),
+            sections,
+          )
+        : [],
+    [config, drafts, excludeCategories, sections],
   );
 
   /**
@@ -408,17 +511,28 @@ export function useConfigurationEditor({
   const visibleGroups = useMemo(
     () =>
       groups.flatMap((group) => {
-        const entries = group.entries.filter(
-          (entry) =>
+        // A section split from a category is found by the category's name, as
+        // the rest of it is: by its own, a search for "advanced" would list
+        // every category's tuning. A setting is found by its plain name too.
+        const entries = group.entries.filter((entry) => {
+          const label = labelOf?.(entry);
+          return (
             (!missingOnly || entry.missing) &&
-            (matchesQuery(entry, query, group.label) ||
+            (matchesQuery(
+              entry,
+              query,
+              group.category?.label ?? group.label,
+              label ? [label] : [],
+            ) ||
+              emailFieldMatches(entry, query) ||
               (isAlertWebhook(entry.key) &&
-                'notification channel'.includes(query.trim().toLowerCase()))),
-        );
+                'notification channel'.includes(query.trim().toLowerCase())))
+          );
+        });
         // A category with unsaved changes stays, so its Discard and Save stay reachable.
         return entries.length > 0 || dirtyCount(group) > 0 ? [{ ...group, entries }] : [];
       }),
-    [groups, missingOnly, query, dirtyCount],
+    [groups, missingOnly, query, dirtyCount, labelOf],
   );
 
   const saveGroup = (group: ConfigGroup) => {
@@ -470,6 +584,22 @@ export function useConfigurationEditor({
       void commitSave(save);
       return;
     }
+    // A fresh single sign-on confirms one request, and a save sends its values
+    // in one and each reset in another. Asked to confirm more than one, it would
+    // save the first and be refused the rest, so nothing is sent.
+    const guardedRequests =
+      (Object.keys(values).some((key) => guarded.includes(key)) ? 1 : 0) +
+      resets.filter((key) => guarded.includes(key)).length;
+    if (confirmMode === 'sso' && guardedRequests > 1) {
+      setGroupErrors((prev) => ({
+        ...prev,
+        [group.id]:
+          'A sign-in at your identity provider confirms one change at a time. Save the reset of ' +
+          `${resets.filter((key) => guarded.includes(key)).join(', ')} and the other changes to ` +
+          `${group.label} one by one: undo all but one, save it, then do the next.`,
+      }));
+      return;
+    }
     // A signing secret, the trusted networks, where mail and users go: a stolen
     // session must not change them on its own, so the backend asks for the
     // password, and the admin token cannot give one.
@@ -483,14 +613,16 @@ export function useConfigurationEditor({
           <p>
             {guarded.length === 1 ? 'This setting decides' : 'These settings decide'} who can sign
             in or administer the gateway, what it trusts, or where it sends requests, keys, mail and
-            users: <KeyList keys={guarded} />. Confirm the change with your password.
+            users: <KeyList keys={guarded} />.
+            {withoutPassword ? null : ' Confirm the change with your password.'}
           </p>
           <ReauthPassword valueRef={settingsPassword} label="Your password" />
         </div>
       ),
       run: async () => {
         const password = settingsPassword.current;
-        if (!password) throw new Error('Enter your password to save these settings.');
+        if (!password && !withoutPassword)
+          throw new Error('Enter your password to save these settings.');
         settingsPassword.current = '';
         // A refusal, a wrong password included, is shown beside the save.
         await commitSave({ ...save, guarded, password });
@@ -538,18 +670,20 @@ export function useConfigurationEditor({
     try {
       if (keys.length > 0 || secrets.length > 0) {
         attempted = [...new Set([...keys, ...secrets])];
-        const next = await patchConfig(
-          {
-            values,
-            ...(secrets.length > 0
-              ? { secrets: Object.fromEntries(secrets.map((key) => [key, true])) }
-              : {}),
-            ...(password !== undefined && keys.some((key) => guarded.includes(key))
-              ? { password }
-              : {}),
-          },
-          ...versioned(base),
-        );
+        const confirms = password !== undefined && keys.some((key) => guarded.includes(key));
+        const write = () =>
+          patchConfig(
+            {
+              values,
+              ...(secrets.length > 0
+                ? { secrets: Object.fromEntries(secrets.map((key) => [key, true])) }
+                : {}),
+              ...(confirms ? { password } : {}),
+            },
+            ...versioned(base),
+          );
+        // A guarded save spends a single sign-on confirmation, accepted or refused.
+        const next = confirms ? await spendSso(write) : await write();
         const committed = committedVersion(next, base);
         chain(base, committed);
         base = committed;
@@ -573,7 +707,9 @@ export function useConfigurationEditor({
         failedReset = key;
         const next =
           password !== undefined && guarded.includes(key)
-            ? await resetConfigKey(key, { ...(base ? { expectedVersion: base } : {}), password })
+            ? await spendSso(() =>
+                resetConfigKey(key, { ...(base ? { expectedVersion: base } : {}), password }),
+              )
             : await resetConfigKey(key, ...versioned(base));
         const committed = committedVersion(next, base);
         chain(base, committed);
@@ -641,12 +777,19 @@ export function useConfigurationEditor({
   /** Discard: every draft and staged action of the category goes, and its saved values are back. */
   const discardGroup = (group: ConfigGroup) => {
     if (saveInFlight.current) return;
+    // A test in flight holds its category, as a save does.
+    if (group.id === EMAIL_CATEGORY && emailTestInFlight.current) return;
     if (alertWebhookEntries(group.entries)) {
       if (alertTestInFlight.current) return;
       setAlertChannelDraft(null);
       setAlertTestResult(null);
     }
-    const keys = group.entries.map((entry) => entry.key);
+    // Every setting of the group, the ones another choice hides included: an
+    // SMTP edit made before switching to Cloudflare is discarded too. A section
+    // split from a category discards only its own; the rest of the category keeps its edits.
+    const keys = (config?.entries ?? group.entries)
+      .filter((entry) => sectionOf(entry, sections) === group.id)
+      .map((entry) => entry.key);
     setDrafts((prev) => withoutKeys(prev, keys));
     setEntryErrors((prev) => withoutKeys(prev, keys));
     setPendingResets((prev) => withoutKeys(prev, keys));
@@ -763,8 +906,12 @@ export function useConfigurationEditor({
       ),
       run: async () => {
         const password = backupPassword.current;
-        if (!password) throw new Error('Enter your password to include secret values.');
-        downloadBackupJson(await exportConfigBackup({ includeSecrets: true, password }));
+        if (!password && !withoutPassword) {
+          throw new Error('Enter your password to include secret values.');
+        }
+        downloadBackupJson(
+          await spendSso(() => exportConfigBackup({ includeSecrets: true, password })),
+        );
         backupPassword.current = '';
         toast.success(
           'Downloaded configuration backup with secret values. It holds API keys and secrets in plain text: store it securely.',
@@ -870,7 +1017,7 @@ export function useConfigurationEditor({
             <div className="space-y-2">
               <p className="font-medium text-red-800">
                 It also changes security settings. A backup file is not signed, so check that you
-                expect each of these, then confirm with your password:
+                expect each of these{withoutPassword ? ':' : ', then confirm with your password:'}
               </p>
               <BackupItemList items={securityChanges} />
               <ReauthPassword valueRef={backupPassword} label="Your password" />
@@ -882,10 +1029,14 @@ export function useConfigurationEditor({
         let confirmation: { securityChanges: string[]; password: string } | undefined;
         if (securityChanges.length > 0) {
           const password = backupPassword.current;
-          if (!password) throw new Error('Enter your password to restore security settings.');
+          if (!password && !withoutPassword) {
+            throw new Error('Enter your password to restore security settings.');
+          }
           confirmation = { securityChanges, password };
         }
-        const res = await restoreConfigBackup(parsed, confirmation);
+        const res = confirmation
+          ? await spendSso(() => restoreConfigBackup(parsed, confirmation))
+          : await restoreConfigBackup(parsed, confirmation);
         backupPassword.current = '';
         setConfig(res.config);
         setDrafts({});
@@ -896,6 +1047,7 @@ export function useConfigurationEditor({
         setPendingSecrets({});
         setAlertChannelDraft(null);
         setAlertTestResult(null);
+        setEmailTestResult(null);
         router.refresh();
         if (res.immutable_keys_preserved.length > 0) {
           toast.success(
@@ -929,6 +1081,11 @@ export function useConfigurationEditor({
     groups,
     /** The categories the filters leave, each with the entries they leave. */
     visibleGroups,
+    /** The id of the group a setting is edited in: its category, or a section split from it. */
+    groupIdOf: (entry: Pick<ConfigEntry, 'key' | 'category'>) =>
+      groupOfKey.get(entry.key) ?? sectionOf(entry, sections),
+    /** The plain name a setting is shown under, when the page gives it one. */
+    labelOf,
     dirtyCount,
     drafts,
     entryErrors,
@@ -939,9 +1096,12 @@ export function useConfigurationEditor({
     alertChannel,
     testingAlert,
     alertTestResult,
+    testingEmail,
+    emailTestResult,
     onDraftChange,
     changeAlertChannel,
     sendAlertTest,
+    sendEmailTest,
     saveGroup,
     discardGroup,
     toggleReset,
@@ -974,10 +1134,21 @@ export function matchingSettingCount(editor: ConfigurationEditor): number {
 /**
  * What needs attention whatever sub-tab is open: a configuration that could
  * not be loaded, a restart a saved setting waits for, and required settings
- * that have no value.
+ * that have no value. After a restart, the page it is on loads afresh.
  */
-export function ConfigurationNotices({ editor }: { editor: ConfigurationEditor }) {
+export function ConfigurationNotices({
+  editor,
+  showMissing = true,
+}: {
+  editor: ConfigurationEditor;
+  /**
+   * Whether to list the required settings that have no value, with a filter
+   * for them: only where the editor lists their categories.
+   */
+  showMissing?: boolean;
+}) {
   const { config, missingOnly, setMissingOnly } = editor;
+  const pathname = usePathname();
 
   if (!config) {
     if (editor.loading) return <AdminLoading size="sm" label="Loading configuration..." />;
@@ -1009,7 +1180,9 @@ export function ConfigurationNotices({ editor }: { editor: ConfigurationEditor }
           </p>
           <div className="mt-3">
             {config.restart_supported ? (
-              <RestartBackendButton onRestarted={() => navigateTo(ADMIN_SETTINGS_PATH)} />
+              <RestartBackendButton
+                onRestarted={() => navigateTo(pathname ?? ADMIN_SETTINGS_PATH)}
+              />
             ) : (
               <ManualRestartHint />
             )}
@@ -1017,7 +1190,7 @@ export function ConfigurationNotices({ editor }: { editor: ConfigurationEditor }
         </section>
       ) : null}
 
-      {config.missing.length > 0 ? (
+      {showMissing && config.missing.length > 0 ? (
         <div
           className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[12px] text-red-800"
           role="status"
@@ -1093,16 +1266,21 @@ function configSectionId(categoryId: string): string {
 /**
  * One configuration category, edited in place, with its own Save. Nothing
  * when the backend has no such category or the filters leave nothing of it.
+ * A section split from a category (`ConfigSectionSplit`) is drawn the same way.
  */
 export function ConfigCategorySection({
   editor,
   categoryId,
   tag,
+  description,
 }: {
   editor: ConfigurationEditor;
+  /** The category, or the id of a section split from one. */
   categoryId: string;
   /** Shown beside the title: the sub-tab the category belongs to, while a filter lists every tab's. */
   tag?: ReactNode;
+  /** What the section is for, where the page says it in place of its category's description. */
+  description?: string;
 }) {
   const headingId = `${useId()}-title`;
   const visible = editor.visibleGroups.find((candidate) => candidate.id === categoryId);
@@ -1122,10 +1300,21 @@ export function ConfigCategorySection({
   // The whole category, including entries a filter is hiding.
   const group = editor.groups.find((candidate) => candidate.id === visible.id) ?? visible;
   const channelEntries = alertWebhookEntries(group.entries);
+  // The Email category is one card, shown whole whenever a filter leaves any
+  // of it: Missing only then shows the service choice beside what is missing.
+  const categoryEntries =
+    group.id === EMAIL_CATEGORY
+      ? (editor.config?.entries ?? []).filter((entry) => editor.groupIdOf(entry) === group.id)
+      : [];
+  const emailCard =
+    group.id === EMAIL_CATEGORY &&
+    emailProviderEntry(categoryEntries) !== null &&
+    visible.entries.length > 0;
   const dirty = editor.dirtyCount(group);
-  const hidden = group.entries.length - visible.entries.length;
+  const hidden = emailCard ? 0 : group.entries.length - visible.entries.length;
   const saving = savingGroup === group.id;
-  const busy = saving || Boolean(channelEntries && testingAlert);
+  const busy =
+    saving || Boolean(channelEntries && testingAlert) || (emailCard && editor.testingEmail);
   // One save at a time: while any category saves, every bar waits.
   const barHeld = busy || savingGroup !== null;
   const groupError = editor.groupErrors[group.id];
@@ -1160,21 +1349,27 @@ export function ConfigCategorySection({
   const channelFirst = channel !== null && !channelOneTime;
   const oneTimeHeading =
     (everyday.length > 0 || channelFirst) && (oneTime.length > 0 || channelOneTime);
-  const field = (entry: ConfigEntry) => (
-    <ConfigEntryField
-      key={entry.key}
-      entry={entry}
-      draft={drafts[entry.key]}
-      onChange={onDraftChange}
-      serverError={entryErrors[entry.key]}
-      onReset={toggleReset}
-      onMarkSecret={toggleMarkSecret}
-      layout="split"
-      resetPending={Boolean(pendingResets[entry.key])}
-      markSecretPending={Boolean(pendingSecrets[entry.key])}
-      disabled={busy}
-    />
-  );
+  const field = (entry: ConfigEntry) => {
+    // A plain name, where the page gives one, with the variable's name beside it.
+    const label = editor.labelOf?.(entry);
+    return (
+      <ConfigEntryField
+        key={entry.key}
+        entry={entry}
+        label={label ?? entry.key}
+        showKey={label !== undefined}
+        draft={drafts[entry.key]}
+        onChange={onDraftChange}
+        serverError={entryErrors[entry.key]}
+        onReset={toggleReset}
+        onMarkSecret={toggleMarkSecret}
+        layout="split"
+        resetPending={Boolean(pendingResets[entry.key])}
+        markSecretPending={Boolean(pendingSecrets[entry.key])}
+        disabled={busy}
+      />
+    );
+  };
 
   return (
     <section
@@ -1193,8 +1388,10 @@ export function ConfigCategorySection({
             </span>
           ) : null}
         </div>
-        {group.description ? (
-          <p className="mt-0.5 max-w-3xl text-[12px] text-gray-500">{group.description}</p>
+        {(description ?? group.description) ? (
+          <p className="mt-0.5 max-w-3xl text-[12px] text-gray-500">
+            {description ?? group.description}
+          </p>
         ) : null}
       </div>
 
@@ -1217,23 +1414,62 @@ export function ConfigCategorySection({
             Unsaved changes to them are kept and saved with the rest.
           </p>
         ) : null}
-        {group.id === 'application' ? <LiveConfigStatus groupName="routing.runtime" /> : null}
-        {liveGroupNames(group).map((name) => (
-          <LiveConfigStatus
-            key={name}
-            groupName={name}
-            refreshKey={editor.config?.source_version?.revision ?? null}
-          />
-        ))}
+        {/* How live route edits stand: beside the catalog, whose routes they edit. A backend
+            older than the catalog's category of its own keeps it under Application. */}
+        {group.entries.some((entry) => entry.key === 'MODEL_CATALOG') ? (
+          <LiveConfigStatus groupName="routing.runtime" />
+        ) : null}
+        {liveGroupNames(group)
+          // Once per category: a live group whose keys a split shares with the
+          // rest of its category is shown in the first of them to hold one.
+          .filter(
+            (name) =>
+              editor.groups.find(
+                (candidate) =>
+                  categoryOfGroup(candidate) === categoryOfGroup(group) &&
+                  candidate.entries.some((entry) => entry.group === name),
+              )?.id === group.id,
+          )
+          .map((name) => (
+            <LiveConfigStatus
+              key={name}
+              groupName={name}
+              refreshKey={editor.config?.source_version?.revision ?? null}
+            />
+          ))}
         <div className={`${PANEL} ${dirty > 0 ? 'border-gray-400 shadow-sm' : ''}`}>
           <div className="divide-y divide-gray-100 px-4">
-            {channelFirst ? channel : null}
-            {everyday.map(field)}
-            {oneTimeHeading ? (
-              <h3 className={`-mx-4 bg-gray-50 px-4 py-1.5 ${FIELD_LABEL}`}>Usually set once</h3>
-            ) : null}
-            {channelFirst ? null : channel}
-            {oneTime.map(field)}
+            {emailCard ? (
+              <EmailDeliveryFields
+                entries={categoryEntries}
+                drafts={drafts}
+                onDraftChange={onDraftChange}
+                errors={entryErrors}
+                disabled={busy}
+                test={{
+                  testing: editor.testingEmail,
+                  result: editor.emailTestResult,
+                  unsaved: dirty > 0,
+                  onTest: (to) => void editor.sendEmailTest(to),
+                }}
+                onReset={toggleReset}
+                onMarkSecret={toggleMarkSecret}
+                pendingResets={new Set(Object.keys(pendingResets))}
+                pendingSecrets={new Set(Object.keys(pendingSecrets))}
+              />
+            ) : (
+              <>
+                {channelFirst ? channel : null}
+                {everyday.map(field)}
+                {oneTimeHeading ? (
+                  <h3 className={`-mx-4 bg-gray-50 px-4 py-1.5 ${FIELD_LABEL}`}>
+                    Usually set once
+                  </h3>
+                ) : null}
+                {channelFirst ? null : channel}
+                {oneTime.map(field)}
+              </>
+            )}
           </div>
 
           {/* Appears with the first change, or a reason to show, and stays

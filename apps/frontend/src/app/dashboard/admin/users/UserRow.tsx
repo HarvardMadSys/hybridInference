@@ -1,10 +1,13 @@
 'use client';
 
+import { CHECKBOX } from '@/components/features/admin/adminStyles';
+import { useMoney } from '@/lib/hooks/useMoney';
 import { Sparkline } from './Sparkline';
 import { isAnomalous } from './lib/anomaly';
 import { bandStyle } from './lib/automation';
 import { ROLE_STYLE, STATUS_STYLE } from './ui';
 import { NoteIcon } from './UserDetailPanel';
+import { TagChip } from './TagChip';
 import type {
   UserAskQuestionFraction,
   UserAutomationScore,
@@ -32,6 +35,14 @@ interface UserRowProps {
   busy?: boolean;
   onApprove: () => void;
   onReject: () => void;
+  /**
+   * The table has a selection column (its page lists pending users): a
+   * pending row gets a checkbox, any other row an empty slot of the same width
+   * so the names stay aligned.
+   */
+  selectable?: boolean;
+  selected?: boolean;
+  onSelectedChange?: (selected: boolean) => void;
 }
 
 // Token counts run large (millions–billions for heavy users); render them
@@ -77,11 +88,15 @@ export function UserRow({
   busy = false,
   onApprove,
   onReject,
+  selectable = false,
+  selected = false,
+  onSelectedChange,
 }: UserRowProps) {
+  const money = useMoney();
   const status = STATUS_STYLE[user.status] ?? STATUS_STYLE.active;
-  const today = Number(user.usage_today_usd);
-  const month = Number(user.usage_month_usd);
-  const alltime = Number(user.usage_alltime_usd);
+  const today = money.amount(user, 'usage_today') ?? 0;
+  const month = money.amount(user, 'usage_month') ?? 0;
+  const alltime = money.amount(user, 'usage_alltime') ?? 0;
   // Exclude today's data point: cost-history is returned ascending and includes
   // today. The anomaly rule compares today vs the *prior* 7-day average, so we
   // must drop the last point (today) before passing to isAnomalous.
@@ -90,7 +105,7 @@ export function UserRow({
     .filter((p) => p.day < todayIso)
     .slice(-7)
     .map((p) => Number(p.cost_usd));
-  const anomalous = isAnomalous(today, prior);
+  const anomalous = isAnomalous(Number(user.usage_today_usd), prior);
   const compact = density === 'compact';
   const rowHeight = compact ? 'h-10' : 'h-14';
   const edge = (id: ColumnId) => (groupStarts.has(id) ? 'border-l border-gray-100' : '');
@@ -108,6 +123,21 @@ export function UserRow({
     >
       <td className={`sticky left-0 z-10 max-w-[12.5rem] py-1.5 pl-3 pr-2.5 ${stickyBg}`}>
         <div className="flex items-center gap-2">
+          {selectable &&
+            (user.status === 'pending_approval' ? (
+              <input
+                type="checkbox"
+                checked={selected}
+                disabled={busy}
+                // Selecting is not opening: the row's click expands it.
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => onSelectedChange?.(e.target.checked)}
+                aria-label={`Select ${label || user.id}`}
+                className={`${CHECKBOX} cursor-pointer disabled:cursor-not-allowed`}
+              />
+            ) : (
+              <span className="h-4 w-4 shrink-0" aria-hidden="true" />
+            ))}
           <svg
             className={`h-3.5 w-3.5 shrink-0 text-gray-300 transition-transform group-hover:text-gray-500 ${expanded ? 'rotate-90 text-gray-500' : ''}`}
             viewBox="0 0 20 20"
@@ -141,6 +171,11 @@ export function UserRow({
                   <NoteIcon className="h-3.5 w-3.5" />
                 </span>
               )}
+              {user.is_service_account && (
+                <span className="shrink-0 rounded bg-violet-100 px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide text-violet-700">
+                  Service
+                </span>
+              )}
             </div>
             {!compact && user.user_name && (
               <div className="truncate text-[12px] text-gray-500" title={user.user_name}>
@@ -168,6 +203,9 @@ export function UserRow({
               ⚠
             </span>
           )}
+          {(user.tags ?? []).map((tag) => (
+            <TagChip key={tag} name={tag} />
+          ))}
         </div>
         {/* Labelled buttons beside the pill on wide screens, under it when the
             column is narrow; compact rows keep one line with icon buttons. */}
@@ -208,7 +246,7 @@ export function UserRow({
       </td>
       {visible.has('today') && (
         <td className={`${NUM} ${numTone(today)} ${cellBucket} ${edge('today')}`}>
-          ${today.toFixed(2)}
+          {money.value(user, 'usage_today', { maximumFractionDigits: 2 })}
         </td>
       )}
       {visible.has('trend') && (
@@ -217,13 +255,15 @@ export function UserRow({
         </td>
       )}
       {visible.has('month') && (
-        <td className={`${NUM} ${numTone(month)} ${edge('month')}`}>${month.toFixed(2)}</td>
+        <td className={`${NUM} ${numTone(month)} ${edge('month')}`}>
+          {money.value(user, 'usage_month', { maximumFractionDigits: 2 })}
+        </td>
       )}
       {visible.has('alltime') && (
         <td
           className={`${NUM} ${alltime > 0 ? 'text-gray-600' : 'text-gray-300'} ${edge('alltime')}`}
         >
-          ${alltime.toFixed(2)}
+          {money.value(user, 'usage_alltime', { maximumFractionDigits: 2 })}
         </td>
       )}
       {visible.has('requests') && (

@@ -24,6 +24,7 @@ from serving.exceptions import (
     UpstreamStreamIdleError,
     operator_safe_error,
 )
+from serving.observability import detached_tasks
 from serving.observability.alert_history import hooks as alert_history
 from serving.observability.alerts import AlertSeverity, alert_on_transition, interrupt_settle
 from serving.observability.state_alert_policy import circuit_open_policy
@@ -70,6 +71,81 @@ _CALLERS_IN_ALERT = 10
 # The count is an upper bound on harm, not a measure of it: a failure is
 # recorded against the endpoint before fallback is attempted, so a caller named
 # here may still have been served a complete response by another endpoint.
+
+# One caller cannot open a circuit that is serving everybody else.
+#
+# A breaker counts failures, and on its own a failure cannot say whether the
+# endpoint broke or the request did. Most request faults announce themselves as
+# a 4xx and never reach the breaker (``client_error_skip_breaker``), but not all
+# of them do: a prompt the engine falls over on comes back as a 5xx or a dropped
+# connection, a generation that outruns a timeout as no status at all. And the
+# caller whose request it was sends it again -- coding agents retry exactly
+# those failures, after a short backoff. Three of them were enough to open the
+# circuit, and on a model whose only live route was that endpoint every other
+# caller got ``AllCircuitsOpenError`` for a cooldown, then again whenever the
+# same caller's next retry took the half-open probe and failed it: one account
+# could keep a model off the air for everyone.
+#
+# So the breaker tells callers apart, by the identity ``_caller_key`` reads. A
+# caller's failure on an endpoint counts, as before. Until the endpoint next
+# serves that caller, and for at most ``CIRCUIT_CALLER_WINDOW_SECONDS`` after
+# that counted failure, its further failures there are skipped if the endpoint
+# has served somebody else since: an endpoint that served others in between
+# has said something about that caller, not about itself. A skipped failure is
+# logged as ``caller_repeat_skip_breaker`` and leaves availability, the streak
+# and the circuit alone, as a client error does. Once the window is up the
+# caller's next failure counts again, so it is heard at most once a window.
+#
+# The evidence has to come after the counted failure. A success from before it
+# says nothing about whether the endpoint is up now, and taking it as evidence
+# would excuse every failure for a window after an outage began. An outage
+# serves nobody, so every failure in it counts, whoever sends it: the circuit
+# opens, and a failed half-open probe reopens it, as fast as they always did.
+# The exception is a caller whose failure the endpoint had already served
+# others around before the outage, whose repeats stay skipped: a probe it
+# fails passes to the next caller. Equally, a caller's failures with nobody
+# served in between all count -- a burst from one caller looks, from here,
+# like the start of an outage -- though they cannot open the circuit until
+# somebody else's failure joins them (next comment). A failure with no caller
+# attached always counts, and so does a credential rejection, which is never
+# the caller's (``_AUTH_MISCONFIG_STATUSES``).
+#
+# Bound on the callers one endpoint remembers as charged and not yet served
+# since. Past it the oldest is forgotten, which only makes that caller's next
+# failure count again -- what every failure did before callers were told apart.
+_MAX_CHARGED_CALLERS = 1024
+
+# Nor can one caller open a circuit with nobody else around.
+#
+# The rule above needs somebody else to be served, and a quiet endpoint serves
+# nobody else: a local model with one active user. There a caller retrying a
+# request the engine fails on still opened the circuit on its third try -- with
+# nobody served in between, every failure counted -- and whoever arrived next
+# got ``AllCircuitsOpenError`` for a cooldown, then again whenever that caller's
+# next retry took the half-open probe and failed it.
+#
+# So a failure that stands alone does not open the circuit. It stands alone when
+# it is a caller's (``_caller_key``), that caller's request could have caused it
+# (``_request_may_be_at_fault``), and no other source has a counted failure on
+# the endpoint since the endpoint's last success or within
+# ``CIRCUIT_CALLER_WINDOW_SECONDS``. It still extends the run of consecutive
+# failures, so the first failure from anyone else on top of it opens the circuit
+# at once: an endpoint that fails everyone who tries is down however few try. It
+# does not reach availability, which its run would otherwise leave sagging under
+# the floor, where one unrelated failure from anyone would open the circuit. It
+# is logged as ``lone_caller_hold_breaker``.
+#
+# No request could have caused a credential rejection, a rate limit on the
+# gateway's account or a connection that was never made, and a failure with no
+# caller attached is nobody's request. Each of those can open the circuit on its
+# own, as before, so an engine that is down still leaves rotation on its third
+# refused connection whoever is calling. ``CIRCUIT_CALLER_WINDOW_SECONDS=0``
+# stops telling callers apart here too: every counted failure can open the
+# circuit.
+#
+# Upstream statuses that limit the gateway's account, which every caller
+# shares, so no one request can have caused them.
+_ACCOUNT_LIMIT_STATUSES = frozenset({429})
 
 # Upstream statuses that can only mean the *gateway's* configured credential was
 # rejected, whoever the provider is. The client's own credential is validated by
@@ -339,6 +415,16 @@ def failure_may_lose_prefix_cache(exc: BaseException | None) -> bool:
     return status is None or status >= 500
 
 
+# Failures that mean the request never reached the endpoint: the connection was
+# refused, could not be resolved or handshaken, or was not made within the
+# connect bounds every upstream call carries (``serving.http.connect_bounded``).
+_NEVER_REACHED_ENDPOINT: tuple[type[BaseException], ...] = (
+    aiohttp.ClientConnectorError,
+    aiohttp.ConnectionTimeoutError,
+    ConnectionRefusedError,
+)
+
+
 def failed_handling_request(exc: BaseException) -> bool:
     """Return whether ``exc`` reads as an endpoint failing on a request it had received.
 
@@ -360,15 +446,31 @@ def failed_handling_request(exc: BaseException) -> bool:
     status = _http_status_of(exc)
     if status is not None:
         return status >= 500
-    return not isinstance(
-        exc,
-        (
-            aiohttp.ClientConnectorError,
-            ConnectionRefusedError,
-            TimeoutError,
-            UpstreamStreamIdleError,
-        ),
-    )
+    return not isinstance(exc, (*_NEVER_REACHED_ENDPOINT, TimeoutError, UpstreamStreamIdleError))
+
+
+def _request_may_be_at_fault(exc: BaseException | None, status: int | None) -> bool:
+    """Return whether the request that met this failure could have caused it.
+
+    False for a credential rejection (the gateway's key, never the caller's), a
+    rate limit on the gateway's account, which every caller shares, and a
+    connection that was refused or never made in time, so the request never
+    reached the endpoint (``_NEVER_REACHED_ENDPOINT``). Anything else might be
+    the request's doing: an engine can answer one prompt with a 5xx, crash or
+    drop the connection on it, or take longer generating it than a timeout or
+    the stream-idle ceiling allows -- the reason ``UpstreamRequestTimedOut`` is
+    not charged at all.
+
+    That last reading is not the opposite of :func:`failed_handling_request`,
+    which asks another question: whether the endpoint *failed on* a request it
+    had received, the signature of an engine a request crashes. A timeout is
+    not that -- the endpoint was slow -- but whether the slowness was the
+    request's or the endpoint's, one failure cannot say. See the module comment
+    above ``_ACCOUNT_LIMIT_STATUSES``.
+    """
+    if _is_auth_misconfig(status) or status in _ACCOUNT_LIMIT_STATUSES:
+        return False
+    return not isinstance(exc, _NEVER_REACHED_ENDPOINT)
 
 
 def _detail_str(s: str | None, *, limit: int = 500) -> str | None:
@@ -409,7 +511,17 @@ def _fire_and_forget(coro: Any) -> bool:
     task = loop.create_task(coro)
     _ALERT_TASKS.add(task)
     task.add_done_callback(_ALERT_TASKS.discard)
+    detached_tasks.track(task, name="alert_send")
     return True
+
+
+def _monotonic() -> float:
+    """Return the clock caller attribution reads.
+
+    A seam so tests can age it: patching ``time.monotonic`` itself would move
+    the event loop's clock as well.
+    """
+    return time.monotonic()
 
 
 def _caller_key() -> str | None:
@@ -418,7 +530,8 @@ def _caller_key() -> str | None:
     Every inference surface publishes ``affinity_key`` (the presented key's
     hash, a grant, or an anonymous client's address bucket). Hashed again and
     cut short here: enough to tell callers apart in a log line and count them
-    (``client_error_burst``), and no way back to the key's hash.
+    (``client_error_burst``), and in the breaker (``counts_caller_failure``),
+    and no way back to the key's hash.
     """
     affinity = req_ctx.get().get("affinity_key")
     if not affinity:
@@ -561,6 +674,7 @@ class _CircuitBreaker:
         failure_threshold: int | None = None,
         cooldown_seconds: float | None = None,
         min_availability: float | None = None,
+        caller_window_seconds: float | None = None,
     ) -> None:
         self.provider = provider
         self.state = _CircuitState.CLOSED
@@ -585,6 +699,32 @@ class _CircuitBreaker:
             )
             or ""
         )
+        # How long after a caller's counted failure its repeats can be skipped,
+        # when this endpoint has served somebody else since; 0 counts every
+        # failure. See the module comment above ``_MAX_CHARGED_CALLERS``.
+        self.caller_window_seconds = float(
+            config_value(
+                "CIRCUIT_CALLER_WINDOW_SECONDS",
+                str(caller_window_seconds if caller_window_seconds is not None else 60.0),
+            )
+            or ""
+        )
+        # The endpoint's most recent successes for its two most recently served
+        # callers, newest first, as ``(caller, _monotonic() instant)``. Two are
+        # enough to answer "served anyone other than this caller, and when" for
+        # every caller. A None caller is a success with no identity attached (an
+        # internal probe, say), which is somebody else to every caller.
+        self._served: list[tuple[str | None, float]] = []
+        # Callers with a failure here that counted and no success here since, by
+        # the ``_monotonic()`` instant of that failure, oldest first. Bounded by
+        # ``_MAX_CHARGED_CALLERS``.
+        self._charged_callers: dict[str, float] = {}
+        # The endpoint's most recent counted failures for their two most recent
+        # sources, newest first, as ``(source, _monotonic() instant)``: the
+        # caller, or None for a failure that is no caller's. Two answer "has
+        # anyone other than this caller failed here, and when" for every caller,
+        # as ``_served`` does for successes. See ``stands_alone``.
+        self._failed: list[tuple[str | None, float]] = []
         self.consecutive_failures = 0
         self.last_opened: float | None = None
         # ``time.perf_counter()`` instant at which the live half-open probe claim
@@ -714,6 +854,119 @@ class _CircuitBreaker:
                 return False, None
             return True, self._claim_probe_locked(now)
 
+    def note_served(self, caller: str | None) -> None:
+        """Remember that this endpoint just served ``caller``.
+
+        Serving a caller also ends its run of failures here, so its next failure
+        counts again whoever else is being served.
+        """
+        now = _monotonic()
+        with self._lock:
+            if caller is not None:
+                self._charged_callers.pop(caller, None)
+            if self._served and self._served[0][0] == caller:
+                self._served[0] = (caller, now)
+            else:
+                self._served = [(caller, now), *self._served[:1]]
+
+    def counts_caller_failure(self, caller: str | None, *, always: bool = False) -> bool:
+        """Return whether a failure from ``caller`` counts against this endpoint.
+
+        False only for a caller whose earlier failure here counted less than a
+        window ago and who has not been served here since, while somebody else
+        has been, after that counted failure: the endpoint served others while
+        failing this caller, so this failure is about the caller. Anything else
+        counts, and is remembered as this caller's counted failure. See the
+        module comment above ``_MAX_CHARGED_CALLERS``.
+
+        Args:
+            caller: The current request's ``_caller_key``; None always counts.
+            always: Count the failure whatever the caller's history, and
+                remember it. Set for a credential rejection, which is never the
+                caller's fault.
+        """
+        window = self.caller_window_seconds
+        if caller is None or not window > 0:
+            return True
+        now = _monotonic()
+        with self._lock:
+            charged_at = self._charged_callers.get(caller)
+            if (
+                not always
+                and charged_at is not None
+                and now - charged_at < window
+                # Since the counted failure, not merely within the window: a
+                # success from before it is no evidence the endpoint is up now.
+                and self._served_other_since_locked(caller, charged_at)
+            ):
+                return False
+            # Re-inserted rather than updated so the dict stays oldest first,
+            # which is the order both bounds below drop entries in.
+            self._charged_callers.pop(caller, None)
+            self._charged_callers[caller] = now
+            while self._charged_callers:
+                oldest_caller, oldest_at = next(iter(self._charged_callers.items()))
+                if now - oldest_at < window and len(self._charged_callers) <= _MAX_CHARGED_CALLERS:
+                    break
+                del self._charged_callers[oldest_caller]
+            return True
+
+    def _served_other_since_locked(self, caller: str, since: float) -> bool:
+        """Return whether a caller other than ``caller`` was served after ``since``.
+
+        Strictly after: a success stamped with the same instant cannot be told
+        apart from one just before, and that one would excuse nothing.
+        """
+        for served, at in self._served:
+            if served != caller:
+                return at > since
+        return False
+
+    def stands_alone(self, source: str | None) -> bool:
+        """Record a counted failure from ``source``; return whether it stands alone.
+
+        It stands alone, and cannot open the circuit, when ``source`` is a caller
+        and no other source has a counted failure here since the endpoint's last
+        success or within the caller window. Recorded either way, so that it
+        stands behind a later failure from somebody else. See the module comment
+        above ``_ACCOUNT_LIMIT_STATUSES``.
+
+        Args:
+            source: The current request's ``_caller_key``, or None for a failure
+                that is no caller's: none attached, or one the request could not
+                have caused (``_request_may_be_at_fault``).
+        """
+        now = _monotonic()
+        with self._lock:
+            alone = (
+                source is not None
+                # Spelled so a NaN window, like a zero one, tells no caller apart,
+                # as ``counts_caller_failure`` reads it.
+                and self.caller_window_seconds > 0
+                and not self._failed_other_lately_locked(source, now)
+            )
+            if self._failed and self._failed[0][0] == source:
+                self._failed[0] = (source, now)
+            else:
+                self._failed = [(source, now), *self._failed[:1]]
+            return alone
+
+    def _failed_other_lately_locked(self, source: str, now: float) -> bool:
+        """Return whether a source other than ``source`` failed here lately.
+
+        Lately: after the endpoint's last success, however long ago, because the
+        run of failures it belongs to is still going; or within the caller
+        window, so that on an endpoint failing a share of everyone's requests a
+        caller's failure still reaches availability. Only the newest such
+        failure needs asking: an older one is later than neither bound.
+        """
+        last_success = self._served[0][1] if self._served else None
+        for failed, at in self._failed:
+            if failed != source:
+                in_run = last_success is None or at > last_success
+                return in_run or now - at < self.caller_window_seconds
+        return False
+
     def on_success(self) -> None:
         with self._lock:
             self.consecutive_failures = 0
@@ -817,7 +1070,14 @@ class _CircuitBreaker:
         reason: str = "error",
         detail: str | None = None,
         caller: str | None = None,
+        alone: bool = False,
     ) -> None:
+        """Record a counted failure, and open the circuit if it calls for that.
+
+        ``alone`` (from ``stands_alone``) extends the streak and the
+        affected-caller list but opens nothing, in any state, so the next
+        failure from somebody else does.
+        """
         with self._lock:
             self.consecutive_failures += 1
             # Reason-blind on purpose: the list is who this streak hit, and that
@@ -828,6 +1088,15 @@ class _CircuitBreaker:
                 or len(self._affected_callers) < _MAX_TRACKED_CALLERS
             ):
                 self._affected_callers[caller] += 1
+            if alone:
+                # Half-open included. A trip stood behind only by another
+                # caller's failure from before the last success outlives that
+                # failure's window, and after it the same caller's failed probe
+                # stands alone. Reopening on it would let one caller's retries
+                # hold the circuit open, the half of the report the rule exists
+                # to end, so the circuit stays half-open and the next probe,
+                # whoever sends it, decides.
+                return
             by_streak = self.consecutive_failures >= self.failure_threshold
             by_availability = availability is not None and availability < self.min_availability
             if not (by_streak or by_availability):
@@ -1203,6 +1472,7 @@ class EndpointHealthRegistry:
 
     def record_success(self, endpoint_id: str) -> None:
         """Record a successful endpoint request."""
+        caller = _caller_key()
         with self._lock:
             self.ensure(endpoint_id)
             auth_run_ended = self._health[endpoint_id].record(True)
@@ -1210,7 +1480,9 @@ class EndpointHealthRegistry:
                 # Re-arm scheduling: a later outage must page on its first
                 # rejection instead of serving out a window this one opened.
                 self._auth_alert_at.pop(endpoint_id, None)
-            self._circuits[endpoint_id].on_success()
+            circuit = self._circuits[endpoint_id]
+            circuit.note_served(caller)
+            circuit.on_success()
         if auth_run_ended:
             # Reported after the accounting, like the failure path: the report only
             # logs and schedules, and the delivery it schedules must not run while
@@ -1225,7 +1497,15 @@ class EndpointHealthRegistry:
         detail: str | None = None,
         exc: BaseException | None = None,
     ) -> None:
-        """Record a failed endpoint request unless it is a client error."""
+        """Record a failed endpoint request, unless it is not the endpoint's failure.
+
+        Not recorded: a failure nothing was sent for, or one the endpoint answered
+        as designed (``_uncharged_failure_event``); a client error; and a caller's
+        repeat failure while the endpoint is serving other callers
+        (``_CircuitBreaker.counts_caller_failure``). Recorded against the streak
+        only, and unable to open the circuit: a failure that is one caller's
+        alone (``_CircuitBreaker.stands_alone``).
+        """
         uncharged = _uncharged_failure_event(exc) if exc is not None else None
         if uncharged is not None:
             fields: dict[str, Any] = {"event": uncharged, "endpoint_id": endpoint_id}
@@ -1260,18 +1540,66 @@ class EndpointHealthRegistry:
         if detail is None and exc is not None:
             detail = operator_safe_error(exc)
         safe_detail = _detail_str(detail)
+        caller = _caller_key()
         with self._lock:
             self.ensure(endpoint_id)
-            health = self._health[endpoint_id]
-            health.record(False)
-            auth_rejections = health.note_failure(status=status, auth_misconfig=auth_misconfig)
-            availability = health.availability
-            self._circuits[endpoint_id].on_failure(
-                availability=availability,
-                reason=_reason_str(reason),
-                detail=safe_detail,
-                caller=_caller_str(),
+            circuit = self._circuits[endpoint_id]
+            # Asked before anything is recorded: a failure that is about its
+            # caller must not reach availability either, or the same caller
+            # would open the circuit through the availability floor instead.
+            counted = circuit.counts_caller_failure(caller, always=auth_misconfig)
+            alone = False
+            if counted:
+                # Likewise for a failure that stands alone: kept out of
+                # availability, so the floor cannot open the circuit for it.
+                alone = circuit.stands_alone(
+                    caller if _request_may_be_at_fault(exc, status) else None
+                )
+                health = self._health[endpoint_id]
+                if not alone:
+                    health.record(False)
+                auth_rejections = health.note_failure(status=status, auth_misconfig=auth_misconfig)
+                availability = health.availability
+                circuit.on_failure(
+                    availability=availability,
+                    reason=_reason_str(reason),
+                    detail=safe_detail,
+                    caller=_caller_str(),
+                    alone=alone,
+                )
+                consecutive = circuit.consecutive_failures
+        if alone:
+            logger.info(
+                "lone_caller_hold_breaker",
+                extra={
+                    "event": "lone_caller_hold_breaker",
+                    "endpoint_id": endpoint_id,
+                    "status": status,
+                    "reason": _reason_str(reason),
+                    "detail": safe_detail,
+                    "caller": caller,
+                    # How long the caller's run is. A failure from anyone else
+                    # adds one, and opens the circuit if that reaches threshold.
+                    "consecutive_failures": consecutive,
+                    "threshold": circuit.failure_threshold,
+                    "window_sec": circuit.caller_window_seconds,
+                },
             )
+            return
+        if not counted:
+            logger.info(
+                "caller_repeat_skip_breaker",
+                extra={
+                    "event": "caller_repeat_skip_breaker",
+                    "endpoint_id": endpoint_id,
+                    "status": status,
+                    "reason": _reason_str(reason),
+                    "detail": safe_detail,
+                    "caller": caller,
+                    "window_sec": circuit.caller_window_seconds,
+                },
+            )
+            return
         # No ``else`` branch: a failure of any other kind leaves both the rejection
         # run and any open incident alone (see ``note_failure``) — whatever is
         # failing now is the breaker's ``circuit_open`` incident to report.

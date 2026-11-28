@@ -115,8 +115,6 @@ const runtimeBrandingSchema = z
       .object({
         logo_url: assetUrlSchema,
         favicon_url: assetUrlSchema,
-        // Optional: the backend omits it (`exclude_none`) for documents that
-        // never named a hero image.
       })
       .strict(),
     team: z.array(teamMemberSchema),
@@ -153,6 +151,8 @@ const featuresSchema = z
     // The gateway only sends this key when the deployment enables public
     // stats, so a document without it means "off".
     public_stats: z.boolean().nullable().optional(),
+    // Likewise for the public OpenInfra page (/openinfra).
+    openinfra: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -163,11 +163,20 @@ const featuresSchema = z
 // that predates them has no setup flow and no configuration registry, which is
 // "not required" and "complete". The inner objects are not strict, so a later
 // field (a count, say) does not take this console down either.
+const accountingSchema = z.object({
+  currency: z.enum(['USD', 'CNY']),
+  usd_to_currency_rate: z.string().optional(),
+});
+
 const setupStateSchema = z.object({ required: z.boolean() });
 const configurationStateSchema = z.object({ incomplete: z.boolean() });
 const phoneAuthPolicySchema = z.object({
   default_country_code: z.string().regex(/^(?:[1-9][0-9]{0,2})?$/),
 });
+// Single sign-on. The gateway sends the block only while a provider is
+// enabled, and it names none of them: which organizations sign in here is not
+// public. A top-level sibling of `features` for the reason given above.
+const ssoStateSchema = z.object({ enabled: z.boolean() });
 
 const versionedSiteConfigDocumentSchema = z
   .object({
@@ -183,6 +192,8 @@ const versionedSiteConfigDocumentSchema = z
     configuration: configurationStateSchema.nullish(),
     // Public number-input policy; transport credentials remain server-only.
     phone_auth_policy: phoneAuthPolicySchema.nullish(),
+    sso: ssoStateSchema.nullish(),
+    accounting: accountingSchema.optional(),
   })
   // Unknown *top-level* keys are ignored rather than refused, and the asymmetry
   // with the branding object below is deliberate. This envelope is what a
@@ -191,25 +202,18 @@ const versionedSiteConfigDocumentSchema = z
   // feature gates down over a key this console does not read.
   .passthrough();
 
-// The endpoint immediately preceding schema v1 exposed this exact subset.
-// Accept it during rolling upgrades and paired rollbacks so a neutral console
-// keeps the deployment identity and feature gates while the backend catches up.
-const legacySiteConfigDocumentSchema = z
-  .object({
-    distribution: distributionSchema,
-    site: siteSchema,
-    features: featuresSchema,
-  })
-  .strict();
-
-const siteConfigDocumentSchema = z.union([
-  versionedSiteConfigDocumentSchema,
-  legacySiteConfigDocumentSchema,
-]);
+const siteConfigDocumentSchema = versionedSiteConfigDocumentSchema;
 
 export interface RuntimeSiteConfig {
+  accounting?: { currency: 'USD' | 'CNY'; usd_to_currency_rate?: string };
   branding: Branding;
   agentsUrl: string;
+  /**
+   * Another deployment's OpenInfra page, when this one links there instead of
+   * publishing its own (a staging site pointing at production's fleet). Empty
+   * means the local `/openinfra`. Only the server-side loader sets it.
+   */
+  openinfraUrl: string;
   distribution: {
     id: string;
     release: string;
@@ -220,6 +224,8 @@ export interface RuntimeSiteConfig {
     rag: boolean;
     agents: boolean;
     publicStats: boolean;
+    /** The public OpenInfra page: live metrics of the deployment's own servers. */
+    openinfra: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */
   setup: {
@@ -233,15 +239,32 @@ export interface RuntimeSiteConfig {
   phoneAuthPolicy?: {
     defaultCountryCode: string;
   };
+  /**
+   * Single sign-on through an organization's identity provider. Off for a
+   * gateway that does not say otherwise, which includes every older one.
+   */
+  sso: {
+    enabled: boolean;
+  };
 }
 
 export const buildTimeSiteConfig: RuntimeSiteConfig = {
   branding: buildTimeBranding,
+  accounting: { currency: 'USD' },
   agentsUrl: '',
+  openinfraUrl: '',
   distribution: { id: 'legacy', release: '' },
-  features: { publicSignup: true, phoneAuth: false, rag: true, agents: false, publicStats: false },
+  features: {
+    publicSignup: true,
+    phoneAuth: false,
+    rag: true,
+    agents: false,
+    publicStats: false,
+    openinfra: false,
+  },
   setup: { required: false },
   configuration: { incomplete: false },
+  sso: { enabled: false },
 };
 
 function resolveBranding(input: unknown, displayName: string, supportEmail: string): Branding {
@@ -293,32 +316,6 @@ function resolveBranding(input: unknown, displayName: string, supportEmail: stri
   };
 }
 
-function resolveLegacyBranding(
-  displayName: string,
-  publicBaseUrl: string,
-  supportEmail: string,
-): Branding {
-  const normalizedBaseUrl = publicBaseUrl.replace(/\/+$/, '');
-  const safeBaseUrl = apiBaseSchema.safeParse(normalizedBaseUrl).success ? normalizedBaseUrl : '';
-  let siteHost = '';
-  if (safeBaseUrl) {
-    try {
-      siteHost = new URL(safeBaseUrl).host;
-    } catch {
-      // The schema already checks this, but keep the fallback local if URL
-      // parsing behavior differs between runtimes.
-    }
-  }
-
-  return {
-    ...buildTimeBranding,
-    ...(displayName ? { appName: displayName } : {}),
-    ...(safeBaseUrl ? { exampleApiBase: safeBaseUrl } : {}),
-    ...(siteHost ? { siteHost } : {}),
-    ...(supportEmail.trim() ? { contactEmail: supportEmail.trim() } : {}),
-  };
-}
-
 export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
   const parsed = siteConfigDocumentSchema.safeParse(input);
   if (!parsed.success) {
@@ -328,34 +325,20 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
   }
 
   const document = parsed.data;
-  let branding: Branding;
-  // A legacy document predates both states, and so does a v1 gateway without
-  // the setup flow: neither has anything to set up or report as missing.
-  let setupRequired = false;
-  let configurationIncomplete = false;
-  let phoneAuthPolicy: RuntimeSiteConfig['phoneAuthPolicy'];
-  if ('schema_version' in document) {
-    branding = resolveBranding(
-      document.branding,
-      document.distribution.display_name,
-      document.site.support_email,
-    );
-    setupRequired = document.setup?.required === true;
-    configurationIncomplete = document.configuration?.incomplete === true;
-    if (document.phone_auth_policy) {
-      phoneAuthPolicy = { defaultCountryCode: document.phone_auth_policy.default_country_code };
-    }
-  } else {
-    branding = resolveLegacyBranding(
-      document.distribution.display_name,
-      document.site.public_base_url,
-      document.site.support_email,
-    );
-  }
+  const branding = resolveBranding(
+    document.branding,
+    document.distribution.display_name,
+    document.site.support_email,
+  );
+  const phoneAuthPolicy: RuntimeSiteConfig['phoneAuthPolicy'] = document.phone_auth_policy
+    ? { defaultCountryCode: document.phone_auth_policy.default_country_code }
+    : undefined;
 
   return {
     branding,
+    accounting: document.accounting ?? { currency: 'USD' },
     agentsUrl: '',
+    openinfraUrl: '',
     distribution: {
       id: document.distribution.id,
       release: document.distribution.release,
@@ -369,10 +352,13 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       agents: false,
       // Opt-in only: publishing usage stats needs an explicit true.
       publicStats: document.features.public_stats === true,
+      // Opt-in only, the same way: publishing server metrics needs an explicit true.
+      openinfra: document.features.openinfra === true,
     },
-    setup: { required: setupRequired },
-    configuration: { incomplete: configurationIncomplete },
+    setup: { required: document.setup?.required === true },
+    configuration: { incomplete: document.configuration?.incomplete === true },
     ...(phoneAuthPolicy ? { phoneAuthPolicy } : {}),
+    sso: { enabled: document.sso?.enabled === true },
   };
 }
 
@@ -381,5 +367,22 @@ export function withAgentsUrl(siteConfig: RuntimeSiteConfig, agentsUrl: string):
     ...siteConfig,
     agentsUrl,
     features: { ...siteConfig.features, agents: Boolean(agentsUrl) },
+  };
+}
+
+/**
+ * Link OpenInfra to another deployment's page. A non-empty URL turns the header
+ * and footer links on and sends `/openinfra` there, whatever this deployment's
+ * own `features.openinfra` says.
+ */
+export function withOpenInfraUrl(
+  siteConfig: RuntimeSiteConfig,
+  openinfraUrl: string,
+): RuntimeSiteConfig {
+  if (!openinfraUrl) return siteConfig;
+  return {
+    ...siteConfig,
+    openinfraUrl,
+    features: { ...siteConfig.features, openinfra: true },
   };
 }
