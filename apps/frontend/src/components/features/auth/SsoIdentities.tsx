@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ssoOnlyAfterLink, ssoStartFailure } from '@/components/auth/ssoMessages';
+import { ssoErrorMessage, ssoOnlyAfterLink, ssoStartFailure } from '@/components/auth/ssoMessages';
 import { useAuth } from '@/components/providers';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT, type Translate } from '@/components/providers/useT';
@@ -18,7 +18,7 @@ import {
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { createAuthSchemas } from '@/lib/schemas/auth';
-import { APIError, getErrorMessage } from '@/lib/utils/errors';
+import { APIError, getErrorMessage, refusalCode } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { usePageRestored } from '@/lib/hooks/usePageRestored';
 import { navigateTo } from '@/lib/utils/navigation';
@@ -113,28 +113,30 @@ type OwnerProof = { kind: 'password' } | { kind: 'sso'; reauth: SsoReauth } | { 
 const CONFIRM_BOX = 'mt-3 space-y-3 rounded-lg border border-gray-200 bg-gray-50/70 p-3';
 
 /**
- * The two sentences the gateway refuses an unlink with. Both are a 409 with
- * nothing else to tell them apart, so the sentence is what is read: the
- * identity a member has from its own organization, and the last way in.
- */
-const ORGANIZATION_IDENTITY_REFUSAL =
-  'This single sign-on belongs to your organization and cannot be disconnected.';
-const LAST_SIGN_IN_REFUSAL =
-  'This is the only way to sign in to this account. Set a password before disconnecting it.';
-
-/**
  * Why an identity was not disconnected, in the reader's language where the
  * refusal is one the console knows; the gateway's own sentence for any other.
+ * The gateway names the refusal by a code beside its sentence: the identity a
+ * member has from its own organization, and the last way in.
  */
 export function unlinkRefusal(error: unknown, t: Translate, ssoOnly: boolean): string {
-  if (error instanceof APIError && error.statusCode === 409) {
-    if (error.message === ORGANIZATION_IDENTITY_REFUSAL) {
-      return t(
-        'settings.sso.organization_identity',
-        'This single sign-on belongs to your organization and cannot be disconnected.',
-      );
-    }
-    if (error.message === LAST_SIGN_IN_REFUSAL) return lastMethod(t, ssoOnly);
+  const code = refusalCode(error);
+  if (code === 'organization_identity') {
+    return t(
+      'settings.sso.organization_identity',
+      'This single sign-on belongs to your organization and cannot be disconnected.',
+    );
+  }
+  if (code === 'last_sign_in') return lastMethod(t, ssoOnly);
+  return ssoRefusalMessage(error) ?? getErrorMessage(error);
+}
+
+/**
+ * Why an identity was not connected: a member connects one of its
+ * organization only. The gateway's own sentence for any other refusal.
+ */
+function linkRefusal(error: unknown, t: Translate): string {
+  if (refusalCode(error) === 'organization_connection') {
+    return ssoErrorMessage(t, 'organization_connection');
   }
   return ssoRefusalMessage(error) ?? getErrorMessage(error);
 }
@@ -450,7 +452,7 @@ function ConnectForm({
     } catch (err) {
       reauth?.settle(err);
       const status = err instanceof APIError ? err.statusCode : undefined;
-      setError(ssoStartFailure(t, status) ?? ssoRefusalMessage(err) ?? getErrorMessage(err));
+      setError(ssoStartFailure(t, status) ?? linkRefusal(err, t));
     }
     setBusy(false);
   };

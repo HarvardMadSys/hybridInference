@@ -59,6 +59,11 @@ export function ssoErrorMessage(t: Translate, code: SsoErrorCode): string {
       );
     case 'failed':
       return t('auth.sso.error.failed', 'Single sign-on failed. Try again later.');
+    case 'organization_connection':
+      return t(
+        'auth.sso.error.organization_connection',
+        'This account belongs to an organization. Sign in through the single sign-on of your organization.',
+      );
   }
 }
 
@@ -77,7 +82,7 @@ export function ssoStartFailure(t: Translate, status: number | undefined): strin
  * What linking does to an account that becomes a member of an organization
  * with it, said before the account is linked: on the step that asks, and in
  * the form that starts a link. It names the way in, single sign-on, and not
- * the organization: a member signs in through any identity that is linked.
+ * the organization.
  */
 export function ssoOnlyAfterLink(t: Translate): string {
   return t(

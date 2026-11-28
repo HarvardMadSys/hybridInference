@@ -12,7 +12,6 @@ import {
 import {
   BUTTON_GHOST,
   CONTROL,
-  NOTICE_ACTION,
   PANEL,
   TABLE_CELL,
   TABLE_HEAD_CELL,
@@ -28,7 +27,15 @@ import { useOrganizationAudit } from '@/lib/hooks';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
-import { Pager, PeriodControl, useLastPage, useListPosition } from './parts';
+import {
+  Pager,
+  PeriodControl,
+  RetryButton,
+  SEARCH_MAX_LENGTH,
+  useFailedRead,
+  useLastPage,
+  useListPosition,
+} from './parts';
 import { auditActor, auditDetails, auditEvent, auditTarget } from './text';
 
 const PAGE_SIZE = 50;
@@ -76,7 +83,7 @@ export function AuditLogView() {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
-  const { data, error, isLoading, isPlaceholderData, refetch } = useOrganizationAudit({
+  const query = useOrganizationAudit({
     period: period ?? undefined,
     category: category === 'all' ? undefined : category,
     member: member?.id,
@@ -84,6 +91,8 @@ export function AuditLogView() {
     limit: PAGE_SIZE,
     offset: page * PAGE_SIZE,
   });
+  const { data, isLoading, isPlaceholderData, refetch } = query;
+  const read = useFailedRead(query);
   useLastPage(page, setPage, data?.total, PAGE_SIZE);
 
   const categories: ReadonlyArray<{ value: CategoryChoice; label: string }> = [
@@ -150,6 +159,7 @@ export function AuditLogView() {
           onChange={(event) => setSearchInput(event.target.value)}
           placeholder={t('organization.audit.search', 'Search the log')}
           aria-label={t('organization.audit.search', 'Search the log')}
+          maxLength={SEARCH_MAX_LENGTH}
           className={`${CONTROL} min-w-[14rem] flex-1`}
         />
         <Select
@@ -175,18 +185,14 @@ export function AuditLogView() {
         </div>
       ) : null}
 
-      {isLoading ? (
+      {isLoading && !read.failed ? (
         <AdminLoading label={t('common.loading', 'Loading...')} />
       ) : !data ? (
         <AdminNotice
           role="alert"
-          action={
-            <button type="button" className={NOTICE_ACTION} onClick={() => void refetch()}>
-              {t('organization.retry', 'Retry')}
-            </button>
-          }
+          action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(error)}
+          {getErrorMessage(read.error)}
         </AdminNotice>
       ) : data.entries.length === 0 ? (
         <AdminEmptyState

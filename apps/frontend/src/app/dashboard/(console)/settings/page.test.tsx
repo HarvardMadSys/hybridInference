@@ -173,7 +173,7 @@ describe('a member of an organization, who signs in through single sign-on only'
     expect(screen.queryByRole('heading', { name: 'Change Password' })).not.toBeInTheDocument();
   });
 
-  it('confirms at its identity provider, and is asked for no password and no phone code', () => {
+  it('shows its email with no way to change it, offers no deletion, and asks for no password', () => {
     // As the gateway now answers for such an account: no password, whatever
     // the account holds, and the provider to confirm with. It has a phone too.
     user = {
@@ -187,20 +187,26 @@ describe('a member of an organization, who signs in through single sign-on only'
     };
     renderSettings(true, true);
 
+    // The organization decides its email and its deletion; the gateway refuses both.
     const email = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
-    expect(
-      within(email).getByRole('button', { name: 'Confirm with Example University' }),
-    ).toBeInTheDocument();
+    expect(email).toHaveTextContent('carol@example.edu');
+    expect(email).toHaveTextContent('Your organization manages it');
+    expect(within(email).queryByRole('textbox')).not.toBeInTheDocument();
+    expect(within(email).queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Danger Zone' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^Current password/)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/verification code/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Send code/i })).not.toBeInTheDocument();
   });
 
-  it('keeps the password section for an account that is not one', () => {
+  it('keeps the password section, the email form and the deletion for an account that is not one', () => {
     user = { ...user, has_password: true, sso_only: false };
     renderSettings(false);
 
     expect(screen.getByRole('heading', { name: 'Change Password' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Danger Zone' })).toBeInTheDocument();
+    const email = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
+    expect(within(email).getByRole('textbox')).toBeInTheDocument();
   });
 });
 
@@ -683,14 +689,11 @@ describe('the single sign-on section', () => {
 
   it('explains that the only way to sign in cannot be disconnected', async () => {
     sso.listSsoIdentities.mockResolvedValue([identity()]);
-    // The gateway's own sentence: the status is all else it sends, and a
-    // second refusal has the same status.
+    // A second refusal has the same status: the code beside the sentence tells them apart.
     sso.unlinkSsoIdentity.mockRejectedValue(
-      new APIError(
-        'USER_ALREADY_EXISTS',
-        'This is the only way to sign in to this account. Set a password before disconnecting it.',
-        409,
-      ),
+      new APIError('USER_ALREADY_EXISTS', 'Whatever the gateway says now.', 409, {
+        refusal: 'last_sign_in',
+      }),
     );
     renderSettings(false, true);
     fireEvent.click(await screen.findByRole('button', { name: 'Disconnect Example University' }));
@@ -708,12 +711,11 @@ describe('the single sign-on section', () => {
 
   it('says that the single sign-on of the organization of a member cannot be disconnected', async () => {
     sso.listSsoIdentities.mockResolvedValue([identity()]);
+    // By its code: a sentence the gateway changed, or translated, reads the same.
     sso.unlinkSsoIdentity.mockRejectedValue(
-      new APIError(
-        'USER_ALREADY_EXISTS',
-        'This single sign-on belongs to your organization and cannot be disconnected.',
-        409,
-      ),
+      new APIError('USER_ALREADY_EXISTS', 'Ce SSO appartient à votre organisation.', 409, {
+        refusal: 'organization_identity',
+      }),
     );
     renderSettings(false, true);
     fireEvent.click(await screen.findByRole('button', { name: 'Disconnect Example University' }));

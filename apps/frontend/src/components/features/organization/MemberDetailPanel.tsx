@@ -8,7 +8,6 @@ import {
   BUTTON_DANGER,
   BUTTON_SECONDARY,
   FIELD_LABEL,
-  NOTICE_ACTION,
   PANEL,
   ROW_ACTION_DANGER,
 } from '@/components/features/admin/adminStyles';
@@ -32,7 +31,7 @@ import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { AXIS_AMOUNT, RequestsTable, SeriesFigure, SpendByModel, seriesCurrency } from './figures';
 import type { MemberDialog } from './MemberDialogs';
-import { LimitBar, StatCard } from './parts';
+import { LimitBar, RetryButton, StatCard, useFailedRead } from './parts';
 import { compactNumber, memberStatus, periodLabel, relativeTime } from './text';
 
 /** What an organization administrator may do to a member, from the member's row. */
@@ -142,10 +141,12 @@ function MemberFacts({
   );
 }
 
-/** The word of a key that is not active. */
+/** The word of a key that is not active: revoked, or suspended by the platform. */
 function keyStatus(status: string, t: Translate): string | undefined {
   if (status === 'active') return undefined;
-  return status === 'revoked' ? t('organization.member.key_revoked', 'revoked') : status;
+  if (status === 'revoked') return t('organization.member.key_revoked', 'revoked');
+  if (status === 'suspended') return t('organization.member.key_suspended', 'suspended');
+  return status;
 }
 
 /**
@@ -272,7 +273,9 @@ export function MemberDetailPanel({
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
-  const { data, error, isLoading, refetch } = useOrganizationMember(member.user_id, period);
+  const query = useOrganizationMember(member.user_id, period);
+  const { data, isLoading, refetch } = query;
+  const read = useFailedRead(query);
   const current = data?.member ?? member;
   const actions = memberActions(current);
   const hasAction = actions.limit || actions.access || actions.remove || actions.restore;
@@ -375,30 +378,27 @@ export function MemberDetailPanel({
           label={t('organization.members.alltime', 'All-time')}
           value={amount('spent_alltime')}
         />
+        {/* Of the details alone: the row of the list has no period. */}
         <StatCard
           label={t('organization.overview.requests', 'Requests')}
-          value={fmt.number(current.requests)}
+          value={data ? fmt.number(data.member.requests ?? 0) : '—'}
           note={inPeriod}
         />
         <StatCard
           label={t('organization.overview.tokens', 'Tokens')}
-          value={compactNumber(current.total_tokens, fmt)}
+          value={data ? compactNumber(data.member.total_tokens ?? 0, fmt) : '—'}
           note={inPeriod}
         />
       </div>
 
-      {isLoading ? (
+      {isLoading && !read.failed ? (
         <AdminLoading size="sm" label={t('common.loading', 'Loading...')} />
       ) : !data ? (
         <AdminNotice
           role="alert"
-          action={
-            <button type="button" className={NOTICE_ACTION} onClick={() => void refetch()}>
-              {t('organization.retry', 'Retry')}
-            </button>
-          }
+          action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(error)}
+          {getErrorMessage(read.error)}
         </AdminNotice>
       ) : (
         <>

@@ -111,16 +111,21 @@ export interface OrganizationMember extends Money {
   joined_at: string;
   last_login_at?: string | null;
   last_request_at?: string | null;
-  requests: number;
-  total_tokens: number;
-  cost_usd: number;
+  /**
+   * The requests, the tokens and the spend of a period: of the period of the
+   * details, the overview or the usage. `null` in the member list, which has
+   * no period.
+   */
+  requests: number | null;
+  total_tokens: number | null;
+  cost_usd: number | null;
   cost?: number | null;
   spent_month_usd: number;
   spent_month?: number | null;
   /**
-   * Today, the last 7 days and all time, of the whole account: the figures
-   * that Admin shows for it. They are the same for every period. Absent from
-   * a gateway that does not send them yet.
+   * Today, the last 7 days and all time, from the day the account became a
+   * member. They are the same for every period. Absent from a gateway that
+   * does not send them yet.
    */
   spent_today_usd?: number;
   spent_today?: number | null;
@@ -348,9 +353,6 @@ export type MemberSort =
   | 'name'
   | 'status'
   | 'last_request'
-  | 'requests'
-  | 'tokens'
-  | 'spend'
   | 'today'
   | 'week'
   | 'month'
@@ -362,9 +364,8 @@ export type MemberSort =
 /** How far into its monthly limit a member is: 80% of it or more, or all of it or more. */
 export type MemberLimitState = 'near' | 'over';
 
+/** The member list has no period: the requests and the tokens of a member are in its details. */
 export interface MemberQuery {
-  /** The period of the requests and the tokens of a row; the spend columns do not follow it. */
-  period?: OrganizationPeriod;
   search?: string;
   status?: MemberStatusFilter;
   limitState?: MemberLimitState;
@@ -374,6 +375,8 @@ export interface MemberQuery {
    */
   minCostToday?: number;
   minCostMonth?: number;
+  /** Only the members that spent anything today, as the card of today's spenders counts them. */
+  spentToday?: boolean;
   currency?: Currency;
   sortBy?: MemberSort;
   order?: 'asc' | 'desc';
@@ -466,12 +469,12 @@ export function getOrganizationOverview(
 export function listOrganizationMembers(params: MemberQuery): Promise<MemberList> {
   return read<MemberList>(
     `/members${query({
-      period: params.period,
       search: params.search,
       status: params.status,
       limit_state: params.limitState,
       min_cost_today: params.minCostToday,
       min_cost_month: params.minCostMonth,
+      spent_today: params.spentToday ? 'true' : undefined,
       // Only with a threshold: the rest of the list does not depend on it.
       currency:
         params.minCostToday !== undefined || params.minCostMonth !== undefined

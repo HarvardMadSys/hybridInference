@@ -107,7 +107,8 @@ describe('the organization of an account, in the Users tab', () => {
 
     const organizations = await listAdminOrganizations();
 
-    expect(String(fetchMock.mock.calls[0][0])).toContain('/admin/organizations');
+    // The names alone: the filter needs no member, connection or spend.
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/admin/organizations/names');
     expect(organizations).toEqual([{ id: 'o-1', name: 'Example University', member_count: 3 }]);
   });
 });

@@ -456,12 +456,13 @@ describe('the members of the organization', () => {
     expect(near()).toHaveAttribute('aria-pressed', 'false');
     expect(near()).toHaveTextContent('Show in the list');
 
-    // The other card is an order of the list, and goes back the same way.
+    // The other card lists the members that it counts, those that spent today,
+    // and goes back the same way.
     const today = () => screen.getByRole('button', { name: /Top spenders today/ });
     fireEvent.click(today());
-    expect(asked()).toMatchObject({ sortBy: 'today', order: 'desc' });
+    expect(asked()).toMatchObject({ spentToday: true, sortBy: 'today', order: 'desc' });
     fireEvent.click(today());
-    expect(asked()).toMatchObject({ sortBy: 'month', order: 'desc' });
+    expect(asked()).toMatchObject({ spentToday: undefined, sortBy: 'month', order: 'desc' });
     expect(today()).toHaveAttribute('aria-pressed', 'false');
   });
 
@@ -710,9 +711,49 @@ describe('the members of the organization', () => {
     expect(screen.getByRole('dialog', { name: 'Set monthly limit' })).toBeInTheDocument();
   });
 
+  it('keeps the failure of the cards while they are read again, and says so', () => {
+    const again = vi.fn();
+    const failure = new Error('The gateway is not reachable.');
+    state.summary.mockReturnValue({
+      data: undefined,
+      error: failure,
+      isLoading: false,
+      isFetching: false,
+      errorUpdatedAt: 1,
+      refetch: again,
+    });
+    answer({ total: 4, members: [LEI, YU, MEI, BO] });
+    const { rerender } = render(<MembersView />);
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Retry' }));
+    expect(again).toHaveBeenCalledTimes(1);
+
+    // What react-query has while it reads again: pending, with no error.
+    state.summary.mockReturnValue({
+      data: undefined,
+      error: null,
+      isLoading: true,
+      isFetching: true,
+      errorUpdatedAt: 1,
+      refetch: again,
+    });
+    rerender(<MembersView />);
+
+    const notice = screen.getByRole('alert');
+    expect(notice).toHaveTextContent('The gateway is not reachable.');
+    fireEvent.click(within(notice).getByRole('button', { name: 'Loading...' }));
+    expect(again).toHaveBeenCalledTimes(1);
+    // The list does not wait for the cards.
+    expect(rowOf('Lei Wang')).toBeInTheDocument();
+  });
+
   it('says in the limit dialog that the organization could not be read, and reads it again', () => {
     const again = vi.fn();
-    state.organization.mockReturnValue({ data: undefined, isError: true, refetch: again });
+    state.organization.mockReturnValue({
+      data: undefined,
+      error: new Error('The gateway is not reachable.'),
+      isError: true,
+      refetch: again,
+    });
     answer({ total: 4, members: [LEI, YU, MEI, BO] });
 
     render(<MembersView />);

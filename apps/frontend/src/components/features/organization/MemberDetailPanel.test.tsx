@@ -2,7 +2,9 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import type { MemberDetail, OrganizationMember } from '@/lib/api/organization';
+import catalog from '@/lib/i18n/messages/zh-CN.json';
 
 // The chart is loaded with next/dynamic; jsdom cannot lay out recharts anyway.
 // `data-values` is each value as the chart writes it in its tooltip, and
@@ -414,6 +416,44 @@ describe('one member, opened in place', () => {
     expect(fact('API key')).toHaveTextContent('None');
     expect(fact('Two-factor')).toHaveTextContent('On');
     expect(fact('Email')).toHaveTextContent('Not verified');
+  });
+
+  it('says in the words of the reader that a key is suspended, as for a revoked one', () => {
+    const keys = DETAIL.keys ?? [];
+    answer({
+      ...DETAIL,
+      keys: [
+        { ...keys[0], status: 'suspended' },
+        { ...keys[1], status: 'revoked' },
+      ],
+    });
+
+    render(
+      <LocaleProvider locale="zh-CN" catalog={catalog} moduleLocale="">
+        <MemberDetailPanel member={LEI} period="30d" onAction={vi.fn()} />
+      </LocaleProvider>,
+    );
+
+    const keysShown = screen.getAllByRole('region').map((region) => region.textContent ?? '');
+    const text = keysShown.join(' ');
+    expect(text).toContain('已停用');
+    expect(text).toContain('已吊销');
+    expect(text).not.toContain('suspended');
+  });
+
+  it('shows the requests and the tokens of the details only: the row of the list has none', () => {
+    answer(undefined, { isLoading: true });
+
+    render(
+      <MemberDetailPanel
+        member={{ ...LEI, requests: null, total_tokens: null, cost_usd: null }}
+        period="30d"
+        onAction={vi.fn()}
+      />,
+    );
+
+    expect(card('Requests')).toHaveTextContent('—');
+    expect(card('Tokens')).toHaveTextContent('—');
   });
 
   it('lists the projects and the keys by name, with what each spent, and no key value', () => {

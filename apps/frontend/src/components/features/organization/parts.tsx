@@ -6,11 +6,17 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { useT } from '@/components/providers/useT';
-import { BUTTON_SECONDARY, FIELD_LABEL, PANEL } from '@/components/features/admin/adminStyles';
+import {
+  BUTTON_SECONDARY,
+  FIELD_LABEL,
+  NOTICE_ACTION,
+  PANEL,
+} from '@/components/features/admin/adminStyles';
 import type { MemberLimitSource, OrganizationPeriod } from '@/lib/api/organization';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
@@ -101,6 +107,69 @@ export function PeriodControl({
         </span>
       ) : null}
     </div>
+  );
+}
+
+/** The longest search text the routes of the area take (`max_length=200`). */
+export const SEARCH_MAX_LENGTH = 200;
+
+/* -- a read that failed ----------------------------------------------------- */
+
+/** What of a query of react-query a failed read is told from. */
+export interface ReadState {
+  data: unknown;
+  error: unknown;
+  isFetching?: boolean;
+  errorUpdatedAt?: number;
+  dataUpdatedAt?: number;
+}
+
+/**
+ * A read that failed, as a page shows it: also while it runs again.
+ *
+ * A query that has no data goes back to `pending` when it reads again after a
+ * failure: `isLoading` is true and `error` is null until that read ends. A
+ * page that shows the failure, and a spinner while the query loads, would put
+ * the spinner in the place of the failure, and a press on Retry would seem to
+ * do nothing until the read ends. This keeps the failure and its message
+ * until then (`failed`, `error`), and says that the read runs (`retrying`).
+ * The query failed last when its error came after its data.
+ */
+export function useFailedRead(query: ReadState): {
+  failed: boolean;
+  error: unknown;
+  retrying: boolean;
+} {
+  const lastError = useRef<unknown>(null);
+  if (query.error != null) lastError.current = query.error;
+  const failedLast = (query.errorUpdatedAt ?? 0) > (query.dataUpdatedAt ?? 0);
+  const failed =
+    query.data === undefined && (query.error != null || (query.isFetching === true && failedLast));
+  return {
+    failed,
+    error: query.error ?? lastError.current,
+    retrying: failed && query.isFetching === true,
+  };
+}
+
+/**
+ * The control that reads again after a read failed. While that read runs, it
+ * says so and takes no second press. It is not disabled: a disabled control
+ * loses the keyboard focus.
+ */
+export function RetryButton({ busy, onRetry }: { busy: boolean; onRetry: () => void }) {
+  const t = useT();
+  return (
+    <button
+      type="button"
+      aria-disabled={busy}
+      className={`${NOTICE_ACTION} aria-disabled:cursor-default aria-disabled:no-underline aria-disabled:opacity-60`}
+      onClick={() => {
+        if (!busy) onRetry();
+      }}
+    >
+      {busy ? t('common.loading', 'Loading...') : t('organization.retry', 'Retry')}
+    </button>
   );
 }
 

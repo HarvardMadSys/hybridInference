@@ -15,7 +15,6 @@ import {
   FIELD_HINT,
   FIELD_INVALID,
   FORM_LABEL,
-  NOTICE_ACTION,
   PANEL,
   TABLE_CELL,
 } from '@/components/features/admin/adminStyles';
@@ -29,7 +28,7 @@ import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { readLimit } from './limits';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
-import { LimitBar } from './parts';
+import { LimitBar, RetryButton, useFailedRead } from './parts';
 import { memberName, relativeTime, type StatusTone } from './text';
 
 const TERM = 'text-[12px] text-gray-500';
@@ -199,20 +198,18 @@ export function SettingsView() {
   const money = useMoney();
   const fmt = useFormatter();
   const { state } = useAuth();
-  const { data, error, isLoading, refetch } = useOrganization();
+  const query = useOrganization();
+  const { data, isLoading, refetch } = query;
+  const read = useFailedRead(query);
 
-  if (isLoading) return <AdminLoading label={t('common.loading', 'Loading...')} />;
+  if (isLoading && !read.failed) return <AdminLoading label={t('common.loading', 'Loading...')} />;
   if (!data) {
     return (
       <AdminNotice
         role="alert"
-        action={
-          <button type="button" className={NOTICE_ACTION} onClick={() => void refetch()}>
-            {t('organization.retry', 'Retry')}
-          </button>
-        }
+        action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
       >
-        {getErrorMessage(error)}
+        {getErrorMessage(read.error)}
       </AdminNotice>
     );
   }

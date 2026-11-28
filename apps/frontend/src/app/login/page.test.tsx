@@ -851,6 +851,10 @@ describe('a failed single sign-on (?sso_error)', () => {
       'browser_full',
       'This browser is already signed in to the maximum number of accounts. Sign one of them out first.',
     ],
+    [
+      'organization_connection',
+      'This account belongs to an organization. Sign in through the single sign-on of your organization.',
+    ],
     // A code from a later gateway reads as a plain failure.
     ['something_new', 'Single sign-on failed. Try again later.'],
   ])('explains %s above the form', (code, message) => {

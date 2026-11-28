@@ -292,9 +292,13 @@ export interface AdminOrganization {
   name: string;
 }
 
-/** The organizations of the deployment; none on a deployment that has no organization. */
+/**
+ * The organizations of the deployment, by their id and name only; none on a
+ * deployment that has no organization. Not their members, connections or
+ * spend, which `GET /admin/organizations` reads for each of them.
+ */
 export async function listAdminOrganizations(): Promise<AdminOrganization[]> {
-  const resp = await fetchWithAuth(API_BASE, '/admin/organizations');
+  const resp = await fetchWithAuth(API_BASE, '/admin/organizations/names');
   const body = await jsonOrThrow<{ organizations: AdminOrganization[] }>(resp);
   return body.organizations;
 }

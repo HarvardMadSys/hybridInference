@@ -4,12 +4,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { useT } from '@/components/providers/useT';
 import { AdminLoading, AdminNotice } from '@/components/features/admin/AdminPrimitives';
-import {
-  NOTICE_ACTION,
-  PANEL,
-  TABLE_CELL,
-  TABLE_HEAD_CELL,
-} from '@/components/features/admin/adminStyles';
+import { PANEL, TABLE_CELL, TABLE_HEAD_CELL } from '@/components/features/admin/adminStyles';
 import { ModelTokenTable } from '@/components/features/console-shared/ModelTokenTable';
 import type { OrganizationPeriod } from '@/lib/api/organization';
 import { useOrganizationOverview } from '@/lib/hooks';
@@ -20,7 +15,15 @@ import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { AXIS_AMOUNT, SeriesFigure, SpendByModel, seriesCurrency } from './figures';
 import { organizationHref } from './OrganizationTabNav';
-import { ChangeNote, LimitBar, PeriodControl, StatCard, useOrganizationPeriod } from './parts';
+import {
+  ChangeNote,
+  LimitBar,
+  PeriodControl,
+  RetryButton,
+  StatCard,
+  useFailedRead,
+  useOrganizationPeriod,
+} from './parts';
 import { changePercent, compactNumber, memberName, previousPeriodLabel } from './text';
 
 type Granularity = 'hour' | 'day';
@@ -57,11 +60,13 @@ export function OverviewView() {
   // What the reader chose for the series; until then, what the period has by itself.
   const [chosen, setChosen] = useState<Granularity | null>(null);
   const granularity = seriesGranularity(period, chosen);
-  const { data, error, isLoading, isPlaceholderData, refetch } = useOrganizationOverview(
+  const query = useOrganizationOverview(
     period,
     // The gateway has no hourly series of 30 days, and is not asked for one.
     period === '30d' ? undefined : granularity,
   );
+  const { data, isLoading, isPlaceholderData, refetch } = query;
+  const read = useFailedRead(query);
 
   const granularities: ReadonlyArray<[Granularity, string]> = [
     ['hour', t('organization.overview.by_hour', 'By hour')],
@@ -96,7 +101,7 @@ export function OverviewView() {
     </div>
   );
 
-  if (isLoading) {
+  if (isLoading && !read.failed) {
     return (
       <div className="space-y-4">
         {toolbar}
@@ -110,13 +115,9 @@ export function OverviewView() {
         {toolbar}
         <AdminNotice
           role="alert"
-          action={
-            <button type="button" className={NOTICE_ACTION} onClick={() => void refetch()}>
-              {t('organization.retry', 'Retry')}
-            </button>
-          }
+          action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(error)}
+          {getErrorMessage(read.error)}
         </AdminNotice>
       </div>
     );
@@ -303,8 +304,8 @@ export function OverviewView() {
               {topMembers.map((member) => (
                 <tr key={member.user_id} className="border-b border-gray-100 last:border-b-0">
                   <td className={`${TABLE_CELL} max-w-[20rem] truncate`}>{memberName(member)}</td>
-                  <td className={NUM_CELL}>{fmt.number(member.requests)}</td>
-                  <td className={NUM_CELL}>{compactNumber(member.total_tokens, fmt)}</td>
+                  <td className={NUM_CELL}>{fmt.number(member.requests ?? 0)}</td>
+                  <td className={NUM_CELL}>{compactNumber(member.total_tokens ?? 0, fmt)}</td>
                   <td className={`${NUM_CELL} text-gray-900`}>
                     {money.value(member, 'cost', { maximumFractionDigits: 2 })}
                   </td>

@@ -39,6 +39,7 @@ export const SSO_ERROR_CODES = [
   'suspended',
   'inactive',
   'browser_full',
+  'organization_connection',
 ] as const;
 
 export type SsoErrorCode = (typeof SSO_ERROR_CODES)[number];

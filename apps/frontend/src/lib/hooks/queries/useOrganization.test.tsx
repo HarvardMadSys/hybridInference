@@ -124,7 +124,7 @@ describe('reading the organization', () => {
 
   it('asks for the members with the filters it was given', async () => {
     const { wrapper } = wrapperFor();
-    const query: api.MemberQuery = { period: '7d', status: 'removed', sortBy: 'spend', limit: 50 };
+    const query: api.MemberQuery = { status: 'removed', sortBy: 'today', limit: 50 };
     const { result } = renderHook(() => useOrganizationMembers(query), { wrapper });
 
     await waitFor(() => expect(result.current.data).toEqual({ total: 0, members: [] }));
@@ -219,7 +219,7 @@ describe('changing the organization', () => {
     const { result } = renderHook(
       () => ({
         record: useOrganization(),
-        members: useOrganizationMembers({ period: '7d' }),
+        members: useOrganizationMembers({}),
         overview: useOrganizationOverview('7d'),
         save: useSetMemberMonthlyLimit(),
       }),

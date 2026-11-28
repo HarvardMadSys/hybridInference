@@ -682,8 +682,18 @@ export async function jsonOrThrow<T>(resp: Response): Promise<T> {
   // address only, so it says nothing of an account.
   const ssoSignIn = ssoSignInOf(errorData);
   if (ssoSignIn) errorDetails = { ...errorDetails, sso_sign_in: ssoSignIn };
+  // A refusal that the console tells apart by its code, not by its sentence.
+  const refusal = refusalOf(errorData);
+  if (refusal) errorDetails = { ...errorDetails, refusal };
 
   throw new APIError(errorCode, errorMessage, resp.status, errorDetails);
+}
+
+/** The `refusal` code of an error body, when the gateway gives one. */
+function refusalOf(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const code = (body as Record<string, unknown>).refusal;
+  return typeof code === 'string' && code ? code : null;
 }
 
 /** The `sso_sign_in` of an error body: the name of the provider to sign in through. */

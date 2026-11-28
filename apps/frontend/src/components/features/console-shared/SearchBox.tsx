@@ -12,12 +12,15 @@ export function SearchBox({
   onChange,
   placeholder,
   label,
+  maxLength,
 }: {
   value: string;
   onChange: (value: string) => void;
   placeholder: string;
   /** The accessible name, where the placeholder is not one. */
   label?: string;
+  /** The longest text the list's route takes. */
+  maxLength?: number;
 }) {
   return (
     <div className="relative min-w-[14rem] flex-1">
@@ -39,6 +42,7 @@ export function SearchBox({
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
         aria-label={label}
+        maxLength={maxLength}
         className={`${CONTROL} w-full pl-8`}
       />
     </div>

@@ -2,7 +2,7 @@
 
 import { useRef, useState } from 'react';
 import { AdminLoading, AdminNotice } from '@/components/features/admin/AdminPrimitives';
-import { CHECKBOX, NOTICE_ACTION } from '@/components/features/admin/adminStyles';
+import { CHECKBOX } from '@/components/features/admin/adminStyles';
 import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
 import { useT } from '@/components/providers/useT';
 import { InputField } from '@/components/ui/InputField';
@@ -22,6 +22,7 @@ import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { readLimit } from './limits';
 import { memberName } from './text';
+import { RetryButton, useFailedRead } from './parts';
 
 /**
  * Which member dialog is open: its monthly limit, its models, the revoking of
@@ -44,11 +45,13 @@ function LimitDialog({
   member,
   organization,
   onRetryOrganization,
+  retryingOrganization = false,
   onClose,
 }: {
   member: OrganizationMember;
   organization: Organization | undefined;
   onRetryOrganization?: () => void;
+  retryingOrganization?: boolean;
   onClose: () => void;
 }) {
   const t = useT();
@@ -195,11 +198,7 @@ function LimitDialog({
       {!organization && onRetryOrganization ? (
         <AdminNotice
           role="alert"
-          action={
-            <button type="button" className={NOTICE_ACTION} onClick={onRetryOrganization}>
-              {t('organization.retry', 'Retry')}
-            </button>
-          }
+          action={<RetryButton busy={retryingOrganization} onRetry={onRetryOrganization} />}
         >
           {t(
             'organization.limit_dialog.no_organization',
@@ -220,6 +219,7 @@ function ModelsDialog({ member, onClose }: { member: OrganizationMember; onClose
   const t = useT();
   const toast = useAccountToast();
   const models = useOrganizationMemberModels(member.user_id);
+  const modelsRead = useFailedRead(models);
   const save = useSetMemberModels();
   // The models that are off, as the reader last set them; until then, as read.
   const [draft, setDraft] = useState<string[] | null>(null);
@@ -286,18 +286,14 @@ function ModelsDialog({ member, onClose }: { member: OrganizationMember; onClose
           { member: who(member) },
         )}
       </p>
-      {models.isLoading ? (
+      {models.isLoading && !modelsRead.failed ? (
         <AdminLoading size="sm" label={t('common.loading', 'Loading...')} />
       ) : !models.data ? (
         <AdminNotice
           role="alert"
-          action={
-            <button type="button" className={NOTICE_ACTION} onClick={() => void models.refetch()}>
-              {t('organization.retry', 'Retry')}
-            </button>
-          }
+          action={<RetryButton busy={modelsRead.retrying} onRetry={() => void models.refetch()} />}
         >
-          {getErrorMessage(models.error)}
+          {getErrorMessage(modelsRead.error)}
         </AdminNotice>
       ) : (
         <div className="max-h-72 space-y-1.5 overflow-y-auto">
@@ -533,6 +529,7 @@ export function MemberDialogs({
   dialog,
   organization,
   onRetryOrganization,
+  retryingOrganization,
   onClose,
 }: {
   dialog: MemberDialog | null;
@@ -543,6 +540,8 @@ export function MemberDialogs({
    * dialog that has no organization then says so, and offers this.
    */
   onRetryOrganization?: () => void;
+  /** That read runs again. */
+  retryingOrganization?: boolean;
   onClose: () => void;
 }): JSX.Element | null {
   if (!dialog) return null;
@@ -554,6 +553,7 @@ export function MemberDialogs({
         member={dialog.member}
         organization={organization}
         onRetryOrganization={onRetryOrganization}
+        retryingOrganization={retryingOrganization}
         onClose={onClose}
       />
     );

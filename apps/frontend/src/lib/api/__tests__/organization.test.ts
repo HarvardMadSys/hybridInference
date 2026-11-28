@@ -98,28 +98,29 @@ describe('reading the organization', () => {
     respond({ total: 0, members: [] });
 
     await listOrganizationMembers({
-      period: '7d',
       search: 'wang',
       status: 'removed',
+      spentToday: true,
       sortBy: 'last_request',
       order: 'desc',
       limit: 50,
       offset: 100,
     });
     respond({ total: 0, members: [] });
-    await listOrganizationMembers({ period: '1d' });
+    await listOrganizationMembers({ spentToday: false });
 
     expect(sent().path).toBe('/user/organization/members');
     expect(Object.fromEntries(sent().query)).toEqual({
-      period: '7d',
       search: 'wang',
       status: 'removed',
+      spent_today: 'true',
       sort_by: 'last_request',
       order: 'desc',
       limit: '50',
       offset: '100',
     });
-    expect(Object.fromEntries(sent(1).query)).toEqual({ period: '1d' });
+    // The list has no period, and no filter is sent that narrows nothing.
+    expect(Object.fromEntries(sent(1).query)).toEqual({});
   });
 
   it('asks for one member by its id, escaped', async () => {
@@ -404,7 +405,7 @@ describe('a refusal of the gateway, as a page shows it', () => {
   it('shows the sentence of the gateway when a read is refused', async () => {
     refuse(403, 'Organization administrator access required.');
 
-    await expect(shown(() => listOrganizationMembers({ period: '7d' }))).resolves.toBe(
+    await expect(shown(() => listOrganizationMembers({}))).resolves.toBe(
       'Organization administrator access required.',
     );
   });

@@ -8,12 +8,7 @@ import {
   AdminLoading,
   AdminNotice,
 } from '@/components/features/admin/AdminPrimitives';
-import {
-  NOTICE_ACTION,
-  PANEL,
-  TABLE_CELL,
-  TABLE_HEAD_CELL,
-} from '@/components/features/admin/adminStyles';
+import { PANEL, TABLE_CELL, TABLE_HEAD_CELL } from '@/components/features/admin/adminStyles';
 import { SearchBox } from '@/components/features/console-shared/SearchBox';
 import { SpendCells } from '@/components/features/console-shared/SpendCells';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
@@ -39,7 +34,15 @@ import { MemberCard, type MemberCardRow } from './MemberCards';
 import { MemberDetailPanel } from './MemberDetailPanel';
 import { MemberDialogs, type MemberDialog } from './MemberDialogs';
 import { MemberDrawer } from './MemberDrawer';
-import { LimitMeter, Pager, useLastPage, useListPosition } from './parts';
+import {
+  LimitMeter,
+  Pager,
+  RetryButton,
+  SEARCH_MAX_LENGTH,
+  useFailedRead,
+  useLastPage,
+  useListPosition,
+} from './parts';
 import { limitUse, memberName, memberStatus, relativeTime } from './text';
 
 const PAGE_SIZE = 50;
@@ -61,6 +64,8 @@ interface Filters {
   limitState: LimitChoice;
   minCostToday: number | null;
   minCostMonth: number | null;
+  /** Only the members that spent anything today: the ones the card of today counts. */
+  spentToday: boolean;
   order: Order;
 }
 
@@ -70,6 +75,7 @@ const NO_FILTERS: Filters = {
   limitState: 'any',
   minCostToday: null,
   minCostMonth: null,
+  spentToday: false,
   order: DEFAULT_ORDER,
 };
 /** The list a card opens: the members at 80% of their limit or more, the nearest first. */
@@ -78,8 +84,15 @@ const NEAR_LIMIT: Filters = {
   limitState: 'near',
   order: { by: 'limit_use', order: 'desc' },
 };
-/** The list a card opens: every member, the largest spend of today first. */
-const TOP_TODAY: Filters = { ...NO_FILTERS, order: { by: 'today', order: 'desc' } };
+/**
+ * The list a card opens: the members that spent today, the largest spend first.
+ * The card counts the same members, so its count is the total of this list.
+ */
+const TOP_TODAY: Filters = {
+  ...NO_FILTERS,
+  spentToday: true,
+  order: { by: 'today', order: 'desc' },
+};
 
 function sameFilters(a: Filters, b: Filters): boolean {
   return (
@@ -87,6 +100,7 @@ function sameFilters(a: Filters, b: Filters): boolean {
     a.limitState === b.limitState &&
     a.minCostToday === b.minCostToday &&
     a.minCostMonth === b.minCostMonth &&
+    a.spentToday === b.spentToday &&
     a.order.by === b.order.by &&
     a.order.order === b.order.order
   );
@@ -114,7 +128,7 @@ export function MembersView() {
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
-  const { status, limitState, minCostToday, minCostMonth, order } = filters;
+  const { status, limitState, minCostToday, minCostMonth, spentToday, order } = filters;
   // Another search, filter or order starts at the first page.
   const [page, setPage] = useListPosition(
     `${search}|${status}|${limitState}|${minCostToday}|${minCostMonth}|${order.by}|${order.order}`,
@@ -137,13 +151,16 @@ export function MembersView() {
   }, [searchInput]);
 
   const organization = useOrganization();
+  const organizationRead = useFailedRead(organization);
   const summary = useOrganizationMembersSummary();
-  const { data, error, isLoading, isPlaceholderData, refetch } = useOrganizationMembers({
+  const summaryRead = useFailedRead(summary);
+  const query = useOrganizationMembers({
     search: search || undefined,
     status: status === 'all' ? undefined : status,
     limitState: limitState === 'any' ? undefined : limitState,
     minCostToday: minCostToday ?? undefined,
     minCostMonth: minCostMonth ?? undefined,
+    spentToday: spentToday || undefined,
     // The unit the thresholds were read in: the gateway refuses another one.
     currency: money.currency,
     sortBy: order.by,
@@ -151,6 +168,8 @@ export function MembersView() {
     limit: PAGE_SIZE,
     offset: page * PAGE_SIZE,
   });
+  const { data, isLoading, isPlaceholderData, refetch } = query;
+  const read = useFailedRead(query);
   const members = data?.members ?? [];
   const total = data?.total ?? 0;
 
@@ -334,13 +353,11 @@ export function MembersView() {
     <div className="space-y-3">
       {/* A count of zero is a figure. A read that failed has none to show,
           so it says so, and the list below is there all the same. */}
-      {!summary.isLoading && !summary.data ? (
+      {summaryRead.failed ? (
         <AdminNotice
           role="alert"
           action={
-            <button type="button" className={NOTICE_ACTION} onClick={() => void summary.refetch()}>
-              {t('organization.retry', 'Retry')}
-            </button>
+            <RetryButton busy={summaryRead.retrying} onRetry={() => void summary.refetch()} />
           }
         >
           {fill(
@@ -348,7 +365,7 @@ export function MembersView() {
               'organization.members.cards_failed',
               'The members near their limit and the top spenders of today could not be read: {reason}',
             ),
-            { reason: getErrorMessage(summary.error) },
+            { reason: getErrorMessage(summaryRead.error) },
           )}
         </AdminNotice>
       ) : (
@@ -393,6 +410,7 @@ export function MembersView() {
           onChange={setSearchInput}
           placeholder={t('organization.members.search', 'Search by name or email')}
           label={t('organization.members.search', 'Search by name or email')}
+          maxLength={SEARCH_MAX_LENGTH}
         />
         <Select
           size="sm"
@@ -439,18 +457,14 @@ export function MembersView() {
         ) : null}
       </div>
 
-      {isLoading ? (
+      {isLoading && !read.failed ? (
         <AdminLoading label={t('common.loading', 'Loading...')} />
       ) : !data ? (
         <AdminNotice
           role="alert"
-          action={
-            <button type="button" className={NOTICE_ACTION} onClick={() => void refetch()}>
-              {t('organization.retry', 'Retry')}
-            </button>
-          }
+          action={<RetryButton busy={read.retrying} onRetry={() => void refetch()} />}
         >
-          {getErrorMessage(error)}
+          {getErrorMessage(read.error)}
         </AdminNotice>
       ) : (
         <>
@@ -516,7 +530,10 @@ export function MembersView() {
       <MemberDialogs
         dialog={dialog}
         organization={organization.data}
-        onRetryOrganization={organization.isError ? () => void organization.refetch() : undefined}
+        onRetryOrganization={
+          organizationRead.failed ? () => void organization.refetch() : undefined
+        }
+        retryingOrganization={organizationRead.retrying}
         onClose={() => setDialog(null)}
       />
     </div>

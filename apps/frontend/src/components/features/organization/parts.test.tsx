@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
-import { LimitBar, LimitMeter, useListPosition } from './parts';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { LimitBar, LimitMeter, RetryButton, useFailedRead, useListPosition } from './parts';
 
 afterEach(cleanup);
 
@@ -112,6 +113,87 @@ describe('the month of a member against its limit', () => {
     expect(screen.getByText('No limit')).toBeInTheDocument();
     expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
     expect(screen.queryByText('default')).not.toBeInTheDocument();
+  });
+});
+
+/** A page that reads one thing, as the pages of the area do. */
+function OneRead({ fetcher }: { fetcher: () => Promise<string> }) {
+  const query = useQuery({ queryKey: ['one-read'], queryFn: fetcher, retry: false });
+  const read = useFailedRead(query);
+  if (read.failed) {
+    return (
+      <div role="alert">
+        {(read.error as Error | null)?.message}
+        <RetryButton busy={read.retrying} onRetry={() => void query.refetch()} />
+      </div>
+    );
+  }
+  if (query.isLoading) return <div role="status">Loading the page</div>;
+  return <p>{query.data}</p>;
+}
+
+describe('a read that failed', () => {
+  it('stays on the page while it runs again, and says so, with the real react-query', async () => {
+    let calls = 0;
+    let finish: (value: string) => void = () => undefined;
+    const fetcher = () => {
+      calls += 1;
+      if (calls === 1) return Promise.reject(new Error('The gateway is not reachable.'));
+      return new Promise<string>((resolve) => {
+        finish = resolve;
+      });
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <OneRead fetcher={fetcher} />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('The gateway is not reachable.');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    // The query is back at `pending`, with no error: the failure stays all the same.
+    const control = await screen.findByRole('button', { name: 'Loading...' });
+    expect(client.getQueryState(['one-read'])?.status).toBe('pending');
+    expect(screen.getByRole('alert')).toHaveTextContent('The gateway is not reachable.');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    // A second press reads nothing more.
+    fireEvent.click(control);
+    expect(calls).toBe(2);
+    expect(control).toHaveAttribute('aria-disabled', 'true');
+    expect(control).not.toBeDisabled();
+
+    await act(async () => finish('The page'));
+    expect(await screen.findByText('The page')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('is no failure while the first read runs', () => {
+    const { result } = renderHook(() =>
+      useFailedRead({ data: undefined, error: null, isFetching: true, errorUpdatedAt: 0 }),
+    );
+    expect(result.current).toEqual({ failed: false, error: null, retrying: false });
+  });
+
+  it('is no failure once a read gave data, also while another one runs', () => {
+    const { result } = renderHook(() =>
+      useFailedRead({
+        data: 'read',
+        error: null,
+        isFetching: true,
+        errorUpdatedAt: 5,
+        dataUpdatedAt: 9,
+      }),
+    );
+    expect(result.current.failed).toBe(false);
+  });
+
+  it('reads again on a press of Retry', () => {
+    const onRetry = vi.fn();
+    render(<RetryButton busy={false} onRetry={onRetry} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 });
 

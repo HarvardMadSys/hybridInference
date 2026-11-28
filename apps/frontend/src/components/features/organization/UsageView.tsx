@@ -12,7 +12,6 @@ import {
 import {
   BUTTON_SECONDARY,
   CONTROL,
-  NOTICE_ACTION,
   PANEL,
   TABLE_CELL,
   TABLE_HEAD_CELL,
@@ -36,7 +35,10 @@ import { RequestsTable } from './figures';
 import {
   Pager,
   PeriodControl,
+  RetryButton,
+  SEARCH_MAX_LENGTH,
   StatCard,
+  useFailedRead,
   useLastPage,
   useListPosition,
   useOrganizationPeriod,
@@ -64,17 +66,18 @@ function share(part: number, whole: number | null): string {
   return `${((part / whole) * 100).toFixed(1)}%`;
 }
 
-function Failure({ error, onRetry }: { error: unknown; onRetry: () => void }) {
-  const t = useT();
+function Failure({
+  error,
+  busy,
+  onRetry,
+}: {
+  error: unknown;
+  /** The read runs again. */
+  busy: boolean;
+  onRetry: () => void;
+}) {
   return (
-    <AdminNotice
-      role="alert"
-      action={
-        <button type="button" className={NOTICE_ACTION} onClick={onRetry}>
-          {t('organization.retry', 'Retry')}
-        </button>
-      }
-    >
+    <AdminNotice role="alert" action={<RetryButton busy={busy} onRetry={onRetry} />}>
       {getErrorMessage(error)}
     </AdminNotice>
   );
@@ -133,7 +136,9 @@ function VolumeCard({ label, volume }: { label: string; volume: RequestVolumeWin
  */
 function RequestVolume() {
   const t = useT();
-  const { data, error, isLoading, refetch } = useOrganizationRequestVolume();
+  const query = useOrganizationRequestVolume();
+  const { data, isLoading, refetch } = query;
+  const read = useFailedRead(query);
   const title = t('organization.usage.volume', 'Request volume');
   const windows = [
     ['hour', t('organization.usage.volume_hour', 'Last hour')],
@@ -143,10 +148,10 @@ function RequestVolume() {
   ] as const;
   return (
     <section aria-label={title}>
-      {isLoading ? (
+      {isLoading && !read.failed ? (
         <AdminLoading size="sm" label={t('common.loading', 'Loading...')} />
       ) : !data ? (
-        <Failure error={error} onRetry={() => void refetch()} />
+        <Failure error={read.error} busy={read.retrying} onRetry={() => void refetch()} />
       ) : (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {windows.map(([key, label]) => (
@@ -179,7 +184,7 @@ function Requests({
     [],
   );
 
-  const { data, error, isLoading, isPlaceholderData, refetch } = useOrganizationRequests({
+  const query = useOrganizationRequests({
     period,
     search: search || undefined,
     model: model || undefined,
@@ -187,9 +192,13 @@ function Requests({
     limit: REQUEST_PAGE,
     before: cursors[cursors.length - 1],
   });
+  const { data, isLoading, isPlaceholderData, refetch } = query;
+  const read = useFailedRead(query);
 
-  if (isLoading) return <AdminLoading label={t('common.loading', 'Loading...')} />;
-  if (!data) return <Failure error={error} onRetry={() => void refetch()} />;
+  if (isLoading && !read.failed) return <AdminLoading label={t('common.loading', 'Loading...')} />;
+  if (!data) {
+    return <Failure error={read.error} busy={read.retrying} onRetry={() => void refetch()} />;
+  }
   // While the page asked for is on its way, the rows are still those of the
   // page before, and so is their cursor: a second click would ask for the same
   // page again and put its cursor on the way back twice.
@@ -233,9 +242,13 @@ function ByModel({ period }: { period: OrganizationPeriod }) {
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
-  const { data, error, isLoading, refetch } = useOrganizationModelUsage(period);
-  if (isLoading) return <AdminLoading label={t('common.loading', 'Loading...')} />;
-  if (!data) return <Failure error={error} onRetry={() => void refetch()} />;
+  const query = useOrganizationModelUsage(period);
+  const { data, isLoading, refetch } = query;
+  const read = useFailedRead(query);
+  if (isLoading && !read.failed) return <AdminLoading label={t('common.loading', 'Loading...')} />;
+  if (!data) {
+    return <Failure error={read.error} busy={read.retrying} onRetry={() => void refetch()} />;
+  }
   if (data.length === 0) {
     return <AdminEmptyState title={t('organization.usage.empty', 'No requests in this period.')} />;
   }
@@ -301,15 +314,20 @@ function ByMember({ period, search }: { period: OrganizationPeriod; search: stri
   // Another period or search starts at the first page.
   const [page, setPage] = useListPosition(`${period}|${search}`, 0);
   const overview = useOrganizationOverview(period);
-  const { data, error, isLoading, isPlaceholderData, refetch } = useOrganizationMemberUsage({
+  const query = useOrganizationMemberUsage({
     period,
     search: search || undefined,
     limit: MEMBER_PAGE,
     offset: page * MEMBER_PAGE,
   });
+  const { data, isLoading, isPlaceholderData, refetch } = query;
+  const read = useFailedRead(query);
+  const overviewRead = useFailedRead(overview);
   useLastPage(page, setPage, data?.total, MEMBER_PAGE);
-  if (isLoading) return <AdminLoading label={t('common.loading', 'Loading...')} />;
-  if (!data) return <Failure error={error} onRetry={() => void refetch()} />;
+  if (isLoading && !read.failed) return <AdminLoading label={t('common.loading', 'Loading...')} />;
+  if (!data) {
+    return <Failure error={read.error} busy={read.retrying} onRetry={() => void refetch()} />;
+  }
   if (data.members.length === 0) {
     return (
       <AdminEmptyState
@@ -326,8 +344,12 @@ function ByMember({ period, search }: { period: OrganizationPeriod; search: stri
   const total = overview.isPlaceholderData ? null : moneyAmount(overview.data, 'cost');
   return (
     <div className={`space-y-2 transition-opacity ${isPlaceholderData ? 'opacity-60' : ''}`}>
-      {overview.error && !overview.data ? (
-        <Failure error={overview.error} onRetry={() => void overview.refetch()} />
+      {overviewRead.failed ? (
+        <Failure
+          error={overviewRead.error}
+          busy={overviewRead.retrying}
+          onRetry={() => void overview.refetch()}
+        />
       ) : null}
       <div className={`${PANEL} overflow-x-auto`}>
         <table className="min-w-full">
@@ -363,8 +385,8 @@ function ByMember({ period, search }: { period: OrganizationPeriod; search: stri
                       </div>
                     ) : null}
                   </td>
-                  <td className={NUM_CELL}>{fmt.number(member.requests)}</td>
-                  <td className={NUM_CELL}>{compactNumber(member.total_tokens, fmt)}</td>
+                  <td className={NUM_CELL}>{fmt.number(member.requests ?? 0)}</td>
+                  <td className={NUM_CELL}>{compactNumber(member.total_tokens ?? 0, fmt)}</td>
                   <td className={`${NUM_CELL} text-gray-900`}>
                     {money.value(member, 'cost', { maximumFractionDigits: 2 })}
                   </td>
@@ -444,6 +466,7 @@ export function UsageView() {
             onChange={(event) => setSearchInput(event.target.value)}
             placeholder={t('organization.usage.search', 'Search by member')}
             aria-label={t('organization.usage.search', 'Search by member')}
+            maxLength={SEARCH_MAX_LENGTH}
             className={`${CONTROL} min-w-[14rem] flex-1`}
           />
         ) : null}

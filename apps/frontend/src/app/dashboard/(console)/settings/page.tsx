@@ -447,23 +447,36 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
         id="settings-email"
         title={t('settings.email.title', 'Email Address')}
         description={
-          state.user?.email
+          ssoOnly
             ? t(
-                'settings.email.description_bound',
-                'Your verified email address for signing in and receiving account notifications.',
+                'settings.email.description_member',
+                'The email address of this account. Your organization manages it, so it cannot be changed here.',
               )
-            : t(
-                'settings.email.description_unbound',
-                'Bind an email address to receive notifications and sign in with email.',
-              )
+            : state.user?.email
+              ? t(
+                  'settings.email.description_bound',
+                  'Your verified email address for signing in and receiving account notifications.',
+                )
+              : t(
+                  'settings.email.description_unbound',
+                  'Bind an email address to receive notifications and sign in with email.',
+                )
         }
       >
-        <EmailBindForm
-          currentEmail={state.user?.email}
-          hasPassword={hasPassword}
-          phone={state.user?.phone_verified ? state.user.phone : null}
-          onSuccess={reloadProfile}
-        />
+        {/* The address of a member is in the domains of its organization, and
+            its membership rests on it: the gateway refuses a change. */}
+        {ssoOnly ? (
+          <div className="rounded-lg border border-gray-200 bg-gray-50/70 px-4 py-3">
+            <span className="text-sm font-medium text-gray-900">{state.user?.email}</span>
+          </div>
+        ) : (
+          <EmailBindForm
+            currentEmail={state.user?.email}
+            hasPassword={hasPassword}
+            phone={state.user?.phone_verified ? state.user.phone : null}
+            onSuccess={reloadProfile}
+          />
+        )}
       </SettingsSection>
 
       {features.phoneAuth && (
@@ -610,16 +623,20 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
         </div>
       )}
 
-      <SettingsSection
-        title={t('settings.danger.title', 'Danger Zone')}
-        description={t(
-          'settings.danger.description',
-          'Irreversible actions that permanently affect your account.',
-        )}
-        tone="danger"
-      >
-        <DangerZone />
-      </SettingsSection>
+      {/* A member leaves through its organization's removal: the gateway
+          refuses the deletion of its account. */}
+      {!ssoOnly && (
+        <SettingsSection
+          title={t('settings.danger.title', 'Danger Zone')}
+          description={t(
+            'settings.danger.description',
+            'Irreversible actions that permanently affect your account.',
+          )}
+          tone="danger"
+        >
+          <DangerZone />
+        </SettingsSection>
+      )}
     </div>
   );
 }

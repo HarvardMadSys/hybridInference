@@ -1003,6 +1003,10 @@
     "source": "This organization account has no account here yet. Contact your administrator.",
     "text": "这个机构账号还没有对应的平台账号，请联系管理员。"
   },
+  "auth.sso.error.organization_connection": {
+    "source": "This account belongs to an organization. Sign in through the single sign-on of your organization.",
+    "text": "这个账号属于一个机构，请通过你所在机构的 SSO 登录。"
+  },
   "auth.sso.error.pending": {
     "source": "Your registration is pending admin approval.",
     "text": "注册已提交，正在等待审批。"
@@ -5209,6 +5213,10 @@
     "source": "revoked",
     "text": "已吊销"
   },
+  "organization.member.key_suspended": {
+    "source": "suspended",
+    "text": "已停用"
+  },
   "organization.member.last_30_days": {
     "source": "Last 30 days",
     "text": "最近 30 天"
@@ -5988,6 +5996,10 @@
   "settings.email.description_bound": {
     "source": "Your verified email address for signing in and receiving account notifications.",
     "text": "已验证的邮箱，用于登录和接收账户通知。"
+  },
+  "settings.email.description_member": {
+    "source": "The email address of this account. Your organization manages it, so it cannot be changed here.",
+    "text": "这个账号的邮箱地址。它由你的机构管理，不能在这里修改。"
   },
   "settings.email.description_unbound": {
     "source": "Bind an email address to receive notifications and sign in with email.",
