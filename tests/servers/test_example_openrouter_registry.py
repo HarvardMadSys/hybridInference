@@ -91,8 +91,8 @@ def test_quickstart_routing_example_declares_no_endpoint():
     config = yaml.safe_load(example.read_text())
     assert config["local_deployment"] == []
     assert config["remote_deployment"] == []
-    # Deprecated spellings would make the example emit the migration warning it
-    # is meant to keep a newcomer from seeing.
+    # The minimal example names no deprecated key and leaves the local share
+    # at its default.
     assert "routing_strategy" not in config
     assert "routing_parameter" not in config
 
