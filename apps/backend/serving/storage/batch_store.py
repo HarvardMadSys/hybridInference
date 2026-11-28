@@ -79,6 +79,7 @@ import contextlib
 import json
 import math
 import secrets
+import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -88,10 +89,43 @@ from serving.storage.pools import SingleConnectionPool
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
     from datetime import datetime
 
 logger = get_logger(__name__)
+
+
+@contextlib.contextmanager
+def _sweep_step(step: str) -> Iterator[None]:
+    """Log a step of :meth:`BatchStore.sweep` that fails, and go on with the next."""
+    try:
+        yield
+    except Exception:
+        logger.warning(
+            "batch sweep: %s failed",
+            step,
+            extra={"event": "batch_sweep_step_failed"},
+            exc_info=True,
+        )
+
+
+@contextlib.contextmanager
+def _sweep_batch(batch_id: str, step: str, event: str) -> Iterator[None]:
+    """Log a batch one step of :meth:`BatchStore.sweep` fails on, and go on with the next.
+
+    A step takes its batches in the same order every sweep, so a batch that
+    always fails would otherwise stop the step for every batch after it.
+    """
+    try:
+        yield
+    except Exception:
+        logger.warning(
+            "batch %s: %s failed; the next sweep tries it again",
+            batch_id,
+            step,
+            extra={"event": event},
+            exc_info=True,
+        )
 
 
 class BatchOwnerUnavailable(RuntimeError):
@@ -116,6 +150,21 @@ class BatchInputUnavailable(RuntimeError):
     def __init__(self, file_id: str) -> None:
         self.file_id = file_id
         super().__init__(f"File {file_id!r} is not available.")
+
+
+class BatchItemUnstorable(ValueError):
+    """An item's request cannot be encoded for its JSONB column.
+
+    ``json.dumps`` recurses once per level of nesting, so a request nested
+    deeper than the interpreter allows raises ``RecursionError`` there. This
+    names the item (and its input line, for a file batch) so admission can
+    refuse that request instead of failing with an unexpected exception.
+    """
+
+    def __init__(self, custom_id: str, line_no: int | None) -> None:
+        self.custom_id = custom_id
+        self.line_no = line_no
+        super().__init__(f"The request of {custom_id!r} is nested too deeply to store.")
 
 
 class BatchLimitExceeded(RuntimeError):
@@ -280,8 +329,19 @@ class _BudgetTurn:
         self.users = 0
 
 
-# Items an erasure deletes per statement (see BatchStore.delete_user_batches).
+# Items an erasure, a purge or a deletion deletes per statement, each with its
+# attempts and result (see BatchStore.delete_user_batches).
 _ERASE_ITEMS_PER_STATEMENT = 500
+
+# How long a deletion goes on deleting the batch's items before it answers; the
+# sweep purges what is left (see BatchStore._delete_marked).
+_DELETE_INLINE_SECONDS = 5.0
+
+# One slice of batch ``$1``'s items: ``$2`` of them, cascading to their attempts.
+_DELETE_ITEM_SLICE_SQL = (
+    "DELETE FROM batch_items WHERE id IN ("
+    "SELECT id FROM batch_items WHERE batch_id = $1 ORDER BY id LIMIT $2)"
+)
 
 # JSONB rejects U+0000 even when it appears as a JSON ``\u0000`` escape. Values
 # that contain one are therefore stored as a two-element JSON array carrying a
@@ -383,6 +443,12 @@ _RESULT_COLUMNS = (
 # ($3), so only what fits is sent. The first one is always sent, however
 # large. The innermost subquery has a LIMIT, so it is never merged into the
 # ones above it: each value is rendered once, not once more for its size.
+#
+# The budget bounds what reaches the gateway, not the database's work for a
+# page: compressible JSON can be stored at a small fraction of its text, so
+# the first read may choose up to the page's count ($4) of values whose text is
+# many times the budget, and the database renders every chosen one before it
+# cuts them.
 _RESULT_SIZES_SQL = """
     SELECT id,
            COALESCE(pg_column_size(response), 0) + COALESCE(pg_column_size(error), 0) AS stored
@@ -446,6 +512,46 @@ _REQUEST_PAGE_SQL = """
     WHERE page.running <= $3 OR page.position = 1
     ORDER BY page.id
 """
+# A page of items with what was sent and answered, for administrators, bounded
+# the same way over the request, the response and the error together.
+_CONTENT_SIZES_SQL = """
+    SELECT id,
+           COALESCE(pg_column_size(request), 0) + COALESCE(pg_column_size(response), 0)
+           + COALESCE(pg_column_size(error), 0) AS stored
+    FROM batch_items
+    WHERE batch_id = $1 AND id > $2 AND ($3::text[] IS NULL OR status = ANY($3::text[]))
+    ORDER BY id
+    LIMIT $4
+"""
+_CONTENT_PAGE_SQL = """
+    SELECT page.id, page.custom_id, page.model_id, page.status, page.status_code,
+           page.attempts, page.request, page.response, page.error, page.prompt_tokens,
+           page.completion_tokens, page.completed_at, page.bytes
+    FROM (
+        SELECT sized.*,
+               sum(sized.bytes) OVER (ORDER BY sized.id) AS running,
+               row_number() OVER (ORDER BY sized.id) AS position
+        FROM (
+            SELECT rendered.*,
+                   COALESCE(octet_length(rendered.request), 0)
+                   + COALESCE(octet_length(rendered.response), 0)
+                   + COALESCE(octet_length(rendered.error), 0) AS bytes
+            FROM (
+                SELECT id, custom_id, model_id, status, status_code, attempts,
+                       request::text AS request, response::text AS response,
+                       error::text AS error, prompt_tokens, completion_tokens, completed_at
+                FROM batch_items
+                WHERE batch_id = $1 AND id = ANY($2::bigint[])
+                ORDER BY id
+                LIMIT $4
+            ) AS rendered
+        ) AS sized
+    ) AS page
+    WHERE page.running <= $3 OR page.position = 1
+    ORDER BY page.id
+"""
+# Stored JSON an administrator's page decodes between two yields to the loop.
+_CONTENT_YIELD_BYTES = 1024 * 1024
 # Filled by COPY in this order; every other column takes its default, and
 # ``id`` follows the order the rows arrive in.
 _ITEM_COPY_COLUMNS = ("batch_id", "custom_id", "model_id", "request", "line_no")
@@ -786,6 +892,25 @@ _PURGE_CANDIDATES_SQL = f"""
     LIMIT $2
 """
 
+# Lock batch ``$2`` if it may be purged now, as :data:`_PURGE_ONE_SQL` does, and
+# mark it deleted: hidden from every lookup, no download starts on the items a
+# purge's slices leave, and a purge cut short stays purgeable for the next sweep.
+#
+# ``delete_requested_at`` therefore means "being deleted", by its owner or by
+# the retention purge: every reader takes it as "hide this batch", none as "its
+# owner deleted it". A purge cut short sorts by its mark in
+# :data:`_PURGE_CANDIDATES_SQL` from then on, behind the batches that ended or
+# were deleted before it, so it cannot hold the head of the queue.
+_PURGE_MARK_SQL = f"""
+    UPDATE batch_jobs SET delete_requested_at = COALESCE(delete_requested_at, now())
+    WHERE id = (
+        SELECT j.id FROM batch_jobs AS j
+        WHERE j.id = $2 AND {_PURGEABLE}
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id
+"""
+
 # Purge batch ``$2`` if it may be purged now, with its items. Its idempotency
 # records keep the expiry its end gave them (24 hours after it), so a purge
 # never leaves one behind for good. A batch another sweep is purging is skipped.
@@ -972,6 +1097,8 @@ class BatchStore:
             BatchLimitExceeded: A per-user cap would be exceeded.
             IdempotencyConflict: The key was used for a different request.
             IdempotencyTombstoned: The key's batch was deleted.
+            BatchItemUnstorable: An item's request is nested too deeply to
+                store; nothing was stored.
             ValueError: Two items share a ``custom_id``, or one holds a NUL
                 character (which a text column cannot store).
         """
@@ -993,13 +1120,28 @@ class BatchStore:
                 batch_id,
                 item["custom_id"],
                 item["model_id"],
-                _dump_json(item["request"]),
+                _dump_request(item),
                 item.get("line_no"),
             )
             for item in items
             if item.get("error") is None
         ]
-        failed_items = [item for item in items if item.get("error") is not None]
+        # Encoded before the pool is acquired, like the queued records: an
+        # unstorable request is refused before any connection or lock is taken.
+        failed_records = [
+            (
+                batch_id,
+                item["custom_id"],
+                item["model_id"],
+                _dump_request(item),
+                item.get("line_no"),
+                "failed",
+                _dump_json(item["error"]),
+                item["error"].get("status"),
+            )
+            for item in items
+            if item.get("error") is not None
+        ]
         async with self._pool.acquire() as conn, conn.transaction():
             if key_hash is not None:
                 await self._lock_owner(conn, user_id)
@@ -1039,7 +1181,7 @@ class BatchStore:
                 retention_seconds=retention_seconds,
                 idempotency=idempotency,
                 queued_records=queued_records,
-                failed_items=failed_items,
+                failed_records=failed_records,
             )
 
     async def _lock_owner(self, conn: Any, user_id: str) -> None:
@@ -1076,7 +1218,7 @@ class BatchStore:
         retention_seconds: int | None,
         idempotency: dict[str, str] | None,
         queued_records: list[tuple[Any, ...]],
-        failed_items: list[dict[str, Any]],
+        failed_records: list[tuple[Any, ...]],
         console: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert a batch, its idempotency record and its items on *conn*.
@@ -1141,14 +1283,14 @@ class BatchStore:
             await conn.copy_records_to_table(
                 "batch_items", records=queued_records, columns=_ITEM_COPY_COLUMNS
             )
-        if failed_items:
-            await self._insert_failed_items(conn, batch_id, failed_items)
+        if failed_records:
+            await self._insert_failed_items(conn, failed_records)
             await conn.execute(
                 "UPDATE batch_jobs SET failed_count = failed_count + $2 WHERE id = $1",
                 batch_id,
-                len(failed_items),
+                len(failed_records),
             )
-        if phase == PHASE_RUNNABLE and (failed_items or not queued_records):
+        if phase == PHASE_RUNNABLE and (failed_records or not queued_records):
             # Every request may have failed admission: no item will ever
             # report back, so the batch is final now.
             await self._settle(conn, batch_id, status)
@@ -1306,7 +1448,7 @@ class BatchStore:
                 retention_seconds=retention_seconds,
                 idempotency=idempotency,
                 queued_records=[],
-                failed_items=[],
+                failed_records=[],
                 console=console,
             )
 
@@ -1446,41 +1588,49 @@ class BatchStore:
         return rows, len(rows) < len(sizes)
 
     async def item_contents(
-        self, batch_id: str, *, after: int = 0, limit: int = 50
-    ) -> list[dict[str, Any]]:
+        self, batch_id: str, *, max_bytes: int, after: int = 0, limit: int = 50
+    ) -> tuple[list[dict[str, Any]], bool]:
         """A page of a batch's items with what was sent and answered (administrators).
 
         In submission order: ``id, custom_id, model_id, status, status_code,
         attempts, request, response, error, prompt_tokens, completion_tokens,
         completed_at``. ``response`` and ``error`` are None until the item
-        has an outcome.
+        has an outcome. Bounded by count and by size, as :meth:`result_page`
+        is: no more items than fit in *max_bytes* of their stored request,
+        response and error (always one at least), since a request and a
+        response may each be megabytes.
+
+        Returns:
+            ``(rows, more)``: the rows, and whether the batch has items after
+            the last one returned.
         """
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT id, custom_id, model_id, status, status_code, attempts, request, "
-                "response, error, prompt_tokens, completion_tokens, completed_at "
-                "FROM batch_items WHERE batch_id = $1 AND id > $2 ORDER BY id LIMIT $3",
-                batch_id,
-                after,
-                limit,
+        rows, more = await self._sized_page(
+            _CONTENT_SIZES_SQL, _CONTENT_PAGE_SQL, batch_id, after, None, limit, max_bytes
+        )
+        page: list[dict[str, Any]] = []
+        decoded = 0
+        for row in rows:
+            page.append(
+                {
+                    "id": row["id"],
+                    "custom_id": row["custom_id"],
+                    "model_id": row["model_id"],
+                    "status": row["status"],
+                    "status_code": row["status_code"],
+                    "attempts": row["attempts"],
+                    "request": _load_json(row["request"]),
+                    "response": _load_json(row["response"]),
+                    "error": _load_json(row["error"]),
+                    "prompt_tokens": row["prompt_tokens"],
+                    "completion_tokens": row["completion_tokens"],
+                    "completed_at": row["completed_at"],
+                }
             )
-        return [
-            {
-                "id": row["id"],
-                "custom_id": row["custom_id"],
-                "model_id": row["model_id"],
-                "status": row["status"],
-                "status_code": row["status_code"],
-                "attempts": row["attempts"],
-                "request": _load_json(row["request"]),
-                "response": _load_json(row["response"]),
-                "error": _load_json(row["error"]),
-                "prompt_tokens": row["prompt_tokens"],
-                "completion_tokens": row["completion_tokens"],
-                "completed_at": row["completed_at"],
-            }
-            for row in rows
-        ]
+            decoded += int(row["bytes"] or 0)
+            if decoded >= _CONTENT_YIELD_BYTES:
+                decoded = 0
+                await asyncio.sleep(0)
+        return page, more
 
     async def _pin_input(self, conn: Any, file_id: str, user_id: str) -> None:
         """Hold a file batch's input for the batch being created, or refuse it.
@@ -1511,25 +1661,12 @@ class BatchStore:
         if found is None:
             raise BatchInputUnavailable(file_id)
 
-    async def _insert_failed_items(
-        self, conn: Any, batch_id: str, failed_items: list[dict[str, Any]]
-    ) -> None:
-        records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                _dump_json(item["request"]),
-                item.get("line_no"),
-                "failed",
-                _dump_json(item["error"]),
-                item["error"].get("status"),
-                _utcnow(),
-            )
-            for item in failed_items
-        ]
+    async def _insert_failed_items(self, conn: Any, failed_records: list[tuple[Any, ...]]) -> None:
+        """Insert the items that failed admission, encoded by :meth:`create_batch`."""
         await conn.copy_records_to_table(
-            "batch_items", records=records, columns=_FAILED_ITEM_COPY_COLUMNS
+            "batch_items",
+            records=[(*record, _utcnow()) for record in failed_records],
+            columns=_FAILED_ITEM_COPY_COLUMNS,
         )
 
     async def _idempotent_replay(
@@ -1973,9 +2110,14 @@ class BatchStore:
         heartbeat therefore waits rather than skipping an item lock and losing
         a renewal.
 
-        Its idempotency records become tombstones. While a download is reading
-        the batch the rows stay, hidden from every lookup, until the sweep can
-        remove them; nothing is ever re-created for a deleted batch.
+        Its idempotency records become tombstones, and the batch is marked
+        deleted, hidden from every lookup. Its items are then deleted a slice at
+        a time, each slice a transaction of its own that holds no model lock
+        (see :meth:`_delete_item_slice`), and the batch last, for a few seconds
+        at most (:meth:`_delete_marked`). While a download is reading the batch
+        the rows stay until the sweep can remove them; the sweep also finishes
+        a deletion cut short or not done in that time. Nothing is ever
+        re-created for a deleted batch.
 
         Raises:
             BatchDeleteInProgress: At least one item has an unexpired running
@@ -2045,13 +2187,48 @@ class BatchStore:
                 "WHERE batch_id = $1 AND expires_at > clock_timestamp())",
                 batch_id,
             )
-            if reading:
-                result = await conn.execute(
-                    "UPDATE batch_jobs SET delete_requested_at = now() WHERE id = $1", batch_id
-                )
-            else:
-                result = await conn.execute("DELETE FROM batch_jobs WHERE id = $1", batch_id)
-        return _rowcount(result) > 0
+            result = await conn.execute(
+                "UPDATE batch_jobs SET delete_requested_at = now() WHERE id = $1", batch_id
+            )
+        if _rowcount(result) == 0:
+            return False
+        if not reading:
+            # Not in the transaction above: a model's claims and heartbeats
+            # wait on the locks it held, and the rows can take long to delete.
+            await self._delete_marked(batch_id)
+        return True
+
+    async def _delete_marked(self, batch_id: str) -> None:
+        """Delete a batch marked deleted: its items a slice at a time, then itself.
+
+        It stops after ``_DELETE_INLINE_SECONDS``, one slice at least: a batch
+        of tens of thousands of items takes a hundred slices or more, longer
+        than the request deleting it should wait. The sweep purges what is
+        left, as it does a batch whose deletion waited for a download, or
+        whose slice failed: what was deleted stays deleted, and the deletion
+        itself is already committed.
+        """
+        deadline = time.monotonic() + _DELETE_INLINE_SECONDS
+        try:
+            async with self._pool.acquire() as conn:
+                while True:
+                    async with conn.transaction():
+                        if not await conn.fetchval(
+                            "SELECT TRUE FROM batch_jobs WHERE id = $1 FOR UPDATE", batch_id
+                        ):
+                            return
+                        if not await self._delete_item_slice(conn, batch_id):
+                            await conn.execute("DELETE FROM batch_jobs WHERE id = $1", batch_id)
+                            return
+                    if time.monotonic() >= deadline:
+                        return
+        except Exception:
+            logger.warning(
+                "batch %s: deleting its items failed; the sweep will finish",
+                batch_id,
+                extra={"event": "batch_delete_failed"},
+                exc_info=True,
+            )
 
     async def delete_user_batches(self, user_id: str) -> int:
         """Delete every batch of a user, and everything else batch inference holds for them.
@@ -2125,16 +2302,21 @@ class BatchStore:
                     user_id,
                 ):
                     return 0
-                result = await conn.execute(
-                    "DELETE FROM batch_items WHERE id IN ("
-                    "SELECT id FROM batch_items WHERE batch_id = $1 ORDER BY id LIMIT $2)",
-                    batch_id,
-                    _ERASE_ITEMS_PER_STATEMENT,
-                )
-                if _rowcount(result) >= _ERASE_ITEMS_PER_STATEMENT:
+                if await self._delete_item_slice(conn, batch_id):
                     continue
                 result = await conn.execute("DELETE FROM batch_jobs WHERE id = $1", batch_id)
                 return _rowcount(result)
+
+    @staticmethod
+    async def _delete_item_slice(conn: Any, batch_id: str) -> bool:
+        """Delete one slice of a batch's items; return whether more may be left.
+
+        One statement deleting every item of a batch, cascading to tens of
+        thousands of large results, can outlast the pool's command timeout,
+        and a statement that times out undoes everything it did.
+        """
+        result = await conn.execute(_DELETE_ITEM_SLICE_SQL, batch_id, _ERASE_ITEMS_PER_STATEMENT)
+        return _rowcount(result) >= _ERASE_ITEMS_PER_STATEMENT
 
     # -- worker ------------------------------------------------------------------
 
@@ -2871,88 +3053,102 @@ class BatchStore:
            rows are removed; the idempotency records of finished batches get
            their expiry.
 
+        A batch that a step fails on is logged and left as it was, and the step
+        goes on with its next batch; a step that fails as a whole is logged and
+        the next step runs. So one batch that cannot be expired, finalized or
+        purged holds up neither the other batches nor the tidying.
+
         Returns:
             ``{"expired": n, "finalized": n, "purged": n}`` (batches).
         """
         counts = {"expired": 0, "finalized": 0, "purged": 0}
         async with self._pool.acquire() as conn:
-            overdue = await conn.fetch(
-                "SELECT j.id FROM batch_jobs AS j "
-                "WHERE j.status IN ('validating', 'in_progress') "
-                "AND j.phase IN ('validating', 'runnable') "
-                f"AND j.expires_at <= now() AND {_supported_kinds_sql('j')} ORDER BY j.id"
-            )
-            for row in overdue:
-                async with conn.transaction():
-                    status = await conn.fetchval(
-                        "SELECT status FROM batch_jobs WHERE id = $1 "
-                        "AND status IN ('validating', 'in_progress') "
-                        "AND phase IN ('validating', 'runnable') AND expires_at <= now() "
-                        "FOR NO KEY UPDATE",
-                        row["id"],
-                    )
-                    if status is None:
-                        continue
-                    await conn.execute(
-                        "UPDATE batch_jobs SET status = 'expired', expired_at = now() "
-                        "WHERE id = $1",
-                        row["id"],
-                    )
-                    await self._settle(conn, row["id"], "expired")
-                    counts["expired"] += 1
+            with _sweep_step("expiring overdue batches"):
+                overdue = await conn.fetch(
+                    "SELECT j.id FROM batch_jobs AS j "
+                    "WHERE j.status IN ('validating', 'in_progress') "
+                    "AND j.phase IN ('validating', 'runnable') "
+                    f"AND j.expires_at <= now() AND {_supported_kinds_sql('j')} ORDER BY j.id"
+                )
+                for row in overdue:
+                    with _sweep_batch(row["id"], "expiry", "batch_expire_failed"):
+                        async with conn.transaction():
+                            status = await conn.fetchval(
+                                "SELECT status FROM batch_jobs WHERE id = $1 "
+                                "AND status IN ('validating', 'in_progress') "
+                                "AND phase IN ('validating', 'runnable') AND expires_at <= now() "
+                                "FOR NO KEY UPDATE",
+                                row["id"],
+                            )
+                            if status is None:
+                                continue
+                            await conn.execute(
+                                "UPDATE batch_jobs SET status = 'expired', expired_at = now() "
+                                "WHERE id = $1",
+                                row["id"],
+                            )
+                            await self._settle(conn, row["id"], "expired")
+                            counts["expired"] += 1
 
-            for row in await conn.fetch(_SWEEP_SETTLE_CANDIDATES_SQL):
-                async with conn.transaction():
-                    status = await conn.fetchval(
-                        "SELECT status FROM batch_jobs WHERE id = $1 FOR NO KEY UPDATE",
-                        row["id"],
-                    )
-                    if status is not None and await self._settle(conn, row["id"], status):
-                        counts["finalized"] += 1
+            with _sweep_step("finalizing batches"):
+                for row in await conn.fetch(_SWEEP_SETTLE_CANDIDATES_SQL):
+                    with _sweep_batch(row["id"], "finalization", "batch_finalize_failed"):
+                        async with conn.transaction():
+                            status = await conn.fetchval(
+                                "SELECT status FROM batch_jobs WHERE id = $1 FOR NO KEY UPDATE",
+                                row["id"],
+                            )
+                            if status is not None and await self._settle(conn, row["id"], status):
+                                counts["finalized"] += 1
 
-            counts["purged"] = await self._purge_retained(conn, int(retention_days))
+            with _sweep_step("purging batches"):
+                counts["purged"] = await self._purge_retained(conn, int(retention_days))
 
-            # Records whose batch ended get the expiry its end gives them;
-            # records whose batch vanished without one (a purge by an older
-            # version) expire now.
-            await conn.execute(
-                f"""
-                UPDATE batch_idempotency AS r
-                SET expires_at = {_ENDED_AT} + make_interval(secs => $1)
-                FROM batch_jobs AS j
-                WHERE r.batch_id = j.id AND r.expires_at IS NULL
-                  AND j.status IN ('completed', 'failed', 'expired', 'cancelled')
-                  AND j.phase IN ('runnable', 'sealed')
-                """,
-                float(IDEMPOTENCY_RETENTION_SECONDS),
-            )
-            await conn.execute(
-                "UPDATE batch_idempotency AS r SET expires_at = now() "
-                "WHERE r.expires_at IS NULL "
-                "AND NOT EXISTS (SELECT 1 FROM batch_jobs AS j WHERE j.id = r.batch_id)"
-            )
-            await conn.execute(
-                "DELETE FROM batch_idempotency WHERE expires_at IS NOT NULL AND expires_at <= now()"
-            )
-            await conn.execute("DELETE FROM batch_read_leases WHERE expires_at <= now()")
-            await conn.execute(
-                "DELETE FROM batch_interactive_load WHERE updated_at < now() - interval '10 minutes'"
-            )
+            with _sweep_step("removing expired records"):
+                # Records whose batch ended get the expiry its end gives them;
+                # records whose batch vanished without one (a purge by an older
+                # version) expire now.
+                await conn.execute(
+                    f"""
+                    UPDATE batch_idempotency AS r
+                    SET expires_at = {_ENDED_AT} + make_interval(secs => $1)
+                    FROM batch_jobs AS j
+                    WHERE r.batch_id = j.id AND r.expires_at IS NULL
+                      AND j.status IN ('completed', 'failed', 'expired', 'cancelled')
+                      AND j.phase IN ('runnable', 'sealed')
+                    """,
+                    float(IDEMPOTENCY_RETENTION_SECONDS),
+                )
+                await conn.execute(
+                    "UPDATE batch_idempotency AS r SET expires_at = now() "
+                    "WHERE r.expires_at IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM batch_jobs AS j WHERE j.id = r.batch_id)"
+                )
+                await conn.execute(
+                    "DELETE FROM batch_idempotency WHERE expires_at IS NOT NULL AND expires_at <= now()"
+                )
+                await conn.execute("DELETE FROM batch_read_leases WHERE expires_at <= now()")
+                await conn.execute(
+                    "DELETE FROM batch_interactive_load WHERE updated_at < now() - interval '10 minutes'"
+                )
         return counts
 
-    @staticmethod
-    async def _purge_retained(conn: Any, retention_days: int) -> int:
-        """Purge up to ``_PURGE_LIMIT`` batches, oldest first, one per statement; return how many.
+    @classmethod
+    async def _purge_retained(cls, conn: Any, retention_days: int) -> int:
+        """Purge up to ``_PURGE_LIMIT`` batches, oldest first, one at a time; return how many.
 
         One statement finds the oldest purgeable batches, up to the sweep's
-        budget, and each is then purged in a statement of its own: a batch can
-        hold tens of thousands of items, and the next sweep continues. Finding
-        them reads every finished batch, so it is done once, not once per batch.
+        budget, and each is then purged on its own (:meth:`_purge_batch`): a
+        batch can hold tens of thousands of items, and the next sweep
+        continues. Finding them reads every finished batch, so it is done once,
+        not once per batch.
 
         A batch another sweep is purging, or no longer purgeable, is skipped. If
         that left the budget unspent while there may be more, the search goes on
         past the batches tried, as a statement per batch skipping locked rows
-        did; it never reads the table more often than that did.
+        did; it never reads the table more often than that did. A batch whose
+        purge fails is logged and skipped too: the oldest comes first in every
+        sweep, so it would otherwise stop every purge after it.
         """
         purged = 0
         tried: list[str] = []
@@ -2961,11 +3157,33 @@ class BatchStore:
             candidates = await conn.fetch(_PURGE_CANDIDATES_SQL, retention_days, wanted, tried)
             for row in candidates:
                 tried.append(row["id"])
-                if await conn.fetchval(_PURGE_ONE_SQL, retention_days, row["id"]) is not None:
-                    purged += 1
+                with _sweep_batch(row["id"], "purge", "batch_purge_failed"):
+                    if await cls._purge_batch(conn, retention_days, row["id"]):
+                        purged += 1
             if len(candidates) < wanted or purged >= _PURGE_LIMIT:
                 break
         return purged
+
+    @classmethod
+    async def _purge_batch(cls, conn: Any, retention_days: int, batch_id: str) -> bool:
+        """Purge one batch if it may be purged now: its items a slice at a time, then itself.
+
+        As in an erasure (:meth:`_erase_batch`), each slice is a transaction of
+        its own, so what a purge cut short deleted stays deleted; the first
+        marks the batch deleted (:data:`_PURGE_MARK_SQL`), so it stays
+        purgeable and no download starts on what is left. The batch row goes
+        with the last slice (:data:`_PURGE_ONE_SQL`).
+
+        Returns:
+            True when the batch was deleted.
+        """
+        while True:
+            async with conn.transaction():
+                if await conn.fetchval(_PURGE_MARK_SQL, retention_days, batch_id) is None:
+                    return False
+                if await cls._delete_item_slice(conn, batch_id):
+                    continue
+                return await conn.fetchval(_PURGE_ONE_SQL, retention_days, batch_id) is not None
 
     # -- validation and sealing (work leases on the batch row) ------------------
 
@@ -3081,6 +3299,8 @@ class BatchStore:
             longer ``validating``): nothing was staged.
 
         Raises:
+            BatchItemUnstorable: An item's request is nested too deeply to
+                store; nothing was staged.
             BatchLimitExceeded: The user's queued-request cap would be exceeded.
         """
         records = [
@@ -3088,7 +3308,7 @@ class BatchStore:
                 batch_id,
                 item["custom_id"],
                 item["model_id"],
-                _dump_json(item["request"]),
+                _dump_request(item),
                 item.get("line_no"),
             )
             for item in items
@@ -3899,6 +4119,18 @@ def _dump_json(value: Any) -> str | None:
     return encoded
 
 
+def _dump_request(item: dict[str, Any]) -> str | None:
+    """Encode an item's request with :func:`_dump_json`, naming the item it fails for.
+
+    Raises:
+        BatchItemUnstorable: The request is nested too deeply to encode.
+    """
+    try:
+        return _dump_json(item["request"])
+    except RecursionError:
+        raise BatchItemUnstorable(item["custom_id"], item.get("line_no")) from None
+
+
 def _load_json(value: Any) -> Any:
     """Decode ordinary JSONB and the lossless NUL envelope.
 
@@ -3927,13 +4159,23 @@ def _load_json(value: Any) -> Any:
 
 
 def _contains_nul(value: Any) -> bool:
-    """Return whether a JSON-compatible value contains U+0000 in a key or value."""
-    if isinstance(value, str):
-        return "\x00" in value
-    if isinstance(value, dict):
-        return any(_contains_nul(key) or _contains_nul(item) for key, item in value.items())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_nul(item) for item in value)
+    """Return whether a JSON-compatible value contains U+0000 in a key or value.
+
+    The walk keeps its own stack rather than recursing: a client decides how
+    deeply its request nests, and a recursive walk raised ``RecursionError`` at
+    a few hundred levels -- well within what ``json.loads`` accepts.
+    """
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if "\x00" in current:
+                return True
+        elif isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
     return False
 
 
@@ -3965,6 +4207,7 @@ __all__ = [
     "TERMINAL_BATCH_STATUSES",
     "BatchDeleteInProgress",
     "BatchInputUnavailable",
+    "BatchItemUnstorable",
     "BatchLimitExceeded",
     "BatchOwnerUnavailable",
     "BatchStore",
