@@ -10,6 +10,7 @@ import {
   getRecentRequestsPerformance,
   getRecentRequestsPerformanceTrend,
 } from '@/lib/api/admin';
+import { Select } from '@/components/ui/Select';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { EndpointTrendCharts } from './EndpointTrendCharts';
 
@@ -82,25 +83,41 @@ function sampleSummary(group: AdminRequestPerfGroup): string {
 }
 
 /**
- * The window this panel measures over, fixed rather than taken from the tab's
- * lookback selector.
+ * The windows this panel can measure over, chosen in the panel rather than taken
+ * from the tab's lookback selector.
  *
  * TTFT and decode throughput swing with load over hours, so the tab's default
  * week averages a bad afternoon away, and its 7/30/90d trends bucket six hours
- * to a day wide — too coarse to see the swing at all. A day keeps the summary
- * about what the endpoints are doing now, and the trend hourly.
+ * to a day wide — too coarse to see the swing at all. The panel therefore
+ * defaults to a day (an hourly trend), offers one or six hours for a spike
+ * happening now (5- and 15-minute buckets), and a week to compare against.
+ *
+ * No longer window: these scans hold the backend's one perf lock with no
+ * statement budget, so a month-wide percentile scan would queue every other
+ * admin's summary, trend and offload load behind it.
  */
-const WINDOW_DAYS = 1;
-/** How that window is written in this panel's copy. */
-const WINDOW_LABEL = '24h';
+type PerfWindow = { value: string; label: string; hours?: number; days?: number };
+const PERF_WINDOWS: readonly PerfWindow[] = [
+  { value: '1h', label: '1h', hours: 1 },
+  { value: '6h', label: '6h', hours: 6 },
+  { value: '24h', label: '24h', days: 1 },
+  { value: '7d', label: '7d', days: 7 },
+];
+const DEFAULT_WINDOW = PERF_WINDOWS[2];
+const WINDOW_OPTIONS = PERF_WINDOWS.map(({ value, label }) => ({ value, label }));
+
+/** The query a window sends: `hours` for a sub-day window, otherwise `days`. */
+function windowParams(perfWindow: PerfWindow): { days?: number; hours?: number } {
+  return perfWindow.hours != null ? { hours: perfWindow.hours } : { days: perfWindow.days };
+}
 
 /**
  * Per-(model, endpoint) TTFT and decode-throughput summary for the Recent
  * Requests tab.
  *
  * Follows the tab's user / model / type filters so the summary describes the
- * rows below it, but not its lookback: this panel always measures the last
- * `WINDOW_LABEL`. The outcome filter is not applied either: the backend always
+ * rows below it, but not its lookback: this panel measures over its own window
+ * (`PERF_WINDOWS`, a day by default). The outcome filter is not applied either: the backend always
  * scopes this view to successful streaming requests, since a failed, abandoned
  * or non-streamed request has no meaningful first-token or decode timing.
  */
@@ -126,6 +143,7 @@ export function RequestPerformancePanel({
   // summary describes the same rows. Omitted: every source.
   source?: RequestSource;
 }) {
+  const [perfWindow, setPerfWindow] = useState<PerfWindow>(DEFAULT_WINDOW);
   const [groups, setGroups] = useState<AdminRequestPerfGroup[]>([]);
   const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -176,7 +194,7 @@ export function RequestPerformancePanel({
         setTrendLoading(new Set());
         setTrendErrors(new Map());
         const data = await getRecentRequestsPerformance({
-          days: WINDOW_DAYS,
+          ...windowParams(perfWindow),
           userId: userFilter || undefined,
           sessionId: sessionFilter || undefined,
           modelId: modelFilter || undefined,
@@ -201,7 +219,7 @@ export function RequestPerformancePanel({
         if (seq === seqRef.current) setLoading(false);
       }
     },
-    [userFilter, sessionFilter, modelFilter, requestType, source],
+    [perfWindow, userFilter, sessionFilter, modelFilter, requestType, source],
   );
 
   useEffect(() => {
@@ -230,7 +248,7 @@ export function RequestPerformancePanel({
         return next;
       });
       getRecentRequestsPerformanceTrend({
-        days: WINDOW_DAYS,
+        ...windowParams(perfWindow),
         userId: userFilter || undefined,
         sessionId: sessionFilter || undefined,
         modelId: modelFilter || undefined,
@@ -272,6 +290,7 @@ export function RequestPerformancePanel({
       expanded,
       trendByRoute,
       trendLoading,
+      perfWindow,
       userFilter,
       sessionFilter,
       modelFilter,
@@ -288,14 +307,29 @@ export function RequestPerformancePanel({
             Per-endpoint TTFT &amp; decode throughput
           </h2>
           <p className="text-[11px] text-gray-400">
-            Successful streaming requests over the last {WINDOW_LABEL}, split by the model and
+            Successful streaming requests over the last {perfWindow.label}, split by the model and
             endpoint that served them. Select a route to see it over time
             {outcome !== 'all' ? ' (not narrowed by the outcome filter)' : ''}.
           </p>
         </div>
-        {loading && (
-          <span className="mt-1 h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
-        )}
+        <div className="flex items-center gap-2">
+          {loading && (
+            <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
+          )}
+          <label className="flex select-none items-center gap-1.5 text-[12px] text-gray-600">
+            Last
+            <Select
+              value={perfWindow.value}
+              onValueChange={(next) =>
+                setPerfWindow(PERF_WINDOWS.find((w) => w.value === next) ?? DEFAULT_WINDOW)
+              }
+              options={WINDOW_OPTIONS}
+              aria-label="Performance window"
+              size="sm"
+              className="w-20"
+            />
+          </label>
+        </div>
       </div>
 
       {error ? (
@@ -384,7 +418,7 @@ export function RequestPerformancePanel({
                         tabIndex={0}
                         role="button"
                         aria-expanded={isExpanded}
-                        aria-label={`Show the last ${WINDOW_LABEL} trend for ${group.endpoint_id}`}
+                        aria-label={`Show the last ${perfWindow.label} trend for ${group.endpoint_id}`}
                       >
                         <td
                           className="max-w-[180px] truncate py-2 pl-4 pr-2 text-[12px] font-medium text-gray-900"

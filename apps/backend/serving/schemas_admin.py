@@ -1104,6 +1104,8 @@ class AdminRequestPerfBreakdownResponse(BaseModel):
 
     generated_at: datetime
     days: int
+    # The sub-day window in hours when one was asked for; ``days`` is then 1.
+    hours: int | None = None
     groups: list[AdminRequestPerfGroup]
     # True when more (model, endpoint) pairs matched than the response caps at,
     # so the UI can say the tail was dropped instead of implying full coverage.
@@ -1187,6 +1189,8 @@ class AdminRequestPerfTrendResponse(BaseModel):
 
     generated_at: datetime
     days: int
+    # The sub-day window in hours when one was asked for; ``days`` is then 1.
+    hours: int | None = None
     bucket_minutes: int
     series: list[AdminRequestPerfTrendSeries]
     # True when busier routes crowded others out of the response.
