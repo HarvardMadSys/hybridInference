@@ -354,6 +354,27 @@ describe('a read of the organization that the gateway refuses with a 403', () =>
     await waitFor(() => expect(onRefused).toHaveBeenCalledTimes(1));
   });
 
+  it('is told of a change of the console that the gateway refuses, as of a save in an open dialog', async () => {
+    vi.mocked(api.setMemberMonthlyLimit).mockRejectedValue(refusal());
+    const onRefused = vi.fn();
+    const { wrapper } = wrapperFor();
+    const { result } = renderHook(
+      () => {
+        useOrganizationRefused(onRefused);
+        return useSetMemberMonthlyLimit();
+      },
+      { wrapper },
+    );
+
+    await act(async () => {
+      await result.current
+        .mutateAsync({ userId: 'u-1', limit: { amount: 10, currency: 'USD' } })
+        .catch(() => undefined);
+    });
+
+    expect(onRefused).toHaveBeenCalledTimes(1);
+  });
+
   it('is not told of another failure, of a read outside the console, or while it is off', async () => {
     vi.mocked(api.getOrganization).mockRejectedValue(
       new APIError('SERVER_ERROR', 'Database not available', 500),
@@ -370,6 +391,12 @@ describe('a read of the organization that the gateway refuses with a 403', () =>
     await waitFor(() => expect(result.current.isError).toBe(true));
     await client
       .fetchQuery({ queryKey: ['account'], queryFn: () => Promise.reject(refusal()) })
+      .catch(() => undefined);
+    // Nor of a change outside the console, refused the same way.
+    await client
+      .getMutationCache()
+      .build(client, { mutationKey: ['account'], mutationFn: () => Promise.reject(refusal()) })
+      .execute(undefined)
       .catch(() => undefined);
 
     vi.mocked(api.getOrganizationMembersSummary).mockRejectedValue(refusal());

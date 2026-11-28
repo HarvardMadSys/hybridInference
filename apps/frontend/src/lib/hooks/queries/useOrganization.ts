@@ -42,12 +42,20 @@ function useKey(...parts: unknown[]): unknown[] {
   return [...ORGANIZATION_QUERY_KEY, ...parts, currency];
 }
 
+/** The key of every change the organization console makes, beside the reads it caches. */
+const ORGANIZATION_WRITE_KEY = [...ORGANIZATION_QUERY_KEY, 'write'] as const;
+
+function refusedAsNoAdministrator(error: unknown): boolean {
+  return error instanceof APIError && error.statusCode === 403;
+}
+
 /**
- * Calls *onRefused* each time a read of the organization console ends in a
- * 403: the gateway says that the account is no administrator of the
- * organization (any more). Any read of the console, not one in particular: a
- * role that went shows first in the read of the page the administrator opens
- * next, while the record of the organization stays cached in the frame.
+ * Calls *onRefused* each time a read or a change of the organization console
+ * ends in a 403: the gateway says that the account is no administrator of the
+ * organization (any more). Any read or change, not one in particular: a role
+ * that went shows first in the read of the page the administrator opens next,
+ * or in the save of a dialog that was open, while the record of the
+ * organization stays cached in the frame.
  */
 export function useOrganizationRefused(onRefused: () => void, enabled = true) {
   const queryClient = useQueryClient();
@@ -57,12 +65,20 @@ export function useOrganizationRefused(onRefused: () => void, enabled = true) {
   });
   useEffect(() => {
     if (!enabled) return undefined;
-    return queryClient.getQueryCache().subscribe((event) => {
+    const fromReads = queryClient.getQueryCache().subscribe((event) => {
       if (event.type !== 'updated' || event.action.type !== 'error') return;
       if (event.query.queryKey[0] !== ORGANIZATION_QUERY_KEY[0]) return;
-      const { error } = event.action;
-      if (error instanceof APIError && error.statusCode === 403) latest.current();
+      if (refusedAsNoAdministrator(event.action.error)) latest.current();
     });
+    const fromChanges = queryClient.getMutationCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'error') return;
+      if (event.mutation.options.mutationKey?.[0] !== ORGANIZATION_WRITE_KEY[0]) return;
+      if (refusedAsNoAdministrator(event.action.error)) latest.current();
+    });
+    return () => {
+      fromReads();
+      fromChanges();
+    };
   }, [queryClient, enabled]);
 }
 
@@ -173,6 +189,7 @@ export function useOrganizationAudit(params: AuditQuery) {
 function useOrganizationWrite<V>(write: (variables: V) => Promise<unknown>) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: ORGANIZATION_WRITE_KEY,
     mutationFn: write,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ORGANIZATION_QUERY_KEY }),
   });
