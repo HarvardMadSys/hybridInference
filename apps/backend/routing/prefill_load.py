@@ -985,17 +985,30 @@ class PrefillLoadTracker:
         fingerprint: str | None = None,
         anchor: tuple[int, str] | None = None,
     ) -> None:
-        """Record a prompt size for warm-continuation discounting. Caller holds the lock."""
+        """Record a prompt size for warm-continuation discounting. Caller holds the lock.
+
+        ``first_seen_at`` is the age cap's start, not an attribute of the
+        ``(key, endpoint)`` slot. It carries over only when the previous hint
+        is still unexpired *and* belongs to the same conversation. An expired
+        hint describes a cache the gateway no longer claims to know, and a
+        hint from a sibling conversation describes a different prefix; letting
+        either donate its age would make a fresh arrival ineligible for
+        locality before it ever had a chance.
+        """
         key = (affinity_key, endpoint_id)
         previous = self._prefix_hints.get(key)
+        same_conversation = (
+            previous is not None
+            and previous.expires_at > now
+            and fingerprint is not None
+            and previous.fingerprint == fingerprint
+        )
         self._prefix_hints[key] = _PrefixHint(
             tokens=tokens,
             expires_at=now + _PREFIX_HINT_TTL_SEC,
             fingerprint=fingerprint,
             anchor=anchor,
-            # The first landing is what the locality age cap measures, so a
-            # refresh keeps the original time rather than starting a new one.
-            first_seen_at=previous.first_seen_at if previous is not None else now,
+            first_seen_at=previous.first_seen_at if same_conversation else now,
         )
         self._prefix_hints.move_to_end(key)
         self._hint_callers.setdefault(endpoint_id, set()).add(affinity_key)
@@ -1037,8 +1050,10 @@ class PrefillLoadTracker:
         (first token) and again from a ``finally`` without special-casing.
 
         ``prefill_confirmed`` is what writes the warm-prefix hint, and it means
-        exactly one thing: this endpoint has now finished prefilling this prompt,
-        so the prefix really is resident. Releases that unwind an error or a
+        exactly one thing: the gateway observed this endpoint finish prefilling
+        the prompt, so there is evidence of a warm prefix there. The provider's
+        cache is authoritative and may have evicted it; the hint is deliberately
+        evidence with a TTL, never a promise. Releases that unwind an error or a
         client disconnect leave it False and write nothing -- a prefix nobody
         built must not discount the next request, least of all into a priority
         tier that preempts the request still building it.
@@ -1176,6 +1191,12 @@ class PrefillLoadTracker:
         when the caller cannot supply one, which is the conservative answer: an
         unfingerprintable turn keeps ordinary weighted routing.
 
+        ``messages`` are deliberately *not* hashed here. The strict estimates
+        below are cheap, cached-integer lookups; the anchor proof walks the
+        whole prompt, so it runs once in :meth:`_prefer_cached`, only for the
+        best candidate left by the cheap gates. Nothing in this method holds
+        the accounting lock while hashing.
+
         Args:
             keys: Candidate endpoint ids, parallel to ``weights``.
             weights: Positive selection weights, parallel to ``keys``.
@@ -1254,16 +1275,15 @@ class PrefillLoadTracker:
             chosen = first
         locality_here: dict[int, int] | None = None
         if fingerprint is not None:
-            # Re-read with the evidence a *routing* verdict needs. The discount
-            # above is deliberately loose; this one charges any endpoint whose
-            # hint belongs to another conversation in full.
+            # Cheap evidence only: a cached integer per endpoint, fingerprint
+            # matched but with no anchor walk. The expensive proof is deferred
+            # until one candidate survives the gates in ``_prefer_cached``.
             locality_here = {
                 i: self.uncached_estimate(
                     keys[i],
                     tokens,
                     affinity_key,
                     fingerprint=fingerprint,
-                    messages=messages,
                 )
                 for i in eligible
             }
@@ -1276,6 +1296,8 @@ class PrefillLoadTracker:
             affinity_key=affinity_key,
             affinity_ceiling=affinity_ceiling,
             load_tie_break=load_tie_break,
+            messages=messages,
+            fingerprint=fingerprint,
         )
 
     def _foreign_backlog_locked(self, endpoint_id: str, affinity_key: str | None) -> int:
@@ -1300,9 +1322,11 @@ class PrefillLoadTracker:
         The age is measured from the first time the conversation landed on the
         endpoint, which the hint preserves across its own refreshes. A
         conversation with no hint there, or one whose hint has aged out, is
-        free to move.
+        free to move. ``LOCALITY_MAX_AGE_SEC <= 0`` means no cap, matching the
+        registry's documented "0 removes the cap" semantics (and the affinity
+        pin's own maximum age).
         """
-        if affinity_key is None:
+        if affinity_key is None or LOCALITY_MAX_AGE_SEC <= 0:
             return True
         # The hint's clock is the tracker's own clock (see ``acquire``), so
         # the comparison must use that one.
@@ -1316,6 +1340,33 @@ class PrefillLoadTracker:
             return True
         return (current - first_seen) <= LOCALITY_MAX_AGE_SEC
 
+    def _anchor_holds_for(
+        self,
+        endpoint_id: str,
+        affinity_key: str | None,
+        fingerprint: str | None,
+        messages: Sequence[dict[str, Any]],
+    ) -> bool:
+        """Verify the surviving candidate's remembered prefix against ``messages``.
+
+        This walks the prompt, so it is called at most once per selection and
+        never while the accounting lock is held: the hint is copied under the
+        lock and the walk happens afterwards. No hint, an expired hint, a hint
+        from another conversation or one without an anchor all fail closed --
+        a gateway-observed prefix is evidence, never proof of what the provider
+        still holds.
+        """
+        if affinity_key is None:
+            return False
+        with self._lock:
+            hint = self._prefix_hints.get((affinity_key, endpoint_id))
+            if hint is None or hint.expires_at <= self._clock():
+                return False
+            if fingerprint is not None and hint.fingerprint != fingerprint:
+                return False
+            anchor = hint.anchor
+        return anchor is not None and _anchor_holds(messages, anchor)
+
     def _prefer_cached(
         self,
         chosen: int,
@@ -1327,7 +1378,8 @@ class PrefillLoadTracker:
         affinity_key: str | None = None,
         affinity_ceiling: int | None = None,
         load_tie_break: bool = False,
-        now: float | None = None,
+        messages: Sequence[dict[str, Any]] | None = None,
+        fingerprint: str | None = None,
     ) -> int:
         """Return ``chosen``, or a comparable candidate holding more of the prefix.
 
@@ -1364,6 +1416,17 @@ class PrefillLoadTracker:
         - and the conversation must not have been on that endpoint for longer
           than :data:`LOCALITY_MAX_AGE_SEC`, the same cap the affinity pin
           carries.
+
+        The backlog comparison is symmetric: a candidate already carrying more
+        foreign prefill than the drawn endpoint, above the load-intervention
+        floor, is skipped whatever order the two weighted draws came in. The
+        earlier ``load_tie_break`` flag only covered the order where the first
+        draw lost to the load comparison; draws (cold, warm) and (cold, cold)
+        still moved the request into the busy queue.
+
+        ``uncached`` is gateway-observed evidence, not a claim about the
+        provider's cache. The prompt anchor is verified only for the single
+        best candidate left by these cheap gates, outside the accounting lock.
         """
         if not LOCALITY_ENABLED:
             return chosen
@@ -1389,12 +1452,9 @@ class PrefillLoadTracker:
             # :meth:`should_keep_affinity` excludes it for a sticky pin:
             # breaking a caller's affinity because of the load the caller
             # itself put there relocates that work to a cold endpoint and pays
-            # a full prefill for nothing.
-            backlogs = {
-                i: self._foreign_backlog_locked(keys[i], affinity_key)
-                for i in eligible
-                if i != chosen
-            }
+            # a full prefill for nothing. The drawn endpoint is included too:
+            # the comparison must work in both draw orders.
+            backlogs = {i: self._foreign_backlog_locked(keys[i], affinity_key) for i in eligible}
         best, best_cost = chosen, chosen_cost
         for i in eligible:
             if i == chosen:
@@ -1412,7 +1472,15 @@ class PrefillLoadTracker:
                 # the same judgement :meth:`should_keep_affinity` makes for a
                 # sticky pin.
                 continue
-            if not self._locality_within_max_age(keys[i], affinity_key, now):
+            if max(backlogs[i], backlogs[chosen]) >= INTERVENE_TOKENS and (
+                backlogs[i] > backlogs[chosen]
+            ):
+                # This endpoint is carrying more of somebody else's prefill
+                # than the drawn one, past the load-intervention floor. Moving
+                # here would undo the load decision whichever candidate the
+                # weighted draw sampled first.
+                continue
+            if not self._locality_within_max_age(keys[i], affinity_key, None):
                 # This conversation has been on that endpoint for longer than
                 # the cap the affinity pin carries, so a reweight or a
                 # recovery must be able to reach it.
@@ -1421,6 +1489,12 @@ class PrefillLoadTracker:
             if cost is not None and cost < best_cost:
                 best, best_cost = i, cost
         if best == chosen or chosen_cost - best_cost < LOCALITY_MIN_SAVING_TOKENS:
+            return chosen
+        if messages is not None and not self._anchor_holds_for(
+            keys[best], affinity_key, fingerprint, messages
+        ):
+            # The cheap hint said warm; the prompt says otherwise. One walk of
+            # this prompt, for one candidate, after all the cheap gates.
             return chosen
         return best
 
