@@ -18,12 +18,17 @@ it ends, inside the request: its accounting is done before the request is.
 Given a ``send_timeout``, it also ends a response whose client reads nothing of
 it for that long. Such a client suspends the body at a ``yield`` with whatever
 it holds until the stream cap; a download holding one of the process's few
-slots (:mod:`serving.batch.delivery`) would keep it from everyone else.
+slots (:mod:`serving.batch.delivery`) would keep it from everyone else. Given a
+``min_send_rate``, it also ends one whose client does read, but more slowly
+than that on average (:class:`_Pace`): taking a part now and then keeps clear
+of the send timeout, and would keep such a slot as long.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -63,23 +68,104 @@ class SendTimedOut(Exception):
     """The client read nothing of the response within its send timeout."""
 
 
+class SendTooSlow(Exception):
+    """The client read the response more slowly than its minimum send rate allows."""
+
+    def __init__(self, sent: int, waited: float, elapsed: float) -> None:
+        """Note what the client took, how long it was waited on, and how long the response ran."""
+        super().__init__(sent, waited, elapsed)
+        self.sent = sent
+        self.waited = waited
+        self.elapsed = elapsed
+
+    @property
+    def rate(self) -> float:
+        """The bytes a second the client took, over the time it was waited on."""
+        return self.sent / self.waited if self.waited > 0 else 0.0
+
+
+class _Pace:
+    """How far a client may fall behind a minimum rate of *rate* bytes a second.
+
+    A response may wait on its client for as long as taking what it has sent
+    at *rate* would take, plus *grace* seconds; a send that would wait longer
+    ends it. Only the time a send waits counts: the time the body takes to
+    produce its next chunk is the server's, not the client's. A client faster
+    than *rate* gains time it may spend later (a pause, a slow stretch); one
+    slower falls behind by the difference, and is ended once that has used up
+    its grace and whatever it had gained. A client that keeps up with *rate*
+    on average is never ended by it, however large the response.
+
+    The time a send waits includes the event loop's own delay in resuming the
+    response once the client has drained the transport. That is small next to
+    the seconds a part is allowed at a floor like the downloads', but a loop
+    overloaded for long enough is charged to the client too, so the warning
+    that ends a response gives the time charged beside the time elapsed.
+    """
+
+    def __init__(self, rate: float, grace: float) -> None:
+        """Start with nothing sent and nothing waited."""
+        self.rate = rate
+        self.grace = grace
+        self.sent = 0
+        self.waited = 0.0
+        self.started = time.monotonic()
+
+    def allowance(self, size: int) -> float:
+        """The longest the client may now take over its next *size* bytes."""
+        return self.grace + (self.sent + size) / self.rate - self.waited
+
+    def took(self, size: int, seconds: float) -> None:
+        """Record that the client took *size* bytes in *seconds*."""
+        self.sent += size
+        self.waited += seconds
+
+
 class ClosingStreamingResponse(StreamingResponse):
     """A :class:`StreamingResponse` that closes its body iterator when it ends.
 
     With *send_timeout*, a send that the client leaves waiting that many
-    seconds ends the response, as a client that went away would.
+    seconds ends the response, as a client that went away would. With
+    *min_send_rate* (bytes a second), so does a client that reads more slowly
+    than that once it is *send_rate_grace* seconds behind (:class:`_Pace`).
+    A rate needs a positive grace: with none, the response would end at its
+    first send that has to wait.
     """
 
-    def __init__(self, *args: Any, send_timeout: float | None = None, **kwargs: Any) -> None:
-        """Take the :class:`StreamingResponse` arguments, and an optional send timeout."""
+    def __init__(
+        self,
+        *args: Any,
+        send_timeout: float | None = None,
+        min_send_rate: float | None = None,
+        send_rate_grace: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Take the :class:`StreamingResponse` arguments, and optional send limits.
+
+        Raises:
+            ValueError: *min_send_rate* is not positive, or is given without a
+                positive *send_rate_grace*.
+        """
+        if min_send_rate is not None:
+            if not min_send_rate > 0:
+                raise ValueError(f"min_send_rate must be positive, not {min_send_rate!r}")
+            if send_rate_grace is None or not send_rate_grace > 0:
+                raise ValueError(
+                    f"min_send_rate needs a positive send_rate_grace, not {send_rate_grace!r}"
+                )
         super().__init__(*args, **kwargs)
         self.send_timeout = send_timeout
+        self.min_send_rate = min_send_rate
+        self.send_rate_grace = send_rate_grace
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Send the response, then close the body, whether it finished or not."""
         try:
-            if self.send_timeout is not None:
-                send = _timed_send(send, self.send_timeout)
+            if self.send_timeout is not None or self.min_send_rate is not None:
+                pace = None
+                if self.min_send_rate is not None and self.send_rate_grace is not None:
+                    pace = _Pace(self.min_send_rate, self.send_rate_grace)
+                send = _timed_send(send, self.send_timeout, pace)
             await super().__call__(scope, receive, send)
         except SendTimedOut:
             logger.warning(
@@ -87,35 +173,64 @@ class ClosingStreamingResponse(StreamingResponse):
                 self.send_timeout,
                 extra={"event": "stream_send_timeout"},
             )
+        except SendTooSlow as slow:
+            # The time charged against the time elapsed tells a slow client
+            # (nearly all of it charged) from a slow gateway (much of it spent
+            # rendering, which is not charged; see _Pace on loop delay).
+            logger.warning(
+                "A client read a streaming response more slowly than %.0f bytes/s; "
+                "ended it after %d bytes, taken at %.0f bytes/s over the %.1fs spent "
+                "waiting on the client, of %.1fs since the response started",
+                self.min_send_rate,
+                slow.sent,
+                slow.rate,
+                slow.waited,
+                slow.elapsed,
+                extra={"event": "stream_send_too_slow"},
+            )
         finally:
             await close_body(self.body_iterator)
 
 
-def _timed_send(send: Send, timeout: float) -> Send:
-    """*send*, raising :class:`SendTimedOut` when one part waits longer than *timeout*."""
+def _timed_send(send: Send, timeout: float | None, pace: _Pace | None) -> Send:
+    """*send*, raising when one part waits longer than *timeout*, or than *pace* allows.
+
+    :class:`SendTimedOut` for the first, :class:`SendTooSlow` for the second.
+    """
 
     async def timed(message: Message) -> None:
         body = message.get("body", b"") if message["type"] == "http.response.body" else b""
         if len(body) <= SEND_PART_BYTES:
-            await _send_in_time(send, message, timeout)
+            await _send_in_time(send, message, len(body), timeout, pace)
             return
         more = message.get("more_body", False)
         for start in range(0, len(body), SEND_PART_BYTES):
             end = start + SEND_PART_BYTES
+            chunk = body[start:end]
             part = {
                 "type": "http.response.body",
-                "body": body[start:end],
+                "body": chunk,
                 "more_body": more or end < len(body),
             }
-            await _send_in_time(send, part, timeout)
+            await _send_in_time(send, part, len(chunk), timeout, pace)
 
     return timed
 
 
-async def _send_in_time(send: Send, message: Message, timeout: float) -> None:
-    with anyio.move_on_after(timeout) as scope:
+async def _send_in_time(
+    send: Send, message: Message, size: int, timeout: float | None, pace: _Pace | None
+) -> None:
+    limit = math.inf if timeout is None else timeout
+    allowance = math.inf if pace is None else pace.allowance(size)
+    began = time.monotonic()
+    with anyio.move_on_after(min(limit, allowance)) as scope:
         await send(message)
+    if pace is not None:
+        # A send cut short took none of its bytes, but its wait still counts.
+        pace.took(0 if scope.cancelled_caught else size, time.monotonic() - began)
     if scope.cancelled_caught:
+        if pace is not None and allowance < limit:
+            raise SendTooSlow(pace.sent, pace.waited, time.monotonic() - pace.started)
         raise SendTimedOut
 
 
