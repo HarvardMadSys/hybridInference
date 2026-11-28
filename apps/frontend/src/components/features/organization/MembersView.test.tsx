@@ -384,6 +384,21 @@ describe('the members of the organization', () => {
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
   });
 
+  it('opens the list of the card of today from the first page, also from a list in that order', () => {
+    answer({ total: 120, members: [LEI] });
+
+    render(<MembersView />);
+    // The order of the card, then the second page.
+    fireEvent.click(screen.getByRole('button', { name: /^Today/ }));
+    expect(asked()).toMatchObject({ sortBy: 'today', order: 'desc' });
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(asked()).toMatchObject({ offset: 50 });
+
+    fireEvent.click(screen.getByRole('button', { name: /Top spenders today/ }));
+
+    expect(asked()).toMatchObject({ spentToday: true, sortBy: 'today', offset: 0 });
+  });
+
   it('narrows to a status and to a use of the limit, each from the first page', () => {
     answer({ total: 120, members: [LEI] });
 

@@ -133,21 +133,27 @@ export interface ReadState {
  * the spinner in the place of the failure, and a press on Retry would seem to
  * do nothing until the read ends. This keeps the failure and its message
  * until then (`failed`, `error`), and says that the read runs (`retrying`).
- * The query failed last when its error came after its data.
+ * The query failed last when its error came after its data. The message kept
+ * is that of this failure, by its time: a page that changed its query (another
+ * period, another filter) does not show the message of another one.
  */
 export function useFailedRead(query: ReadState): {
   failed: boolean;
   error: unknown;
   retrying: boolean;
 } {
-  const lastError = useRef<unknown>(null);
-  if (query.error != null) lastError.current = query.error;
+  const lastError = useRef<{ error: unknown; at: number | undefined } | null>(null);
+  if (query.error != null) lastError.current = { error: query.error, at: query.errorUpdatedAt };
   const failedLast = (query.errorUpdatedAt ?? 0) > (query.dataUpdatedAt ?? 0);
   const failed =
     query.data === undefined && (query.error != null || (query.isFetching === true && failedLast));
   return {
     failed,
-    error: query.error ?? lastError.current,
+    error:
+      query.error ??
+      (lastError.current && lastError.current.at === query.errorUpdatedAt
+        ? lastError.current.error
+        : null),
     retrying: failed && query.isFetching === true,
   };
 }

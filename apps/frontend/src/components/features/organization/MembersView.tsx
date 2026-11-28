@@ -131,7 +131,7 @@ export function MembersView() {
   const { status, limitState, minCostToday, minCostMonth, spentToday, order } = filters;
   // Another search, filter or order starts at the first page.
   const [page, setPage] = useListPosition(
-    `${search}|${status}|${limitState}|${minCostToday}|${minCostMonth}|${order.by}|${order.order}`,
+    `${search}|${status}|${limitState}|${minCostToday}|${minCostMonth}|${spentToday}|${order.by}|${order.order}`,
     0,
   );
   // Counts the times the list was put back or opened on a card. A threshold

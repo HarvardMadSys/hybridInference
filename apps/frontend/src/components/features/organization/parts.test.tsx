@@ -3,7 +3,14 @@ import '@testing-library/jest-dom/vitest';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LimitBar, LimitMeter, RetryButton, useFailedRead, useListPosition } from './parts';
+import {
+  LimitBar,
+  LimitMeter,
+  RetryButton,
+  useFailedRead,
+  useListPosition,
+  type ReadState,
+} from './parts';
 
 afterEach(cleanup);
 
@@ -167,6 +174,34 @@ describe('a read that failed', () => {
     await act(async () => finish('The page'));
     expect(await screen.findByText('The page')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps the message of its own failure only, not of another query the page read', () => {
+    const first = new Error('The 7-day read failed.');
+    const second = new Error('The 30-day read failed.');
+    const { result, rerender } = renderHook((state: ReadState) => useFailedRead(state), {
+      initialProps: {
+        data: undefined,
+        error: first as unknown,
+        isFetching: false,
+        errorUpdatedAt: 1,
+      } as ReadState,
+    });
+    expect(result.current.error).toBe(first);
+
+    // Another period, which failed too.
+    rerender({ data: undefined, error: second, isFetching: false, errorUpdatedAt: 2 });
+    // Back to the first, which react-query reads again: pending, with no error.
+    rerender({ data: undefined, error: null, isFetching: true, errorUpdatedAt: 1 });
+
+    expect(result.current.failed).toBe(true);
+    expect(result.current.retrying).toBe(true);
+    expect(result.current.error).toBeNull();
+
+    // While the same query reads again, its own message stays.
+    rerender({ data: undefined, error: second, isFetching: false, errorUpdatedAt: 2 });
+    rerender({ data: undefined, error: null, isFetching: true, errorUpdatedAt: 2 });
+    expect(result.current.error).toBe(second);
   });
 
   it('is no failure while the first read runs', () => {
