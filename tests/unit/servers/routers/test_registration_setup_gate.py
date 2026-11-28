@@ -41,9 +41,11 @@ PHONE = "+8613800138000"
 ACCOUNT_INSERTS = {
     "serving.storage.postgres_operational.PostgresOperationalStore.create_user",
     "serving.storage.postgres_operational.PostgresOperationalStore.create_first_admin",
+    # An administrator's service account, written with its first key.
+    "serving.storage.postgres_operational.PostgresOperationalStore.create_service_account",
     "serving.storage.phone_auth.PostgresPhoneAuthMixin.create_phone_user",
-    # Agent invitation redemption settles an account as it claims its token.
-    "serving.storage.postgres_operational.PostgresOperationalStore.redeem_agent_invite",
+    # A first single sign-on creates the account with its identity.
+    "serving.storage.sso.PostgresSsoMixin.create_sso_user",
 }
 
 # Every caller of those methods outside the store, with the public route it
@@ -51,12 +53,21 @@ ACCOUNT_INSERTS = {
 ACCOUNT_CREATORS: dict[str, str | None] = {
     "serving.servers.routers.auth_routes.signup": "/auth/signup",
     "serving.servers.routers.phone_auth_routes.phone_signup": "/auth/phone/signup",
-    # Redemption can create an account, so it waits for setup like signup.
-    "serving.servers.routers.agent_invitations.redeem_agent_invite": "/v1/agent-invites/redeem",
     # First-run setup itself: POST /auth/setup/admin, which takes the setup
     # code, and whose store transaction creates the administrator only while
     # no account exists (tests/servers/test_setup_routes.py).
     "serving.setup_state.complete_setup": None,
+    # Reached only from the single sign-on callback, which is a navigation back
+    # from an identity provider and cannot be driven by a request body. It
+    # refuses while setup is pending itself (tests/unit/auth/test_sso_accounts.py),
+    # and so does everything before it: a sign-in cannot be started at all, which
+    # is what POST /auth/sso/discover shows below.
+    "serving.auth.sso_accounts._resolve": None,
+    # Admin-only account creation: POST /admin/service-accounts behind
+    # verify_admin_access plus administrator reauthentication. Not a public
+    # registration route, so it cannot be driven by a stranger while setup
+    # is pending (tests/servers/test_admin_service_accounts.py).
+    "serving.servers.routers.admin.users.create_service_account": None,
 }
 
 # A request each public registration route would otherwise accept. The phone
@@ -76,11 +87,8 @@ REGISTRATION_REQUESTS: dict[str, dict[str, Any]] = {
         "user_name": "Stranger",
         "accepted_tos": True,
     },
-    "/v1/agent-invites/redeem": {
-        "token": "invitation-token",
-        "password": "Str0ngPassword",
-        "accepted_tos": True,
-    },
+    # Starts the sign-in whose callback may create an account.
+    "/auth/sso/discover": {"email": "stranger@example.com"},
 }
 
 # ``INSERT INTO users`` in any case or spacing, schema-qualified or quoted, but

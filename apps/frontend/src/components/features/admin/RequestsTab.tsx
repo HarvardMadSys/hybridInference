@@ -1,5 +1,6 @@
 'use client';
 
+import { useMoney } from '@/lib/hooks/useMoney';
 import {
   Fragment,
   type MouseEvent,
@@ -26,6 +27,7 @@ import {
   getRequestMetrics,
   listRecentRequests,
 } from '@/lib/api/admin';
+import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
@@ -534,7 +536,7 @@ function RequestMetricsCard({
           )}
           <div>{formatLatency(metric.avg_latency_ms)} avg</div>
           {batchRequests > 0 && (
-            <div title="Requests the batch worker ran in this window. They are not in the figures above; each bar stacks them on top, in violet.">
+            <div title="Requests the batch worker ran in this window. Waits while a model was queued for capacity are left out. They are not in the figures above; each bar stacks them on top, in violet.">
               <span className="text-violet-600">{batchRequests.toLocaleString()}</span> batch
             </div>
           )}
@@ -644,6 +646,7 @@ export function RequestsTab({
   initialWindowStart?: string;
   initialWindowEnd?: string;
 } = {}) {
+  const money = useMoney();
   const isBatch = source === 'batch';
   const toast = useAccountToast();
   // Requests state
@@ -1261,6 +1264,10 @@ export function RequestsTab({
                       includeContent: exportIncludeContent || undefined,
                     });
                     setShowExportPanel(false);
+                    // The browser takes the download from here, and the console
+                    // cannot see how it goes: a link refused at the last moment
+                    // shows only as a failed download in the browser's list.
+                    toast.success("Download requested. Check your browser's downloads.");
                   } catch (err) {
                     toast.error(
                       `Export failed: ${err instanceof Error ? err.message : 'Unknown error'}`,
@@ -1271,7 +1278,7 @@ export function RequestsTab({
                 }}
                 className="rounded-lg bg-gray-900 px-3 py-2 text-[13px] text-white hover:bg-gray-700 disabled:opacity-50"
               >
-                {exportLoading ? 'Exporting…' : 'Export'}
+                {exportLoading ? 'Starting…' : 'Export'}
               </button>
             </div>
           </div>
@@ -1420,16 +1427,17 @@ export function RequestsTab({
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] font-mono text-gray-500">
                           {req.user_id ? (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setReqUserFilter(req.user_id!);
-                                setReqOffset(0);
-                              }}
+                            // The account, on the Users tab: a link, so it can
+                            // also open in a new tab and leave this list as it is.
+                            <Link
+                              href={userDetailHref(req.user_id)}
+                              prefetch={false}
+                              // The row itself expands on click; this leaves it.
+                              onClick={(e) => e.stopPropagation()}
                               className="block max-w-[220px] text-left transition hover:text-gray-900 hover:underline"
                               title={`${req.user_name || req.user_id}${
                                 req.user_email ? ` <${req.user_email}>` : ''
-                              }`}
+                              } — click to open in Users`}
                             >
                               <span className="block truncate font-sans text-[13px] font-medium text-gray-800">
                                 {req.user_name || req.user_id}
@@ -1443,13 +1451,13 @@ export function RequestsTab({
                                   {req.user_id.slice(0, 12)}…
                                 </span>
                               )}
-                            </button>
+                            </Link>
                           ) : req.credential_owner_id ? (
                             // Identified, never authenticated: the key names
                             // this account, which is not the same claim as the
                             // account having made the request. Shown plainly
-                            // rather than as a filter chip for that reason —
-                            // the row is not part of that user's history.
+                            // rather than linked as the requester for that
+                            // reason — the row is not part of that user's history.
                             <span
                               className="block max-w-[220px] truncate font-sans text-[13px] text-gray-500"
                               title={`${req.credential_owner_id} — ${CREDENTIAL_STATE_TITLE}`}
@@ -1607,11 +1615,7 @@ export function RequestsTab({
                           )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
-                          {req.cost_usd != null
-                            ? req.cost_usd < 0.01
-                              ? `$${req.cost_usd.toFixed(4)}`
-                              : `$${req.cost_usd.toFixed(2)}`
-                            : '—'}
+                          {money.requestCost(req)}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-right text-[12px] text-gray-400 pr-4">
                           <span title={new Date(req.timestamp).toLocaleString('en-US')}>

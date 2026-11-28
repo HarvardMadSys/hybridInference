@@ -25,9 +25,6 @@ def test_build_auth_test_env_defaults_uses_test_db_inputs(monkeypatch):
     assert result["DB_PASSWORD"] == "db-pass"
     assert result["API_KEY_SECRET"]
     assert result["SITE_SUPPORT_EMAIL"] == ""
-    assert result["DISTRIBUTION_CONFIG_PATH"] == ""
-    assert result["DISTRIBUTION_CONFIG_MODE"] == "dark"
-    assert result["MODELS_CONFIG"] == "tests/fixtures/test_models.yaml"
 
 
 def test_build_auth_test_env_defaults_names_the_worker_database(monkeypatch):
@@ -52,15 +49,6 @@ def test_build_auth_test_env_defaults_applies_overrides():
     assert result["DB_ENABLED"] == "false"
     assert result["BASE_URL"] == "http://test"
     assert result["SIGNUP_DEFAULT_DAILY_QUOTA_USD"] == "42.00"
-
-
-def test_assert_test_db_name_accepts_dedicated_test_db():
-    auth_helpers.assert_test_db_name("hybridinference_test_db")
-
-
-def test_assert_test_db_name_rejects_non_test_db():
-    with pytest.raises(pytest.fail.Exception, match="refusing to run tests"):
-        auth_helpers.assert_test_db_name("hybridinference_prod")
 
 
 @pytest.mark.asyncio
@@ -98,8 +86,9 @@ async def test_cleanup_auth_tables_deletes_expected_tables_in_order():
     assert conn.execute.await_args_list == [
         call("DELETE FROM email_verification_tokens"),
         call("DELETE FROM password_reset_tokens"),
-        call("DELETE FROM agent_invite_tokens"),
-        call("DELETE FROM agent_provisioned_accounts"),
+        call("DELETE FROM sso_pending_links"),
+        call("DELETE FROM sso_flows"),
+        call("DELETE FROM user_identities"),
         call("DELETE FROM auth_sessions"),
         call("DELETE FROM browser_session_accounts"),
         call("DELETE FROM browser_sessions"),

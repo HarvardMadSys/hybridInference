@@ -18,7 +18,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.observability import detached_tasks
 from serving.observability.rejection_log import extract_prompt_from_body, log_rejection
+from serving.user_tags import tag_concurrency_cap, within_tag_cap
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -85,6 +87,61 @@ def static_limits_provider(limits: dict[str, int]) -> LimitsProvider:
     return _provider
 
 
+async def get_user_concurrency_for_role(
+    role: str,
+    runtime_settings: Any | None,
+    *,
+    is_admin: bool = False,
+) -> int:
+    """Return the per-user concurrency cap for ``role``.
+
+    Reads the ``user_concurrency_<role>`` runtime setting if registered.
+    Falls back to ``_FALLBACK_LIMITS`` when runtime settings are unavailable or
+    the role has no registered setting. An unknown role degrades to the
+    ``free`` fallback.
+
+    Mirrors ``UserConcurrencyLimiter._limit_for``: when ``is_admin`` is true,
+    the admin cap is used regardless of ``role`` so callers report what the
+    limiter actually enforces.
+    """
+    from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
+
+    role_key = "admin" if is_admin else (role or "free").lower()
+    setting_key = f"user_concurrency_{role_key}"
+
+    if runtime_settings is not None and setting_key in RUNTIME_SETTINGS_REGISTRY:
+        return await runtime_settings.get_int(setting_key)
+
+    if role_key not in _FALLBACK_LIMITS:
+        logger.warning(
+            "No concurrency runtime setting for role %r — falling back to free-tier cap",
+            role,
+        )
+    return _FALLBACK_LIMITS.get(role_key, _FALLBACK_LIMITS["free"])
+
+
+async def effective_user_concurrency(
+    user: dict[str, Any],
+    runtime_settings: Any | None,
+) -> int:
+    """Return the cap ``UserConcurrencyLimiter`` enforces for this account.
+
+    An explicit per-account override wins over the role cap, and a cap one of
+    the account's user tags sets holds either (:func:`serving.user_tags.within_tag_cap`).
+    ``0`` means unlimited.
+    """
+    override = user.get("max_concurrent_requests")
+    if override is not None:
+        capacity = int(override)
+    else:
+        capacity = await get_user_concurrency_for_role(
+            user.get("role") or "free",
+            runtime_settings,
+            is_admin=bool(user.get("is_admin", False)),
+        )
+    return within_tag_cap(capacity, tag_concurrency_cap(user))
+
+
 @dataclass
 class _UserSlot:
     """Tiny counter for one user's in-flight requests.
@@ -129,16 +186,18 @@ class UserConcurrencyLimiter:
     def _limit_for(role: str, is_admin: bool, limits: dict[str, int]) -> int:
         if is_admin:
             return limits.get("admin", _FALLBACK_LIMITS["admin"])
-        if role in limits:
-            return limits[role]
+        role_key = (role or "free").lower()
+        if role_key in limits:
+            return limits[role_key]
         return limits.get("free", _FALLBACK_LIMITS["free"])
 
     @staticmethod
     def _role_label(role: str, is_admin: bool, limits: dict[str, int]) -> str:
         if is_admin:
             return "admin"
-        if role in limits:
-            return role
+        role_key = (role or "free").lower()
+        if role_key in limits:
+            return role_key
         return "free"
 
     async def try_acquire(
@@ -147,6 +206,7 @@ class UserConcurrencyLimiter:
         role: str,
         is_admin: bool,
         max_concurrent_requests: int | None = None,
+        tag_cap: int | None = None,
     ) -> tuple[bool, int, str]:
         """Non-blocking acquire.
 
@@ -155,12 +215,17 @@ class UserConcurrencyLimiter:
         *role_label* is the slot's sticky label.
 
         *max_concurrent_requests* overrides the role-based default when set.
+        *tag_cap*, a cap one of the user's tags sets, holds whichever applies:
+        it lowers a larger capacity and makes an unlimited one finite.
         """
         limits = await self._read_limits()
-        target_capacity = (
-            max_concurrent_requests
-            if max_concurrent_requests is not None
-            else self._limit_for(role, is_admin, limits)
+        target_capacity = within_tag_cap(
+            (
+                max_concurrent_requests
+                if max_concurrent_requests is not None
+                else self._limit_for(role, is_admin, limits)
+            ),
+            tag_cap,
         )
         target_label = self._role_label(role, is_admin, limits)
 
@@ -209,8 +274,10 @@ from starlette.requests import ClientDisconnect
 from serving import quota
 from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoadTracker
 from serving.pricing import effective_pricing
+from serving.shared_spend.ledger import AccountErased
 from serving.spend_ledger import Reservation, spend_check_of
 from serving.surfaces.context import InteractiveAdmission
+from serving.utils import context as req_ctx
 
 from .auth import _quota_exceeded, verify_api_key
 from .deps import (
@@ -224,13 +291,14 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
 
 
-def _admit_spend(
+async def _admit_spend(
     request: Request,
     user: dict[str, Any],
     *,
     model: str | None = None,
     router: Any = None,
     embedding_adapters: dict[str, Any] | None = None,
+    operation: str = "request",
 ) -> Reservation | None:
     """Reserve the request's estimated cost against the check its gate made.
 
@@ -243,13 +311,30 @@ def _admit_spend(
     up to what the caller's limits have left. ``None`` for a caller with no
     check (auth disabled, or a gate that a test replaced): nothing to reserve
     against.
+
+    In the shared accounting mode the reservation is made in the database
+    (:meth:`~serving.spend_ledger.SpendCheck.reserve`) and published in the
+    request context (``req_ctx.SPEND_RESERVATION``), where the costs the
+    request records find it; a database that cannot answer in time raises the
+    request path's 503 (:class:`~serving.storage.pools.DatabaseBusyError`).
+    In either mode whoever takes the reservation releases it when the request
+    ends, however it ends: what the request is charged is what its billing
+    point recorded by then.
     """
     check = spend_check_of(user)
     if check is None:
         return None
-    reservation, refusal = check.admit(
-        _reserved_cost(request, model, router=router, embedding_adapters=embedding_adapters)
-    )
+    try:
+        reservation, refusal = await check.reserve(
+            _reserved_cost(request, model, router=router, embedding_adapters=embedding_adapters),
+            operation=operation,
+        )
+    except AccountErased:
+        raise HTTPException(
+            status_code=401, detail="This account is no longer available."
+        ) from None
+    if reservation is not None and getattr(reservation, "charge", None) is not None:
+        req_ctx.update({req_ctx.SPEND_RESERVATION: reservation})
     if refusal is not None:
         raise _quota_exceeded(
             request,
@@ -269,6 +354,10 @@ def _reserved_cost(
 ) -> float:
     """What a request may cost, reserved against its caller's limits while it runs.
 
+    In the ledger currency, as the spend ledger counts: the prices are
+    :func:`~serving.pricing.effective_pricing`'s, and the flat minimum is
+    :func:`serving.quota.estimated_request_cost`.
+
     :func:`serving.quota.estimate_request_cost` of the prompt -- the body's
     size, a token for every four bytes, at most the model's context window --
     and of the output the request allows: its ``max_tokens`` (or
@@ -282,7 +371,7 @@ def _reserved_cost(
     try:
         body = getattr(request, "_body", None)
         if not isinstance(model, str) or not isinstance(body, bytes) or router is None:
-            return quota.ESTIMATED_REQUEST_COST_USD
+            return quota.estimated_request_cost()
         resolved = resolve_anthropic_alias(model)
         route = router.routes.get(resolved)
         if route is not None:
@@ -292,7 +381,7 @@ def _reserved_cost(
             configs = [embedding.config] if embedding is not None else []
         prices = [price for price in map(_prices, configs) if price is not None]
         if not prices:
-            return quota.ESTIMATED_REQUEST_COST_USD
+            return quota.estimated_request_cost()
         context_limit = max(_count(getattr(config, "context_length", 0)) for config in configs)
         output_limit = max(_count(getattr(config, "max_output_length", 0)) for config in configs)
         prompt_tokens = len(body) // 4
@@ -310,7 +399,7 @@ def _reserved_cost(
         )
     except Exception:
         logger.debug("user_concurrency: reservation estimate skipped", exc_info=True)
-        return quota.ESTIMATED_REQUEST_COST_USD
+        return quota.estimated_request_cost()
 
 
 def _prices(config: Any) -> tuple[float, float] | None:
@@ -368,7 +457,7 @@ def _count_tokens_slot_key(user_id: str) -> str:
     return f"{user_id}:count_tokens"
 
 
-def _intake_slot_key(user_id: str) -> str:
+def intake_slot_key(user_id: str) -> str:
     """Return the per-user budget key for bodies read before admission (see :func:`_exempt_slot_key`)."""
     return f"{user_id}:intake"
 
@@ -384,7 +473,7 @@ async def _take_intake_slot(
     concurrency 429 there and then, its body unread.
     """
     user_id = user["user_id"]
-    key = _intake_slot_key(user_id)
+    key = intake_slot_key(user_id)
     granted, limit, role_label = await limiter.try_acquire(
         key,
         user.get("role", "free") or "free",
@@ -397,7 +486,7 @@ async def _take_intake_slot(
         "per-user intake limit hit",
         extra={"user_id": user_id, "role": role_label, "limit": limit, "route": request.url.path},
     )
-    asyncio.create_task(  # noqa: RUF006 — fire-and-forget rejection log
+    detached_tasks.rejection_log(  # its row is written after the 4xx is sent
         log_rejection(
             request=request,
             status_code=429,
@@ -494,8 +583,9 @@ async def _slot_for_canonical(
     so a single user cannot open unbounded concurrent requests against an
     exempt model. An explicit per-user override is honored, but never above
     the cap ("64 at most"); without an override the cap itself applies. A
-    failing exemption check falls back to the normal budget: it must never
-    break the gate.
+    user tag's cap holds both budgets alike; the limiter applies it
+    (:meth:`UserConcurrencyLimiter.try_acquire`). A failing exemption check
+    falls back to the normal budget: it must never break the gate.
     """
     user_id = user["user_id"]
     max_concurrent = user.get("max_concurrent_requests")
@@ -519,16 +609,12 @@ async def _slot_for_canonical(
 
 
 def scope_concurrency_limits(user: dict[str, Any]) -> list[tuple[str, str, int]]:
-    """Return the shared project and organization slots with explicit caps."""
-    limits = []
-    for scope, scope_id in (
-        ("project", user.get("project_id")),
-        ("org", user.get("org_id")),
-    ):
-        capacity = user.get(f"{scope}_max_concurrent_requests")
-        if scope_id is not None and capacity is not None:
-            limits.append((scope, f"scope:{scope}:{scope_id}", int(capacity)))
-    return limits
+    """Return the shared project slot, when the project has an explicit cap."""
+    project_id = user.get("project_id")
+    capacity = user.get("project_max_concurrent_requests")
+    if project_id is None or capacity is None:
+        return []
+    return [("project", f"scope:project:{project_id}", int(capacity))]
 
 
 def _rejection_prompt(request: Request) -> list[dict[str, Any]] | str:
@@ -613,7 +699,7 @@ async def enforce_user_concurrency(
         # remains visible to the batch worker, including a later auto retarget;
         # so is the cost reservation.
         logger.warning("user_concurrency: limiter is None; passing request through unguarded")
-        reservation = _admit_spend(
+        reservation = await _admit_spend(
             request, user, model=model, router=router, embedding_adapters=embedding_adapters
         )
         try:
@@ -632,7 +718,7 @@ async def enforce_user_concurrency(
             user, model, canonical, concurrency_resolver
         )
         granted, limit, role_label = await limiter.try_acquire(
-            slot_key, role, is_admin, max_concurrent
+            slot_key, role, is_admin, max_concurrent, tag_cap=tag_concurrency_cap(user)
         )
     finally:
         if intake_key is not None:
@@ -647,7 +733,7 @@ async def enforce_user_concurrency(
                 "route": request.url.path,
             },
         )
-        asyncio.create_task(  # noqa: RUF006 — fire-and-forget rejection log
+        detached_tasks.rejection_log(  # its row is written after the 4xx is sent
             log_rejection(
                 request=request,
                 status_code=429,
@@ -676,7 +762,7 @@ async def enforce_user_concurrency(
         for scope, scoped_key, capacity in scope_concurrency_limits(user):
             granted, limit, _ = await limiter.try_acquire(scoped_key, role, is_admin, capacity)
             if not granted:
-                asyncio.create_task(  # noqa: RUF006 — fire-and-forget rejection log
+                detached_tasks.rejection_log(  # its row is written after the 4xx is sent
                     log_rejection(
                         request=request,
                         status_code=429,
@@ -704,7 +790,7 @@ async def enforce_user_concurrency(
                 request, router=router, embedding_adapters=embedding_adapters
             )
         # After the body is read: what is reserved is estimated from it.
-        reservation = _admit_spend(
+        reservation = await _admit_spend(
             request, user, model=model, router=router, embedding_adapters=embedding_adapters
         )
         with _track_interactive_request(canonical) as tracker:
@@ -733,17 +819,21 @@ async def enforce_count_tokens_concurrency(
     A budget of its own (:data:`COUNT_TOKENS_USER_CONCURRENCY_LIMIT` per user),
     separate from the inference slots, taken before the body is read: the
     budget does not depend on the model, so nothing needs parsing first. A
-    per-user override below the cap is honoured, as for exempt models.
+    per-user override below the cap is honoured, as for exempt models, and so
+    is a user tag's cap.
     """
     if limiter is None:
         yield
         return
     user_id = user["user_id"]
     override = user.get("max_concurrent_requests")
-    cap = (
-        COUNT_TOKENS_USER_CONCURRENCY_LIMIT
-        if override is None
-        else min(override, COUNT_TOKENS_USER_CONCURRENCY_LIMIT)
+    cap = within_tag_cap(
+        (
+            COUNT_TOKENS_USER_CONCURRENCY_LIMIT
+            if override is None
+            else min(override, COUNT_TOKENS_USER_CONCURRENCY_LIMIT)
+        ),
+        tag_concurrency_cap(user),
     )
     slot_key = _count_tokens_slot_key(user_id)
     granted, limit, role_label = await limiter.try_acquire(

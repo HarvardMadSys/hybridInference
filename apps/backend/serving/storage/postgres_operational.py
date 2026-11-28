@@ -11,16 +11,18 @@ import asyncio
 import json
 import secrets
 from datetime import UTC
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
 from serving import quota
+from serving.accounting import AccountingPolicy, get_accounting_policy, money_decimal
 from serving.audit import AuditTarget, audit_columns
 from serving.config.settings import ROLE_RANK, VALID_ROLES, get_settings
 from serving.exceptions import (
-    AgentInviteSubjectUnavailableError,
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
     HardDeleteStateChanged,
+    LoginNameTakenError,
     PreferencesTooLargeError,
     ProjectNotFoundError,
     SelfDeleteRefused,
@@ -43,13 +45,16 @@ from serving.storage.base import (
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
 from serving.storage.phone_auth import PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
+from serving.storage.sso import PostgresSsoMixin
+from serving.storage.two_factor import PostgresTwoFactorMixin
+from serving.storage.user_tags import PostgresUserTagsMixin, user_tags_join
+from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
-    from decimal import Decimal
 
     import asyncpg
 
@@ -107,25 +112,125 @@ COST_INCREMENTS_SQL = (
     """
 WITH batch AS (
     SELECT *
-    FROM unnest($1::text[], $2::text[], $3::bigint[], $4::numeric[], $5::integer[], $6::text[], $7::text[])
-        AS b(user_id, day, key_id, cost_usd, requests, org_id, project_id)
+    FROM unnest($1::text[], $2::text[], $3::bigint[], $4::numeric[], $5::integer[], $6::text[])
+        AS b(user_id, day, key_id, cost_usd, requests, project_id)
 ),"""
     + _COST_INCREMENT_WRITES
 )
 
-# The same, with each increment's erasure-fence digest ($8, NULL for none): an
+# The same, with each increment's erasure-fence digest ($7, NULL for none): an
 # increment whose account was hard-deleted is left out (see
 # ``PostgresOperationalStore.increment_user_costs``).
 COST_INCREMENTS_FENCED_SQL = (
     """
 WITH batch AS (
-    SELECT b.user_id, b.day, b.key_id, b.cost_usd, b.requests, b.org_id, b.project_id
-    FROM unnest($1::text[], $2::text[], $3::bigint[], $4::numeric[], $5::integer[], $6::text[], $7::text[], $8::text[])
-        AS b(user_id, day, key_id, cost_usd, requests, org_id, project_id, fence_key)
+    SELECT b.user_id, b.day, b.key_id, b.cost_usd, b.requests, b.project_id
+    FROM unnest($1::text[], $2::text[], $3::bigint[], $4::numeric[], $5::integer[], $6::text[], $7::text[])
+        AS b(user_id, day, key_id, cost_usd, requests, project_id, fence_key)
     WHERE NOT EXISTS (SELECT 1 FROM erasure_fence AS f WHERE f.account_digest = b.fence_key)
 ),"""
     + _COST_INCREMENT_WRITES
 )
+
+
+def _native_cost_increment_writes(rate: str, currency: str) -> str:
+    """:data:`_COST_INCREMENT_WRITES` in the native ledger, from ``batch.cost_amount``.
+
+    *rate* and *currency* name the parameters holding the fixed policy rate and
+    the ledger currency. The account's counter keeps both columns, the USD one
+    derived from the native running total (its trigger lets a rollup's pair
+    differ by rounding); the key's and the project's are written in the native
+    amount only and their triggers derive the USD equivalent from the running
+    total, so a rounded USD column never disagrees with the ledger. A row that
+    predates its native column continues from its USD value at the rate.
+    """
+    total = f"(COALESCE(c.cost_amount, c.cost_usd * {rate}::numeric) + EXCLUDED.cost_amount)"
+    return f"""
+account_rows AS (
+    INSERT INTO user_daily_cost AS c
+        (user_id, day, cost_usd, cost_amount, accounting_currency, requests, last_request_at)
+    SELECT user_id, day, SUM(cost_amount) / {rate}::numeric, SUM(cost_amount), {currency}::text,
+           SUM(requests), NOW()
+    FROM batch
+    GROUP BY user_id, day
+    ON CONFLICT (user_id, day) DO UPDATE SET
+        cost_amount = {total},
+        cost_usd = {total} / {rate}::numeric,
+        accounting_currency = EXCLUDED.accounting_currency,
+        requests = c.requests + EXCLUDED.requests,
+        last_request_at = NOW()
+),
+key_rows AS (
+    INSERT INTO api_key_daily_cost AS c
+        (key_id, day, user_id, cost_usd, cost_amount, accounting_currency, requests,
+         last_request_at)
+    SELECT key_id, day, MIN(user_id), NULL::numeric, SUM(cost_amount), {currency}::text,
+           SUM(requests),
+           NOW()
+    FROM batch
+    WHERE key_id IS NOT NULL
+    GROUP BY key_id, day
+    ON CONFLICT (key_id, day) DO UPDATE SET
+        cost_amount = {total},
+        accounting_currency = EXCLUDED.accounting_currency,
+        requests = c.requests + EXCLUDED.requests,
+        last_request_at = NOW()
+),
+scope_rows AS (
+    INSERT INTO spend_counters AS c
+        (scope_id, period, cost_usd, cost_amount, accounting_currency, requests, last_request_at)
+    SELECT scope_id, period, NULL::numeric, SUM(cost_amount), {currency}::text, SUM(requests),
+           NOW()
+    FROM batch
+    CROSS JOIN LATERAL (VALUES (project_id)) scopes(scope_id)
+    CROSS JOIN LATERAL (VALUES ('d:' || day), ('m:' || left(day, 7))) periods(period)
+    WHERE scope_id IS NOT NULL
+    GROUP BY scope_id, period
+    ON CONFLICT (scope_id, period) DO UPDATE SET
+        cost_amount = {total},
+        accounting_currency = EXCLUDED.accounting_currency,
+        requests = c.requests + EXCLUDED.requests,
+        last_request_at = NOW()
+)
+SELECT txid_current()
+"""
+
+
+# :data:`COST_INCREMENTS_SQL` and :data:`COST_INCREMENTS_FENCED_SQL` on a
+# non-USD ledger: ``$4`` holds each increment's native amount, and the rate and
+# currency follow the other parameters.
+NATIVE_COST_INCREMENTS_SQL = """
+WITH batch AS (
+    SELECT *
+    FROM unnest($1::text[], $2::text[], $3::bigint[], $4::numeric[], $5::integer[], $6::text[])
+        AS b(user_id, day, key_id, cost_amount, requests, project_id)
+),""" + _native_cost_increment_writes("$7", "$8")
+NATIVE_COST_INCREMENTS_FENCED_SQL = """
+WITH batch AS (
+    SELECT b.user_id, b.day, b.key_id, b.cost_amount, b.requests, b.project_id
+    FROM unnest($1::text[], $2::text[], $3::bigint[], $4::numeric[], $5::integer[], $6::text[], $7::text[])
+        AS b(user_id, day, key_id, cost_amount, requests, project_id, fence_key)
+    WHERE NOT EXISTS (SELECT 1 FROM erasure_fence AS f WHERE f.account_digest = b.fence_key)
+),""" + _native_cost_increment_writes("$8", "$9")
+
+
+def cost_increment_statements(policy: AccountingPolicy) -> tuple[str, str, tuple[Any, ...]]:
+    """The statements adding increments to the counters *policy*'s ledger keeps its record in.
+
+    ``(unfenced, fenced, trailing parameters)``. A USD ledger writes the
+    ``cost_usd`` counters exactly as it always has (their triggers keep the
+    native columns); a native ledger writes ``cost_amount`` and passes the
+    fixed rate and the currency after the other parameters. Each increment's
+    value is :meth:`~serving.storage.base.CostIncrement.ledger_amount`.
+    """
+    if policy.native:
+        return (
+            NATIVE_COST_INCREMENTS_SQL,
+            NATIVE_COST_INCREMENTS_FENCED_SQL,
+            (policy.usd_to_currency_rate, policy.currency),
+        )
+    return COST_INCREMENTS_SQL, COST_INCREMENTS_FENCED_SQL, ()
+
 
 # How long to keep asking how a cost transaction ended after its COMMIT's
 # answer was lost: the delays before each try.
@@ -202,11 +307,14 @@ _USER_COLUMNS = (
     "signup_reason",
     "admin_note",
     "suspension_message",
+    "is_service_account",
 )
 _USER_SELECT = ", ".join(
     f"{_USER_ROW_PREFERENCES} AS preferences" if column == "preferences" else column
     for column in _USER_COLUMNS
 )
+#: The tags of the ``users`` row a single-user lookup reads.
+_USER_TAGS_JOIN = user_tags_join("users.id")
 
 # A stored preferences document this large (its stored size, which reading
 # costs nothing) is one written before writes were bounded; a whole-document
@@ -275,23 +383,35 @@ def _decode_grant(row: Any) -> Row:
 _KEY_INSERT_COLUMNS = (
     "key_hash, key_prefix, user_id, user_name, quota_daily_cost_usd, "
     "quota_monthly_cost_usd, expires_at, notes, metadata, account_id, "
-    "api_key_encrypted, name, org_id, project_id, credential_scope"
+    "api_key_encrypted, name, project_id, org_id"
 )
-_KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14, $15"
+_KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14"
+
+#: The native ledger quota a new key is inserted with, after the columns above.
+_KEY_INSERT_NATIVE_COLUMNS = (
+    "quota_daily_cost_amount, quota_monthly_cost_amount, accounting_currency"
+)
+_KEY_INSERT_NATIVE_VALUES = "$15, $16, $17"
 
 #: A key's own limits (P2a), on top of its account's quota. NULL means no limit
-#: at the key. The credential scope rides with them: every auth lookup that
-#: reports what a key may reach must also say which scope it carries.
-_KEY_LIMIT_COLUMNS = (
-    "k.budget_daily_usd, k.budget_monthly_usd, k.allowed_models, k.credential_scope"
-)
+#: at the key.
+_KEY_LIMIT_COLUMNS = "k.budget_daily_usd, k.budget_monthly_usd, k.allowed_models"
 
 #: What the auth lookups add about the presented key itself: its limits, and
 #: how a refusal names it.
 _AUTH_KEY_COLUMNS = f"k.key_prefix, k.name AS key_name, {_KEY_LIMIT_COLUMNS}"
 
+#: The native ledger amounts of the key's budgets, read with their USD
+#: equivalents wherever a gate compares them. The account quota's are the
+#: scope's (:data:`_PROJECT_SCOPE_NATIVE_COLUMNS`).
+_KEY_NATIVE_COLUMNS = "k.budget_daily_amount, k.budget_monthly_amount, k.accounting_currency"
+
 #: The settings an account's owner may change on one of its keys.
 KEY_SETTINGS_COLUMNS = ("name", "budget_daily_usd", "budget_monthly_usd", "allowed_models")
+
+#: The native ledger amounts of the key budgets. A change may set them beside
+#: their USD equivalents; on a non-USD ledger they are reported with them.
+KEY_SETTINGS_NATIVE_COLUMNS = ("budget_daily_amount", "budget_monthly_amount")
 
 #: What key ``k`` spent on the current UTC day and month, from
 #: ``api_key_daily_cost``, read only for a key with a budget: at most a month of
@@ -302,7 +422,14 @@ _KEY_SPEND_JOIN = (
     "  SELECT COALESCE(SUM(c.cost_usd) FILTER ("
     "           WHERE c.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 0) "
     "           AS key_spent_today_usd, "
-    "         COALESCE(SUM(c.cost_usd), 0) AS key_spent_month_usd "
+    "         COALESCE(SUM(c.cost_usd), 0) AS key_spent_month_usd, "
+    # The native ledger amounts of the same rows; ``$2`` is the fixed policy
+    # rate, for a row written before its native column existed.
+    "         COALESCE(SUM(COALESCE(c.cost_amount, c.cost_usd * $2::numeric)) FILTER ("
+    "           WHERE c.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 0) "
+    "           AS key_spent_today_amount, "
+    "         COALESCE(SUM(COALESCE(c.cost_amount, c.cost_usd * $2::numeric)), 0) "
+    "           AS key_spent_month_amount "
     "  FROM api_key_daily_cost c "
     "  WHERE c.key_id = k.id "
     "    AND (k.budget_daily_usd IS NOT NULL OR k.budget_monthly_usd IS NOT NULL) "
@@ -310,40 +437,73 @@ _KEY_SPEND_JOIN = (
     ") ks ON TRUE "
 )
 
+#: The account's quota as the request path enforces it, for key ``k`` joined to
+#: its account's ``account_quotas`` row ``aq`` (:data:`_ACCOUNT_QUOTA_JOIN`).
+#: The row is the record; the key's own copy stands in for an account without
+#: one, and for a daily quota the row leaves unset.
+_ACCOUNT_DAILY_QUOTA = "COALESCE(aq.quota_daily_cost_usd, k.quota_daily_cost_usd)"
+_ACCOUNT_MONTHLY_QUOTA = (
+    "CASE WHEN aq.user_id IS NOT NULL THEN aq.quota_monthly_cost_usd "
+    "ELSE k.quota_monthly_cost_usd END"
+)
+_ACCOUNT_QUOTA_COLUMNS = (
+    f"{_ACCOUNT_DAILY_QUOTA} AS quota_daily_cost_usd, "
+    f"{_ACCOUNT_MONTHLY_QUOTA} AS quota_monthly_cost_usd"
+)
+_ACCOUNT_QUOTA_JOIN = "LEFT JOIN account_quotas aq ON aq.user_id = k.user_id "
+
+#: The tags of key ``k``'s account, with their limits (``ut.tag_policies``),
+#: which :func:`serving.user_tags.tighten_identity` folds into the row.
+_KEY_USER_TAGS_JOIN = user_tags_join("k.user_id")
+
 #: What the owner of key ``k`` spent this UTC month, from ``user_daily_cost``,
-#: read only when the account has a monthly quota: at most a month of counter
-#: rows through the counter's primary key. Same days ``get_user_cost_period``
-#: sums, so the gate and the console agree.
+#: read only when the account has a monthly quota, its own or one of its tags'
+#: (``ut``, :data:`_KEY_USER_TAGS_JOIN`, joined before it): at most a month of
+#: counter rows through the counter's primary key. Same days
+#: ``get_user_cost_period`` sums, so the gate and the console agree.
 _ACCOUNT_MONTH_SPEND_JOIN = (
     "LEFT JOIN LATERAL ("
-    "  SELECT COALESCE(SUM(m.cost_usd), 0) AS account_spent_month_usd "
+    "  SELECT COALESCE(SUM(m.cost_usd), 0) AS account_spent_month_usd, "
+    "         COALESCE(SUM(COALESCE(m.cost_amount, m.cost_usd * $2::numeric)), 0) "
+    "           AS account_spent_month_amount "
     "  FROM user_daily_cost m "
     "  WHERE m.user_id = k.user_id "
-    "    AND COALESCE(o.budget_monthly_usd, k.quota_monthly_cost_usd) IS NOT NULL "
+    f"    AND ({_ACCOUNT_MONTHLY_QUOTA} IS NOT NULL OR ut.tag_monthly_quota) "
     "    AND m.day >= to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')"
     ") am ON TRUE "
 )
 
 
-#: The key's project and organization: where the request is attributed, and the
-#: budgets above the key. The org ceiling falls back to the legacy key quota
-#: until every organization has one, so a half-migrated database keeps the
-#: limit it had.
+#: The key's project: where the request is attributed, and the budgets between
+#: the key and its account; and the account's own quota above them.
 _PROJECT_SCOPE_COLUMNS = (
-    "k.project_id, k.org_id, p.name AS project_name, o.name AS org_name, "
+    "k.project_id, p.name AS project_name, "
     "p.budget_daily_usd AS project_budget_daily_usd, "
     "p.budget_monthly_usd AS project_budget_monthly_usd, "
     "p.allowed_models AS project_allowed_models, "
-    "COALESCE(o.budget_daily_usd, k.quota_daily_cost_usd) AS quota_daily_cost_usd, "
-    "COALESCE(o.budget_monthly_usd, k.quota_monthly_cost_usd) AS quota_monthly_cost_usd, "
-    "o.status AS org_status, "
-    "p.max_concurrent_requests AS project_max_concurrent_requests, "
-    "o.max_concurrent_requests AS org_max_concurrent_requests"
+    f"{_ACCOUNT_QUOTA_COLUMNS}, "
+    "p.max_concurrent_requests AS project_max_concurrent_requests"
+)
+
+#: The native ledger amounts of the budgets above the key, chosen exactly as
+#: :data:`_PROJECT_SCOPE_COLUMNS` chooses their USD equivalents: the
+#: organization's ceiling when it has one, else the key's copy of the account
+#: quota. NULL where the chosen row predates its native column; the gate then
+#: reads the USD value at the fixed rate (``serving.quota.native_limit``).
+_ACCOUNT_QUOTA_NATIVE_COLUMNS = (
+    "CASE WHEN aq.quota_daily_cost_usd IS NOT NULL THEN aq.quota_daily_cost_amount "
+    "ELSE k.quota_daily_cost_amount END AS quota_daily_cost_amount, "
+    "CASE WHEN aq.user_id IS NOT NULL THEN aq.quota_monthly_cost_amount "
+    "ELSE k.quota_monthly_cost_amount END AS quota_monthly_cost_amount"
+)
+_PROJECT_SCOPE_NATIVE_COLUMNS = (
+    "p.budget_daily_amount AS project_budget_daily_amount, "
+    "p.budget_monthly_amount AS project_budget_monthly_amount, "
+    f"{_ACCOUNT_QUOTA_NATIVE_COLUMNS}"
 )
 
 _PROJECT_SCOPE_JOIN = (
-    "LEFT JOIN projects p ON p.id = k.project_id AND p.status = 'active' "
-    "LEFT JOIN organizations o ON o.id = COALESCE(p.org_id, k.org_id) "
+    f"LEFT JOIN projects p ON p.id = k.project_id AND p.status = 'active' {_ACCOUNT_QUOTA_JOIN}"
 )
 
 #: Daily and monthly spend for the key's project, read from ``spend_counters``
@@ -352,6 +512,13 @@ _PROJECT_SCOPE_JOIN = (
 _SCOPE_SPEND_COLUMNS = (
     "COALESCE(ps.cost_usd, 0) AS project_spent_today_usd, "
     "COALESCE(pm.cost_usd, 0) AS project_spent_month_usd"
+)
+
+#: The same project spend in the native ledger amount; ``$2`` is the fixed
+#: policy rate, for a counter written before its native column existed.
+_SCOPE_SPEND_NATIVE_COLUMNS = (
+    "COALESCE(ps.cost_amount, ps.cost_usd * $2::numeric, 0) AS project_spent_today_amount, "
+    "COALESCE(pm.cost_amount, pm.cost_usd * $2::numeric, 0) AS project_spent_month_amount"
 )
 
 _SCOPE_SPEND_JOIN = (
@@ -363,7 +530,7 @@ _SCOPE_SPEND_JOIN = (
     " AND pm.period = 'm:' || to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM') "
 )
 
-#: Postgres types the project and organization write paths cast their bound
+#: Postgres types the project write paths cast their bound
 #: values to. A bare ``SET status = $1`` leaves the parameter's type unknown
 #: to asyncpg's prepare step, so every assignment names it.
 _COLUMN_CASTS = {
@@ -372,6 +539,9 @@ _COLUMN_CASTS = {
     "status": "text",
     "budget_daily_usd": "numeric",
     "budget_monthly_usd": "numeric",
+    "budget_daily_amount": "numeric",
+    "budget_monthly_amount": "numeric",
+    "accounting_currency": "text",
     "max_concurrent_requests": "integer",
     "allowed_models": "text[]",
 }
@@ -429,6 +599,8 @@ async def _sync_account_quota(
     daily: Any,
     monthly: Any,
     except_id: int | None = None,
+    daily_amount: Any = None,
+    monthly_amount: Any = None,
 ) -> None:
     """Give every unrevoked key of *user_id* the account quota ``(daily, monthly)``.
 
@@ -436,36 +608,294 @@ async def _sync_account_quota(
     of its keys: the auth lookup reads them from the presented key's row, so
     every unrevoked key must carry the same values. A revoked key never
     authenticates again and is left as it was.
+
+    The native ledger amounts travel with them: ``daily_amount`` /
+    ``monthly_amount`` when the caller has them exactly, else the USD values
+    at the fixed policy rate, so every key also carries the same native quota.
     """
+    policy = get_accounting_policy()
+    if daily_amount is None and daily is not None:
+        daily_amount = policy.from_usd(daily)
+    if monthly_amount is None and monthly is not None:
+        monthly_amount = policy.from_usd(monthly)
     await conn.execute(
-        "UPDATE api_keys SET quota_daily_cost_usd = $2, quota_monthly_cost_usd = $3 "
+        "UPDATE api_keys SET quota_daily_cost_usd = $2, quota_monthly_cost_usd = $3, "
+        "quota_daily_cost_amount = $5, quota_monthly_cost_amount = $6 "
         "WHERE user_id = $1 AND status <> 'revoked' AND ($4::bigint IS NULL OR id <> $4) "
         "AND (quota_daily_cost_usd IS DISTINCT FROM $2::numeric "
-        "     OR quota_monthly_cost_usd IS DISTINCT FROM $3::numeric)",
+        "     OR quota_monthly_cost_usd IS DISTINCT FROM $3::numeric "
+        "     OR quota_daily_cost_amount IS DISTINCT FROM $5::numeric "
+        "     OR quota_monthly_cost_amount IS DISTINCT FROM $6::numeric)",
         user_id,
         daily,
         monthly,
         except_id,
+        daily_amount,
+        monthly_amount,
     )
 
 
-#: The key whose quota a key added to an account takes (``create_key`` with
-#: ``inherit_account_quota``). An unrevoked key when the account has one: each
-#: carries the account quota (:func:`_sync_account_quota`). Failing that, the
-#: most recently revoked key, which carried it when it was revoked: the quota is
-#: the account's, so revoking every key must not reset it, or a cut an admin
-#: made -- a lowered daily limit, a monthly cap -- would end with the next key
-#: the user creates. Revocation keeps no time of its own, so the most recently
-#: revoked key is taken to be the one last used or created: a key is used until
-#: it is revoked, and an account that holds one key at a time revokes each
-#: before it creates the next.
-ACCOUNT_QUOTA_SOURCE_SQL = (
-    "SELECT quota_daily_cost_usd, quota_monthly_cost_usd FROM api_keys WHERE user_id = $1 "
-    "ORDER BY status = 'revoked', "
-    "CASE WHEN status = 'revoked' THEN GREATEST(created_at, last_used_at) END DESC NULLS LAST, "
-    "created_at, id "
-    "LIMIT 1"
+#: The project and organization budgets: USD column, native column.
+_BUDGET_PAIRS = (
+    ("budget_daily_usd", "budget_daily_amount"),
+    ("budget_monthly_usd", "budget_monthly_amount"),
 )
+
+
+def _ledger_budget_changes(changes: dict[str, Any]) -> dict[str, Any]:
+    """The budget columns a project or organization write sets, in the ledger's columns.
+
+    A USD ledger writes the USD columns (their triggers keep the native ones).
+    A non-USD ledger writes the native columns only, the exact native amount
+    when given and else the USD value at the fixed rate, and tags the currency:
+    the table's trigger derives the USD equivalent, which a write of both would
+    have to match to the trigger's precision. Other columns pass unchanged.
+    """
+    policy = get_accounting_policy()
+    result = {
+        name: value
+        for name, value in changes.items()
+        if name not in {column for pair in _BUDGET_PAIRS for column in pair}
+    }
+    for usd, native in _BUDGET_PAIRS:
+        if usd not in changes and native not in changes:
+            continue
+        if not policy.native:
+            result[usd] = changes[usd] if usd in changes else changes[native]
+            continue
+        amount = changes.get(native)
+        if amount is None and changes.get(usd) is not None:
+            amount = policy.from_usd(changes[usd])
+        result[native] = amount
+        result["accounting_currency"] = policy.currency
+    return result
+
+
+#: The account's quota: what a key added to the account takes (``create_key``
+#: with ``inherit_account_quota``) and what a project budget may not exceed.
+#: ``account_quotas`` records it, written with every change
+#: (:func:`_set_account_quota`). Where the record has no answer its keys do --
+#: an unrevoked key's copy, else the most recently revoked key's: for an
+#: account the previous release created while this one rolled out, which has
+#: no record yet, and for a daily quota the record leaves unset. ``has_key``
+#: tells a daily quota of NULL that the keys carry (the store's default
+#: applies) from one nothing has set. No row when the account has neither.
+ACCOUNT_QUOTA_SOURCE_SQL = (
+    "SELECT COALESCE(q.quota_daily_cost_usd, k.quota_daily_cost_usd) AS quota_daily_cost_usd, "
+    "CASE WHEN q.user_id IS NOT NULL THEN q.quota_monthly_cost_usd "
+    "ELSE k.quota_monthly_cost_usd END AS quota_monthly_cost_usd, "
+    "CASE WHEN q.quota_daily_cost_usd IS NOT NULL THEN q.quota_daily_cost_amount "
+    "ELSE k.quota_daily_cost_amount END AS quota_daily_cost_amount, "
+    "CASE WHEN q.user_id IS NOT NULL THEN q.quota_monthly_cost_amount "
+    "ELSE k.quota_monthly_cost_amount END AS quota_monthly_cost_amount, "
+    "k.user_id IS NOT NULL AS has_key "
+    "FROM (SELECT $1::text AS user_id) a "
+    "LEFT JOIN account_quotas q ON q.user_id = a.user_id "
+    "LEFT JOIN LATERAL ("
+    "  SELECT user_id, quota_daily_cost_usd, quota_monthly_cost_usd, "
+    "  quota_daily_cost_amount, quota_monthly_cost_amount FROM api_keys "
+    "  WHERE user_id = a.user_id "
+    "  ORDER BY status = 'revoked', "
+    "  CASE WHEN status = 'revoked' THEN GREATEST(created_at, last_used_at) END "
+    "  DESC NULLS LAST, created_at, id "
+    "  LIMIT 1"
+    ") k ON TRUE "
+    "WHERE q.user_id IS NOT NULL OR k.user_id IS NOT NULL"
+)
+
+
+async def _set_account_quota(conn: Any, user_id: str, **changes: Any) -> None:
+    """Write the account authority and native quota atomically with its key copies."""
+    current = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
+    policy = get_accounting_policy()
+    values = []
+    for period in ("daily", "monthly"):
+        usd_column = f"quota_{period}_cost_usd"
+        native_column = f"quota_{period}_cost_amount"
+        if not policy.native:
+            values.append(changes.get(usd_column, current[usd_column] if current else None))
+        elif native_column in changes:
+            values.append(changes[native_column])
+        elif usd_column in changes:
+            value = changes[usd_column]
+            values.append(policy.from_usd(value) if value is not None else None)
+        else:
+            values.append(
+                quota.native_limit(current, native_column, usd_column) if current else None
+            )
+    suffix = "usd" if not policy.native else "amount"
+    daily, monthly = (f"quota_{period}_cost_{suffix}" for period in ("daily", "monthly"))
+    await conn.execute(
+        f"INSERT INTO account_quotas (user_id, {daily}, {monthly}) "
+        f"VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET "
+        f"{daily} = EXCLUDED.{daily}, {monthly} = EXCLUDED.{monthly}, updated_at = NOW()",
+        user_id,
+        *values,
+    )
+
+
+async def reconcile_key_quota_copies(conn: asyncpg.Connection) -> int:
+    """Give every unrevoked key the quota its account records; return how many changed.
+
+    A key the previous release creates while this one rolls out takes its
+    quota from the account's other keys, or its role's default, and not from
+    ``account_quotas``. Requests are checked against the record either way;
+    this brings the copies the consoles show back in line. Run at startup.
+    """
+    async with conn.transaction():
+        await _lock_all_account_keys(conn)
+        if get_accounting_policy().native:
+            tag = await conn.execute(
+                "UPDATE api_keys k SET "
+                "quota_daily_cost_amount = CASE WHEN q.quota_daily_cost_usd IS NOT NULL "
+                "THEN q.quota_daily_cost_amount ELSE k.quota_daily_cost_amount END, "
+                "quota_monthly_cost_amount = q.quota_monthly_cost_amount "
+                "FROM account_quotas q WHERE q.user_id = k.user_id AND k.status <> 'revoked' "
+                "AND (k.quota_daily_cost_amount IS DISTINCT FROM "
+                "CASE WHEN q.quota_daily_cost_usd IS NOT NULL THEN q.quota_daily_cost_amount "
+                "ELSE k.quota_daily_cost_amount END "
+                "OR k.quota_monthly_cost_amount IS DISTINCT FROM q.quota_monthly_cost_amount)"
+            )
+            return _parse_command_tag_count(tag)
+        tag = await conn.execute(
+            "UPDATE api_keys k SET "
+            "quota_daily_cost_usd = COALESCE(q.quota_daily_cost_usd, k.quota_daily_cost_usd), "
+            "quota_monthly_cost_usd = q.quota_monthly_cost_usd "
+            "FROM account_quotas q WHERE q.user_id = k.user_id AND k.status <> 'revoked' "
+            "AND (k.quota_daily_cost_usd IS DISTINCT FROM "
+            "COALESCE(q.quota_daily_cost_usd, k.quota_daily_cost_usd) "
+            "OR k.quota_monthly_cost_usd IS DISTINCT FROM q.quota_monthly_cost_usd)"
+        )
+    return _parse_command_tag_count(tag)
+
+
+#: The unique index on ``lower(users.login_name)``, created by the migrations.
+_LOGIN_NAME_INDEX = "idx_users_login_name"
+
+
+async def _insert_key(
+    conn: asyncpg.Connection,
+    *,
+    key_hash: str,
+    key_prefix: str,
+    user_id: str,
+    user_name: str | None,
+    quota_daily_cost_usd: Decimal | float,
+    quota_monthly_cost_usd: Decimal | float | None,
+    quota_daily_cost_amount: Decimal | float | None,
+    quota_monthly_cost_amount: Decimal | float | None,
+    expires_at: datetime | None,
+    notes: str | None,
+    api_key_encrypted: str | None,
+    metadata: str | dict[str, Any] | None,
+    account_id: str | None,
+    inherit_account_quota: bool,
+    name: str | None,
+    max_active_keys: int | None,
+    project_id: str | None,
+) -> Row:
+    """Insert a key inside the caller's transaction; the body of :meth:`create_key`.
+
+    Takes the account lock, so the caller holds it until its transaction ends.
+    """
+    # Default account_id to user_id so self-service AND admin-created keys
+    # are visible/manageable in the dashboard (list/info/lookup all key off
+    # account_id). Callers that omit account_id (e.g. admin key creation)
+    # would otherwise persist NULL and hide the key from the user. This
+    # stops the ongoing NULL-producing path at its single source (#630).
+    effective_account_id = account_id if account_id is not None else user_id
+    policy = get_accounting_policy()
+    if quota_daily_cost_amount is None:
+        quota_daily_cost_amount = policy.from_usd(quota_daily_cost_usd)
+    if quota_monthly_cost_amount is None and quota_monthly_cost_usd is not None:
+        quota_monthly_cost_amount = policy.from_usd(quota_monthly_cost_usd)
+
+    # asyncpg has no jsonb codec registered on this pool, so jsonb
+    # parameters must be JSON strings; admin routes pass dicts through.
+    if isinstance(metadata, dict):
+        metadata = json.dumps(metadata)
+
+    await _lock_account_keys(conn, user_id)
+    if max_active_keys is not None:
+        active = await conn.fetchval(
+            "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND status = 'active'",
+            user_id,
+        )
+        if active >= max_active_keys:
+            raise APIKeyLimitReachedError(max_active_keys)
+    daily, monthly = quota_daily_cost_usd, quota_monthly_cost_usd
+    daily_amount, monthly_amount = quota_daily_cost_amount, quota_monthly_cost_amount
+    if inherit_account_quota:
+        current = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
+        if current is not None:
+            # A daily quota nothing has set, on an account with no key
+            # to carry one, stays the default the caller gave.
+            if current["quota_daily_cost_usd"] is not None or current["has_key"]:
+                daily = current["quota_daily_cost_usd"]
+            monthly = current["quota_monthly_cost_usd"]
+            # The account's native quota travels with its USD
+            # equivalent; a row predating the native column has none.
+            daily_amount = quota.native_limit(
+                current, "quota_daily_cost_amount", "quota_daily_cost_usd"
+            )
+            monthly_amount = quota.native_limit(
+                current, "quota_monthly_cost_amount", "quota_monthly_cost_usd"
+            )
+    from serving.storage.project_backfill import (
+        default_project_id,
+        ensure_default_project,
+        legacy_org_id,
+    )
+
+    target_project = project_id or default_project_id(user_id)
+    project_query = "SELECT 1 FROM projects WHERE id = $1 AND user_id = $2 AND status = 'active'"
+    found = await conn.fetchval(project_query, target_project, user_id)
+    if found is None and project_id is None:
+        await ensure_default_project(conn, user_id=user_id)
+        found = await conn.fetchval(project_query, target_project, user_id)
+    if found is None:
+        raise ProjectNotFoundError("Project not found")
+    row = await conn.fetchrow(
+        f"INSERT INTO api_keys ({_KEY_INSERT_COLUMNS}, {_KEY_INSERT_NATIVE_COLUMNS}) "
+        f"VALUES ({_KEY_INSERT_VALUES}, {_KEY_INSERT_NATIVE_VALUES}) "
+        "RETURNING id, created_at",
+        key_hash,
+        key_prefix,
+        user_id,
+        user_name,
+        daily,
+        monthly,
+        expires_at,
+        notes,
+        metadata,
+        effective_account_id,
+        api_key_encrypted,
+        name,
+        target_project,
+        # Read by the previous release only; see ``legacy_org_id``.
+        legacy_org_id(user_id),
+        daily_amount,
+        monthly_amount,
+        policy.currency,
+    )
+    await _sync_account_quota(
+        conn,
+        user_id,
+        daily=daily,
+        monthly=monthly,
+        except_id=row["id"],
+        daily_amount=daily_amount,
+        monthly_amount=monthly_amount,
+    )
+    await _set_account_quota(
+        conn,
+        user_id,
+        quota_daily_cost_usd=daily,
+        quota_monthly_cost_usd=monthly,
+        quota_daily_cost_amount=daily_amount,
+        quota_monthly_cost_amount=monthly_amount,
+    )
+    return dict(row)
 
 
 def _coerce_user_row(row: Any) -> Row | None:
@@ -519,7 +949,13 @@ REQUEST_PATH_READS = (
 )
 
 
-class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
+class PostgresOperationalStore(
+    PostgresPhoneAuthMixin,
+    PostgresSsoMixin,
+    PostgresTwoFactorMixin,
+    PostgresUserTagsMixin,
+    OperationalStore,
+):
     """OperationalStore backed by an asyncpg connection pool."""
 
     def __init__(
@@ -554,6 +990,18 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
     def _request_connection(self) -> AbstractAsyncContextManager[Any]:
         """A connection for a request-path lookup: the request pool, a bounded wait."""
         return request_connection(self._request_pool)
+
+    def shared_spend_root(self) -> PostgresOperationalStore:
+        """The store the shared spend accounting is kept for: this one."""
+        return self
+
+    def shared_spend_backend(self) -> Any:
+        """The shared spend accounting's statements on this store's pools (:mod:`serving.shared_spend`)."""
+        from serving.shared_spend.store import SharedSpendStore
+
+        return SharedSpendStore(
+            self._pool, request_pool=self._request_pool, fence_secret=self._fence_secret
+        )
 
     def on_connection(self, connection: Any) -> PostgresOperationalStore:
         """This store on one connection: every call runs on *connection*, in its transaction.
@@ -605,13 +1053,19 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
     # -- users ---------------------------------------------------------------
 
     async def get_user_by_id(self, user_id: str) -> Row | None:
-        """Fetch a single user row by primary key."""
+        """Fetch a single user row by primary key.
+
+        With the account's tags (``user_tags``) and the concurrency cap and
+        model allowlist they set (:func:`serving.user_tags.tighten_identity`),
+        which the console and grant contexts built from this row carry.
+        """
         async with self._request_connection() as conn:
             row = await conn.fetchrow(
-                f"SELECT {_USER_SELECT} FROM users WHERE id = $1",
+                f"SELECT {_USER_SELECT}, ut.tag_policies FROM users "
+                f"{_USER_TAGS_JOIN} WHERE id = $1",
                 user_id,
             )
-        return _coerce_user_row(row)
+        return tighten_identity(_coerce_user_row(row))
 
     async def get_user_by_email(self, email: str) -> Row | None:
         """Fetch a single user row by lowercased email."""
@@ -644,15 +1098,16 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         status: str = "active",
         signup_reason: str | None = None,
         login_name: str | None = None,
+        is_service_account: bool = False,
     ) -> None:
-        """Insert a new user row and its personal organization."""
-        from serving.storage.project_backfill import ensure_personal_org
+        """Insert a new user row and its Default project."""
+        from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 "INSERT INTO users (id, email, password_hash, user_name, "
-                "email_verified, status, signup_reason, login_name) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                "email_verified, status, signup_reason, login_name, is_service_account) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 user_id,
                 email.lower() if email is not None else None,
                 password_hash,
@@ -661,8 +1116,9 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 status,
                 signup_reason,
                 login_name.lower() if login_name is not None else None,
+                is_service_account,
             )
-            await ensure_personal_org(conn, user_id=user_id, user_name=user_name)
+            await ensure_default_project(conn, user_id=user_id)
 
     async def get_or_create_setup_code(
         self,
@@ -735,7 +1191,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         a fresh snapshot, so a claim that waited on the lock sees the winner's
         committed user and marker and backs out.
         """
-        from serving.storage.project_backfill import ensure_personal_org
+        from serving.storage.project_backfill import ensure_default_project
 
         audit = audit_columns(
             admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
@@ -762,7 +1218,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 marker_value,
                 login_name.lower(),
             )
-            await ensure_personal_org(conn, user_id=user_id, user_name=user_name)
+            await ensure_default_project(conn, user_id=user_id)
             # The code has done its job; it must not outlive the setup it guards.
             await conn.execute("DELETE FROM site_settings WHERE key = $1", code_key)
             await insert_audit_row(
@@ -773,6 +1229,77 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 success=True,
             )
         return True
+
+    async def create_service_account(
+        self,
+        *,
+        user_id: str,
+        login_name: str,
+        password_hash: str,
+        user_name: str,
+        role: str,
+        key_hash: str,
+        key_prefix: str,
+        quota_daily_cost_usd: Decimal | float = 1000.0,
+        quota_monthly_cost_usd: Decimal | float | None = None,
+        quota_daily_cost_amount: Decimal | float | None = None,
+        quota_monthly_cost_amount: Decimal | float | None = None,
+        expires_at: datetime | None = None,
+        notes: str | None = None,
+    ) -> Row:
+        """Create a service account with its role, Default project and first key, atomically.
+
+        One transaction: a failure part way leaves nothing behind, so a retry
+        with the same login name is not refused by a keyless half-account.
+        The unique index on ``lower(login_name)`` decides between two
+        concurrent creates of one name.
+
+        Raises:
+            LoginNameTakenError: Another account holds *login_name*.
+        """
+        import asyncpg
+
+        from serving.storage.project_backfill import ensure_default_project
+
+        if role not in VALID_ROLES:
+            raise ValueError(f"Invalid role: {role}")
+        try:
+            async with self._pool.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    "INSERT INTO users (id, email, password_hash, user_name, role, status, "
+                    "login_name, is_service_account) "
+                    "VALUES ($1, NULL, $2, $3, $4, 'active', $5, TRUE)",
+                    user_id,
+                    password_hash,
+                    user_name,
+                    role,
+                    login_name.lower(),
+                )
+                await ensure_default_project(conn, user_id=user_id)
+                return await _insert_key(
+                    conn,
+                    key_hash=key_hash,
+                    key_prefix=key_prefix,
+                    user_id=user_id,
+                    user_name=user_name,
+                    quota_daily_cost_usd=quota_daily_cost_usd,
+                    quota_monthly_cost_usd=quota_monthly_cost_usd,
+                    quota_daily_cost_amount=quota_daily_cost_amount,
+                    quota_monthly_cost_amount=quota_monthly_cost_amount,
+                    expires_at=expires_at,
+                    notes=notes,
+                    api_key_encrypted=None,
+                    metadata=None,
+                    account_id=None,
+                    inherit_account_quota=False,
+                    name=None,
+                    max_active_keys=None,
+                    project_id=None,
+                )
+        except asyncpg.UniqueViolationError as exc:
+            if exc.constraint_name == _LOGIN_NAME_INDEX:
+                raise LoginNameTakenError(login_name.lower()) from exc
+            raise
 
     async def update_user_fields(self, user_id: str, **fields: Any) -> None:
         """Update one or more columns on the users table for *user_id*."""
@@ -1031,15 +1558,18 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             ):
                 raise HardDeleteStateChanged(f"Account {user_id} was not claimed for hard-delete.")
 
-            from serving.storage.project_backfill import personal_org_id
+            from serving.storage.project_backfill import legacy_org_id
 
-            org_id = personal_org_id(user_id)
             await conn.execute(
-                "DELETE FROM spend_counters WHERE scope_id = $1 "
-                "OR scope_id IN (SELECT id FROM projects WHERE org_id = $1)",
-                org_id,
+                "DELETE FROM spend_counters "
+                "WHERE scope_id IN (SELECT id FROM projects WHERE user_id = $1)",
+                user_id,
             )
-            await conn.execute("DELETE FROM organizations WHERE id = $1", org_id)
+            await conn.execute("DELETE FROM projects WHERE user_id = $1", user_id)
+            await conn.execute("DELETE FROM account_quotas WHERE user_id = $1", user_id)
+            # The placeholder organization (``legacy_org_id``), which an older
+            # release may have named after the account, goes with it too.
+            await conn.execute("DELETE FROM organizations WHERE id = $1", legacy_org_id(user_id))
 
             keys_status = await conn.execute(
                 "DELETE FROM api_keys WHERE account_id = $1 OR user_id = $1",
@@ -1065,6 +1595,11 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             key_cost_status = await conn.execute(
                 "DELETE FROM api_key_daily_cost WHERE user_id = $1", user_id
             )
+            # Shared spend reservations name the account; admission checks the
+            # erasure fence under its lock, so none is written after this.
+            reservations_status = await conn.execute(
+                "DELETE FROM spend_reservations WHERE user_id = $1", user_id
+            )
             audit_status = await conn.execute(
                 "DELETE FROM admin_audit_log WHERE target_user_id = $1", user_id
             )
@@ -1078,6 +1613,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "password_reset_tokens": _row_count(reset_status),
                 "user_daily_cost": _row_count(cost_status),
                 "api_key_daily_cost": _row_count(key_cost_status),
+                "spend_reservations": _row_count(reservations_status),
                 "admin_audit_log": _row_count(audit_status),
                 "users": _row_count(user_status),
             }
@@ -1147,6 +1683,9 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         active_within_hours: int | None = None,
         anomaly: bool | None = None,
         include_usage_totals: bool = True,
+        tag: str | None = None,
+        role: str | None = None,
+        service_account: bool | None = None,
     ) -> tuple[int, list[Row], Row]:
         """Return ``(total_count, user_rows, status_counts_row)``.
 
@@ -1174,6 +1713,11 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
           the last 30 days. Uses the ``provider`` column on api_logs.
         - ``active_within_hours``: ``users.last_login_at`` must be within the
           window.
+        - ``tag``: keep only users the tag applies to (a manual or automatic
+          member; not a dismissed one).
+        - ``role``: keep only accounts in that tier (``users.role``).
+        - ``service_account``: keep only service accounts (``True``) or only
+          the other accounts (``False``), by ``users.is_service_account``.
         - ``anomaly``: when ``True``, keep only *active* users whose today's
           spend is anomalously high vs. their prior 7-day average (today >=
           $1, history >= 3 days, today >= 5x avg). Uses ``user_daily_cost``
@@ -1183,7 +1727,10 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         ``status_counts`` is intentionally computed from the unfiltered users
         table (no filters applied) — it serves as a global navigation aid
         showing how many users exist per status across the whole dataset,
-        independent of the table view's filters.
+        independent of the table view's filters. ``status_counts["roles"]``
+        is the same kind of aid for tiers (``free``, ``pro``, ``internal``,
+        ``admin``), and ``status_counts["service_accounts"]`` for service
+        accounts.
         """
         # ──────────────────────────────────────────────────────────────────
         # Shared SQL fragments used by both the count query and the row
@@ -1193,7 +1740,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         from decimal import Decimal as _Decimal
 
         anomaly_multiplier = _Decimal("5.0")
-        anomaly_min_today = _Decimal("1.00")
+        policy = get_accounting_policy()
+        anomaly_min_today = policy.from_usd("1.00")
         anomaly_min_history_days = 3
         today_str = datetime.now(UTC).date().isoformat()
         prior_7d_start = (datetime.now(UTC).date() - timedelta(days=7)).isoformat()
@@ -1205,6 +1753,12 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         if status:
             where_clauses.append(f"u.status = ${len(filter_params) + 1}")
             filter_params.append(status)
+        if role:
+            where_clauses.append(f"u.role = ${len(filter_params) + 1}")
+            filter_params.append(role)
+        if service_account is not None:
+            where_clauses.append(f"u.is_service_account = ${len(filter_params) + 1}")
+            filter_params.append(service_account)
         if search:
             # Search matches email, login name, phone and display name as
             # substrings, plus a user.id prefix and an active key_prefix
@@ -1249,6 +1803,12 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 f"  AND l.timestamp >= NOW() - INTERVAL '30 days')"
             )
             filter_params.append(provider)
+        if tag:
+            where_clauses.append(
+                f"EXISTS (SELECT 1 FROM user_tag_members tm WHERE tm.user_id = u.id "
+                f"  AND tm.tag = ${len(filter_params) + 1} AND tm.source IN ('manual', 'auto'))"
+            )
+            filter_params.append(tag)
 
         # Whether we need today/month aggregates for filtering or sorting.
         needs_today_filter = (
@@ -1272,20 +1832,20 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         # filters apply before LIMIT/OFFSET.
         if min_cost_today is not None:
             where_clauses.append(
-                f"COALESCE((SELECT SUM(cost_usd) FROM api_logs l "
+                f"COALESCE((SELECT SUM(COALESCE(cost_amount, cost_usd)) FROM api_logs l "
                 f"  WHERE l.user_id = u.id "
                 f"    AND l.timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')), 0) "
                 f">= ${len(filter_params) + 1}"
             )
-            filter_params.append(min_cost_today)
+            filter_params.append(policy.from_usd(min_cost_today))
         if min_cost_month is not None:
             where_clauses.append(
-                f"COALESCE((SELECT SUM(cost_usd) FROM api_logs l "
+                f"COALESCE((SELECT SUM(COALESCE(cost_amount, cost_usd)) FROM api_logs l "
                 f"  WHERE l.user_id = u.id "
                 f"    AND l.timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')), 0) "
                 f">= ${len(filter_params) + 1}"
             )
-            filter_params.append(min_cost_month)
+            filter_params.append(policy.from_usd(min_cost_month))
         if quota_state in ("near", "over"):
             # threshold: 0.80 for near, 1.00 for over.
             threshold = "0.80" if quota_state == "near" else "1.00"
@@ -1294,13 +1854,13 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 f"  SELECT 1 FROM api_keys kq "
                 f"  WHERE kq.account_id = u.id "
                 f"    AND kq.status = 'active' "
-                f"    AND kq.quota_daily_cost_usd IS NOT NULL "
-                f"    AND kq.quota_daily_cost_usd > 0 "
-                f"    AND COALESCE((SELECT SUM(cost_usd) FROM api_logs l "
+                f"    AND COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) IS NOT NULL "
+                f"    AND COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) > 0 "
+                f"    AND COALESCE((SELECT SUM(COALESCE(cost_amount, cost_usd)) FROM api_logs l "
                 f"                  WHERE l.user_id = u.id "
                 f"                    AND l.timestamp >= (date_trunc('day', "
                 f"                        NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
-                f"                 ), 0) >= {threshold} * kq.quota_daily_cost_usd"
+                f"                 ), 0) >= {threshold} * COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd)"
                 f")"
             )
         if anomaly:
@@ -1317,11 +1877,11 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             where_clauses.append(
                 f"u.status = 'active' AND EXISTS ("
                 f"  WITH t AS ("
-                f"    SELECT COALESCE(SUM(cost_usd), 0) AS today_cost "
+                f"    SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS today_cost "
                 f"    FROM user_daily_cost "
                 f"    WHERE user_id = u.id AND day = ${today_idx} "
                 f"  ), p AS ("
-                f"    SELECT COALESCE(SUM(cost_usd), 0) AS total_prior, "
+                f"    SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS total_prior, "
                 f"           COUNT(DISTINCT day) AS days_history "
                 f"    FROM user_daily_cost "
                 f"    WHERE user_id = u.id "
@@ -1350,9 +1910,9 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         # Sort clause map (uses fu.* aliases defined in the CTE below).
         _sort_clauses = {
             "created": "fu.created_at DESC, fu.id",
-            "cost_today": "COALESCE(ut.cost, 0) DESC, fu.created_at DESC, fu.id",
-            "cost_month": "COALESCE(um.cost, 0) DESC, fu.created_at DESC, fu.id",
-            "cost_alltime": "COALESCE(ua.cost, 0) DESC, fu.created_at DESC, fu.id",
+            "cost_today": "COALESCE(ut.cost_amount, 0) DESC, fu.created_at DESC, fu.id",
+            "cost_month": "COALESCE(um.cost_amount, 0) DESC, fu.created_at DESC, fu.id",
+            "cost_alltime": "COALESCE(ua.cost_amount, 0) DESC, fu.created_at DESC, fu.id",
             "last_login": "fu.last_login_at DESC NULLS LAST, fu.created_at DESC, fu.id",
             "requests": "COALESCE(ux.request_count, 0) DESC, fu.created_at DESC, fu.id",
             "tokens": "COALESCE(ux.total_tokens, 0) DESC, fu.created_at DESC, fu.id",
@@ -1372,11 +1932,27 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             )
             total = count_row["total"] if count_row else 0
 
-            # Status counts (unfiltered — global navigation aid).
+            # Status and tier counts, unfiltered, in one pass. The list filters
+            # do not apply: both are navigation counts for the whole table.
+            # Each row is one (status, role) pair, so both totals sum. Rows from
+            # unit doubles may carry only status; a missing key is skipped.
             count_rows = await conn.fetch(
-                "SELECT status, COUNT(*) as cnt FROM users GROUP BY status"
+                "SELECT status, role, is_service_account, COUNT(*) AS cnt "
+                "FROM users GROUP BY status, role, is_service_account"
             )
-            sc = {r["status"]: r["cnt"] for r in count_rows}
+            sc: dict[str, int] = {}
+            by_role: dict[str, int] = {}
+            service_accounts = 0
+            for row in count_rows:
+                count = row["cnt"]
+                status_name = row.get("status")
+                if status_name:
+                    sc[status_name] = sc.get(status_name, 0) + count
+                tier = row.get("role")
+                if tier:
+                    by_role[tier] = by_role.get(tier, 0) + count
+                if row.get("is_service_account"):
+                    service_accounts += count
             status_counts: Row = {
                 "all": sum(sc.values()),
                 "pending_approval": sc.get("pending_approval", 0),
@@ -1384,6 +1960,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "suspended": sc.get("suspended", 0),
                 "rejected": sc.get("rejected", 0),
                 "deleted": sc.get("deleted", 0),
+                "roles": {tier: by_role.get(tier, 0) for tier in VALID_ROLES},
+                "service_accounts": service_accounts,
             }
 
             # Main query — always uses CTE form (filtered_users) so we can
@@ -1393,7 +1971,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 f"filtered_users AS ("
                 f"  SELECT {identity}, u.role, u.status, "
                 f"  u.email_verified, u.approval_note, u.reviewed_at, u.reviewed_by, "
-                f"  u.signup_reason, u.admin_note, "
+                f"  u.signup_reason, u.admin_note, u.is_service_account, "
                 f"  u.created_at, u.last_login_at, "
                 f"  k.key_prefix, k.status AS key_status "
                 f"  FROM users u "
@@ -1413,7 +1991,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             if needs_today:
                 cte_parts.append(
                     "usage_today AS ("
-                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost"
+                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
+                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount"
                     "  FROM api_logs"
                     "  WHERE user_id IN (SELECT id FROM filtered_users)"
                     "    AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
@@ -1422,11 +2001,13 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 )
                 join_parts.append("LEFT JOIN usage_today ut ON ut.user_id = fu.id")
                 select_extras.append("COALESCE(ut.cost, 0) AS usage_today")
+                select_extras.append("COALESCE(ut.cost_amount, 0) AS usage_today_amount")
 
             if needs_month:
                 cte_parts.append(
                     "usage_month AS ("
-                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost"
+                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
+                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount"
                     "  FROM api_logs"
                     "  WHERE user_id IN (SELECT id FROM filtered_users)"
                     "    AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
@@ -1435,11 +2016,13 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 )
                 join_parts.append("LEFT JOIN usage_month um ON um.user_id = fu.id")
                 select_extras.append("COALESCE(um.cost, 0) AS usage_month")
+                select_extras.append("COALESCE(um.cost_amount, 0) AS usage_month_amount")
 
             if needs_alltime:
                 cte_parts.append(
                     "usage_alltime AS ("
-                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost"
+                    "  SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
+                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount"
                     "  FROM api_logs"
                     "  WHERE user_id IN (SELECT id FROM filtered_users)"
                     "  GROUP BY user_id"
@@ -1447,6 +2030,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 )
                 join_parts.append("LEFT JOIN usage_alltime ua ON ua.user_id = fu.id")
                 select_extras.append("COALESCE(ua.cost, 0) AS usage_alltime")
+                select_extras.append("COALESCE(ua.cost_amount, 0) AS usage_alltime_amount")
 
             if needs_usage_sort:
                 usage_totals = user_usage_rollup.metrics_sql("IN (SELECT id FROM filtered_users)")
@@ -1479,7 +2063,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
 
             if user_ids and not needs_today:
                 today_rows = await conn.fetch(
-                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost "
+                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
+                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount "
                     "FROM api_logs "
                     "WHERE user_id = ANY($1::text[]) "
                     "  AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
@@ -1487,12 +2072,15 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                     user_ids,
                 )
                 today_map = {r["user_id"]: r["cost"] for r in today_rows}
+                today_amount_map = {r["user_id"]: r.get("cost_amount") for r in today_rows}
             else:
                 today_map = {}
+                today_amount_map = {}
 
             if user_ids and not needs_month:
                 month_rows = await conn.fetch(
-                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost "
+                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
+                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount "
                     "FROM api_logs "
                     "WHERE user_id = ANY($1::text[]) "
                     "  AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
@@ -1500,20 +2088,25 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                     user_ids,
                 )
                 month_map = {r["user_id"]: r["cost"] for r in month_rows}
+                month_amount_map = {r["user_id"]: r.get("cost_amount") for r in month_rows}
             else:
                 month_map = {}
+                month_amount_map = {}
 
             if user_ids and not needs_alltime:
                 alltime_rows = await conn.fetch(
-                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost "
+                    "SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost, "
+                    "COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount "
                     "FROM user_daily_cost "
                     "WHERE user_id = ANY($1::text[]) "
                     "GROUP BY user_id",
                     user_ids,
                 )
                 alltime_map = {r["user_id"]: r["cost"] for r in alltime_rows}
+                alltime_amount_map = {r["user_id"]: r.get("cost_amount") for r in alltime_rows}
             else:
                 alltime_map = {}
+                alltime_amount_map = {}
 
             # Callers that load lifetime statistics separately skip them here.
             # Sorting by either metric already returned both above.
@@ -1528,8 +2121,17 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         for row in rows:
             r = dict(row)
             r["usage_today"] = r.get("usage_today") or today_map.get(r["id"], 0)
+            r["usage_today_amount"] = r.get("usage_today_amount") or today_amount_map.get(
+                r["id"], 0
+            )
             r["usage_month"] = r.get("usage_month") or month_map.get(r["id"], 0)
+            r["usage_month_amount"] = r.get("usage_month_amount") or month_amount_map.get(
+                r["id"], 0
+            )
             r["usage_alltime"] = r.get("usage_alltime") or alltime_map.get(r["id"], 0)
+            r["usage_alltime_amount"] = r.get("usage_alltime_amount") or alltime_amount_map.get(
+                r["id"], 0
+            )
             for field, metric in (
                 ("usage_alltime_requests", "requests"),
                 ("usage_alltime_tokens", "tokens"),
@@ -1557,6 +2159,28 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 user_id,
             )
 
+    async def approve_users(
+        self,
+        user_ids: list[str],
+        *,
+        admin_id: str,
+        note: str | None = None,
+    ) -> list[Row]:
+        """Approve the listed users still pending, in one guarded UPDATE."""
+        if not user_ids:
+            return []
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "UPDATE users SET status = 'active', approval_note = $1, "
+                "reviewed_at = NOW(), reviewed_by = $2 "
+                "WHERE id = ANY($3::text[]) AND status = 'pending_approval' "
+                "RETURNING id, email, phone, login_name",
+                note,
+                admin_id,
+                list(user_ids),
+            )
+        return [dict(r) for r in rows]
+
     async def reject_user(
         self,
         user_id: str,
@@ -1574,32 +2198,6 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 user_id,
             )
 
-    async def get_user_counts_by_status(self) -> dict[str, int]:
-        """Return ``{status_value: count}`` for all statuses."""
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch("SELECT status, COUNT(*) as cnt FROM users GROUP BY status")
-        return {r["status"]: r["cnt"] for r in rows}
-
-    async def get_active_user_counts(self) -> dict[str, int]:
-        """Return ``{"total": N, "dau": N, "mau": N}``."""
-        async with self._pool.acquire() as conn:
-            total_row = await conn.fetchrow(
-                "SELECT COUNT(*) as count FROM users WHERE status = 'active'"
-            )
-            dau_row = await conn.fetchrow(
-                "SELECT COUNT(DISTINCT id) as count FROM users "
-                "WHERE status = 'active' AND last_login_at >= NOW() - INTERVAL '24 hours'"
-            )
-            mau_row = await conn.fetchrow(
-                "SELECT COUNT(DISTINCT id) as count FROM users "
-                "WHERE status = 'active' AND last_login_at >= NOW() - INTERVAL '30 days'"
-            )
-        return {
-            "total": total_row["count"] if total_row else 0,
-            "dau": dau_row["count"] if dau_row else 0,
-            "mau": mau_row["count"] if mau_row else 0,
-        }
-
     # -- api keys ------------------------------------------------------------
 
     async def get_auth_context_by_key_hash(self, key_hash: str) -> Row | None:
@@ -1611,11 +2209,14 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 "SELECT k.id, k.user_id, k.user_name, "
-                f"{_PROJECT_SCOPE_COLUMNS}, {_AUTH_KEY_COLUMNS}, "
-                f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests "
+                f"{_PROJECT_SCOPE_COLUMNS}, {_PROJECT_SCOPE_NATIVE_COLUMNS}, {_AUTH_KEY_COLUMNS}, "
+                f"{_KEY_NATIVE_COLUMNS}, "
+                f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, "
+                "ut.tag_policies "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
                 f"{_PROJECT_SCOPE_JOIN}"
+                f"{_KEY_USER_TAGS_JOIN}"
                 "WHERE k.key_hash = $1 "
                 "  AND k.status = 'active' "
                 "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
@@ -1623,7 +2224,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
                 key_hash,
             )
-        return _coerce_user_row(row)
+        return tighten_identity(_coerce_user_row(row))
 
     async def get_auth_context_with_spend(self, key_hash: str) -> Row | None:
         """Auth context and today's spend in one round-trip (issue #185).
@@ -1649,8 +2250,13 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 f"{_PROJECT_SCOPE_COLUMNS}, am.account_spent_month_usd, "
                 f"{_AUTH_KEY_COLUMNS}, ks.key_spent_today_usd, ks.key_spent_month_usd, "
                 f"{_SCOPE_SPEND_COLUMNS}, "
+                f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
+                f"{_KEY_NATIVE_COLUMNS}, am.account_spent_month_amount, "
+                "ks.key_spent_today_amount, ks.key_spent_month_amount, "
                 f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, "
-                "COALESCE(s.cost_usd, 0) AS cost_usd "
+                "COALESCE(s.cost_usd, 0) AS cost_usd, "
+                "COALESCE(s.cost_amount, s.cost_usd * $2::numeric, 0) AS cost_amount, "
+                "ut.tag_policies "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
                 "LEFT JOIN user_daily_cost s "
@@ -1658,6 +2264,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 " AND s.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') "
                 f"{_PROJECT_SCOPE_JOIN}"
                 f"{_KEY_SPEND_JOIN}"
+                f"{_KEY_USER_TAGS_JOIN}"
                 f"{_ACCOUNT_MONTH_SPEND_JOIN}"
                 f"{_SCOPE_SPEND_JOIN}"
                 "WHERE k.key_hash = $1 "
@@ -1666,8 +2273,9 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "  AND u.id IS NOT NULL AND u.status = 'active' "
                 "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
                 key_hash,
+                get_accounting_policy().usd_to_currency_rate,
             )
-        return _coerce_user_row(row)
+        return tighten_identity(_coerce_user_row(row))
 
     async def get_auth_context_lightweight(self, key_hash: str) -> Row | None:
         """Lightweight identity lookup (no quota check, no last_used write).
@@ -1678,11 +2286,12 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 f"SELECT k.user_id, {identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
-                "u.max_concurrent_requests, k.allowed_models, k.credential_scope, "
-                "p.allowed_models AS project_allowed_models, o.status AS org_status "
+                "u.max_concurrent_requests, k.allowed_models, "
+                "p.allowed_models AS project_allowed_models, ut.tag_policies "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
                 f"{_PROJECT_SCOPE_JOIN}"
+                f"{_KEY_USER_TAGS_JOIN}"
                 "WHERE k.key_hash = $1 "
                 "  AND k.status = 'active' "
                 "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
@@ -1690,7 +2299,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
                 key_hash,
             )
-        return _coerce_user_row(row)
+        return tighten_identity(_coerce_user_row(row))
 
     async def get_key_owner_for_audit(self, key_hash: str) -> Row | None:
         """Identity behind a presented key, with no status or expiry filter.
@@ -1754,6 +2363,22 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             )
         return float(row["today"]), float(row["month"])
 
+    async def get_key_spend_amount(self, key_id: int) -> tuple[Decimal, Decimal]:
+        """:meth:`get_key_spend` in the native ledger amount, exact."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2::numeric)) FILTER ("
+                "         WHERE day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 0) "
+                "         AS today, "
+                "       COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2::numeric)), 0) AS month "
+                "FROM api_key_daily_cost "
+                "WHERE key_id = $1 "
+                "  AND day >= to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')",
+                key_id,
+                get_accounting_policy().usd_to_currency_rate,
+            )
+        return money_decimal(row["today"]), money_decimal(row["month"])
+
     async def create_key(
         self,
         *,
@@ -1763,6 +2388,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         user_name: str | None = None,
         quota_daily_cost_usd: Decimal | float = 1000.0,
         quota_monthly_cost_usd: Decimal | float | None = None,
+        quota_daily_cost_amount: Decimal | float | None = None,
+        quota_monthly_cost_amount: Decimal | float | None = None,
         expires_at: datetime | None = None,
         notes: str | None = None,
         api_key_encrypted: str | None = None,
@@ -1772,7 +2399,6 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         name: str | None = None,
         max_active_keys: int | None = None,
         project_id: str | None = None,
-        credential_scope: str = "",
     ) -> Row:
         """Insert a new API key. Returns the inserted row.
 
@@ -1791,87 +2417,27 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
         """
-        # Default account_id to user_id so self-service AND admin-created keys
-        # are visible/manageable in the dashboard (list/info/lookup all key off
-        # account_id). Callers that omit account_id (e.g. admin key creation)
-        # would otherwise persist NULL and hide the key from the user. This
-        # stops the ongoing NULL-producing path at its single source (#630).
-        effective_account_id = account_id if account_id is not None else user_id
-
-        # asyncpg has no jsonb codec registered on this pool, so jsonb
-        # parameters must be JSON strings; admin routes pass dicts through.
-        if isinstance(metadata, dict):
-            metadata = json.dumps(metadata)
-
         async with self._pool.acquire() as conn, conn.transaction():
-            await _lock_account_keys(conn, user_id)
-            if max_active_keys is not None:
-                active = await conn.fetchval(
-                    "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND status = 'active'",
-                    user_id,
-                )
-                if active >= max_active_keys:
-                    raise APIKeyLimitReachedError(max_active_keys)
-            daily, monthly = quota_daily_cost_usd, quota_monthly_cost_usd
-            if inherit_account_quota:
-                current = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
-                if current is not None:
-                    daily = current["quota_daily_cost_usd"]
-                    monthly = current["quota_monthly_cost_usd"]
-            from serving.storage.project_backfill import (
-                default_project_id,
-                ensure_personal_org,
-                personal_org_id,
+            return await _insert_key(
+                conn,
+                key_hash=key_hash,
+                key_prefix=key_prefix,
+                user_id=user_id,
+                user_name=user_name,
+                quota_daily_cost_usd=quota_daily_cost_usd,
+                quota_monthly_cost_usd=quota_monthly_cost_usd,
+                quota_daily_cost_amount=quota_daily_cost_amount,
+                quota_monthly_cost_amount=quota_monthly_cost_amount,
+                expires_at=expires_at,
+                notes=notes,
+                api_key_encrypted=api_key_encrypted,
+                metadata=metadata,
+                account_id=account_id,
+                inherit_account_quota=inherit_account_quota,
+                name=name,
+                max_active_keys=max_active_keys,
+                project_id=project_id,
             )
-
-            target_project = project_id or default_project_id(user_id)
-            project_query = (
-                "SELECT org_id FROM projects WHERE id = $1 AND org_id = $2 AND status = 'active'"
-            )
-            project_row = await conn.fetchrow(
-                project_query, target_project, personal_org_id(user_id)
-            )
-            if project_row is None and project_id is None:
-                await ensure_personal_org(conn, user_id=user_id, user_name=user_name)
-                project_row = await conn.fetchrow(
-                    project_query, target_project, personal_org_id(user_id)
-                )
-            if project_row is None:
-                raise ProjectNotFoundError("Project not found")
-            org = project_row["org_id"]
-            row = await conn.fetchrow(
-                f"INSERT INTO api_keys ({_KEY_INSERT_COLUMNS}) VALUES ({_KEY_INSERT_VALUES}) "
-                "RETURNING id, created_at",
-                key_hash,
-                key_prefix,
-                user_id,
-                user_name,
-                daily,
-                monthly,
-                expires_at,
-                notes,
-                metadata,
-                effective_account_id,
-                api_key_encrypted,
-                name,
-                org,
-                target_project,
-                credential_scope or None,
-            )
-            await _sync_account_quota(
-                conn, user_id, daily=daily, monthly=monthly, except_id=row["id"]
-            )
-            # Without inheritance the given quota is the account's; the
-            # organization ceiling is what the gate enforces, so write it too.
-            if not inherit_account_quota:
-                await conn.execute(
-                    "UPDATE organizations SET budget_daily_usd = $2, budget_monthly_usd = $3 "
-                    "WHERE id = $1",
-                    org,
-                    daily,
-                    monthly,
-                )
-        return dict(row)
 
     async def count_active_keys(self, user_id: str) -> int:
         """Return how many active keys *user_id* holds."""
@@ -1899,12 +2465,20 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "k.project_id, p.name AS project_name, "
                 f"k.api_key_encrypted, {_KEY_LIMIT_COLUMNS}, "
                 "COALESCE(s.today, 0) AS spent_today_usd, "
-                "COALESCE(s.month, 0) AS spent_month_usd "
+                "COALESCE(s.month, 0) AS spent_month_usd, "
+                # The native ledger amounts beside them (``$2``: the fixed
+                # policy rate, for a row older than its native column).
+                "k.budget_daily_amount, k.budget_monthly_amount, k.accounting_currency, "
+                "COALESCE(s.today_amount, 0) AS spent_today_amount, "
+                "COALESCE(s.month_amount, 0) AS spent_month_amount "
                 "FROM api_keys k "
                 "LEFT JOIN projects p ON p.id = k.project_id "
                 "LEFT JOIN LATERAL ("
                 "  SELECT SUM(c.cost_usd) FILTER (WHERE c.day = d.today) AS today, "
-                "         SUM(c.cost_usd) AS month "
+                "         SUM(c.cost_usd) AS month, "
+                "         SUM(COALESCE(c.cost_amount, c.cost_usd * $2::numeric)) "
+                "           FILTER (WHERE c.day = d.today) AS today_amount, "
+                "         SUM(COALESCE(c.cost_amount, c.cost_usd * $2::numeric)) AS month_amount "
                 "  FROM api_key_daily_cost c, "
                 "       (SELECT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS today, "
                 "               to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), "
@@ -1914,6 +2488,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 "WHERE k.account_id = $1 "
                 "ORDER BY (k.status = 'active') DESC, k.created_at DESC, k.id DESC",
                 account_id,
+                get_accounting_policy().usd_to_currency_rate,
             )
         return [dict(row) for row in rows]
 
@@ -1930,69 +2505,79 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         budget_monthly_usd: Decimal | float | None = None,
         allowed_models: list[str] | None = None,
         max_concurrent_requests: int | None = None,
+        budget_daily_amount: Decimal | None = None,
+        budget_monthly_amount: Decimal | None = None,
     ) -> Row:
-        """Create a project in the account's personal organization."""
-        from serving.storage.project_backfill import personal_org_id
+        """Create a project owned by the account.
 
-        async with self._pool.acquire() as conn:
+        The budgets are written in the ledger's columns
+        (:func:`_ledger_budget_changes`): the native ``budget_*_amount``, when
+        given, on a non-USD ledger.
+        """
+        from serving.storage.project_backfill import ensure_legacy_org, legacy_org_id
+
+        budgets = _ledger_budget_changes(
+            {
+                "budget_daily_usd": budget_daily_usd,
+                "budget_monthly_usd": budget_monthly_usd,
+                "budget_daily_amount": budget_daily_amount,
+                "budget_monthly_amount": budget_monthly_amount,
+            }
+        )
+        columns = list(budgets)
+        placeholders = ", ".join(
+            f"${index}::{_COLUMN_CASTS[column]}" for index, column in enumerate(columns, start=8)
+        )
+        async with self._pool.acquire() as conn, conn.transaction():
+            await ensure_legacy_org(conn, user_id=user_id)
             row = await conn.fetchrow(
                 "INSERT INTO projects "
-                "(id, org_id, name, budget_daily_usd, budget_monthly_usd, "
-                "allowed_models, max_concurrent_requests, description) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *",
+                f"(id, user_id, org_id, name, allowed_models, max_concurrent_requests, description, "
+                f"{', '.join(columns)}) "
+                f"VALUES ($1, $2, $3, $4, $5, $6, $7, {placeholders}) RETURNING *",
                 project_id,
-                personal_org_id(user_id),
+                user_id,
+                legacy_org_id(user_id),
                 name,
-                budget_daily_usd,
-                budget_monthly_usd,
                 allowed_models,
                 max_concurrent_requests,
                 description,
+                *budgets.values(),
             )
         return self._project_row(row)
 
     async def list_projects(self, user_id: str) -> list[Row]:
         """List active projects owned by the account."""
-        from serving.storage.project_backfill import personal_org_id
-
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT * FROM projects WHERE org_id = $1 AND status = 'active' "
+                "SELECT * FROM projects WHERE user_id = $1 AND status = 'active' "
                 "ORDER BY is_default DESC, created_at DESC",
-                personal_org_id(user_id),
+                user_id,
             )
         return [self._project_row(row) for row in rows]
 
     async def get_default_project(self, user_id: str) -> Row | None:
         """Return Default, provisioning it if startup backfill has not reached this account."""
-        from serving.storage.project_backfill import ensure_personal_org, personal_org_id
+        from serving.storage.project_backfill import ensure_default_project
 
+        query = "SELECT * FROM projects WHERE user_id = $1 AND is_default AND status = 'active'"
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
-            row = await conn.fetchrow(
-                "SELECT * FROM projects WHERE org_id = $1 AND is_default AND status = 'active'",
-                personal_org_id(user_id),
-            )
+            row = await conn.fetchrow(query, user_id)
             if row is None:
-                user = await conn.fetchrow("SELECT user_name FROM users WHERE id = $1", user_id)
-                if user is None:
+                if not await conn.fetchval("SELECT 1 FROM users WHERE id = $1", user_id):
                     return None
-                await ensure_personal_org(conn, user_id=user_id, user_name=user["user_name"])
-                row = await conn.fetchrow(
-                    "SELECT * FROM projects WHERE org_id = $1 AND is_default AND status = 'active'",
-                    personal_org_id(user_id),
-                )
+                await ensure_default_project(conn, user_id=user_id)
+                row = await conn.fetchrow(query, user_id)
         return self._project_row(row) if row else None
 
     async def get_project(self, user_id: str, project_id: str) -> Row | None:
         """Return an active project owned by the account."""
-        from serving.storage.project_backfill import personal_org_id
-
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM projects WHERE id = $1 AND org_id = $2 AND status = 'active'",
+                "SELECT * FROM projects WHERE id = $1 AND user_id = $2 AND status = 'active'",
                 project_id,
-                personal_org_id(user_id),
+                user_id,
             )
         return self._project_row(row) if row else None
 
@@ -2000,19 +2585,20 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         self, user_id: str, project_id: str, changes: dict[str, Any]
     ) -> Row | None:
         """Update an active project owned by the account."""
-        from serving.storage.project_backfill import personal_org_id
-
         allowed = {
             "name",
             "description",
             "budget_daily_usd",
             "budget_monthly_usd",
+            "budget_daily_amount",
+            "budget_monthly_amount",
+            "accounting_currency",
             "allowed_models",
             "max_concurrent_requests",
         }
         assignments: list[str] = []
         values: list[Any] = []
-        for name, value in changes.items():
+        for name, value in _ledger_budget_changes(changes).items():
             if name not in allowed:
                 continue
             values.append(value)
@@ -2023,24 +2609,22 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 f"UPDATE projects SET {', '.join(assignments)} "
-                "WHERE id = $1::text AND org_id = $2::text AND status = 'active' RETURNING *",
+                "WHERE id = $1::text AND user_id = $2::text AND status = 'active' RETURNING *",
                 project_id,
-                personal_org_id(user_id),
+                user_id,
                 *values,
             )
         return self._project_row(row) if row else None
 
     async def archive_project(self, user_id: str, project_id: str) -> int:
         """Archive a non-default project and revoke its keys atomically."""
-        from serving.storage.project_backfill import personal_org_id
-
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             project = await conn.fetchrow(
-                "SELECT is_default FROM projects WHERE id = $1 AND org_id = $2 "
+                "SELECT is_default FROM projects WHERE id = $1 AND user_id = $2 "
                 "AND status = 'active'",
                 project_id,
-                personal_org_id(user_id),
+                user_id,
             )
             if project is None:
                 return 0
@@ -2057,93 +2641,30 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             )
         return _parse_command_tag_count(revoked)
 
-    async def update_org(self, org_id: str, changes: dict[str, Any]) -> Row | None:
-        """Update the organization's ceilings and status.
-
-        A personal organization's budget is the account's quota: its unrevoked
-        keys are given it too, so the console's key columns and the enforced
-        ceiling cannot diverge.
-        """
-        allowed = {
-            "name",
-            "status",
-            "budget_daily_usd",
-            "budget_monthly_usd",
-            "max_concurrent_requests",
-        }
-        assignments: list[str] = []
-        values: list[Any] = []
-        for name, value in changes.items():
-            if name not in allowed:
-                continue
-            values.append(value)
-            assignments.append(f"{name} = ${len(values)}::{_COLUMN_CASTS[name]}")
-        if not assignments:
-            return None
-        from serving.storage.project_backfill import personal_org_user_id
-
-        user_id = personal_org_user_id(org_id)
-        async with self._pool.acquire() as conn, conn.transaction():
-            if user_id is not None:
-                await _lock_account_keys(conn, user_id)
-            row = await conn.fetchrow(
-                f"UPDATE organizations SET {', '.join(assignments)} "
-                f"WHERE id = ${len(values) + 1}::text RETURNING *",
-                *values,
-                org_id,
-            )
-            if row is not None and row["kind"] == "personal" and user_id is not None:
-                for key, column in (
-                    ("budget_daily_usd", "quota_daily_cost_usd"),
-                    ("budget_monthly_usd", "quota_monthly_cost_usd"),
-                ):
-                    if key in changes:
-                        await conn.execute(
-                            f"UPDATE api_keys SET {column} = $1 "
-                            "WHERE user_id = $2 AND status <> 'revoked'",
-                            changes[key],
-                            user_id,
-                        )
-        return dict(row) if row else None
-
     async def get_account_budgets(self, user_id: str) -> tuple[float, float | None]:
-        """Resolve organization ceilings with the legacy account fallback."""
-        from serving.storage.project_backfill import personal_org_id
-
+        """Return the account's quota, the one its next key would inherit."""
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT o.budget_daily_usd, o.budget_monthly_usd, "
-                " (SELECT k.quota_daily_cost_usd FROM api_keys k "
-                "  WHERE k.user_id = $2 AND k.status <> 'revoked' "
-                "  ORDER BY k.created_at LIMIT 1) AS legacy_daily, "
-                " (SELECT k.quota_monthly_cost_usd FROM api_keys k "
-                "  WHERE k.user_id = $2 AND k.status <> 'revoked' "
-                "  ORDER BY k.created_at LIMIT 1) AS legacy_monthly "
-                "FROM organizations o WHERE o.id = $1",
-                personal_org_id(user_id),
-                user_id,
-            )
+            row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
         if row is None:
             return quota.DEFAULT_DAILY_QUOTA_USD, None
-        daily = row["budget_daily_usd"]
-        if daily is None:
-            daily = row["legacy_daily"]
-        monthly = row["budget_monthly_usd"]
-        if monthly is None:
-            monthly = row["legacy_monthly"]
+        monthly = row["quota_monthly_cost_usd"]
         return (
-            quota.resolve_quota(daily),
+            quota.resolve_quota(row["quota_daily_cost_usd"]),
             None if monthly is None else float(monthly),
         )
 
-    async def get_personal_org_status(self, user_id: str) -> str | None:
-        """Return the status of the account's personal organization, or None."""
-        from serving.storage.project_backfill import personal_org_id
-
+    async def get_account_budget_amounts(self, user_id: str) -> tuple[Decimal, Decimal | None]:
+        """The account quota in native ledger amounts, preserving exact precision."""
         async with self._pool.acquire() as conn:
-            return await conn.fetchval(
-                "SELECT status FROM organizations WHERE id = $1", personal_org_id(user_id)
-            )
+            row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
+        policy = get_accounting_policy()
+        if row is None:
+            return policy.from_usd(quota.DEFAULT_DAILY_QUOTA_USD), None
+        daily = quota.native_limit(row, "quota_daily_cost_amount", "quota_daily_cost_usd")
+        monthly = quota.native_limit(row, "quota_monthly_cost_amount", "quota_monthly_cost_usd")
+        return (
+            daily if daily is not None else policy.from_usd(quota.DEFAULT_DAILY_QUOTA_USD)
+        ), monthly
 
     async def count_project_keys(self, project_id: str) -> int:
         """Count active keys attached to a project."""
@@ -2172,6 +2693,26 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 month = float(row["cost_usd"])
         return today, month
 
+    async def get_project_spend_amount(self, project_id: str) -> tuple[Decimal, Decimal]:
+        """:meth:`get_project_spend` in the native ledger amount, exact."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT period, COALESCE(cost_amount, cost_usd * $2::numeric) AS amount "
+                "FROM spend_counters "
+                "WHERE scope_id = $1 AND period IN ("
+                "  'd:' || to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), "
+                "  'm:' || to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM'))",
+                project_id,
+                get_accounting_policy().usd_to_currency_rate,
+            )
+        today = month = Decimal(0)
+        for row in rows:
+            if row["period"].startswith("d:"):
+                today = money_decimal(row["amount"])
+            else:
+                month = money_decimal(row["amount"])
+        return today, month
+
     @staticmethod
     def _project_row(row: Any) -> Row:
         record = dict(row)
@@ -2198,11 +2739,19 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         Raises:
             ValueError: *changes* is empty or names another column.
         """
-        if not changes or set(changes) - set(KEY_SETTINGS_COLUMNS):
-            raise ValueError(f"key settings must be a non-empty subset of {KEY_SETTINGS_COLUMNS}")
-        columns = [c for c in KEY_SETTINGS_COLUMNS if c in changes]
+        allowed = KEY_SETTINGS_COLUMNS + KEY_SETTINGS_NATIVE_COLUMNS
+        if not changes or set(changes) - set(allowed):
+            raise ValueError(f"key settings must be a non-empty subset of {allowed}")
+        columns = [c for c in allowed if c in changes]
         assignments = ", ".join(f"{c} = ${i}" for i, c in enumerate(columns, start=3))
-        returned = ", ".join(KEY_SETTINGS_COLUMNS)
+        # A non-USD ledger reports the native budgets it keeps; a USD one keeps
+        # the settings exactly as before.
+        reported = (
+            KEY_SETTINGS_COLUMNS
+            if not get_accounting_policy().native
+            else KEY_SETTINGS_COLUMNS + KEY_SETTINGS_NATIVE_COLUMNS
+        )
+        returned = ", ".join(reported)
         async with self._pool.acquire() as conn, conn.transaction():
             before = await conn.fetchrow(
                 f"SELECT id, {returned} FROM api_keys "
@@ -2320,6 +2869,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             rows = await conn.fetch(
                 f"SELECT k.user_id, k.user_name, k.key_prefix, k.status, "
                 f"k.quota_daily_cost_usd, k.quota_monthly_cost_usd, "
+                "k.quota_daily_cost_amount, k.quota_monthly_cost_amount, k.accounting_currency, "
                 f"k.created_at, k.last_used_at, k.expires_at, k.notes, "
                 f"k.project_id, p.name AS project_name "
                 f"FROM api_keys k LEFT JOIN projects p ON p.id = k.project_id {where_sql} "
@@ -2341,6 +2891,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             row = await conn.fetchrow(
                 "SELECT user_id, user_name, key_prefix, status, "
                 "quota_daily_cost_usd, quota_monthly_cost_usd, "
+                "quota_daily_cost_amount, quota_monthly_cost_amount, accounting_currency, "
                 "created_at, last_used_at, expires_at, notes, metadata "
                 "FROM api_keys WHERE user_id = $1 "
                 "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'suspended' THEN 1 ELSE 2 END, "
@@ -2381,6 +2932,15 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         invalid = set(fields) - API_KEYS_MUTABLE_COLUMNS.keys()
         if invalid:
             raise ValueError(f"Invalid column(s) for api_keys: {invalid}")
+        policy = get_accounting_policy()
+        for legacy, native in (
+            ("quota_daily_cost_usd", "quota_daily_cost_amount"),
+            ("quota_monthly_cost_usd", "quota_monthly_cost_amount"),
+        ):
+            if legacy in fields and native not in fields:
+                fields[native] = (
+                    policy.from_usd(fields[legacy]) if fields[legacy] is not None else None
+                )
         set_parts = []
         params: list[Any] = [user_id]
         for idx, (key, val) in enumerate(fields.items(), start=2):
@@ -2396,18 +2956,18 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             await conn.execute(sql, *params)
-            from serving.storage.project_backfill import personal_org_id
-
-            for key, column in (
-                ("quota_daily_cost_usd", "budget_daily_usd"),
-                ("quota_monthly_cost_usd", "budget_monthly_usd"),
-            ):
-                if key in fields:
-                    await conn.execute(
-                        f"UPDATE organizations SET {column} = $2 WHERE id = $1",
-                        personal_org_id(user_id),
-                        fields[key],
-                    )
+            quota = {
+                name: fields[name]
+                for name in (
+                    "quota_daily_cost_usd",
+                    "quota_monthly_cost_usd",
+                    "quota_daily_cost_amount",
+                    "quota_monthly_cost_amount",
+                )
+                if name in fields
+            }
+            if quota:
+                await _set_account_quota(conn, user_id, **quota)
 
     async def revoke_key(self, user_id: str, *, hard_delete: bool = False) -> None:
         """Soft-revoke (status='revoked') or hard-delete every key of *user_id*."""
@@ -2461,7 +3021,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT id, key_prefix, created_at, last_used_at, status, "
-                "quota_daily_cost_usd "
+                "quota_daily_cost_usd, quota_daily_cost_amount, accounting_currency "
                 "FROM api_keys "
                 "WHERE (account_id = $1 OR user_id = $1) AND status = 'active' "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -2477,7 +3037,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT k.id, k.key_prefix, k.created_at, k.last_used_at, k.status, "
-                "k.quota_daily_cost_usd, k.project_id, p.name AS project_name "
+                "k.quota_daily_cost_usd, k.quota_daily_cost_amount, k.accounting_currency, "
+                "k.project_id, p.name AS project_name "
                 "FROM api_keys k LEFT JOIN projects p ON p.id = k.project_id "
                 "WHERE k.account_id = $1 AND k.status = 'active' "
                 "ORDER BY k.created_at DESC, k.id DESC LIMIT 1",
@@ -3038,229 +3599,47 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             )
         return dict(row) if row else None
 
-    # -- agent invitations ----------------------------------------------------
+    # -- API key authorization codes -----------------------------------------
 
-    async def create_agent_invite_token(
+    async def create_api_key_authorization_code(
         self,
         *,
-        token_hash: str,
-        agent_account_id: str,
-        email: str,
+        code_hash: str,
+        user_id: str,
+        callback_url: str,
+        code_challenge: str,
         expires_at: datetime,
     ) -> None:
-        """Store a hashed invitation token, superseding earlier live ones."""
-        async with self._pool.acquire() as conn, conn.transaction():
+        """Insert a one-time code a user approved for an application."""
+        async with self._pool.acquire() as conn:
             await conn.execute(
-                "UPDATE agent_invite_tokens SET superseded_at = NOW() "
-                "WHERE agent_account_id = $1 AND consumed_at IS NULL "
-                "AND superseded_at IS NULL",
-                agent_account_id,
-            )
-            await conn.execute(
-                "INSERT INTO agent_invite_tokens "
-                "(token_hash, agent_account_id, email, expires_at) VALUES ($1, $2, $3, $4)",
-                token_hash,
-                agent_account_id,
-                email.lower(),
+                "INSERT INTO api_key_authorization_codes "
+                "(code_hash, user_id, callback_url, code_challenge, expires_at) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                code_hash,
+                user_id,
+                callback_url,
+                code_challenge,
                 expires_at,
             )
-            # Same bounded-table reasoning as the identity codes above.
+            # Codes live minutes and are written once per approval, so the
+            # sweep rides on issuance, as for identity codes, rather than on a
+            # scheduled job.
             await conn.execute(
-                "DELETE FROM agent_invite_tokens WHERE expires_at < NOW() - INTERVAL '30 days'"
+                "DELETE FROM api_key_authorization_codes "
+                "WHERE expires_at < NOW() - INTERVAL '1 hour'"
             )
 
-    async def redeem_agent_invite(
-        self,
-        *,
-        token_hash: str,
-        user_id: str,
-        user_name: str | None,
-        password_hash: str,
-        api_key_hash: str,
-        api_key_prefix: str,
-        credential_scope: str,
-        quota_daily_cost_usd: Decimal | float,
-        max_active_keys: int,
-    ) -> Row | None:
-        """Claim an invite and settle the account behind it, in one transaction.
-
-        The claim is one conditional UPDATE, so two concurrent redemptions
-        of the same link cannot both pass it. Everything after it either
-        commits with it or not at all: a refusal (key ceiling, an account
-        that may not sign in) leaves the token unconsumed and writes
-        nothing — in particular no permanent API key exists for a
-        redemption that did not complete.
-        """
-        from serving.storage.project_backfill import (
-            default_project_id,
-            ensure_personal_org,
-            personal_org_id,
-        )
-
-        async with self._pool.acquire() as conn, conn.transaction():
-            claim = await conn.fetchrow(
-                "UPDATE agent_invite_tokens SET consumed_at = NOW() "
-                "WHERE token_hash = $1 AND consumed_at IS NULL "
-                "AND superseded_at IS NULL AND expires_at > NOW() "
-                "RETURNING agent_account_id, email",
-                token_hash,
-            )
-            if claim is None:
-                return None
-            agent_account_id = claim["agent_account_id"]
-            email = claim["email"].lower()
-
-            existing = await conn.fetchrow(
-                "SELECT id, status, hard_delete_pending FROM users WHERE email = $1 FOR UPDATE",
-                email,
-            )
-            created = existing is None
-            if created:
-                inserted = await conn.fetchrow(
-                    "INSERT INTO users (id, email, password_hash, user_name, "
-                    "email_verified, status, signup_reason) "
-                    "VALUES ($1, $2, $3, $4, TRUE, 'active', 'agent-invitation') "
-                    "ON CONFLICT (email) DO NOTHING RETURNING id",
-                    user_id,
-                    email,
-                    password_hash,
-                    user_name,
-                )
-                if inserted is None:
-                    # A concurrent signup won the email between the read
-                    # and the insert; settle that account instead.
-                    created = False
-                    existing = await conn.fetchrow(
-                        "SELECT id, status, hard_delete_pending FROM users "
-                        "WHERE email = $1 FOR UPDATE",
-                        email,
-                    )
-            if not created:
-                # An invitation never lifts a sanction: suspended, rejected,
-                # deleted, or being hard-deleted refuses here, and the
-                # rollback leaves the link usable if an admin restores it.
-                if existing["hard_delete_pending"] or existing["status"] in (
-                    "suspended",
-                    "rejected",
-                    "deleted",
-                ):
-                    raise AgentInviteSubjectUnavailableError(
-                        "This account may not sign in; the invitation was not used."
-                    )
-                user_id = existing["id"]
-                await conn.execute(
-                    "UPDATE users SET password_hash = $2, email_verified = TRUE, "
-                    "status = 'active' WHERE id = $1",
-                    user_id,
-                    password_hash,
-                )
-                # A new password ends the old one's sessions, as a reset does.
-                await conn.execute(
-                    "UPDATE auth_sessions SET revoked = TRUE "
-                    "WHERE user_id = $1 AND revoked IS NOT TRUE",
-                    user_id,
-                )
-            await ensure_personal_org(conn, user_id=user_id, user_name=user_name)
-
-            await _lock_account_keys(conn, user_id)
-            # Exactly one live scoped key per account: a re-invitation
-            # replaces the earlier one instead of accumulating credentials.
-            await conn.execute(
-                "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
-                "WHERE user_id = $1 AND credential_scope = $2 AND status = 'active'",
-                user_id,
-                credential_scope,
-            )
-            active = await conn.fetchval(
-                "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND status = 'active'",
-                user_id,
-            )
-            if active >= max_active_keys:
-                raise APIKeyLimitReachedError(max_active_keys)
-            daily: Decimal | float = quota_daily_cost_usd
-            monthly: Decimal | float | None = None
-            current = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
-            if current is not None:
-                daily = current["quota_daily_cost_usd"]
-                monthly = current["quota_monthly_cost_usd"]
-            org = personal_org_id(user_id)
-            row = await conn.fetchrow(
-                f"INSERT INTO api_keys ({_KEY_INSERT_COLUMNS}) VALUES ({_KEY_INSERT_VALUES}) "
-                "RETURNING id, created_at",
-                api_key_hash,
-                api_key_prefix,
-                user_id,
-                user_name,
-                daily,
-                monthly,
-                None,
-                "agent-invitation",
-                None,
-                user_id,
-                None,
-                "Cloud Agent",
-                org,
-                default_project_id(user_id),
-                credential_scope or None,
-            )
-            await _sync_account_quota(
-                conn, user_id, daily=daily, monthly=monthly, except_id=row["id"]
-            )
-            await conn.execute(
-                "INSERT INTO agent_provisioned_accounts (agent_account_id, user_id, api_key_id) "
-                "VALUES ($1, $2, $3) "
-                "ON CONFLICT (agent_account_id) DO UPDATE "
-                "SET user_id = EXCLUDED.user_id, api_key_id = EXCLUDED.api_key_id, "
-                "revoked_at = NULL",
-                agent_account_id,
-                user_id,
-                row["id"],
-            )
-        return {
-            "user_id": user_id,
-            "api_key_id": row["id"],
-            "created": created,
-            "agent_account_id": agent_account_id,
-            "email": email,
-        }
-
-    async def get_agent_provisioned_account(self, agent_account_id: str) -> Row | None:
-        """Return the provisioning link for an agent account id, or None."""
+    async def consume_api_key_authorization_code(self, code_hash: str) -> Row | None:
+        """Atomically claim an unused, unexpired API key authorization code."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT agent_account_id, user_id, api_key_id, created_at, revoked_at "
-                "FROM agent_provisioned_accounts WHERE agent_account_id = $1",
-                agent_account_id,
+                "UPDATE api_key_authorization_codes SET consumed_at = NOW() "
+                "WHERE code_hash = $1 AND consumed_at IS NULL AND expires_at > NOW() "
+                "RETURNING user_id, callback_url, code_challenge",
+                code_hash,
             )
         return dict(row) if row else None
-
-    async def revoke_agent_provisioned_account(self, agent_account_id: str) -> Row | None:
-        """Revoke a provisioned account's scoped key and mark the link revoked."""
-        async with self._pool.acquire() as conn, conn.transaction():
-            link = await conn.fetchrow(
-                "SELECT agent_account_id, user_id, api_key_id, revoked_at "
-                "FROM agent_provisioned_accounts WHERE agent_account_id = $1 FOR UPDATE",
-                agent_account_id,
-            )
-            if link is None:
-                return None
-            if link["revoked_at"] is None:
-                if link["api_key_id"] is not None:
-                    await conn.execute(
-                        "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
-                        "WHERE id = $1 AND status = 'active'",
-                        link["api_key_id"],
-                    )
-                await conn.execute(
-                    "UPDATE agent_provisioned_accounts SET revoked_at = NOW() "
-                    "WHERE agent_account_id = $1",
-                    agent_account_id,
-                )
-        return {
-            "agent_account_id": link["agent_account_id"],
-            "user_id": link["user_id"],
-            "api_key_id": link["api_key_id"],
-        }
 
     # -- inference grants ----------------------------------------------------
 
@@ -3273,30 +3652,33 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         """
         async with self._request_connection() as conn:
             rows = await conn.fetch(
-                "SELECT k.id, k.user_id, p.id AS project_id, p.org_id, "
+                "SELECT k.id, k.user_id, p.id AS project_id, "
                 "p.name AS project_name, p.allowed_models AS project_allowed_models, "
                 "p.budget_daily_usd AS project_budget_daily_usd, "
                 "p.budget_monthly_usd AS project_budget_monthly_usd, "
                 "p.max_concurrent_requests AS project_max_concurrent_requests, "
-                "o.max_concurrent_requests AS org_max_concurrent_requests, "
                 f"{_SCOPE_SPEND_COLUMNS}, "
-                "COALESCE(o.budget_daily_usd, k.quota_daily_cost_usd) AS quota_daily_cost_usd, "
-                "COALESCE(o.budget_monthly_usd, k.quota_monthly_cost_usd) AS quota_monthly_cost_usd, u.role "
+                f"{_ACCOUNT_QUOTA_COLUMNS}, u.role, "
+                # The native amounts beside them (``$2``: the fixed policy rate).
+                f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
+                "k.accounting_currency, ut.tag_policies "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
-                "LEFT JOIN organizations o ON o.id = k.org_id "
-                "LEFT JOIN projects p ON p.org_id = o.id AND p.is_default AND p.status = 'active' "
+                f"{_ACCOUNT_QUOTA_JOIN}"
+                "LEFT JOIN projects p "
+                "  ON p.user_id = k.user_id AND p.is_default AND p.status = 'active' "
                 f"{_SCOPE_SPEND_JOIN.replace('k.project_id', 'p.id')}"
+                f"{_KEY_USER_TAGS_JOIN}"
                 "WHERE k.user_id = $1 "
                 "  AND k.status = 'active' "
                 "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
                 "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "  AND (o.id IS NULL OR o.status = 'active') "
                 "ORDER BY k.created_at, k.id "
                 "LIMIT 1",
                 user_id,
+                get_accounting_policy().usd_to_currency_rate,
             )
-        return [_coerce_user_row(row) for row in rows]
+        return [tighten_identity(_coerce_user_row(row)) for row in rows]
 
     async def upsert_agent_grant(
         self,
@@ -3445,6 +3827,14 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             )
 
         return total, [dict(r) for r in rows]
+
+    async def list_audit_actions(self) -> list[str]:
+        """Return every distinct recorded ``action``, sorted (uses idx_admin_audit_action)."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT action FROM admin_audit_log WHERE action IS NOT NULL ORDER BY action"
+            )
+        return [r["action"] for r in rows]
 
     # -- user preferences ----------------------------------------------------
 
@@ -3695,6 +4085,19 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 value,
                 value_type,
                 updated_by,
+            )
+
+    async def set_settings(
+        self, rows: Sequence[tuple[str, str, str]], updated_by: str | None
+    ) -> None:
+        """Upsert several ``(key, value, value_type)`` site_settings rows in one transaction."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.executemany(
+                "INSERT INTO site_settings (key, value, value_type, updated_at, updated_by) "
+                "VALUES ($1, $2, $3, NOW(), $4) "
+                "ON CONFLICT (key) DO UPDATE SET "
+                "value = $2, value_type = $3, updated_at = NOW(), updated_by = $4",
+                [(key, value, value_type, updated_by) for key, value, value_type in rows],
             )
 
     async def delete_setting(self, key: str) -> bool:
@@ -4541,6 +4944,67 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
 
     # -- cost counters -------------------------------------------------------
 
+    async def increment_user_cost_amount(
+        self,
+        user_id: str,
+        cost: Decimal | float,
+        *,
+        day: str | None = None,
+        api_key_id: int | None = None,
+        requests: int = 1,
+        org_id: str | None = None,
+        project_id: str | None = None,
+    ) -> None:
+        """Atomically add native money to the counters, with its legacy USD equivalent.
+
+        :meth:`increment_user_cost` in the ledger currency: the account's, the
+        key's and the project's counters, in one statement
+        (:meth:`increment_user_costs`).
+        """
+        from datetime import datetime
+
+        amount = money_decimal(cost)
+        if day is None:
+            day = datetime.now(UTC).strftime("%Y-%m-%d")
+        await self.increment_user_costs(
+            [
+                CostIncrement(
+                    user_id,
+                    day,
+                    api_key_id,
+                    get_accounting_policy().to_usd(amount),
+                    requests,
+                    project_id,
+                    cost_amount=amount,
+                )
+            ]
+        )
+
+    async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
+        """Read today's primary native counter, retaining pre-migration USD fallback."""
+        return await self._get_user_cost_period_amount(user_id, "today")
+
+    async def get_user_cost_month_amount(self, user_id: str) -> Decimal:
+        """Read this UTC month's primary native counters."""
+        return await self._get_user_cost_period_amount(user_id, "month")
+
+    async def _get_user_cost_period_amount(
+        self, user_id: str, period: Literal["today", "month"]
+    ) -> Decimal:
+        predicate = (
+            "day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+            if period == "today"
+            else "day >= to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')"
+        )
+        async with self._pool.acquire() as conn:
+            value = await conn.fetchval(
+                "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2)), 0) "
+                f"FROM user_daily_cost WHERE user_id = $1 AND {predicate}",
+                user_id,
+                get_accounting_policy().usd_to_currency_rate,
+            )
+        return money_decimal(value)
+
     async def increment_user_cost(
         self,
         user_id: str,
@@ -4549,7 +5013,6 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         day: str | None = None,
         api_key_id: int | None = None,
         requests: int = 1,
-        org_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
         """Atomically increment the daily cost counters via upsert.
@@ -4563,7 +5026,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         if day is None:
             day = datetime.now(UTC).strftime("%Y-%m-%d")
         await self.increment_user_costs(
-            [CostIncrement(user_id, day, api_key_id, cost_usd, requests, org_id, project_id)]
+            [CostIncrement(user_id, day, api_key_id, cost_usd, requests, project_id)]
         )
 
     atomic_cost_increments = True
@@ -4591,15 +5054,16 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         """
         if not increments:
             return
+        policy = get_accounting_policy()
         args = (
             [increment.user_id for increment in increments],
             [increment.day for increment in increments],
             [increment.api_key_id for increment in increments],
-            [increment.cost_usd for increment in increments],
+            [increment.ledger_amount(policy) for increment in increments],
             [increment.requests for increment in increments],
-            [increment.org_id for increment in increments],
             [increment.project_id for increment in increments],
         )
+        unfenced_sql, fenced_sql, ledger = cost_increment_statements(policy)
         fence_keys = (
             [
                 fence_account_digest(increment.user_id, self._fence_secret)
@@ -4612,12 +5076,12 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         try:
             async with self._pool.acquire() as conn, conn.transaction():
                 if fence_keys is None:
-                    xid = await conn.fetchval(COST_INCREMENTS_SQL, *args)
+                    xid = await conn.fetchval(unfenced_sql, *args, *ledger)
                 else:
                     accounts = sorted(set(fence_keys))
                     if len(accounts) <= _COST_FENCE_LOCKS_MAX:
                         await lock_fence_keys_shared(conn, accounts)
-                    xid = await conn.fetchval(COST_INCREMENTS_FENCED_SQL, *args, fence_keys)
+                    xid = await conn.fetchval(fenced_sql, *args, fence_keys, *ledger)
             return
         except Exception as exc:
             if xid is None:
@@ -4701,9 +5165,11 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         pre-charge, and the gate has already started refusing them. Exactly
         19.99 does not appear: 19.99 + 0.01 equals the cap, and both the gate
         and this query refuse only when the sum exceeds it. The
-        comparison is done in float8 rather than ``numeric`` for a related
+        USD compatibility comparison is done in float8 rather than ``numeric`` for a related
         reason — both doors compare Python floats, and matching that arithmetic
-        exactly is worth more here than numeric's extra precision.
+        exactly is worth more here than numeric's extra precision. CNY compares
+        and orders the primary native amounts with decimal arithmetic; the
+        returned tuple keeps its historical USD meaning.
 
         **The scan drives off today's counter rows.** ``user_daily_cost`` is
         keyed ``(user_id, day)`` with an index on ``day``, so today's slice is
@@ -4732,7 +5198,23 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         # dollars past its own, and on a truncated list the free account — the
         # one whose behaviour actually changed — would be the row that fell
         # off. Overage is what a truncated list must keep.
-        sql = """
+        policy = get_accounting_policy()
+        comparison = "udc.cost_usd + $3::float8 > COALESCE(k.quota_daily_cost_usd, $2::float8)"
+        overage = "udc.cost_usd - COALESCE(k.quota_daily_cost_usd, $2::float8)"
+        capped = max(1, limit)
+        params: list[Any] = [
+            capped + 1,
+            quota.DEFAULT_DAILY_QUOTA_USD,
+            quota.ESTIMATED_REQUEST_COST_USD,
+        ]
+        if policy.native:
+            spend = "COALESCE(udc.cost_amount, udc.cost_usd * $4::numeric)"
+            cap = "COALESCE(k.quota_daily_cost_amount, k.quota_daily_cost_usd * $4::numeric, $2::numeric * $4::numeric)"
+            comparison = f"{spend} + $3::numeric * $4::numeric > {cap}"
+            overage = f"{spend} - {cap}"
+            params[2] = money_decimal(quota.ESTIMATED_REQUEST_COST_USD)
+            params.append(policy.usd_to_currency_rate)
+        sql = f"""
             SELECT u.id AS user_id,
                    u.role AS role,
                    udc.cost_usd::float8 AS spend_usd,
@@ -4744,7 +5226,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             -- One row per account: its keys all carry the account's quota,
             -- and an account may hold several.
             JOIN LATERAL (
-                SELECT k.quota_daily_cost_usd
+                SELECT k.quota_daily_cost_usd, k.quota_daily_cost_amount
                 FROM api_keys k
                 WHERE k.user_id = u.id
                   AND k.status = 'active'
@@ -4753,20 +5235,14 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 LIMIT 1
             ) k ON TRUE
             WHERE udc.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-              AND udc.cost_usd + $3::float8 > COALESCE(k.quota_daily_cost_usd, $2::float8)
-            ORDER BY (udc.cost_usd - COALESCE(k.quota_daily_cost_usd, $2::float8)) DESC
+              AND {comparison}
+            ORDER BY ({overage}) DESC
             LIMIT $1
         """
         # Fetch one more row than asked for, so truncation is a fact rather
         # than an inference from "len == limit".
-        capped = max(1, limit)
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                sql,
-                capped + 1,
-                quota.DEFAULT_DAILY_QUOTA_USD,
-                quota.ESTIMATED_REQUEST_COST_USD,
-            )
+            rows = await conn.fetch(sql, *params)
         if len(rows) > capped:
             logger.warning(
                 "query_users_at_daily_quota truncated at %d rows; more users are at "
@@ -4816,7 +5292,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         cutoff = (datetime.now(UTC).date() - timedelta(days=days - 1)).isoformat()
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT day, cost_usd, requests "
+                "SELECT day, cost_usd, COALESCE(cost_amount, cost_usd) AS cost_amount, requests "
                 "FROM user_daily_cost "
                 "WHERE user_id = $1 "
                 "  AND day >= $2 "
@@ -4828,6 +5304,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             {
                 "day": r["day"].isoformat() if hasattr(r["day"], "isoformat") else r["day"],
                 "cost_usd": r["cost_usd"],
+                "cost_amount": r.get("cost_amount"),
                 "requests": r["requests"],
             }
             for r in rows
@@ -4846,7 +5323,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         cutoff = (datetime.now(UTC).date() - timedelta(days=days - 1)).isoformat()
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT user_id, day, cost_usd, requests "
+                "SELECT user_id, day, cost_usd, COALESCE(cost_amount, cost_usd) AS cost_amount, requests "
                 "FROM user_daily_cost "
                 "WHERE user_id = ANY($1::text[]) "
                 "  AND day >= $2 "
@@ -4860,6 +5337,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 {
                     "day": r["day"].isoformat() if hasattr(r["day"], "isoformat") else r["day"],
                     "cost_usd": r["cost_usd"],
+                    "cost_amount": r.get("cost_amount"),
                     "requests": r["requests"],
                 }
             )
@@ -4892,6 +5370,9 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         if anomaly_min_today is None:
             anomaly_min_today = _Decimal("1.00")
 
+        policy = get_accounting_policy()
+        anomaly_min_amount = policy.from_usd(anomaly_min_today)
+
         today_str = datetime.now(UTC).date().isoformat()
         prior_7d_start = (datetime.now(UTC).date() - timedelta(days=7)).isoformat()
         prior_7d_end = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
@@ -4915,7 +5396,8 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             usage_rows = await conn.fetch(
                 f"""
                 WITH today_costs AS (
-                    SELECT user_id, COALESCE(SUM(cost_usd), 0) AS today_cost
+                    SELECT user_id, COALESCE(SUM(cost_usd), 0) AS today_cost,
+                           COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS today_cost_amount
                     FROM user_daily_cost
                     WHERE day = $1
                     GROUP BY user_id
@@ -4923,6 +5405,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 prior_7d AS (
                     SELECT user_id,
                            COALESCE(SUM(cost_usd), 0) AS total,
+                           COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS total_amount,
                            COUNT(DISTINCT day) AS days_with_history
                     FROM user_daily_cost
                     WHERE day BETWEEN $2 AND $3
@@ -4930,16 +5413,18 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 )
                 SELECT {joined_identity},
                        COALESCE(t.today_cost, 0) AS today_cost,
+                       COALESCE(t.today_cost_amount, 0) AS today_cost_amount,
+                       COALESCE(p.total_amount, 0) AS prior_7d_total_amount,
                        COALESCE(p.total, 0) AS prior_7d_total,
                        COALESCE(p.days_with_history, 0) AS days_with_history,
-                       k.quota_daily_cost_usd
+                       k.quota_daily_cost_usd, k.quota_daily_cost_amount
                 FROM users u
                 LEFT JOIN today_costs t ON t.user_id = u.id
                 LEFT JOIN prior_7d p ON p.user_id = u.id
                 -- One row per user, however many active keys it holds; each
                 -- carries the account's quota.
                 LEFT JOIN LATERAL (
-                    SELECT quota_daily_cost_usd FROM api_keys
+                    SELECT quota_daily_cost_usd, quota_daily_cost_amount FROM api_keys
                     WHERE account_id = u.id AND status = 'active'
                     ORDER BY created_at, id LIMIT 1
                 ) k ON TRUE
@@ -4960,6 +5445,16 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 days = int(r["days_with_history"] or 0)
                 avg_7d = (prior / days) if days > 0 else _Decimal("0")
                 quota = r["quota_daily_cost_usd"]
+                today_amount = r.get("today_cost_amount")
+                if today_amount is None:
+                    today_amount = policy.from_usd(today)
+                prior_amount = r.get("prior_7d_total_amount")
+                if prior_amount is None:
+                    prior_amount = policy.from_usd(prior)
+                avg_amount = prior_amount / days if days > 0 else _Decimal("0")
+                quota_amount = r.get("quota_daily_cost_amount")
+                if quota_amount is None and quota is not None:
+                    quota_amount = policy.from_usd(quota)
 
                 base_item = {
                     "id": r["id"],
@@ -4969,38 +5464,43 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                     "user_name": r["user_name"],
                     "role": r["role"] or "free",
                     "today_cost_usd": today,
+                    "today_cost_amount": today_amount,
+                    "avg_prior_7d_amount": avg_amount,
+                    "quota_daily_amount": quota_amount,
                     "avg_prior_7d_usd": avg_7d,
                     "quota_daily_usd": float(quota) if quota else None,
                     "multiplier": None,
                 }
 
                 # Top spenders today
-                if today > 0:
+                if today_amount > 0:
                     top_spenders.append(dict(base_item))
 
                 # Anomaly
                 if (
                     days >= anomaly_min_history_days
-                    and today >= anomaly_min_today
-                    and avg_7d > 0
-                    and today >= _Decimal(str(anomaly_multiplier)) * avg_7d
+                    and today_amount >= anomaly_min_amount
+                    and avg_amount > 0
+                    and today_amount >= _Decimal(str(anomaly_multiplier)) * avg_amount
                 ):
-                    multiplier = float(today / avg_7d) if avg_7d > 0 else None
+                    multiplier = float(today_amount / avg_amount) if avg_amount > 0 else None
                     anomaly_item = dict(base_item)
                     anomaly_item["multiplier"] = multiplier
                     anomalies.append(anomaly_item)
 
                 # Near / over quota
-                if quota and float(quota) > 0:
-                    pct = float(today) / float(quota)
-                    if pct >= near_quota_pct:
+                if quota_amount is not None and quota_amount > 0:
+                    pct = today_amount / quota_amount
+                    if pct >= _Decimal(str(near_quota_pct)):
                         near_quota.append(dict(base_item))
 
-            top_spenders.sort(key=lambda x: x["today_cost_usd"], reverse=True)
+            top_spenders.sort(key=lambda x: x["today_cost_amount"], reverse=True)
             anomalies.sort(key=lambda x: x["multiplier"] or 0, reverse=True)
             near_quota.sort(
                 key=lambda x: (
-                    float(x["today_cost_usd"]) / x["quota_daily_usd"] if x["quota_daily_usd"] else 0
+                    x["today_cost_amount"] / x["quota_daily_amount"]
+                    if x["quota_daily_amount"]
+                    else 0
                 ),
                 reverse=True,
             )
@@ -5025,7 +5525,7 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 ],
             },
             "top_spenders_today": {
-                "count": len([s for s in top_spenders if s["today_cost_usd"] > 0]),
+                "count": len(top_spenders),
                 "top": top_spenders[:top_n],
             },
             "anomalies": {
@@ -5061,6 +5561,25 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
                 user_ids,
             )
         return {r["user_id"]: float(r["cost"]) for r in rows}
+
+    async def get_batch_usage_amount(
+        self, user_ids: list[str], period: Literal["today", "month"]
+    ) -> dict[str, Decimal]:
+        """Return exact native counters without converting rounded USD totals."""
+        if not user_ids:
+            return {}
+        if period == "today":
+            date_filter = "day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+        else:
+            date_filter = "day >= to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM') || '-01'"
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT user_id, COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost "
+                f"FROM user_daily_cost WHERE {date_filter} "
+                "AND user_id = ANY($1::text[]) GROUP BY user_id",
+                user_ids,
+            )
+        return {row["user_id"]: row["cost"] for row in rows}
 
     # -- role quota ----------------------------------------------------------
 
@@ -5100,17 +5619,37 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
             tag = await conn.execute(
                 """
                     UPDATE api_keys
-                    SET quota_daily_cost_usd = $1
+                    SET quota_daily_cost_usd = $1, quota_daily_cost_amount = $3
                     WHERE status <> 'revoked'
                       AND user_id IN (SELECT id FROM users WHERE role = $2)
                     """,
                 quota,
                 role,
+                get_accounting_policy().from_usd(quota),
             )
+            # The account quota too, for accounts with keys and without: an
+            # account without a row keeps the monthly quota its keys carry.
+            native = get_accounting_policy().native
+            daily_column = "quota_daily_cost_amount" if native else "quota_daily_cost_usd"
+            monthly_column = "quota_monthly_cost_amount" if native else "quota_monthly_cost_usd"
             await conn.execute(
-                "UPDATE organizations o SET budget_daily_usd = $1 "
-                "FROM users u WHERE u.role = $2 AND o.id = 'org_p_' || u.id",
-                quota,
+                f"""
+                    INSERT INTO account_quotas
+                        (user_id, {daily_column}, {monthly_column})
+                    SELECT u.id, $1, k.{monthly_column}
+                    FROM users u
+                    LEFT JOIN LATERAL (
+                        SELECT {monthly_column} FROM api_keys
+                        WHERE user_id = u.id
+                        ORDER BY status = 'revoked', created_at DESC
+                        LIMIT 1
+                    ) k ON TRUE
+                    WHERE u.role = $2
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        {daily_column} = EXCLUDED.{daily_column},
+                        updated_at = NOW()
+                    """,
+                get_accounting_policy().from_usd(quota) if native else quota,
                 role,
             )
         return _parse_command_tag_count(tag)
@@ -5435,21 +5974,28 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         key_hash: str,
         key_prefix: str,
         disabled_by: str | None,
+        removed: bool = False,
     ) -> None:
-        """Persist a tombstone for an env-sourced provider key."""
+        """Persist a tombstone for an env-sourced provider key.
+
+        The conflict update writes ``removed`` from this call, so a later
+        disable clears a key that had been removed.
+        """
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO disabled_provider_env_keys "
-                "(provider, key_hash, key_prefix, disabled_by) "
-                "VALUES ($1, $2, $3, $4) "
+                "(provider, key_hash, key_prefix, disabled_by, removed) "
+                "VALUES ($1, $2, $3, $4, $5) "
                 "ON CONFLICT (provider, key_hash) DO UPDATE SET "
                 "key_prefix = EXCLUDED.key_prefix, "
                 "disabled_by = EXCLUDED.disabled_by, "
-                "disabled_at = NOW()",
+                "disabled_at = NOW(), "
+                "removed = EXCLUDED.removed",
                 provider,
                 key_hash,
                 key_prefix,
                 disabled_by,
+                removed,
             )
 
     async def list_disabled_provider_env_key_hashes(self, provider: str) -> set[str]:
@@ -5457,6 +6003,15 @@ class PostgresOperationalStore(PostgresPhoneAuthMixin, OperationalStore):
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT key_hash FROM disabled_provider_env_keys WHERE provider = $1",
+                provider,
+            )
+        return {r["key_hash"] for r in rows}
+
+    async def list_removed_provider_env_key_hashes(self, provider: str) -> set[str]:
+        """Return env-key hashes an administrator removed for *provider*."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT key_hash FROM disabled_provider_env_keys WHERE provider = $1 AND removed",
                 provider,
             )
         return {r["key_hash"] for r in rows}

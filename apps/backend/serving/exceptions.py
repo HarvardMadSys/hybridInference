@@ -68,6 +68,14 @@ class UserAlreadyExistsError(AuthenticationError):
         super().__init__(f"Email {email} already registered")
 
 
+class LoginNameTakenError(UserFacingError):
+    """Another account already holds this login name (compared case-insensitively)."""
+
+    def __init__(self, login_name: str):
+        self.login_name = login_name
+        super().__init__(f"Login name '{login_name}' is already in use")
+
+
 class WeakPasswordError(AuthenticationError):
     """Password doesn't meet security requirements."""
 
@@ -97,6 +105,22 @@ class AccountSuspendedError(AuthenticationError):
         self.status = status
         self.suspension_message = suspension_message
         super().__init__(f"Account is {status}")
+
+
+class TwoFactorRequiredError(AuthenticationError):
+    """The session has to give a code from the account's authenticator first.
+
+    ``reason`` says what is missing, in the words of
+    ``serving.auth.two_factor``: ``enrollment`` (the account has no
+    authenticator yet), ``unverified`` (this session has never given a code),
+    ``environment_changed`` (it gave one from a different kind of client) or
+    ``stale`` (too long ago for a change that outlasts the session).
+    """
+
+    def __init__(self, reason: str, action: str | None = None):
+        self.reason = reason
+        self.action = action
+        super().__init__(f"Two-factor verification required ({reason})")
 
 
 # User management errors
@@ -133,17 +157,6 @@ class AmbiguousAPIKeyError(UserFacingError):
 
 class APIKeyNotFoundError(UserFacingError):
     """API key not found."""
-
-    pass
-
-
-class AgentInviteSubjectUnavailableError(UserFacingError):
-    """The invited email belongs to an account that may not sign in.
-
-    Raised before anything is written: an invitation must never lift a
-    suspension, a rejection or a pending deletion, and the link stays
-    usable if an administrator restores the account.
-    """
 
     pass
 
