@@ -194,6 +194,8 @@ async def test_making_an_organization_makes_the_accounts_of_its_connection_membe
 
     listed = (await root.get("/admin/organizations", headers=headers)).json()["organizations"]
     assert [item["id"] for item in listed] == [body["id"]]
+    names = await root.get("/admin/organizations/names", headers=headers)
+    assert names.json() == {"organizations": [{"id": body["id"], "name": "Example University"}]}
     one = await root.get(f"/admin/organizations/{body['id']}", headers=headers)
     assert one.json() == body
     assert await _audit_actions(clean_organizations, body["id"]) == ["organization.create"]
@@ -281,6 +283,7 @@ async def test_the_admin_routes_are_the_platform_administrators_alone(
 
     anonymous = await new_browser(app).get("/admin/organizations")
     as_org_admin = await alice.get("/admin/organizations", headers=alice_headers)
+    names = await alice.get("/admin/organizations/names", headers=alice_headers)
     create = await alice.post(
         "/admin/organizations",
         json={"name": "Mine", "provider_ids": ["example-univ"]},
@@ -290,6 +293,7 @@ async def test_the_admin_routes_are_the_platform_administrators_alone(
     # The role of organization administrator gives no access to /admin.
     assert anonymous.status_code in (401, 403)
     assert as_org_admin.status_code == 403
+    assert names.status_code == 403
     assert create.status_code == 403
 
 

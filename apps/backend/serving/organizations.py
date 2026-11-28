@@ -499,6 +499,9 @@ def member_view(row: dict[str, Any], organization: dict[str, Any]) -> dict[str, 
     if _has(platform) and not _organization_limit_applies(limit, platform):
         source, limit = "platform", platform
     limit_usd, limit_amount = limit
+    # Without a period the list read none of the period's figures: they are
+    # null, not zero.
+    period = row.get("period_figures", True)
     return {
         "user_id": row["user_id"],
         "email": row.get("email"),
@@ -510,9 +513,9 @@ def member_view(row: dict[str, Any], organization: dict[str, Any]) -> dict[str, 
         "joined_at": row["joined_at"],
         "last_login_at": row.get("last_login_at"),
         "last_request_at": row.get("last_request_at"),
-        "requests": row.get("requests") or 0,
-        "total_tokens": row.get("total_tokens") or 0,
-        "cost_usd": row.get("cost_usd") or 0,
+        "requests": (row.get("requests") or 0) if period else None,
+        "total_tokens": (row.get("total_tokens") or 0) if period else None,
+        "cost_usd": (row.get("cost_usd") or 0) if period else None,
         "cost_amount": row.get("cost_amount"),
         "spent_month_usd": row.get("spent_month_usd") or 0,
         "spent_month_amount": row.get("spent_month_amount"),
@@ -715,13 +718,17 @@ async def overview_view(
 
 
 async def members_view(
-    op_store: Any, organization_id: str, period: str, **filters: Any
+    op_store: Any, organization_id: str, period: str | None, **filters: Any
 ) -> tuple[int, list[dict[str, Any]]] | None:
-    """One page of members with their usage in *period*; None for no such organization."""
+    """One page of members with their usage in *period*; None for no such organization.
+
+    With no *period*, the rows have none of the period's figures (null) and no
+    trend: the request log is not read for them.
+    """
     organization = await op_store.get_organization(organization_id)
     if organization is None:
         return None
-    first_day, last_day = period_span(period)
+    first_day, last_day = period_span(period) if period is not None else (None, None)
     total, rows = await op_store.list_organization_members(
         organization_id, first_day=first_day, last_day=last_day, **filters
     )
@@ -741,7 +748,7 @@ async def members_summary_view(op_store: Any, organization_id: str) -> dict[str,
     near = await members_view(
         op_store,
         organization_id,
-        "30d",
+        None,
         limit_state="near",
         sort_by="limit_use",
         descending=True,
@@ -752,7 +759,7 @@ async def members_summary_view(op_store: Any, organization_id: str) -> dict[str,
     spenders = await members_view(
         op_store,
         organization_id,
-        "30d",
+        None,
         spent_today=True,
         sort_by="today",
         descending=True,

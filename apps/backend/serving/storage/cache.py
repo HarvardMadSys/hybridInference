@@ -1396,6 +1396,10 @@ class CachedOperationalStore(OperationalStore):
         """Every organization, by name."""
         return await self._store.list_organizations()
 
+    async def list_organization_names(self) -> list[Row]:
+        """Every organization's id and name, by name."""
+        return await self._store.list_organization_names()
+
     async def rename_organization(self, organization_id: str, name: str, **fields: Any) -> str:
         """Give an organization another name, then evict the cached auth entries."""
         outcome = await self._store.rename_organization(organization_id, name, **fields)

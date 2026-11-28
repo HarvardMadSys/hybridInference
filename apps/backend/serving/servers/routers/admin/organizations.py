@@ -19,9 +19,11 @@ from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotatio
 from serving.schemas_organization import (
     ConnectionAttachedResponse,
     CreateOrganizationRequest,
+    ListOrganizationNamesResponse,
     ListOrganizationsResponse,
     OrganizationCreatedResponse,
     OrganizationMessageResponse,
+    OrganizationName,
     OrganizationResponse,
     SetMemberRoleRequest,
     UpdateOrganizationRequest,
@@ -71,6 +73,23 @@ async def list_organizations(
     rows = await store.list_organizations()
     return ListOrganizationsResponse(
         organizations=[await _organization(store, row["id"]) for row in rows]
+    )
+
+
+# Before ``/organizations/{organization_id}``: the first route that matches answers.
+@router.get("/organizations/names", response_model=ListOrganizationNamesResponse)
+async def list_organization_names(
+    _admin_id: str = Depends(verify_admin_access),
+    op_store=Depends(get_operational_store),
+) -> ListOrganizationNamesResponse:
+    """Every organization by its id and name, for the filter of **Admin → Users**.
+
+    One read: none of the counts, connections, spend and administrators that
+    ``GET /admin/organizations`` gathers for each organization.
+    """
+    rows = await _store(op_store).list_organization_names()
+    return ListOrganizationNamesResponse(
+        organizations=[OrganizationName(id=row["id"], name=row["name"]) for row in rows]
     )
 
 

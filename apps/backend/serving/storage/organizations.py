@@ -188,6 +188,22 @@ MEMBER_ORDER = {
     "joined": "s.joined_at",
 }
 
+#: The orders that sort by a figure of the period, which needs one.
+PERIOD_ORDERS = frozenset({"requests", "tokens", "spend"})
+
+#: A member's figures of the period, from ``spent`` and ``logged``; and NULL in
+#: their place for a list read without a period.
+_PERIOD_COLUMNS = (
+    "COALESCE(spent.cost_usd, 0) AS cost_usd, "
+    "COALESCE(spent.cost_amount, 0) AS cost_amount, "
+    "COALESCE(logged.requests, 0) AS requests, "
+    "COALESCE(logged.total_tokens, 0) AS total_tokens"
+)
+_NO_PERIOD_COLUMNS = (
+    "NULL::numeric AS cost_usd, NULL::numeric AS cost_amount, "
+    "NULL::bigint AS requests, NULL::bigint AS total_tokens"
+)
+
 #: How far into its monthly limit a member is that a list may be narrowed to:
 #: ``near`` is 80% of it or more, as in Admin, and ``over`` all of it or more.
 #: A member without a limit is in neither.
@@ -640,6 +656,12 @@ class PostgresOrganizationsMixin:
         """Every organization, by name."""
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(_ORGANIZATION_SELECT + "ORDER BY lower(o.name), o.id")
+        return [dict(row) for row in rows]
+
+    async def list_organization_names(self) -> list[dict]:
+        """Every organization's id and name, by name: no count, no connection, no spend."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch("SELECT o.id, o.name FROM orgs o ORDER BY lower(o.name), o.id")
         return [dict(row) for row in rows]
 
     async def rename_organization(
@@ -1277,8 +1299,8 @@ class PostgresOrganizationsMixin:
         self,
         organization_id: str,
         *,
-        first_day: date,
-        last_day: date,
+        first_day: date | None,
+        last_day: date | None,
         search: str | None = None,
         status: str | None = None,
         user_id: str | None = None,
@@ -1297,6 +1319,9 @@ class PostgresOrganizationsMixin:
         *last_day* (UTC). The spend of today, of the last
         :data:`TREND_DAYS` days, of this month and of all time is the same for
         every period, with one value for each day of the trend (``spend_days``).
+        With no period (*first_day* and *last_day* None) none of the period's
+        figures is read, nor the trend: the request log is not scanned for a
+        page that shows neither, and each row has ``period_figures`` False.
 
         Returns how many members match with the page. *user_id* keeps one
         member; *search* matches a name or an email; *status* is a key of
@@ -1312,8 +1337,13 @@ class PostgresOrganizationsMixin:
             raise ValueError(f"unknown member status {status!r}")
         if limit_state is not None and limit_state not in LIMIT_STATES:
             raise ValueError(f"unknown limit state {limit_state!r}")
-        start, end = utc_bounds(first_day, last_day)
+        with_period = first_day is not None and last_day is not None
+        if not with_period and sort_by in PERIOD_ORDERS:
+            raise ValueError(f"the order {sort_by!r} needs a period")
         today = datetime.now(UTC).date()
+        # Without a period the two bounds are today's, and unused.
+        first_day, last_day = (first_day, last_day) if with_period else (today, today)
+        start, end = utc_bounds(first_day, last_day)
         trend_start = today - timedelta(days=TREND_DAYS - 1)
         filters = _member_filters(status, user_id, search)
         if limit_state is not None:
@@ -1336,12 +1366,27 @@ class PostgresOrganizationsMixin:
         ]
         where = _render(filters, params)
         direction = "DESC" if descending else "ASC"
-        figures = (
-            f"WITH {_SCOPE}, "
+        # The period's figures, when there is a period: its spend, and the
+        # request log's requests and tokens, the one scan of ``api_logs`` here.
+        period_figures = (
             "spent AS ("
             f"  SELECT c.user_id, SUM(c.cost_usd) AS cost_usd, SUM({_AMOUNT}) AS cost_amount "
             "  FROM user_daily_cost c JOIN scope s ON s.user_id = c.user_id "
             f"  WHERE c.day >= $3 AND c.day <= $4 AND {_SINCE_JOINED_DAY} GROUP BY c.user_id), "
+            "logged AS ("
+            "  SELECT l.user_id, COUNT(*) AS requests, "
+            "         COALESCE(SUM(l.total_tokens), 0) AS total_tokens "
+            "  FROM api_logs l JOIN scope s ON s.user_id = l.user_id "
+            f"  WHERE l.timestamp >= $5 AND l.timestamp < $6 AND {_SINCE_JOINED_LOG} "
+            "  GROUP BY l.user_id), "
+            if with_period
+            # The bounds stay parameters $3 to $6, which the filters after them
+            # count on; named here with their types and never read.
+            else "bounds AS (SELECT $3::text, $4::text, $5::timestamptz, $6::timestamptz), "
+        )
+        figures = (
+            f"WITH {_SCOPE}, "
+            f"{period_figures}"
             "month AS ("
             f"  SELECT c.user_id, SUM(c.cost_usd) AS cost_usd, SUM({_AMOUNT}) AS cost_amount "
             "  FROM user_daily_cost c JOIN scope s ON s.user_id = c.user_id "
@@ -1359,13 +1404,7 @@ class PostgresOrganizationsMixin:
             "seen AS ("
             "  SELECT c.user_id, MAX(c.last_request_at) "
             "         FILTER (WHERE c.last_request_at >= s.joined_at) AS last_request_at "
-            "  FROM user_daily_cost c JOIN scope s ON s.user_id = c.user_id GROUP BY c.user_id), "
-            "logged AS ("
-            "  SELECT l.user_id, COUNT(*) AS requests, "
-            "         COALESCE(SUM(l.total_tokens), 0) AS total_tokens "
-            "  FROM api_logs l JOIN scope s ON s.user_id = l.user_id "
-            f"  WHERE l.timestamp >= $5 AND l.timestamp < $6 AND {_SINCE_JOINED_LOG} "
-            "  GROUP BY l.user_id) "
+            "  FROM user_daily_cost c JOIN scope s ON s.user_id = c.user_id GROUP BY c.user_id) "
         )
         # One source for the count and for the page: a filter on a figure
         # narrows both.
@@ -1373,11 +1412,15 @@ class PostgresOrganizationsMixin:
             "FROM scope s JOIN users u ON u.id = s.user_id "
             "JOIN orgs o ON o.id = $1 "
             f"{_own_quota_join('s.user_id')}"
-            "LEFT JOIN spent ON spent.user_id = s.user_id "
-            "LEFT JOIN month ON month.user_id = s.user_id "
+            + (
+                "LEFT JOIN spent ON spent.user_id = s.user_id "
+                "LEFT JOIN logged ON logged.user_id = s.user_id "
+                if with_period
+                else ""
+            )
+            + "LEFT JOIN month ON month.user_id = s.user_id "
             "LEFT JOIN fixed ON fixed.user_id = s.user_id "
             "LEFT JOIN seen ON seen.user_id = s.user_id "
-            "LEFT JOIN logged ON logged.user_id = s.user_id "
             f"WHERE {where} "
         )
         page = (
@@ -1387,8 +1430,7 @@ class PostgresOrganizationsMixin:
             f"       {_OWN_QUOTA_COLUMNS}, "
             "       s.monthly_limit_usd AS member_limit_usd, "
             "       s.monthly_limit_amount AS member_limit_amount, "
-            "       COALESCE(spent.cost_usd, 0) AS cost_usd, "
-            "       COALESCE(spent.cost_amount, 0) AS cost_amount, "
+            f"       {_PERIOD_COLUMNS if with_period else _NO_PERIOD_COLUMNS}, "
             "       COALESCE(month.cost_usd, 0) AS spent_month_usd, "
             "       COALESCE(month.cost_amount, 0) AS spent_month_amount, "
             "       COALESCE(fixed.today_usd, 0) AS spent_today_usd, "
@@ -1397,8 +1439,6 @@ class PostgresOrganizationsMixin:
             "       COALESCE(fixed.week_amount, 0) AS spent_7d_amount, "
             "       COALESCE(fixed.alltime_usd, 0) AS spent_alltime_usd, "
             "       COALESCE(fixed.alltime_amount, 0) AS spent_alltime_amount, "
-            "       COALESCE(logged.requests, 0) AS requests, "
-            "       COALESCE(logged.total_tokens, 0) AS total_tokens, "
             "       seen.last_request_at "
             f"{source}"
             f"ORDER BY {MEMBER_ORDER[sort_by]} {direction} NULLS LAST, s.user_id "
@@ -1407,6 +1447,10 @@ class PostgresOrganizationsMixin:
         async with self._pool.acquire() as conn:
             total = await conn.fetchval(f"{figures}SELECT COUNT(*) {source}", *params)
             rows = [dict(row) for row in await conn.fetch(page, *params, limit, offset)]
+            if not with_period:
+                for row in rows:
+                    row["period_figures"] = False
+                return total, rows
             days = await conn.fetch(
                 f"WITH {_SCOPE} "
                 f"SELECT c.user_id, c.day, c.cost_usd, {_AMOUNT} AS cost_amount "

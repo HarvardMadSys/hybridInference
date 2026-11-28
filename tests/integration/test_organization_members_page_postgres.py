@@ -82,7 +82,8 @@ async def test_a_member_has_the_spend_of_today_of_seven_days_and_of_all_time_sin
     # Before the account was a member: in no column of the organization.
     await spend(bob_id, 20, "7.00")
 
-    listed = await alice.get(f"{MEMBERS}?sort_by=today&order=desc", headers=headers)
+    # With a period: a list without one reads no trend.
+    listed = await alice.get(f"{MEMBERS}?period=30d&sort_by=today&order=desc", headers=headers)
     detail = await alice.get(f"{MEMBERS}/{bob_id}", headers=headers)
 
     assert listed.status_code == 200, listed.text
@@ -152,6 +153,38 @@ async def test_the_list_is_narrowed_by_the_limit_and_by_spend_and_the_cards_coun
     assert spenders["top"][0]["spent_today_usd"] == 12.0
     # An administrator has no limit of the organization and spent nothing: in neither card.
     assert alice_id not in {member["user_id"] for member in near["top"] + spenders["top"]}
+    # The list each card opens is the one it counts.
+    assert await ids("limit_state=near") == (near["count"], [bob_id, carol_id])
+    assert await ids("spent_today=true&sort_by=today&order=desc") == (
+        spenders["count"],
+        [carol_id, bob_id],
+    )
+    # The cards and a list read without a period read none of its figures.
+    assert {spenders["top"][0][field] for field in ("requests", "total_tokens", "cost_usd")} == {
+        None
+    }
+
+
+async def test_the_list_reads_the_figures_of_a_period_only_when_it_is_asked_for_one(
+    app, idp, store, clean_organizations, members_sign_straight_in, spend
+):
+    state = await _organization_with_an_administrator(app, idp, store)
+    alice, headers, _alice_id = state["alice"]
+    _bob, _bob_headers, bob_id = state["bob"]
+    await spend(bob_id, 0, "2.00")
+
+    plain = await alice.get(MEMBERS, headers=headers)
+    with_period = await alice.get(f"{MEMBERS}?period=30d", headers=headers)
+    by_spend = await alice.get(f"{MEMBERS}?sort_by=spend&order=desc", headers=headers)
+
+    bob = _row(plain, bob_id)
+    assert (bob["requests"], bob["total_tokens"], bob["cost_usd"]) == (None, None, None)
+    assert bob["spent_today_usd"] == 2.0
+    assert _row(with_period, bob_id)["cost_usd"] == 2.0
+    # An order by a figure of the period reads 30 days.
+    assert by_spend.status_code == 200, by_spend.text
+    assert by_spend.json()["members"][0]["user_id"] == bob_id
+    assert by_spend.json()["members"][0]["cost_usd"] == 2.0
 
 
 async def test_the_cards_are_the_organization_administrators_alone(

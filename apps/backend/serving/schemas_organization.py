@@ -92,6 +92,19 @@ class ListOrganizationsResponse(BaseModel):
     organizations: list[OrganizationResponse]
 
 
+class OrganizationName(BaseModel):
+    """An organization by its name only, for a filter."""
+
+    id: str
+    name: str
+
+
+class ListOrganizationNamesResponse(BaseModel):
+    """Every organization of the deployment by name: one read, nothing summed."""
+
+    organizations: list[OrganizationName]
+
+
 class CreateOrganizationRequest(MoneyInput):
     """Make an organization from one SSO connection or more.
 
@@ -184,7 +197,9 @@ class SpendDay(MoneyResponse):
 class OrganizationMember(MoneyResponse):
     """One member, with its usage in the requested period.
 
-    The requests, the tokens and ``cost`` are those of the period. The four
+    The requests, the tokens and ``cost`` are those of the period, and null
+    for a list read without one (``GET /user/organization/members`` with no
+    ``period``, and the two cards above it). The four
     ``spent_*`` figures are the same for every period: today, the last 7 days,
     this month and all time, from the day the account became a member (this
     month is the whole calendar month, the figure the limit is compared with).
@@ -217,9 +232,9 @@ class OrganizationMember(MoneyResponse):
     joined_at: datetime
     last_login_at: datetime | None = None
     last_request_at: datetime | None = None
-    requests: int = 0
-    total_tokens: int = 0
-    cost_usd: float = 0.0
+    requests: int | None = 0
+    total_tokens: int | None = 0
+    cost_usd: float | None = 0.0
     cost: Decimal | None = None
     spent_month_usd: float = 0.0
     spent_month: Decimal | None = None

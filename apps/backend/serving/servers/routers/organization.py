@@ -122,10 +122,11 @@ async def get_overview(
 
 @router.get("/members", response_model=ListMembersResponse)
 async def list_members(
-    period: Period = "30d",
+    period: Period | None = None,
     search: str | None = Query(default=None, max_length=200),
     status: MemberStatus | None = None,
     limit_state: Literal["near", "over"] | None = None,
+    spent_today: bool = False,
     min_cost_today: Decimal | None = Query(default=None, ge=0),
     min_cost_month: Decimal | None = Query(default=None, ge=0),
     currency: Literal["USD", "CNY"] | None = None,
@@ -139,10 +140,13 @@ async def list_members(
     """One page of the organization's members.
 
     Each row has the spend of today, of the last 7 days, of this month and of
-    all time, whatever the period; ``period`` is that of its requests and
-    tokens. ``limit_state`` keeps the members near (80% or more) or over
-    their monthly limit. ``min_cost_today`` and ``min_cost_month`` are in
-    ``currency`` when it is given, and in USD otherwise.
+    all time, whatever the period; ``period`` is that of its requests, tokens
+    and ``cost``, which are null without one (an order by one of them reads
+    30 days). ``limit_state`` keeps the members near (80% or more) or over
+    their monthly limit, and ``spent_today`` those that spent anything today:
+    the two cards above the list (``/members/summary``) count these lists.
+    ``min_cost_today`` and ``min_cost_month`` are in ``currency`` when it is
+    given, and in USD otherwise.
 
     Raises:
         HTTPException: 409 when a threshold is in a currency that is not the
@@ -158,6 +162,8 @@ async def list_members(
             name: None if value is None else policy.from_usd(value)
             for name, value in thresholds.items()
         }
+    if period is None and sort_by in org_store.PERIOD_ORDERS:
+        period = "30d"
     found = await organizations.members_view(
         op_store,
         admin.organization_id,
@@ -165,6 +171,7 @@ async def list_members(
         search=search,
         status=status,
         limit_state=limit_state,
+        spent_today=spent_today,
         **thresholds,
         sort_by=sort_by,
         descending=order == "desc",
