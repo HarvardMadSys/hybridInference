@@ -23,7 +23,6 @@ from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditActor, AuditTarget
 from serving.auth.two_factor import has_authenticator
 from serving.config import sso as sso_config
-from serving.config.settings import is_admin_email
 from serving.model_access import (
     ORGANIZATION_DISABLED_MODELS_KEY,
     disabled_models_of,
@@ -156,16 +155,40 @@ def is_sso_only(user: Mapping[str, Any], membership: Mapping[str, Any] | None) -
 
     A member of an organization that is not a platform administrator: the
     organization owns the account, so its identity provider decides who gets
-    in. A platform administrator (the role, or an ``ADMIN_EMAILS`` address,
-    which becomes one on its next token) keeps every way in, for the day the
-    provider is not available.
+    in. A platform administrator keeps every way in, for the day the provider
+    is not available.
     """
     return membership is not None and not is_platform_administrator(user)
 
 
 def is_platform_administrator(user: Mapping[str, Any]) -> bool:
-    """Whether an account is a platform administrator, or becomes one on its next token."""
-    return user.get("role") == "admin" or is_admin_email(user.get("email"))
+    """Whether an account has the ``admin`` role.
+
+    The role only, as :func:`serving.storage.organizations.is_protected` and
+    the limits in SQL read it, so that what a member may do and what its
+    organization may do to it never disagree. An ``ADMIN_EMAILS`` address
+    gets the role at the next start of the gateway or at its next sign-in,
+    through the organization's single sign-on for a member.
+    """
+    return user.get("role") == "admin"
+
+
+async def refuses_connection(
+    op_store: Any, user: Mapping[str, Any], provider_id: str, membership: Mapping[str, Any] | None
+) -> bool:
+    """Whether a member may not sign in through, or link, the SSO connection *provider_id*.
+
+    The organization's identity provider decides who signs in to a member's
+    account, so a member signs in and links only through one of its
+    organization's connections. A connection of no organization, or of
+    another, would let in a person the organization's provider disabled. A
+    platform administrator is not held to this (:func:`is_sso_only`).
+    """
+    if not is_sso_only(user, membership):
+        return False
+    assert membership is not None
+    owner = await organization_of_provider(op_store, provider_id)
+    return owner != membership["organization_id"]
 
 
 async def signs_in_through_sso_only(op_store: Any, user: Mapping[str, Any]) -> bool:

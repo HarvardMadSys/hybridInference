@@ -142,6 +142,8 @@ async def test_a_platform_administrator_keeps_its_password_as_a_member(
     if by == "role":
         await store.update_user_fields(account_id, role="admin")
     else:
+        # The address gets the role at the password sign-in before the link,
+        # and the role is what keeps the password.
         monkeypatch.setattr(get_settings(), "admin_emails", EMAIL.upper())
 
     browser, session = await _link_by_hand(app, idp)
@@ -407,12 +409,12 @@ async def test_an_account_is_told_before_a_link_that_it_will_have_no_password(
     assert as_an_administrator["sso_only_provider"] is None
     assert still_waiting == after
     await _set_role(clean_organizations, store, carol_id, "free")
-    # The same for an address of ``ADMIN_EMAILS``, whatever its role is now.
+    # An address of ``ADMIN_EMAILS`` counts once it has the role, as for what its
+    # organization may do to it: before, it is warned like any other account.
     with monkeypatch.context() as patched:
         patched.setattr(get_settings(), "admin_emails", "CAROL@example.edu")
         named = (await carol.get("/auth/sso/identities", headers=session)).json()
-    assert named["sso_only_provider"] is None
-    assert (await carol.get("/auth/sso/identities", headers=session)).json() == offered
+    assert named == offered
 
     confirmed = await carol.post("/auth/sso/link/confirm", headers=session)
     assert confirmed.status_code == 200, confirmed.text

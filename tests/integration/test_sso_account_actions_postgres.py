@@ -556,7 +556,9 @@ async def test_the_only_way_in_cannot_be_unlinked(browser, idp, store, members_s
     refused = await browser.post(unlink, json={}, headers=headers)
 
     assert refused.status_code == 409
-    assert "Set a password" in refused.json()["detail"]
+    error = refused.json()["detail"]["error"]
+    assert error["type"] == "last_sign_in_method"
+    assert "Set a password" in error["message"]
     assert await store.get_user_identity(ISSUER, "subject-1") is not None
 
     # With a password set, the same account may unlink, confirming with the password.

@@ -50,6 +50,15 @@ class Store:
         self.created: list[dict[str, Any]] = []
         self.link_outcome: str | None = None
         self.create_succeeds = True
+        #: account id -> membership row; provider id -> owning organization.
+        self.memberships: dict[str, dict[str, Any]] = {}
+        self.connections: dict[str, str] = {}
+
+    async def get_organization_membership(self, user_id: str):
+        return self.memberships.get(user_id)
+
+    async def get_provider_organization(self, provider_id: str):
+        return self.connections.get(provider_id)
 
     def add_user(self, user_id: str, email: str | None, **fields: Any) -> dict[str, Any]:
         user = {
@@ -514,3 +523,99 @@ def test_an_identity_is_described_with_its_provider_as_configured_now(monkeypatc
     summary = sso_accounts.identity_summary(row)
     assert (summary.provider_id, summary.provider_name) == ("old-id", "old-id")
     assert summary.available is False
+
+
+# -- a member signs in through its organization's connections only ---------------
+
+
+def _member(store: Store, user_id: str = "u-1", *, role: str = "free") -> dict[str, Any]:
+    user = store.add_user(user_id, "alice@example.edu", role=role, password_hash=None)
+    store.memberships[user_id] = {"organization_id": "o-1", "role": "member"}
+    return user
+
+
+@pytest.mark.parametrize("owner", [None, "o-2"])
+async def test_a_member_is_refused_through_a_connection_its_organization_does_not_hold(
+    store, owner
+):
+    # The identity was linked before the account joined, through a provider of
+    # no organization or of another one.
+    _member(store)
+    store.add_identity("u-1")
+    if owner is not None:
+        store.connections["example-univ"] = owner
+
+    resolution = await _resolve(store)
+
+    assert resolution.refused == "organization_connection"
+    assert resolution.user is None
+
+
+async def test_a_member_signs_in_through_its_organizations_connection(store):
+    user = _member(store)
+    store.add_identity("u-1")
+    store.connections["example-univ"] = "o-1"
+
+    resolution = await _resolve(store)
+
+    assert resolution.user == user and resolution.refused is None
+
+
+async def test_a_platform_administrator_member_signs_in_through_any_connection(store):
+    user = _member(store, role="admin")
+    store.add_identity("u-1")
+
+    resolution = await _resolve(store)
+
+    assert resolution.user == user and resolution.refused is None
+
+
+@pytest.mark.parametrize("auto_link", [True, False])
+async def test_a_member_never_links_an_identity_of_another_connection(store, auto_link):
+    _member(store)
+
+    resolution = await _resolve(store, _provider(auto_link=auto_link))
+
+    # Neither linked nor left waiting: accepting a waiting link would link it.
+    assert resolution.refused == "organization_connection"
+    assert not resolution.pending_link
+    assert store.identities == []
+
+
+async def test_a_members_provider_to_confirm_with_is_one_of_its_organization(monkeypatch):
+    from datetime import UTC, datetime
+
+    offered = {
+        "https://org.example.edu": _provider(id="org", issuer="https://org.example.edu"),
+        "https://old.example.edu": _provider(id="old", issuer="https://old.example.edu"),
+    }
+    monkeypatch.setattr(
+        sso_accounts.sso_config,
+        "provider_for_identity",
+        lambda _id, issuer, _email: offered.get(issuer),
+    )
+    store = Store()
+    _member(store)
+    store.connections["org"] = "o-1"
+    store.identities = [
+        {
+            "user_id": "u-1",
+            "provider_id": "org",
+            "issuer": "https://org.example.edu",
+            "created_at": datetime(2026, 1, 1, tzinfo=UTC),
+        },
+        {
+            "user_id": "u-1",
+            "provider_id": "old",
+            "issuer": "https://old.example.edu",
+            "created_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "last_login_at": datetime(2026, 6, 1, tzinfo=UTC),
+        },
+    ]
+
+    # The identity used last is not the organization's: the member confirms
+    # at the organization's provider.
+    assert (await sso_accounts.account_provider(store, "u-1")).id == "org"
+
+    store.identities = store.identities[1:]
+    assert await sso_accounts.account_provider(store, "u-1") is None

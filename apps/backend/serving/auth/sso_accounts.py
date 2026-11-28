@@ -47,6 +47,7 @@ RefusalCode = Literal[
     "suspended",
     "inactive",
     "unavailable",
+    "organization_connection",
     "failed",
 ]
 
@@ -167,10 +168,17 @@ async def account_provider(op_store: Any, user_id: str) -> SsoProvider | None:
         # A store that does not keep identities has none to offer.
         return None
     identities.sort(key=lambda row: row.get("last_login_at") or row["created_at"], reverse=True)
+    membership = await organizations.membership_of(op_store, user_id)
+    user = (await op_store.get_user_by_id(user_id) or {}) if membership else {}
     for identity in identities:
         provider = _provider_of(identity)
-        if provider is not None:
-            return provider
+        if provider is None:
+            continue
+        # A member signs in, and confirms, only through its organization's
+        # connections; an identity it linked before it joined is not one.
+        if await organizations.refuses_connection(op_store, user, provider.id, membership):
+            continue
+        return provider
     return None
 
 
@@ -211,6 +219,15 @@ async def _resolve(
         refusal = status_refusal(user.get("status"))
         if refusal is not None:
             return Resolution(refused=refusal)
+        membership = await organizations.membership_of(op_store, user["id"])
+        if await organizations.refuses_connection(op_store, user, provider.id, membership):
+            # The account is a member, and this provider is not one of its
+            # organization's connections: only those sign a member in.
+            logger.warning(
+                f"Single sign-on at {provider.id} refused member {user['id']}: "
+                "the provider is not a connection of its organization"
+            )
+            return Resolution(refused="organization_connection")
         return Resolution(user=user, identity_id=linked["id"])
 
     if not email_trusted(provider, identity):
@@ -229,10 +246,15 @@ async def _resolve(
             # The provider recreated the user, or gave the address to someone
             # else. The gateway cannot tell which, so it replaces nothing.
             return Resolution(refused="identity_conflict")
+        membership = await organizations.membership_of(op_store, user["id"])
+        if await organizations.refuses_connection(op_store, user, provider.id, membership):
+            # Linked, this identity would sign the member in through a provider
+            # its organization does not hold. Before the pending link too:
+            # accepting one would link it.
+            return Resolution(refused="organization_connection")
         if not await may_auto_link(provider, user):
             return Resolution(pending_link=True)
         identity_id = generate_ulid()
-        membership = await organizations.membership_of(op_store, user["id"])
         outcome = await op_store.link_user_identity(
             identity_id=identity_id,
             user_id=user["id"],

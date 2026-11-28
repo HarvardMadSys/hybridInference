@@ -415,8 +415,51 @@ async def test_a_member_cannot_disconnect_the_identity_of_its_organization(
     )
 
     assert refused.status_code == 409
-    assert "belongs to your organization" in refused.json()["detail"]
+    # The console tells the refusals apart by the code, not the sentence.
+    error = refused.json()["detail"]["error"]
+    assert error["type"] == "organization_identity"
+    assert "belongs to your organization" in error["message"]
     assert await store.get_user_identity(ISSUER, "subject-1") is not None
+
+
+async def test_a_member_signs_in_only_through_a_connection_of_its_organization(
+    app, idp, store, members_sign_straight_in
+):
+    root, headers, _ = await _platform_admin(app, store)
+    organization = await _make_organization(root, headers)
+    await _member(app, idp, store)
+    # Detached, the connection is no organization's; the account stays a member.
+    path = f"/admin/organizations/{organization['organization']['id']}/connections/example-univ"
+    assert (await root.delete(path, headers=headers)).status_code == 200
+
+    browser = new_browser(app)
+    refused = await answer(browser, idp, await start(browser), sub="subject-1", email=EMAIL)
+
+    assert location(refused) == ("/login", {"sso_error": ["organization_connection"]})
+    assert "refresh_token" not in browser.cookies
+
+    # Attached again, the same identity signs the member in.
+    assert (await root.put(path, headers=headers)).status_code == 200
+    again = new_browser(app)
+    done = await answer(again, idp, await start(again), sub="subject-1", email=EMAIL)
+    assert location(done)[1].get("sso") == ["complete"]
+
+
+async def test_a_member_links_no_identity_of_a_connection_its_organization_does_not_hold(
+    app, idp, store, members_sign_straight_in
+):
+    root, headers, _ = await _platform_admin(app, store)
+    organization = await _make_organization(root, headers)
+    alice, alice_headers, _ = await _member(app, idp, store)
+    path = f"/admin/organizations/{organization['organization']['id']}/connections/example-univ"
+    assert (await root.delete(path, headers=headers)).status_code == 200
+
+    refused = await alice.post(
+        "/auth/sso/identities/link", json={"email": EMAIL}, headers=alice_headers
+    )
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"]["type"] == "organization_connection"
 
 
 # -- who reaches the organization console ---------------------------------------------

@@ -23,7 +23,6 @@ import asyncpg
 
 from serving.accounting import get_accounting_policy
 from serving.audit import AuditTarget, audit_columns
-from serving.config.settings import admin_email_addresses
 from serving.model_access import normalize_disabled_models
 from serving.storage.audit_schema import insert_audit_row
 
@@ -398,13 +397,11 @@ async def lock_for_sign_in(conn: Any) -> None:
 
 
 #: A member that is not a platform administrator, as ``users u``: the account
-#: that signs in through single sign-on only. ``{exempt}`` is the parameter
-#: that holds the ``ADMIN_EMAILS`` addresses, which make an administrator of an
-#: account whose role does not say so yet.
-_SSO_ONLY_ACCOUNT = (
-    "u.role IS DISTINCT FROM 'admin' "
-    "AND NOT COALESCE(lower(u.email) = ANY(${exempt}::text[]), FALSE)"
-)
+#: that signs in through single sign-on only. The role decides, as everywhere an
+#: organization asks (:func:`is_protected`): an ``ADMIN_EMAILS`` address is a
+#: platform administrator once it has the role, which it gets at the next start
+#: of the gateway or at its next sign-in.
+_SSO_ONLY_ACCOUNT = "u.role IS DISTINCT FROM 'admin'"
 
 
 async def close_password_sign_in(conn: Any, user_ids: Sequence[str]) -> None:
@@ -418,15 +415,14 @@ async def close_password_sign_in(conn: Any, user_ids: Sequence[str]) -> None:
     """
     if not user_ids:
         return
-    members = f"u.id = ANY($1::text[]) AND {_SSO_ONLY_ACCOUNT.format(exempt=2)}"
-    arguments = (list(user_ids), admin_email_addresses())
+    members = f"u.id = ANY($1::text[]) AND {_SSO_ONLY_ACCOUNT}"
     await conn.execute(
         f"DELETE FROM password_reset_tokens t USING users u WHERE t.user_id = u.id AND {members}",
-        *arguments,
+        list(user_ids),
     )
     await conn.execute(
         f"UPDATE users u SET password_hash = NULL WHERE u.password_hash IS NOT NULL AND {members}",
-        *arguments,
+        list(user_ids),
     )
 
 
@@ -439,9 +435,8 @@ async def signs_in_through_sso_only(conn: Any, user_id: str) -> bool:
     return bool(
         await conn.fetchval(
             "SELECT 1 FROM org_memberships m JOIN users u ON u.id = m.user_id "
-            f"WHERE m.user_id = $1 AND {_SSO_ONLY_ACCOUNT.format(exempt=2)}",
+            f"WHERE m.user_id = $1 AND {_SSO_ONLY_ACCOUNT}",
             user_id,
-            admin_email_addresses(),
         )
     )
 

@@ -146,6 +146,27 @@ def _redirect(path: str) -> RedirectResponse:
     return RedirectResponse(path, status_code=302)
 
 
+#: The machine-readable codes of the refusals an account's own SSO pages tell
+#: apart, in ``error.type`` of the 409 body: the console reads the code, not
+#: the sentence, which may change.
+ORGANIZATION_IDENTITY = "organization_identity"
+LAST_SIGN_IN_METHOD = "last_sign_in_method"
+ORGANIZATION_CONNECTION = "organization_connection"
+
+#: What a member is told when it links an identity its organization does not hold.
+ORGANIZATION_CONNECTION_DETAIL = (
+    "This account belongs to an organization. It connects only the single sign-on "
+    "of its organization."
+)
+
+
+def _conflict(code: str, message: str) -> HTTPException:
+    """A 409 that names its reason by *code* (``error.type``) beside the sentence."""
+    return HTTPException(
+        status_code=409, detail={"error": {"type": code, "message": message, "code": 409}}
+    )
+
+
 def _login_error(code: str) -> RedirectResponse:
     return _redirect(_with_param(_LOGIN_PAGE, "sso_error", code))
 
@@ -578,6 +599,11 @@ async def _finish_reauth(
     if not sso_accounts.serves(provider, linked):
         # As for a sign-in: only the provider the identity was linked through.
         return _flow_error(flow, "failed")
+    account = await op_store.get_user_by_id(flow["user_id"]) or {}
+    membership = await organizations.membership_of(op_store, flow["user_id"])
+    if await organizations.refuses_connection(op_store, account, provider.id, membership):
+        # As for a sign-in: a member confirms at its organization's provider only.
+        return _flow_error(flow, ORGANIZATION_CONNECTION)
     earliest = flow["created_at"] - timedelta(seconds=oidc.CLOCK_SKEW_SECONDS)
     if identity.authenticated_at is None or identity.authenticated_at < earliest:
         return _flow_error(flow, "failed")
@@ -618,6 +644,9 @@ async def _finish_link(
         # Checked when the flow started; the account's email may have changed since.
         return _flow_error(flow, "failed")
     membership = await organizations.membership_of(op_store, flow["user_id"])
+    if await organizations.refuses_connection(op_store, account, provider.id, membership):
+        # Checked when the flow started; the account may have joined since.
+        return _flow_error(flow, ORGANIZATION_CONNECTION)
     unlinked = await op_store.get_user_identity(identity.issuer, identity.subject) is None
     if unlinked and identity.email:
         holder = await op_store.get_user_by_email(identity.email)
@@ -730,10 +759,15 @@ async def confirm_pending_link(
             detail="This single sign-on belongs to a different email address than the account "
             "you are signed in to.",
         )
+    membership = await organizations.membership_of(op_store, current_user["user_id"])
+    account = await op_store.get_user_by_id(current_user["user_id"]) or {}
+    if await organizations.refuses_connection(
+        op_store, account, pending["provider_id"], membership
+    ):
+        raise _conflict(ORGANIZATION_CONNECTION, ORGANIZATION_CONNECTION_DETAIL)
     if await op_store.consume_sso_pending_link(token_hash) is None:
         raise HTTPException(status_code=404, detail="No single sign-on is waiting to be linked.")
     _clear_cookie(response, _link_cookie())
-    membership = await organizations.membership_of(op_store, current_user["user_id"])
     outcome = await op_store.link_user_identity(
         identity_id=generate_ulid(),
         user_id=current_user["user_id"],
@@ -978,6 +1012,10 @@ async def link_identity(
             detail="Only an account with an email of this organization can connect its "
             "single sign-on.",
         )
+    account = await op_store.get_user_by_id(current_user["user_id"]) or {}
+    membership = await organizations.membership_of(op_store, current_user["user_id"])
+    if await organizations.refuses_connection(op_store, account, provider.id, membership):
+        raise _conflict(ORGANIZATION_CONNECTION, ORGANIZATION_CONNECTION_DETAIL)
     await _confirm_owner(
         request, op_store, current_user, password=body.password, purpose="link_sso"
     )
@@ -1012,9 +1050,9 @@ async def unlink_identity(
     """
     if await organizations.is_organization_identity(op_store, current_user["user_id"], identity_id):
         # Before the confirmation, which is good only once.
-        raise HTTPException(
-            status_code=409,
-            detail="This single sign-on belongs to your organization and cannot be disconnected.",
+        raise _conflict(
+            ORGANIZATION_IDENTITY,
+            "This single sign-on belongs to your organization and cannot be disconnected.",
         )
     await _confirm_owner(
         request, op_store, current_user, password=body.password, purpose="unlink_sso"
@@ -1025,9 +1063,9 @@ async def unlink_identity(
     if outcome == sso_store.NOT_FOUND:
         raise HTTPException(status_code=404, detail="No such single sign-on on this account.")
     if outcome == sso_store.LAST_SIGN_IN:
-        raise HTTPException(
-            status_code=409,
-            detail="This is the only way to sign in to this account. Set a password before "
+        raise _conflict(
+            LAST_SIGN_IN_METHOD,
+            "This is the only way to sign in to this account. Set a password before "
             "disconnecting it.",
         )
     await log_admin_action(
