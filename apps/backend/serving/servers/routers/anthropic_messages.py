@@ -290,7 +290,7 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
         # only. identity.py used to pass str(exc) here -- a raw PEM/key
         # misconfiguration string, from an unauthenticated endpoint -- and that
         # is the leak this branch was famous for; it is fixed at the raise site,
-        # and tests/unit/middleware/test_error_redaction.py scans the builders
+        # and tests/unit/serving/servers/middleware/test_error_redaction.py scans the builders
         # so it cannot creep back.
         #
         # On the Anthropic surfaces these dict bodies are NOT Anthropic-shaped,

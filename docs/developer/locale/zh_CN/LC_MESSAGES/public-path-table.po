@@ -187,10 +187,10 @@ msgstr "`apps/frontend/src/lib/server/gatewayRoutes.test.ts` 把网关的 route 
 
 #: ../developer/public-path-table.md:71
 msgid ""
-"`tests/unit/middleware/test_trailing_slash.py` checks that the gateway's "
+"`tests/unit/serving/servers/middleware/test_trailing_slash.py` checks that the gateway's "
 "own trailing-slash redirect covers the `entry_split` prefixes."
 msgstr ""
-"`tests/unit/middleware/test_trailing_slash.py` 检查网关自己的尾斜杠重定向覆盖了 "
+"`tests/unit/serving/servers/middleware/test_trailing_slash.py` 检查网关自己的尾斜杠重定向覆盖了 "
 "`entry_split` 前缀。"
 
 #: ../developer/public-path-table.md:74
@@ -920,4 +920,3 @@ msgid ""
 msgstr ""
 "把路径加到上面的表中。在清单、route 文件、`next.config.js` 和中间件的 `matcher` 一致之前，[清单](#the-"
 "manifest)一节中列出的测试都会失败。"
-

@@ -4,7 +4,7 @@ Keeps what ``serving.storage.two_factor`` keeps -- an account's pending and
 confirmed secrets, the last time step it accepted, its recovery codes, and what
 each session has proved -- with the same answers, so a route test exercises the
 real policy against rows it can read back. The SQL itself is covered by the
-``dbtest`` tier (``tests/integration/test_two_factor_postgres.py``).
+``dbtest`` tier (``tests/integration/serving/storage/test_two_factor_postgres.py``).
 """
 
 from __future__ import annotations

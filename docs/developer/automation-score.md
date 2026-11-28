@@ -180,4 +180,4 @@ python ops/db/analysis/user_automation_score.py --email user@example.com
 | Admin dashboard | A per-user button and a bulk "Automation" column in the Users tab |
 | CLI | `ops/db/analysis/user_automation_score.py` |
 
-The admin endpoints and the CLI share one module, `serving.analytics.automation_score`, for the method and the SQL. Its pure scoring functions have no database dependency and are tested in `tests/unit/test_user_automation_score.py`.
+The admin endpoints and the CLI share one module, `serving.analytics.automation_score`, for the method and the SQL. Its pure scoring functions have no database dependency and are tested in `tests/unit/serving/analytics/test_user_automation_score.py`.

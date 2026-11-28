@@ -1,0 +1,679 @@
+"""Shared fixtures for tests of the HTTP surface: the app, its clients, its environment.
+
+Two directory conftests re-export them with ``import *``:
+``tests/unit/serving/servers/conftest.py`` and
+``tests/integration/serving/servers/conftest.py``. That gives every fixture,
+the autouse ones included, the scope of those two trees and no other.
+"""
+
+import asyncio
+import contextlib
+import os
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+# Add project root to Python path
+project_root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(project_root))
+
+from datetime import UTC
+
+import pytest
+import pytest_asyncio
+from _pytest.fixtures import getfixturemarker
+from fastapi import FastAPI
+from httpx import AsyncClient
+
+from routing.routers import FixedRouter
+from serving.servers.deps import AppServices
+from serving.storage.base import LogStore, OperationalStore
+from serving.storage.database import DatabaseLogger
+from tests.fixtures import postgres
+from tests.fixtures.auth_helpers import (
+    assert_test_db_from_pool,
+    assert_test_db_name,
+    build_auth_test_env_defaults,
+)
+
+# ============================================================================
+# Session-level fixtures
+# ============================================================================
+
+
+async def _skip_if_test_db_unavailable(context: str = "") -> None:
+    """Skip (or, under TEST_DB_REQUIRED, fail) before app startup starts retrying."""
+    conn = await postgres.connect(timeout=1)
+    await conn.close()
+
+
+def _ensure_worker_database(db_name: str) -> None:
+    """Create this xdist worker's database if it does not exist yet.
+
+    A database it cannot create is left for the per-test connection check,
+    which skips or fails with the reason. This runs in a session-scoped autouse
+    fixture, so it must not skip itself: that would skip every server test,
+    including the many that never touch a database. ``pytest.skip`` raises a
+    ``BaseException``, hence the explicit outcome types.
+    """
+    with contextlib.suppress(Exception, pytest.skip.Exception, pytest.fail.Exception):
+        asyncio.run(postgres.ensure_database(db_name))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def auth_test_env():
+    """Force-set environment variables so tests never hit production.
+
+    Uses direct assignment (NOT setdefault) to guarantee test values
+    override any .env / inherited env regardless of load order.
+    Original values are restored when the session ends.
+    """
+    db = postgres.target()
+    if db.name != db.base_name:
+        # Only xdist needs a per-worker database. The base one is provisioned
+        # by the postgres service in CI, or by `make test-db` locally.
+        _ensure_worker_database(db.name)
+    shared_defaults = build_auth_test_env_defaults(
+        {
+            # TEST_DB_* stay as given; DB_* point the gateway at this worker's
+            # database (tests/fixtures/postgres.py).
+            **db.app_env(),
+            "COOKIE_SECURE": "0",
+            "API_KEY_SECRET": "test-api-key-secret",
+            "JWT_SECRET_KEY": "test-secret-key-32-chars-long!!",
+            "BASE_URL": "http://test",
+            "METRICS_ENABLED": "0",
+            "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "10.00",
+            "ADMIN_TOKEN": "test-admin-token",
+            "TURNSTILE_SECRET_KEY": "",
+        }
+    )
+    all_vars = dict(shared_defaults)
+    saved = {k: os.environ.get(k) for k in all_vars}
+
+    for key, value in all_vars.items():
+        os.environ[key] = value
+
+    yield
+
+    # Restore original environment
+    for key, original in saved.items():
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+
+
+# ============================================================================
+# Per-test signup rate-limit reset (prevents bleed across tests since
+# ASGITransport gives every request the same default client host).
+# ============================================================================
+
+
+@pytest.fixture(autouse=True)
+def _reset_signup_rate_limit():
+    from serving.utils.signup_rate_limit import reset_signup_rate_limit_state
+
+    reset_signup_rate_limit_state()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_login_rate_limit():
+    from serving.utils.login_rate_limit import reset_login_rate_limit_state
+
+    reset_login_rate_limit_state()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_mail_rate_limit():
+    from serving.utils.mail_rate_limit import reset_mail_rate_limit_state
+
+    reset_mail_rate_limit_state()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_auth_failure_block():
+    from serving.utils.auth_failure_blocklist import reset_auth_failure_block_state
+
+    reset_auth_failure_block_state()
+    yield
+
+
+# ============================================================================
+# Mock fixtures (for non-auth tests)
+# ============================================================================
+
+
+@pytest.fixture
+def mock_env(monkeypatch):
+    """Mock environment variables for testing."""
+    test_env = {
+        "DB_ENABLED": "false",  # Disable DB in tests by default
+        "LOCAL_DEPLOYMENT_URL": "http://localhost:8001",
+    }
+    for key, value in test_env.items():
+        monkeypatch.setenv(key, value)
+    # Clear cached settings so bootstrap reads the test env
+    from serving.config.settings import get_settings
+
+    get_settings.cache_clear()
+    yield test_env
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def mock_router():
+    """Create a mock FixedRouter with test routes."""
+    router = FixedRouter()
+
+    # Create mock adapter
+    mock_adapter = MagicMock()
+    mock_adapter.config.provider = "test"
+    mock_adapter.config.base_url = "http://test.local"
+    mock_adapter.config.context_length = 8192
+    mock_adapter.config.max_output_length = 4096
+    mock_adapter.config.supported_params = ["temperature", "max_tokens"]
+    mock_adapter.config.supports_tools = False
+    mock_adapter.config.supports_structured_output = False
+    mock_adapter.config.id = "test-model"
+    mock_adapter.config.name = "Test Model"
+    mock_adapter.config.quantization = "bf16"
+    mock_adapter.config.input_modalities = ["text"]
+    mock_adapter.config.output_modalities = ["text"]
+    mock_adapter.config.pricing = {"prompt": "0", "completion": "0"}
+    mock_adapter.config.pricing_currency = "USD"
+
+    # Register test route
+    router.register_route("test-model", [(mock_adapter, 1.0)])
+
+    return router
+
+
+@pytest.fixture
+def mock_db_logger():
+    """Create a mock database logger."""
+    logger = MagicMock(spec=DatabaseLogger)
+    logger.initialize = AsyncMock()
+    logger.cleanup = AsyncMock()
+    logger.log_request = AsyncMock()
+    logger.get_stats = AsyncMock(return_value=[])
+
+    # Mock the pool and connection context managers
+    mock_pool = MagicMock()
+    mock_conn = MagicMock()
+    mock_acquire = MagicMock()
+
+    # Setup the context manager chain: pool.acquire().__aenter__()
+    mock_acquire.__aenter__ = AsyncMock(return_value=mock_conn)
+    mock_acquire.__aexit__ = AsyncMock(return_value=None)
+    mock_pool.acquire = MagicMock(return_value=mock_acquire)
+
+    # Attach pool to logger
+    logger.pool = mock_pool
+
+    return logger
+
+
+@pytest.fixture
+def mock_operational_store():
+    """Create a mock operational store with all methods as AsyncMock."""
+    store = MagicMock(spec=OperationalStore)
+    for attr_name in dir(OperationalStore):
+        if not attr_name.startswith("_"):
+            method = getattr(OperationalStore, attr_name)
+            if callable(method):
+                # The admin key list turns this into a set. A bare AsyncMock
+                # returns a MagicMock, which is not iterable, so the list fails
+                # closed. Nothing is removed unless a test says so.
+                if attr_name == "list_removed_provider_env_key_hashes":
+                    setattr(store, attr_name, AsyncMock(return_value=set()))
+                else:
+                    setattr(store, attr_name, AsyncMock())
+
+    # The merged auth+spend lookup answers like the two-query path it
+    # replaces (issue #185): delegate to the identity lookup plus the spend
+    # counter, so fixtures that configure only those two methods keep working.
+    async def _merged(key_hash: str):
+        row = await store.get_auth_context_by_key_hash(key_hash)
+        if row is None:
+            return None
+        return {**row, "cost_usd": await store.get_user_cost_today(row["user_id"])}
+
+    store.get_auth_context_with_spend = AsyncMock(side_effect=_merged)
+    return store
+
+
+@pytest.fixture
+def mock_log_store():
+    """Create a mock log store with all methods as AsyncMock."""
+    store = MagicMock(spec=LogStore)
+    for attr_name in dir(LogStore):
+        if not attr_name.startswith("_"):
+            method = getattr(LogStore, attr_name)
+            if callable(method):
+                setattr(store, attr_name, AsyncMock())
+    # Sensible defaults
+    store.get_user_cost_today = AsyncMock(return_value=0.0)
+    store.get_user_cost_period = AsyncMock(return_value=0.0)
+    store.get_batch_usage = AsyncMock(return_value={})
+    _zero_usage = {
+        "requests": 0,
+        "cost_usd": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    store.get_user_usage_detail = AsyncMock(
+        return_value={window: dict(_zero_usage) for window in ("today", "week", "month", "alltime")}
+    )
+    store.log_request = AsyncMock()
+    return store
+
+
+@pytest_asyncio.fixture
+async def app_services(mock_router, mock_db_logger, mock_operational_store, mock_log_store):
+    """Create AppServices instance for testing."""
+    services = AppServices(
+        router=mock_router,
+        db_logger=mock_db_logger,
+        operational_store=mock_operational_store,
+        log_store=mock_log_store,
+        routing_manager=None,
+    )
+    yield services
+
+    # Cleanup
+    if services.db_logger:
+        with contextlib.suppress(Exception):
+            # Suppress teardown errors to avoid masking test results
+            await services.db_logger.cleanup()
+
+
+@pytest_asyncio.fixture
+async def test_app(app_services):
+    """Create a FastAPI app instance for testing."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.services = app_services
+        yield
+        # Cleanup handled by app_services fixture
+
+    app = FastAPI(title="Test API Server", version="2.0.0", lifespan=lifespan)
+
+    # Manually set services for testing (lifespan may not trigger in test client)
+    app.state.services = app_services
+
+    # Import and register routes from new modular structure
+    from serving.servers.routers import auth_routes, health, models, user_routes
+
+    # Include routers (they have their own routes defined)
+    app.include_router(health.router)
+    app.include_router(models.router)
+    app.include_router(auth_routes.router)
+    app.include_router(user_routes.router)
+
+    return app
+
+
+@pytest_asyncio.fixture
+async def test_client(test_app):
+    """Create an async test client."""
+    from httpx import ASGITransport
+
+    transport = ASGITransport(app=test_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+# ============================================================================
+# Auth-specific fixtures (use real app with lifespan)
+# ============================================================================
+
+
+@pytest_asyncio.fixture
+async def auth_app(auth_test_env, monkeypatch):
+    """App instance with lifespan context for auth tests.
+
+    This fixture creates a fresh app instance and manages its lifespan,
+    ensuring app.state.services is properly initialized.
+
+    Depends on auth_test_env to ensure test environment variables are set
+    and settings cache is cleared.
+
+    Returns:
+        FastAPI: App instance with initialized services in app.state.services
+    """
+    # Layer 2a: pre-flight check BEFORE create_app() / lifespan can run
+    # DB init (CREATE TABLE, ALTER, admin seed) to prevent schema side-effects.
+    assert_test_db_name(os.environ.get("DB_NAME", ""), context="auth_app pre-flight DB_NAME")
+    await _skip_if_test_db_unavailable(context="auth_app pre-flight connection")
+
+    # Clear settings cache to pick up test environment variables
+    from serving.config import settings as settings_module
+    from serving.config.settings import get_settings
+    from serving.servers.app import create_app
+    from serving.servers.routers import auth_routes
+
+    get_settings.cache_clear()
+    test_settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", test_settings)
+    monkeypatch.setattr(auth_routes, "settings", test_settings)
+
+    app = create_app()
+
+    # Manually trigger lifespan startup
+    async with app.router.lifespan_context(app):
+        # Layer 2b: post-startup verification against the live connection
+        # in case settings/dotenv overrode the env var during bootstrap.
+        db_logger = getattr(getattr(app.state, "services", None), "db_logger", None)
+        if db_logger and getattr(db_logger, "pool", None):
+            await assert_test_db_from_pool(db_logger.pool, context="auth_app fixture")
+        await _complete_first_run_setup(app)
+        yield app
+
+
+async def _complete_first_run_setup(app: FastAPI) -> None:
+    """Record the test deployment as set up.
+
+    On a test database without users, bootstrap leaves first-run setup
+    pending, and ``/auth/signup`` answers 503 until it completes. These tests
+    exercise accounts, not setup.
+    """
+    from datetime import datetime
+
+    from serving.setup_state import SETUP_CODE_KEY, SETUP_MARKER_KEY, mark_setup_completed
+
+    op_store = getattr(getattr(app.state, "services", None), "operational_store", None)
+    if op_store is not None:
+        if await op_store.get_setting(SETUP_MARKER_KEY) is None:
+            await op_store.set_setting(
+                SETUP_MARKER_KEY, datetime.now(UTC).isoformat(), "str", "tests"
+            )
+        # Completing setup deletes the code; do the same here.
+        await op_store.delete_setting(SETUP_CODE_KEY)
+    mark_setup_completed()
+
+
+@pytest_asyncio.fixture
+async def auth_client(auth_app):
+    """Async HTTP client with FastAPI lifespan enabled for auth tests.
+
+    CRITICAL: Uses AsyncClient with app parameter to ensure
+    app.state.services is initialized before tests run.
+
+    This client uses the REAL app with real database and services,
+    unlike test_client which uses mocks.
+
+    Usage:
+        async def test_login(auth_client):
+            response = await auth_client.post("/auth/login", json={...})
+            assert response.status_code == 200
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    # Use the app from auth_app fixture (lifespan already managed)
+    transport = ASGITransport(app=auth_app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+
+
+@pytest_asyncio.fixture
+async def require_db(auth_app):
+    """Skip tests that require database if not available.
+
+    Returns the operational store from the app services.
+
+    Usage:
+        async def test_user_creation(auth_client, require_db):
+            # require_db is the operational store
+            await require_db.update_user_fields(user_id, email_verified=True)
+    """
+    services = getattr(auth_app.state, "services", None)
+    op_store = getattr(services, "operational_store", None) if services else None
+    if op_store is None:
+        postgres.database_unavailable(
+            "The gateway started without an operational store (is the test database up?)"
+        )
+    return op_store
+
+
+# ============================================================================
+# Utility fixtures
+# ============================================================================
+
+
+@pytest.fixture
+def temp_models_yaml(tmp_path):
+    """Create a temporary models.yaml for testing."""
+    models_yaml = tmp_path / "test_models.yaml"
+    content = """
+models:
+  - id: test-model-1
+    name: Test Model 1
+    provider: vllm
+    base_url: ${LOCAL_DEPLOYMENT_URL}
+    context_length: 8192
+    max_output_length: 4096
+    aliases: ["test-alias-1"]
+    route:
+      - kind: vllm
+        weight: 1.0
+        base_url: ${LOCAL_DEPLOYMENT_URL}
+
+  - id: test-model-2
+    name: Test Model 2
+    provider: zai
+    base_url: http://remote.test
+    api_key: test-key
+    context_length: 16384
+    max_output_length: 8192
+    aliases: ["test-alias-2"]
+    route:
+      - kind: zai
+        weight: 1.0
+        base_url: http://remote.test
+        api_key: test-key
+"""
+    models_yaml.write_text(content)
+    return str(models_yaml)
+
+
+@pytest.fixture
+def temp_routing_yaml(tmp_path):
+    """Create a temporary routing.yaml for testing."""
+    routing_yaml = tmp_path / "test_routing.yaml"
+    content = """
+default_router: fixed
+routing_parameter:
+  local_fraction: 0.7
+timeout: 2
+health_check: 0
+local_deployment:
+  - endpoint: ${LOCAL_DEPLOYMENT_URL:-http://localhost:8001}
+    models:
+      - test-model-1
+remote_deployment:
+  - endpoint: http://remote.test
+    models:
+      - test-model-2
+"""
+    routing_yaml.write_text(content)
+    return str(routing_yaml)
+
+
+# ============================================================================
+# Anthropic compat router fixtures
+# ============================================================================
+
+ANTHROPIC_TEST_API_KEY = "hyi-anthropic-compat-test"
+
+
+@pytest_asyncio.fixture
+async def anthropic_compat_router():
+    """FixedRouter with one anthropic-kind and one zai-kind real adapter."""
+    from routing.routers import FixedRouter
+    from serving.adapters import AnthropicAdapter, OpenAICompatAdapter
+    from serving.adapters.base import ModelConfig
+
+    re = FixedRouter()
+
+    anthropic_cfg = ModelConfig(
+        id="claude-opus-4.7",
+        name="Claude Opus 4.7",
+        provider="anthropic",
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant-test",
+        provider_model_id="claude-opus-4-7",
+        max_output_length=1024,
+        supports_tools=True,
+        supported_params=["temperature", "max_tokens", "top_p", "stream", "tools", "tool_choice"],
+        pricing={
+            "prompt": "5.0",
+            "completion": "25.0",
+            "image": "0",
+            "request": "0",
+            "input_cache_reads": "0.5",
+            "input_cache_writes": "6.25",
+        },
+    )
+    zai_cfg = ModelConfig(
+        id="glm-4.7",
+        name="GLM-4.7",
+        provider="zai",
+        base_url="https://example-zai.test",
+        api_key="zai-test",
+        chat_path="/chat/completions",
+        max_output_length=1024,
+        supports_tools=True,
+        supported_params=["temperature", "max_tokens", "stop", "stream", "tools", "tool_choice"],
+        pricing={
+            "prompt": "0.6",
+            "completion": "2.2",
+            "image": "0",
+            "request": "0",
+            "input_cache_reads": "0.11",
+            "input_cache_writes": "0",
+        },
+    )
+    re.register_route("claude-opus-4.7", [(AnthropicAdapter(anthropic_cfg), 1.0)])
+    re.register_route("glm-4.7", [(OpenAICompatAdapter(zai_cfg), 1.0)])
+    return re
+
+
+@pytest_asyncio.fixture
+async def anthropic_app_services(
+    anthropic_compat_router, mock_db_logger, mock_operational_store, mock_log_store
+):
+    """AppServices instance for anthropic compat router tests."""
+    from serving.servers.deps import AppServices
+    from serving.servers.routers.completions_logging import CompletionsLogger
+
+    completions_logger = CompletionsLogger(log_store=mock_log_store)
+    services = AppServices(
+        router=anthropic_compat_router,
+        db_logger=mock_db_logger,
+        operational_store=mock_operational_store,
+        log_store=mock_log_store,
+        routing_manager=None,
+        completions_logger=completions_logger,
+    )
+    yield services
+    await completions_logger.stop(timeout=0.1)
+
+
+@pytest_asyncio.fixture
+async def anthropic_test_app(anthropic_app_services):
+    """Test FastAPI app with the anthropic_messages router mounted and stubbed
+    auth that accepts ANTHROPIC_TEST_API_KEY.
+    """
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI, Header, HTTPException
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.services = anthropic_app_services
+        yield
+
+    app = FastAPI(title="Anthropic Compat Test App", lifespan=lifespan)
+    app.state.services = anthropic_app_services
+
+    from serving.servers.auth import verify_api_key, verify_api_key_for_balance
+
+    async def fake_verify(
+        authorization: str | None = Header(None),
+        x_api_key: str | None = Header(None, alias="X-API-Key"),
+    ):
+        token = None
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[len("Bearer ") :]
+        elif x_api_key:
+            token = x_api_key
+        if token != ANTHROPIC_TEST_API_KEY:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        return {
+            "authenticated": True,
+            "user_id": "test-user",
+            "role": "internal",
+            "auth_key_hash": "anthropic-test-key-hash",
+            "api_key_id": 5,
+        }
+
+    app.dependency_overrides[verify_api_key] = fake_verify
+
+    async def fake_verify_balance(
+        authorization: str | None = Header(None),
+        x_api_key: str | None = Header(None, alias="X-API-Key"),
+    ):
+        token = None
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[len("Bearer ") :]
+        elif x_api_key:
+            token = x_api_key
+        if token != ANTHROPIC_TEST_API_KEY:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        return {
+            "authenticated": True,
+            "user_id": "test-user",
+            "quota_daily_cost_usd": 100.0,
+            "spent_today_usd": 0.0,
+        }
+
+    app.dependency_overrides[verify_api_key_for_balance] = fake_verify_balance
+
+    from serving.servers.concurrency import enforce_user_concurrency
+
+    app.dependency_overrides[enforce_user_concurrency] = lambda: None
+
+    from serving.servers.routers import anthropic_messages
+
+    app.include_router(anthropic_messages.router)
+
+    app.add_exception_handler(
+        HTTPException,
+        anthropic_messages.anthropic_aware_http_exception_handler,
+    )
+    return app
+
+
+@pytest_asyncio.fixture
+async def anthropic_test_client(anthropic_test_app):
+    """Async HTTP client for the anthropic compat test app."""
+    from httpx import ASGITransport, AsyncClient
+
+    transport = ASGITransport(app=anthropic_test_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+
+
+#: Every fixture above, so ``import *`` in the conftests brings in the autouse
+#: ``_reset_*`` fixtures too: without ``__all__`` it skips names that start with
+#: an underscore, and those resets would silently stop running.
+__all__ = [name for name, value in list(globals().items()) if getfixturemarker(value) is not None]

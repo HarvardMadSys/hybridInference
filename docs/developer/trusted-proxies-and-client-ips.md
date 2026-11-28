@@ -297,7 +297,7 @@ on; see [Request logging and privacy](database.md#request-logging-and-privacy).
 ## Testing your setup
 
 ```bash
-uv run pytest tests/unit/utils/test_request_ip.py tests/unit/config/test_trusted_proxies.py tests/unit/middleware/test_request_log.py
+uv run pytest tests/unit/serving/utils/test_request_ip.py tests/unit/serving/config/test_trusted_proxies.py tests/unit/serving/servers/middleware/test_request_log.py
 ```
 
 These cover resolution, Pseudo IPv4, bucketing and spoofing cases; CIDR

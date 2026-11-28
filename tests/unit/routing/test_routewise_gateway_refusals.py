@@ -27,7 +27,7 @@ from serving.adapters.upstream_limiter import UpstreamQueueWaitExpired, Upstream
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.routing_info import RoutingInfo
 from tests.unit.routing.test_routewise_router import _make_router_with_two_api
-from tests.unit.servers.test_completions_stream import _make_session
+from tests.unit.serving.servers.routers.test_completions_stream import _make_session
 
 A = "test-model:api-a"
 B = "test-model:api-b"

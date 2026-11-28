@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:31+0000\n"
+"POT-Creation-Date: 2026-11-28 22:43+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/contributing.md:1
 msgid "Contributing"
@@ -214,7 +214,7 @@ msgstr ""
 "风格）；pydocstyle 跳过 `tests`、`.venv`、`node_modules`、`apps/frontend`、`ops` 和 "
 "`docs`，因此会强制 `apps/backend` 中的 docstring。"
 
-#: ../developer/contributing.md:141
+#: ../developer/contributing.md:140
 msgid ""
 "The pre-commit hooks (`pre-commit run --all-files` runs them on the whole"
 " tree) cover ruff at the version CI uses, pydocstyle, `gitleaks` secret "
@@ -225,17 +225,17 @@ msgstr ""
 "ruff、pydocstyle、`gitleaks` 秘密扫描、标准的空白符以及 YAML、JSON、TOML 检查，还有针对 "
 "`apps/frontend` 的 eslint 和 prettier。"
 
-#: ../developer/contributing.md:146
+#: ../developer/contributing.md:145
 msgid ""
 "Before opening a pull request, run `make format` and make sure `make "
 "test` passes."
 msgstr "开 PR 之前，先跑 `make format`，并确认 `make test` 通过。"
 
-#: ../developer/contributing.md:149
+#: ../developer/contributing.md:148
 msgid "Tests"
 msgstr "测试"
 
-#: ../developer/contributing.md:151
+#: ../developer/contributing.md:150
 msgid ""
 "A test's marker decides its tier; the directories are a convention. The "
 "markers declared in `pyproject.toml` are `unit`, `integration`, "
@@ -263,8 +263,8 @@ msgid "In `make test`?"
 msgstr "在 `make test` 里跑吗？"
 
 #: ../developer/contributing.md
-msgid "Unit"
-msgstr "单元测试"
+msgid "Unit, including the HTTP surface"
+msgstr "单元测试，包括 HTTP 接口"
 
 #: ../developer/contributing.md
 msgid "`tests/unit/`"
@@ -277,22 +277,6 @@ msgstr "—"
 #: ../developer/contributing.md
 msgid "yes"
 msgstr "是"
-
-#: ../developer/contributing.md
-msgid "API surface"
-msgstr "API 接口"
-
-#: ../developer/contributing.md
-msgid "`tests/api/`"
-msgstr "`tests/api/`"
-
-#: ../developer/contributing.md
-msgid "Server / observability"
-msgstr "服务器 / 可观测性"
-
-#: ../developer/contributing.md
-msgid "`tests/servers/`, `tests/observability/`"
-msgstr "`tests/servers/`、`tests/observability/`"
 
 #: ../developer/contributing.md
 msgid "Needs a live Postgres"
@@ -322,7 +306,30 @@ msgstr "`tests/external/`"
 msgid "`external`"
 msgstr "`external`"
 
-#: ../developer/contributing.md:163
+#: ../developer/contributing.md:160
+msgid ""
+"Inside `tests/unit/` and `tests/integration/`, the directories mirror "
+"`apps/backend`: a test goes in the directory of the package whose code it"
+" exercises. The tests of `serving/storage/` are in "
+"`tests/unit/serving/storage/`, and a test that sends a request through an"
+" HTTP route belongs to the router that serves it, under "
+"`tests/unit/serving/servers/routers/`. Three directories cover the rest "
+"of the repository: `deploy/`, `ops/`, and `repo/` for the documentation, "
+"repository-wide scans and the suite's own helpers. A test that needs "
+"PostgreSQL takes the same path under `tests/integration/`. Shared "
+"fixtures are in `tests/fixtures/`, and `tests/fixtures/server_app.py` "
+"holds the app and client fixtures the `serving/servers/` tests use in "
+"both tiers."
+msgstr ""
+"在 `tests/unit/` 和 `tests/integration/` 下，目录与 `apps/backend` 一一对应：测试放在它所测"
+"代码所属包对应的目录里。`serving/storage/` 的测试在 `tests/unit/serving/storage/`；通过 "
+"HTTP 路由发送请求的测试属于提供该路由的 router，放在 `tests/unit/serving/servers/routers/` "
+"下。仓库的其余部分有三个目录：`deploy/`、`ops/`，以及 `repo/`，后者放文档、全仓库扫描和测试套件"
+"自身辅助代码的测试。需要 PostgreSQL 的测试放在 `tests/integration/` 下的相同路径。共享 fixture "
+"在 `tests/fixtures/`，`tests/fixtures/server_app.py` 提供 `serving/servers/` 测试在两层中"
+"都会用到的应用和客户端 fixture。"
+
+#: ../developer/contributing.md:171
 msgid ""
 "`testpaths` is `[\"tests\", \"distributions\"]`, so tests an overlay "
 "ships run in the default suite too."
@@ -330,7 +337,7 @@ msgstr ""
 "`testpaths` 为 `[\"tests\", \"distributions\"]`，因此 overlay "
 "自带的测试也会在默认测试集中运行。"
 
-#: ../developer/contributing.md:178
+#: ../developer/contributing.md:187
 msgid ""
 "The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` "
 "needs no setup: it starts one container for the whole machine "
@@ -344,7 +351,7 @@ msgstr ""
 "`127.0.0.1:54329`，数据保存在内存中），为每个检出目录创建独立的数据库并完成准备，再以每个 CPU 一个 "
 "worker（最多八个）运行这一层。容器和数据库会保留，因此再次运行大约只需 15 秒。"
 
-#: ../developer/contributing.md:194
+#: ../developer/contributing.md:203
 msgid ""
 "Otherwise, every test finds the database through "
 "`tests/fixtures/postgres.py`, from `TEST_DB_HOST`, `TEST_DB_PORT`, "
@@ -357,7 +364,7 @@ msgstr ""
 "`TEST_DB_NAME`（默认分别为 `localhost:5432`、`postgres`/`postgres` 和 "
 "`hybridinference_test_db`）。只启动数据库容器就够了："
 
-#: ../developer/contributing.md:203
+#: ../developer/contributing.md:212
 msgid ""
 "Each test process creates and migrates its own database on first use; `uv"
 " run python -m tests.fixtures.postgres prepare --workers N` does it up "
@@ -370,7 +377,7 @@ msgstr ""
 " 一样设置 `TEST_DB_REQUIRED=1`：此时连不上数据库的测试会失败而不是跳过，并且必须设置 `TEST_DB_HOST` 和 "
 "`TEST_DB_PORT`。"
 
-#: ../developer/contributing.md:209
+#: ../developer/contributing.md:218
 msgid ""
 "`make test` runs files in parallel. Run serially to debug one failure, "
 "but check a suspected environment leak under `-n auto` as well: leaks "
@@ -379,15 +386,15 @@ msgstr ""
 "`make test` 会并行运行测试文件。调试单个失败时请串行运行，但怀疑是环境变量泄漏时，也要在 `-n auto` "
 "下检查：文件之间的泄漏只在并行运行时出现。"
 
-#: ../developer/contributing.md:213
+#: ../developer/contributing.md:222
 msgid "Frontend"
 msgstr "前端"
 
-#: ../developer/contributing.md:215
+#: ../developer/contributing.md:224
 msgid "The console's gates are separate from the Python ones:"
 msgstr "控制台的门禁与 Python 那套是分开的："
 
-#: ../developer/contributing.md:227
+#: ../developer/contributing.md:236
 msgid ""
 "CI also runs `npm run format:check` (prettier) and `npm audit --omit=dev "
 "--audit-level=high` in `apps/frontend`."
@@ -395,11 +402,11 @@ msgstr ""
 "CI 还会在 `apps/frontend` 中运行 `npm run format:check`（prettier）和 `npm audit "
 "--omit=dev --audit-level=high`。"
 
-#: ../developer/contributing.md:230
+#: ../developer/contributing.md:239
 msgid "Documentation"
 msgstr "文档"
 
-#: ../developer/contributing.md:232
+#: ../developer/contributing.md:241
 msgid ""
 "These pages are MyST Markdown built by Sphinx from `docs/developer/`, "
 "with `docs/developer/index.rst` as the root toctree. Before pushing, run "
@@ -408,7 +415,7 @@ msgstr ""
 "这些页面是 MyST Markdown，由 Sphinx 从 `docs/developer/` 构建，根 toctree 是 "
 "`docs/developer/index.rst`。推送之前，运行 CI 所做的检查："
 
-#: ../developer/contributing.md:240
+#: ../developer/contributing.md:249
 msgid ""
 "It builds the English and Chinese sites with warnings as errors, checks "
 "local links, and checks that no translation has fallen back to English. "
@@ -419,58 +426,58 @@ msgstr ""
 "它以警告即错误的方式构建英文和中文站点，检查本地链接，并检查没有译文悄悄退回英文。`make docs` 只构建站点。新增页面要加入 "
 "`docs/developer/index.rst`；孤立页面会产生警告，而警告会使构建失败。"
 
-#: ../developer/contributing.md:245
+#: ../developer/contributing.md:254
 msgid "Writing a page"
 msgstr "撰写页面"
 
-#: ../developer/contributing.md:247
+#: ../developer/contributing.md:256
 msgid "Most readers arrive from a search or the sidebar with one task in mind:"
 msgstr "大多数读者从搜索或侧边栏进来，心里只有一个任务："
 
-#: ../developer/contributing.md:249
+#: ../developer/contributing.md:258
 msgid ""
 "**Say who the page is for and what they can do after reading it**, in the"
 " first paragraph."
 msgstr "**说明页面写给谁、读完之后能做什么**，放在第一段。"
 
-#: ../developer/contributing.md:251
+#: ../developer/contributing.md:260
 msgid ""
 "**Lead with the action or the answer.** Put exceptions and edge cases "
 "after it, and do not open a section with what the software lacks."
 msgstr "**先给出操作或答案。** 例外和边界情况放在后面，也不要用软件缺少什么来开头。"
 
-#: ../developer/contributing.md:253
+#: ../developer/contributing.md:262
 msgid ""
 "**Name a file only when the reader will open or edit it.** Do not cite "
 "functions or line numbers to prove a statement; tests and review do that."
 msgstr "**只有读者会打开或编辑某个文件时，才写出它的文件名**。不要为了证明某个说法去引用函数或行号；那是测试和评审的事。"
 
-#: ../developer/contributing.md:255
+#: ../developer/contributing.md:264
 msgid ""
 "**Describe the software as it is now.** What changed and how you checked "
 "belong in the pull request or the release notes."
 msgstr "**描述软件现在的样子。** 改了什么、如何验证的，应写在 pull request 或发布说明中。"
 
-#: ../developer/contributing.md:257
+#: ../developer/contributing.md:266
 msgid ""
 "**Leave out the details of any one installation**: its hosts, model ids, "
 "accounts and measurements belong in that distribution's own "
 "documentation."
 msgstr "**不要写入任何一个具体部署的细节**：它的主机、模型 id、账号和测量数据属于该发行版自己的文档。"
 
-#: ../developer/contributing.md:259
+#: ../developer/contributing.md:268
 msgid ""
 "**Use the words in the [Glossary](glossary.md)**, and add a new term "
 "there first."
 msgstr "**使用[术语表](glossary.md)中的用词**，新术语先加到术语表里。"
 
-#: ../developer/contributing.md:261
+#: ../developer/contributing.md:270
 msgid ""
 "**Keep a paragraph to one idea.** When it piles up conditions, make it a "
 "list or a table."
 msgstr "**一个段落只讲一件事**。条件一多，就改成列表或表格。"
 
-#: ../developer/contributing.md:263
+#: ../developer/contributing.md:272
 msgid ""
 "**When a setting does not do what its name suggests, say so in one "
 "sentence**, add it to [Settings that currently have no "
@@ -480,11 +487,11 @@ msgstr ""
 "**如果某个设置项的实际作用与名字不符，用一句话说明**，把它加到[目前不起作用的设置项](configuration.md#settings-"
 "that-currently-have-no-effect)中，并提交一个 issue。"
 
-#: ../developer/contributing.md:268
+#: ../developer/contributing.md:277
 msgid "Translations"
 msgstr "翻译"
 
-#: ../developer/contributing.md:270
+#: ../developer/contributing.md:279
 msgid ""
 "The site is published in English and Chinese, and a translation is "
 "attached to each English paragraph. Update the Chinese in the same pull "
@@ -494,17 +501,17 @@ msgstr ""
 "站点以英文和中文发布，译文挂在每个英文段落上。请在同一个 pull request "
 "中更新中文；做法见[翻译文档与控制台](translations.md)。"
 
-#: ../developer/contributing.md:274
+#: ../developer/contributing.md:283
 msgid "Proposing a change"
 msgstr "提出改动"
 
-#: ../developer/contributing.md:276
+#: ../developer/contributing.md:285
 msgid ""
 "**Branch off `dev`, not `main`.** Pull requests target `dev`; CI runs on "
 "pull requests against `main` and `dev`."
 msgstr "**从 `dev` 开分支，而不是 `main`**。PR 提向 `dev`；针对 `main` 和 `dev` 的 PR 都会跑 CI。"
 
-#: ../developer/contributing.md:278
+#: ../developer/contributing.md:287
 msgid ""
 "**Name branches `<user>/<scope>/<feature-name>`**, e.g. `jane/routing"
 "/weighted-fallback`."
@@ -512,7 +519,7 @@ msgstr ""
 "**分支命名为 `<user>/<scope>/<feature-name>`**，例如 `jane/routing/weighted-"
 "fallback`。"
 
-#: ../developer/contributing.md:280
+#: ../developer/contributing.md:289
 msgid ""
 "**Write commit and pull-request titles as conventional commits**: "
 "`type(scope): summary`, e.g. `fix(routing): keep the fallback route on "
@@ -523,13 +530,13 @@ msgstr ""
 "summary`，例如 `fix(routing): keep the fallback route on 429`。每个 pull "
 "request 在 `dev` 上会被压缩成一个提交，因此它的标题就是提交的标题。"
 
-#: ../developer/contributing.md:284
+#: ../developer/contributing.md:293
 msgid ""
 "Keep a pull request to one feature or fix, update the docs in the same "
 "change, and add tests for new behavior."
 msgstr "一个 pull request 只做一个功能或一个修复，在同一个改动中更新文档，并为新行为添加测试。"
 
-#: ../developer/contributing.md:286
+#: ../developer/contributing.md:295
 msgid ""
 "Call out changes to API behavior, configuration, defaults or database "
 "schema, with migration steps and rollback limits. See [Releases and "
@@ -538,15 +545,15 @@ msgstr ""
 "对 API 行为、配置、默认值或数据库结构的改动，要在 PR 中明确指出，并写明迁移步骤和回滚限制。见[发布与升级](releases.md"
 "#compatibility-and-breaking-changes)。"
 
-#: ../developer/contributing.md:289
+#: ../developer/contributing.md:298
 msgid "Do not commit to `main` or `dev` directly."
 msgstr "不要直接向 `main` 或 `dev` 提交。"
 
-#: ../developer/contributing.md:291
+#: ../developer/contributing.md:300
 msgid "What CI will run"
 msgstr "CI 会跑什么"
 
-#: ../developer/contributing.md:293
+#: ../developer/contributing.md:302
 msgid ""
 "The `CI` workflow (`.github/workflows/ci.yml`) runs the jobs relevant to "
 "the paths a pull request touches:"
@@ -641,7 +648,7 @@ msgstr "CI Gate"
 msgid "aggregates the results of the jobs above into one check"
 msgstr "把上面各个 job 的结果汇总成一个检查项"
 
-#: ../developer/contributing.md:308
+#: ../developer/contributing.md:317
 msgid ""
 "Because CI runs `dbtest`, a change can pass `make test` and fail in CI. "
 "When you touch storage (`apps/backend/serving/storage/`), SQL, the "

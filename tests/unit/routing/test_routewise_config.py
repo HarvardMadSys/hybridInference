@@ -180,7 +180,7 @@ class TestRouteWiseExampleBehaviour:
     half of the README's claim and nothing about how the measurements get
     there. The probe that actually produces them, the app that starts it, and
     the restart in between are covered end to end by
-    `tests/servers/test_routewise_example_runtime.py` -- which is where a
+    `tests/unit/serving/servers/test_routewise_example_runtime.py` -- which is where a
     broken probe lifecycle turns something red.
     """
 
@@ -218,7 +218,7 @@ class TestRouteWiseExampleQuotaContract:
     example's `quota_source` provider through the registry an extension
     populates. Whether the documented source then resolves to a ready pool is
     decided by driving a registered fetcher, in
-    `tests/servers/test_routewise_example_runtime.py`.
+    `tests/unit/serving/servers/test_routewise_example_runtime.py`.
     """
 
     def test_quota_provider_resolves_through_the_fetcher_registry(self):

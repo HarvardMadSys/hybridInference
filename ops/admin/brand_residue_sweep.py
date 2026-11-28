@@ -115,12 +115,12 @@ GUARDS: dict[str, str] = {
     "tests/unit/ops/test_private_surface_sweep.py": (
         "exercises the private-surface migration guard"
     ),
-    "tests/servers/test_neutral_startup.py": "asserts no marker reaches a response",
-    "tests/unit/config/test_site_identity.py": "asserts the identity names no deployment",
-    "tests/unit/config/test_contract_settings_defaults.py": "asserts no marker in the CORS default",
+    "tests/unit/serving/servers/test_neutral_startup.py": "asserts no marker reaches a response",
+    "tests/unit/serving/config/test_site_identity.py": "asserts the identity names no deployment",
+    "tests/unit/serving/config/test_contract_settings_defaults.py": "asserts no marker in the CORS default",
     "tests/unit/deploy/test_compose_identity.py": "asserts compose defaults name no deployment",
-    "tests/unit/test_no_personal_data.py": "carries the address shapes it scans for",
-    "tests/unit/rag/test_rag_config.py": (
+    "tests/unit/repo/test_no_personal_data.py": "carries the address shapes it scans for",
+    "tests/unit/serving/rag/test_rag_config.py": (
         "its offender scan quotes the marker it forbids in source"
     ),
 }

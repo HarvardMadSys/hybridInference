@@ -175,7 +175,7 @@ Registry 继续按模型配置返回入口 Router。构建器解析模型和候�
 
 ## 8. 验证要求
 
-这些是改动路由抽象时需要证明的行为，回归基础在 [test_routing_backends.py](../../../tests/unit/routing/test_routing_backends.py)、[test_hybrid_router.py](../../../tests/unit/routing/test_hybrid_router.py)、[test_routewise_router.py](../../../tests/unit/routing/test_routewise_router.py) 和 [test_hybrid_bootstrap_wiring.py](../../../tests/unit/servers/test_hybrid_bootstrap_wiring.py)。
+这些是改动路由抽象时需要证明的行为，回归基础在 [test_routing_backends.py](../../../tests/unit/routing/test_routing_backends.py)、[test_hybrid_router.py](../../../tests/unit/routing/test_hybrid_router.py)、[test_routewise_router.py](../../../tests/unit/routing/test_routewise_router.py) 和 [test_hybrid_bootstrap_wiring.py](../../../tests/unit/serving/servers/test_hybrid_bootstrap_wiring.py)。
 
 | 场景 | 要证明的行为 |
 |---|---|

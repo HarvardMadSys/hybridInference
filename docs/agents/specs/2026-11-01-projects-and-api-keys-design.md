@@ -173,7 +173,7 @@ exclusively, and per-account writers hold it in shared mode before the account
 lock, so the two cannot deadlock. A single global lock is used because one lock
 per account could exhaust the shared lock table. The legacy regenerate picks its
 "only key" inside the same locked transaction.
-`tests/integration/storage/test_postgres_api_keys.py` checks each interleaving.
+`tests/integration/serving/storage/test_postgres_api_keys.py` checks each interleaving.
 
 ## 7. Open points
 

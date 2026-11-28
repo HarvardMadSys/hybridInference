@@ -4,7 +4,7 @@ For unit and API tests of the shared ledger's own logic and of its call sites.
 It keeps the protocol's outcomes (admitted / refused, settled / released /
 missing) but none of its concurrency: what the real statements
 guarantee is tested against PostgreSQL in
-``tests/integration/storage/test_shared_spend_postgres.py``.
+``tests/integration/serving/storage/test_shared_spend_postgres.py``.
 """
 
 from __future__ import annotations

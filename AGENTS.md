@@ -173,10 +173,14 @@ and [configuration.md](docs/developer/configuration.md).
 
 ### 6.4 Tests: markers and tiers
 
+Tests mirror `apps/backend`: put one in the directory of the package it
+exercises, such as `tests/unit/serving/storage/` for `serving/storage/`
+([contributing.md](docs/developer/contributing.md#tests) has the rule).
+
 `make test` skips tests marked `dbtest` (need PostgreSQL; mostly
 `tests/integration/`) and `external` (call live servers; `tests/external/`); opt
 in to those explicitly. For `dbtest`, use `make test-db-local`
-(`ARGS="tests/integration/test_x.py"` narrows it; the `dbtest` marker is always
+(`ARGS="tests/integration/migrations"` narrows it; the `dbtest` marker is always
 kept). To run anything else against that database, first run
 `eval "$(ops/dev/test-db-local.sh env)"` in the same worktree.
 
@@ -232,7 +236,7 @@ The agent's old tables (`agent_jobs`, `agent_threads` and the rest) may remain
 in existing databases as read-only history; nothing here creates, reads or
 migrates them. `agent_grants` belongs to the grant contract: the migrations
 create it, and `storage/postgres_operational.py` reads and writes it.
-[test_no_agent_tables.py](tests/unit/storage/test_no_agent_tables.py) lists
+[test_no_agent_tables.py](tests/unit/serving/storage/test_no_agent_tables.py) lists
 every agent table the gateway still creates, and why.
 
 ## 7. Common tasks

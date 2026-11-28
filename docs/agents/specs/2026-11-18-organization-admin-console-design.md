@@ -776,7 +776,7 @@ Notes:
   - the models of a member at each gate, and that the list of the platform administrator stays as it was;
   - the revoke of a key, and that a key of a different account is a 404;
   - the figures of §6.3 from the day of the membership, the filters and the two cards.
-- **Admin route count:** `tests/servers/test_admin_router_aggregation.py` gets the new number.
+- **Admin route count:** `tests/unit/serving/servers/routers/admin/test_admin_router_aggregation.py` gets the new number.
 - **Console:** the entry for each role; the guard; each page with a stubbed API; the three dialogs; the API
   module (`lib/api/__tests__/organization.test.ts`); `catalog.test.ts` for the new strings.
 - **By hand:** a local deployment with Keycloak as the identity provider. Two members and one organization
