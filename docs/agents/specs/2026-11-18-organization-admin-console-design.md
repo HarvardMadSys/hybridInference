@@ -123,9 +123,11 @@ The organization owns the account of a member. So the identity provider of the o
 can sign in to it: a person that the provider disabled must not get in with a password that the account
 had from before.
 
-The rule applies to each member that is not a platform administrator (the `admin` role, or an address in
-`ADMIN_EMAILS`). A platform administrator keeps the password: that account must get in when the identity
-provider is not available.
+The rule applies to each member that is not a platform administrator (the `admin` role). A platform
+administrator keeps the password: that account must get in when the identity provider is not available. The
+role alone decides, as it does for what the organization may do to the account (`is_protected`) and for the
+limits in SQL, so the two never disagree. An address in `ADMIN_EMAILS` counts once the account has the role,
+which it gets at the next start of the gateway or at its next sign-in while its role is `free`.
 
 - **At the join.** The event that makes an account a member (§4.1) removes its password and its password
   reset links, in the same transaction. A first sign-in through SSO makes an account that has none.
@@ -159,12 +161,20 @@ gateway says it in three places:
 - **At a reset request.** A member gets an email that says how its account signs in, in place of a reset
   link. Only the owner of the address reads it.
 
-Sessions that exist stay. An API key is not a sign-in: the keys of a member work until the member is removed
-(§7.3) or a key is revoked (§7.6).
+- **Sessions.** An attach (§9) revokes the sessions of the accounts it makes members, in the transaction that
+  removes their passwords: they were made with a way in the account no longer has. A sign-in or a link that
+  makes a member keeps its session, which is the organization's own.
+- **Only the organization's connections.** A member signs in, links an identity and confirms an action only
+  through an SSO connection of its organization. An identity of another connection, or of none (one the
+  account linked before it joined, or of a connection since detached), is refused at the sign-in
+  (`sso_error=organization_connection`), at each way of linking (409, `error.type`
+  `organization_connection`) and at a confirmation.
+- **The account itself.** A member cannot delete its account (`POST /auth/delete-account`, 403): leaving is
+  the organization's removal (§7.3). It cannot change its email (`POST /auth/email/bind`, and a link sent
+  before it joined, 403): the email is what keeps it in the domains of the connection.
 
-A member can have an identity of an SSO connection that is not attached to the organization, when that
-connection answers for the same email domain. That identity signs in. The platform administrator attaches
-each connection that answers for the domains of an organization.
+An API key is not a sign-in: the keys of a member work until the member is removed (§7.3) or a key is
+revoked (§7.6).
 
 ## 5. Who may call what
 
