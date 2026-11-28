@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
+from serving.storage import user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import postgres
 
@@ -63,7 +64,7 @@ async def log_store():
             await conn.execute("DELETE FROM api_logs WHERE request_id LIKE $1", f"{PREFIX}%")
 
     await _wipe()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         for user, suffix, at, reasoning in _rows():
             await conn.execute(
                 "INSERT INTO api_logs (request_id, model_id, provider, timestamp, user_id, "
@@ -74,6 +75,12 @@ async def log_store():
                 user,
                 reasoning,
             )
+        # Rows written straight into past days: drop whatever the daily rollup
+        # stored for them, as a delete does, or the window reads the stored day
+        # (left by any earlier test that started the app) instead of these rows.
+        await user_usage_rollup.invalidate_days(
+            conn, sorted({at.date() for _, _, at, _ in _rows()})
+        )
     try:
         yield store
     finally:

@@ -23,6 +23,7 @@ import pytest
 import pytest_asyncio
 
 from serving.admin import provider_stats_rollup
+from serving.storage import user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
@@ -76,7 +77,7 @@ async def seeded():
 
     await _wipe()
     await op_store.create_user(user_id=USER, email=f"{USER}@utcwin.test", password_hash="x")
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
             "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, "
             "quota_daily_cost_usd) VALUES ('h-utcwin', 'sk-utcwin', $1, $1, 1.2)",
@@ -102,6 +103,10 @@ async def seeded():
                 USER,
                 cost,
             )
+        # Rows written straight into past days: drop whatever the daily rollup
+        # stored for them, as a delete does, or the window reads the stored day
+        # (left by any earlier test that started the app) instead of these rows.
+        await user_usage_rollup.invalidate_days(conn, sorted({at.date() for _, at, _ in _rows()}))
     try:
         yield pool
     finally:
