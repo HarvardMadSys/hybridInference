@@ -1378,12 +1378,15 @@ class CachedOperationalStore(OperationalStore):
         return result
 
     async def _forget_new_members(self) -> None:
-        """Evict every cached account row: a join took the password of some of them.
+        """Evict every cached account row and session: a join ended some of them.
 
-        An attach makes members of accounts the caller does not name, so every
-        row goes, as every auth entry does beside it.
+        An attach takes the password of the accounts it makes members and
+        revokes their sessions, and the caller does not name them, so every
+        row and every session's liveness goes, as every auth entry does beside
+        it.
         """
         await self._cache.delete_pattern(self._user_key("*"))
+        await self._forget_sessions()
 
     async def get_organization(self, organization_id: str) -> Row | None:
         """One organization with its member count and the ids of its SSO connections."""

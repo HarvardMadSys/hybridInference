@@ -484,10 +484,32 @@ async def _identities_without_organization(conn: Any) -> list[dict]:
     rows = await conn.fetch(
         "SELECT i.user_id, i.provider_id, i.issuer, i.email, u.email AS account_email "
         "FROM user_identities i JOIN users u ON u.id = i.user_id "
-        "WHERE NOT EXISTS ("
+        # A deleted account keeps its email and its identities, and is nobody's
+        # member: its email, spend and projects would show in the console.
+        "WHERE u.status <> 'deleted' AND NOT EXISTS ("
         "SELECT 1 FROM org_memberships m WHERE m.user_id = i.user_id)"
     )
     return [dict(row) for row in rows]
+
+
+async def end_sessions_of_new_members(conn: Any, user_ids: Sequence[str]) -> None:
+    """Revoke the sessions of accounts an attach just made members.
+
+    They were made with a way in the account no longer has (its password, or
+    an identity of a connection that is not its organization's), and a person
+    the organization's provider has disabled would stay signed in until the
+    refresh chain ran out. Not for a sign-in or a link that makes a member:
+    there the session being made is the organization's own. A platform
+    administrator keeps its sessions, as it keeps its password.
+    """
+    if not user_ids:
+        return
+    await conn.execute(
+        "UPDATE auth_sessions s SET revoked = TRUE FROM users u "
+        "WHERE s.user_id = u.id AND u.id = ANY($1::text[]) AND s.revoked IS NOT TRUE "
+        f"AND {_SSO_ONLY_ACCOUNT}",
+        list(user_ids),
+    )
 
 
 async def _attach(
@@ -511,13 +533,14 @@ async def _attach(
         return []
     rows = await conn.fetch(
         "INSERT INTO org_memberships (user_id, organization_id) "
-        "SELECT u.id, $1 FROM users u WHERE u.id = ANY($2::text[]) "
+        "SELECT u.id, $1 FROM users u WHERE u.id = ANY($2::text[]) AND u.status <> 'deleted' "
         "ON CONFLICT (user_id) DO NOTHING RETURNING user_id",
         organization_id,
         list(user_ids),
     )
     joined = [row["user_id"] for row in rows]
     await close_password_sign_in(conn, joined)
+    await end_sessions_of_new_members(conn, joined)
     return joined
 
 

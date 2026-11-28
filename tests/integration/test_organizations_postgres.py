@@ -137,10 +137,14 @@ async def _audit_actions(pool, organization_id: str) -> list[str]:
 async def _organization_with_an_administrator(app, idp, store):
     """Alice administers the organization; Bob is a member. Returns their sessions."""
     root, root_headers, _ = await _platform_admin(app, store)
-    alice, alice_headers, alice_id = await _member(app, idp, store)
-    bob, bob_headers, bob_id = await _member(app, idp, store, email=BOB, sub="subject-2")
+    await _member(app, idp, store)
+    await _member(app, idp, store, email=BOB, sub="subject-2")
     made = await _make_organization(root, root_headers)
     organization_id = made["organization"]["id"]
+    # The attach made them members and ended the sessions they had: they sign
+    # in again, through the organization's connection.
+    alice, alice_headers, alice_id = await _member(app, idp, store)
+    bob, bob_headers, bob_id = await _member(app, idp, store, email=BOB, sub="subject-2")
     await _set_role(root, root_headers, organization_id, alice_id)
     return {
         "organization_id": organization_id,
@@ -193,6 +197,30 @@ async def test_making_an_organization_makes_the_accounts_of_its_connection_membe
     one = await root.get(f"/admin/organizations/{body['id']}", headers=headers)
     assert one.json() == body
     assert await _audit_actions(clean_organizations, body["id"]) == ["organization.create"]
+
+
+async def test_an_attach_ends_the_sessions_of_its_new_members_and_skips_deleted_accounts(
+    app, idp, store, clean_organizations, members_sign_straight_in
+):
+    root, headers, _ = await _platform_admin(app, store)
+    # Signed in before the connection belongs to an organization: no member yet.
+    alice, _, alice_id = await _member(app, idp, store)
+    carol, _, carol_id = await _member(app, idp, store, email="carol@example.edu", sub="s-3")
+    await store.update_user_fields(carol_id, role="admin")
+    _, _, bob_id = await _member(app, idp, store, email="bob@example.edu", sub="s-2")
+    async with clean_organizations.acquire() as conn:
+        await conn.execute("UPDATE users SET status = 'deleted' WHERE id = $1", bob_id)
+
+    made = await _make_organization(root, headers)
+
+    assert made["members_added"] == 2
+    assert await store.get_organization_membership(alice_id) is not None
+    assert await store.get_organization_membership(carol_id) is not None
+    # A deleted account keeps its email and its identity, and joins nothing.
+    assert await store.get_organization_membership(bob_id) is None
+    # The session from before is over; the platform administrator keeps its own.
+    assert (await alice.post("/auth/refresh")).status_code == 401
+    assert (await carol.post("/auth/refresh")).status_code == 200
 
 
 async def test_a_name_a_connection_and_a_provider_are_checked(app, store, sso):
