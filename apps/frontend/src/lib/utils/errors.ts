@@ -86,3 +86,14 @@ export class APIError extends Error {
     this.name = 'APIError';
   }
 }
+
+/**
+ * The code of a refusal that the gateway sends beside its sentence
+ * (`error.type` of a 409's body), or null. A sentence can change, or be
+ * translated; the code stays.
+ */
+export function refusalCode(error: unknown): string | null {
+  if (!(error instanceof APIError)) return null;
+  const code = error.details?.refusal;
+  return typeof code === 'string' ? code : null;
+}

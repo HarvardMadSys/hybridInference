@@ -33,6 +33,7 @@ import { useBulkAskQuestionFractions } from './hooks/useUserAskQuestionFractions
 import { useBulkAutomationScores } from './hooks/useUserAutomationScores';
 import { compareByScore } from './lib/automation';
 import { DEFAULT_FILTER_STATE, filterStateFromUrl, filterStateToUrl } from './lib/filterTypes';
+import { useOrganizations } from './hooks/useOrganizations';
 import { OPEN_USER_PARAM } from './lib/userLink';
 import { getViewById } from './lib/views';
 import { parseHiddenColumns, type ColumnId } from './lib/columns';
@@ -154,6 +155,7 @@ export default function UsersTab() {
   // Data
   const queryClient = useQueryClient();
   const usersQuery = useUsers(filterState, pageSize, page * pageSize);
+  const organizations = useOrganizations();
 
   // Refresh after a mutation. Each visited page/filter is its own cache entry,
   // and a mutation can shift totals/ordering across all of them, so invalidate
@@ -407,6 +409,7 @@ export default function UsersTab() {
             onDensityChange={setDensity}
             hiddenColumns={hiddenColumns}
             onHiddenColumnsChange={setHiddenColumns}
+            organizations={organizations}
             roleCounts={usersQuery.data?.role_counts}
             serviceAccountCount={usersQuery.data?.service_account_count}
           />
@@ -459,6 +462,10 @@ export default function UsersTab() {
               hiddenColumns={hiddenColumns}
               filterState={filterState}
               onSortChange={(sortBy) => applyFilterState({ ...filterState, sortBy })}
+              // Also for a row of an organization that the list above did not name.
+              showOrganization={
+                organizations.length > 0 || users.some((user) => user.organization != null)
+              }
               openUserId={openUserId}
               onOpenedFromLink={dropOpenUser}
               {...handlers}

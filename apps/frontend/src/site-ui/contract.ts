@@ -452,6 +452,7 @@ export const AUTH_MESSAGE_KEYS = [
   'auth.sso.error.identity_in_use',
   'auth.sso.error.inactive',
   'auth.sso.error.no_account',
+  'auth.sso.error.organization_connection',
   'auth.sso.error.pending',
   'auth.sso.error.rate_limited',
   'auth.sso.error.suspended',
