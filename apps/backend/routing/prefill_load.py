@@ -1295,6 +1295,7 @@ class PrefillLoadTracker:
             keys,
             locality_here,
             weights,
+            tokens=tokens,
             affinity_key=affinity_key,
             affinity_ceiling=affinity_ceiling,
             load_tie_break=load_tie_break,
@@ -1377,6 +1378,7 @@ class PrefillLoadTracker:
         uncached: dict[int, int] | None,
         weights: Sequence[float],
         *,
+        tokens: int,
         affinity_key: str | None = None,
         affinity_ceiling: int | None = None,
         load_tie_break: bool = False,
@@ -1457,6 +1459,35 @@ class PrefillLoadTracker:
             # a full prefill for nothing. The drawn endpoint is included too:
             # the comparison must work in both draw orders.
             backlogs = {i: self._foreign_backlog_locked(keys[i], affinity_key) for i in eligible}
+        # The cheap estimates above match the conversation fingerprint, but a
+        # key can have different branches of that conversation on different
+        # endpoints. If the drawn endpoint's branch does not contain this
+        # prompt, its apparent cache saving must not hide a genuinely warm
+        # alternative. Defer that proof until the gates show that an alternative
+        # could save a material amount against a cold request; this avoids an
+        # anchor walk on the usual no-op selection path.
+        if (
+            messages is not None
+            and chosen_cost < tokens
+            and any(
+                i != chosen
+                and uncached.get(i) is not None
+                and tokens - uncached[i] >= LOCALITY_MIN_SAVING_TOKENS
+                and max(weights[i], 0.0) > 0.0
+                and min(max(weights[i], 0.0), chosen_weight)
+                / max(max(weights[i], 0.0), chosen_weight)
+                >= LOCALITY_MIN_WEIGHT_SHARE
+                and backlogs[i] <= (affinity_ceiling or AFFINITY_BACKLOG_CEILING)
+                and not (
+                    max(backlogs[i], backlogs[chosen]) >= INTERVENE_TOKENS
+                    and backlogs[i] > backlogs[chosen]
+                )
+                and self._locality_within_max_age(keys[i], affinity_key, None)
+                for i in eligible
+            )
+            and not self._anchor_holds_for(keys[chosen], affinity_key, fingerprint, messages)
+        ):
+            chosen_cost = tokens
         best, best_cost = chosen, chosen_cost
         for i in eligible:
             if i == chosen:

@@ -746,6 +746,35 @@ def test_select_ignores_a_fork_of_the_same_conversation():
 
 
 @pytest.mark.unit
+def test_select_validates_the_drawn_prefix_before_comparing_a_locality_alternative():
+    """A stale sibling branch on the drawn endpoint cannot hide a warm one."""
+    t = PrefillLoadTracker()
+    prefix = "same opening " * 300
+    branch_a = [{"role": "user", "content": prefix + "A" * 8_000}]
+    branch_b = [{"role": "user", "content": prefix + "B" * 8_000}]
+    fingerprint = prefill_load.conversation_fingerprint(branch_a)
+    assert fingerprint == prefill_load.conversation_fingerprint(branch_b)
+
+    # The drawn endpoint remembers a longer but different branch. The warm
+    # endpoint has less nominal history, so its cheap fingerprint-only estimate
+    # looks worse until the drawn endpoint's own anchor is checked.
+    _remember(t, "drawn", 7_000, fingerprint=fingerprint, messages=branch_a)
+    _remember(t, "warm", 5_000, fingerprint=fingerprint, messages=branch_b)
+
+    chosen = t.select_index(
+        ["drawn", "warm"],
+        [0.5, 0.5],
+        10_000,
+        _fixed_rand(0.0),
+        "caller",
+        fingerprint=fingerprint,
+        messages=branch_b,
+    )
+
+    assert chosen == 1
+
+
+@pytest.mark.unit
 def test_select_keeps_the_draw_when_the_locality_saving_is_immaterial():
     """A few shared tokens is jitter, not the conversation; weights still decide."""
     t = PrefillLoadTracker()
