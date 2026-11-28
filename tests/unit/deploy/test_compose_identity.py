@@ -32,7 +32,7 @@ sys.path.insert(0, str(REPO / "apps" / "backend"))
 _INTERPOLATION = re.compile(r"^\$\{(?P<var>[A-Z_]+):?-(?P<default>.*)\}$", re.DOTALL)
 
 # Anything that would identify one particular deployment. Matched
-# case-insensitively against every compose default.
+# case-insensitively against every service's env vars and build args.
 _DEPLOYMENT_MARKERS = (
     "freeinference",
     "junchengyang",
@@ -62,16 +62,44 @@ def _compose_defaults() -> dict[str, str]:
     return defaults
 
 
+def _service_values() -> dict[str, str]:
+    """Every service's env vars and build args as written, keyed by where they are.
+
+    A value is checked whole, so a literal counts as well as an
+    interpolation's default: a clone that supplies nothing gets either one.
+    """
+    values: dict[str, str] = {}
+    for service, spec in _compose()["services"].items():
+        build = spec.get("build")
+        blocks = {
+            "environment": spec.get("environment"),
+            "build.args": build.get("args") if isinstance(build, dict) else None,
+        }
+        for kind, block in blocks.items():
+            entries = (
+                dict(entry.partition("=")[::2] for entry in block)  # `- NAME=value`
+                if isinstance(block, list)
+                else block or {}
+            )
+            for name, value in entries.items():
+                values[f"{service}.{kind}.{name}"] = "" if value is None else str(value)
+    return values
+
+
 def test_no_compose_default_names_a_deployment() -> None:
-    """A clone that supplies nothing must not come up as somebody's site."""
+    """A clone that supplies nothing must not come up as somebody's site.
+
+    Every service counts, not only the backend and the console build: a value
+    in any of them reaches a fresh clone just the same.
+    """
     offenders = {
-        name: default
-        for name, default in _compose_defaults().items()
-        if any(marker in default.lower() for marker in _DEPLOYMENT_MARKERS)
+        where: value
+        for where, value in _service_values().items()
+        if any(marker in value.lower() for marker in _DEPLOYMENT_MARKERS)
     }
     assert not offenders, (
-        "these compose defaults would brand a fresh clone as someone else's "
-        f"deployment; move the value into a distribution overlay: {offenders}"
+        "these compose values would brand a fresh clone as someone else's "
+        f"deployment; move them into a distribution overlay: {offenders}"
     )
 
 
