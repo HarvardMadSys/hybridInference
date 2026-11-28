@@ -18,6 +18,8 @@ const state = vi.hoisted(() => ({
   refreshUser: vi.fn(),
   // The organization as the gateway has it now; none until it is read.
   organization: vi.fn(),
+  // What the layout asks to be told of a refused read, and whether it listens.
+  refused: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -29,10 +31,11 @@ vi.mock('@/components/providers', () => ({
 }));
 vi.mock('@/lib/hooks', () => ({
   useOrganization: (enabled?: boolean) => state.organization(enabled),
+  useOrganizationRefused: (onRefused: () => void, enabled?: boolean) =>
+    state.refused(onRefused, enabled),
 }));
 vi.mock('@/components/ui/revealHorizontally', () => ({ revealHorizontally: vi.fn() }));
 
-import { APIError } from '@/lib/utils/errors';
 import OrganizationLayout from './layout';
 
 function signedIn(user: Partial<TestUser>) {
@@ -51,6 +54,7 @@ beforeEach(() => {
   state.pathname = '/dashboard/organization/overview';
   state.refreshUser.mockReset().mockResolvedValue(undefined);
   state.organization.mockReset().mockReturnValue({ data: undefined });
+  state.refused.mockReset();
 });
 afterEach(cleanup);
 
@@ -138,37 +142,37 @@ describe('the organization console', () => {
     expect(state.refreshUser).toHaveBeenCalledTimes(1);
   });
 
-  it('reads the profile again, once, when the gateway refuses the organization', () => {
+  it('reads the profile again when the gateway refuses a read of the console, once for reads refused together', async () => {
     // The role went after the profile was read: the guard still lets the page in.
     signedIn({ organization: ADMIN_OF });
-    const refusal = new APIError('FORBIDDEN', 'Organization administrator access required.', 403);
-    state.organization.mockReturnValue({ data: undefined, error: refusal, errorUpdatedAt: 7 });
+    let answer: (read: boolean) => void = () => undefined;
+    state.refreshUser.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
 
-    const { rerender } = render(
+    render(
       <OrganizationLayout>
         <p>the page</p>
       </OrganizationLayout>,
     );
-    rerender(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
+    // It listens for an administrator only.
+    expect(state.refused).toHaveBeenLastCalledWith(expect.any(Function), true);
+    const refused = state.refused.mock.lastCall![0] as () => void;
+
+    // The cards and the list of the page opened next are refused together.
+    refused();
+    refused();
     expect(state.refreshUser).toHaveBeenCalledTimes(1);
 
-    // Another failure is no reason: the gateway did not say that the role went.
-    state.refreshUser.mockClear();
-    state.organization.mockReturnValue({
-      data: undefined,
-      error: new APIError('SERVER_ERROR', 'Database not available', 500),
-      errorUpdatedAt: 9,
-    });
-    rerender(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-    expect(state.refreshUser).not.toHaveBeenCalled();
+    // Once the profile is in, a later refusal asks again.
+    answer(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    refused();
+    expect(state.refreshUser).toHaveBeenCalledTimes(2);
   });
 
   it.each([

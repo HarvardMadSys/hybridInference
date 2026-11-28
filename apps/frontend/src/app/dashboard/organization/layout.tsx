@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
@@ -8,8 +8,7 @@ import { OrganizationTabNav } from '@/components/features/organization/Organizat
 import { OrganizationPeriodProvider } from '@/components/features/organization/parts';
 import { useAuth } from '@/components/providers';
 import { useT } from '@/components/providers/useT';
-import { useOrganization } from '@/lib/hooks';
-import { APIError } from '@/lib/utils/errors';
+import { useOrganization, useOrganizationRefused } from '@/lib/hooks';
 
 /**
  * The organization console: for an administrator of the account's own
@@ -43,18 +42,19 @@ export default function OrganizationLayout({ children }: { children: React.React
   }, [currentName, profileName, refreshUser]);
 
   // The role may have gone since the profile was read: the gateway then
-  // refuses the organization with a 403. The profile is read again, once for
-  // that refusal, and the guard below follows it. The app reads nothing again
-  // when its window gets the focus back, so this is what notices it.
-  const refusedAt =
-    read.error instanceof APIError && read.error.statusCode === 403 ? read.errorUpdatedAt : 0;
-  const askedFor = useRef(0);
-  useEffect(() => {
-    if (refusedAt && refusedAt !== askedFor.current) {
-      askedFor.current = refusedAt;
-      void refreshUser();
-    }
-  }, [refusedAt, refreshUser]);
+  // refuses the reads of the organization with a 403, first that of the page
+  // opened next. The profile is read again, and the guard below follows it.
+  // Several reads refused together ask for it once. The app reads nothing
+  // again when its window gets the focus back, so this is what notices it.
+  const asking = useRef(false);
+  const refused = useCallback(() => {
+    if (asking.current) return;
+    asking.current = true;
+    void refreshUser().finally(() => {
+      asking.current = false;
+    });
+  }, [refreshUser]);
+  useOrganizationRefused(refused, allowed);
 
   useEffect(() => {
     if (!state.loading && state.isAuthenticated && !allowed) {

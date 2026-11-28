@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   getMemberModels,
@@ -23,6 +24,7 @@ import {
   type OrganizationPeriod,
   type RequestQuery,
 } from '@/lib/api/organization';
+import { APIError } from '@/lib/utils/errors';
 import { useMoney } from '@/lib/hooks/useMoney';
 
 const THIRTY_S = 30 * 1000;
@@ -38,6 +40,30 @@ export const ORGANIZATION_QUERY_KEY = ['organization'] as const;
 function useKey(...parts: unknown[]): unknown[] {
   const { currency } = useMoney();
   return [...ORGANIZATION_QUERY_KEY, ...parts, currency];
+}
+
+/**
+ * Calls *onRefused* each time a read of the organization console ends in a
+ * 403: the gateway says that the account is no administrator of the
+ * organization (any more). Any read of the console, not one in particular: a
+ * role that went shows first in the read of the page the administrator opens
+ * next, while the record of the organization stays cached in the frame.
+ */
+export function useOrganizationRefused(onRefused: () => void, enabled = true) {
+  const queryClient = useQueryClient();
+  const latest = useRef(onRefused);
+  useEffect(() => {
+    latest.current = onRefused;
+  });
+  useEffect(() => {
+    if (!enabled) return undefined;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'error') return;
+      if (event.query.queryKey[0] !== ORGANIZATION_QUERY_KEY[0]) return;
+      const { error } = event.action;
+      if (error instanceof APIError && error.statusCode === 403) latest.current();
+    });
+  }, [queryClient, enabled]);
 }
 
 export function useOrganization(enabled = true) {

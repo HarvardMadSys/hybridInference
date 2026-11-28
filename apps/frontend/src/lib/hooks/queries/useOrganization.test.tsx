@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import * as api from '@/lib/api/organization';
+import { APIError } from '@/lib/utils/errors';
 
 vi.mock('@/lib/api/organization', () => ({
   getMemberModels: vi.fn(),
@@ -38,6 +39,7 @@ import {
   useOrganizationMembersSummary,
   useOrganizationModelUsage,
   useOrganizationOverview,
+  useOrganizationRefused,
   useOrganizationRequestVolume,
   useRemoveOrganizationMember,
   useRestoreOrganizationMember,
@@ -330,5 +332,58 @@ describe('changing the organization', () => {
     });
 
     expect(api.getOrganization).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a read of the organization that the gateway refuses with a 403', () => {
+  const refusal = () =>
+    new APIError('FORBIDDEN', 'Organization administrator access required.', 403);
+
+  it('is told, from any read of the console, once for each refused read', async () => {
+    vi.mocked(api.getOrganizationMembersSummary).mockRejectedValue(refusal());
+    const onRefused = vi.fn();
+    const { wrapper } = wrapperFor();
+    renderHook(
+      () => {
+        useOrganizationRefused(onRefused);
+        return useOrganizationMembersSummary();
+      },
+      { wrapper },
+    );
+
+    await waitFor(() => expect(onRefused).toHaveBeenCalledTimes(1));
+  });
+
+  it('is not told of another failure, of a read outside the console, or while it is off', async () => {
+    vi.mocked(api.getOrganization).mockRejectedValue(
+      new APIError('SERVER_ERROR', 'Database not available', 500),
+    );
+    const onRefused = vi.fn();
+    const { client, wrapper } = wrapperFor();
+    const { result } = renderHook(
+      () => {
+        useOrganizationRefused(onRefused);
+        return useOrganization();
+      },
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    await client
+      .fetchQuery({ queryKey: ['account'], queryFn: () => Promise.reject(refusal()) })
+      .catch(() => undefined);
+
+    vi.mocked(api.getOrganizationMembersSummary).mockRejectedValue(refusal());
+    const off = vi.fn();
+    const { result: offResult } = renderHook(
+      () => {
+        useOrganizationRefused(off, false);
+        return useOrganizationMembersSummary();
+      },
+      { wrapper: wrapperFor().wrapper },
+    );
+    await waitFor(() => expect(offResult.current.isError).toBe(true));
+
+    expect(onRefused).not.toHaveBeenCalled();
+    expect(off).not.toHaveBeenCalled();
   });
 });
