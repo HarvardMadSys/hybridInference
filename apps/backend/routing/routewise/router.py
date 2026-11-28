@@ -335,8 +335,6 @@ class FeasibleProviderCandidate:
     concurrency_pool: str | None = None
     quota_used_fraction: float | None = None
     quota_remaining: int | None = None
-    outstanding_prefill_tokens: int = 0
-    prefill_load_adjusted_ttft_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -695,8 +693,9 @@ class RouteWiseRouter:
         # that genuinely serves the whole table. The registry narrows this to
         # the one model it built the router for; see attach_route_table.
         self._model_scope: frozenset[str] | None = None
-        # Share FixedRouter's tracker when the composition root injects it; a
-        # standalone RouteWise router keeps an independent tracker.
+        # RouteWise keeps its own prefill tracker. No composition-root caller
+        # injects FixedRouter's tracker here; a caller that passes one is a test
+        # wiring its own accounting, not production shared state.
         self._prefill_load = prefill_load if prefill_load is not None else PrefillLoadTracker()
 
         self.predictor = BucketMeanOutputPredictor(
@@ -1330,21 +1329,25 @@ class RouteWiseRouter:
             if getattr(getattr(adapter, "config", None), "priority_scheduling", False) is True
             else contextlib.nullcontext()
         )
+        # The adapter is a lazy async generator: its payload is built on the
+        # first __anext__, not when stream_chat_completion() is called. Keeping
+        # the context outside that call would stamp nothing. Hold it across
+        # iteration and cleanup so cancellation and early exits restore it too.
         with priority_context:
             stream = adapter.stream_chat_completion(
                 messages,
                 max_tokens=8,
                 temperature=0,
             )
-        try:
-            async for chunk in stream:
-                if has_non_empty_content(chunk):
-                    return (time.perf_counter() - start) * 1000.0
-        finally:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                with contextlib.suppress(Exception):
-                    await aclose()
+            try:
+                async for chunk in stream:
+                    if has_non_empty_content(chunk):
+                        return (time.perf_counter() - start) * 1000.0
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
         raise RuntimeError("probe_no_content")
 
     @staticmethod
@@ -2059,8 +2062,6 @@ class RouteWiseRouter:
                 concurrency_pool_id = None
 
             mean_ttft_sec, mean_ttft_source = self._latency_estimate(endpoint_id, now)
-            outstanding_prefill_tokens = 0
-            prefill_load_adjusted_ttft_sec: float | None = None
             candidates.append(
                 FeasibleProviderCandidate(
                     endpoint_id=endpoint_id,
@@ -2079,8 +2080,6 @@ class RouteWiseRouter:
                     concurrency_pool=concurrency_pool_id,
                     quota_used_fraction=used_fraction,
                     quota_remaining=quota_remaining,
-                    outstanding_prefill_tokens=outstanding_prefill_tokens,
-                    prefill_load_adjusted_ttft_sec=prefill_load_adjusted_ttft_sec,
                 )
             )
         if not has_modality_match:
@@ -2380,16 +2379,6 @@ class RouteWiseRouter:
             "candidate_costs_usd": {c.endpoint_id: c.effective_cost_usd for c in candidates},
             "candidate_mean_ttft_sec": {c.endpoint_id: c.mean_ttft_sec for c in candidates},
             "candidate_mean_ttft_sources": {c.endpoint_id: c.mean_ttft_source for c in candidates},
-            "candidate_outstanding_prefill_tokens": {
-                c.endpoint_id: c.outstanding_prefill_tokens
-                for c in candidates
-                if c.outstanding_prefill_tokens > 0
-            },
-            "candidate_prefill_load_adjusted_ttft_sec": {
-                c.endpoint_id: c.prefill_load_adjusted_ttft_sec
-                for c in candidates
-                if c.prefill_load_adjusted_ttft_sec is not None
-            },
             "candidate_provider_types": {c.endpoint_id: c.provider_type for c in candidates},
             "candidate_quota_remaining": {
                 c.endpoint_id: c.quota_remaining
@@ -2522,25 +2511,19 @@ class RouteWiseRouter:
     ) -> CheckpointBackupDispatch | None:
         """Select and reserve a backup at one in-flight checkpoint."""
         with self._route_commit_lock:
-            tracker_transaction = (
-                self._prefill_load.routing_transaction()
-                if self._prefill_lease_needed(model_id)
-                else contextlib.nullcontext()
+            return self._select_checkpoint_backup_locked(
+                model_id=model_id,
+                decision=decision,
+                context=context,
+                prompt_tokens=prompt_tokens,
+                predicted_output_tokens=predicted_output_tokens,
+                envelope=envelope,
+                selected=selected,
+                checkpoints_sec=checkpoints_sec,
+                latency_slo_sec=latency_slo_sec,
+                elapsed_sec=elapsed_sec,
+                checkpoint_ts=checkpoint_ts,
             )
-            with tracker_transaction:
-                return self._select_checkpoint_backup_locked(
-                    model_id=model_id,
-                    decision=decision,
-                    context=context,
-                    prompt_tokens=prompt_tokens,
-                    predicted_output_tokens=predicted_output_tokens,
-                    envelope=envelope,
-                    selected=selected,
-                    checkpoints_sec=checkpoints_sec,
-                    latency_slo_sec=latency_slo_sec,
-                    elapsed_sec=elapsed_sec,
-                    checkpoint_ts=checkpoint_ts,
-                )
 
     def _select_checkpoint_backup_locked(
         self,
@@ -2643,14 +2626,6 @@ class RouteWiseRouter:
         # with the hedge adapter so a cancelled loser cannot leave stale load
         # behind. The primary lease is owned by the execution wrapper.
         backup_lease = None
-        if self._priority_scheduling_enabled(backup.adapter):
-            request_params = context.get("params") if isinstance(context, dict) else None
-            backup_lease = self._acquire_prefill_lease(
-                backup.endpoint_id,
-                context.get("messages") if isinstance(context, dict) else None,
-                request_params if isinstance(request_params, dict) else None,
-                context_window=_configured_context_window(backup.adapter),
-            )
 
         def _confirm_backup_prefill() -> None:
             self._prefill_load.release(backup_lease, prefill_confirmed=True)
@@ -2663,6 +2638,14 @@ class RouteWiseRouter:
             reservation.release()
 
         try:
+            if self._priority_scheduling_enabled(backup.adapter):
+                request_params = context.get("params") if isinstance(context, dict) else None
+                backup_lease = self._acquire_prefill_lease(
+                    backup.endpoint_id,
+                    context.get("messages") if isinstance(context, dict) else None,
+                    request_params if isinstance(request_params, dict) else None,
+                    context_window=_configured_context_window(backup.adapter),
+                )
             self._record_hedge_dispatch(
                 decision=decision,
                 backup=backup,
@@ -2688,9 +2671,9 @@ class RouteWiseRouter:
         except BaseException:
             # ``HedgedAdapter._start_backup_at`` swallows whatever this raises,
             # so nothing downstream would ever release a commit made above it.
-            # The backup's own lease is released too: it was taken before this
-            # block, so a failure here would otherwise leave the endpoint
-            # charged for a dispatch that never happened.
+            # The backup's lease, when one was taken, is released too: a failure
+            # here would otherwise leave the endpoint charged for a dispatch
+            # that never happened.
             _release_backup_prefill()
             reservation.release()
             raise
@@ -2965,18 +2948,12 @@ class RouteWiseRouter:
 
         with self._route_commit_lock:
             reserve_prefill = reserve_prefill and self._prefill_lease_needed(model_id)
-            tracker_transaction = (
-                self._prefill_load.routing_transaction()
-                if reserve_prefill
-                else contextlib.nullcontext()
+            return self._select_decision_locked(
+                model_id,
+                context,
+                trace,
+                reserve_prefill=reserve_prefill,
             )
-            with tracker_transaction:
-                return self._select_decision_locked(
-                    model_id,
-                    context,
-                    trace,
-                    reserve_prefill=reserve_prefill,
-                )
 
     def _select_decision_locked(
         self,
@@ -3029,9 +3006,7 @@ class RouteWiseRouter:
                 LPCandidate(
                     c.endpoint_id,
                     c.effective_cost_usd,
-                    c.prefill_load_adjusted_ttft_sec
-                    if c.prefill_load_adjusted_ttft_sec is not None
-                    else c.mean_ttft_sec,
+                    c.mean_ttft_sec,
                 )
                 for c in candidates
             ]
@@ -3222,6 +3197,11 @@ class RouteWiseRouter:
         if tracked_tokens is None:
             tracked_tokens = self._tracked_prefill_tokens(messages, params)
         affinity_key = req_ctx.get().get("affinity_key") or None
+        # Known limitation: these helpers hash the caller's raw messages, while
+        # OpenAICompatAdapter hoists system messages before the wire request,
+        # and a hint has one slot per (affinity_key, endpoint). Shared prefix
+        # normalization and keying are owned by the #1636 locality lane; do not
+        # duplicate those helpers here.
         fingerprint = conversation_fingerprint(
             messages,
             tools=params.get("tools") if params is not None else None,
@@ -3611,17 +3591,17 @@ class RouteWiseRouter:
         try:
             endpoint_id = endpoint_id_for_adapter(adapter)
             if lease is None and self._priority_scheduling_enabled(adapter):
-                # Estimate outside the shared lock; acquire inside so the
-                # fallback lease still reserves from the current load snapshot.
+                # The tracker's own accounting lock makes the reservation
+                # atomic; RouteWise reads no backlog snapshot that would need
+                # the wider FixedRouter selection transaction.
                 tracked_tokens = self._tracked_prefill_tokens(messages, params)
-                with self._prefill_load.routing_transaction():
-                    lease = self._acquire_prefill_lease(
-                        endpoint_id,
-                        messages,
-                        params,
-                        tracked_tokens=tracked_tokens,
-                        context_window=_configured_context_window(adapter),
-                    )
+                lease = self._acquire_prefill_lease(
+                    endpoint_id,
+                    messages,
+                    params,
+                    tracked_tokens=tracked_tokens,
+                    context_window=_configured_context_window(adapter),
+                )
             dispatch_context: dict[str, Any] = {
                 "model": model_id,
                 "provider": adapter.config.provider,
@@ -3691,17 +3671,17 @@ class RouteWiseRouter:
         try:
             endpoint_id = endpoint_id_for_adapter(adapter)
             if lease is None and self._priority_scheduling_enabled(adapter):
-                # Estimate outside the shared lock; acquire inside so the
-                # fallback lease still reserves from the current load snapshot.
+                # The tracker's own accounting lock makes the reservation
+                # atomic; RouteWise reads no backlog snapshot that would need
+                # the wider FixedRouter selection transaction.
                 tracked_tokens = self._tracked_prefill_tokens(messages, params)
-                with self._prefill_load.routing_transaction():
-                    lease = self._acquire_prefill_lease(
-                        endpoint_id,
-                        messages,
-                        params,
-                        tracked_tokens=tracked_tokens,
-                        context_window=_configured_context_window(adapter),
-                    )
+                lease = self._acquire_prefill_lease(
+                    endpoint_id,
+                    messages,
+                    params,
+                    tracked_tokens=tracked_tokens,
+                    context_window=_configured_context_window(adapter),
+                )
             dispatch_context: dict[str, Any] = {
                 "model": model_id,
                 "provider": adapter.config.provider,

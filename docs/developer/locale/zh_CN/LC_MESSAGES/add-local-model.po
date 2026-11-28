@@ -496,8 +496,12 @@ msgstr ""
 "`upstream_timeout` 的 `504`。调用方会看到它，但它同样不计入熔断，所以一个调用方的长时间生成不会让所有人都用不了这个模型。"
 
 #: ../developer/add-local-model.md:471
-msgid "To see the queue, have the proxy publish its status and give the gateway the address in **Admin → Settings → Providers → Advanced settings**:"
-msgstr "要查看队列，让代理发布自己的状态，并在 **Admin → Settings → Providers → Advanced settings** 中把地址告诉网关："
+msgid ""
+"To see the queue, have the proxy publish its status and give the gateway "
+"the address in **Admin → Settings → Providers → Advanced settings**:"
+msgstr ""
+"要查看队列，让代理发布自己的状态，并在 **Admin → Settings → Providers → Advanced settings** "
+"中把地址告诉网关："
 
 #: ../developer/add-local-model.md
 msgid "Setting"
@@ -577,25 +581,34 @@ msgstr ""
 
 #: ../developer/add-local-model.md:553
 msgid ""
-"The priority comes from the estimated *uncached* prefill: the prompt size"
-" minus the prefix this endpoint probably has cached. The tiers are "
-"interactive 20, large 15 and elephant 0, and a client's own `priority` "
-"field is dropped. Both `/v1/chat/completions` and `/v1/messages` set it. "
-"Models on `router: routewise` keep the upstream default, so the flag does"
-" nothing there. Set it only for servers started with the flag: a remote "
-"provider that validates its request body strictly may reject the field."
-msgstr ""
-"优先级由估算的*未命中缓存*的预填充量决定：提示词大小减去该端点很可能已缓存的前缀。三个档位分别是 interactive 20、large 15"
-" 和 elephant 0，客户端自己带的 `priority` 字段会被丢弃。`/v1/chat/completions` 和 "
-"`/v1/messages` 都会设置它。使用 `router: routewise` "
-"的模型保持上游的默认优先级，所以这个开关在那里不起作用。只对以该参数启动的服务器设置它：严格校验请求体的远程 provider "
-"可能会拒绝这个字段。"
+"Priority is derived from the estimated *un-cached* prefill — the prompt "
+"size minus the prefix this endpoint is expected to have cached. The three"
+" tiers default to interactive 20, large 15, elephant 0 "
+"(`apps/backend/routing/prefill_load.py`), and clients cannot set their "
+"own: a `priority` field in a client request body is dropped by "
+"`validate_params`. Both `/v1/chat/completions` and `/v1/messages` stamp "
+"it. RouteWise computes a priority for an endpoint with "
+"`priority_scheduling: true`, taking the prefill lease that carries the "
+"un-cached estimate the priority is derived from. Hedged RouteWise calls "
+"compute each dispatched leg's priority from that endpoint's own prefill "
+"lease, so a backup does not inherit the primary's cache estimate. Without"
+" `priority_scheduling: true`, RouteWise takes no lease and publishes no "
+"priority, and skips the prompt fingerprint and anchor work those features"
+" need."
+msgstr "优先级由估算出的*未命中缓存*的 prefill 推导得出——即 prompt 大小减去该端点预计已缓存的前缀。三个档位的默认值是 interactive 20、large 15、elephant 0（`apps/backend/routing/prefill_load.py`），客户端不能自己设置：客户端请求体里的 `priority` 字段会被 `validate_params` 丢弃。`/v1/chat/completions` 和 `/v1/messages` 都会打上它。RouteWise 会为设置了 `priority_scheduling: true` 的端点计算优先级，并获取承载该未命中缓存估计的 prefill lease。Hedged RouteWise 调用会根据每个已派发 leg 自己的 prefill lease 计算优先级，因此备用端点不会继承主端点的缓存估算。没有 `priority_scheduling: true` 时，RouteWise 不获取租约，也不发布优先级，并会跳过这些功能所需的 prompt fingerprint 和 anchor 计算。"
 
-#: ../developer/add-local-model.md:561
+#: ../developer/add-local-model.md:567
+msgid ""
+"Set `priority_scheduling: true` only on SGLang routes whose server was "
+"launched with priority scheduling. Other endpoints keep their default "
+"upstream priority."
+msgstr "只有当 SGLang 路由指向的服务器启动时启用了优先级调度，才设置 `priority_scheduling: true`。其他端点会保留上游默认优先级。"
+
+#: ../developer/add-local-model.md:571
 msgid "Recording a prefix-cache miss on an sglang route"
 msgstr "在 sglang 路由上记录前缀缓存未命中"
 
-#: ../developer/add-local-model.md:563
+#: ../developer/add-local-model.md:573
 #, python-brace-format
 msgid ""
 "sglang with `--enable-cache-report` answers a prefix-cache miss with "
@@ -610,7 +623,7 @@ msgstr ""
 "null 在 `api_logs.cache_read_tokens` 中存为 `NULL`，与无法报告缓存的 provider "
 "一样，于是实测的未命中会从命中率计算中消失。在路由上声明该服务器会报告缓存，这个 null 就会存为 `0`："
 
-#: ../developer/add-local-model.md:585
+#: ../developer/add-local-model.md:595
 msgid ""
 "**Verify before setting it.** sglang without `--enable-cache-report`, and"
 " vLLM without `--enable-prompt-tokens-details`, send the same null on "
@@ -623,7 +636,7 @@ msgstr ""
 "project/vllm#44377](https://github.com/vllm-"
 "project/vllm/issues/44377)）。在这些服务器上设置这个开关，会把每个请求都记为未命中。把同一个新生成的长提示词发送两次："
 
-#: ../developer/add-local-model.md:595
+#: ../developer/add-local-model.md:605
 #, python-brace-format
 msgid ""
 "The route qualifies only if the first call returns `null` and the second "
@@ -634,11 +647,11 @@ msgstr ""
 "只有第一次返回 `null`、第二次返回 `N > 0` 的 `{\"cached_tokens\": N}` "
 "时，这条路由才符合条件。这个开关只能写在路由上，而且必须是真正的布尔值：带引号的 `\"false\"` 属于配置错误。"
 
-#: ../developer/add-local-model.md:599
+#: ../developer/add-local-model.md:609
 msgid "Media URLs on a self-hosted route"
 msgstr "自托管路由上的媒体 URL"
 
-#: ../developer/add-local-model.md:601
+#: ../developer/add-local-model.md:611
 msgid ""
 "vLLM and SGLang download any image, video or audio URL in a request from "
 "the machine they run on. On a self-hosted route the gateway fetches those"
@@ -653,7 +666,7 @@ msgstr ""
 "self_hosted` 的路由属于自托管；在 `auto` 下，主机为回环地址或 Docker "
 "宿主机地址的路由也属于自托管。局域网地址上的引擎要显式声明，因为 `auto` 会把它当作 provider API。"
 
-#: ../developer/add-local-model.md:609
+#: ../developer/add-local-model.md:619
 msgid ""
 "The gateway fetches only `http` and `https` URLs on public addresses, up "
 "to 20 MiB per file and 32 MiB per request within 30 seconds; anything "
@@ -665,11 +678,11 @@ msgstr ""
 "秒；其他情况返回 `400`，并指出是哪条消息的哪个部分。这需要出站互联网访问，且不经过 HTTP 代理。`data:` URL "
 "原样通过，provider 路由则照常转发 URL。"
 
-#: ../developer/add-local-model.md:615
+#: ../developer/add-local-model.md:625
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../developer/add-local-model.md:617
+#: ../developer/add-local-model.md:627
 msgid ""
 "**Model missing from `/v1/models`.** See [Troubleshooting](adding-"
 "models.md#troubleshooting) for the startup log lines to check."
@@ -677,39 +690,62 @@ msgstr ""
 "**模型没有出现在 `/v1/models` 中**。要检查的启动日志见[故障排查](adding-"
 "models.md#troubleshooting)。"
 
-#: ../developer/add-local-model.md:621
+#: ../developer/add-local-model.md:631
 msgid "**Gateway cannot reach the server.**"
 msgstr "**网关无法访问服务器**。"
 
-#: ../developer/add-local-model.md:623
+#: ../developer/add-local-model.md:633
 msgid "From Docker, use `host.docker.internal`, not `localhost`."
 msgstr "在 Docker 中使用 `host.docker.internal`，而不是 `localhost`。"
 
-#: ../developer/add-local-model.md:624
+#: ../developer/add-local-model.md:634
 msgid ""
 "A server reached from a container must listen on `0.0.0.0`, not only "
 "`127.0.0.1`."
 msgstr "需要从容器访问的服务器必须监听 `0.0.0.0`，不能只监听 `127.0.0.1`。"
 
-#: ../developer/add-local-model.md:626
+#: ../developer/add-local-model.md:636
 msgid "Run `curl <base_url>/v1/models` from the same environment as the backend."
 msgstr "在与后端相同的环境中运行 `curl <base_url>/v1/models`。"
 
-#: ../developer/add-local-model.md:628
+#: ../developer/add-local-model.md:638
 msgid "**Requests fail after registration.**"
 msgstr "**注册后请求失败**。"
 
-#: ../developer/add-local-model.md:630
+#: ../developer/add-local-model.md:640
 msgid "`provider_model_id` must match the name the runtime serves."
 msgstr "`provider_model_id` 必须与运行时提供的名称一致。"
 
-#: ../developer/add-local-model.md:631
+#: ../developer/add-local-model.md:641
 msgid "Drop parameters the runtime rejects from `supported_params`."
 msgstr "从 `supported_params` 中去掉运行时不接受的参数。"
 
-#: ../developer/add-local-model.md:632
+#: ../developer/add-local-model.md:642
 msgid ""
 "Set `supports_tools` and `supports_structured_output` only if the runtime"
 " supports them."
 msgstr "只有运行时支持时才设置 `supports_tools` 和 `supports_structured_output`。"
+
+#~ msgid ""
+#~ "The priority comes from the estimated"
+#~ " *uncached* prefill: the prompt size "
+#~ "minus the prefix this endpoint probably"
+#~ " has cached. The tiers are "
+#~ "interactive 20, large 15 and elephant"
+#~ " 0, and a client's own `priority` "
+#~ "field is dropped. Both `/v1/chat/completions`"
+#~ " and `/v1/messages` set it. Models on"
+#~ " `router: routewise` keep the upstream "
+#~ "default, so the flag does nothing "
+#~ "there. Set it only for servers "
+#~ "started with the flag: a remote "
+#~ "provider that validates its request body"
+#~ " strictly may reject the field."
+#~ msgstr ""
+#~ "优先级由估算的*未命中缓存*的预填充量决定：提示词大小减去该端点很可能已缓存的前缀。三个档位分别是 interactive"
+#~ " 20、large 15 和 elephant 0，客户端自己带的 "
+#~ "`priority` 字段会被丢弃。`/v1/chat/completions` 和 "
+#~ "`/v1/messages` 都会设置它。使用 `router: routewise` "
+#~ "的模型保持上游的默认优先级，所以这个开关在那里不起作用。只对以该参数启动的服务器设置它：严格校验请求体的远程 provider"
+#~ " 可能会拒绝这个字段。"
 

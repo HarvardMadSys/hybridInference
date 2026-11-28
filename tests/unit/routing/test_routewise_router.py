@@ -12,6 +12,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -64,33 +65,6 @@ class _StatusError(RuntimeError):
         self.status_code = status_code
 
 
-class _TransactionRecordingPrefillLoad(PrefillLoadTracker):
-    """Record the routing-transaction depth at each lease reservation.
-
-    Same instrument the FixedRouter fallback test uses: an acquire recorded at
-    depth 0 reserved from an unserialized load snapshot; depth 1 proves it
-    happened inside ``routing_transaction()``.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.transaction_depth = 0
-        self.acquire_depths: list[int] = []
-
-    @contextlib.contextmanager
-    def routing_transaction(self):
-        with super().routing_transaction():
-            self.transaction_depth += 1
-            try:
-                yield
-            finally:
-                self.transaction_depth -= 1
-
-    def acquire(self, *args: Any, **kwargs: Any):
-        self.acquire_depths.append(self.transaction_depth)
-        return super().acquire(*args, **kwargs)
-
-
 def _unreserved_decision(
     adapter: Any,
     *,
@@ -103,27 +77,6 @@ def _unreserved_decision(
         metadata=metadata if metadata is not None else {},
         trace=RoutingTrace(),
     )
-
-
-class _ObservedPrefillLoad(PrefillLoadTracker):
-    """Expose when a second router enters the shared routing transaction."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.other_thread_entered = threading.Event()
-        self._owner_thread: int | None = None
-        self._owner_lock = threading.Lock()
-
-    @contextlib.contextmanager
-    def routing_transaction(self):
-        thread_id = threading.get_ident()
-        with self._owner_lock:
-            if self._owner_thread is None:
-                self._owner_thread = thread_id
-            elif thread_id != self._owner_thread:
-                self.other_thread_entered.set()
-        with super().routing_transaction():
-            yield
 
 
 def _make_model_config(
@@ -4743,6 +4696,92 @@ class TestRouteWiseEnvelopeOnTheDecisionPath:
 
 
 @pytest.mark.unit
+def test_elephant_tier_uses_the_context_window_cap_too():
+    """Priority and the elephant counter must classify the same charge.
+
+    With a window below the elephant threshold, an estimate that overshoots the
+    window is still charged at the window. Classifying the uncapped estimate
+    would count the request against the elephant limit while publishing a
+    large/interactive priority from the capped lease.
+    """
+    router = RouteWiseRouter(config=RouteWiseConfig(db_bootstrap_enabled=False))
+    endpoint_id = "test-model:capped-window"
+    window = 131_072
+    with (
+        patch.object(routewise_router_module, "estimate_prefill_tokens", return_value=500_000),
+        req_ctx.push(affinity_key="caller"),
+    ):
+        lease = router._acquire_prefill_lease(
+            endpoint_id,
+            [{"role": "user", "content": "long"}],
+            {},
+            context_window=window,
+        )
+    try:
+        priority = routewise_router_module.priority_for_prefill(lease.tokens)
+        assert lease.tokens == window
+        assert lease.elephant is False
+        assert priority != PRIORITY_ELEPHANT
+        assert priority == routewise_router_module.priority_for_prefill(lease.tokens)
+        assert router._prefill_load.elephants(endpoint_id) == 0
+        assert router._prefill_load.backlog(endpoint_id) == window
+    finally:
+        router._prefill_load.release(lease)
+
+
+@pytest.mark.unit
+def test_backup_lease_failure_releases_the_committed_reservation(monkeypatch):
+    """A lease acquisition that raises must not leak the hedge's dispatch claim."""
+    router = RouteWiseRouter(config=RouteWiseConfig(db_bootstrap_enabled=False))
+    backup_adapter = _make_adapter(provider="sglang", endpoint_id="test-model:backup")
+    backup_adapter.config.priority_scheduling = True
+    candidate = SimpleNamespace(
+        endpoint_id="test-model:backup",
+        adapter=backup_adapter,
+        provider_type="on_demand",
+        weight=1.0,
+    )
+    selected = SimpleNamespace(endpoint_id="test-model:primary")
+    decision = SimpleNamespace(trace=SimpleNamespace(excluded_endpoint_ids=[]))
+    router._latency_profiles["test-model:primary"] = MagicMock()
+
+    released: list[str] = []
+    reservation = MagicMock()
+    reservation.release.side_effect = lambda: released.append("reservation")
+    monkeypatch.setattr(router, "_build_candidates", lambda *_args, **_kwargs: ([candidate], None))
+    monkeypatch.setattr(router, "_request_cdf_ms", lambda *_args, **_kwargs: lambda _v: 0.0)
+    monkeypatch.setattr(
+        router,
+        "_select_hedge_candidate_at_elapsed",
+        lambda **_kwargs: SimpleNamespace(provider=candidate, success_probability=0.9),
+    )
+    monkeypatch.setattr(router, "_commit_candidate", lambda _candidate: reservation)
+    monkeypatch.setattr(
+        router,
+        "_acquire_prefill_lease",
+        MagicMock(side_effect=RuntimeError("lease boom")),
+    )
+
+    with pytest.raises(RuntimeError, match="lease boom"):
+        router._select_checkpoint_backup(
+            model_id="test-model",
+            decision=decision,
+            context={"messages": [{"role": "user", "content": "cold"}]},
+            prompt_tokens=1000,
+            predicted_output_tokens=10.0,
+            envelope=None,
+            selected=selected,
+            checkpoints_sec=(0.5,),
+            latency_slo_sec=2.0,
+            elapsed_sec=0.501,
+            checkpoint_ts=time.time(),
+        )
+
+    assert released == ["reservation"]
+    assert router._prefill_load.backlog("test-model:backup") == 0
+
+
+@pytest.mark.unit
 class TestRouteWiseDecisionMetadataCandidateDetail:
     def test_candidate_detail_is_absent_by_default(self):
         router, _conc, _quota, _api = _make_router_with_all_tiers()
@@ -4808,12 +4847,13 @@ async def test_start_reports_whether_this_call_activated_the_router():
 
 
 @pytest.mark.unit
-def test_direct_fallback_waits_for_shared_selection_transaction():
-    """A direct fallback lease cannot race another router's paused selection.
+def test_direct_fallback_does_not_enter_a_routewise_selection_transaction():
+    """RouteWise reserves through the tracker's atomic accounting only.
 
-    A route that opts into priority scheduling takes a lease on the shared
-    tracker, so the selection transaction that reserves the load is the one
-    the fallback must wait for.
+    It never reads its private backlog or elephant counts during selection, so
+    there is no read-then-reserve snapshot for a second router to serialize
+    against. A paused selection must not delay a direct fallback dispatch. The
+    withdrawn prefill-load metadata maps stay out of the decision too.
     """
     adapter = _make_adapter(endpoint_id="test-model:shared-prefill")
     adapter.reports_leg_outcomes = False
@@ -4825,10 +4865,8 @@ def test_direct_fallback_waits_for_shared_selection_transaction():
     adapter.chat_completion = _chat
     route_table = _FakeRouteTable()
     route_table.add("test-model", [(adapter, 1.0)])
-    shared_prefill = _ObservedPrefillLoad()
-    config = RouteWiseConfig(
-        db_bootstrap_enabled=False,
-    )
+    shared_prefill = PrefillLoadTracker()
+    config = RouteWiseConfig(db_bootstrap_enabled=False)
     selecting_router = RouteWiseRouter(
         route_table=route_table,
         config=config,
@@ -4863,25 +4901,22 @@ def test_direct_fallback_waits_for_shared_selection_transaction():
             fallback_router._execute_adapter(_unreserved_decision(adapter), "test-model", messages),
         )
         try:
-            assert shared_prefill.other_thread_entered.wait(2.0)
-            assert not dispatch_future.done()
-            assert shared_prefill.backlog("test-model:shared-prefill") == 0
+            # No route-wide transaction: the fallback completes while the
+            # other router's selection is still paused.
+            assert dispatch_future.result(timeout=2.0) == {
+                "choices": [{"message": {"content": "ok"}}]
+            }
         finally:
             selection_release.set()
 
         selected = selection_future.result(timeout=2.0)
         assert selected is not None
-        # The fallback can acquire immediately after the selection transaction
-        # exits, so its lease may already be in the shared backlog here. Assert
-        # on the selection's captured snapshot: zero-load candidates are
-        # omitted, so the concurrent fallback reservation was not visible to
-        # the selection that committed its own lease first.
-        assert (
-            "test-model:shared-prefill"
-            not in selected.metadata["candidate_outstanding_prefill_tokens"]
-        )
+        for key in (
+            "candidate_outstanding_prefill_tokens",
+            "candidate_prefill_load_adjusted_ttft_sec",
+        ):
+            assert key not in selected.metadata
         selected.release()
-        assert dispatch_future.result(timeout=2.0) == {"choices": [{"message": {"content": "ok"}}]}
 
     assert shared_prefill.backlog("test-model:shared-prefill") == 0
 
