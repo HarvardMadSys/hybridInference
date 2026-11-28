@@ -267,12 +267,15 @@ export function SsoIdentitiesPanel({
       )}
 
       {/* Linking is offered once the gateway answered for this account (`known`):
-          before that, the form could not say what a link takes away. */}
+          before that, the form could not say what a link takes away. Not to a
+          member that signs in through single sign-on only: it links a
+          connection of its organization only, and it holds that one. */}
       {!canChange ? (
         <p className="text-sm text-gray-600">
           {t('settings.sso.needs_password', 'Set a password before changing single sign-on.')}
         </p>
-      ) : !sso.enabled || !known ? null : connecting && linkProof.kind !== 'none' ? (
+      ) : !sso.enabled || !known || state.user?.sso_only === true ? null : connecting &&
+        linkProof.kind !== 'none' ? (
         <ConnectForm
           proof={linkProof}
           ssoOnlyProvider={ssoOnlyProvider}

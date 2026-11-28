@@ -173,7 +173,7 @@ describe('a member of an organization, who signs in through single sign-on only'
     expect(screen.queryByRole('heading', { name: 'Change Password' })).not.toBeInTheDocument();
   });
 
-  it('shows its email with no way to change it, offers no deletion, and asks for no password', () => {
+  it('shows its email with no way to change it, offers no deletion, and asks for no password', async () => {
     // As the gateway now answers for such an account: no password, whatever
     // the account holds, and the provider to confirm with. It has a phone too.
     user = {
@@ -185,7 +185,20 @@ describe('a member of an organization, who signs in through single sign-on only'
       phone_verified: true,
       sso_reauth_provider: { id: 'example-univ', name: 'Example University' },
     };
+    sso.listSsoIdentities.mockResolvedValue([
+      {
+        id: 'i-1',
+        provider_id: 'example-univ',
+        provider_name: 'Example University',
+        email: 'carol@example.edu',
+        linked_at: '2026-11-01T00:00:00Z',
+        last_login_at: null,
+      },
+    ]);
     renderSettings(true, true);
+    // Its identities are read: the section has said what it offers.
+    const single = screen.getByRole('heading', { name: 'Single sign-on' }).closest('section')!;
+    await within(single).findByText('Example University');
 
     // The organization decides its email and its deletion; the gateway refuses both.
     const email = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
@@ -194,6 +207,10 @@ describe('a member of an organization, who signs in through single sign-on only'
     expect(within(email).queryByRole('textbox')).not.toBeInTheDocument();
     expect(within(email).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Danger Zone' })).not.toBeInTheDocument();
+    // It links a connection of its organization only, and holds that one.
+    expect(
+      screen.queryByRole('button', { name: 'Connect an SSO account' }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^Current password/)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/verification code/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Send code/i })).not.toBeInTheDocument();
