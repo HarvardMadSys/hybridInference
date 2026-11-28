@@ -702,3 +702,39 @@ def test_pin_provider_failure_preserves_affinity_stream():
 
     assert ("u1", "m") in r._affinity
     assert r._affinity[("u1", "m")].endpoint_id == endpoint_id_for_adapter(good)
+
+
+@pytest.mark.unit
+def test_live_pin_outranks_locality_evidence():
+    """Policy: a healthy pin is a stronger contract than a locality refinement.
+
+    Locality refines a *draw*. A live sticky pin has already survived its own
+    backlog and maximum-age checks, and returning it avoids re-solving a
+    decision the gateway deliberately made on an earlier turn. A warm hint on
+    another endpoint is only gateway-observed evidence, so it must not
+    silently replace that pin.
+    """
+    r = FixedRouter()
+    pinned = _EchoAdapter(_cfg("m", provider="PIN", base_url="http://pin"))
+    warm = _EchoAdapter(_cfg("m", provider="WARM", base_url="http://warm"))
+    r.register_route("m", [(pinned, 0.5), (warm, 0.5)])
+    messages = [{"role": "user", "content": "pinned conversation"}]
+    key = "u1"
+    fingerprint = conversation_fingerprint(messages)
+    req_ctx.set({"affinity_key": key})
+    r._affinity[(key, "m")] = _Affinity(
+        endpoint_id=endpoint_id_for_adapter(pinned), expires_at=time.monotonic() + 60
+    )
+    lease = r._prefill_load.acquire(
+        endpoint_id_for_adapter(warm),
+        5_000,
+        affinity_key=key,
+        fingerprint=fingerprint,
+        anchor=prompt_anchor(messages),
+    )
+    r._prefill_load.release(lease, prefill_confirmed=True)
+
+    selected = r._select_adapter(
+        "m", prefill_tokens=10_000, fingerprint=fingerprint, messages=messages
+    )
+    assert selected is pinned

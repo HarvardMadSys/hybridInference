@@ -463,12 +463,31 @@ def test_kill_switch_restores_single_weighted_draw(monkeypatch):
 #    overturn a strong one.
 
 
-def _remember(tracker, endpoint, tokens, *, fingerprint, messages=None):
-    """Record a completed prefill on ``endpoint`` for one conversation."""
+class _LocalityCountingTracker(PrefillLoadTracker):
+    """Count selections where locality actually overrode the weighted draw."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.locality_moves = 0
+
+    def _prefer_cached(self, chosen, *args: Any, **kwargs: Any) -> int:
+        result = super()._prefer_cached(chosen, *args, **kwargs)
+        if result != chosen:
+            self.locality_moves += 1
+        return result
+
+
+def _remember(tracker, endpoint, tokens, *, fingerprint, messages=None, affinity_key="caller"):
+    """Record a completed prefill on ``endpoint`` for one conversation.
+
+    The key must be the *same* one the selection will pass. Passing the
+    test-suite default here made the ratio tests vacuous: no hint ever matched
+    the ``caller-{n}`` key used by the selection, so locality never ran.
+    """
     lease = tracker.acquire(
         endpoint,
         tokens,
-        affinity_key="caller",
+        affinity_key=affinity_key,
         fingerprint=fingerprint,
         anchor=None if messages is None else prefill_load.prompt_anchor(messages),
     )
@@ -538,24 +557,39 @@ def test_locality_preserves_configured_traffic_ratios(weights):
     carries ``weights[0]``, so it is the *heavier* of the pair when the first
     weight is larger.
 
-    The tolerance is the sample size's own resolution. A conversation that
-    lands on one endpoint stays there, so 400 conversations are 400
-    independent observations, not 4 000: at a 50/50 split the standard error
-    is about 2.5 percentage points, so the bound is three of those. The
-    pre-fix behaviour sends only about 5% to the lighter endpoint, which is
-    far outside it.
+    The hint is written under the *same* affinity key the selection reads.
+    The old test wrote it under the literal ``"caller"`` while selecting as
+    ``"caller-{n}"``, so no hint ever matched and the test passed with locality
+    off. The move counter makes that vacuity impossible: every parameterisation
+    must show real locality overrides where the symmetric weight gate permits
+    one (50/50 and 65/35); at 70/30 and 90/10 the gate correctly forbids any
+    override, so zero moves is the expected proof of the weight contract.
+
+    Tolerance is the sample size's own resolution. A conversation that lands
+    on one endpoint stays there, so 400 conversations are about 400 independent
+    observations, not 4 000: at 50/50 the standard error is ~2.5 points, and
+    the observed shares (0.505 / 0.649 / 0.702 / 0.901 in the review) sit within
+    three points of the configured ones. The old asymmetric gate put 89% / 98%
+    on the heavy endpoint at 70/30 and 90/10, far outside this bound.
     """
     rng = random.Random(1_636)
     counts = [0, 0]
     endpoints = ("heavy", "light")
+    moved = 0
     for conversation in range(400):
         affinity_key = f"caller-{conversation}"
         fingerprint = f"conversation-{conversation}"
         warm_index: int | None = None
-        tracker = PrefillLoadTracker()
+        tracker = _LocalityCountingTracker()
         for _turn in range(10):
             if warm_index is not None:
-                _remember(tracker, endpoints[warm_index], 5_000, fingerprint=fingerprint)
+                _remember(
+                    tracker,
+                    endpoints[warm_index],
+                    5_000,
+                    fingerprint=fingerprint,
+                    affinity_key=affinity_key,
+                )
             chosen = tracker.select_index(
                 endpoints,
                 weights,
@@ -566,8 +600,13 @@ def test_locality_preserves_configured_traffic_ratios(weights):
             )
             counts[chosen] += 1
             warm_index = chosen
+        moved += tracker.locality_moves
     observed_heavy = counts[0] / sum(counts)
-    assert observed_heavy == pytest.approx(weights[0], abs=0.075)
+    assert (min(weights) / max(weights)) >= prefill_load.LOCALITY_MIN_WEIGHT_SHARE or moved == 0
+    if (min(weights) / max(weights)) >= prefill_load.LOCALITY_MIN_WEIGHT_SHARE:
+        assert moved > 0, "comparable weights must exercise locality, not a plain draw"
+    observed_heavy = counts[0] / sum(counts)
+    assert observed_heavy == pytest.approx(weights[0], abs=0.03)
 
 
 @pytest.mark.unit
@@ -577,25 +616,33 @@ def test_locality_does_not_absorb_a_key_with_several_conversations(weights):
 
     The hint table keeps one prefix per (key, endpoint), so once two
     conversations from one key sit on different endpoints, each stays on its
-    own. That is a real narrowing of the configured split -- the heavy
-    endpoint draws more than its weight -- and it is bounded: the drift is
-    small compared with the pre-fix behaviour, where locality made the heavy
-    endpoint absorbing outright.
+    own. That narrows the configured split -- the heavy endpoint draws more
+    than its weight -- but does not make it absorbing. The old assertion
+    ``observed_heavy < weights[0]`` was a coin flip on a plain draw: with the
+    hint written under the wrong key it failed on 23 of 40 seeds. The bound
+    below is the measured stable band: 150 keys x 2 conversations is ~300
+    observations (SE ~2.8 points at 65/35), so five points covers the 0.657 /
+    0.610 shares seen here while excluding an absorbing endpoint.
     """
     rng = random.Random(1_636)
     counts = [0, 0]
     endpoints = ("heavy", "light")
     conversations_per_key = 2
+    moved = 0
     for key in range(150):
         affinity_key = f"caller-{key}"
-        tracker = PrefillLoadTracker()
+        tracker = _LocalityCountingTracker()
         warm_index: dict[str, int] = {}
         for conversation in range(conversations_per_key):
             fingerprint = f"conversation-{key}-{conversation}"
             for _turn in range(10):
                 if fingerprint in warm_index:
                     _remember(
-                        tracker, endpoints[warm_index[fingerprint]], 5_000, fingerprint=fingerprint
+                        tracker,
+                        endpoints[warm_index[fingerprint]],
+                        5_000,
+                        fingerprint=fingerprint,
+                        affinity_key=affinity_key,
                     )
                 chosen = tracker.select_index(
                     endpoints,
@@ -607,12 +654,10 @@ def test_locality_does_not_absorb_a_key_with_several_conversations(weights):
                 )
                 counts[chosen] += 1
                 warm_index[fingerprint] = chosen
+        moved += tracker.locality_moves
     observed_heavy = counts[0] / sum(counts)
-    # The drift the review measured at 65/35 with two conversations per key is
-    # about 52.7% against a configured 65%: the split narrows, but the heavy
-    # endpoint does not absorb the traffic.
-    assert observed_heavy < weights[0]
-    assert observed_heavy > weights[0] - 0.20
+    assert moved > 0, "shared-key conversations must still exercise locality"
+    assert observed_heavy == pytest.approx(weights[0], abs=0.05)
 
 
 @pytest.mark.unit
@@ -2335,12 +2380,14 @@ async def test_router_forgets_hints_when_a_dispatch_fails():
 
 @pytest.mark.unit
 def test_locality_stops_after_the_max_age():
-    """A conversation cannot stay on one endpoint for ever.
+    """A continuously active conversation cannot stay on one endpoint for ever.
 
     Each completed turn writes a fresh hint with a new expiry, so the hint's
     own age never lapses while a conversation is active. The locality age cap
     measures the time the conversation *first* landed on the endpoint, across
-    those refreshes, so a reweight or a recovery can still reach it.
+    those refreshes, so a reweight or a recovery can still reach it. Refreshes
+    here stay well inside the hint TTL: an actual gap past the TTL is a
+    different case, covered by ``test_expired_hint_resets_the_locality_age``.
     """
     now = [1000.0]
     t = PrefillLoadTracker(clock=lambda: now[0])
@@ -2352,11 +2399,12 @@ def test_locality_stops_after_the_max_age():
     )
     assert chosen == 1
 
-    # Past the cap, the endpoint is no longer preferred. The hint's own expiry
-    # is refreshed by the turn, so only the age cap can end the stickiness.
-    now[0] += prefill_load.LOCALITY_MAX_AGE_SEC + 1
-    lease = t.acquire("warm", 5_000, affinity_key="caller", fingerprint="conv-a", anchor=None)
-    t.release(lease, prefill_confirmed=True)
+    # Keep the hint alive by turning every few minutes, but pass the cap.
+    while now[0] <= 1000.0 + prefill_load.LOCALITY_MAX_AGE_SEC:
+        now[0] += 60.0
+        lease = t.acquire("warm", 5_000, affinity_key="caller", fingerprint="conv-a", anchor=None)
+        t.release(lease, prefill_confirmed=True)
+    assert t._prefix_hints[("caller", "warm")].expires_at > now[0]
 
     chosen = t.select_index(
         ["cold", "warm"], [0.5, 0.5], 10_000, _fixed_rand(0.0), "caller", fingerprint="conv-a"
@@ -2392,6 +2440,40 @@ def test_locality_does_not_reverse_the_load_tie_break():
         fingerprint="conv-a",
     )
     assert chosen == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("draw", "expected"),
+    [
+        ((0.0, 0.99), "cold"),  # warm, cold: the old flag caught this order
+        ((0.99, 0.0), "cold"),  # cold, warm: the old flag missed it
+        ((0.99, 0.99), "cold"),  # cold, cold: also missed
+        ((0.0, 0.0), "warm"),  # warm, warm: the draw itself chose the queue
+    ],
+)
+def test_locality_ignores_a_busier_warm_endpoint_in_every_draw_order(draw, expected):
+    """The backlog comparison must not depend on which draw came first.
+
+    The warm endpoint holds 60k of *other callers'* dispatched prefill: above
+    ``INTERVENE_TOKENS``, below the affinity ceiling. The old guard set its flag
+    only when ``chosen != first``, so draws (cold, warm) and (cold, cold) still
+    moved 75% of requests back into that queue.
+    """
+    t = PrefillLoadTracker()
+    _remember(t, "warm", 5_000, fingerprint="conv-a")
+    other = t.acquire("warm", 60_000, affinity_key="other", fingerprint="other-conv")
+    t.mark_dispatched(other)
+
+    chosen = t.select_index(
+        ["warm", "cold"],
+        [0.5, 0.5],
+        10_000,
+        _fixed_rand(*draw),
+        "caller",
+        fingerprint="conv-a",
+    )
+    assert ["warm", "cold"][chosen] == expected
 
 
 @pytest.mark.unit
@@ -2453,3 +2535,180 @@ def test_locality_reads_the_anchor_on_a_non_priority_endpoint():
     assert (
         t.uncached_estimate("warm", size, "caller", fingerprint="conv-a", messages=messages) < size
     )
+
+
+@pytest.mark.unit
+def test_expired_hint_resets_the_locality_age():
+    """An expired hint cannot donate its age to the next conversation.
+
+    The old lifecycle carried ``first_seen_at`` from any previous hint on the
+    slot, including one whose TTL had run out. A caller returning after the
+    cache window was therefore refused locality on its very first turn back.
+    """
+    now = [1000.0]
+    t = PrefillLoadTracker(clock=lambda: now[0])
+    _remember(t, "warm", 5_000, fingerprint="conv-a")
+    assert t._prefix_hints[("caller", "warm")].first_seen_at == now[0]
+
+    now[0] += prefill_load._PREFIX_HINT_TTL_SEC + 1
+    _remember(t, "warm", 5_000, fingerprint="conv-a")
+    assert t._prefix_hints[("caller", "warm")].first_seen_at == now[0]
+
+    # The new first landing governs the cap, even though the original landing
+    # is now older than it. Keep the hint itself alive with short refreshes.
+    original_landing = now[0] - prefill_load._PREFIX_HINT_TTL_SEC - 1
+    while now[0] < original_landing + prefill_load.LOCALITY_MAX_AGE_SEC + 1:
+        now[0] += 60.0
+        _remember(t, "warm", 5_000, fingerprint="conv-a")
+    assert t._prefix_hints[("caller", "warm")].expires_at > now[0]
+    assert (
+        t.select_index(
+            ["cold", "warm"], [0.5, 0.5], 10_000, _fixed_rand(0.0), "caller", fingerprint="conv-a"
+        )
+        == 1
+    )
+
+
+@pytest.mark.unit
+def test_another_conversation_on_the_same_key_resets_the_locality_age():
+    """A sibling conversation cannot poison this conversation's age.
+
+    ``affinity_key`` is an API-key hash and spans several conversations. One
+    key that landed on an endpoint yesterday must not make a brand-new
+    conversation ineligible for locality there today.
+    """
+    now = [1000.0]
+    t = PrefillLoadTracker(clock=lambda: now[0])
+    _remember(t, "warm", 5_000, fingerprint="conv-a")
+    now[0] += 60.0
+    _remember(t, "warm", 5_000, fingerprint="conv-b")
+    assert t._prefix_hints[("caller", "warm")].first_seen_at == now[0]
+
+    conv_b_landing = now[0]
+    while now[0] < 1000.0 + prefill_load.LOCALITY_MAX_AGE_SEC:
+        now[0] += 60.0
+        _remember(t, "warm", 5_000, fingerprint="conv-b")
+    assert t._prefix_hints[("caller", "warm")].expires_at > now[0]
+    assert now[0] - conv_b_landing < prefill_load.LOCALITY_MAX_AGE_SEC
+    assert (
+        t.select_index(
+            ["cold", "warm"], [0.5, 0.5], 10_000, _fixed_rand(0.0), "caller", fingerprint="conv-b"
+        )
+        == 1
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("no_cap", [0, -1])
+def test_locality_max_age_zero_removes_the_cap(monkeypatch, no_cap):
+    """``0`` removes the cap, as the config registry documents."""
+    now = [1000.0]
+    monkeypatch.setattr(prefill_load, "LOCALITY_MAX_AGE_SEC", 1.0)
+    t = PrefillLoadTracker(clock=lambda: now[0])
+    _remember(t, "warm", 5_000, fingerprint="conv-a")
+    now[0] += 10.0  # past the cap, still inside the hint TTL
+    query = ["cold", "warm"], [0.5, 0.5], 10_000, _fixed_rand(0.0), "caller"
+    assert t.select_index(*query, fingerprint="conv-a") == 0
+
+    monkeypatch.setattr(prefill_load, "LOCALITY_MAX_AGE_SEC", no_cap)
+    assert t.select_index(*query, fingerprint="conv-a") == 1
+
+
+@pytest.mark.unit
+def test_anchor_is_verified_once_for_the_best_candidate(monkeypatch):
+    """Cheap gates first; walk the prompt only for the surviving candidate."""
+    calls = []
+    original = prefill_load._anchor_holds
+
+    def counting(messages, anchor):
+        calls.append(anchor)
+        return original(messages, anchor)
+
+    monkeypatch.setattr(prefill_load, "_anchor_holds", counting)
+    messages = [{"role": "user", "content": "hello"}]
+    t = PrefillLoadTracker()
+    for endpoint in ("warm-a", "warm-b"):
+        _remember(t, endpoint, 5_000, fingerprint="conv-a", messages=messages)
+    chosen = t.select_index(
+        ["cold", "warm-a", "warm-b"],
+        [0.5, 0.5, 0.5],
+        10_000,
+        _fixed_rand(0.0),
+        "caller",
+        fingerprint="conv-a",
+        messages=messages,
+    )
+    assert chosen != 0
+    assert len(calls) == 1
+
+
+@pytest.mark.unit
+def test_single_candidate_never_walks_the_prompt(monkeypatch):
+    """The one-endpoint short circuit stays free of prompt hashing."""
+    calls = []
+    monkeypatch.setattr(
+        prefill_load,
+        "_anchor_holds",
+        lambda messages, anchor: calls.append(anchor) or True,
+    )
+    t = PrefillLoadTracker()
+    assert (
+        t.select_index(
+            ["only"], [1.0], 10_000, _fixed_rand(0.0), "caller", fingerprint="conv-a", messages=[]
+        )
+        == 0
+    )
+    assert calls == []
+
+
+@pytest.mark.unit
+def test_locality_switch_tracks_a_runtime_config_notification(monkeypatch):
+    """The router reads the live setting instead of an import-time copy."""
+    from routing import routers as rr
+    from serving.config import app_config
+
+    monkeypatch.setattr(prefill_load, "LOCALITY_ENABLED", True)
+    values = {"ROUTING_PREFILL_LOCALITY_ENABLED": "0"}
+    original = prefill_load.config_value
+
+    def patched(key, default=None):
+        return values.get(key, original(key, default))
+
+    monkeypatch.setattr(prefill_load, "config_value", patched)
+    app_config._notify()  # Admin's actual rebinding mechanism
+    assert prefill_load.LOCALITY_ENABLED is False
+    assert rr._locality_enabled() is False
+
+
+@pytest.mark.unit
+def test_locality_works_with_sticky_affinity_disabled(monkeypatch):
+    """``ROUTING_AFFINITY_ENABLED=0`` must not silently switch locality off."""
+    from routing import routers as rr
+    from routing.endpoints import endpoint_id_for_adapter
+
+    monkeypatch.setattr(rr, "AFFINITY_ENABLED", False)
+    r = FixedRouter()
+    cold = _EchoAdapter(_cfg("cold", provider="cold", base_url="http://cold"))
+    warm = _EchoAdapter(_cfg("warm", provider="warm", base_url="http://warm"))
+    r.register_route("m", [(cold, 0.5), (warm, 0.5)])
+    messages = [{"role": "user", "content": "remember me"}]
+    key = "u1"
+    fingerprint = prefill_load.conversation_fingerprint(messages)
+    req_ctx.set({"affinity_key": key})
+    lease = r._prefill_load.acquire(
+        endpoint_id_for_adapter(warm),
+        5_000,
+        affinity_key=key,
+        fingerprint=fingerprint,
+        anchor=prefill_load.prompt_anchor(messages),
+    )
+    r._prefill_load.release(lease, prefill_confirmed=True)
+    monkeypatch.setattr(rr.random, "random", lambda: 0.0)  # both draws pick cold
+
+    selected = r._select_adapter(
+        "m", prefill_tokens=10_000, fingerprint=fingerprint, messages=messages
+    )
+    assert selected is warm
+    # Sticky routing is still off: locality may use the key as evidence without
+    # creating a pin.
+    assert r._affinity == {}
