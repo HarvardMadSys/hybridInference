@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:31+0000\n"
+"POT-Creation-Date: 2026-11-28 20:01+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -47,16 +47,27 @@ msgstr ""
 "id 和 secret。"
 
 #: ../developer/sso.md:13
-msgid "**Describe the provider** in the `SSO_PROVIDERS` setting, under **Admin → Settings → Sign-in & security → Advanced settings**:"
-msgstr "**描述这个身份提供方**：在 **Admin → Settings → Sign-in & security → Advanced settings** 中，填写 `SSO_PROVIDERS` 设置："
+msgid ""
+"**Describe the provider** in the `SSO_PROVIDERS` setting, under **Admin →"
+" Settings → Sign-in & security → Advanced settings**:"
+msgstr ""
+"**描述这个身份提供方**：在 **Admin → Settings → Sign-in & security → Advanced "
+"settings** 中，填写 `SSO_PROVIDERS` 设置："
 
 #: ../developer/sso.md:30
 msgid "`client_secret` names a secret setting, never the secret itself."
 msgstr "`client_secret` 写的是一个秘密设置项的名字，而不是 secret 本身。"
 
 #: ../developer/sso.md:31
-msgid "**Store the client secret.** Saving the provider adds the setting it names, here `SSO_EXAMPLE_UNIV_CLIENT_SECRET`, under **Admin → Settings → Sign-in & security**, in the **Security** section. Enter the secret there."
-msgstr "**保存 client secret**。保存身份提供方之后，它引用的那个设置（这里是 `SSO_EXAMPLE_UNIV_CLIENT_SECRET`）会出现在 **Admin → Settings → Sign-in & security** 的 **Security** 部分。在那里填入密钥。"
+msgid ""
+"**Store the client secret.** Saving the provider adds the setting it "
+"names, here `SSO_EXAMPLE_UNIV_CLIENT_SECRET`, under **Admin → Settings → "
+"Sign-in & security**, in the **Security** section. Enter the secret "
+"there."
+msgstr ""
+"**保存 client secret**。保存身份提供方之后，它引用的那个设置（这里是 "
+"`SSO_EXAMPLE_UNIV_CLIENT_SECRET`）会出现在 **Admin → Settings → Sign-in & "
+"security** 的 **Security** 部分。在那里填入密钥。"
 
 #: ../developer/sso.md:35
 msgid "**Restart the gateway.** It reads the secret at startup."
@@ -216,100 +227,6 @@ msgid "Must include `openid`"
 msgstr "必须包含 `openid`"
 
 #: ../developer/sso.md
-
-msgid "The gateway identifies a member by the provider's own identifier for them, not by their email. Once that identifier is linked to an account, the member signs in to that account, whatever email the provider reports later."
-msgstr "网关用身份提供方给成员的标识来识别成员，而不是用邮箱。这个标识一旦关联到某个账号，成员以后就登录到该账号，不管身份提供方之后报告的邮箱是什么。"
-
-msgid "For an identifier that is not linked yet, the gateway uses the email, and only when both of these hold:"
-msgstr "对于还没有关联的标识，网关会使用邮箱，但必须同时满足下面两条："
-
-msgid "the email is in one of the provider's `domains`;"
-msgstr "邮箱属于这个身份提供方的某个 `domains`；"
-
-msgid "the provider reports the email as verified, or `assume_email_verified` is on."
-msgstr "身份提供方报告邮箱已验证，或者打开了 `assume_email_verified`。"
-
-msgid "Otherwise the sign-in is refused. A provider vouches only for its own domains."
-msgstr "否则拒绝登录。身份提供方只能为它自己的域名作证。"
-
-msgid "With a trusted email, the result depends on whether an account already has it:"
-msgstr "邮箱可信时，结果取决于是否已有账号使用这个邮箱："
-
-msgid "The member is asked to sign in to it once, the way they usually do, and then to accept the link"
-msgstr "要求成员先用平时的方式登录该账号一次，然后确认关联"
-
-msgid "The sign-in is refused. This includes a deleted account: its email stays taken, as it does for signup"
-msgstr "拒绝登录。已删除的账号也算在内：它的邮箱仍被占用，注册时也是如此"
-
-msgid "Creating accounts this way does not depend on the public signup switch or the signup allowlist. An address on `ADMIN_EMAILS` is never created this way."
-msgstr "这种方式创建账号不受公开注册开关和注册白名单的影响。`ADMIN_EMAILS` 中的地址永远不会以这种方式创建账号。"
-
-msgid "Let members in without approval"
-msgstr "让成员免审批直接使用"
-
-msgid "To give every member an account that works at their first sign-in:"
-msgstr "要让每个成员在第一次登录时就得到一个可用的账号："
-
-msgid "With `auto_link` on, an active account that has the same email is linked at once, when the deployment requires email verification, the account's email is verified and the account is not an administrator. Leave it off in two cases:"
-msgstr "打开 `auto_link` 后，在部署要求邮箱验证、账号邮箱已验证且账号不是管理员的情况下，同邮箱的活动账号会被立即关联。以下两种情况不要打开："
-
-msgid "**The deployment has ever run without email verification.** Accounts registered during that time are marked verified without proof, so someone could have registered a member's address."
-msgstr "**部署曾经在不要求邮箱验证的情况下运行过**。那段时间注册的账号未经证明就被标为已验证，所以可能有人注册了某个成员的地址。"
-
-msgid "**The organization reassigns email addresses.** A new member who receives an old address would be linked to the previous holder's account."
-msgstr "**机构会重新分配邮箱地址**。拿到旧地址的新成员会被关联到前一位持有者的账号。"
-
-msgid "Some providers never send `email_verified`. Microsoft Entra ID is one. If the organization manages its own email addresses, set `assume_email_verified` to `true` for that provider. Without it, no member of such a provider can complete a first sign-in."
-msgstr "有些身份提供方从不发送 `email_verified`，Microsoft Entra ID 就是其中之一。如果邮箱地址由机构自己管理，可以把该身份提供方的 `assume_email_verified` 设为 `true`。不设置的话，这类身份提供方的成员都无法完成第一次登录。"
-
-msgid "A user manages their own links under **Settings → Single sign-on**: they can connect an organization account and disconnect one. Both ask the user to confirm, and the only way to sign in to an account cannot be disconnected."
-msgstr "用户在 **Settings → Single sign-on** 下管理自己的关联：可以关联一个机构账号，也可以解除关联。两种操作都要求用户确认身份，而且账号唯一的登录方式不能解除。"
-
-msgid "The organization account's email may differ from the account's. It cannot be the email of another account here: one address belongs to one account, so the user signs in to that account and connects the organization account there."
-msgstr "机构账号的邮箱可以和当前账号的邮箱不同，但不能是这里另一个账号的邮箱：一个邮箱只属于一个账号，用户应当登录那个账号，在那里关联机构账号。"
-
-msgid "An administrator sees a user's links in the user's detail panel under **Admin → Users** and can unlink one. Unlinking removes the link only: it does not end the account's sessions or revoke its API keys. Administrators cannot create a link for a user."
-msgstr "管理员可以在 **Admin → Users** 的用户详情面板中看到用户的关联，并解除其中一个。解除关联只删除关联本身：不会结束账号的会话，也不会吊销它的 API key。管理员不能替用户建立关联。"
-
-msgid "If a sign-in is refused because the account is already connected to a different identity from the same organization, the provider has recreated the member or given the address to someone else. Confirm which, then unlink the old identity."
-msgstr "如果登录被拒绝的原因是账号已经关联了同一机构的另一个身份，说明身份提供方重建了这个成员，或者把地址给了别人。先确认是哪种情况，再解除旧的关联。"
-
-msgid "An account created by single sign-on has no password. When its owner deletes the account, sets a password or changes the sign-in email, the console sends them to the provider to sign in again instead of asking for a password."
-msgstr "通过单点登录创建的账号没有密码。当账号主人删除账号、设置密码或修改登录邮箱时，控制台会让他回到身份提供方重新登录一次，而不是要求输入密码。"
-
-msgid "An administrator's changes in **Admin** are never confirmed at the provider. They ask for a code from the account's authenticator app, or for its password when it has none. An account that signs in only through a provider and is made an administrator sets a password first, under **Settings**: adding an authenticator app asks for it too."
-msgstr "管理员在 **Admin** 中的修改从不通过身份提供方确认：账号有验证器应用时要求输入其中的验证码，没有时要求输入密码。只通过身份提供方登录的账号被设为管理员后，要先在 **Settings** 下设置密码：添加验证器应用也需要这个密码。"
-
-msgid "The gateway is not told when a provider disables an account. The member can no longer sign in through the provider, but sessions that are already open and API keys keep working. Suspend the account in **Admin → Users** to end both. An administrator of the member's [organization](organizations.md) can remove the member, which does the same."
-msgstr "身份提供方停用某个账号时，网关不会得到通知。该成员无法再通过身份提供方登录，但已经打开的会话和 API key 仍然有效。在 **Admin → Users** 中停用该账号可以同时结束两者。该成员所属[机构](organizations.md)的管理员也可以移除这个成员，效果相同。"
-
-msgid "Set `enabled` to `false`. Accounts that sign in only through that provider can then use **Forgot password** to set a password, which needs outgoing email to be configured. Without outgoing email, set passwords for those accounts before you disable the provider."
-msgstr "把 `enabled` 设为 `false`。只通过该身份提供方登录的账号之后可以用 **Forgot password** 设置密码，这需要已配置发信。没有配置发信时，请在停用该身份提供方之前先为这些账号设置密码。"
-
-msgid "Removing the provider from `SSO_PROVIDERS` keeps its members out too. Their links stay. A provider with the same issuer takes a link over only when its `domains` cover the email the link was made with, which is how links follow a provider whose `id` you change."
-msgstr "把身份提供方从 `SSO_PROVIDERS` 里删掉，它的成员同样不能再登录。他们的关联会保留。issuer 相同的身份提供方只有在自己的 `domains` 覆盖建立关联时的邮箱时，才会接手这个关联；修改某个身份提供方的 `id` 之后关联能跟着过来，靠的就是这一点。"
-
-msgid "Changing a provider's `issuer` breaks every existing link to it, because links are recorded against the issuer."
-msgstr "修改身份提供方的 `issuer` 会让已有的关联全部失效，因为关联是按 issuer 记录的。"
-
-msgid "You can test against [Keycloak](https://www.keycloak.org/) on your own machine. Run the gateway from a [development checkout](installation.md#development-checkout-no-docker) rather than in a container, so that `localhost` names the same machine for your browser and for the gateway."
-msgstr "可以在自己的机器上用 [Keycloak](https://www.keycloak.org/) 测试。请用[开发检出](installation.md#development-checkout-no-docker)的方式运行网关，而不是在容器里运行，这样 `localhost` 对浏览器和网关来说是同一台机器。"
-
-msgid "Start Keycloak on a port the gateway does not use:"
-msgstr "在网关没有占用的端口上启动 Keycloak："
-
-msgid "In the Keycloak admin console at `http://localhost:8081`, create a realm, a user with an email and a password, and an OpenID Connect client with client authentication on and the redirect URI `<FRONTEND_URL>/auth/sso/keycloak/callback`."
-msgstr "在 `http://localhost:8081` 的 Keycloak 管理控制台中，创建一个 realm、一个带邮箱和密码的用户，以及一个 OpenID Connect 客户端：打开客户端认证，重定向 URI 设为 `<FRONTEND_URL>/auth/sso/keycloak/callback`。"
-
-msgid "In the gateway, add a provider whose `issuer` is `http://localhost:8081/realms/<realm>`, whose `id` is `keycloak` and whose `domains` include the domain of the user's email. Store the client's secret in the setting the provider names, then restart the gateway."
-msgstr "在网关中添加一个身份提供方：`issuer` 为 `http://localhost:8081/realms/<realm>`，`id` 为 `keycloak`，`domains` 包含该用户邮箱的域名。然后把该客户端的 secret 填进它引用的那个设置，并重启网关。"
-
-msgid "Open the console's sign-in page, select **Log in with SSO** and enter the user's email."
-msgstr "打开控制台的登录页，选择 **Log in with SSO**，输入该用户的邮箱。"
-
-msgid "Mark the user's email as verified in Keycloak, or the sign-in is refused."
-msgstr "在 Keycloak 中把该用户的邮箱标为已验证，否则登录会被拒绝。"
-
 msgid "`required_claims`"
 msgstr "`required_claims`"
 
@@ -538,6 +455,16 @@ msgstr ""
 
 #: ../developer/sso.md:136
 msgid ""
+"An account connects an organization account only when the account's own "
+"email is in the provider's `domains`; links made before this rule stay. A"
+" member of an [organization](organizations.md) cannot disconnect the "
+"organization account its membership rests on."
+msgstr ""
+"只有当账号自己的邮箱在提供方的 `domains` "
+"里时，账号才能关联机构账号；这条规则之前建立的关联保留不变。[机构](organizations.md)的成员不能断开它的成员身份所依赖的那个机构账号。"
+
+#: ../developer/sso.md:141
+msgid ""
 "An administrator sees a user's links in the user's detail panel under "
 "**Admin → Users** and can unlink one, but cannot create one. Unlinking "
 "removes the link only; it does not end sessions or revoke API keys. A "
@@ -550,18 +477,18 @@ msgstr ""
 "的用户详情面板中看到用户的关联，并可以解除某个关联，但不能替用户创建关联。解除关联只删除关联本身，不会结束会话，也不会吊销 API "
 "key。如果登录因账号已关联到同一组织的另一个身份而被拒绝，说明提供方重建了该成员，或把这个地址给了别人；先确认是哪种情况，再解除旧身份的关联。"
 
-#: ../developer/sso.md:143
+#: ../developer/sso.md:148
 msgid "Confirming sensitive actions"
 msgstr "确认敏感操作"
 
-#: ../developer/sso.md:145
+#: ../developer/sso.md:150
 msgid ""
 "An account created by single sign-on has no password. When its owner "
 "deletes the account, sets a password or changes the sign-in email, the "
 "console sends them to the provider to sign in again."
 msgstr "通过 SSO 创建的账号没有密码。账号所有者删除账号、设置密码或修改登录邮箱时，控制台会把他们送到提供方重新登录。"
 
-#: ../developer/sso.md:149
+#: ../developer/sso.md:154
 msgid ""
 "An administrator confirms a security-relevant change in **Admin** with a "
 "code from the account's authenticator app, or with the account's "
@@ -576,24 +503,26 @@ msgstr ""
 "中确认涉及安全的修改时，使用账号身份验证器应用中的验证码，或使用账号密码。只通过提供方登录、既没有密码也没有已验证手机号的管理员，改为在提供方重新登录；每次登录可在同一会话内、五分钟之内确认一项修改。有已验证手机号但没有密码的账号，必须先在"
 " **Settings** 中设置密码；添加身份验证器应用同样需要密码。"
 
-#: ../developer/sso.md:157
+#: ../developer/sso.md:162
 msgid "When a member leaves the organization"
 msgstr "成员离开机构时"
 
-#: ../developer/sso.md:159
+#: ../developer/sso.md:164
 msgid ""
 "The gateway is not told when a provider disables an account. The member "
 "can no longer sign in through the provider, but open sessions and API "
-"keys keep working. Suspend the account in **Admin → Users** to end both."
+"keys keep working. Suspend the account in **Admin → Users** to end both. "
+"An administrator of the member's [organization](organizations.md) can "
+"remove the member, which does the same."
 msgstr ""
-"提供方停用某个账号时，网关不会收到通知。该成员无法再通过提供方登录，但已打开的会话和 API key 仍然有效。在 **Admin → "
-"Users** 中停用该账号即可同时终止两者。"
+"提供方停用一个账号时，网关不会收到通知。这个成员无法再通过提供方登录，但已打开的会话和 API key 仍然可用。在 **Admin → "
+"Users** 里停用这个账号，可以让两者都失效。成员所在[机构](organizations.md)的管理员也可以移除这个成员，效果相同。"
 
-#: ../developer/sso.md:163
+#: ../developer/sso.md:170
 msgid "Stop offering a provider"
 msgstr "停止提供某个身份提供方"
 
-#: ../developer/sso.md:165
+#: ../developer/sso.md:172
 msgid ""
 "Set `enabled` to `false`. Accounts that sign in only through that "
 "provider can then set a password with **Forgot password**, which needs "
@@ -609,11 +538,11 @@ msgstr ""
 "中删除提供方同样会把它的成员挡在外面，但他们的关联会保留。只有当另一个 issuer 相同的提供方的 `domains` "
 "覆盖关联时所用的邮箱，它才会接管这个关联。修改提供方的 `issuer` 会使它现有的所有关联失效，因为关联是按 issuer 记录的。"
 
-#: ../developer/sso.md:173
+#: ../developer/sso.md:180
 msgid "Try it with a local provider"
 msgstr "用本地的身份提供方试一试"
 
-#: ../developer/sso.md:175
+#: ../developer/sso.md:182
 msgid ""
 "Run the gateway from a [development checkout](installation.md"
 "#development-checkout-no-docker), so that `localhost` means the same "
@@ -623,7 +552,7 @@ msgstr ""
 "从[开发检出](installation.md#development-checkout-no-docker)运行网关，让 `localhost`"
 " 对浏览器和网关来说都指向同一台机器，然后在另一个端口上启动 [Keycloak](https://www.keycloak.org/)："
 
-#: ../developer/sso.md:186
+#: ../developer/sso.md:193
 msgid ""
 "In the Keycloak admin console at `http://localhost:8081`, create a realm,"
 " a user with a verified email and a password, and an OpenID Connect "
@@ -640,11 +569,11 @@ msgstr ""
 "`http://localhost:8081/realms/<realm>`，`domains` 覆盖该用户的邮箱；存好 client "
 "secret，重启网关，再用 **Log in with SSO** 登录。"
 
-#: ../developer/sso.md:194
+#: ../developer/sso.md:201
 msgid "When a sign-in is refused"
 msgstr "登录被拒绝时"
 
-#: ../developer/sso.md:196
+#: ../developer/sso.md:203
 msgid ""
 "The sign-in page shows a short message. The gateway's log names the "
 "provider and the reason, and never contains a token or a secret."
@@ -710,11 +639,12 @@ msgstr "SSO 登录失败"
 #: ../developer/sso.md
 msgid ""
 "The provider's answer did not validate, the account lacks a claim that "
-"`required_claims` asks for, or the member was linked through another "
-"provider that has the same issuer"
+"`required_claims` asks for, the member was linked through another "
+"provider that has the same issuer, or the account is a member of a "
+"different [organization](organizations.md)"
 msgstr ""
-"身份提供方的回答没有通过校验，账号没有 `required_claims` 要求的 claim，或者成员是通过 issuer "
-"相同的另一个身份提供方关联的"
+"身份提供方的回答没有通过校验，账号没有 `required_claims` 要求的 claim，成员是通过 issuer "
+"相同的另一个身份提供方关联的，或者这个账号是另一个[机构](organizations.md)的成员"
 
 #: ../developer/sso.md
 msgid "The email could not be confirmed"
@@ -750,9 +680,293 @@ msgstr "已经关联了另一个身份"
 msgid "See [Linking and unlinking](#linking-and-unlinking)"
 msgstr "参见[关联与解除关联](#linking-and-unlinking)"
 
-msgid "The provider's answer did not validate, the account lacks a claim that `required_claims` asks for, the member was linked through another provider that has the same issuer, or the account is a member of a different [organization](organizations.md)"
-msgstr "身份提供方的回答没有通过校验，账号没有 `required_claims` 要求的 claim，成员是通过 issuer 相同的另一个身份提供方关联的，或者这个账号是另一个[机构](organizations.md)的成员"
+#~ msgid ""
+#~ "The gateway identifies a member by "
+#~ "the provider's own identifier for them,"
+#~ " not by their email. Once that "
+#~ "identifier is linked to an account, "
+#~ "the member signs in to that "
+#~ "account, whatever email the provider "
+#~ "reports later."
+#~ msgstr "网关用身份提供方给成员的标识来识别成员，而不是用邮箱。这个标识一旦关联到某个账号，成员以后就登录到该账号，不管身份提供方之后报告的邮箱是什么。"
 
-msgid "An account connects an organization account only when the account's own email is in the provider's `domains`. A link that was made before this rule stays. A member of an [organization](organizations.md) cannot disconnect the organization account that its membership rests on."
-msgstr "只有账号自己的邮箱在身份提供方的 `domains` 之内，账号才能关联机构账号。这条规则之前建立的关联保留。[机构](organizations.md)的成员不能解除它的成员身份所依赖的那个机构账号。"
+#~ msgid ""
+#~ "For an identifier that is not "
+#~ "linked yet, the gateway uses the "
+#~ "email, and only when both of these"
+#~ " hold:"
+#~ msgstr "对于还没有关联的标识，网关会使用邮箱，但必须同时满足下面两条："
+
+#~ msgid "the email is in one of the provider's `domains`;"
+#~ msgstr "邮箱属于这个身份提供方的某个 `domains`；"
+
+#~ msgid ""
+#~ "the provider reports the email as "
+#~ "verified, or `assume_email_verified` is on."
+#~ msgstr "身份提供方报告邮箱已验证，或者打开了 `assume_email_verified`。"
+
+#~ msgid ""
+#~ "Otherwise the sign-in is refused. "
+#~ "A provider vouches only for its "
+#~ "own domains."
+#~ msgstr "否则拒绝登录。身份提供方只能为它自己的域名作证。"
+
+#~ msgid ""
+#~ "With a trusted email, the result "
+#~ "depends on whether an account already"
+#~ " has it:"
+#~ msgstr "邮箱可信时，结果取决于是否已有账号使用这个邮箱："
+
+#~ msgid ""
+#~ "The member is asked to sign in "
+#~ "to it once, the way they usually"
+#~ " do, and then to accept the "
+#~ "link"
+#~ msgstr "要求成员先用平时的方式登录该账号一次，然后确认关联"
+
+#~ msgid ""
+#~ "The sign-in is refused. This "
+#~ "includes a deleted account: its email"
+#~ " stays taken, as it does for "
+#~ "signup"
+#~ msgstr "拒绝登录。已删除的账号也算在内：它的邮箱仍被占用，注册时也是如此"
+
+#~ msgid ""
+#~ "Creating accounts this way does not "
+#~ "depend on the public signup switch "
+#~ "or the signup allowlist. An address "
+#~ "on `ADMIN_EMAILS` is never created this"
+#~ " way."
+#~ msgstr "这种方式创建账号不受公开注册开关和注册白名单的影响。`ADMIN_EMAILS` 中的地址永远不会以这种方式创建账号。"
+
+#~ msgid "Let members in without approval"
+#~ msgstr "让成员免审批直接使用"
+
+#~ msgid "To give every member an account that works at their first sign-in:"
+#~ msgstr "要让每个成员在第一次登录时就得到一个可用的账号："
+
+#~ msgid ""
+#~ "With `auto_link` on, an active account"
+#~ " that has the same email is "
+#~ "linked at once, when the deployment "
+#~ "requires email verification, the account's "
+#~ "email is verified and the account "
+#~ "is not an administrator. Leave it "
+#~ "off in two cases:"
+#~ msgstr ""
+#~ "打开 `auto_link` "
+#~ "后，在部署要求邮箱验证、账号邮箱已验证且账号不是管理员的情况下，同邮箱的活动账号会被立即关联。以下两种情况不要打开："
+
+#~ msgid ""
+#~ "**The deployment has ever run without"
+#~ " email verification.** Accounts registered "
+#~ "during that time are marked verified "
+#~ "without proof, so someone could have "
+#~ "registered a member's address."
+#~ msgstr "**部署曾经在不要求邮箱验证的情况下运行过**。那段时间注册的账号未经证明就被标为已验证，所以可能有人注册了某个成员的地址。"
+
+#~ msgid ""
+#~ "**The organization reassigns email "
+#~ "addresses.** A new member who receives"
+#~ " an old address would be linked "
+#~ "to the previous holder's account."
+#~ msgstr "**机构会重新分配邮箱地址**。拿到旧地址的新成员会被关联到前一位持有者的账号。"
+
+#~ msgid ""
+#~ "Some providers never send `email_verified`."
+#~ " Microsoft Entra ID is one. If "
+#~ "the organization manages its own email"
+#~ " addresses, set `assume_email_verified` to "
+#~ "`true` for that provider. Without it,"
+#~ " no member of such a provider "
+#~ "can complete a first sign-in."
+#~ msgstr ""
+#~ "有些身份提供方从不发送 `email_verified`，Microsoft Entra ID "
+#~ "就是其中之一。如果邮箱地址由机构自己管理，可以把该身份提供方的 `assume_email_verified` 设为"
+#~ " `true`。不设置的话，这类身份提供方的成员都无法完成第一次登录。"
+
+#~ msgid ""
+#~ "A user manages their own links "
+#~ "under **Settings → Single sign-on**: "
+#~ "they can connect an organization account"
+#~ " and disconnect one. Both ask the "
+#~ "user to confirm, and the only way"
+#~ " to sign in to an account "
+#~ "cannot be disconnected."
+#~ msgstr ""
+#~ "用户在 **Settings → Single sign-on** "
+#~ "下管理自己的关联：可以关联一个机构账号，也可以解除关联。两种操作都要求用户确认身份，而且账号唯一的登录方式不能解除。"
+
+#~ msgid ""
+#~ "The organization account's email may "
+#~ "differ from the account's. It cannot "
+#~ "be the email of another account "
+#~ "here: one address belongs to one "
+#~ "account, so the user signs in to"
+#~ " that account and connects the "
+#~ "organization account there."
+#~ msgstr "机构账号的邮箱可以和当前账号的邮箱不同，但不能是这里另一个账号的邮箱：一个邮箱只属于一个账号，用户应当登录那个账号，在那里关联机构账号。"
+
+#~ msgid ""
+#~ "An administrator sees a user's links "
+#~ "in the user's detail panel under "
+#~ "**Admin → Users** and can unlink "
+#~ "one. Unlinking removes the link only:"
+#~ " it does not end the account's "
+#~ "sessions or revoke its API keys. "
+#~ "Administrators cannot create a link for"
+#~ " a user."
+#~ msgstr ""
+#~ "管理员可以在 **Admin → Users** "
+#~ "的用户详情面板中看到用户的关联，并解除其中一个。解除关联只删除关联本身：不会结束账号的会话，也不会吊销它的 API "
+#~ "key。管理员不能替用户建立关联。"
+
+#~ msgid ""
+#~ "If a sign-in is refused because"
+#~ " the account is already connected to"
+#~ " a different identity from the same"
+#~ " organization, the provider has recreated"
+#~ " the member or given the address "
+#~ "to someone else. Confirm which, then "
+#~ "unlink the old identity."
+#~ msgstr "如果登录被拒绝的原因是账号已经关联了同一机构的另一个身份，说明身份提供方重建了这个成员，或者把地址给了别人。先确认是哪种情况，再解除旧的关联。"
+
+#~ msgid ""
+#~ "An account created by single sign-"
+#~ "on has no password. When its owner"
+#~ " deletes the account, sets a password"
+#~ " or changes the sign-in email, "
+#~ "the console sends them to the "
+#~ "provider to sign in again instead "
+#~ "of asking for a password."
+#~ msgstr "通过单点登录创建的账号没有密码。当账号主人删除账号、设置密码或修改登录邮箱时，控制台会让他回到身份提供方重新登录一次，而不是要求输入密码。"
+
+#~ msgid ""
+#~ "An administrator's changes in **Admin** "
+#~ "are never confirmed at the provider. "
+#~ "They ask for a code from the "
+#~ "account's authenticator app, or for its"
+#~ " password when it has none. An "
+#~ "account that signs in only through "
+#~ "a provider and is made an "
+#~ "administrator sets a password first, "
+#~ "under **Settings**: adding an authenticator"
+#~ " app asks for it too."
+#~ msgstr ""
+#~ "管理员在 **Admin** "
+#~ "中的修改从不通过身份提供方确认：账号有验证器应用时要求输入其中的验证码，没有时要求输入密码。只通过身份提供方登录的账号被设为管理员后，要先在"
+#~ " **Settings** 下设置密码：添加验证器应用也需要这个密码。"
+
+#~ msgid ""
+#~ "Set `enabled` to `false`. Accounts that"
+#~ " sign in only through that provider"
+#~ " can then use **Forgot password** to"
+#~ " set a password, which needs outgoing"
+#~ " email to be configured. Without "
+#~ "outgoing email, set passwords for those"
+#~ " accounts before you disable the "
+#~ "provider."
+#~ msgstr ""
+#~ "把 `enabled` 设为 `false`。只通过该身份提供方登录的账号之后可以用 "
+#~ "**Forgot password** "
+#~ "设置密码，这需要已配置发信。没有配置发信时，请在停用该身份提供方之前先为这些账号设置密码。"
+
+#~ msgid ""
+#~ "Removing the provider from `SSO_PROVIDERS` "
+#~ "keeps its members out too. Their "
+#~ "links stay. A provider with the "
+#~ "same issuer takes a link over only"
+#~ " when its `domains` cover the email"
+#~ " the link was made with, which "
+#~ "is how links follow a provider "
+#~ "whose `id` you change."
+#~ msgstr ""
+#~ "把身份提供方从 `SSO_PROVIDERS` 里删掉，它的成员同样不能再登录。他们的关联会保留。issuer"
+#~ " 相同的身份提供方只有在自己的 `domains` "
+#~ "覆盖建立关联时的邮箱时，才会接手这个关联；修改某个身份提供方的 `id` 之后关联能跟着过来，靠的就是这一点。"
+
+#~ msgid ""
+#~ "Changing a provider's `issuer` breaks "
+#~ "every existing link to it, because "
+#~ "links are recorded against the issuer."
+#~ msgstr "修改身份提供方的 `issuer` 会让已有的关联全部失效，因为关联是按 issuer 记录的。"
+
+#~ msgid ""
+#~ "You can test against "
+#~ "[Keycloak](https://www.keycloak.org/) on your own"
+#~ " machine. Run the gateway from a "
+#~ "[development checkout](installation.md#development-"
+#~ "checkout-no-docker) rather than in a"
+#~ " container, so that `localhost` names "
+#~ "the same machine for your browser "
+#~ "and for the gateway."
+#~ msgstr ""
+#~ "可以在自己的机器上用 [Keycloak](https://www.keycloak.org/) "
+#~ "测试。请用[开发检出](installation.md#development-checkout-no-"
+#~ "docker)的方式运行网关，而不是在容器里运行，这样 `localhost` 对浏览器和网关来说是同一台机器。"
+
+#~ msgid "Start Keycloak on a port the gateway does not use:"
+#~ msgstr "在网关没有占用的端口上启动 Keycloak："
+
+#~ msgid ""
+#~ "In the Keycloak admin console at "
+#~ "`http://localhost:8081`, create a realm, a "
+#~ "user with an email and a password,"
+#~ " and an OpenID Connect client with"
+#~ " client authentication on and the "
+#~ "redirect URI `<FRONTEND_URL>/auth/sso/keycloak/callback`."
+#~ msgstr ""
+#~ "在 `http://localhost:8081` 的 Keycloak "
+#~ "管理控制台中，创建一个 realm、一个带邮箱和密码的用户，以及一个 OpenID Connect"
+#~ " 客户端：打开客户端认证，重定向 URI 设为 "
+#~ "`<FRONTEND_URL>/auth/sso/keycloak/callback`。"
+
+#~ msgid ""
+#~ "In the gateway, add a provider "
+#~ "whose `issuer` is "
+#~ "`http://localhost:8081/realms/<realm>`, whose `id` "
+#~ "is `keycloak` and whose `domains` "
+#~ "include the domain of the user's "
+#~ "email. Store the client's secret in "
+#~ "the setting the provider names, then "
+#~ "restart the gateway."
+#~ msgstr ""
+#~ "在网关中添加一个身份提供方：`issuer` 为 "
+#~ "`http://localhost:8081/realms/<realm>`，`id` 为 "
+#~ "`keycloak`，`domains` 包含该用户邮箱的域名。然后把该客户端的 secret "
+#~ "填进它引用的那个设置，并重启网关。"
+
+#~ msgid ""
+#~ "Open the console's sign-in page, "
+#~ "select **Log in with SSO** and "
+#~ "enter the user's email."
+#~ msgstr "打开控制台的登录页，选择 **Log in with SSO**，输入该用户的邮箱。"
+
+#~ msgid ""
+#~ "Mark the user's email as verified "
+#~ "in Keycloak, or the sign-in is "
+#~ "refused."
+#~ msgstr "在 Keycloak 中把该用户的邮箱标为已验证，否则登录会被拒绝。"
+
+#~ msgid ""
+#~ "The gateway is not told when a "
+#~ "provider disables an account. The member"
+#~ " can no longer sign in through "
+#~ "the provider, but open sessions and "
+#~ "API keys keep working. Suspend the "
+#~ "account in **Admin → Users** to "
+#~ "end both."
+#~ msgstr ""
+#~ "提供方停用某个账号时，网关不会收到通知。该成员无法再通过提供方登录，但已打开的会话和 API key "
+#~ "仍然有效。在 **Admin → Users** 中停用该账号即可同时终止两者。"
+
+#~ msgid ""
+#~ "The provider's answer did not validate,"
+#~ " the account lacks a claim that "
+#~ "`required_claims` asks for, or the "
+#~ "member was linked through another "
+#~ "provider that has the same issuer"
+#~ msgstr ""
+#~ "身份提供方的回答没有通过校验，账号没有 `required_claims` 要求的 "
+#~ "claim，或者成员是通过 issuer 相同的另一个身份提供方关联的"
 

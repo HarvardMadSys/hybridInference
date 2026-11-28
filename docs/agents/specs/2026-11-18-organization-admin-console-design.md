@@ -11,13 +11,14 @@
   has no password (§4.4); the organization console gained the figures and the two member actions that
   **Admin → Users** has (§6, §7.5, §7.6); the two consoles share components (§13)
 - Based on: `dev` @ `e911f8e5`
-- Related records: [enterprise single sign-on](2026-11-13-enterprise-sso-oidc-design.md) (SSO connections,
-  identities, linking), [projects and API keys](2026-11-01-projects-and-api-keys-design.md) (§18 limits,
-  §19 the organization that was removed), [audit attribution](2026-10-25-audit-attribution-design.md),
+- Related records: [single sign-on](../../developer/sso.md) (SSO connections, identities, linking; its
+  design record `2026-11-13-enterprise-sso-oidc-design.md` was removed in #1857),
+  [projects and API keys](2026-11-01-projects-and-api-keys-design.md) (§18 limits, §19 the organization
+  that was removed), audit attribution (`2026-10-25-audit-attribution-design.md`, removed in #1857),
   [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md),
   [shared spend](../plans/2026-11-14-shared-spend-admission-and-settlement.md),
-  [accounting currency](../../developer/accounting.md),
-  [console language switching](2026-10-17-console-language-switching-design.zh.md)
+  [accounting currency](../../developer/accounting.md), console language switching
+  (`2026-10-17-console-language-switching-design.zh.md`, removed in #1857)
 
 ## 1. Background and goals
 

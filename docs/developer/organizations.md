@@ -42,11 +42,23 @@ account, so its identity provider decides who can sign in.
 - When an account becomes a member, the gateway removes its password and its
   password reset links. This includes the accounts that become members when
   you attach a connection. They sign in through the connection from then on.
+- When you attach a connection, the sessions of the accounts that become
+  members end. A person whom the identity provider has disabled is not left
+  signed in. An account that becomes a member at a sign-in or a link keeps
+  that session.
+- A member signs in only through an SSO connection of its organization. An
+  organization account of another connection does not sign it in, also one
+  that the account linked before it became a member, and the account cannot
+  link one. The sign-in page then gets `sso_error=organization_connection`.
+  A member also confirms a sensitive action only at a connection of its
+  organization.
 - A member cannot set a password, in **Settings** or with a reset link, and a
   phone code does not sign it in.
-- An account with the `admin` role, or with an address in `ADMIN_EMAILS`, is
-  the exception. It keeps its password, so that it can sign in when the
-  identity provider is not available.
+- An account with the `admin` role is the exception. It keeps its password and
+  every way in, so that it can sign in when the identity provider is not
+  available. An address in `ADMIN_EMAILS` counts when the account has the
+  role. The account gets it at the next start of the gateway or at its next
+  sign-in, while its role is still `free`.
 - An API key is not a sign-in. The keys of a member work until the member is
   removed or a key is revoked.
 - `python -m serving.auth.reset_password` refuses a member too.
@@ -68,8 +80,34 @@ and its account stays without a password. Check the `domains` of a connection
 before you attach it.
 
 Attach each SSO connection that answers for the email domains of an
-organization. An organization account of a connection that is not attached
-can also sign a member in.
+organization. When you detach the last connection of an organization, its
+members cannot sign in to the console until you attach one again. Their API
+keys keep working.
+
+### What a member can do with its own account
+
+The organization's identity provider decides who signs in to the account of a
+member, and the organization's administrators decide what happens to it. The
+gateway handles each action a member can take on its own account this way:
+
+| Action | For a member |
+|---|---|
+| Password sign-in, sign-in with a login name | Refused: the account has no password |
+| Phone-code sign-in | Refused |
+| Single sign-on | Through a connection of its organization only |
+| Link an organization account (`POST /auth/sso/identities/link`, the link that waits) | Only one of a connection of its organization |
+| Disconnect an organization account | Refused for the one of its organization (409, `error.type` `organization_identity`). Another one can go, never the last way in (`last_sign_in_method`) |
+| Set, change or reset a password, the command-line reset | Refused |
+| Change the email (`POST /auth/email/bind`, and a link sent before the account became a member) | Refused (403): the email keeps the account in the organization's domains |
+| Delete the account (`POST /auth/delete-account`) | Refused (403). An organization administrator removes the member instead |
+| Confirm a sensitive action | At a connection of its organization only. A password or a phone code does not confirm |
+| Bind a phone | Allowed. The phone signs nothing in and confirms nothing |
+| Two-factor authentication | Allowed. It adds a step to the sign-in. Turning it off is confirmed at the identity provider |
+| Name and avatar | Allowed |
+| API keys, projects | Allowed. The organization sees the keys by name and can revoke one |
+| Sign out, switch accounts | Allowed |
+
+An account with the `admin` role is not held to these rules.
 
 ## Set an organization up
 
@@ -116,9 +154,10 @@ The other calls:
 | Call | What it does |
 |---|---|
 | `GET /admin/organizations` | Lists the organizations: name, number of members, SSO connections, administrators, limits and the spend of this month |
+| `GET /admin/organizations/names` | Lists the `id` and the `name` of each organization, in one read. The filter of **Admin → Users** uses it |
 | `GET /admin/organizations/{id}` | Shows one organization |
 | `PATCH /admin/organizations/{id}` | Changes `name` or `monthly_limit_usd`. `null` clears the limit |
-| `PUT /admin/organizations/{id}/connections/{provider_id}` | Attaches an SSO connection. Each account that matches the member rule and is in no organization becomes a member |
+| `PUT /admin/organizations/{id}/connections/{provider_id}` | Attaches an SSO connection. Each account that matches the member rule, is in no organization and is not deleted becomes a member, and its sessions end |
 | `DELETE /admin/organizations/{id}/connections/{provider_id}` | Detaches an SSO connection. The members stay. New accounts of the connection do not become members |
 
 An organization stores the `id` of each of its SSO connections. If you change
@@ -141,7 +180,7 @@ the caller's membership: no call names it. Every other caller gets a 403.
 |---|---|---|
 | **Settings** | `GET /user/organization` | The organization: name, SSO connections, administrators, limits and the spend of this month |
 | **Overview** | `GET /user/organization/overview` | Totals of the period: spend, requests, tokens and the number of members with requests. A series of each day. For one day, a series of each hour that has begun; `granularity=hour` gives the hours of 7 days too. For each model: requests, errors, input, output and cached tokens, and spend. The 5 members with the highest spend |
-| **Members** | `GET /user/organization/members` | One row for each member: name, email, role, status, last request, and the spend of today, of the last 7 days, of this month with the monthly limit, and of all time. Takes `search`, `status`, `limit_state`, `min_cost_today`, `min_cost_month`, `sort_by`, `order`, `limit` and `offset` |
+| **Members** | `GET /user/organization/members` | One row for each member: name, email, role, status, last request, and the spend of today, of the last 7 days, of this month with the monthly limit, and of all time. Takes `period`, `search`, `status`, `limit_state`, `spent_today`, `min_cost_today`, `min_cost_month`, `sort_by`, `order`, `limit` and `offset` |
 | **Members**, the two cards | `GET /user/organization/members/summary` | The members near or over their monthly limit, and the members with the highest spend today: the number, and the first 5 |
 | **Members**, in the panel of a member | `GET /user/organization/members/{user_id}` | One member: the same figures, the spend of each of the last 30 days, the spend of each model, and the last requests. Whether the account has an API key, a second factor and a verified email. Its projects and its API keys by name, with their spend. The models that are off for it |
 | **Usage**, the four cards | `GET /user/organization/usage/volume` | The requests of the last hour, day, week and month: how many were OK, how many failed, and the average latency |
@@ -159,8 +198,11 @@ The four spend columns of a member do not follow the period. They are the
 columns of **Admin → Users**: today, the last 7 days, this month and all time.
 `limit_state=near` keeps the members whose spend of this month is 80% or more
 of their monthly limit, and `limit_state=over` those at 100% or more.
-`min_cost_today` and `min_cost_month` are amounts in USD, or in the ledger
-currency when the call names it with `currency`.
+`spent_today=true` keeps the members that spent anything today. The two cards
+count these two lists. `min_cost_today` and `min_cost_month` are amounts in
+USD, or in the ledger currency when the call names it with `currency`.
+The member list reads the requests, the tokens and the spend of a period only
+when the call names one with `period`. Without it these fields are `null`.
 
 The figures of a member start when its account became a member. The pages do
 not show the requests that the account made before, nor their models, projects
@@ -310,7 +352,12 @@ Things to know:
 - **A change of a limit, of the role of a member or of its models applies
   within 60 seconds.** A revoked key stops within 30 seconds.
 - **Requests that run at the same time** can take an organization a little
-  past its limit, as they can for the quota of an account.
+  past its limit, as they can for the quota of an account. Each gateway
+  process counts the requests it has in flight and the costs it has not
+  written yet. It does not see those of the other processes. With N worker
+  processes, the requests in flight can go past the limit by up to about N
+  times what the organization has left. An organization adds up many members
+  across the processes, so this matters more than for one account.
 - **A batch** of a member waits while the organization is at its limit, as it
   does for the monthly quota of the account. It continues when the limit is
   raised or the next month starts.
