@@ -190,8 +190,8 @@ nothing.
 
 Name optional profiles on the command line, which outranks every env file:
 `make up COMPOSE_PROFILES=admin` (a comma-separated list). To keep host-local
-choices (profiles, `CLOUD_AGENT_NETWORK`, `PGADMIN_PUBLISH`) across commands,
-copy `.ops.env.example` to `.ops.env` and uncomment what this host needs.
+choices (profiles, `PGADMIN_PUBLISH`) across commands, copy `.ops.env.example`
+to `.ops.env` and uncomment what this host needs.
 
 ### Diagnostics, deployment and recovery
 
@@ -208,13 +208,10 @@ Set `GATEWAY_API_KEY` for authenticated inference checks. `make smoke` runs the
 distribution's own `smoke.py` when it ships one.
 
 `make deploy` records the running artifacts, pulls the pinned images, runs the
-migrations with the new backend image, imports the previous release's file
-configuration when `LEGACY_MANIFEST` is set (see
-[Model and routing documents in the database](configuration.md#model-and-routing-documents-in-the-database)),
-then switches the services and runs the acceptance smoke. Any failure after the
-switch, including an interruption, restores the previous images and runs the
-acceptance on them. `make rollback` starts the recorded previous images without
-running their migrations.
+migrations with the new backend image, then switches the services and runs the
+acceptance smoke. Any failure after the switch, including an interruption,
+restores the previous images and runs the acceptance on them. `make rollback`
+starts the recorded previous images without running their migrations.
 
 The record lives in `.ops/<distribution>/` (`.ops/none/` without a
 distribution, in a subdirectory named after `COMPOSE_PROJECT_NAME` when the
@@ -310,7 +307,7 @@ stopped.
 | You changed | Do this |
 |---|---|
 | A setting in **Admin → Settings** | Nothing, unless it is marked **Restart required**: then select **Restart backend**, or run `make restart s=backend` |
-| A value in `.env` that stays in the environment: the database connection, ports, the configuration selectors a rollback needs, console values | `make up`. A container reads its `env_file` when it is created, so `docker compose restart` keeps the old environment |
+| A value in `.env` that stays in the environment: the database connection, ports, console values | `make up`. A container reads its `env_file` when it is created, so `docker compose restart` keeps the old environment |
 | Any other value in `.env` | Nothing happens once the database has the setting; change it in Admin. See [Upgrading a deployment that kept its settings in `.env`](#upgrading-a-deployment-that-kept-its-settings-in-env) |
 | The model catalog, routing policy or alert rules | Follow the **Restart required** marker; no rebuild |
 | Site configuration or branding | Applies when settings refresh; no rebuild or restart |
@@ -320,8 +317,8 @@ stopped.
 | Backend or frontend source | `make build`, or `make build s=<service>` |
 
 The console reads its name and branding from the backend's `/site-config` at
-runtime. The old `NEXT_PUBLIC_*` branding variables remain only as build
-arguments for existing pipelines.
+runtime; no build argument brands it. A gateway with no `SITE_BRANDING`
+document gets the neutral console.
 
 ## Configuration
 
@@ -362,11 +359,9 @@ deployment starts with the default `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`,
 ### Application configuration
 
 Models, routing, alert rules, site identity and branding live in the database.
-This release ignores the retired `*_CONFIG_PATH`, `DISTRIBUTION_CONFIG_PATH` and
-`DISTRIBUTION_CONFIG_MODE` variables, and warns at startup while one is set.
-Keep them, and the files they name, through the rollback window: a rolled-back
-release reads its files through them, and the legacy import uses them. See
-[Configuration](configuration.md).
+The backend ignores the retired `*_CONFIG_PATH`, `DISTRIBUTION_CONFIG_PATH` and
+`DISTRIBUTION_CONFIG_MODE` variables, and warns at startup while one is set:
+remove them, and the files they name. See [Configuration](configuration.md).
 
 ### Local inference servers
 
@@ -438,7 +433,7 @@ requests anyway, turn on the `log_synthetic_probes` runtime setting.
 
 ## Alerting
 
-The backend sends alerts to one Slack or WeCom (企业微信) group webhook. In the **Alerts** section of **Admin → Settings → Operations**, choose
+The backend sends alerts to one Slack or WeCom (企业微信) group webhook. In the **Alerts** section of **Admin → Settings → Alerts**, choose
 a **Notification channel** and enter its webhook URL; saved URLs are
 write-only. Choose **None** to turn notifications
 off.
@@ -462,7 +457,7 @@ server call an arbitrary address. A saved HTTPS URL may point elsewhere, such as
 a Slack-compatible Mattermost.
 
 Rules and thresholds are the `ALERT_RULES` document, under **Advanced** in
-**Admin → Settings → Site & Setup** (empty means built-in thresholds; changes
+**Admin → Settings → Alerts** (empty means built-in thresholds; changes
 need a restart). Two auth rules have deliberate defaults:
 `rules.auth_failure_spike` is off, because bad keys are background noise, and
 `rules.auth_ip_blocked` is on, because the source the blocklist refuses is
@@ -482,13 +477,64 @@ arrived on. Counts marked `(capped)` are lower bounds.
 
 ### Silencing alerts from the dashboard
 
-**Admin → Settings → Operations** has two controls, neither of which changes
+**Admin → Settings → Alerts** has two controls, neither of which changes
 `ALERT_RULES`. **Alert Notifications** snoozes every alert for up to 24 hours
 (the admin API accepts up to seven days). **Alert Types** mutes one type, such
 as `auth_ip_blocked`, for an hour, a day, a week or until unmuted. Mutes are
 stored in the database and reach every process within seconds. An incident that
 opens while muted or snoozed closes without a recovery message; one posted
 before still gets its recovery.
+
+### Administrator activity
+
+Every hour the backend checks what administrators did since its last report
+and sends up to two cards, each an alert type you can mute on its own:
+
+- **Administrator access from a new address** (`admin_new_address`): an
+  administrator signed in, or failed to sign in, from an address the account
+  had not used in the previous 30 days; an administrator's session acted from
+  such an address, in Admin or on its own account; or the admin token acted
+  from an address it had not acted from. A session acting from an address the
+  account has not signed in from is marked as such, because a stolen session
+  cookie looks like that.
+- **Dangerous administrator actions** (`admin_dangerous_action`): deleting an
+  account, removing an account's authenticator or disconnecting its single
+  sign-on identity, creating a service account, revealing an API key,
+  exporting request logs or reading a batch's prompts, downloading or restoring
+  a configuration backup, adding, removing or changing provider keys and
+  definitions, muting or snoozing alerts, purging sign-in records, lifting an
+  auth-failure block, restarting the backend, and giving an account the admin
+  or internal role. Changing a setting that decides where alerts go, who may
+  sign in or sign up, or which client addresses the backend believes, or any
+  secret setting, counts too, and so does an administrator changing how its
+  own account signs in: setting up or removing an authenticator, making new
+  recovery codes or connecting a single sign-on identity. Refused attempts are
+  listed as well.
+
+Administrators are the accounts with the admin role; an internal account
+cannot open Admin, so it is not watched. An address is an IPv4 address or an
+IPv6 /64. Each card lists up to 20 findings (who, what, from which address and
+when) and counts the rest.
+
+Each finding is reported once. When a card is delivered, the backend writes an
+`admin_activity.alerted` row to the audit log saying how far it covered, and
+the next check starts there, whichever replica runs it. A card that is not
+delivered, because the channel refused it or alerts are snoozed, goes out with
+the next check's findings, for up to seven days. A muted type is recorded as
+handled without a card. The first check covers the hour before it and records
+an `admin_activity.started` row.
+
+The check reads nothing while no notification channel is set. It needs the
+backend to know client addresses (see
+[Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md)): a sign-in
+or action whose address was not recorded is never new. In `ALERT_RULES`,
+`admin_activity.enabled: false` turns it off and `admin_activity.lookback_days`
+(30 by default, 1 to 365) sets how long an address stays known; both apply
+after a restart.
+
+```json
+{"admin_activity": {"enabled": true, "lookback_days": 30}}
+```
 
 ## The first admin account
 
@@ -583,7 +629,7 @@ a setting marked **Restart required**.
 
 ### Promoting accounts with `ADMIN_EMAILS`
 
-`ADMIN_EMAILS` (under **Security** in **Admin → Settings → Access & Limits**)
+`ADMIN_EMAILS` (under **Security** in **Admin → Settings → Sign-in & security**)
 makes a listed address an administrator when that account signs in. You do not need it
 for the first administrator.
 
@@ -692,6 +738,16 @@ make ps
 | `The database records no schema version` or `The database is at revision …, behind this code's …` | Run `make migrate` (or [your deployment's step](#applying-schema-migrations)), then start the backend |
 | `Configuration load failed after 3 attempts`, then `Authentication configuration incomplete` | The backend could not read its settings from the database. Fix the connection; do not add secrets to `.env` |
 | The console shows a configuration error with a retry button | The console could not get a valid `/site-config` from the backend within three seconds. Check the frontend logs and the backend, then retry |
+
+### The backend's memory after large requests
+
+At startup the backend fixes glibc's mmap threshold at 128 KiB, glibc's own
+starting value, and logs `Allocator: glibc mmap threshold fixed at 128 KiB`.
+Without this, the threshold rises with every large request body or reply the
+backend frees, and the process keeps a burst's memory long after the burst
+ends. `serving/servers/allocator.py` has the details. An operator's own
+`MALLOC_MMAP_THRESHOLD_`, or `glibc.malloc.mmap_threshold` in `GLIBC_TUNABLES`,
+takes precedence. With any other C library the backend changes nothing.
 
 ### A monitor or service account is suddenly getting 429s
 

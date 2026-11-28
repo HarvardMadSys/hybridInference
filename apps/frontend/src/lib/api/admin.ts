@@ -497,6 +497,71 @@ export async function getBulkAutomationScores(
   return jsonOrThrow<BulkAutomationScoresResponse>(resp);
 }
 
+/** One kind of evidence that two accounts may belong to one person. */
+export interface DuplicateAccountEvidence {
+  kind: string;
+  weight: number;
+  /** The IPv4 addresses or IPv6 /64s it was seen on; empty for identity and behaviour. */
+  addresses: string[];
+  detail: string;
+}
+
+/** The evidence between one pair of accounts. */
+export interface DuplicateAccountLink {
+  user_ids: string[];
+  weight: number;
+  evidence: DuplicateAccountEvidence[];
+}
+
+export interface DuplicateAccountMember {
+  user_id: string;
+  email: string | null;
+  login_name: string | null;
+  phone: string | null;
+  user_name: string | null;
+  role: string;
+  status: string;
+  created_at: string | null;
+  /** Requests the account sent in the scan window. */
+  requests: number;
+}
+
+/** Accounts that may belong to one person; members oldest first, links heaviest first. */
+export interface DuplicateAccountGroup {
+  score: number;
+  user_ids: string[];
+  signals: string[];
+  /** Only shared addresses, with no timing, identity or behaviour: as often a household or an office. */
+  address_only: boolean;
+  members: DuplicateAccountMember[];
+  links: DuplicateAccountLink[];
+}
+
+export interface DuplicateAccountScan {
+  days: number;
+  since: string;
+  accounts_scanned: number;
+  shared_addresses: number;
+  shared_browsers: number;
+  total_groups: number;
+  groups: DuplicateAccountGroup[];
+  /** Components too large to be one person's, set aside as shared infrastructure. */
+  oversized: { user_ids: string[] }[];
+}
+
+/**
+ * Scan the last `days` days for accounts that may belong to one person. It
+ * reads the whole window's request log, so the console runs it on demand.
+ */
+export async function scanDuplicateAccounts(days = 14): Promise<DuplicateAccountScan> {
+  const params = new URLSearchParams({ days: String(days) });
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/users/duplicate-accounts?${params.toString()}`,
+  );
+  return jsonOrThrow<DuplicateAccountScan>(resp);
+}
+
 export interface UpdateUserData {
   currency?: 'USD' | 'CNY';
   role?: string;
@@ -3085,6 +3150,16 @@ type RouteCapabilityEdit =
   | { capabilities: RuntimeModelCapabilities; reset_capabilities?: undefined }
   | { capabilities?: undefined; reset_capabilities: true };
 
+/**
+ * The signed-in administrator's confirmation of a route save that sends the
+ * provider's stored keys to a host, port or scheme none of its routes uses:
+ * the password, or `''` when a code or a fresh single sign-on confirms
+ * instead. Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
+ */
+interface RouteSaveConfirmation {
+  password?: string;
+}
+
 interface UpdateProviderRoutePayload {
   upstream_provider: string;
   openrouter_provider?: string | null;
@@ -3225,7 +3300,7 @@ export async function updateProviderRouteStrategy(
 }
 
 export async function createProviderRouteModel(
-  payload: CreateProviderRouteModelPayload,
+  payload: CreateProviderRouteModelPayload & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(API_BASE, '/admin/routing/provider-route-models', {
     method: 'POST',
@@ -3249,7 +3324,7 @@ export async function verifyProviderRouteModel(
 export async function updateProviderRoute(
   modelId: string,
   routeId: string,
-  payload: UpdateProviderRoutePayload & RouteCapabilityEdit,
+  payload: UpdateProviderRoutePayload & RouteCapabilityEdit & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3269,6 +3344,7 @@ export async function updateProviderRoute(
         concurrency_limit: payload.concurrency_limit ?? null,
         ...(payload.capabilities ? { capabilities: payload.capabilities } : {}),
         ...(payload.reset_capabilities ? { reset_capabilities: true } : {}),
+        ...(payload.password !== undefined ? { password: payload.password } : {}),
       }),
     },
   );
@@ -3304,7 +3380,7 @@ export async function verifyProviderRoute(
 
 export async function createProviderRouteCandidate(
   modelId: string,
-  payload: CreateProviderRoutePayload,
+  payload: CreateProviderRoutePayload & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3321,7 +3397,7 @@ export async function createProviderRouteCandidate(
 export async function updateProviderRouteCandidate(
   modelId: string,
   routeId: string,
-  payload: UpdateProviderRouteCandidatePayload & RouteCapabilityEdit,
+  payload: UpdateProviderRouteCandidatePayload & RouteCapabilityEdit & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,

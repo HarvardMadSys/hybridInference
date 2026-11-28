@@ -457,6 +457,93 @@ class BulkUserAutomationScoresResponse(BaseModel):
     scores: dict[str, UserAutomationScore]  # keyed by user_id
 
 
+class DuplicateAccountEvidence(BaseModel):
+    """One kind of evidence that two accounts may belong to one person.
+
+    ``kind`` is one of :data:`serving.analytics.duplicate_accounts.SIGNAL_WEIGHTS`,
+    counted once per pair at ``weight``. ``addresses`` are the IPv4 addresses
+    or IPv6 /64s it was seen on, for the kinds drawn on an address (empty for
+    the others); ``detail`` says what it shows, in one sentence.
+    """
+
+    kind: str
+    weight: int
+    addresses: list[str] = Field(default_factory=list)
+    detail: str
+
+
+class DuplicateAccountLink(BaseModel):
+    """The evidence between one pair of accounts, and its total weight."""
+
+    user_ids: list[str]
+    weight: int
+    evidence: list[DuplicateAccountEvidence]
+
+
+class DuplicateAccountMember(BaseModel):
+    """An account in a duplicate-account group, with its requests in the window."""
+
+    user_id: str
+    email: str | None = None
+    login_name: str | None = None
+    phone: str | None = None
+    user_name: str | None = None
+    role: str = "free"
+    status: str = "active"
+    created_at: datetime | None = None
+    requests: int = 0
+
+
+class DuplicateAccountGroup(BaseModel):
+    """Accounts that may belong to one person, with every link between them.
+
+    ``score`` is the sum of the weights of every linked pair in the group,
+    including pairs too weak to have merged on their own; ``signals`` the kinds
+    of evidence found, strongest first; ``address_only`` whether all of it is
+    shared addresses, with no timing, identity or behaviour (as often a
+    household or an office as one person);
+    ``members`` oldest account first, and ``links`` heaviest first.
+    """
+
+    score: int
+    user_ids: list[str]
+    signals: list[str]
+    address_only: bool = False
+    members: list[DuplicateAccountMember]
+    links: list[DuplicateAccountLink]
+
+
+class OversizedAccountComponent(BaseModel):
+    """Accounts linked into a component too large to be one person's.
+
+    Shared infrastructure that slipped the per-address limits; listed so the
+    limit is visible rather than silent.
+    """
+
+    user_ids: list[str]
+
+
+class DuplicateAccountScanResponse(BaseModel):
+    """The result of a duplicate-account scan over the last ``days`` days.
+
+    ``accounts_scanned`` counts the accounts active in the window (operator,
+    internal and service accounts aside). ``shared_addresses`` and
+    ``shared_browsers`` count the addresses and browsers set aside as shared by
+    too many accounts. ``total_groups`` is how many groups scored at least the
+    requested minimum; ``groups`` lists the first ``limit`` of them, highest
+    score first.
+    """
+
+    days: int
+    since: datetime
+    accounts_scanned: int
+    shared_addresses: int
+    shared_browsers: int
+    total_groups: int
+    groups: list[DuplicateAccountGroup]
+    oversized: list[OversizedAccountComponent]
+
+
 class SummaryUserItem(MoneyResponse):
     """User entry inside a summary card (sub-set of UserListItem)."""
 
@@ -2255,6 +2342,15 @@ class RuntimeModelCapabilities(BaseModel):
         return self
 
 
+#: What ``password`` is on a route save (see ``provider_routes._verify_for_save``).
+_ROUTE_SAVE_PASSWORD = (
+    "The signed-in administrator's confirmation, needed only when the route would send the "
+    "provider's stored API keys to a scheme, host and port none of its routes uses: their "
+    "password, or an empty string when the account confirms with an authenticator code or a "
+    "fresh single sign-on instead. Verify ignores it"
+)
+
+
 class CreateProviderRouteRequest(MoneyInput):
     """Request payload for adding one runtime provider route candidate."""
 
@@ -2272,6 +2368,11 @@ class CreateProviderRouteRequest(MoneyInput):
     # Each route declares its own: routes of one model can differ, so a new
     # route never takes the first route's values without the admin saying so.
     capabilities: RuntimeModelCapabilities
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=_ROUTE_SAVE_PASSWORD,
+    )
 
 
 class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
@@ -2361,6 +2462,11 @@ class UpdateProviderRouteCandidateRequest(RouteCapabilityEdit):
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
     concurrency_limit: int | None = Field(None, ge=1)
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=_ROUTE_SAVE_PASSWORD,
+    )
 
 
 class UpdateProviderRouteStateRequest(BaseModel):
@@ -2382,7 +2488,8 @@ class UpdateProviderRouteBatchRequest(BaseModel):
 class UpdateProviderRouteRequest(RouteCapabilityEdit):
     """Request payload for updating one provider route target.
 
-    Verifying an edit reads the same body and ignores its capability fields.
+    Verifying an edit reads the same body and ignores its capability fields and
+    ``password``.
     """
 
     provider: str | None = Field(None, min_length=1, max_length=64)
@@ -2395,6 +2502,11 @@ class UpdateProviderRouteRequest(RouteCapabilityEdit):
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
     concurrency_limit: int | None = Field(None, ge=1)
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=_ROUTE_SAVE_PASSWORD,
+    )
 
 
 class VerifyProviderRouteResponse(BaseModel):
