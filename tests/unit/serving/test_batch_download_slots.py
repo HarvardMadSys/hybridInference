@@ -19,6 +19,7 @@ import asyncio
 import gc
 import json
 import logging
+import re
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -191,8 +192,20 @@ async def _connected() -> dict[str, Any]:
     return {"type": "http.disconnect"}
 
 
-async def _download(body: Any, clock: _Clock, *, seconds_per_part: float) -> list[dict[str, Any]]:
-    """The body parts a client gets of a held download when it takes each in *seconds_per_part*."""
+async def _download(
+    body: Any,
+    clock: _Clock,
+    *,
+    seconds_per_part: float,
+    pauses: dict[int, float] | None = None,
+    stall_at: int | None = None,
+) -> list[dict[str, Any]]:
+    """The body parts a client gets of a held download.
+
+    The client takes each part in *seconds_per_part*, or the n-th in
+    ``pauses[n]``, and reads nothing from part *stall_at* on: that send waits,
+    in real time, until the response gives up on it.
+    """
     scope = _scope()
     response = files.jsonl_download(Request(scope), body, headers={}, owner="alice")
     got: list[dict[str, Any]] = []
@@ -200,7 +213,9 @@ async def _download(body: Any, clock: _Clock, *, seconds_per_part: float) -> lis
     async def send(message: dict[str, Any]) -> None:
         if message["type"] != "http.response.body":
             return
-        clock.now += seconds_per_part
+        if len(got) == stall_at:
+            await asyncio.Event().wait()
+        clock.now += (pauses or {}).get(len(got), seconds_per_part)
         await anyio.sleep(0)  # the send waits on the client meanwhile
         got.append(message)
 
@@ -268,3 +283,91 @@ async def test_time_spent_rendering_is_not_held_against_the_client(clock):
 
     assert b"".join(part["body"] for part in got) == b"x" * (4 * MIB)
     assert dict(delivery._downloads) == {}
+
+
+async def test_the_warning_gives_the_rate_and_the_time_charged_beside_the_time_elapsed(
+    clock, caplog
+):
+    async def slow_to_render():
+        for _ in range(16):
+            clock.now += 100  # the gateway's own time: elapsed, never charged
+            yield b"x" * MIB
+
+    with caplog.at_level(logging.WARNING):
+        got = await _download(slow_to_render(), clock, seconds_per_part=4.5)
+
+    [record] = _ended(caplog)
+    found = re.search(
+        r"after (\d+) bytes, taken at (\d+) bytes/s over the ([\d.]+)s spent waiting on "
+        r"the client, of ([\d.]+)s since the response started",
+        record.getMessage(),
+    )
+    assert found is not None, record.getMessage()
+    sent, rate, waited, elapsed = (float(value) for value in found.groups())
+    assert sent == len(got) * SEND_PART_BYTES
+    assert rate == pytest.approx(sent / waited, abs=1)
+    assert rate < delivery.DOWNLOAD_MIN_BYTES_PER_SECOND
+    # Every part took the client 4.5 s, the one it was ended on too; the 100 s
+    # rendering before each MiB it reached is elapsed time only.
+    assert waited == pytest.approx(4.5 * (len(got) + 1))
+    assert elapsed == pytest.approx(waited + 100 * (len(got) // 16 + 1))
+
+
+async def test_a_client_faster_than_the_floor_may_spend_what_it_gained_on_pauses(clock, caplog):
+    # At 1 s a part (64 KiB/s) the client gains 3 s on each, 96 s over its
+    # first 32. It then pauses 50 s, under the send timeout, on each of the
+    # next three: 150 s, more than the grace and those parts' own 12 s cover,
+    # less than that and what it gained.
+    pauses = {32: 50.0, 33: 50.0, 34: 50.0}
+    assert all(pause < delivery.DOWNLOAD_SEND_TIMEOUT_SECONDS for pause in pauses.values())
+    allowed = len(pauses) * SEND_PART_BYTES / delivery.DOWNLOAD_MIN_BYTES_PER_SECOND
+    assert sum(pauses.values()) > delivery.DOWNLOAD_RATE_GRACE_SECONDS + allowed
+    with caplog.at_level(logging.WARNING):
+        got = await _download(_mebibytes(4), clock, seconds_per_part=1.0, pauses=pauses)
+
+    assert b"".join(part["body"] for part in got) == b"x" * (4 * MIB)
+    assert got[-1]["more_body"] is False
+    assert _ended(caplog) == []
+    assert dict(delivery._downloads) == {}
+
+
+async def test_a_stalled_client_with_more_time_in_hand_than_the_send_timeout_meets_the_timeout(
+    clock, caplog, monkeypatch
+):
+    # The send timeout is shortened so the stall ends in real time; on the
+    # clock, 32 parts at 1 s leave the client 60 + 33 * 4 - 32 = 160 s in hand,
+    # more than the timeout: the timeout ends it, not the floor.
+    monkeypatch.setattr(files, "DOWNLOAD_SEND_TIMEOUT_SECONDS", 0.05)
+    closed: list[bool] = []
+    with caplog.at_level(logging.WARNING):
+        got = await _download(_mebibytes(4, closed), clock, seconds_per_part=1.0, stall_at=32)
+
+    assert len(got) == 32
+    assert [record.event for record in _ended(caplog)] == ["stream_send_timeout"]
+    assert closed == [True]
+    assert dict(delivery._downloads) == {}
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"min_send_rate": 0, "send_rate_grace": 60.0},
+        {"min_send_rate": -1.0, "send_rate_grace": 60.0},
+        {"min_send_rate": 16384},
+        {"min_send_rate": 16384, "send_rate_grace": 0.0},
+        {"min_send_rate": 16384, "send_rate_grace": -1.0},
+    ],
+)
+def test_a_minimum_send_rate_needs_a_positive_rate_and_a_positive_grace(limits):
+    # Without a grace, the first send that had to wait would end the response.
+    with pytest.raises(ValueError, match="min_send_rate"):
+        streaming_response.ClosingStreamingResponse(_body(), **limits)
+
+
+def test_a_response_without_a_minimum_send_rate_takes_any_grace():
+    response = streaming_response.ClosingStreamingResponse(_body(), send_rate_grace=0.0)
+    assert response.min_send_rate is None
+    paced = streaming_response.ClosingStreamingResponse(
+        _body(), min_send_rate=16384, send_rate_grace=60.0
+    )
+    assert (paced.min_send_rate, paced.send_rate_grace) == (16384, 60.0)
