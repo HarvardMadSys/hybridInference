@@ -2981,7 +2981,7 @@ class LogStore(ABC):
     # -- admin: hard-delete user-owned rows ---------------------------------
 
     @abstractmethod
-    async def hard_delete_user_data(self, user_id: str) -> dict[str, int]:
+    async def hard_delete_user_data(self, user_id: str, *, pool: Any = None) -> dict[str, int]:
         """Permanently delete LogStore-owned rows for a user.
 
         Wipes ``api_logs`` and ``email_broadcast_recipients`` rows referencing
@@ -2998,6 +2998,11 @@ class LogStore(ABC):
         wipe so that a LogStore failure leaves the user row + audit untouched
         and the admin can retry. Cross-pool failure semantics are documented
         at the endpoint.
+
+        *pool* lets a caller on the same PostgreSQL pool run the purge on a
+        connection that already holds the claim's row lock and the fence lock
+        (see ``OperationalStore.hard_delete_claim_guard``); implementations on
+        another database ignore it and keep their own transaction.
         """
 
     @abstractmethod
