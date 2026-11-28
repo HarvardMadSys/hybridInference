@@ -34,8 +34,11 @@ audit, security confirmation and backup as every other setting:
 | `SITE_BRANDING` | Public branding | On settings refresh |
 | `SSO_PROVIDERS` | Identity providers for [single sign-on](sso.md) | On settings refresh |
 
-**Admin → Routing → Models** edits `MODEL_CATALOG`; **Admin → Settings → Site &
-Setup → Advanced settings → Application** edits the rest. Admin shows a document as one plain-string field
+**Admin → Routing → Models** edits `MODEL_CATALOG`; **Admin → Settings** edits
+each of the rest under the **Advanced settings** of the tab it configures:
+`ROUTING_POLICY` on **Routing**, `ALERT_RULES` on **Alerts**, `SSO_PROVIDERS` on
+**Sign-in & security**, and `SITE_CONFIGURATION` and `SITE_BRANDING` on
+**General**. Admin shows a document as one plain-string field
 per value, named by its path, such as `models[0].route[0].base_url`. Numbers
 and `true`/`false` keep their type, and a list of strings is one
 comma-separated field. To add or remove a key or a list item, switch to
@@ -70,35 +73,13 @@ model, with the reason in Admin and the log. The legacy rows stay for a
 rollback, and catalog changes saved later are copied back to them, so a rollback
 runs the latest catalog it can.
 
-Site identity, branding and alert rules kept in files need one explicit import,
-with the new image, after the migrations and before it serves. Until then the
-new release runs with a neutral site and built-in alert thresholds, so public
-signup or RAG that the old manifest turned off is on. Name the old manifest as
-the backend container sees it (its `DISTRIBUTION_CONFIG_PATH`, or its path in
-the checkout), and the lifecycle commands import at the right point:
-
-```bash
-make deploy BACKEND_IMAGE=<image@sha256:...> FRONTEND_IMAGE=<image@sha256:...> LEGACY_MANIFEST=distributions/<name>/distribution.yaml
-make build LEGACY_MANIFEST=distributions/<name>/distribution.yaml
-```
-
-Use the second form for a stack built from source. Both run
-`python -m serving.config.manage import-legacy <manifest>` in a one-off
-container of the new backend image; with another deployment method, run that
-command at the same point. It imports what the previous release had in force:
-
-- the manifest's identity, features, branding and documents, if that release
-  ran it with `DISTRIBUTION_CONFIG_MODE=active`. A dark manifest is skipped;
-  `--include-dark` (`LEGACY_IMPORT_OPTIONS=--include-dark`) imports it anyway,
-  which applies it for the first time;
-- the alert rules from `ALERTS_CONFIG_PATH` if set, otherwise from the
-  manifest. `--alerts=<file>` names a file explicitly.
-
-The import stores only missing settings, in one conditional update, so running
-it again changes nothing; a running backend needs a restart for catalog and
-rule changes. Keep the old files and the `DISTRIBUTION_CONFIG_PATH`,
-`DISTRIBUTION_CONFIG_MODE` and `*_CONFIG_PATH` values through the rollback
-window: the import reads them, and a rolled-back release needs them.
+Site identity, branding and alert rules kept in files are not imported, and the
+new release reads none of those files. Until those settings are stored it runs
+with a neutral site and built-in alert thresholds, so public signup or RAG that
+the old manifest turned off is on. Store them in **Admin → Settings**, or before
+the new release serves with `python -m serving.config.manage document <kind>
+<file>` in a one-off container of its backend image; `document` validates a
+JSON document (`distribution`, `branding` or `alerts`) and stores it once.
 
 ## The model registry
 
@@ -148,10 +129,8 @@ The backend warns at startup about each of these that is still set:
 
 - `DISTRIBUTION_CONFIG_PATH`, `DISTRIBUTION_CONFIG_MODE`, `MODELS_CONFIG_PATH`,
   `MODELS_CONFIG`, `ROUTING_CONFIG_PATH`, `ROUTING_CONFIG` and
-  `ALERTS_CONFIG_PATH`. Compose still passes the path and mode variables to the
-  backend, because a failed deploy or `make rollback` starts the previous
-  release, which reads its files through them. Remove them, and the files, once
-  no earlier release will run.
+  `ALERTS_CONFIG_PATH`, which named the configuration files of the releases
+  that read YAML. Remove them, and the files.
 - `BATCH_EXPANSION_ENABLED`. Every batch kind is available whenever
   `BATCH_ENABLED` is on.
 
@@ -208,9 +187,8 @@ probe shows the upstream's error message only when it is in the OpenAI error
 format.
 
 To keep Admin off the gateway's own network, set
-`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Site & Setup →
-Advanced settings**, Network section). Base URLs saved or probed in Admin, and the model queue status
-address, must then resolve to public addresses, at validation and at every
+`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Network**). Base
+URLs saved or probed in Admin, and the model queue status address, must then resolve to public addresses, at validation and at every
 connection. Routes saved earlier keep serving, so restrict the gateway's egress
 at the network layer as well.
 
@@ -223,6 +201,11 @@ source `yaml` (`yaml_weight`). **Models** edits the model catalog and the
 overrides on top of it: each model's required role, and whether it counts
 toward the per-user concurrency limit.
 
+Saving a route whose base URL would send the provider's stored keys to a host,
+port or scheme none of its routes uses asks you to confirm first, with a code,
+your password or a new single sign-on, as for the other guarded changes. See
+[Routing](routing.md#api-endpoints).
+
 The **Reasoning effort levels** summary shows the route's client choices and
 where they come from. **Advanced mapping** changes what each public level sends
 upstream, and **Use default effort settings** clears the effort override while
@@ -232,10 +215,16 @@ keeps the override and `null` clears it. See
 
 ### Settings tab
 
-**Admin → Settings** has four tabs, **Access & Limits**, **Providers &
-Routing**, **Operations** and **Site & Setup**, each with its tuning settings
-under **Advanced settings**. Each setting shows whether it is required and
-whether it needs a restart.
+**Admin → Settings** opens on **Overview**: how the site address, email,
+sign-up, API access and alerts stand, each with a link to the tab that changes
+it. One tab per topic follows, under four headings: **Access** (Sign-up,
+Sign-in & security, Usage limits), **Inference** (Providers, Routing,
+Batches), **Monitoring** (Alerts, Logging & privacy, Analytics) and
+**Deployment** (General, Email, Network, Integrations, Backup & restore). A tab
+with nothing to set on a gateway is not listed. Each keeps its tuning settings
+under **Advanced settings**. A built-in setting is shown under a plain name with
+its variable beside it, and the search finds it by either. Each setting shows
+whether it is required and whether it needs a restart.
 
 ### How the two layers combine
 
@@ -372,7 +361,7 @@ Other providers are [extension modules](#extension-providers); a gateway that
 does not load one neither offers nor lists it. Selecting an unavailable
 provider is a configuration error: delivery never falls back to another.
 
-**Admin → Settings → Site & Setup → Email** sets up mail as one card: choose the
+**Admin → Settings → Email** sets up mail as one card: choose the
 service, then fill in its settings. **Send test email** sends a fixed message
 through the saved settings, to an address you enter or to your own. When mail
 is not sent, the console says why (settings still missing, an SMTP server that

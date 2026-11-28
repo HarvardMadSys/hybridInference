@@ -319,12 +319,8 @@ msgstr ""
 "可能把未鉴权的模型服务器暴露给局域网，所以请用主机防火墙限制该端口，或者绑定一个 Docker 能访问到的私有网卡。"
 
 #: ../developer/router-tutorial.md:200
-msgid ""
-"In the Admin Console, open **Settings**, then **Providers & Routing**, "
-"and set these three settings under **Providers**:"
-msgstr ""
-"在管理控制台中打开 **Settings**，再打开 **Providers & Routing**，在 **Providers** "
-"下设置这三个设置项："
+msgid "In the Admin Console, open **Settings**, then **Providers**, and set these three settings under **Providers**:"
+msgstr "在管理控制台中打开 **Settings**，再打开 **Providers**，在 **Providers** 下设置这三个设置项："
 
 #: ../developer/router-tutorial.md
 msgid "Setting"
@@ -407,11 +403,13 @@ msgstr "这个示例就是一个[发行版](glossary.md#deployments)："
 #: ../developer/router-tutorial.md:247
 msgid ""
 "`distribution.json` holds Stage 1's site settings, with public signup "
-"off, and `distribution.demo.json` the demo's, with signup on. Both stages"
-" seed the model catalog and the routing file from `config/`."
+"off; the demo's, with signup on, are the `SITE_CONFIGURATION` in "
+"`deploy/docker-compose.demo.yml`. Both stages seed the model catalog and "
+"the routing file from `config/`."
 msgstr ""
-"`distribution.json` 保存阶段 1 的站点设置，关闭了公开注册；`distribution.demo.json` "
-"保存演示环境的站点设置，开启了注册。两个阶段都从 `config/` 初始化模型目录和路由文件。"
+"`distribution.json` 保存阶段 1 的站点设置，关闭了公开注册；演示环境的站点设置开启了注册，是 "
+"`deploy/docker-compose.demo.yml` 中的 `SITE_CONFIGURATION`。两个阶段都从 `config/` "
+"初始化模型目录和路由文件。"
 
 #: ../developer/router-tutorial.md:250
 msgid ""
@@ -628,4 +626,3 @@ msgid ""
 "Replace `backend` with `frontend`, `postgres` or `example-provider`. "
 "Press Ctrl-C to stop following."
 msgstr "把 `backend` 换成 `frontend`、`postgres` 或 `example-provider`。按 Ctrl-C 停止跟踪。"
-
