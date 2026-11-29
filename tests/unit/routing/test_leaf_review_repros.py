@@ -109,7 +109,7 @@ def test_routewise_rejects_composite_before_consuming_quota():
     )
     routewise_fixtures._warm_envelope(router, lower=0.0000001, upper=0.001)
     for _ in range(25):
-        router.predictor.update("test-model", 500)
+        router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
     quota_adapter.reports_leg_outcomes = True
     pool = routewise_fixtures._quota_pool(router)
     remaining_before = pool.remaining

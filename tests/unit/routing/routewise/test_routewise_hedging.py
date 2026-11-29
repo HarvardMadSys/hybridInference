@@ -1295,7 +1295,7 @@ class TestRouterHedgeMode:
         )
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         now = time.time()
         for _ in range(10):
