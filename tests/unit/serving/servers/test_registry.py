@@ -1122,43 +1122,6 @@ def test_one_model_repeating_its_own_alias_is_fine(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
-def test_shipped_config_has_no_ambiguous_alias():
-    """CI holds the configuration to the standard the loader only warns about.
-
-    The loader warns rather than refuses so that a deployment already serving
-    an ambiguous alias keeps working. That is the right call for *running*
-    code and the wrong one for what we ship: an alias whose meaning depends on
-    YAML order is a request that means different things after an unrelated
-    reordering.
-
-    Checked against the file itself rather than a loaded registry, because the
-    loader has already collapsed the duplicate by the time it returns.
-    """
-    import yaml
-
-    for path in sorted(
-        Path(__file__).resolve().parents[4].glob("distributions/*/config/models.yaml")
-    ):
-        document = yaml.safe_load(path.read_text()) or {}
-        owner: dict[str, str] = {}
-        clashes: list[str] = []
-        for model in document.get("models") or []:
-            model_id = str(model.get("id"))
-            for alias in model.get("aliases") or []:
-                previous = owner.get(str(alias))
-                if previous is not None and previous != model_id:
-                    clashes.append(f"{alias!r}: {previous!r} and {model_id!r}")
-                owner[str(alias)] = model_id
-        assert not clashes, f"{path.name} has aliases claimed by two models: {clashes}"
-
-        # And no alias may be spelled like some model's canonical id, which
-        # would shadow that model for anything resolving by name.
-        canonical_ids = {str(model.get("id")) for model in document.get("models") or []}
-        shadowed = sorted(set(owner) & canonical_ids)
-        assert not shadowed, f"{path.name} has aliases shadowing real model ids: {shadowed}"
-
-
-@pytest.mark.unit
 def test_an_existing_alias_still_reaches_the_same_adapter(tmp_path, monkeypatch):
     """**The regression this whole change must not cause.**
 

@@ -22,8 +22,6 @@
     "tests/integration/serving/storage/test_login_events.py": 0.007514,
     "tests/integration/serving/storage/test_postgres_provider_keys.py": 0.043067,
     "tests/integration/serving/storage/test_postgres_role_quota.py": 0.577176,
-    "tests/servers/test_distribution_bootstrap.py": 0.063419,
-    "tests/unit/config/test_distribution_config.py": 0.298348,
     "tests/unit/deploy/test_frontend_dockerfile.py": 0.00205,
     "tests/unit/ops/test_classify_changes.py": 0.618399,
     "tests/unit/ops/test_merge_pytest_durations.py": 0.118283,
@@ -218,8 +216,7 @@
     "tests/unit/serving/utils/test_password.py": 1.024436,
     "tests/unit/serving/utils/test_request_ip.py": 0.009493,
     "tests/unit/serving/utils/test_token_utils.py": 0.016739,
-    "tests/unit/serving/utils/test_tokens.py": 1.008627,
-    "tests/unit/test_settings_config_paths.py": 0.071033
+    "tests/unit/serving/utils/test_tokens.py": 1.008627
   },
   "version": 1
 }
