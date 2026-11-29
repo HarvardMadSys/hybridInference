@@ -9,12 +9,14 @@ Accounts, keys and projects are synthetic.
 
 from __future__ import annotations
 
+import asyncio
+
 import asyncpg
 import pytest
 
-from migrations import COMPAT_TABLE
+from migrations import COMPAT_TABLE, __main__ as cli
 from migrations.compat import SchemaNotReady, code_chain, read_state, require_schema
-from tests.fixtures import migrations as mig
+from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -28,6 +30,25 @@ BRIDGES = (
     ("organizations", "organizations_carry_legacy_writes"),
 )
 NEW_INDEXES = ("idx_projects_user_name", "idx_projects_user_default")
+
+#: What every write of an account's keys or quota takes first in the release
+#: before this one (``_lock_account_keys``).
+KEY_WRITERS_LOCK = (
+    "SELECT pg_advisory_xact_lock_shared(hashtextextended('hybridinference:api-keys', 0))"
+)
+#: That release's key lookup of every request: ``projects``, then ``account_quotas``.
+KEY_LOOKUP = (
+    "SELECT k.id FROM api_keys k LEFT JOIN users u ON u.id = k.user_id "
+    "LEFT JOIN projects p ON p.id = k.project_id AND p.status = 'active' "
+    "LEFT JOIN account_quotas aq ON aq.user_id = k.user_id WHERE k.key_hash = 'h-a'"
+)
+#: Its quota lookup of a session (``get_quota_context_for_user``): the other order.
+QUOTA_LOOKUP = (
+    "SELECT k.id FROM api_keys k LEFT JOIN users u ON u.id = k.user_id "
+    "LEFT JOIN account_quotas aq ON aq.user_id = k.user_id "
+    "LEFT JOIN projects p ON p.user_id = k.user_id AND p.is_default AND p.status = 'active' "
+    "WHERE k.user_id = 'u-a'"
+)
 
 
 @pytest.fixture
@@ -271,3 +292,102 @@ async def test_only_code_from_0018_on_starts_on_the_result(scratch):
         for revision in (FLOOR, PREVIOUS):
             assert (await require_schema(conn, chain=through(revision))).floor == FLOOR
         assert (await require_schema(conn)).revision == REVISION
+
+
+# -- the release before keeps serving while the revision runs --------------------------
+
+
+async def _serving(scratch, monkeypatch) -> None:
+    """A database at the previous revision with an account, its quota and a key in use."""
+    await mig.upgrade(scratch, PREVIOUS)
+    async with mig.connected(scratch) as conn:
+        await _personal_account(conn, "u-a")
+        await conn.execute(
+            "INSERT INTO account_quotas (user_id, quota_daily_cost_usd) VALUES ('u-a', 5)"
+        )
+        await conn.execute(
+            "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, project_id, org_id) "
+            "VALUES ('h-a', 'hyi-a', 'u-a', 'u-a', 'proj_d_u-a', 'org_p_u-a')"
+        )
+    # ``python -m migrations upgrade``, as a deploy runs it, on this database.
+    for name, value in postgres.target().app_env().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("DB_NAME", scratch)
+
+
+def _upgrade() -> asyncio.Future:
+    return asyncio.ensure_future(asyncio.to_thread(cli.upgrade, "head"))
+
+
+async def test_a_key_creation_in_flight_finishes_and_the_revision_waits_for_it(
+    scratch, monkeypatch
+):
+    """Key creation reads ``account_quotas`` before ``projects``: the order opposite the revision's."""
+    await _serving(scratch, monkeypatch)
+    async with mig.connected(scratch) as writer:
+        transaction = writer.transaction()
+        await transaction.start()
+        await writer.execute(KEY_WRITERS_LOCK)
+        await writer.fetch("SELECT * FROM account_quotas WHERE user_id = 'u-a'")
+        run = _upgrade()
+        await asyncio.sleep(0.5)
+        assert not run.done()
+        await asyncio.wait_for(writer.fetch("SELECT 1 FROM projects WHERE id = 'proj_d_u-a'"), 3)
+        await writer.execute(
+            "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, project_id, org_id) "
+            "VALUES ('h-b', 'hyi-b', 'u-a', 'u-a', 'proj_d_u-a', 'org_p_u-a')"
+        )
+        await transaction.commit()
+        assert await asyncio.wait_for(run, 30) == 0
+    async with mig.connected(scratch) as conn:
+        assert (await read_state(conn)).revision == REVISION
+
+
+@pytest.mark.parametrize("lookup", [KEY_LOOKUP, QUOTA_LOOKUP], ids=["key", "session-quota"])
+async def test_a_lookup_of_a_request_waits_for_the_revision_and_is_answered(
+    scratch, monkeypatch, lookup
+):
+    """The two lookups read ``projects`` and ``account_quotas`` in opposite orders."""
+    await _serving(scratch, monkeypatch)
+    async with mig.connected(scratch) as slow, mig.connected(scratch) as request:
+        # A slow request that read a key with its project and quota, still open:
+        # the revision waits for it.
+        transaction = slow.transaction()
+        await transaction.start()
+        await slow.fetch(KEY_LOOKUP)
+        run = _upgrade()
+        await asyncio.sleep(0.3)
+        answered = asyncio.ensure_future(request.fetch(lookup))
+        await asyncio.sleep(0.3)
+        assert not run.done()
+        await transaction.commit()
+        assert await asyncio.wait_for(run, 30) == 0
+        assert len(await asyncio.wait_for(answered, 10)) == 1
+
+
+async def test_a_deadlock_with_the_running_release_exits_75(scratch, monkeypatch, capsys):
+    """Creating a service account takes the advisory lock after its first writes."""
+    await _serving(scratch, monkeypatch)
+    async with mig.connected(scratch) as writer:
+        transaction = writer.transaction()
+        await transaction.start()
+        await writer.execute(
+            "INSERT INTO users (id, email, password_hash) VALUES ('u-svc', NULL, 'h')"
+        )
+        await writer.execute(
+            "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u-svc', 'u-svc', 'personal')"
+        )
+        await _project(writer, "proj_d_u-svc", "u-svc", "Default", default=True)
+        run = _upgrade()
+        # The revision holds the advisory lock and waits for ``organizations``.
+        await asyncio.sleep(0.3)
+        locked = asyncio.ensure_future(writer.execute(KEY_WRITERS_LOCK))
+
+        assert await asyncio.wait_for(run, 30) == cli.EXIT_RETRY
+        # PostgreSQL ended the revision, which waited first; the write goes on.
+        await asyncio.wait_for(locked, 5)
+        await transaction.commit()
+    assert "run the migration again" in capsys.readouterr().err
+    async with mig.connected(scratch) as conn:
+        assert (await read_state(conn)).revision == PREVIOUS
+    assert await asyncio.to_thread(cli.upgrade, "head") == 0

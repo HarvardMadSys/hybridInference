@@ -5,7 +5,8 @@ the gateway, and stops if it fails. The database is the one the gateway's
 ``DB_*`` settings name.
 
 Exit status: 0 on success; 75 when the run could not get a lock in time (another
-migration run, or a session such as a backup holding a table), so the same
+migration run, or a session such as a backup holding a table) or PostgreSQL
+ended it in a deadlock with a transaction of the running release, so the same
 command can simply be run again later; 1 on any other failure. ``status`` exits 1
 when the gateway would refuse to start on the database.
 """
@@ -19,7 +20,13 @@ import os
 import sys
 from typing import Any
 
-from migrations import LOCK_NOT_AVAILABLE, MigrationInProgress, alembic_config, sqlstate
+from migrations import (
+    DEADLOCK_DETECTED,
+    LOCK_NOT_AVAILABLE,
+    MigrationInProgress,
+    alembic_config,
+    sqlstate,
+)
 
 #: ``EX_TEMPFAIL``: try again later.
 EXIT_RETRY = 75
@@ -78,7 +85,7 @@ def _database_enabled() -> bool:
 
 
 def upgrade(target: str) -> int:
-    """Apply every revision up to *target*; a lock timeout exits :data:`EXIT_RETRY`.
+    """Apply every revision up to *target*; a lock timeout or a deadlock exits :data:`EXIT_RETRY`.
 
     On a database a later release migrated there is nothing to apply: it exits 0
     when that schema still supports this code, and 1 when it does not.
@@ -106,6 +113,14 @@ def upgrade(target: str) -> int:
         print(f"migration not run: {exc}", file=sys.stderr)
         return EXIT_RETRY
     except Exception as exc:
+        if sqlstate(exc) == DEADLOCK_DETECTED:
+            print(
+                f"migration stopped: it deadlocked with a transaction of the running release "
+                f"({exc}), and PostgreSQL rolled the migration back. Nothing after the last "
+                "completed step changed; run the migration again.",
+                file=sys.stderr,
+            )
+            return EXIT_RETRY
         if sqlstate(exc) != LOCK_NOT_AVAILABLE:
             raise
         print(

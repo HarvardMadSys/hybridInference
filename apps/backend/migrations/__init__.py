@@ -36,6 +36,9 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent
 #: SQLSTATE of a ``lock_timeout`` that expired.
 LOCK_NOT_AVAILABLE = "55P03"
 
+#: SQLSTATE of a deadlock PostgreSQL ended by rolling this transaction back.
+DEADLOCK_DETECTED = "40P01"
+
 
 class MigrationInProgress(RuntimeError):
     """Another migration run holds the database's migration lock."""

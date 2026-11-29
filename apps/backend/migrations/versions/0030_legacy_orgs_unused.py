@@ -25,9 +25,35 @@ the accounting trigger of ``organizations`` stay: the release before this one
 still writes them and its startup check requires that trigger. A later
 contract revision drops them.
 
-The tables are locked first, in one order (``projects``, ``account_quotas``,
-``organizations``), with the lock the later statements need, so none of them
-waits for a stronger lock while holding a weaker one.
+The release before this one keeps serving while this runs. A transaction that
+holds a lock the revision waits for, and then waits for a lock the revision
+holds, deadlocks with it; PostgreSQL ends one of the two after a second, the
+one that waited first, which is often a request. So before any statement
+needs them, the revision takes its locks this way:
+
+1. the advisory lock that every write of an account's keys or quota takes
+   first, in shared mode (``_lock_account_keys`` and ``_lock_all_account_keys``
+   in ``serving.storage.postgres_operational``), exclusively, as ``0018`` did.
+   Such a write either ends before the revision goes on, or waits for it
+   before it touches a table. Key creation is one: it reads
+   ``account_quotas`` before ``projects``;
+2. ``organizations``. That release writes it when it creates an account or a
+   project, before the project, and deletes from it in a hard delete, under
+   the advisory lock; no lookup reads it;
+3. ``projects``, then ``account_quotas`` without waiting. Two lookups of that
+   release read both in one statement, in opposite orders: the key lookup of
+   every request reads ``projects`` first, the quota lookup of a session
+   ``account_quotas`` first. A revision that waited for either table while it
+   held the other would deadlock with one of them. When ``account_quotas`` is
+   not free at once, the revision lets go of ``projects`` and tries again, for
+   as long as a statement may wait for a lock.
+
+Each lock is the strongest any later statement needs (altering a column and
+dropping a trigger need ``ACCESS EXCLUSIVE``). One write of that release takes
+the advisory lock late: creating a service account writes its organization
+and Default project first. If one runs at that moment, the two deadlock and the
+revision, which waited first, is ended: ``python -m migrations upgrade`` exits
+75, and the run can be repeated.
 
 Revision ID: 0030_legacy_orgs_unused
 Revises: 0029_orgs
@@ -50,8 +76,34 @@ compatibility = "contract"
 #: the organizations.
 FLOOR = "0018_projects_owned_by_accounts"
 
-#: Altering ``projects`` and dropping a trigger take this lock anyway.
-LOCK_TABLES = "LOCK TABLE projects, account_quotas, organizations IN ACCESS EXCLUSIVE MODE"
+#: Every write of an account's keys or quota takes this first, in shared mode.
+LOCK_KEY_WRITERS = "SELECT pg_advisory_xact_lock(hashtextextended('hybridinference:api-keys', 0))"
+
+#: The tables, in the order the module docstring gives. The wait for
+#: ``projects`` is bounded by the run's ``lock_timeout``; the retries by
+#: :data:`LOCK_RETRY_SECONDS`, after which the run fails as on a lock timeout.
+LOCK_RETRY_SECONDS = 3
+LOCK_TABLES = f"""
+DO $$
+DECLARE deadline timestamptz := clock_timestamp() + interval '{LOCK_RETRY_SECONDS} seconds';
+BEGIN
+    LOCK TABLE organizations IN ACCESS EXCLUSIVE MODE;
+    LOOP
+        BEGIN
+            LOCK TABLE projects IN ACCESS EXCLUSIVE MODE;
+            LOCK TABLE account_quotas IN ACCESS EXCLUSIVE MODE NOWAIT;
+            RETURN;
+        EXCEPTION WHEN lock_not_available THEN
+            -- Both locks of this block are released here.
+            IF clock_timestamp() >= deadline THEN
+                RAISE;
+            END IF;
+        END;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END
+$$
+"""
 
 #: A project the release before ``0018`` created while that revision ran
 #: carries only its personal organization.
@@ -94,6 +146,7 @@ $$
 
 #: The statements, in order.
 STATEMENTS = (
+    LOCK_KEY_WRITERS,
     LOCK_TABLES,
     ADOPT_OWNERLESS_PROJECTS,
     REFUSE_DUPLICATES,
