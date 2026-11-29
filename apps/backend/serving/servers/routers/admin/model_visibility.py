@@ -1,15 +1,28 @@
-"""Admin model visibility endpoints."""
+"""Admin model visibility endpoints: the role a model requires, and whom it is reserved for."""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.audit import AuditActor, AuditTarget
+from serving.config import app_config
+from serving.config.app_config import config_value
 from serving.config.settings import VALID_ROLES
 from serving.model_access import baseline_required_role
+from serving.reserved_models import (
+    ENV_RESERVED_MODELS,
+    application_has_secret,
+    known_applications,
+    reserved_for,
+    reserved_models,
+    same_entries,
+    with_reservation,
+)
 from serving.schemas_admin import (
     ListModelVisibilityResponse,
     ModelVisibilityItem,
+    ReservationApplication,
+    UpdateModelReservationRequest,
     UpdateModelVisibilityRequest,
 )
 from serving.servers.auth import log_admin_action
@@ -20,7 +33,11 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.routers.admin.reauthentication import confirmed_by_two_factor
+from serving.servers.routers.admin.config import log_config_changes
+from serving.servers.routers.admin.reauthentication import (
+    confirm_administrator,
+    confirmed_by_two_factor,
+)
 
 router = APIRouter(prefix="/admin")
 
@@ -78,10 +95,25 @@ async def list_model_visibility(
                 baseline_required_role=baseline,
                 override_required_role=override,
                 effective_required_role=effective,
+                reserved_for=reserved_for(model_id),
             )
         )
 
-    return ListModelVisibilityResponse(models=models)
+    return ListModelVisibilityResponse(models=models, applications=_applications())
+
+
+def _applications() -> list[ReservationApplication]:
+    """Every application a reservation names or may name, sorted by name."""
+    listed = set(known_applications())
+    named = {app for apps in reserved_models().values() for app in apps}
+    return [
+        ReservationApplication(
+            application=app,
+            secret_configured=application_has_secret(app),
+            listed=app in listed,
+        )
+        for app in sorted(listed | named)
+    ]
 
 
 @router.patch("/models/{model_id:path}/visibility", response_model=ModelVisibilityItem)
@@ -162,4 +194,86 @@ async def update_model_visibility(
             baseline_required_role=baseline,
             override_required_role=new_override,
             effective_required_role=new_effective,
+            reserved_for=reserved_for(model_id),
         )
+
+
+@router.put("/models/{model_id:path}/reservation", response_model=ModelVisibilityItem)
+async def update_model_reservation(
+    request: Request,
+    model_id: str,
+    payload: UpdateModelReservationRequest,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    services=Depends(get_services),
+    op_store=Depends(get_operational_store),
+) -> ModelVisibilityItem:
+    """Reserve a model for exactly these applications; an empty list removes the reservation.
+
+    A reserved model is served only to requests that carry a key one of its
+    applications created and that application's secret
+    (:mod:`serving.reserved_models`). This rewrites the model's entries of
+    ``API_KEY_AUTHORIZATION_RESERVED_MODELS`` and leaves every other model's
+    as written, through the same update ``PATCH /admin/config`` makes: the
+    value is validated, the change is audited, and since removing a
+    reservation opens the model to every caller its role admits, the
+    administrator confirms it as for any security setting.
+
+    An application must be listed for API key authorization, or already be
+    one this model is reserved for, so that it can be removed.
+
+    Raises:
+        HTTPException: 404 for an unknown model, 400 for an application that
+            is not listed, a refused confirmation or an invalid value, and the
+            configuration store's own refusals.
+    """
+    if op_store is None:
+        raise HTTPException(status_code=500, detail="Database not configured")
+    route = _model_routes(services.router).get(model_id)
+    if route is None or not _is_canonical_model(model_id, route):
+        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+
+    current = reserved_for(model_id)
+    wanted = sorted({app.strip().lower() for app in payload.applications if app.strip()})
+    allowed = set(known_applications()) | set(current)
+    unlisted = [app for app in wanted if app not in allowed]
+    if unlisted:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{', '.join(unlisted)} is not an application listed in "
+                "API_KEY_AUTHORIZATION_CALLBACKS."
+            ),
+        )
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password,
+        action=f"Changing which applications {model_id} is reserved for",
+    )
+
+    raw = config_value(ENV_RESERVED_MODELS) or ""
+    value = with_reservation(raw, model_id, wanted)
+    if not same_entries(value, raw):
+        try:
+            changes = await app_config.update({ENV_RESERVED_MODELS: value}, updated_by=admin_id)
+        except app_config.ConfigUpdateError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+        await log_config_changes(op_store, changes, actor=actor)
+
+    baseline = baseline_required_role(route)
+    resolver = services.model_visibility_resolver
+    row = await op_store.get_model_visibility_override(model_id)
+    override = None if row is None else row.get("required_role")
+    effective = (
+        await resolver.get_effective_required_role(model_id, baseline)
+        if resolver is not None
+        else _effective_required_role_for_admin_list(baseline, override)
+    )
+    return ModelVisibilityItem(
+        model_id=model_id,
+        baseline_required_role=baseline,
+        override_required_role=override,
+        effective_required_role=effective,
+        reserved_for=reserved_for(model_id),
+    )

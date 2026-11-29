@@ -29,12 +29,16 @@ from serving.reserved_models import (
     KEY_APPLICATION_KEY,
     MIN_SECRET_LENGTH,
     SECRET_HEADER,
+    application_has_secret,
     is_model_reserved_from,
     key_application_of,
+    known_applications,
     requesting_application,
+    reserved_for,
     reserved_models,
     validate_application_secrets_setting,
     validate_reserved_models_setting,
+    with_reservation,
 )
 from serving.utils.key_authorization import key_metadata, parse_callback
 
@@ -339,3 +343,59 @@ def test_admin_refuses_a_secret_that_cannot_be_used(bad):
 
     # Admin shows the message and logs keep it.
     assert SECRET not in str(refused.value)
+
+
+# --- editing one model's reservation ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "applications", "expected"),
+    [
+        ("", ["agent.example.org"], "agent.example.org=m"),
+        ("", [], ""),
+        (
+            "a.example.org=x,agent.example.org=m,b.example.org=y",
+            [],
+            "a.example.org=x,b.example.org=y",
+        ),
+        # Replaced where it stood, the others kept as written and in order.
+        (
+            "a.example.org=x,agent.example.org=m,b.example.org=y",
+            ["agent.example.org", "other.example.org"],
+            "a.example.org=x,agent.example.org=m,other.example.org=m,b.example.org=y",
+        ),
+        # An entry reserving it for nobody is replaced too; another model's is not.
+        ("=m, =x", ["agent.example.org"], "agent.example.org=m,=x"),
+        # A model id is matched whole.
+        ("agent.example.org=m2", ["agent.example.org"], "agent.example.org=m2,agent.example.org=m"),
+    ],
+)
+def test_one_models_reservation_is_rewritten_and_nothing_else(raw, applications, expected):
+    assert with_reservation(raw, "m", applications) == expected
+
+
+def test_the_result_reads_back_as_what_was_chosen(monkeypatch):
+    raw = with_reservation(f"{AGENT}=other, ={RESERVED}", RESERVED, [AGENT, "b.example.org"])
+    monkeypatch.setenv(ENV_RESERVED_MODELS, raw)
+
+    assert reserved_for(RESERVED) == [AGENT, "b.example.org"]
+    assert reserved_for("other") == [AGENT]
+    assert reserved_for("unreserved") == []
+    validate_reserved_models_setting(raw)
+
+
+def test_the_applications_are_the_listed_callbacks_hosts(monkeypatch):
+    monkeypatch.setenv(
+        "API_KEY_AUTHORIZATION_CALLBACKS",
+        "https://agent.example.org/connected, http://localhost:3000/cb, https://b.example.org:8443/x",
+    )
+    assert known_applications() == ["agent.example.org", "b.example.org:8443", "localhost:3000"]
+
+
+def test_whether_an_application_has_a_secret(monkeypatch):
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET}, b.example.org=short")
+    assert application_has_secret(AGENT)
+    assert application_has_secret(AGENT.upper())
+    # A secret too short to be accepted is no secret.
+    assert not application_has_secret("b.example.org")
+    assert not application_has_secret("c.example.org")

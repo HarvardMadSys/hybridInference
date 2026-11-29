@@ -38,8 +38,15 @@ A deployment can offer some models through one application and nowhere else:
 for example, models that users reach through a coding agent but not with a key
 they create themselves.
 
-Add one entry for each model to the `API_KEY_AUTHORIZATION_RESERVED_MODELS`
-setting, under **Admin → Settings → Integrations**. The setting is a
+Reserve a model under **Admin → Routing → Models → Reserved Models**. The
+section lists every model, with one column for each application listed in
+`API_KEY_AUTHORIZATION_CALLBACKS`: tick the applications a model is reserved
+for, untick them all to open it again, and save. Saving asks you to confirm, as
+for any security setting. An application whose callback was taken off the list
+can still be unticked, but no longer ticked.
+
+The section writes the `API_KEY_AUTHORIZATION_RESERVED_MODELS` setting, which
+you can also edit directly under **Admin → Settings → Integrations**. It is a
 comma-separated list of `<application>=<model>` pairs:
 
 ```text

@@ -2612,10 +2612,26 @@ export interface AdminModelVisibilityItem {
   baseline_required_role: Role;
   override_required_role: Role | null;
   effective_required_role: Role;
+  /**
+   * The applications the model is reserved for: only their requests (a key the
+   * application created, with its secret) reach it. Absent on an older backend.
+   */
+  reserved_for?: string[];
 }
 
-interface ListAdminModelVisibilityResponse {
+/** An application a model can be reserved for, named by its callback's host. */
+export interface ReservationApplication {
+  application: string;
+  /** Without a secret it reaches no reserved model. */
+  secret_configured: boolean;
+  /** Taken off API key authorization's list: it can be removed from a reservation, not added. */
+  listed: boolean;
+}
+
+export interface ListAdminModelVisibilityResponse {
   models: AdminModelVisibilityItem[];
+  /** Absent on a backend without model reservations. */
+  applications?: ReservationApplication[];
 }
 
 export interface RoleQuotaPreview {
@@ -2671,6 +2687,28 @@ export async function updateModelVisibility(
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ required_role: requiredRole }),
+    },
+  );
+  return jsonOrThrow<AdminModelVisibilityItem>(resp);
+}
+
+/**
+ * Reserve a model for exactly these applications; an empty list removes the
+ * reservation. A security setting: the administrator confirms it with their
+ * password, a code or a fresh sign-on, as the gateway asks.
+ */
+export async function updateModelReservation(
+  modelId: string,
+  applications: string[],
+  password?: string,
+): Promise<AdminModelVisibilityItem> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/models/${encodeURIComponent(modelId)}/reservation`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ applications, ...(password ? { password } : {}) }),
     },
   );
   return jsonOrThrow<AdminModelVisibilityItem>(resp);

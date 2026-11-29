@@ -207,6 +207,19 @@ def validate_callbacks_setting(raw: str) -> None:
             raise ValueError(f"callback {number} {exc}") from None
 
 
+def callback_hosts() -> frozenset[str]:
+    """The applications this deployment lists, each named by its callback's host.
+
+    The name the consent page shows and a created key is labelled with
+    (``Callback.host``): the host, with the port only when it is not the
+    scheme's default.
+    """
+    return frozenset(
+        hostname if port == _DEFAULT_PORTS[scheme] else f"{hostname}:{port}"
+        for scheme, hostname, port, _path in allowed_callbacks()
+    )
+
+
 def allowed_callbacks() -> frozenset[tuple[str, str, int, str]]:
     """Return the scheme, host, port and path of every configured callback.
 

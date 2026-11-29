@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-29 01:21+0000\n"
+"POT-Creation-Date: 2026-11-29 18:26+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -108,16 +108,28 @@ msgstr "部署可以让某些模型只通过一个应用提供，别处都用不
 
 #: ../developer/api-key-authorization.md:41
 msgid ""
-"Add one entry for each model to the "
-"`API_KEY_AUTHORIZATION_RESERVED_MODELS` setting, under **Admin → Settings"
-" → Integrations**. The setting is a comma-separated list of "
-"`<application>=<model>` pairs:"
+"Reserve a model under **Admin → Routing → Models → Reserved Models**. The"
+" section lists every model, with one column for each application listed "
+"in `API_KEY_AUTHORIZATION_CALLBACKS`: tick the applications a model is "
+"reserved for, untick them all to open it again, and save. Saving asks you"
+" to confirm, as for any security setting. An application whose callback "
+"was taken off the list can still be unticked, but no longer ticked."
 msgstr ""
-"在 **Admin → Settings → Integrations** 中的 "
-"`API_KEY_AUTHORIZATION_RESERVED_MODELS` 设置项里为每个模型加一项。这个设置项是以逗号分隔的 "
-"`<application>=<model>` 列表："
+"在 **Admin → Routing → Models → Reserved Models** "
+"中保留模型。这一节列出每个模型，`API_KEY_AUTHORIZATION_CALLBACKS` "
+"中列出的每个应用各占一列：勾选模型要保留给的应用，全部取消勾选即重新开放，然后保存。保存时会要求你确认，和任何安全设置项一样。回调已从列表中移除的应用仍可取消勾选，但不能再勾选。"
 
-#: ../developer/api-key-authorization.md:49
+#: ../developer/api-key-authorization.md:48
+msgid ""
+"The section writes the `API_KEY_AUTHORIZATION_RESERVED_MODELS` setting, "
+"which you can also edit directly under **Admin → Settings → "
+"Integrations**. It is a comma-separated list of `<application>=<model>` "
+"pairs:"
+msgstr ""
+"这一节写入 `API_KEY_AUTHORIZATION_RESERVED_MODELS` 设置项，你也可以在 **Admin → "
+"Settings → Integrations** 中直接编辑它。它是以逗号分隔的 `<application>=<model>` 列表："
+
+#: ../developer/api-key-authorization.md:56
 msgid ""
 "The application is its callback's host, as the consent page shows it and "
 "as its keys are named: `app.example.org`, or `localhost:3000` when the "
@@ -126,15 +138,15 @@ msgstr ""
 "应用用它回调的主机名表示，与授权确认页面显示的、以及它的 key "
 "的名字一致：`app.example.org`；回调的端口不是协议默认端口时带上端口，如 `localhost:3000`。"
 
-#: ../developer/api-key-authorization.md:52
+#: ../developer/api-key-authorization.md:59
 msgid "The model is its canonical id, not an alias. An alias follows its model."
 msgstr "模型写规范 id，不写别名。别名跟随它的模型。"
 
-#: ../developer/api-key-authorization.md:53
+#: ../developer/api-key-authorization.md:60
 msgid "To reserve a model for several applications, give it one entry for each."
 msgstr "要把一个模型保留给多个应用，就为每个应用各写一项。"
 
-#: ../developer/api-key-authorization.md:55
+#: ../developer/api-key-authorization.md:62
 msgid ""
 "Then give the application a secret, in the "
 "`API_KEY_AUTHORIZATION_APPLICATION_SECRETS` setting beside it: a comma-"
@@ -147,19 +159,19 @@ msgstr ""
 "设置项里给应用一个密钥：这个设置项是以逗号分隔的 `<application>=<secret>` 列表。密钥至少 32 "
 "个可打印字符，不含空格和逗号；可以用 `openssl rand -hex 32` 生成。把它交给应用的运维人员，只保存在应用的服务器上。"
 
-#: ../developer/api-key-authorization.md:62
+#: ../developer/api-key-authorization.md:69
 msgid "A request reaches a reserved model when it carries both:"
 msgstr "请求同时带有以下两样，才能用到被保留的模型："
 
-#: ../developer/api-key-authorization.md:64
+#: ../developer/api-key-authorization.md:71
 msgid "an API key the application created through API key authorization, and"
 msgstr "该应用通过 API key 授权创建的 API key；"
 
-#: ../developer/api-key-authorization.md:65
+#: ../developer/api-key-authorization.md:72
 msgid "the application's secret, in the `X-Application-Secret` header."
 msgstr "放在 `X-Application-Secret` 请求头里的应用密钥。"
 
-#: ../developer/api-key-authorization.md:67
+#: ../developer/api-key-authorization.md:74
 msgid ""
 "Every other request is answered as for a model that does not exist: the "
 "application's key without the secret, another key of the same account, "
@@ -170,7 +182,7 @@ msgstr ""
 "其他请求得到的回答都与模型不存在时相同：只带应用的 key 而没有密钥、同一账号的其他 key、playground "
 "和控制台的其余部分，以及匿名请求。这个模型也不出现在公开统计中，并且不能用于 batch。"
 
-#: ../developer/api-key-authorization.md:72
+#: ../developer/api-key-authorization.md:79
 msgid ""
 "The key alone is not enough because its user can read it, on the API keys"
 " page and wherever the application runs the user's code beside it. Copied"
@@ -180,7 +192,7 @@ msgstr ""
 "只有 key 是不够的，因为用户读得到它：在 API keys 页面上，以及应用在 key 旁边运行用户代码的地方。把 key "
 "复制到别的程序里，仍然可以用账号能用的其他模型，但用不到任何被保留的模型。"
 
-#: ../developer/api-key-authorization.md:77
+#: ../developer/api-key-authorization.md:84
 msgid ""
 "A reservation only narrows access. The application's key still needs the "
 "role the model requires, and the account's quota, its disabled models and"
@@ -191,7 +203,7 @@ msgstr ""
 "仍然需要模型要求的角色，账号的配额、已停用的模型和各级允许列表也照常生效。要让该应用的所有用户都能用某个模型，就保留它并把它的 "
 "`required_role` 设为 `free`。"
 
-#: ../developer/api-key-authorization.md:82
+#: ../developer/api-key-authorization.md:89
 msgid ""
 "Changes apply without a restart, and saving either setting asks the "
 "administrator to confirm: removing a reservation gives the model to every"
@@ -200,34 +212,34 @@ msgid ""
 "application with no secret reaches no reserved model."
 msgstr "修改无需重启即可生效，保存这两个设置项中的任何一个都会要求管理员确认：删掉一项保留，角色允许的所有调用方就都能用这个模型。没有写应用的一项（只有环境变量的值里才可能出现）会让所有人都用不了它的模型。没有密钥的应用用不到任何被保留的模型。"
 
-#: ../developer/api-key-authorization.md:88
+#: ../developer/api-key-authorization.md:95
 msgid ""
 "To replace a secret, list the new one beside the old, change the "
 "application, then remove the old one."
 msgstr "更换密钥时，先把新密钥和旧密钥并列写上，再改应用，最后删掉旧密钥。"
 
-#: ../developer/api-key-authorization.md:91
+#: ../developer/api-key-authorization.md:98
 msgid "The application must do its part:"
 msgstr "应用也要做好自己的部分："
 
-#: ../developer/api-key-authorization.md:93
+#: ../developer/api-key-authorization.md:100
 msgid ""
 "Offer the model. Add its id wherever the application lists the models of "
 "this gateway."
 msgstr "提供这个模型。在应用列出本网关模型的地方加上它的 id。"
 
-#: ../developer/api-key-authorization.md:95
+#: ../developer/api-key-authorization.md:102
 msgid ""
 "Send the secret from its own server, on every request for a reserved "
 "model and on the model listings it reads, and never give it to a user, a "
 "browser or code the user controls."
 msgstr "从自己的服务器发送密钥：每个对被保留模型的请求以及它读取的模型列表请求都要带上，并且绝不把密钥交给用户、浏览器或用户控制的代码。"
 
-#: ../developer/api-key-authorization.md:99
+#: ../developer/api-key-authorization.md:106
 msgid "What the user sees"
 msgstr "用户看到什么"
 
-#: ../developer/api-key-authorization.md:101
+#: ../developer/api-key-authorization.md:108
 msgid ""
 "The application sends the browser to the console's consent page, "
 "`<FRONTEND_URL>/authorize/key`. The page names the application by its "
@@ -239,23 +251,23 @@ msgstr ""
 "`<FRONTEND_URL>/authorize/key`。页面用回调的主机名称呼这个应用，从不使用应用自己提供的名字，并说明应用将持有用户账号上的一个"
 " API key。用户选择 **Allow** 或 **Cancel**。"
 
-#: ../developer/api-key-authorization.md:107
+#: ../developer/api-key-authorization.md:114
 msgid ""
 "A user who is not signed in goes through the sign-in page and comes back."
 " A new user can create an account on the way."
 msgstr "未登录的用户会先经过登录页面再回来。新用户可以在途中注册账号。"
 
-#: ../developer/api-key-authorization.md:109
+#: ../developer/api-key-authorization.md:116
 msgid ""
 "The account must be active and its email address verified. A user whose "
 "address is not verified is asked to verify it on the page."
 msgstr "账号必须处于启用状态，且邮箱地址已验证。邮箱尚未验证的用户会在这个页面上被要求先完成验证。"
 
-#: ../developer/api-key-authorization.md:111
+#: ../developer/api-key-authorization.md:118
 msgid "With several accounts signed in on the browser, the user picks one."
 msgstr "浏览器上登录了多个账号时，由用户选择其中一个。"
 
-#: ../developer/api-key-authorization.md:113
+#: ../developer/api-key-authorization.md:120
 msgid ""
 "The key is created in the account's Default project, named after the "
 "callback's host, with a note that API key authorization created it. It is"
@@ -264,15 +276,15 @@ msgstr ""
 "这个 key 创建在账号的 Default 项目中，以回调的主机名命名，并附有一条说明，表明它由 API key 授权创建。它会列在用户的 API"
 " keys 页面上，可以在那里吊销。"
 
-#: ../developer/api-key-authorization.md:117
+#: ../developer/api-key-authorization.md:124
 msgid "Implement the application"
 msgstr "实现应用"
 
-#: ../developer/api-key-authorization.md:119
+#: ../developer/api-key-authorization.md:126
 msgid "Send the user to the consent page"
 msgstr "把用户引到授权确认页面"
 
-#: ../developer/api-key-authorization.md:121
+#: ../developer/api-key-authorization.md:128
 msgid ""
 "Make a random code verifier and keep it in the user's session: 43 to 128 "
 "characters of letters, digits, `-`, `.`, `_` and `~`. The code challenge "
@@ -283,7 +295,7 @@ msgstr ""
 "组成。code challenge 是 verifier 的 SHA-256，经 base64url 编码且不带填充，长 43 "
 "个字符。然后把浏览器引到："
 
-#: ../developer/api-key-authorization.md:130
+#: ../developer/api-key-authorization.md:137
 msgid ""
 "URL-encode the callback. Put your own state, such as a CSRF token, in the"
 " callback's query string: it comes back unchanged. The callback must not "
@@ -292,37 +304,37 @@ msgstr ""
 "对回调做 URL 编码。把你自己的状态（例如 CSRF token）放在回调的查询字符串里：它会原样带回。回调本身不能带 `code` 或 "
 "`error` 参数。"
 
-#: ../developer/api-key-authorization.md:134
+#: ../developer/api-key-authorization.md:141
 msgid "Receive the answer"
 msgstr "接收结果"
 
-#: ../developer/api-key-authorization.md:136
+#: ../developer/api-key-authorization.md:143
 msgid ""
 "The browser returns to the callback with one parameter appended to its "
 "query string:"
 msgstr "浏览器回到回调地址，查询字符串末尾追加了一个参数："
 
-#: ../developer/api-key-authorization.md:139
+#: ../developer/api-key-authorization.md:146
 msgid "`code=<code>` when the user allowed the request;"
 msgstr "用户允许时为 `code=<code>`；"
 
-#: ../developer/api-key-authorization.md:140
+#: ../developer/api-key-authorization.md:147
 msgid "`error=access_denied` when the user cancelled."
 msgstr "用户取消时为 `error=access_denied`。"
 
-#: ../developer/api-key-authorization.md:142
+#: ../developer/api-key-authorization.md:149
 msgid "The code can be exchanged once, within three minutes."
 msgstr "code 只能兑换一次，且须在三分钟内兑换。"
 
-#: ../developer/api-key-authorization.md:144
+#: ../developer/api-key-authorization.md:151
 msgid "Exchange the code for the key"
 msgstr "用 code 兑换 key"
 
-#: ../developer/api-key-authorization.md:146
+#: ../developer/api-key-authorization.md:153
 msgid "From the application's server:"
 msgstr "从应用的服务器发出："
 
-#: ../developer/api-key-authorization.md:155
+#: ../developer/api-key-authorization.md:162
 #, python-brace-format
 msgid ""
 "A `200` answers `{\"key\": \"<API key>\", \"user_id\": \"<account "
@@ -335,7 +347,7 @@ msgstr ""
 "id>\"}`。key 只返回这一次，请保存好。这个请求不带应用的任何凭据：verifier 证明流程是它发起的。直接请求网关或经由控制台的 "
 "`/v1` 路径都可以。"
 
-#: ../developer/api-key-authorization.md:160
+#: ../developer/api-key-authorization.md:167
 #, python-brace-format
 msgid ""
 "Errors are JSON in OAuth's shape, `{\"error\": \"...\", "
@@ -433,44 +445,44 @@ msgid ""
 "After` says"
 msgstr "来自这个地址的失败兑换次数太多。请按 `Retry-After` 指示的时间等待"
 
-#: ../developer/api-key-authorization.md:171
+#: ../developer/api-key-authorization.md:178
 msgid "Each code gets one exchange attempt, whatever its outcome."
 msgstr "每个 code 只有一次兑换机会，无论结果如何。"
 
-#: ../developer/api-key-authorization.md:173
+#: ../developer/api-key-authorization.md:180
 msgid "Security"
 msgstr "安全性"
 
-#: ../developer/api-key-authorization.md:175
+#: ../developer/api-key-authorization.md:182
 msgid ""
 "A code is random, stored only as a hash, valid for three minutes and "
 "spent by its first exchange attempt."
 msgstr "code 是随机生成的，只以哈希形式存储，有效期三分钟，第一次兑换尝试后即作废。"
 
-#: ../developer/api-key-authorization.md:177
+#: ../developer/api-key-authorization.md:184
 msgid ""
 "PKCE binds a code to the application that started the flow. A code read "
 "from a log or a browser history cannot be exchanged without the verifier."
 msgstr "PKCE 把 code 绑定到发起流程的应用。从日志或浏览器历史中读到的 code，没有 verifier 就无法兑换。"
 
-#: ../developer/api-key-authorization.md:179
+#: ../developer/api-key-authorization.md:186
 msgid ""
 "Only a listed callback receives a code or a cancellation. The consent "
 "page checks the request with the gateway before it shows anything, and "
 "sends the browser only to an address the gateway built."
 msgstr "只有列表中的回调才会收到 code 或取消结果。授权确认页面在显示任何内容之前先请网关检查请求，并且只把浏览器引到网关构造的地址。"
 
-#: ../developer/api-key-authorization.md:182
+#: ../developer/api-key-authorization.md:189
 msgid ""
 "The key belongs to the user's own account and spends its quota. Revoking "
 "it on the API keys page cuts the application off."
 msgstr "这个 key 属于用户自己的账号，消耗该账号的配额。在 API keys 页面吊销它即可切断应用的访问。"
 
-#: ../developer/api-key-authorization.md:184
+#: ../developer/api-key-authorization.md:191
 msgid "Failed exchanges are limited for each client address."
 msgstr "失败的兑换按客户端地址限流。"
 
-#: ../developer/api-key-authorization.md:185
+#: ../developer/api-key-authorization.md:192
 msgid ""
 "A reserved model needs the application's secret as well as its key, so a "
 "key the user copies out of the application does not reach it. The gateway"
@@ -492,3 +504,4 @@ msgstr ""
 #~ msgstr ""
 #~ "被保留的模型认的是 key，不是发出请求的程序。应用如果把 key 交给用户，或者在 key"
 #~ " 旁边运行用户的代码，用户就能拿这个 key 从别处调用该模型。"
+
