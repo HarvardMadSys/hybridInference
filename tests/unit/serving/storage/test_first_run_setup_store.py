@@ -287,8 +287,7 @@ class _SimulatedConnection:
         elif any(
             table in sql for table in ("INSERT INTO projects", "UPDATE api_keys SET project_id")
         ):
-            # The Default project. No personal organization: any other
-            # statement, an INSERT INTO organizations or org_members, fails below.
+            # The Default project. Any other statement fails below.
             pass
         elif "INSERT INTO admin_audit_log" in sql:
             self._ops.append(("audit", args))

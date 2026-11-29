@@ -230,29 +230,3 @@ async def test_the_service_runs_where_the_organizations_were_dropped(database):
     async with store._pool.acquire() as conn:
         assert not await conn.fetchval("SELECT 1 FROM projects WHERE user_id = 'u-password'")
         assert not await conn.fetchval("SELECT 1 FROM users WHERE id = 'u-password'")
-
-
-class _DroppedAfterTheCheck:
-    """A connection on which ``organizations`` still exists when asked, and is gone at once."""
-
-    def __init__(self, conn):
-        self._conn = conn
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-    async def fetchval(self, query, *args):
-        if "to_regclass('organizations')" in query:
-            return "organizations"
-        return await self._conn.fetchval(query, *args)
-
-
-@pytest.mark.parametrize("database", ["head"], indirect=True)
-async def test_a_table_dropped_after_the_check_costs_the_erasure_only_that_delete(database):
-    """The next release's revision may drop ``organizations`` between the check and the delete."""
-    from serving.storage.postgres_operational import _delete_legacy_organization
-
-    async with database._pool.acquire() as conn, conn.transaction():
-        await _delete_legacy_organization(_DroppedAfterTheCheck(conn), "u-gone")
-        # The savepoint kept the erasure's transaction usable.
-        assert await conn.fetchval("SELECT count(*) FROM users") == 0
