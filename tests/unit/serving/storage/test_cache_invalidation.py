@@ -1,6 +1,6 @@
 """Tests for cache invalidation correctness under the auth hot path.
 
-Verifies that revoking/regenerating a key immediately invalidates the
+Verifies that revoking or updating a key immediately invalidates the
 cache entry, so the next verify_api_key call sees the revocation even
 within the 30s TTL window.  Same for user status changes.
 """
@@ -30,7 +30,6 @@ def inner() -> MagicMock:
     store.delete_user_preference = AsyncMock(return_value=True)
     store.set_user_preference_if_newer = AsyncMock(return_value={})
     store.revoke_key = AsyncMock()
-    store.regenerate_key = AsyncMock(return_value="old-pfx")
     store.update_key = AsyncMock()
     store.delete_user = AsyncMock()
     store.update_user_fields = AsyncMock()
@@ -76,36 +75,6 @@ class TestRevokeKeyInvalidation:
         inner.get_auth_context_lightweight.return_value = None
         result = await cached.get_auth_context_lightweight("key-hash")
         assert result is None
-
-
-class TestRegenerateKeyInvalidation:
-    """Regenerating a key must invalidate the OLD key's cached context."""
-
-    async def test_regenerate_clears_old_key_cache(self, cached, inner):
-        # Cache auth context for the old key
-        inner.get_auth_context_by_key_hash.return_value = {"id": 1, "user_id": "u1"}
-        await cached.get_auth_context_by_key_hash("old-key-hash")
-
-        # Regenerate (replace old key with new)
-        await cached.regenerate_key("u1", new_key_hash="new-key-hash", new_key_prefix="new-pfx")
-
-        # Old key should no longer be valid
-        inner.get_auth_context_by_key_hash.return_value = None
-        result = await cached.get_auth_context_by_key_hash("old-key-hash")
-        assert result is None
-
-    async def test_regenerate_new_key_works(self, cached, inner):
-        # Cache old key
-        inner.get_auth_context_by_key_hash.return_value = {"id": 1, "user_id": "u1"}
-        await cached.get_auth_context_by_key_hash("old-hash")
-
-        # Regenerate
-        await cached.regenerate_key("u1", new_key_hash="new-hash", new_key_prefix="new-pfx")
-
-        # New key should resolve from inner store
-        inner.get_auth_context_by_key_hash.return_value = {"id": 2, "user_id": "u1"}
-        result = await cached.get_auth_context_by_key_hash("new-hash")
-        assert result["id"] == 2
 
 
 class TestUpdateKeyInvalidation:

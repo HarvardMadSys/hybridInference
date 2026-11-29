@@ -3221,36 +3221,6 @@ class PostgresOperationalStore(
                     user_id,
                 )
 
-    async def regenerate_key(
-        self,
-        user_id: str,
-        *,
-        new_key_hash: str,
-        new_key_prefix: str,
-    ) -> str:
-        """Atomically replace the newest active key's hash/prefix. Returns old key_prefix.
-
-        Scoped to one row: users keep old revoked rows around, and an account
-        may hold several active keys. Rewriting key_hash on more than one row
-        would violate the unique key_hash constraint (and resurrect revoked
-        credentials).
-        """
-        async with self._pool.acquire() as conn, conn.transaction():
-            old_row = await conn.fetchrow(
-                "SELECT id, key_prefix FROM api_keys WHERE user_id = $1 AND status = 'active' "
-                "ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE",
-                user_id,
-            )
-            if not old_row:
-                raise ValueError(f"No active key found for user_id={user_id}")
-            await conn.execute(
-                "UPDATE api_keys SET key_hash = $1, key_prefix = $2 WHERE id = $3",
-                new_key_hash,
-                new_key_prefix,
-                old_row["id"],
-            )
-        return old_row["key_prefix"]
-
     async def get_key_by_account_or_user(self, account_id: str) -> Row | None:
         """Fetch the newest active key by account_id OR user_id.
 
