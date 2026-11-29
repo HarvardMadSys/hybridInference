@@ -27,12 +27,19 @@ run wrote its checkpoint from the whole week, so this one reads the checkpoint
 instead of scanning ``api_logs`` for it again. Only the open week, and weeks
 that closed since or have no checkpoint, are read from the logs.
 
-The hourly country rollup keeps 90 days, a shorter span than the window. A
+The hourly country rollup keeps 90 days, about the span of the window. A
 week the rollup no longer fully covers takes its weekly country counts from
 the previous snapshot, which counted it while it was covered, so the weekly
-line does not fall to zero for the window's older weeks. The country totals
-(how many countries, the top shares and the map) cover only the days the
-rollup still holds, and ``countries.since`` says from which day.
+line does not fall to zero for the window's older weeks. The window's country
+totals (the top shares and the map) cover only the days the rollup still
+holds, and ``countries.since`` says from which day. Each closed week the
+rollup fully holds is also checkpointed into ``api_log_retained_country``.
+
+The charts cover the window (``LOOKBACK_WEEKS``). The headline numbers in
+``all_time`` do not: they add every checkpointed week and retained day from
+before the window, so they keep growing after the window moves on.
+``serving.analytics.public_stats_backfill`` fills the checkpoints of weeks
+from before they existed out of the ``api_logs`` archives.
 """
 
 from __future__ import annotations
@@ -67,7 +74,8 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 SCHEMA_VERSION = 1
-LOOKBACK_WEEKS = 26
+# The charts cover about three months. The all-time totals are not bound by it.
+LOOKBACK_WEEKS = 13
 # A client name or product counts once it has this many successful requests
 # (in the window for totals, in the week for weekly counts).
 MIN_CLIENT_REQUESTS = 10
@@ -102,6 +110,9 @@ LIMIT 1
 
 # The first hour the country rollup still holds; it keeps 90 days.
 GEO_COVERED_FROM_SQL = "SELECT MIN(hour_bucket) FROM geo_hourly_coverage"
+
+# Where the all-time reads start: before any deployment's first request.
+ALL_TIME_START = datetime(2000, 1, 1, tzinfo=UTC)
 
 _NOT_PROBE = "COALESCE(metadata->>'synthetic_probe', 'false') <> 'true'"
 
@@ -152,6 +163,40 @@ RETAINED_CLIENT_SQL = """
 SELECT week, account_key, agent, user_agent, requests, tokens
 FROM api_log_retained_client
 WHERE week >= $1 AND week < $2
+"""
+
+# Totals of the days and the logs before the window, for ``all_time``.
+RETAINED_TOTALS_BEFORE_SQL = """
+SELECT
+  COALESCE(SUM(requests), 0)::BIGINT AS requests,
+  COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens
+FROM api_log_retained_daily
+WHERE day < $1
+"""
+
+LOG_TOTALS_BEFORE_SQL = f"""
+SELECT
+  COUNT(*)::BIGINT AS requests,
+  COALESCE(SUM(prompt_tokens), 0)::BIGINT AS input_tokens,
+  COALESCE(SUM(completion_tokens), 0)::BIGINT AS output_tokens
+FROM api_logs
+WHERE timestamp < $1
+  AND status_code = 200
+  AND {_NOT_PROBE}
+"""
+
+RETAINED_COUNTRY_SQL = """
+SELECT week, country_code, continent_code, requests
+FROM api_log_retained_country
+"""
+
+DELETE_RETAINED_COUNTRY_WEEKS_SQL = (
+    "DELETE FROM api_log_retained_country WHERE week = ANY($1::date[])"
+)
+INSERT_RETAINED_COUNTRY_SQL = """
+INSERT INTO api_log_retained_country (week, country_code, continent_code, requests)
+SELECT * FROM unnest($1::date[], $2::text[], $3::text[], $4::bigint[])
 """
 
 DELETE_RETAINED_LANGUAGE_WEEKS_SQL = (
@@ -789,6 +834,8 @@ class RetentionWrite:
     language_messages: tuple[tuple[date, int], ...]
     client_weeks: tuple[date, ...]
     client_rows: tuple[tuple[date, str, str, str, int, int], ...]
+    country_weeks: tuple[date, ...] = ()
+    country_rows: tuple[tuple[date, str, str, int], ...] = ()
 
 
 def account_key(user_id: str | None) -> str:
@@ -1052,6 +1099,105 @@ def _retained_client(row: Mapping[str, Any]) -> ClientRow:
     )
 
 
+def merge_country_checkpoint(
+    live_rows: Iterable[Mapping[str, Any]],
+    retained_rows: Iterable[Mapping[str, Any]],
+    *,
+    covered_from: date,
+    end: datetime,
+) -> tuple[list[dict[str, Any]], tuple[date, ...], tuple[tuple[date, str, str, int], ...]]:
+    """Combine the weekly country rollup with its checkpoint, for every week there is.
+
+    ``live_rows`` are :data:`COUNTRIES_SQL` rows over all the rollup holds. A
+    week starting on or after ``covered_from``, the first day the rollup fully
+    holds, is read from the rollup; when it has also closed by ``end`` it is
+    (re)written to the checkpoint. An earlier week, partly or wholly aged out
+    of the rollup, is read from its checkpoint, or from what is left of it
+    when it has none. Returns the rows, the weeks to rewrite and their rows.
+    """
+    live: dict[date, list[dict[str, Any]]] = defaultdict(list)
+    for row in live_rows:
+        live[_as_date(row["week"])].append(dict(row, week=_as_date(row["week"])))
+    retained: dict[date, list[dict[str, Any]]] = defaultdict(list)
+    for row in retained_rows:
+        retained[_as_date(row["week"])].append(dict(row, week=_as_date(row["week"])))
+
+    rows: list[dict[str, Any]] = []
+    weeks: list[date] = []
+    write: list[tuple[date, str, str, int]] = []
+    for week in sorted(live.keys() | retained.keys()):
+        if week >= covered_from:
+            rows.extend(live.get(week, []))
+            closed = datetime.combine(week + timedelta(weeks=1), datetime.min.time(), UTC) <= end
+            if closed:
+                weeks.append(week)
+                write.extend(
+                    (week, r["country_code"], r["continent_code"], int(r["requests"]))
+                    for r in live.get(week, [])
+                    if int(r["requests"]) > 0
+                )
+        elif week in retained:
+            rows.extend(retained[week])
+        else:
+            rows.extend(live.get(week, []))
+    return rows, tuple(weeks), tuple(write)
+
+
+def build_all_time(
+    *,
+    since: date,
+    totals: Mapping[str, Any],
+    before: Iterable[Mapping[str, Any]],
+    client_rows: Iterable[ClientRow],
+    languages_by_week: Mapping[date, Mapping[str, set[str]]] | None,
+    country_rows: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """The headline numbers over everything recorded, not only the window.
+
+    ``totals`` are the window's; ``before`` the request and token sums of the
+    retained days and the logs ahead of it. ``client_rows``,
+    ``languages_by_week`` and ``country_rows`` already cover every week.
+    """
+    before = list(before)
+    input_tokens = int(totals["input_tokens"]) + sum(int(b["input_tokens"]) for b in before)
+    output_tokens = int(totals["output_tokens"]) + sum(int(b["output_tokens"]) for b in before)
+    client_rows = list(client_rows)
+    agents = build_agents(client_rows, [])
+    countries = build_countries(country_rows, [])
+    languages = (
+        build_languages(languages_by_week, sorted(languages_by_week), 0)
+        if languages_by_week is not None
+        else None
+    )
+    return {
+        "since": since.isoformat(),
+        "tokens": input_tokens + output_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "requests": int(totals["requests"]) + sum(int(b["requests"]) for b in before),
+        "accounts": len({r.user_id for r in client_rows if r.user_id}),
+        "countries": {
+            "total": countries["total"],
+            "total_min_requests": countries["total_min_requests"],
+            "continents": countries["continents"],
+        },
+        "languages": (
+            {
+                "total": languages["total"],
+                "accounts_classified": languages["accounts_classified"],
+                "accounts_non_english": languages["accounts_non_english"],
+            }
+            if languages is not None
+            else None
+        ),
+        "agents": {
+            "clients_total": agents["clients_total"],
+            "clients_multi_account": agents["clients_multi_account"],
+            "products_total": agents["products_total"],
+        },
+    }
+
+
 def _command_count(status: str) -> int:
     try:
         return int(str(status).rsplit(" ", 1)[-1])
@@ -1080,6 +1226,11 @@ async def write_retained_facts(conn: Any, retention: RetentionWrite) -> None:
         if retention.client_rows:
             columns = [list(column) for column in zip(*retention.client_rows, strict=True)]
             await conn.execute(INSERT_RETAINED_CLIENT_SQL, *columns)
+    if retention.country_weeks:
+        await conn.execute(DELETE_RETAINED_COUNTRY_WEEKS_SQL, list(retention.country_weeks))
+        if retention.country_rows:
+            columns = [list(column) for column in zip(*retention.country_rows, strict=True)]
+            await conn.execute(INSERT_RETAINED_COUNTRY_SQL, *columns)
 
 
 async def purge_retained_account(conn: Any, user_id: str) -> int:
@@ -1262,6 +1413,13 @@ async def compute_snapshot(
             language_weeks,
             client_checkpoint_weeks,
         )
+    # Every week the rollup or its checkpoint holds, for the all-time country count.
+    all_countries, country_weeks, country_write = merge_country_checkpoint(
+        await conn.fetch(COUNTRIES_SQL, ALL_TIME_START, end),
+        await conn.fetch(RETAINED_COUNTRY_SQL),
+        covered_from=_first_full_day(geo_from),
+        end=end,
+    )
     if retention_out is not None:
         client_write = [
             _client_write_row(row) for row in client_rows if row.week in set(client_weeks)
@@ -1273,6 +1431,8 @@ async def compute_snapshot(
                 language_messages=language_write.language_messages,
                 client_weeks=client_weeks,
                 client_rows=tuple(client_write),
+                country_weeks=country_weeks,
+                country_rows=country_write,
             )
         )
     payload = build_payload(
@@ -1302,6 +1462,42 @@ async def compute_snapshot(
             "public_stats: kept %s week(s) of country counts from the previous snapshot",
             filled,
         )
+
+    # The weeks before the window come from their checkpoints only.
+    earlier_clients = [
+        _retained_client(row)
+        for row in await conn.fetch(RETAINED_CLIENT_SQL, ALL_TIME_START.date(), week_from)
+        if _as_date(row["week"]) < week_from
+    ]
+    earlier_languages, _ = _retained_languages(
+        [
+            row
+            for row in await conn.fetch(RETAINED_LANGUAGE_SQL, ALL_TIME_START.date(), week_from)
+            if _as_date(row["week"]) < week_from
+        ],
+        [],
+    )
+    all_languages: dict[date, dict[str, set[str]]] | None = None
+    if languages is not None or earlier_languages:
+        all_languages = {**earlier_languages, **(languages or {})}
+    first_days = [
+        start.date(),
+        *(_as_date(day) for day in (first_log, first_retained) if day is not None),
+        *(row.week for row in earlier_clients),
+        *earlier_languages,
+        *(row["week"] for row in all_countries),
+    ]
+    payload["all_time"] = build_all_time(
+        since=min(first_days),
+        totals=payload["totals"],
+        before=[
+            await conn.fetchrow(RETAINED_TOTALS_BEFORE_SQL, retained_from),
+            await conn.fetchrow(LOG_TOTALS_BEFORE_SQL, start),
+        ],
+        client_rows=_collapse_clients([*earlier_clients, *client_rows]),
+        languages_by_week=all_languages,
+        country_rows=all_countries,
+    )
     return payload
 
 
