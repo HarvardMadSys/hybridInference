@@ -80,6 +80,13 @@ ROLLUP_20M_BACKFILL_HOURS = 36
 ROLLUP_1H_BACKFILL_HOURS = 30 * 24
 #: Request events listed per engine.
 REQUESTS_PER_ENGINE = 40
+#: How far back the request-shape summary reads. An hour is enough events to
+#: place a percentile on a busy engine and few enough to sort on every build of
+#: the dashboard document.
+REQUEST_SHAPE_MS = 3_600_000
+#: The token counts of a request event the shape summary describes: the whole
+#: input, the part of it read from cache, and the output.
+REQUEST_SHAPE_FIELDS: tuple[str, ...] = ("input_len", "cache_len", "output_len")
 
 #: A GPU this hot is degraded.
 _HOT_C = 85
@@ -516,6 +523,65 @@ async def load_recent_requests(
         REQUESTS_PER_ENGINE,
     )
     return [dict(row) for row in rows]
+
+
+def _shape(row: Any, name: str) -> dict[str, float | int | None]:
+    """One token count's summary from a shape row: how many events gave it, and where they fall."""
+    p10, p50, p90 = (*(row[f"{name}_pcts"] or ()), None, None, None)[:3]
+
+    def tidy(value: Any) -> float | None:
+        return None if value is None else round(float(value), 1)
+
+    return {
+        "count": int(row[f"{name}_count"] or 0),
+        "mean": tidy(row[f"{name}_mean"]),
+        "p10": tidy(p10),
+        "p50": tidy(p50),
+        "p90": tidy(p90),
+    }
+
+
+async def load_request_shapes(
+    conn: Any, engines: Sequence[tuple[str, str]], since: int
+) -> list[dict[str, Any]]:
+    """Each engine's request shape since *since*: its input, cached and output tokens per request.
+
+    One row per engine that logged a request event in the window, in the order
+    of *engines*, with the mean, 10th, 50th and 90th percentile of each of
+    :data:`REQUEST_SHAPE_FIELDS`. An event that lacks a count (an engine whose
+    log has no cache figure, say) is left out of that count's summary, whose
+    ``count`` says how many events it rests on; ``requests`` counts them all.
+
+    *engines* are (row id, server id) pairs, read as
+    :func:`load_recent_requests` reads them. The events are the sample the
+    reporter sends, at most 20 a flush, not every request the engine served.
+    """
+    if not engines:
+        return []
+    summaries = ", ".join(
+        f"COUNT(r.{name}) AS {name}_count, AVG(r.{name})::float8 AS {name}_mean, "
+        f"percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[]) "
+        f"WITHIN GROUP (ORDER BY r.{name}) AS {name}_pcts"
+        for name in REQUEST_SHAPE_FIELDS
+    )
+    rows = await conn.fetch(
+        f"SELECT ids.row_id AS server_id, COUNT(*) AS requests, {summaries} "
+        "FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS ids(row_id, base_id, position) "
+        "JOIN openinfra_request_events r "
+        "ON (r.engine_id = ids.row_id OR r.engine_id = ids.base_id) AND r.ts >= $3 "
+        "GROUP BY ids.row_id, ids.position ORDER BY ids.position",
+        [row_id for row_id, _ in engines],
+        [base_id for _, base_id in engines],
+        since,
+    )
+    return [
+        {
+            "server_id": row["server_id"],
+            "requests": int(row["requests"]),
+            **{name: _shape(row, name) for name in REQUEST_SHAPE_FIELDS},
+        }
+        for row in rows
+    ]
 
 
 def _round_half_up(value: float) -> int:

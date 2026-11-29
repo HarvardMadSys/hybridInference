@@ -121,14 +121,30 @@ describe('OpenInfraPage', () => {
     expect(screen.getByRole('img', { name: /^DCGM NVLink/ })).toBeInTheDocument();
     fireEvent.click(
       screen.getByRole('button', {
-        name: 'More engine charts, every figure and recent requests',
+        name: 'More engine charts, every figure, request shape and recent requests',
       }),
     );
     expect(screen.getAllByRole('img', { name: /\)$/ }).length).toBeGreaterThanOrEqual(28);
-    // Its requests, and nobody else's.
-    const table = screen.getByRole('table');
+    // Its requests and their shape, and nobody else's.
+    const [shape, table] = screen.getAllByRole('table');
     expect(within(table).getAllByRole('row')).toHaveLength(2);
     expect(within(table).getByText('chat-model-instruct')).toBeInTheDocument();
+    // Two header rows, then the one engine: its sample, then mean, median,
+    // P10 and P90 of the input, cached and output tokens of a request.
+    const shapeRows = within(shape).getAllByRole('row');
+    expect(shapeRows).toHaveLength(3);
+    expect(within(shapeRows[2]).getByRole('rowheader')).toHaveTextContent('chat-model');
+    expect(
+      within(shapeRows[2])
+        .getAllByRole('cell')
+        .map((td) => td.textContent),
+    ).toEqual([
+      '1,840',
+      ...['9.1K', '7.3K', '640', '21.5K'],
+      ...['6K', '5.2K', '0', '15K'],
+      ...['310', '180', '24', '880'],
+    ]);
+    expect(screen.getByText('tokens per request · last 60 min')).toBeInTheDocument();
     expect(screen.getByText('healthy')).toBeInTheDocument();
   });
 
@@ -209,7 +225,7 @@ describe('OpenInfraPage', () => {
     ).toBeInTheDocument();
     fireEvent.click(
       screen.getByRole('button', {
-        name: 'More engine charts, every figure and recent requests',
+        name: 'More engine charts, every figure, request shape and recent requests',
       }),
     );
     expect(screen.getByText('node-b · idle')).toBeInTheDocument();
@@ -222,7 +238,9 @@ describe('OpenInfraPage', () => {
     );
     const card = await screen.findByRole('button', { name: 'embed-model' });
     expect(within(card).getByText('空闲')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '更多引擎图表、全部指标和最近请求' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: '更多引擎图表、全部指标、请求形态和最近请求' }),
+    );
     expect(screen.getByText('node-b · 空闲')).toBeInTheDocument();
   });
 
@@ -479,6 +497,47 @@ describe('OpenInfraPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Admin access required.');
     expect(screen.getByRole('dialog', { name: 'Export data' })).toBeInTheDocument();
     expect(api.exportOpenInfra).toHaveBeenCalledWith(30);
+  });
+});
+
+describe('OpenInfraPage, the request shape', () => {
+  const open = () =>
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure, request shape and recent requests',
+      }),
+    );
+
+  it('leaves a token count no request gave as unknown, not zero', async () => {
+    window.history.replaceState(null, '', '/openinfra#code-model');
+    render(<OpenInfraContent />);
+    await loaded();
+    open();
+    const [shape] = screen.getAllByRole('table');
+    const cells = within(within(shape).getAllByRole('row')[2])
+      .getAllByRole('cell')
+      .map((td) => td.textContent);
+    expect(cells.slice(1, 5)).toEqual(['20.4K', '18K', '3.1K', '46K']);
+    expect(cells.slice(5, 9)).toEqual(['—', '—', '—', '—']);
+    expect(cells.slice(9)).toEqual(['790', '520', '60', '2.1K']);
+  });
+
+  it('says so when the engine shown logged no request in the window', async () => {
+    window.history.replaceState(null, '', '/openinfra#embed-model');
+    render(<OpenInfraContent />);
+    await loaded();
+    open();
+    expect(screen.getByText('No request was logged in this window.')).toBeInTheDocument();
+  });
+
+  it('is left out for a gateway that sends none', async () => {
+    const { request_shape: _shape, ...older } = dashboard();
+    api.getOpenInfraDashboard.mockResolvedValue(ok(older));
+    render(<OpenInfraContent />);
+    await loaded();
+    open();
+    expect(screen.queryByText('Request shape distribution')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('table')).toHaveLength(1);
   });
 });
 

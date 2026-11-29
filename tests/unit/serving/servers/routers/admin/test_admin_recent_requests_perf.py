@@ -750,7 +750,22 @@ def _perf_group_row(
     tp_count: int = 8,
     tp_mean: float | None = 42.375,
     tp_percentiles: tuple[float, ...] | None = _THROUGHPUT_PERCENTILES,
+    shape: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    # The request shape's input / cached / output aggregates, a plausible route
+    # unless a test overrides them.
+    tokens = {
+        "in_count": 9,
+        "in_mean": 12480.0,
+        "in_percentiles": (850.0, 9200.0, 31000.0),
+        "ca_count": 7,
+        "ca_mean": 8000.0,
+        "ca_percentiles": (0.0, 6400.0, 15000.0),
+        "out_count": 9,
+        "out_mean": 412.333,
+        "out_percentiles": (40.0, 300.0, 900.0),
+        **(shape or {}),
+    }
     return {
         "served_model": served_model,
         "served_endpoint": served_endpoint,
@@ -761,6 +776,7 @@ def _perf_group_row(
         "tp_count": tp_count,
         "tp_mean": tp_mean,
         "tp_percentiles": tp_percentiles,
+        **tokens,
     }
 
 
@@ -799,17 +815,23 @@ async def test_perf_summary_groups_by_served_route(admin_client_capture):
 
 @pytest.mark.asyncio
 async def test_perf_summary_requests_p10_median_p90(admin_client_capture):
-    """Both metrics are summarized with mean + P10/median/P90 percentiles."""
+    """Every metric is summarized with mean + P10/median/P90 percentiles."""
     client, calls, _logger = admin_client_capture
     resp = await client.get("/admin/recent-requests/performance")
     assert resp.status_code == 200, resp.text
 
     query, _args = calls["fetch"][0]
-    assert query.count("percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])") == 2
+    # TTFT, throughput, and the input / cached / output tokens of the shape.
+    assert query.count("percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])") == 5
     assert "AVG(ttft_ms) AS tt_mean" in query
     assert "AVG(throughput_tps) AS tp_mean" in query
     assert "COUNT(ttft_ms) AS tt_count" in query
     assert "COUNT(throughput_tps) AS tp_count" in query
+    for column, prefix in (("input", "in"), ("cached", "ca"), ("output", "out")):
+        assert f"AVG({column}_tokens) AS {prefix}_mean" in query
+        assert f"COUNT({column}_tokens) AS {prefix}_count" in query
+    # Only rows that report usage are shape samples.
+    assert query.count("CASE WHEN l.prompt_tokens > 0") == 3
 
 
 @pytest.mark.asyncio
@@ -1030,6 +1052,8 @@ async def test_perf_summary_maps_rows_to_distributions(admin_client_capture):
                 tp_count=0,
                 tp_mean=None,
                 tp_percentiles=None,
+                # A provider that never reports caching.
+                shape={"ca_count": 0, "ca_mean": None, "ca_percentiles": None},
             ),
         ]
 
@@ -1062,16 +1086,27 @@ async def test_perf_summary_maps_rows_to_distributions(admin_client_capture):
         "p50": 40.1,
         "p90": 63.75,
     }
+    assert local["prompt_tokens"] == {
+        "count": 9,
+        "mean": 12480.0,
+        "p10": 850.0,
+        "p50": 9200.0,
+        "p90": 31000.0,
+    }
+    assert local["cache_read_tokens"]["p50"] == 6400.0
+    assert local["completion_tokens"] == {
+        "count": 9,
+        "mean": 412.33,
+        "p10": 40.0,
+        "p50": 300.0,
+        "p90": 900.0,
+    }
     # A route with no measurable samples reports count 0 and no numbers, so the
     # UI can render it as undefined instead of zero.
     remote = body["groups"][1]
-    assert remote["decode_throughput_tps"] == {
-        "count": 0,
-        "mean": None,
-        "p10": None,
-        "p50": None,
-        "p90": None,
-    }
+    empty = {"count": 0, "mean": None, "p10": None, "p50": None, "p90": None}
+    assert remote["decode_throughput_tps"] == empty
+    assert remote["cache_read_tokens"] == empty
 
 
 @pytest.mark.asyncio
