@@ -856,3 +856,68 @@ def test_a_stopped_on_demand_engine_is_posted_and_stored_idle(monkeypatch):
     write = SnapshotWrite(parse_snapshot(json.loads(json.dumps(sent[-1]))), 1_800_000_000_000)
     assert [row[8] for row in write.engines] == ["idle"]
     assert write.engine_samples == []
+
+
+VLLM_KV_OFFLOAD_METRICS = """\
+vllm:num_requests_running{{model_name="org/chat"}} 1
+vllm:kv_offload_config_info{{model_name="org/chat",cpu_kv_cache_size_bytes="{pool_bytes}",cpu_kv_cache_size_tokens="{pool_tokens}"}} 1.0
+vllm:kv_offload_cpu_cache_usage_perc{{model_name="org/chat"}} 0.0
+vllm:kv_offload_total_bytes_total{{model_name="org/chat",transfer_type="GPU_to_CPU"}} {stored}
+vllm:kv_offload_total_bytes_total{{model_name="org/chat",transfer_type="CPU_to_GPU"}} {loaded}
+"""
+
+
+def _offload(pool_tokens=1000, bytes_per_token=4, stored_tokens=300, loaded_tokens=50):
+    return reporter.parse_vllm_prom(
+        VLLM_KV_OFFLOAD_METRICS.format(
+            pool_tokens=pool_tokens,
+            pool_bytes=pool_tokens * bytes_per_token,
+            stored=stored_tokens * bytes_per_token,
+            loaded=loaded_tokens * bytes_per_token,
+        )
+    )
+
+
+def test_vllm_kv_offload_fills_the_hicache_fields_in_tokens():
+    """vLLM's CPU KV tier reads as sglang's HiCache: pool, fill and traffic, all in tokens."""
+    m = _offload()
+    assert m["hicache_host_total"] == 1000
+    assert m["backup_tokens_total"] == 300  # GPU_to_CPU bytes over the pool's bytes per token
+    assert m["loadback_tokens_total"] == 50  # CPU_to_GPU
+    assert "evict_tokens_total" not in m  # vLLM counts no evictions: blank, not zero
+
+
+def test_vllm_host_fill_is_what_was_stored_up_to_the_pool_size():
+    """The fill is derived from the stores, not from the gauge of transfers in flight."""
+    # kv_offload_cpu_cache_usage_perc is 0.0 in the fixture, as on an idle engine
+    # whose pool holds cached KV; the fill must not read 0 from it.
+    assert _offload(stored_tokens=300)["hicache_host_used"] == 300
+    assert _offload(stored_tokens=5000)["hicache_host_used"] == 1000
+
+
+def test_vllm_without_kv_offload_has_no_hicache_fields():
+    m = reporter.parse_vllm_prom(VLLM_METRICS.format(prompt=10, generated=5, requests=1))
+    assert (
+        not {
+            "hicache_host_total",
+            "hicache_host_used",
+            "backup_tokens_total",
+            "loadback_tokens_total",
+        }
+        & m.keys()
+    )
+
+
+def test_vllm_cache_sources_name_the_tier_a_cached_token_came_from():
+    """device and host come from prompt_tokens_cached_by_source_total when vLLM has it."""
+    tiers = """\
+vllm:prompt_tokens_by_source_total{model_name="m",source="local_cache_hit"} 70
+vllm:prompt_tokens_by_source_total{model_name="m",source="external_kv_transfer"} 0
+vllm:prompt_tokens_cached_by_source_total{model_name="m",source="device"} 70
+vllm:prompt_tokens_cached_by_source_total{model_name="m",source="host"} 30
+"""
+    m = reporter.parse_vllm_prom(tiers)
+    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 30)
+    older = "\n".join(line for line in tiers.splitlines() if "cached_by_source" not in line)
+    m = reporter.parse_vllm_prom(older)
+    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 0)
