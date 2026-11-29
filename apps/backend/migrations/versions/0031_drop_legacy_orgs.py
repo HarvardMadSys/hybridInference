@@ -57,7 +57,9 @@ whatever the order of the other transactions. No wait lasts more than 3 s (the
 run's ``lock_timeout``), but the last try may start a wait for ``api_keys``
 just before the 3 s of retries (:data:`LOCK_RETRY_SECONDS`) are up, so a run
 can last about 6 s before it gives up: ``python -m migrations upgrade`` then
-exits 75, nothing changed, and the run can be repeated. Requests wait for the
+exits 75, nothing changed, and the run can be repeated. ``NOWAIT`` does not
+cancel an autovacuum, so an autovacuum of ``users`` or ``projects`` that runs
+past 3 s makes every try fail. Requests wait for the
 revision only while it waits for ``api_keys``, at most 3 s at a time. Once it
 holds every lock, the statements below take milliseconds: one scan of
 ``projects`` checks ``NOT NULL``.
@@ -92,6 +94,9 @@ FLOOR = "0030_legacy_orgs_unused"
 #: The locks, in the order the module docstring gives. The wait for
 #: ``api_keys`` is bounded by the run's ``lock_timeout``; the retries by
 #: :data:`LOCK_RETRY_SECONDS`, after which the run fails as on a lock timeout.
+#: It must match ``DDL_LOCK_WAIT`` in ``migrations/env.py``, the run's
+#: ``lock_timeout``: a revision cannot import it, as loading ``env.py`` runs
+#: the migrations.
 LOCK_RETRY_SECONDS = 3
 LOCK_TABLES = f"""
 DO $$

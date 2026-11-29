@@ -122,8 +122,9 @@ on a duplicate name.
 
 ### Release 2 (second pull request, after a release with the first)
 
-Revision `0032_drop_legacy_orgs`, a contract that raises the floor to
-`0030_legacy_orgs_unused`. After locking the tables in a fixed order, it:
+Revision `0031_drop_legacy_orgs`, a contract that raises the floor to
+`0030_legacy_orgs_unused`. After taking its locks (see "Release 2 as
+implemented" below), it:
 
 1. refuses to run while a project has no owning account, naming the project ids,
    with the SQL that assigns or deletes it;

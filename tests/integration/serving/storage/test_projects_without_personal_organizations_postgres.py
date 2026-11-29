@@ -2,9 +2,10 @@
 
 Since ``0030_legacy_orgs_unused`` nothing writes ``organizations``,
 ``org_members``, ``projects.org_id`` or ``api_keys.org_id``, and
-``0031_drop_legacy_orgs`` drops them, possibly while the service runs. The
-service must run on both schemas, and through the change: here the real
-revisions migrate a database of the test's own, to ``UNUSED`` or to the head.
+``0031_drop_legacy_orgs`` drops them. The store under test is this release's.
+It writes none of them on a database at ``UNUSED``, and it runs on the head the
+real revisions migrate to, also with the plans it prepared before that
+migration.
 
 Accounts and keys are synthetic.
 """
@@ -37,10 +38,10 @@ ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
 async def database(request):
     """A store on a scratch database at ``request.param``, ``UNUSED`` or ``"head"``.
 
-    The head, where ``0031_drop_legacy_orgs`` dropped the organizations, is
-    reached while the store is serving, as when the next release migrates: its
-    one pooled connection has run every project query at ``UNUSED``, so it holds
-    their prepared statements.
+    For the head, where ``0031_drop_legacy_orgs`` dropped the organizations, the
+    store's one pooled connection first runs every project query at ``UNUSED``,
+    so it holds their prepared statements when the real revisions migrate the
+    database on.
     """
     async with mig.scratch_database() as name:
         await mig.upgrade(name, UNUSED)
