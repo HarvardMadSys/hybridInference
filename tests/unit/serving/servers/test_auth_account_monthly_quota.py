@@ -13,7 +13,7 @@ import pytest
 
 from serving import quota
 from serving.servers.auth import StoredKeyQuotaExceeded, authenticate_stored_key, hash_api_key
-from tests.unit.serving.servers.test_auth_key_limits import KEY, _refusal, _row, _store, _verify
+from tests.fixtures.key_auth import KEY, _refusal, _row, _store, _verify
 
 
 @pytest.fixture(autouse=True)
