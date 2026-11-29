@@ -900,10 +900,6 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.get_key_detail(user_id)
 
-    async def get_key_by_account_or_user(self, account_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_key_by_account_or_user(account_id)
-
     async def get_active_key_by_account(self, account_id: str) -> Row | None:
         """Delegate to wrapped store."""
         return await self._store.get_active_key_by_account(account_id)

@@ -3221,23 +3221,6 @@ class PostgresOperationalStore(
                     user_id,
                 )
 
-    async def get_key_by_account_or_user(self, account_id: str) -> Row | None:
-        """Fetch the newest active key by account_id OR user_id.
-
-        Unlike :meth:`get_active_key_by_account`, this matches by ``user_id``
-        too, so it also finds legacy keys whose ``account_id`` is NULL.
-        """
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, key_prefix, created_at, last_used_at, status, "
-                "quota_daily_cost_usd, quota_daily_cost_amount, accounting_currency "
-                "FROM api_keys "
-                "WHERE (account_id = $1 OR user_id = $1) AND status = 'active' "
-                "ORDER BY created_at DESC, id DESC LIMIT 1",
-                account_id,
-            )
-        return dict(row) if row else None
-
     async def get_active_key_by_account(self, account_id: str) -> Row | None:
         """Fetch the newest active key of a self-registered user by account_id.
 
