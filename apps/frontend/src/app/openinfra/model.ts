@@ -84,6 +84,11 @@ export function grainAccess(hours: number, grain: number): 'open' | 'password' |
   return points > FREE_POINTS ? 'password' : 'open';
 }
 
+/** Whether `days` of history may be exported a point per `grain` seconds (null: the window's own). */
+export function exportAllows(days: number, grain: number | null): boolean {
+  return grain === null || (days * 86_400) / grain <= MAX_POINTS;
+}
+
 /** The `?grain=` the address asks for, in seconds; null for the range's own spacing. */
 export function grainFromSearch(search: string): number | null {
   const n = Number(new URLSearchParams(search).get('grain') ?? '');

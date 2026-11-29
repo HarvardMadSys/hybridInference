@@ -1,8 +1,12 @@
 """``GET /admin/openinfra/export``: an administrator's download of the OpenInfra data.
 
 The identities of every host, GPU and engine, the served totals, and the
-history of the last ``days`` (1 to 30; hourly points from a week on), as one
-JSON attachment. It answers whether or not the distribution publishes the
+history of the last ``days`` (1 to 30), as one JSON attachment. ``grain`` is
+the spacing of the history's points in seconds, as the page's history takes
+it; without it (or with ``auto``) they are the window's own, an hour apart.
+More than :data:`~serving.servers.routers.openinfra.MAX_HISTORY_POINTS` points
+a series are refused (400); no password is asked, the caller is an
+administrator. It answers whether or not the distribution publishes the
 ``/openinfra`` page, so an administrator can look at what is collected first.
 """
 
@@ -14,7 +18,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
 from serving.openinfra import config, dashboard
+from serving.openinfra.store import history_points
 from serving.servers.deps import get_db_logger, verify_admin_access
+from serving.servers.routers.openinfra import MAX_HISTORY_POINTS, history_grain_ms
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -25,10 +31,21 @@ router = APIRouter(prefix="/admin/openinfra", tags=["Admin"])
 @router.get("/export")
 async def export_openinfra(
     days: float = Query(30, ge=1, le=dashboard.MAX_EXPORT_DAYS),
+    grain: str | None = Query(None),
     _admin: str = Depends(verify_admin_access),
     db=Depends(get_db_logger),
 ) -> Response:
-    """The OpenInfra data of the last *days*, as a JSON attachment."""
+    """The OpenInfra data of the last *days*, one history point per *grain* seconds."""
+    grain_ms = history_grain_ms(grain)
+    whole_days = dashboard.export_days(days)
+    if grain_ms is not None and history_points(whole_days * 24, grain_ms) > MAX_HISTORY_POINTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"At most {MAX_HISTORY_POINTS} points a series are exported; "
+                "ask for fewer days or a coarser grain."
+            ),
+        )
     if not db or not db.pool:
         raise HTTPException(status_code=503, detail="OpenInfra is temporarily unavailable.")
     try:
@@ -37,7 +54,11 @@ async def export_openinfra(
             conn.transaction(isolation="repeatable_read", readonly=True),
         ):
             document = await dashboard.build_export(
-                conn, days, retired=config.retired_engines(), order=config.engine_order()
+                conn,
+                whole_days,
+                grain=grain_ms,
+                retired=config.retired_engines(),
+                order=config.engine_order(),
             )
     except Exception:
         logger.warning("openinfra export failed", exc_info=True)
@@ -45,7 +66,8 @@ async def export_openinfra(
             status_code=503, detail="OpenInfra is temporarily unavailable."
         ) from None
     stamp = dt.datetime.fromtimestamp(document["exported_at"] / 1000, tz=dt.UTC).date()
-    filename = f"openinfra-export-{document['days']}d-{stamp.isoformat()}.json"
+    spacing = "" if grain_ms is None else f"-{grain_ms // 1000}s"
+    filename = f"openinfra-export-{document['days']}d{spacing}-{stamp.isoformat()}.json"
     return Response(
         content=JSONResponse(document).body,
         media_type="application/json",

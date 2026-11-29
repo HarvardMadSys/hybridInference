@@ -352,18 +352,24 @@ export async function getOpenInfraHistory(
 }
 
 /** How many days of history an administrator may export. */
-export const EXPORT_DAYS = [7, 14, 30] as const;
+export const EXPORT_DAYS = [1, 7, 14, 30] as const;
 export type ExportDays = (typeof EXPORT_DAYS)[number];
 
 /**
- * Download the last `days` days of hourly rollups, the snapshot and the served
- * totals as one JSON file. Administrators only: the request goes as this tab's
- * session, and a refusal is thrown as the gateway's error.
+ * Download the last `days` days of history, the identities and the served
+ * totals as one JSON file: one point per `grain` seconds or, without one, at
+ * the window's own spacing (an hour). Administrators only: the request goes
+ * as this tab's session, and a refusal is thrown as the gateway's error.
  *
  * Returns the file name and contents; the caller hands them to the browser.
  */
-export async function exportOpenInfra(days: ExportDays): Promise<{ filename: string; blob: Blob }> {
-  const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/export?days=${days}`, {
+export async function exportOpenInfra(
+  days: ExportDays,
+  grain: number | null = null,
+): Promise<{ filename: string; blob: Blob }> {
+  const query = new URLSearchParams({ days: String(days) });
+  if (grain !== null) query.set('grain', String(grain));
+  const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/export?${query.toString()}`, {
     cache: 'no-store',
   });
   if (!resp.ok) await jsonOrThrow(resp);
@@ -371,5 +377,6 @@ export async function exportOpenInfra(days: ExportDays): Promise<{ filename: str
   // Hidden from a script when the gateway is on another origin; then the
   // default name stands.
   const match = /filename="([^"]+)"/.exec(resp.headers.get('Content-Disposition') ?? '');
-  return { filename: match ? match[1] : `openinfra-export-${days}d.json`, blob };
+  const spacing = grain === null ? '' : `-${grain}s`;
+  return { filename: match ? match[1] : `openinfra-export-${days}d${spacing}.json`, blob };
 }

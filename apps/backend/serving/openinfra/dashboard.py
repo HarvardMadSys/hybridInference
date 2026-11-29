@@ -337,22 +337,35 @@ async def build_history(
     return {"generated_at": now, **history}
 
 
+def export_days(days: float) -> int:
+    """The whole days an export of *days* covers: rounded, within 1 to :data:`MAX_EXPORT_DAYS`."""
+    if not math.isfinite(days):
+        return MAX_EXPORT_DAYS
+    return min(MAX_EXPORT_DAYS, max(1, math.floor(days + 0.5)))
+
+
 async def build_export(
     conn: Any,
     days: float,
     *,
+    grain: int | None = None,
     retired: Sequence[str] = (),
     order: Sequence[str] = (),
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Identities, served totals and the history of the last *days* (1 to 30)."""
+    """Identities, served totals and the history of the last *days* (1 to 30).
+
+    The history has one point per *grain* milliseconds when given (one of
+    :data:`~serving.openinfra.store.HISTORY_GRAIN_CHOICES`), else the window's
+    own spacing, as :func:`build_history` has it.
+    """
     now = now_ms() if now is None else now
-    whole_days = min(MAX_EXPORT_DAYS, max(1, math.floor(days + 0.5) if math.isfinite(days) else 30))
+    whole_days = export_days(days)
     hours = whole_days * 24
     nodes, gpus, engines = await store.load_snapshot(conn, retired=retired, now=now)
     served = await store.load_served(conn, retired=retired, now=now)
     engines = order_engines(engines, order, served_tokens(served))
-    history = await store.load_history(conn, hours, retired=retired, now=now)
+    history = await store.load_history(conn, hours, grain=grain, retired=retired, now=now)
     return {
         "exported_at": now,
         "days": whole_days,

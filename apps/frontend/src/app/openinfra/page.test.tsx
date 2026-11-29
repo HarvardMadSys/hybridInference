@@ -481,8 +481,30 @@ describe('OpenInfraPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Download JSON' }));
 
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(api.exportOpenInfra).toHaveBeenCalledWith(7);
+    expect(api.exportOpenInfra).toHaveBeenCalledWith(7, null);
     expect(saved).toEqual([{ name: 'openinfra-export-7d.json', mime: 'application/json' }]);
+  });
+
+  it('exports at the granularity the charts are drawn at', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=60');
+    auth.state = { isAuthenticated: true, user: { is_admin: true } };
+    api.exportOpenInfra.mockResolvedValue({ filename: 'x.json', blob: new Blob(['{}']) });
+    render(<OpenInfraContent />);
+    await loaded();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    const dialog = screen.getByRole('dialog', { name: 'Export data' });
+    expect(within(dialog).getByLabelText('Granularity')).toHaveValue('60');
+    expect(within(dialog).getByLabelText('Days')).toHaveValue('30');
+
+    // Ten-second points fit 7 days, not 30: the days shorten and the longer ones are disabled.
+    fireEvent.change(within(dialog).getByLabelText('Granularity'), { target: { value: '10' } });
+    expect(within(dialog).getByLabelText('Days')).toHaveValue('7');
+    expect(within(dialog).getByRole('option', { name: '30' })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Download JSON' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(api.exportOpenInfra).toHaveBeenCalledWith(7, 10);
   });
 
   it('shows a refused export in the dialog', async () => {
@@ -496,7 +518,7 @@ describe('OpenInfraPage', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Admin access required.');
     expect(screen.getByRole('dialog', { name: 'Export data' })).toBeInTheDocument();
-    expect(api.exportOpenInfra).toHaveBeenCalledWith(30);
+    expect(api.exportOpenInfra).toHaveBeenCalledWith(30, null);
   });
 });
 
