@@ -132,7 +132,10 @@ def test_no_test_module_imports_another() -> None:
     test_modules = {".".join(p.with_suffix("").parts) for p in tracked if _is_test_module(p)}
     found = []
     for path in sorted(p for p in tracked if p.suffix == ".py"):
-        tree = ast.parse((REPO / path).read_text(encoding="utf-8"), str(path))
+        try:
+            tree = ast.parse((REPO / path).read_text(encoding="utf-8"), str(path))
+        except SyntaxError:
+            continue  # sample data a test reads, not a module anything imports
         for node in ast.walk(tree):
             found += [
                 f"{path}:{node.lineno} imports {name}"

@@ -83,6 +83,11 @@ requests and replies. None of these modules opens a connection or touches
 storage; a structured-output retry or a stream source is passed in by its
 caller.
 
+The name is open for review: `routing/protocols.py` holds `typing.Protocol`
+interfaces (`RouterProtocol`). Phase 2 confirms `protocols`, or renames the
+package and points the phase 1 aliases at the new path, before more modules
+join it.
+
 | Module | Lines | What it does | Imported by | Named by | Active work, C | Phase |
 |---|---|---|---|---|---|---|
 | `openai_chat_serializer` | 163 | Chat serializer modes: strict OpenAI or reasoning passthrough | servers 2; tests 1 | — | none, 0 | 1 |
@@ -218,6 +223,9 @@ went.
 What does differ:
 
 - `__name__`, `__module__` and `inspect.getmodule` give the new path.
+- A type checker or an IDE sees an alias as an empty module: the alias is made
+  at run time. Nothing in this repository or the overlay type-checks; outside
+  code that does should import the new path.
 - Logger names follow `__name__`, so a moved module logs under its new name.
   The alert engine matches one logger by name
   (`serving.servers.middleware.request_log`); the example's full smoke matches
