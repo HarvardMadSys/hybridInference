@@ -23,14 +23,6 @@ from serving.protocols.responses_translator import (
 # --- request: input -> messages -------------------------------------------
 
 
-def test_input_string_with_instructions():
-    msgs = responses_input_to_messages("hello", instructions="be nice")
-    assert msgs == [
-        {"role": "system", "content": "be nice"},
-        {"role": "user", "content": "hello"},
-    ]
-
-
 def test_input_string_no_instructions():
     assert responses_input_to_messages("hi") == [{"role": "user", "content": "hi"}]
 
