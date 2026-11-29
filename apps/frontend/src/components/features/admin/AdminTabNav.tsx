@@ -7,9 +7,11 @@ import { useRevealCurrent } from '@/components/ui/useRevealCurrent';
 
 const TABS = [
   { slug: 'users', label: 'Users' },
+  { slug: 'organizations', label: 'Organizations' },
   { slug: 'requests', label: 'Recent Requests' },
   { slug: 'providers', label: 'Providers' },
   { slug: 'routing', label: 'Routing' },
+  { slug: 'mcp', label: 'MCP Servers' },
   { slug: 'batches', label: 'Batches' },
   { slug: 'log', label: 'Log' },
   { slug: 'announcements', label: 'Announcements' },

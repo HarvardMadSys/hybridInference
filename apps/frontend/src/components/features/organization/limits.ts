@@ -1,8 +1,11 @@
 import { parseBudget } from '@/components/features/dashboard/keyLimits';
 import type { Currency } from '@/lib/utils/money';
 
-/** The highest monthly limit the gateway takes in USD. */
+/** The highest monthly limit of a member that the gateway takes in USD. */
 const LIMIT_MAX_USD = 999_999.9999;
+
+/** The highest monthly limit of an organization that the gateway takes in USD. */
+export const ORGANIZATION_LIMIT_MAX_USD = 9_999_999_999.9999;
 
 /**
  * A typed limit: `null` for an empty field, which is no limit; an amount from
@@ -28,12 +31,15 @@ export type LimitRead =
  * no change either.
  *
  * `ceiling` is the limit of the organization, which a new amount cannot pass.
+ * `maxUsd` is the highest amount the gateway takes in USD: by default that of
+ * a member, `ORGANIZATION_LIMIT_MAX_USD` for the limit of an organization.
  */
 export function readLimit(
   value: string,
   stored: number | null,
   currency: Currency,
   ceiling: number | null,
+  maxUsd: number = LIMIT_MAX_USD,
 ): LimitRead {
   const untouched = value.trim() === (stored === null ? '' : String(stored));
   const amount = untouched ? stored : parseLimit(value);
@@ -41,7 +47,6 @@ export function readLimit(
   if (amount === stored) return { amount, changed: false };
   if (amount !== null && ceiling !== null && amount > ceiling) return { problem: 'above' };
   // On another ledger the gateway bounds the USD equivalent of the amount.
-  if (amount !== null && currency === 'USD' && amount > LIMIT_MAX_USD)
-    return { problem: 'invalid' };
+  if (amount !== null && currency === 'USD' && amount > maxUsd) return { problem: 'invalid' };
   return { amount, changed: true };
 }

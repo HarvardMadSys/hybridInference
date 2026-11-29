@@ -15,7 +15,7 @@ function old(
 
 const OK = { total: 10, completed: 10, failed: 0 };
 
-// The same cases as the server's rule (tests/integration/storage/test_batch_console_categories.py).
+// The same cases as the server's rule (tests/integration/serving/storage/test_batch_console_categories.py).
 const CASES: [string, ConsoleBatch, string][] = [
   ['validating', old('validating', { total: 0, completed: 0, failed: 0 }), 'processing'],
   ['running', old('in_progress', OK), 'processing'],
@@ -61,6 +61,12 @@ describe('pauseText', () => {
     expect(pauseText(paused('account_budget'), english)).toMatch(
       /^Paused: the account this batch runs under has spent its quota\./,
     );
+  });
+
+  it('says that the organization of the owner is suspended, and when it is checked again', () => {
+    const text = pauseText(paused('organization_suspended'), english);
+    expect(text).toMatch(/^Paused: your organization is suspended\. It is checked again after /);
+    expect(text).toMatch(/it continues when a platform administrator restores the organization\.$/);
   });
 
   it('is nothing for a batch that is not paused', () => {

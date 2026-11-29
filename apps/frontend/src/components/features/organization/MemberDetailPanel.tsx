@@ -32,6 +32,7 @@ import { AXIS_AMOUNT, RequestsTable, SeriesFigure, SpendByModel, seriesCurrency 
 import type { MemberDialog } from './MemberDialogs';
 import { LimitBar, RetryButton, StatCard, useFailedRead } from './parts';
 import { compactNumber, errorText, memberStatus, periodLabel, relativeTime } from './text';
+import { useOrganizationScope } from '@/lib/hooks/organizationScope';
 
 /** What an organization administrator may do to a member, from the member's row. */
 export function memberActions(member: OrganizationMember): {
@@ -273,6 +274,9 @@ export function MemberDetailPanel({
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
+  // The platform administrator reads these notes about itself: they get
+  // sentences of their own, in English as the rest of the Admin console.
+  const platform = useOrganizationScope().reader === 'platform';
   const query = useOrganizationMember(member.user_id, period);
   const { data, isLoading, refetch } = query;
   const read = useFailedRead(query);
@@ -331,24 +335,30 @@ export function MemberDetailPanel({
 
       {current.role === 'admin' ? (
         <p className="text-[12px] text-gray-500">
-          {t(
-            'organization.member.admin_note',
-            'The platform administrator sets the limit and the models of an organization administrator, revokes its API keys and removes it.',
-          )}
+          {platform
+            ? 'An organization administrator has no member actions here. Take back its role on the Settings page first, or change the account in Admin → Users.'
+            : t(
+                'organization.member.admin_note',
+                'The platform administrator sets the limit and the models of an organization administrator, revokes its API keys and removes it.',
+              )}
         </p>
       ) : current.protected ? (
         <p className="text-[12px] text-gray-500">
-          {t(
-            'organization.member.protected_note',
-            'The platform administrator sets the limit and the models of this account, revokes its API keys and removes it.',
-          )}
+          {platform
+            ? 'This account has the admin role, so it has no member actions here. Change the account in Admin → Users.'
+            : t(
+                'organization.member.protected_note',
+                'The platform administrator sets the limit and the models of this account, revokes its API keys and removes it.',
+              )}
         </p>
       ) : current.status === 'suspended' && !current.removed ? (
         <p className="text-[12px] text-gray-500">
-          {t(
-            'organization.member.suspended_note',
-            'The platform administrator suspended this account, and only the platform administrator can make it active again.',
-          )}
+          {platform
+            ? 'This account is suspended in Admin → Users. Make it active again there.'
+            : t(
+                'organization.member.suspended_note',
+                'The platform administrator suspended this account, and only the platform administrator can make it active again.',
+              )}
         </p>
       ) : null}
 

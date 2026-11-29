@@ -3,7 +3,7 @@
 Before it existed the same rules were written out six times across the two
 inference handlers, the three model listings and the agent catalog. The copies
 already disagreed on one point, which id to check, and the handler-level tests
-in ``tests/servers/test_model_access_aliases.py`` hold the surfaces to it. These
+in ``tests/unit/serving/servers/test_model_access_aliases.py`` hold the surfaces to it. These
 tests pin the check itself: its reasons, their order, and the id each reads.
 """
 

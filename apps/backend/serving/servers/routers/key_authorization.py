@@ -27,8 +27,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
+from serving import organizations
 from serving.audit import AuditActor, AuditTarget
-from serving.exceptions import APIKeyLimitReachedError, ProjectNotFoundError
+from serving.exceptions import (
+    APIKeyLimitReachedError,
+    KeyOwnerSuspendedError,
+    ProjectNotFoundError,
+)
 from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
@@ -278,7 +283,7 @@ async def exchange_key_authorization_code(
             ``invalid_grant`` for a code that is unknown, expired, used or
             issued for a callback no longer allowed, or a verifier that does not
             match; 403 ``access_denied`` for an account that may no longer
-            create keys; 404 ``not_configured``; 409 ``key_limit_reached``;
+            create keys, or whose organization is suspended; 404 ``not_configured``; 409 ``key_limit_reached``;
             429 ``rate_limited``.
     """
     # Checked before the code is touched, as the identity exchange does: a
@@ -317,9 +322,16 @@ async def exchange_key_authorization_code(
         raise _exchange_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
 
     # Read again now: a suspension since the approval takes effect before a
-    # key exists, not after.
+    # key exists, not after. So does a suspension of the account's
+    # organization, which would refuse every request the key made. Read
+    # without the cache, as a sign-in reads it: a process that did not make
+    # the suspension would otherwise hold the old answer for up to a minute.
     user = await store.get_user_by_id(claim["user_id"])
-    if user is None or account_refusal(user) is not None:
+    if (
+        user is None
+        or account_refusal(user) is not None
+        or not await organizations.account_available(store, user, fresh=True)
+    ):
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE)
 
     name = callback.host[:API_KEY_NAME_MAX_LENGTH]
@@ -339,6 +351,10 @@ async def exchange_key_authorization_code(
     except ProjectNotFoundError as exc:
         # The account's Default project is provisioned on demand, so this is
         # an account that went away mid-exchange.
+        raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
+    except KeyOwnerSuspendedError as exc:
+        # Suspended after the read above: a delete of its organization held
+        # the key lock.
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
 
     logger.info(

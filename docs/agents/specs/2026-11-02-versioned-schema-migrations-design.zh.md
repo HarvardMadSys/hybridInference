@@ -74,7 +74,7 @@ apps/backend/migrations/
 1. 先发一版不再使用这个对象的代码，并带一个标记 revision（可以不含任何操作），好让“不再使用”的那一版有可指认的版本号。
 2. 下一版写收缩 revision，声明兼容下限就是那个标记 revision。
 
-每个 revision 必须声明 `compatibility = "expand"` 或 `"contract"`。`tests/unit/test_migration_hygiene.py` 要求：`contract` 声明兼容下限，`expand` 不声明；标成 `expand` 却含明显收缩操作的会被拒绝；只有一个 head；编号连续不重复；revision 不引用 `serving.*`；基线内容被锁定。已在共享库上执行过的 revision 不能修改，只能再写新 revision 往前修。
+每个 revision 必须声明 `compatibility = "expand"` 或 `"contract"`。`tests/unit/migrations/test_migration_hygiene.py` 要求：`contract` 声明兼容下限，`expand` 不声明；标成 `expand` 却含明显收缩操作的会被拒绝；只有一个 head；编号连续不重复；revision 不引用 `serving.*`；基线内容被锁定。已在共享库上执行过的 revision 不能修改，只能再写新 revision 往前修。
 
 ### 5.2 大表索引
 

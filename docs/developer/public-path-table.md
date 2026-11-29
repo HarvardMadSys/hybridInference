@@ -68,7 +68,7 @@ when one changes without the others:
   the one manifest path the middleware still sees.
 - `apps/frontend/src/lib/server/gatewayRoutes.test.ts` checks the gateway route
   files against the manifest.
-- `tests/unit/middleware/test_trailing_slash.py` checks that the gateway's own
+- `tests/unit/serving/servers/middleware/test_trailing_slash.py` checks that the gateway's own
   trailing-slash redirect covers the `entry_split` prefixes.
 
 The rewrites, the redirect rule and the matcher work per first segment

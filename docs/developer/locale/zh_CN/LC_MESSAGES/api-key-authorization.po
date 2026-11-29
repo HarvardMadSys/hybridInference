@@ -391,9 +391,9 @@ msgstr ""
 
 #: ../developer/api-key-authorization.md
 msgid ""
-"The account may no longer create keys, for example because it was "
-"suspended"
-msgstr "该账号已不能再创建 key，例如已被停用"
+"The account may no longer create keys, for example because it or its "
+"[organization](organizations.md) was suspended"
+msgstr "该账号已不能再创建 key，例如它或它所在的[机构](organizations.md)已被停用"
 
 #: ../developer/api-key-authorization.md
 msgid "404"
@@ -492,4 +492,3 @@ msgstr ""
 #~ msgstr ""
 #~ "被保留的模型认的是 key，不是发出请求的程序。应用如果把 key 交给用户，或者在 key"
 #~ " 旁边运行用户的代码，用户就能拿这个 key 从别处调用该模型。"
-

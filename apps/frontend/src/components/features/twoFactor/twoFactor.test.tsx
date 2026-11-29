@@ -47,7 +47,7 @@ vi.mock('@/components/providers/useT', () => ({
 
 import { ReauthPassword } from '@/components/features/admin/confirm/ReauthPassword';
 import { TwoFactorProvider } from '@/components/providers/TwoFactorProvider';
-import { AdminTwoFactorGate } from './AdminTwoFactorGate';
+import { AdminTwoFactorGate, useAdminTwoFactorPassed } from './AdminTwoFactorGate';
 import { TwoFactorSettings, useShowTwoFactorSettings } from './TwoFactorSettings';
 
 const OFF: TwoFactorStatus = {
@@ -201,6 +201,41 @@ describe('administration behind the second factor', () => {
 
     expect(await screen.findByText('the admin pages')).toBeInTheDocument();
     expect(api.verify).toHaveBeenCalledExactlyOnceWith('123456');
+  });
+
+  it('tells a part drawn above it that administration is open only once it is', async () => {
+    function Header() {
+      return <p>{useAdminTwoFactorPassed() ? 'header may read' : 'header waits'}</p>;
+    }
+    let answer: (status: TwoFactorStatus) => void = () => {};
+    api.status.mockReturnValue(new Promise<TwoFactorStatus>((resolve) => (answer = resolve)));
+    mount(<Header />);
+
+    // While the status is read, nothing is known yet: the header waits.
+    await waitFor(() => expect(api.status).toHaveBeenCalled());
+    expect(screen.getByText('header waits')).toBeInTheDocument();
+    answer(OFF);
+    expect(await screen.findByText('header may read')).toBeInTheDocument();
+  });
+
+  it('keeps a part drawn above it waiting while the session owes a code', async () => {
+    function Header() {
+      return <p>{useAdminTwoFactorPassed() ? 'header may read' : 'header waits'}</p>;
+    }
+    api.status.mockResolvedValue({ ...ON, required: true, session_verified: false });
+    mount(
+      <>
+        <Header />
+        <AdminTwoFactorGate>
+          <p>the admin pages</p>
+        </AdminTwoFactorGate>
+      </>,
+    );
+
+    // The gate asks for the code once the status arrived: only then is the header's answer final.
+    await screen.findByLabelText(/Authentication code/);
+    expect(screen.getByText('header waits')).toBeInTheDocument();
+    expect(screen.queryByText('header may read')).not.toBeInTheDocument();
   });
 
   it('opens when the gateway has no such route, leaving the decision to it', async () => {

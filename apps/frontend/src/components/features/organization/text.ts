@@ -221,15 +221,25 @@ export function auditEvent(action: string, t: Translate): string {
       return t('organization.audit.event.attach', 'SSO connection attached');
     case 'organization.connection.detach':
       return t('organization.audit.event.detach', 'SSO connection detached');
+    case 'organization.suspend':
+      return t('organization.audit.event.suspend', 'Organization suspended');
+    case 'organization.restore':
+      return t('organization.audit.event.restore', 'Organization restored');
     default:
       return action;
   }
 }
 
-/** Who did it: a member by its email, the platform administrator, or the system. */
+/**
+ * Who did it: a member by its email, the platform administrator, or the
+ * system. The gateway names the account of a platform administrator only to
+ * the platform administrator; an organization reads the role alone.
+ */
 export function auditActor(entry: AuditEntry, t: Translate): string {
   if (entry.actor === 'platform_administrator') {
-    return t('organization.audit.actor.platform', 'Platform administrator');
+    const role = t('organization.audit.actor.platform', 'Platform administrator');
+    const account = entry.actor_email || entry.actor_user_id;
+    return account ? `${role} (${account})` : role;
   }
   if (entry.actor === 'member') {
     return (

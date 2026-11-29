@@ -32,6 +32,15 @@ def arguments(tmp_path, **overrides):
 
 OLD = {"backend": "sha256:" + "c" * 64, "frontend": "sha256:" + "d" * 64}
 
+#: The real check, kept before the fixture below replaces it.
+_refuse_unstartable = ops._refuse_unstartable
+
+
+@pytest.fixture(autouse=True)
+def images_that_start(monkeypatch):
+    """Every backend image here would start on the database, unless a test says otherwise."""
+    monkeypatch.setattr(ops, "_refuse_unstartable", lambda compose, target, reader: None)
+
 
 def _switches(calls):
     return [(i, kw) for i, (argv, kw) in enumerate(calls) if "--no-build" in argv]
@@ -159,6 +168,279 @@ def test_rollback_without_a_recorded_release_says_so(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="No release to return to is recorded"):
         ops.rollback(arguments(tmp_path))
     run.assert_not_called()
+
+
+#: The images running when a rollback starts: the release that ran the migrations.
+CURRENT = {"backend": "sha256:" + "e" * 64, "frontend": "sha256:" + "f" * 64}
+FLOOR = "0018_projects_owned_by_accounts"
+LABEL_FORMAT = '{{ index .Config.Labels "org.hybridinference.schema.migrations" }}'
+
+
+#: What ``python -m migrations status`` prints in an image the database no longer supports.
+TOO_NEW = (
+    "newer, no longer compatible: The database is at revision 0030_legacy_orgs_unused, "
+    "newer than this code's 0017_revoke_scoped_keys, and no longer supports code older "
+    f"than {FLOOR}: run a newer image."
+)
+
+
+class FakeStack:
+    """``command`` for deploy and rollback: answers the image label and the migration status.
+
+    The image to start, ``OLD["backend"]``, carries the label when *labelled*;
+    *present* False means Docker does not have it. ``python -m migrations
+    status`` in it exits *own_status*. In any other image, the one that reads
+    the floor, it reports *floor* (None: unset) and exits *status*; *readable*
+    False prints no floor at all, as when the database cannot be reached.
+    """
+
+    def __init__(
+        self, *, labelled, floor=FLOOR, status=0, readable=True, own_status=0, present=True
+    ):
+        self.labelled, self.floor, self.status, self.readable = labelled, floor, status, readable
+        self.own_status, self.present = own_status, present
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        if argv[:3] == ["docker", "image", "inspect"]:
+            if not self.present:
+                raise subprocess.CalledProcessError(1, argv)
+            return argparse.Namespace(stdout="alembic\n" if self.labelled else "\n")
+        if argv[-4:] == ["python", "-m", "migrations", "status"]:
+            own = kwargs["env"]["BACKEND_IMAGE"] == OLD["backend"]
+            status = self.own_status if own else self.status
+            output = "Traceback (most recent call last):\n"
+            if own:
+                output = f"compatibility floor: {FLOOR}\n{TOO_NEW if status else 'current'}\n"
+            elif self.readable:
+                output = (
+                    "database revision: 0030_legacy_orgs_unused\n"
+                    f"compatibility floor: {self.floor or '(none)'}\n"
+                    "this code's head: 0030_legacy_orgs_unused\n"
+                    "current: The database is at this code's revision 0030_legacy_orgs_unused.\n"
+                )
+            if status:
+                raise subprocess.CalledProcessError(status, argv, output=output)
+            return argparse.Namespace(stdout=output)
+        return argparse.Namespace(stdout="")
+
+    def status_runs(self, image=None):
+        """The ``migrations status`` runs, in *image* when given."""
+        return [
+            (argv, kw)
+            for argv, kw in self.calls
+            if argv[-1:] == ["status"] and image in (None, kw["env"]["BACKEND_IMAGE"])
+        ]
+
+    def floor_reads(self):
+        """The status runs that read the floor: in an image other than the one to start."""
+        return [
+            (a, kw) for a, kw in self.status_runs() if kw["env"]["BACKEND_IMAGE"] != OLD["backend"]
+        ]
+
+
+def _rollback_stack(tmp_path, monkeypatch, stack, running=CURRENT):
+    args = arguments(tmp_path)
+    ops._write_json(args.state / "previous.json", OLD)
+    monkeypatch.setattr(ops, "_refuse_unstartable", _refuse_unstartable)
+    monkeypatch.setattr(ops, "_running_images", lambda _: dict(running))
+    monkeypatch.setattr(ops, "command", stack)
+    monkeypatch.setattr(ops, "_wait", Mock())
+    return args
+
+
+@pytest.mark.parametrize("status", [0, 1], ids=["current", "status-exits-1"])
+def test_rollback_refuses_an_image_without_migrations_once_the_floor_is_set(
+    tmp_path, monkeypatch, status
+):
+    """Such an image ignores the floor and creates its own tables at start."""
+    stack = FakeStack(labelled=False, status=status)
+    args = _rollback_stack(tmp_path, monkeypatch, stack)
+
+    with pytest.raises(ValueError) as refused:
+        ops.rollback(args)
+
+    message = str(refused.value)
+    assert f"refusing to start backend image {OLD['backend']}" in message
+    assert "org.hybridinference.schema.migrations=alembic" in message
+    assert f"no code older than {FLOOR}" in message
+    assert not _switches(stack.calls)
+    assert not (args.state / "images.env").exists()
+    assert not (args.state / "current.json").exists()
+    # The label of the image to start, and the floor through the image that ran the migrations.
+    assert stack.calls[0][0] == [
+        "docker",
+        "image",
+        "inspect",
+        "--format",
+        LABEL_FORMAT,
+        OLD["backend"],
+    ]
+    ((argv, kwargs),) = stack.floor_reads()
+    assert argv == [
+        *args.compose,
+        "-f",
+        "deploy/docker/docker-compose.artifacts.yml",
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "backend",
+        "python",
+        "-m",
+        "migrations",
+        "status",
+    ]
+    assert kwargs["env"]["BACKEND_IMAGE"] == CURRENT["backend"]
+    assert kwargs["stdin"] is subprocess.DEVNULL
+
+
+@pytest.mark.parametrize(
+    ("labelled", "floor"),
+    [(False, None), (True, FLOOR)],
+    ids=["no-label-no-floor", "label"],
+)
+def test_rollback_goes_ahead_without_a_floor_or_with_the_label(
+    tmp_path, monkeypatch, labelled, floor
+):
+    stack = FakeStack(labelled=labelled, floor=floor)
+    args = _rollback_stack(tmp_path, monkeypatch, stack)
+
+    ops.rollback(args)
+
+    assert [kw["env"]["BACKEND_IMAGE"] for _, kw in _switches(stack.calls)] == [OLD["backend"]]
+    assert json.loads((args.state / "current.json").read_text()) == OLD
+    # An image with migrations answers for itself; the floor is read for one without.
+    assert bool(stack.status_runs(OLD["backend"])) is labelled
+    assert bool(stack.floor_reads()) is not labelled
+
+
+def test_rollback_refuses_an_image_with_migrations_that_would_not_start(tmp_path, monkeypatch):
+    """A release from before 0018 has migrations too: it refuses the floor at start."""
+    stack = FakeStack(labelled=True, own_status=1)
+    args = _rollback_stack(tmp_path, monkeypatch, stack)
+
+    with pytest.raises(ValueError) as refused:
+        ops.rollback(args)
+
+    assert str(refused.value) == (
+        f"refusing to start backend image {OLD['backend']}: it would not start on the "
+        f"database ({TOO_NEW})"
+    )
+    assert not _switches(stack.calls)
+    assert not (args.state / "images.env").exists()
+    ((argv, kwargs),) = stack.status_runs()
+    assert argv[-4:] == ["python", "-m", "migrations", "status"]
+    assert kwargs["env"]["BACKEND_IMAGE"] == OLD["backend"]
+    assert kwargs["env"]["FRONTEND_IMAGE"] == OLD["frontend"]
+
+
+def test_rollback_to_an_image_docker_does_not_have_says_so(tmp_path, monkeypatch):
+    stack = FakeStack(labelled=True, present=False)
+    args = _rollback_stack(tmp_path, monkeypatch, stack)
+
+    with pytest.raises(ValueError) as refused:
+        ops.rollback(args)
+
+    message = str(refused.value)
+    assert f"backend image {OLD['backend']} could not be inspected" in message
+    assert message.endswith("it is not on this host, and an image id cannot be pulled")
+    assert "predates" not in message
+    assert not _switches(stack.calls)
+    assert not stack.status_runs()
+
+
+@pytest.mark.parametrize(
+    ("stack", "running", "reason"),
+    [
+        (FakeStack(labelled=False, status=1, readable=False), CURRENT, "could not be read"),
+        (FakeStack(labelled=False), {}, "no running backend image"),
+    ],
+    ids=["status-fails", "nothing-running"],
+)
+def test_rollback_refuses_an_image_without_migrations_when_the_floor_cannot_be_read(
+    tmp_path, monkeypatch, stack, running, reason
+):
+    args = _rollback_stack(tmp_path, monkeypatch, stack, running=running)
+
+    with pytest.raises(ValueError, match=reason):
+        ops.rollback(args)
+
+    assert not _switches(stack.calls)
+
+
+def _failed_deploy(tmp_path, monkeypatch, stack):
+    args = arguments(tmp_path)
+    monkeypatch.setattr(ops, "_refuse_unstartable", _refuse_unstartable)
+    monkeypatch.setattr(ops, "_running_images", lambda _: OLD)
+    monkeypatch.setattr(ops, "command", stack)
+    monkeypatch.setattr(ops, "_wait", Mock(side_effect=[ValueError("not ready"), None]))
+    return args
+
+
+def test_a_failed_deploy_never_restores_an_image_without_migrations_once_the_floor_is_set(
+    tmp_path, monkeypatch
+):
+    stack = FakeStack(labelled=False)
+    args = _failed_deploy(tmp_path, monkeypatch, stack)
+
+    with pytest.raises(ValueError) as refused:
+        ops.deploy(args)
+
+    message = str(refused.value)
+    assert "not ready. Restoring the previous images failed too: refusing to start" in message
+    assert f"no code older than {FLOOR}" in message
+    # Only the new images were started; the floor was read with them.
+    assert [kw["env"]["BACKEND_IMAGE"] for _, kw in _switches(stack.calls)] == [args.backend_image]
+    ((_, kwargs),) = stack.floor_reads()
+    assert kwargs["env"]["BACKEND_IMAGE"] == args.backend_image
+    assert not args.state.exists()
+
+
+def test_a_failed_deploy_restores_an_image_without_migrations_while_the_floor_is_unset(
+    tmp_path, monkeypatch
+):
+    stack = FakeStack(labelled=False, floor=None)
+    args = _failed_deploy(tmp_path, monkeypatch, stack)
+
+    with pytest.raises(ValueError, match="The previous images are running again"):
+        ops.deploy(args)
+
+    assert [kw["env"]["BACKEND_IMAGE"] for _, kw in _switches(stack.calls)] == [
+        args.backend_image,
+        OLD["backend"],
+    ]
+
+
+def test_a_failed_deploy_never_restores_an_image_with_migrations_that_would_not_start(
+    tmp_path, monkeypatch
+):
+    stack = FakeStack(labelled=True, own_status=1)
+    args = _failed_deploy(tmp_path, monkeypatch, stack)
+
+    with pytest.raises(ValueError) as refused:
+        ops.deploy(args)
+
+    assert "Restoring the previous images failed too: refusing to start backend image " in str(
+        refused.value
+    )
+    assert TOO_NEW in str(refused.value)
+    assert [kw["env"]["BACKEND_IMAGE"] for _, kw in _switches(stack.calls)] == [args.backend_image]
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [("alembic\n", True), ("\n", False), ("<no value>\n", False)],
+    ids=["labelled", "no-label", "no-labels-at-all"],
+)
+def test_the_label_is_read_from_the_image(monkeypatch, answer, expected):
+    def inspect(argv, **kwargs):
+        assert argv == ["docker", "image", "inspect", "--format", LABEL_FORMAT, OLD["backend"]]
+        return argparse.Namespace(stdout=answer)
+
+    monkeypatch.setattr(ops, "command", inspect)
+    assert ops._has_migrations(OLD["backend"]) is expected
 
 
 def test_a_failed_command_is_reported_with_its_command_line(tmp_path, monkeypatch, capsys):
@@ -491,3 +773,17 @@ def test_explicit_probe_url_bypasses_compose_discovery(monkeypatch):
     assert ops.main() == 0
     resolve.assert_not_called()
     smoke.assert_called_once_with("https://gateway.example", "")
+
+
+def test_a_digest_docker_does_not_have_is_to_be_pulled_first(monkeypatch):
+    image = "registry/backend@sha256:" + "a" * 64
+    monkeypatch.setattr(
+        ops, "command", Mock(side_effect=subprocess.CalledProcessError(1, ["docker"]))
+    )
+
+    with pytest.raises(ValueError) as refused:
+        ops._has_migrations(image)
+
+    assert str(refused.value).endswith(
+        f"it is not on this host; pull it first (`docker pull {image}`)"
+    )

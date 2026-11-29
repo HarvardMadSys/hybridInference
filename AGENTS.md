@@ -157,7 +157,7 @@ picking example models or a provider.
 
 | Configuration | Owner |
 |---|---|
-| Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, as validated JSON |
+| Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers, Playground MCP server store | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, `MCP_SERVERS`, as validated JSON |
 | Provider keys, live routes, weights and model overrides | Admin Providers/Routing and the operational store |
 | Database connection and infrastructure wiring | `.env` and Docker Compose; persistent lifecycle choices in `.ops.env` |
 
@@ -173,10 +173,14 @@ and [configuration.md](docs/developer/configuration.md).
 
 ### 6.4 Tests: markers and tiers
 
+Tests mirror `apps/backend`: put one in the directory of the package it
+exercises, such as `tests/unit/serving/storage/` for `serving/storage/`
+([contributing.md](docs/developer/contributing.md#tests) has the rule).
+
 `make test` skips tests marked `dbtest` (need PostgreSQL; mostly
 `tests/integration/`) and `external` (call live servers; `tests/external/`); opt
 in to those explicitly. For `dbtest`, use `make test-db-local`
-(`ARGS="tests/integration/test_x.py"` narrows it; the `dbtest` marker is always
+(`ARGS="tests/integration/migrations"` narrows it; the `dbtest` marker is always
 kept). To run anything else against that database, first run
 `eval "$(ops/dev/test-db-local.sh env)"` in the same worktree.
 
@@ -235,7 +239,7 @@ The agent's old tables (`agent_jobs`, `agent_threads` and the rest) may remain
 in existing databases as read-only history; nothing here creates, reads or
 migrates them. `agent_grants` belongs to the grant contract: the migrations
 create it, and `storage/postgres_operational.py` reads and writes it.
-[test_no_agent_tables.py](tests/unit/storage/test_no_agent_tables.py) lists
+[test_no_agent_tables.py](tests/unit/serving/storage/test_no_agent_tables.py) lists
 every agent table the gateway still creates, and why.
 
 ## 7. Common tasks

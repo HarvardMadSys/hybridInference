@@ -15,7 +15,7 @@ name. Entries come from four places:
 4. **Custom** — any other well-formed name an administrator adds for a
    reference the registry cannot see.
 
-``tests/unit/config/test_app_config_registry.py`` fails when a ``Settings``
+``tests/unit/serving/config/test_app_config_registry.py`` fails when a ``Settings``
 field is in none of the static entries, :data:`ENVIRONMENT_ONLY`, the runtime
 settings or :data:`UNREGISTERED_SETTINGS_FIELDS`.
 """
@@ -390,6 +390,14 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         type="text",
         one_time=True,
         validator=_document_validator("SSO_PROVIDERS"),
+    ),
+    ConfigEntry(
+        "MCP_SERVERS",
+        "application",
+        "MCP server store as JSON. Each entry offers a connection target in the playground; "
+        "header values reference separate MCP_* secret settings as ${MCP_NAME}. Omit for an empty store.",
+        type="text",
+        validator=_document_validator("MCP_SERVERS"),
     ),
     # --- general -----------------------------------------------------------
     _setting(
@@ -1227,7 +1235,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     ),
     # --- batch inference ---------------------------------------------------
     # Read through serving.batch.config, which falls back to the same defaults
-    # and bounds; tests/unit/config/test_app_config_registry.py holds the two
+    # and bounds; tests/unit/serving/config/test_app_config_registry.py holds the two
     # to each other.
     ConfigEntry(
         "BATCH_ENABLED",
@@ -1953,7 +1961,7 @@ ALERTS_RUNTIME_GROUP = "alerts.runtime"
 #: (``python -m serving.config.manage live activate``), and again after one
 #: deactivates it in a process that never applied it. A key moves into a group
 #: only once its adapter, every reader on its execution path and the tests
-#: are in place; ``tests/unit/config/test_live_groups.py`` holds the list to
+#: are in place; ``tests/unit/serving/config/test_live_groups.py`` holds the list to
 #: the readers.
 MANAGED_GROUPS: Mapping[str, GroupContract] = {
     ALERTS_RUNTIME_GROUP: GroupContract(
@@ -2194,15 +2202,19 @@ def numbered_key_entry(key: str) -> ConfigEntry | None:
 def custom_entry(key: str, *, secret: bool = False) -> ConfigEntry:
     """Return the entry for an administrator-added variable.
 
-    It is secret when *secret* says so or when its name looks like a
-    credential's (:func:`is_secret_name`); a flag can add secrecy, never take
-    the name's away.
+    It is secret when *secret* says so, when it is an ``MCP_*`` store
+    credential, or when its name looks like a credential's
+    (:func:`is_secret_name`); a flag can add secrecy, never take the name's
+    away.
     """
+    mcp_store = key.upper().startswith("MCP_")
     return ConfigEntry(
         key,
-        "providers",
-        "Added by an administrator for a reference in the model registry.",
-        secret=secret or is_secret_name(key),
+        "application" if mcp_store else "providers",
+        "Added by an administrator for the Playground MCP server store."
+        if mcp_store
+        else "Added by an administrator for a reference in the model registry.",
+        secret=secret or mcp_store or is_secret_name(key),
         restart_required=True,
         origin="custom",
     )
@@ -2343,8 +2355,24 @@ def _discover_sso(data: Any, found: dict[str, DiscoveredReference]) -> None:
             _note(found, key, "security").single_sign_on = True
 
 
+def _discover_mcp(data: Any, found: dict[str, DiscoveredReference]) -> None:
+    """Every header reference is a credential, whatever its name looks like."""
+    servers = data.get("servers") if isinstance(data, dict) else None
+    if not isinstance(servers, list):
+        return
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        headers = server.get("headers")
+        if not isinstance(headers, dict):
+            continue
+        used_by = [str(server.get("id") or "MCP_SERVERS")]
+        for key in _references(headers):
+            _note(found, key, "application", used_by).credential = True
+
+
 def discover_documents(
-    models: Any, routing: Any, alerts: Any, sso: Any = None
+    models: Any, routing: Any, alerts: Any, sso: Any = None, mcp: Any = None
 ) -> dict[str, DiscoveredReference]:
     """Discover settings referenced by parsed database application documents."""
     found: dict[str, DiscoveredReference] = {}
@@ -2352,6 +2380,7 @@ def discover_documents(
     _discover_routing(routing, found)
     _discover_alerts(alerts, found)
     _discover_sso(sso, found)
+    _discover_mcp(mcp, found)
     for data in (models, routing, alerts, sso):
         for key in _credential_references(data):
             if key in found:

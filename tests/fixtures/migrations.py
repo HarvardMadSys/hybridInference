@@ -106,29 +106,42 @@ async def ensure_api_logs_tables(conn: Any) -> None:
 
 
 async def prepare_current_schema(conn: Any) -> None:
-    """Build the current schema in a fixture's private search path."""
+    """Build the current schema in a fixture's private search path.
+
+    The revisions run in an Alembic environment, with the compatibility table,
+    as ``env.py`` gives them: a contract revision reads the chain and raises the
+    floor (``migrations.compat.raise_compat_floor``).
+    """
     from alembic.operations import Operations
-    from alembic.runtime.migration import MigrationContext
+    from alembic.runtime.environment import EnvironmentContext
     from alembic.script import ScriptDirectory
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from migrations import alembic_config
     from migrations.baseline import run
+    from migrations.compat import ensure_compat_table
 
     await run(conn)
     schema = await conn.fetchval("SELECT current_schema()")
     database = await conn.fetchval("SELECT current_database()")
-    scripts = ScriptDirectory.from_config(alembic_config(url(database)))
+    config = alembic_config(url(database))
+    scripts = ScriptDirectory.from_config(config)
     engine = create_async_engine(
         url(database), connect_args={"server_settings": {"search_path": schema}}
     )
 
     def apply_revisions(connection: Any) -> None:
-        context = MigrationContext.configure(connection)
-        with context.begin_transaction(), Operations.context(context):
-            for revision in reversed(list(scripts.walk_revisions(base="0001_baseline"))):
-                if revision.revision != "0001_baseline":
-                    revision.module.upgrade()
+        ensure_compat_table(connection)
+        # Committed first: Alembic leaves a transaction already open to the
+        # caller, and this one would end in a rollback.
+        connection.commit()
+        with EnvironmentContext(config, scripts) as environment:
+            environment.configure(connection=connection)
+            context = environment.get_context()
+            with context.begin_transaction(), Operations.context(context):
+                for revision in reversed(list(scripts.walk_revisions(base="0001_baseline"))):
+                    if revision.revision != "0001_baseline":
+                        revision.module.upgrade()
 
     try:
         async with engine.connect() as connection:

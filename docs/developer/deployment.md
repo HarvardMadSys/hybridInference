@@ -704,6 +704,10 @@ Rules for your own deploy script:
 
 - Migrate with the same image, by digest, that you start. Images with versioned
   migrations carry the label `org.hybridinference.schema.migrations=alembic`.
+- Once the database's compatibility floor is set (`python -m migrations status`
+  prints it), do not start a backend image without that label, not even to roll
+  back: such an image ignores the floor and creates its own tables.
+  `make rollback` and the restore of a failed `make deploy` refuse it.
 - Use a one-off container with `--no-deps`, and check yourself that the
   database is up; otherwise Compose may recreate the database first. If the
   backend service pins an `ipv4_address`, give the migrations their own service

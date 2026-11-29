@@ -94,7 +94,10 @@ export interface ConsoleBatch {
   description?: string | null;
   /** `console` or `api`: where the batch was created. */
   created_via?: 'console' | 'api';
-  /** Set while the batch is paused: until when, and why (`quota`, `role`, or null if unknown). */
+  /**
+   * Set while the batch is paused: until when, and why (`quota`, `role`,
+   * `organization_suspended`, or null if unknown).
+   */
   paused_until?: number | null;
   paused_reason?:
     | 'quota'
@@ -103,6 +106,7 @@ export interface ConsoleBatch {
     | 'key_budget'
     | 'project_budget'
     | 'account_budget'
+    | 'organization_suspended'
     | string
     | null;
 }
