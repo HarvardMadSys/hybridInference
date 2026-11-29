@@ -20,11 +20,12 @@ vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() 
 vi.mock('@/components/providers', () => ({
   useAuth: () => ({ state: { user: { id: 'u-root' } } }),
 }));
-// The platform administrator confirms with its password here; a code or a
-// fresh single sign-on is tested with the confirmation itself.
+// The platform administrator confirms with its password, unless a test gives it
+// a fresh single sign-on at its identity provider instead.
+const adminSso = vi.hoisted(() => ({ current: null as null | Record<string, unknown> }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/features/admin/confirm/adminSsoReauth')>()),
-  useAdminSsoReauth: () => null,
+  useAdminSsoReauth: () => adminSso.current,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
@@ -151,6 +152,7 @@ async function opened(button: string): Promise<HTMLElement> {
 }
 
 beforeEach(() => {
+  adminSso.current = null;
   record = UNIVERSITY;
   push.mockReset();
   vi.mocked(toast.success).mockReset();
@@ -291,12 +293,54 @@ describe('the Settings page of an organization, for the platform administrator',
   });
 
   it('says how to delete when the delete would switch off the only way the administrator signs in', async () => {
+    // Only an administrator that signs in through single sign-on alone can get this refusal:
+    // it confirms at its identity provider, not with a password.
+    adminSso.current = {
+      provider: { id: 'example-univ', name: 'Example University SSO' },
+      purpose: 'admin_action',
+      confirmed: true,
+      draft: null,
+      settle: vi.fn(),
+      returnTo: '/dashboard/admin/organizations/o-1/settings',
+      userId: 'u-root',
+    };
     vi.mocked(deleteOrganization).mockRejectedValueOnce(
       new APIError(
         'HTTP_409',
         'You sign in through an SSO connection of this organization and have no other way to sign in. Set a password first, or keep the SSO connections on.',
         409,
         { organization_refusal: 'last_sign_in' },
+      ),
+    );
+    view();
+
+    const dialog = await opened('Delete organization');
+    expect(within(dialog).queryByLabelText('Your password')).not.toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText('Type Example University to confirm'), {
+      target: { value: 'Example University' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
+
+    // The gateway's sentence offers to keep the connections on, which the dialog does not.
+    expect(
+      await within(dialog).findByText(
+        'You sign in only through an SSO connection of this organization, and the delete switches it off. Set a password for your account first, then delete the organization.',
+      ),
+    ).toBeVisible();
+    expect(deleteOrganization).toHaveBeenCalledWith('o-1', {
+      confirmName: 'Example University',
+      disableConnections: true,
+    });
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it('says to correct SSO_PROVIDERS first when the gateway cannot switch its entries off', async () => {
+    vi.mocked(deleteOrganization).mockRejectedValueOnce(
+      new APIError(
+        'HTTP_409',
+        'SSO_PROVIDERS is not valid, so its entries cannot be switched off. Correct it in Admin Settings first, or keep the SSO connections on.',
+        409,
+        { organization_refusal: 'settings_invalid' },
       ),
     );
     view();
@@ -310,17 +354,11 @@ describe('the Settings page of an organization, for the platform administrator',
     });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
 
-    // The gateway's sentence offers to keep the connections on, which the dialog does not.
     expect(
       await within(dialog).findByText(
-        'You sign in only through an SSO connection of this organization, and the delete switches it off. Set a password for your account first, then delete the organization.',
+        'SSO_PROVIDERS is not valid, so the delete cannot switch its entries off. Correct it in Admin → Settings first, then delete the organization.',
       ),
     ).toBeVisible();
-    expect(deleteOrganization).toHaveBeenCalledWith('o-1', {
-      confirmName: 'Example University',
-      disableConnections: true,
-      password: 'my password',
-    });
     expect(push).not.toHaveBeenCalled();
   });
 

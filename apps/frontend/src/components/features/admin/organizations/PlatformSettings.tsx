@@ -178,10 +178,16 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
               `${getErrorMessage(error)} Close this dialog and open it again: the page now reads the organization as it is.`,
             );
           }
+          // The gateway's sentences for these two offer to keep the connections on, which this
+          // dialog does not: it says what is left to do.
           if (code === 'last_sign_in') {
-            // The gateway's sentence offers to keep the connections on, which this dialog does not.
             throw new Error(
               'You sign in only through an SSO connection of this organization, and the delete switches it off. Set a password for your account first, then delete the organization.',
+            );
+          }
+          if (code === 'settings_invalid') {
+            throw new Error(
+              'SSO_PROVIDERS is not valid, so the delete cannot switch its entries off. Correct it in Admin → Settings first, then delete the organization.',
             );
           }
           throw error;

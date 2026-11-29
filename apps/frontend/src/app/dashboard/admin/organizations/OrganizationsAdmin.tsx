@@ -120,13 +120,11 @@ function ShareCell({ share }: { share: number | null }) {
     <span className="flex items-center gap-2.5">
       <span
         aria-hidden="true"
-        className="block h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-gray-300"
+        className="block h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-gray-300"
       >
         <span className="block h-full rounded-full bg-blue-500" style={{ width: `${width}%` }} />
       </span>
-      <span className="w-9 shrink-0 text-right text-[12px] tabular-nums text-gray-500">
-        {percent}%
-      </span>
+      <span className="w-10 shrink-0 text-right tabular-nums text-gray-500">{percent}%</span>
     </span>
   );
 }
@@ -311,17 +309,18 @@ export function OrganizationsAdmin() {
         </AdminEmptyState>
       ) : data ? (
         <div className={`${PANEL} overflow-x-auto`}>
-          {/* Each column has its width, so a heading stays over its figures and the spare
-              width does not open gaps inside the figures of a row. */}
-          <table className="w-full min-w-[60rem] table-fixed">
+          {/* The columns of figures have the width of what they hold, so a heading stays
+              over its figures; the organization takes the rest of the width. Below the
+              smallest width they all fit in, the panel scrolls instead of squeezing them. */}
+          <table className="w-full min-w-[68rem] table-fixed">
             <colgroup>
-              <col className="w-[27%]" />
-              <col className="w-[11%]" />
-              <col className="w-[8%]" />
-              <col className="w-[9%]" />
-              <col className="w-[10%]" />
-              <col className="w-[16%]" />
-              <col className="w-[19%]" />
+              <col />
+              <col className="w-32" />
+              <col className="w-28" />
+              <col className="w-28" />
+              <col className="w-32" />
+              <col className="w-40" />
+              <col className="w-60" />
             </colgroup>
             <thead>
               <tr className="border-b border-gray-100">
