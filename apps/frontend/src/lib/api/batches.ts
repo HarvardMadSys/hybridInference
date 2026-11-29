@@ -439,8 +439,11 @@ export interface PreflightReport {
   };
   params: Partial<Record<'temperature' | 'max_tokens', ParamDistribution>>;
   other_params: Record<string, number>;
-  /** Lines carrying a parameter past the first 50 that `other_params` lists. */
-  other_params_other_rows: number;
+  /**
+   * Lines carrying a parameter past the first 50 that `other_params` lists.
+   * Absent from a gateway older than that cap, which lists every parameter.
+   */
+  other_params_other_rows?: number;
   model_resolution: { requested: string; canonical: string } | null;
   valid: boolean;
   request_count: number;
