@@ -43,8 +43,8 @@ PREVIOUS = "0021_sso_identities"
 #: The last revision before ``0030_legacy_orgs_unused``, the first that raises
 #: the compatibility floor and the one that dropped the bridges.
 BRIDGED = "0029_orgs"
-#: The last revision with ``organizations``, whose bridge function this revision
-#: replaces; ``0033_drop_legacy_orgs`` drops the table. It leaves the floor at
+#: The release that stopped writing ``organizations``, whose bridge function this
+#: revision replaces; ``0033_drop_legacy_orgs`` drops the table. It leaves the floor at
 #: ``0018_projects_owned_by_accounts``, below this revision; ``0033`` raises it above.
 KEPT = "0030_legacy_orgs_unused"
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate")

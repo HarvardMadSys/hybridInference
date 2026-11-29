@@ -3,9 +3,9 @@
 Since ``0030_legacy_orgs_unused`` nothing writes ``organizations``,
 ``org_members``, ``projects.org_id`` or ``api_keys.org_id``, and
 ``0033_drop_legacy_orgs`` drops them. The store under test is this release's.
-It writes none of them on a database at ``UNUSED``, and it runs on the head the
-real revisions migrate to, also with the plans it prepared before that
-migration.
+It writes none of them on a database at ``BEFORE_THE_DROP``, and it runs on
+the head the real revisions migrate to, also with the plans it prepared before
+that migration.
 
 Accounts and keys are synthetic.
 """
@@ -27,8 +27,9 @@ from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
-#: The revision of the release that stopped the writes.
-UNUSED = "0030_legacy_orgs_unused"
+#: The last revision with the organizations, the one before ``0033_drop_legacy_orgs``.
+#: The code of this release needs every revision before it, ``0030`` included.
+BEFORE_THE_DROP = "0032_stats_retained_country"
 
 #: Every way an account comes to exist, and the one that holds the first key.
 ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
@@ -36,15 +37,15 @@ ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
 
 @pytest_asyncio.fixture
 async def database(request):
-    """A store on a scratch database at ``request.param``, ``UNUSED`` or ``"head"``.
+    """A store on a scratch database at ``request.param``, ``BEFORE_THE_DROP`` or ``"head"``.
 
     For the head, where ``0033_drop_legacy_orgs`` dropped the organizations, the
-    store's one pooled connection first runs every project query at ``UNUSED``,
-    so it holds their prepared statements when the real revisions migrate the
-    database on.
+    store's one pooled connection first runs every project query at
+    ``BEFORE_THE_DROP``, so it holds their prepared statements when the real
+    revisions migrate the database on.
     """
     async with mig.scratch_database() as name:
-        await mig.upgrade(name, UNUSED)
+        await mig.upgrade(name, BEFORE_THE_DROP)
         pool = await postgres.create_pool(database=name, min_size=1, max_size=1)
         store = PostgresOperationalStore(pool)
         try:
@@ -163,7 +164,7 @@ def _expected() -> tuple[dict, dict]:
     return projects, keys
 
 
-@pytest.mark.parametrize("database", [UNUSED], indirect=True)
+@pytest.mark.parametrize("database", [BEFORE_THE_DROP], indirect=True)
 async def test_no_account_path_writes_a_personal_organization(database):
     store = database
     await _create_every_kind_of_account(store)
