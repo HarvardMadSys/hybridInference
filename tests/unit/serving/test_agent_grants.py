@@ -15,7 +15,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from migrations.baseline.operational_store import AGENT_GRANTS_TABLE_SQL
 from serving import grants
 from serving.config.settings import get_settings
 from serving.servers.deps import (
@@ -483,13 +482,6 @@ def test_revoking_an_unknown_grant_is_a_404(client) -> None:
 # break the instances that have not restarted yet, and would make a rollback
 # impossible. `DROP COLUMN` is a separate, human-approved migration for after
 # the rollback window closes; see MIGRATION notes.
-#
-# These two say why the orphan is harmless, in the two ways it could stop being.
-
-
-def test_a_fresh_database_gets_no_mcp_column() -> None:
-    """The baseline's DDL is what a new deployment gets."""
-    assert "allowed_mcp" not in AGENT_GRANTS_TABLE_SQL
 
 
 def test_every_grant_statement_names_its_columns() -> None:

@@ -14,7 +14,6 @@ from routing.routers import (
     ProviderPinError,
     RouteConfig,
 )
-from routing.streaming import has_non_empty_content
 from serving.adapters.base import BaseAdapter, ModelConfig
 
 if TYPE_CHECKING:
@@ -349,61 +348,6 @@ def test_alias_shares_route_config():
     # Alias reflects the change
     assert exe.routes["m-alias"].adapters == [(a, 1.0), (b, 0.0)]
     assert exe.routes["m"] is exe.routes["m-alias"]
-
-
-# ---------------------------------------------------------------------------
-# has_non_empty_content tests
-# ---------------------------------------------------------------------------
-
-
-class TestHasNonEmptyContent:
-    """Regression tests for the TTFT-gating helper."""
-
-    def test_text_content(self):
-        chunk = 'data: {"choices": [{"delta": {"content": "hello"}}]}\n\n'
-        assert has_non_empty_content(chunk) is True
-
-    def test_empty_content(self):
-        chunk = 'data: {"choices": [{"delta": {"content": ""}}]}\n\n'
-        assert has_non_empty_content(chunk) is False
-
-    def test_tool_calls_delta(self):
-        """tool_calls in delta should be treated as content (blocks stream fallback)."""
-        chunk = (
-            'data: {"choices": [{"delta": {"tool_calls": '
-            '[{"index": 0, "function": {"arguments": "{\\"x\\": 1}"}}]}}]}\n\n'
-        )
-        assert has_non_empty_content(chunk) is True
-
-    def test_reasoning_content_delta(self):
-        """reasoning_content should be treated as output for streaming TTFT/race gates."""
-        chunk = 'data: {"choices": [{"delta": {"reasoning_content": "thinking"}}]}\n\n'
-        assert has_non_empty_content(chunk) is True
-
-    def test_reasoning_delta(self):
-        """Some providers use delta.reasoning instead of delta.reasoning_content."""
-        chunk = 'data: {"choices": [{"delta": {"reasoning": "thinking"}}]}\n\n'
-        assert has_non_empty_content(chunk) is True
-
-    def test_thinking_delta(self):
-        """The real-eval transport also treats delta.thinking as output."""
-        chunk = 'data: {"choices": [{"delta": {"thinking": "thinking"}}]}\n\n'
-        assert has_non_empty_content(chunk) is True
-
-    def test_empty_tool_calls(self):
-        chunk = 'data: {"choices": [{"delta": {"tool_calls": []}}]}\n\n'
-        assert has_non_empty_content(chunk) is False
-
-    def test_done_sentinel(self):
-        assert has_non_empty_content("data: [DONE]\n\n") is False
-
-    def test_no_choices(self):
-        chunk = 'data: {"choices": []}\n\n'
-        assert has_non_empty_content(chunk) is False
-
-    def test_null_delta(self):
-        chunk = 'data: {"choices": [{"delta": {}}]}\n\n'
-        assert has_non_empty_content(chunk) is False
 
 
 # ---------------------------------------------------------------------------

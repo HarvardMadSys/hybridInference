@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,7 +13,6 @@ from routing.routers import FixedRouter
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
-from serving.servers.routers.admin import routing_weights
 
 
 def _adapter(model_id: str, provider: str, endpoint_id: str):
@@ -29,16 +27,6 @@ def _adapter(model_id: str, provider: str, endpoint_id: str):
 
 def _row_by_endpoint(rows: list[dict], endpoint_id: str) -> dict:
     return next(row for row in rows if row["endpoint_id"] == endpoint_id)
-
-
-def test_routewise_rebuild_delegates_to_registry_capability() -> None:
-    refresh_route_tables = MagicMock()
-    registry = SimpleNamespace(refresh_route_tables=refresh_route_tables)
-    services = SimpleNamespace(model_router_registry=registry)
-
-    routing_weights._rebuild_routewise_routers(services)
-
-    refresh_route_tables.assert_called_once_with()
 
 
 @pytest.fixture

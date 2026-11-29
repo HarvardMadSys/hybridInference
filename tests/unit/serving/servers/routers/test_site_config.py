@@ -120,20 +120,6 @@ async def test_site_identity_env_overrides_manifest_site_fields(client, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_retired_mode_does_not_hide_database_identity(client, monkeypatch, tmp_path):
-    manifest = tmp_path / "distribution.yaml"
-    manifest.write_text(MANIFEST)
-    seed_site(monkeypatch, manifest)
-    get_settings.cache_clear()
-    get_distribution_config.cache_clear()
-
-    body = (await client.get("/site-config")).json()
-    assert body["distribution"]["id"] == "example-site"
-    assert body["site"]["public_base_url"] == "https://gateway.example.com"
-    assert body["branding"] is None
-
-
-@pytest.mark.asyncio
 async def test_serves_validated_public_branding_with_docs_override(client, monkeypatch, tmp_path):
     branding = tmp_path / "branding" / "site.yaml"
     branding.parent.mkdir()

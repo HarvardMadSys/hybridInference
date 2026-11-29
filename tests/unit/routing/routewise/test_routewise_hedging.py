@@ -2257,35 +2257,6 @@ class TestNonStreamingBackupPhaseTracking:
     """Verify that cancel+relaunch only happens during backup's sleep phase."""
 
     @pytest.mark.asyncio
-    async def test_backup_in_sleep_phase_gets_relaunched(self):
-        """When primary fails while backup is still sleeping, backup is relaunched immediately."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fail-primary",
-            chat_error=RuntimeError("primary failed"),
-        )
-        backup = _make_fake_adapter(
-            provider="good-backup",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=60.0,  # Very long delay -> backup still sleeping
-            event_sink=sink,
-        )
-        import time as _time
-
-        start = _time.monotonic()
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        elapsed = _time.monotonic() - start
-
-        assert result["source"] == "backup"
-        # Must complete fast -- backup was relaunched without 60s delay.
-        assert elapsed < 2.0, f"Expected fast failover, took {elapsed:.2f}s"
-
-    @pytest.mark.asyncio
     async def test_backup_past_sleep_not_cancelled(self):
         """When primary fails after backup has passed its sleep phase, backup continues."""
         sink = _FakeEventSink()

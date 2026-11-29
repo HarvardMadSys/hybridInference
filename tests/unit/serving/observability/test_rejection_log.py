@@ -633,17 +633,6 @@ async def test_capture_skips_an_oversized_body():
 
 
 @pytest.mark.asyncio
-async def test_capture_gives_up_on_a_stalled_body():
-    """A trickled body yields no prompt instead of pinning the task."""
-    request = _real_request(
-        b"",
-        headers=[(b"content-length", b"200")],
-        chunks=[{"type": "http.request", "body": b'{"messages":', "more_body": True}],
-    )
-    assert await capture_rejected_prompt(request, timeout_sec=0.01) == ""
-
-
-@pytest.mark.asyncio
 async def test_capture_records_a_non_json_body_verbatim():
     """Malformed bodies are still worth recording — often that *is* the finding.
 

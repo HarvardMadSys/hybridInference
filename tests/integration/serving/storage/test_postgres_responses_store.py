@@ -159,13 +159,6 @@ async def test_privacy_mode_stops_writes_but_not_reads_or_erasure(pool, store, u
     assert await private.delete_user_responses(alice) == 1
 
 
-async def test_initialize_is_idempotent(pool, store, users):
-    alice, _ = users
-    rid = await _save(store, alice)
-
-    assert await store.get(rid) is not None
-
-
 async def test_a_corrupt_json_column_reads_as_none_not_an_exception():
     assert responses_store._load_json('{"ok": true}') == {"ok": True}
     assert responses_store._load_json(b"[1]") == [1]

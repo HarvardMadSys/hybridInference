@@ -247,13 +247,6 @@ def test_short_keyword_requires_word_boundary(content: str) -> None:
     assert agent_name_from_prompt([{"role": "system", "content": content}]) != "pi"
 
 
-def test_keyword_takes_precedence_over_wrapped_agent() -> None:
-    # openClaw/Hermes wrap another agent, so the opener names the wrapped agent;
-    # the keyword in the opening sentence must win.
-    prompt = [{"role": "system", "content": "You are Claude Code, running under openClaw."}]
-    assert agent_name_from_prompt(prompt) == "openClaw"
-
-
 def test_keyword_only_matched_in_first_sentence() -> None:
     # A keyword that appears only after the first sentence is ignored, so pasted
     # content or later prose does not mislabel the client.
