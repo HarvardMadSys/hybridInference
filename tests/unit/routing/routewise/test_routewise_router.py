@@ -2143,36 +2143,12 @@ def _make_router_three_tier(
 
 @pytest.mark.unit
 class TestRouteWiseSCDecision:
-    """Decision tests for S_C concurrency providers."""
+    """Decision tests for S_C concurrency providers.
 
-    def test_sc_routes_to_concurrency_when_available(self):
-        """S_C selected when slots are available."""
-        router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
-
-        # Warm predictor so v_t is meaningful.
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is conc_adapter
-        assert _conc_pool(router).active == 1
-
-    def test_sc_routes_to_api_when_full(self):
-        """Falls to S_A when S_C slots are exhausted."""
-        router, _conc_adapter, api_adapter = _make_router_with_conc_and_api(concurrency_limit=1)
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        # Fill the single slot.
-        _conc_pool(router).try_acquire()
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is api_adapter
+    That S_C is chosen while it has a free slot, and S_A once it has none, is
+    asserted where the slot's lifecycle is: TestRouteWiseSCLifecycle's
+    test_slot_acquired_and_released_on_success and test_no_slot_for_api_request.
+    """
 
     def test_sc_preferred_over_sq_when_both_available(self):
         """S_C beats S_Q because gain_C = v_t > v_t - theta_Q = gain_Q."""
