@@ -41,18 +41,44 @@ ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
 
 @pytest_asyncio.fixture
 async def database(request):
-    """A store on a scratch database at head; ``request.param`` "dropped" applies the drops."""
+    """A store on a scratch database at head; ``request.param`` "dropped" applies the drops.
+
+    The drops commit while the store is serving, as when the next release
+    migrates: its one pooled connection has run every project query before
+    them, so it holds their prepared statements.
+    """
     async with mig.scratch_database() as name:
         await mig.upgrade(name)
-        pool = await postgres.create_pool(database=name, min_size=1, max_size=4)
+        pool = await postgres.create_pool(database=name, min_size=1, max_size=1)
+        store = PostgresOperationalStore(pool)
         try:
             if request.param == "dropped":
-                async with pool.acquire() as conn:
+                await store.create_user(
+                    user_id="u-warm", email="warm@example.edu", password_hash="synthetic"
+                )
+                await _run_the_project_queries(store, "u-warm", "proj_warm")
+                async with mig.connected(name) as migration, migration.transaction():
+                    # The first administrator needs a database without accounts.
+                    await migration.execute("DELETE FROM users WHERE id = 'u-warm'")
                     for statement in RELEASE_2_DROPS:
-                        await conn.execute(statement)
-            yield PostgresOperationalStore(pool)
+                        await migration.execute(statement)
+            yield store
         finally:
             await pool.close()
+
+
+async def _run_the_project_queries(
+    store: PostgresOperationalStore, user_id: str, project_id: str
+) -> None:
+    """Every query of the store that returns project rows, the same text each time."""
+    created = await store.create_project(project_id=project_id, user_id=user_id, name="Queries")
+    assert created["id"] == project_id
+    assert project_id in {row["id"] for row in await store.list_projects(user_id)}
+    assert (await store.get_project(user_id, project_id))["name"] == "Queries"
+    updated = await store.update_project(user_id, project_id, {"description": "Ran"})
+    assert updated["description"] == "Ran"
+    # Inside a transaction, where a stale prepared statement cannot be retried.
+    assert (await store.get_default_project(user_id))["id"] == default_project_id(user_id)
 
 
 async def _create_every_kind_of_account(store: PostgresOperationalStore) -> None:
@@ -168,9 +194,13 @@ async def test_the_service_runs_where_the_next_release_dropped_the_organizations
     # The startup checks.
     await require_schema(store._pool)
     await require_accounting_schema(store._pool)
+    # The first query after the drops is one the connection prepared before them,
+    # in a transaction, where asyncpg cannot prepare it again: one request's 500.
+    assert await store.get_default_project("u-warm") is None
 
     await _create_every_kind_of_account(store)
     assert await _projects_and_keys(store) == _expected()
+    await _run_the_project_queries(store, "u-password", "proj_after")
 
     # A rename, and a name in use refused by the index on the account.
     renamed = await store.update_project("u-password", "proj_named", {"name": "Renamed"})
