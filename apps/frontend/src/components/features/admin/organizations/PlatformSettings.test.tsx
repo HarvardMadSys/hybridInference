@@ -244,7 +244,7 @@ describe('the Settings page of an organization, for the platform administrator',
     expect(await screen.findByRole('button', { name: 'Suspend organization' })).toBeInTheDocument();
   });
 
-  it('deletes with the typed name, the box for the connections checked at the start, and the password', async () => {
+  it('deletes with the typed name and the password, and always switches the connections off', async () => {
     view();
 
     const dialog = await opened('Delete organization');
@@ -252,13 +252,12 @@ describe('the Settings page of an organization, for the platform administrator',
     expect(dialog).toHaveTextContent(
       'The gateway suspends the accounts of its 24 members: the sessions end and the API keys are revoked. It does not suspend a platform administrator, or an account that waits for approval.',
     );
-    const box = within(dialog).getByRole('checkbox', {
-      name: 'Turn off the SSO connections of this organization',
-    });
-    expect(box).toBeChecked();
-    expect(box).toHaveAccessibleDescription(
-      'Their SSO_PROVIDERS entries are switched off, so nobody signs in through them. Admin → Settings can switch them on again.',
+    // The connections are switched off, as the gateway does by default: the dialog says so,
+    // and offers no choice.
+    expect(dialog).toHaveTextContent(
+      'Its SSO connections are switched off in SSO_PROVIDERS and belong to no organization, so nobody signs in through them. Admin → Settings can switch them on again.',
     );
+    expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument();
     const confirm = within(dialog).getByRole('button', { name: 'Delete organization' });
     expect(confirm).toBeDisabled();
     const typed = within(dialog).getByLabelText('Type Example University to confirm');
@@ -291,7 +290,7 @@ describe('the Settings page of an organization, for the platform administrator',
     );
   });
 
-  it('keeps the connections on when the box is cleared, and shows a refusal of the gateway in the dialog', async () => {
+  it('says how to delete when the delete would switch off the only way the administrator signs in', async () => {
     vi.mocked(deleteOrganization).mockRejectedValueOnce(
       new APIError(
         'HTTP_409',
@@ -310,27 +309,19 @@ describe('the Settings page of an organization, for the platform administrator',
       target: { value: 'my password' },
     });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
-    expect(
-      await within(dialog).findByText(/You sign in through an SSO connection of this organization/),
-    ).toBeVisible();
-    expect(push).not.toHaveBeenCalled();
 
-    const box = within(dialog).getByRole('checkbox', {
-      name: 'Turn off the SSO connections of this organization',
+    // The gateway's sentence offers to keep the connections on, which the dialog does not.
+    expect(
+      await within(dialog).findByText(
+        'You sign in only through an SSO connection of this organization, and the delete switches it off. Set a password for your account first, then delete the organization.',
+      ),
+    ).toBeVisible();
+    expect(deleteOrganization).toHaveBeenCalledWith('o-1', {
+      confirmName: 'Example University',
+      disableConnections: true,
+      password: 'my password',
     });
-    fireEvent.click(box);
-    expect(box).toHaveAccessibleDescription(
-      'The entries stay on. Where an entry makes accounts (auto_create), a person who signs in through it for the first time gets a personal account, in no organization.',
-    );
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
-    await waitFor(() =>
-      expect(deleteOrganization).toHaveBeenLastCalledWith('o-1', {
-        confirmName: 'Example University',
-        disableConnections: false,
-        password: 'my password',
-      }),
-    );
-    await waitFor(() => expect(push).toHaveBeenCalledWith('/dashboard/admin/organizations'));
+    expect(push).not.toHaveBeenCalled();
   });
 
   it.each(['organization_changed', 'confirm_name_mismatch'])(

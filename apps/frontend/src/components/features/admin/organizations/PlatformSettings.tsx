@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type MutableRefObject } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
@@ -8,7 +8,6 @@ import {
   BUTTON_DANGER,
   BUTTON_PRIMARY,
   BUTTON_SECONDARY,
-  CHECKBOX,
   CONTROL,
   FIELD_HINT,
   FIELD_INVALID,
@@ -68,40 +67,6 @@ function members(count: number): string {
   return count === 1 ? '1 member' : `${count} members`;
 }
 
-/** A checkbox inside a confirmation, whose body is fixed when it opens: it keeps its own state. */
-function BoxRef({
-  valueRef,
-  label,
-  hint,
-}: {
-  valueRef: MutableRefObject<boolean>;
-  label: string;
-  hint: (checked: boolean) => string;
-}) {
-  const [checked, setChecked] = useState(valueRef.current);
-  const hintId = useId();
-  return (
-    <div>
-      <label className="flex items-start gap-2 text-[13px] text-gray-900">
-        <input
-          type="checkbox"
-          className={`${CHECKBOX} mt-0.5`}
-          aria-describedby={hintId}
-          checked={checked}
-          onChange={(event) => {
-            valueRef.current = event.target.checked;
-            setChecked(event.target.checked);
-          }}
-        />
-        {label}
-      </label>
-      <p id={hintId} className={`${FIELD_HINT} ml-6`}>
-        {hint(checked)}
-      </p>
-    </div>
-  );
-}
-
 /** Suspend or restore, and delete: the actions on the organization itself. */
 export function OrganizationStatusActions({ organization }: { organization: Organization }) {
   const router = useRouter();
@@ -114,7 +79,6 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   const password = useRef('');
-  const disableConnections = useRef(true);
   const suspended = organization.status === 'suspended';
   const name = organization.name;
 
@@ -155,7 +119,6 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
 
   function askDelete() {
     password.current = '';
-    disableConnections.current = true;
     confirmation.request({
       title: 'Delete organization',
       tone: 'danger',
@@ -172,18 +135,12 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
               administrator, or an account that waits for approval.
             </li>
             <li>The memberships, the administrators and the limits are removed.</li>
-            <li>Its SSO connections belong to no organization.</li>
+            <li>
+              Its SSO connections are switched off in SSO_PROVIDERS and belong to no organization,
+              so nobody signs in through them. Admin → Settings can switch them on again.
+            </li>
           </ul>
           <p className="text-[12px] text-gray-500">The usage records of the accounts stay.</p>
-          <BoxRef
-            valueRef={disableConnections}
-            label="Turn off the SSO connections of this organization"
-            hint={(checked) =>
-              checked
-                ? 'Their SSO_PROVIDERS entries are switched off, so nobody signs in through them. Admin → Settings can switch them on again.'
-                : 'The entries stay on. Where an entry makes accounts (auto_create), a person who signs in through it for the first time gets a personal account, in no organization.'
-            }
-          />
           {withoutPassword ? null : <p>Confirm with your password.</p>}
           <ReauthPassword valueRef={password} label="Your password" />
         </div>
@@ -199,7 +156,9 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
             remove.mutateAsync({
               // The name that the typed text was compared with.
               confirmName: name,
-              disableConnections: disableConnections.current,
+              // Always, as the gateway does by default: a first sign-in through an entry that
+              // stays on would make a personal account that nobody decided to give.
+              disableConnections: true,
               ...(given ? { password: given } : {}),
             }),
           );
@@ -217,6 +176,12 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
             void queryClient.invalidateQueries({ queryKey: ADMIN_ORGANIZATIONS_QUERY_KEY });
             throw new Error(
               `${getErrorMessage(error)} Close this dialog and open it again: the page now reads the organization as it is.`,
+            );
+          }
+          if (code === 'last_sign_in') {
+            // The gateway's sentence offers to keep the connections on, which this dialog does not.
+            throw new Error(
+              'You sign in only through an SSO connection of this organization, and the delete switches it off. Set a password for your account first, then delete the organization.',
             );
           }
           throw error;
