@@ -219,15 +219,6 @@ class FakeBatchStore:
             rows = rows[ids.index(after) + 1 :]
         return [dict(row) for row in rows[:limit]]
 
-    async def list_results(
-        self, batch_id: str, *, after: int | None = None, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        items = [i for i in self.items.get(batch_id, []) if after is None or i["id"] > after]
-        return [
-            {key: value for key, value in item.items() if key not in ("model_id", "request")}
-            for item in items[:limit]
-        ]
-
     async def retryable_failed_items(
         self, batch_id: str, codes: frozenset[str]
     ) -> tuple[list[dict[str, Any]], int]:

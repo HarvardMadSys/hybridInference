@@ -27,7 +27,7 @@ from serving.storage.batch_store import (
     IdempotencyConflict,
     IdempotencyTombstoned,
 )
-from tests.fixtures import postgres
+from tests.fixtures import batch_results, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -213,7 +213,7 @@ async def test_a_failed_validation_runs_nothing_and_counts_nothing(store):
     row = await store.get_batch(batch["id"])
     assert row["status"] in ("validating", "failed")
     assert row["request_count"] == 0
-    assert await store.list_results(batch["id"]) == []
+    assert await batch_results.read_all(store, batch["id"]) == []
     assert await _claim(store, model) == []
     # A file batch seals its (empty) outputs before showing its final status.
     (sealing,) = await store.claim_batch_work(phase="sealing", worker_id="s1", lease_seconds=60)
@@ -407,7 +407,7 @@ async def test_a_success_without_a_billing_report_is_unknown_not_zero(pool, stor
     await _complete(store, item, cost_status="unknown")
     row = await store.get_batch(batch["id"])
     assert (row["cost_usd"], row["unknown_cost_count"]) == (0.0, 1)
-    (result,) = await store.list_results(batch["id"])
+    (result,) = await batch_results.read_all(store, batch["id"])
     assert (result["cost_usd"], result["cost_status"]) == (None, "unknown")
 
 
@@ -436,7 +436,7 @@ async def test_an_abandoned_dispatched_attempt_is_unknown_and_its_retry_costs_ad
     await _complete(store, third, worker_id="w2", cost_usd=0.5)
     row = await store.get_batch(batch["id"])
     assert (row["cost_usd"], row["unknown_cost_count"]) == (0.75, 1)
-    (result,) = await store.list_results(batch["id"])
+    (result,) = await batch_results.read_all(store, batch["id"])
     assert (result["cost_usd"], result["cost_status"]) == (0.75, "unknown")
     outcomes = [
         (r["outcome"], r["cost_status"])
@@ -480,7 +480,7 @@ async def test_an_oversized_result_fails_its_item_and_keeps_its_cost(store):
     batch = await _create(store, user, _items(model, 1))
     (item,) = await _claim(store, model)
     await _complete(store, item, response={"text": "x" * 5000}, cost_usd=0.1, max_result_bytes=1000)
-    (result,) = await store.list_results(batch["id"])
+    (result,) = await batch_results.read_all(store, batch["id"])
     assert result["status"] == "failed"
     assert result["error"]["code"] == "result_too_large"
     assert (await store.get_batch(batch["id"]))["cost_usd"] == 0.1
