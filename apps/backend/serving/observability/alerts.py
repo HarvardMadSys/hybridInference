@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 
 from serving.config.app_config import config_value
-from serving.observability import alert_runtime
+from serving.observability import alert_runtime, report_only
 from serving.observability.alert_history import hooks as _history
 from serving.observability.alert_history.capture import DeliveryOutcome
 from serving.observability.alert_transitions import (
@@ -63,8 +63,8 @@ _FAILED_DELIVERIES: dict[str, int] = {}
 _ANNOUNCED: set[str] = set()
 
 #: Keys whose open incident an operator's silence has kept entirely out of the
-#: channel: at least one firing was held back by a type mute or the global
-#: snooze, and none was delivered. Such an incident closes without a message —
+#: channel: at least one firing was held back by a type mute, the global
+#: snooze or the report-only policy, and none was delivered. Such an incident closes without a message —
 #: see ``_closes_silently``. An incident announced before the silence began
 #: never lands here, so its close is still posted.
 _MUTED_UNANNOUNCED: set[str] = set()
@@ -729,6 +729,22 @@ async def _type_muted(key: str) -> bool:
         return False
 
 
+def _held_category(key: str, context: Any) -> str | None:
+    """The report-only category a firing on ``key`` is held under, or None. Never raises.
+
+    Nothing is held while alert history is not captured: the report is read from
+    it, so a held alert would be counted nowhere. Fails open, like the mute: an
+    alert that cannot be judged is sent.
+    """
+    try:
+        if _history.active() is None:
+            return None
+        return report_only.held_category(key, context if isinstance(context, dict) else None)
+    except Exception:
+        log.debug("report-only check failed; sending alert", exc_info=True)
+        return None
+
+
 async def _wait_for_in_flight(key: str) -> bool:
     """Wait, within the resolution bound, for a send already running on ``key`` to finish.
 
@@ -875,6 +891,7 @@ async def alert_slack(
     attempted = False
     muted = False
     snoozed = False
+    held = False
     try:
         # Admin-controlled global snooze: pause all alerts until a deadline.
         # Deliberately inside the try, after the in-flight registration: the
@@ -891,6 +908,22 @@ async def alert_slack(
         # flapping through a snooze posted a stream of recoveries and nothing
         # else.
         if not resolution:
+            # Report-only alerts (see ``serving.observability.report_only``) are
+            # recorded for the daily report and never posted one by one. Judged
+            # before the mute so the report still counts a muted type's firings,
+            # and bookkept like a mute below, so an incident nobody was told
+            # about closes without a "Recovered" card.
+            if callable(context) and report_only.needs_context(key):
+                context = context()
+            category = _held_category(key, context)
+            if category is not None:
+                held = True
+                _history.decision(
+                    key,
+                    episode_id=episode_id,
+                    reason=report_only.DECISION_REASONS[category],
+                )
+                return False
             if await _type_muted(key):
                 muted = True
                 _history.decision(key, episode_id=episode_id, reason="type_muted")
@@ -991,7 +1024,7 @@ async def alert_slack(
                 # to it even if the type is muted or alerts snoozed afterwards.
                 _ANNOUNCED.add(key)
                 _MUTED_UNANNOUNCED.discard(key)
-            elif (muted or snoozed) and key not in _ANNOUNCED:
+            elif (muted or snoozed or held) and key not in _ANNOUNCED:
                 _MUTED_UNANNOUNCED.add(key)
             if sent and resolution:
                 # The breach is over, so the next one must page immediately

@@ -14,6 +14,7 @@ The settle period here is long on purpose and is ended explicitly with
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pydantic
@@ -289,3 +290,42 @@ def test_settle_defaults_to_two_minutes_and_rejects_negatives():
     assert CircuitOpenStateChange().settle_sec == 120.0
     with pytest.raises(pydantic.ValidationError):
         CircuitOpenStateChange(settle_sec=-1)
+
+
+async def test_a_dry_account_is_held_for_the_daily_report_and_closes_silently(monkeypatch):
+    """A circuit tripped by a balance error pages nothing; history keeps it for the report."""
+    from serving.observability.alert_history import hooks
+    from serving.observability.alert_history.capture import BackendCapture, BackendIdentity
+    from serving.observability.report_only import apply_report_only_policy
+
+    records: list = []
+    identity = BackendIdentity(
+        source_namespace="test",
+        deployment_id="test",
+        target_environment="test",
+        source_instance_id="be_test",
+        process_id="test:1",
+        started_at=datetime(2026, 11, 29, tzinfo=UTC),
+    )
+    hooks.install(BackendCapture(identity, lambda r: records.append(r) or True, fence_secret=None))
+    apply_report_only_policy(enabled=True, categories=["concurrency", "credential"])
+    detail = (
+        '{"error":{"code":"1113","message":"Insufficient balance or no resource package. '
+        'Please recharge."}}'
+    )
+    registry = EndpointHealthRegistry()
+    try:
+        with _slack() as mock_post:
+            for _ in range(3):
+                registry.record_failure(ENDPOINT, reason="stream_exception", detail=detail)
+            await _drain()
+            assert _state(registry) == _CircuitState.OPEN
+            registry.record_success(ENDPOINT)
+            await _drain()
+            await _settle_elapsed()
+            assert _headings(mock_post) == []
+            assert not _STATE_TRANSITIONS.is_firing(KEY)
+    finally:
+        hooks.install(None)
+    held = [r for r in records if r.decision_reason == "report_only_credential"]
+    assert [(r.alert_key, r.endpoint_id) for r in held] == [(KEY, ENDPOINT)]
