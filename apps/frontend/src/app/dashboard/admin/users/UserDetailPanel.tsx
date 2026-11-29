@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { organizationPagesHref } from '@/components/features/admin/organizations/organizationStatus';
 import { useRef, useState, type ReactNode } from 'react';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
@@ -876,7 +877,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
           <div className="flex flex-wrap items-center gap-1.5 border-t border-gray-100 px-4 py-2.5 text-[12px] text-gray-700">
             <span className="mr-1 text-[11px] font-medium text-gray-500">Organization</span>
             <Link
-              href={`/dashboard/admin/organizations/${encodeURIComponent(detail.organization.id)}/overview`}
+              href={organizationPagesHref(detail.organization.id)}
               prefetch={false}
               className="font-medium text-gray-900 hover:underline"
             >
@@ -894,7 +895,9 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
                   ·
                 </span>
                 <span className="text-amber-700">
-                  Organization suspended: the gateway refuses this account until it is restored
+                  {detail.role === 'admin'
+                    ? 'Organization suspended: the admin role keeps this account working'
+                    : 'Organization suspended: the gateway refuses this account until it is restored'}
                 </span>
               </>
             ) : null}

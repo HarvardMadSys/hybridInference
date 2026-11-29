@@ -24,7 +24,8 @@ export function AdminTwoFactorGate({ children }: { children: ReactNode }) {
   const { status, isPending } = useTwoFactor();
   if (isPending) return null;
   const owed = status?.required ? status : null;
-  if (!owed || (owed.enabled && owed.session_verified)) return <>{children}</>;
+  if (passed(status)) return <>{children}</>;
+  if (!owed) return null;
 
   return (
     <div className="mx-auto mt-16 max-w-md rounded-xl bg-white p-6 shadow-sm ring-1 ring-gray-200">
@@ -47,6 +48,25 @@ export function AdminTwoFactorGate({ children }: { children: ReactNode }) {
       )}
     </div>
   );
+}
+
+type Status = ReturnType<typeof useTwoFactor>['status'];
+
+/** Whether administration is open: no second factor is owed, or this session gave it. */
+function passed(status: Status): boolean {
+  const owed = status?.required ? status : null;
+  return !owed || (owed.enabled && owed.session_verified);
+}
+
+/**
+ * Whether the gate lets administration through. A part of an Admin page drawn
+ * above the gate (a header that names what the page is about) reads an Admin
+ * route only once this is true: before it, the gateway answers 403
+ * `TWO_FACTOR_REQUIRED`, and the console would ask for a code a second time.
+ */
+export function useAdminTwoFactorPassed(): boolean {
+  const { status, isPending } = useTwoFactor();
+  return !isPending && passed(status);
 }
 
 function CodeForm() {

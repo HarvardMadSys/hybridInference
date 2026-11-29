@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseLimit, readLimit } from './limits';
+import { ORGANIZATION_LIMIT_MAX_USD, parseLimit, readLimit } from './limits';
 
 describe('a typed limit', () => {
   it('is an amount of zero or more, nothing, or not a limit at all', () => {
@@ -64,5 +64,18 @@ describe('a limit field, read for a save', () => {
     expect(readLimit('1000000', 80, 'USD', null)).toEqual({ problem: 'invalid' });
     // The gateway bounds the USD equivalent of an amount in another currency.
     expect(readLimit('1000000', 500, 'CNY', null)).toEqual({ amount: 1000000, changed: true });
+  });
+});
+
+describe('the highest limit the gateway takes in USD', () => {
+  it('is that of a member by default, and higher for an organization', () => {
+    expect(readLimit('2000000', null, 'USD', null)).toEqual({ problem: 'invalid' });
+    expect(readLimit('2000000', null, 'USD', null, ORGANIZATION_LIMIT_MAX_USD)).toEqual({
+      amount: 2_000_000,
+      changed: true,
+    });
+    expect(readLimit('10000000000', null, 'USD', null, ORGANIZATION_LIMIT_MAX_USD)).toEqual({
+      problem: 'invalid',
+    });
   });
 });

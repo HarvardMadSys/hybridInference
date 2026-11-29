@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,11 @@ vi.mock('@/components/features/admin/AdminFrame', async (importOriginal) => ({
       <main>{children}</main>
     </div>
   ),
+}));
+const gate = vi.hoisted(() => ({ passed: true }));
+vi.mock('@/components/features/twoFactor/AdminTwoFactorGate', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/features/twoFactor/AdminTwoFactorGate')>()),
+  useAdminTwoFactorPassed: () => gate.passed,
 }));
 vi.mock('@/lib/api/organization', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/organization')>()),
@@ -74,24 +79,20 @@ function Page() {
 }
 
 let client: QueryClient;
-function view() {
+function view(page: ReactNode = <Page />) {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <SiteConfigProvider initialConfig={buildTimeSiteConfig}>
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     </SiteConfigProvider>
   );
-  return render(
-    <PlatformOrganizationLayout>
-      <Page />
-    </PlatformOrganizationLayout>,
-    { wrapper },
-  );
+  return render(<PlatformOrganizationLayout>{page}</PlatformOrganizationLayout>, { wrapper });
 }
 
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   route.id = 'o-1';
   route.page = 'overview';
+  gate.passed = true;
   vi.mocked(getOrganization)
     .mockReset()
     .mockImplementation(async (root) => {
@@ -169,9 +170,34 @@ describe('the pages of one organization, for the platform administrator', () => 
     view();
 
     expect(await screen.findByRole('status')).toHaveTextContent(
-      'This organization is suspended. The gateway refuses its members: their sign-ins, their sessions and their API keys. Restore it on the Settings page.',
+      'This organization is suspended. The gateway refuses the sign-ins, the sessions and the API keys of its members, except a platform administrator. Restore it on the Settings page.',
     );
     expect(within(screen.getByRole('banner')).getByText('Suspended')).toBeInTheDocument();
+  });
+
+  it('read nothing while the second factor of the administrator is owed', async () => {
+    gate.passed = false;
+    // The pages are below the gate in the Admin frame; here only the header could read.
+    view(<p>a page</p>);
+
+    expect(await screen.findByRole('heading', { name: 'o-1' })).toBeInTheDocument();
+    expect(getOrganization).not.toHaveBeenCalled();
+  });
+
+  it('say when the organization could not be read, and read it again', async () => {
+    vi.mocked(getOrganization).mockRejectedValueOnce(
+      new APIError('HTTP_500', 'The gateway is not reachable.', 500),
+    );
+    view();
+
+    expect(
+      await screen.findByText(
+        'The organization could not be read, so its name and status are not shown.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'o-1' })).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
+    expect(await screen.findByRole('heading', { name: 'Example University' })).toBeInTheDocument();
   });
 
   it('say that an unknown organization does not exist, with the way back', async () => {

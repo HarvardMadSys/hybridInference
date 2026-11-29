@@ -3,6 +3,7 @@ import { readJson } from './detail';
 import { config } from '@/config/env';
 import type { Currency } from '@/lib/utils/money';
 import { OWN_ORGANIZATION_ROOT } from './organizationRoots';
+import { limitBody, queryString as query, type MonthlyLimit } from './organizationRequest';
 
 export { OWN_ORGANIZATION_ROOT, organizationRootFor } from './organizationRoots';
 
@@ -416,24 +417,7 @@ export interface AuditQuery {
   offset?: number;
 }
 
-/**
- * A monthly limit to save: the amount in the ledger currency, or `null` for
- * no limit. On a ledger that is not in USD the currency travels with it, so
- * the gateway refuses a page that was loaded before the ledger changed.
- */
-export interface MonthlyLimit {
-  amount: number | null;
-  currency: Currency;
-}
-
-function query(params: Record<string, string | number | undefined>): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== '') search.set(key, String(value));
-  }
-  const text = search.toString();
-  return text ? `?${text}` : '';
-}
+export type { MonthlyLimit } from './organizationRequest';
 
 async function read<T>(root: string, path: string): Promise<T> {
   return readJson<T>(await fetchWithAuth(API_BASE, `${root}${path}`));
@@ -454,12 +438,6 @@ async function write<T>(
           body: JSON.stringify(body),
         };
   return readJson<T>(await fetchWithAuth(API_BASE, `${root}${path}`, init));
-}
-
-function limitBody(limit: MonthlyLimit): Record<string, unknown> {
-  return limit.currency === 'USD'
-    ? { monthly_limit_usd: limit.amount }
-    : { monthly_limit: limit.amount, currency: limit.currency };
 }
 
 function member(userId: string): string {

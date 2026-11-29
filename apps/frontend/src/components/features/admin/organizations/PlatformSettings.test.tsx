@@ -10,7 +10,7 @@ import type { OrganizationList } from '@/lib/api/adminOrganizations';
 import type { MemberList, Organization, OrganizationMember } from '@/lib/api/organization';
 import { PlatformOrganizationScope } from '@/lib/hooks/organizationScope';
 import { APIError } from '@/lib/utils/errors';
-import { chooseOption } from '@/test-utils/select';
+import { openOptions } from '@/test-utils/select';
 
 const push = vi.fn();
 vi.mock('next/navigation', () => ({
@@ -194,13 +194,14 @@ describe('the Settings page of an organization, for the platform administrator',
     expect(getOrganization).toHaveBeenCalledWith('/admin/organizations/o-1');
     for (const name of [
       'Delete organization',
-      'Detach',
+      'Detach Example University SSO',
       'Attach connection',
       'Add administrator',
+      'Remove role of Yu Chen',
+      'Remove role of Jing Yang',
     ]) {
       expect(screen.getByRole('button', { name })).toBeInTheDocument();
     }
-    expect(screen.getAllByRole('button', { name: 'Remove role' })).toHaveLength(2);
     expect(screen.getByLabelText('Monthly limit of the organization (USD)')).toHaveValue('1000');
     platform.unmount();
 
@@ -210,13 +211,14 @@ describe('the Settings page of an organization, for the platform administrator',
     for (const name of [
       'Suspend organization',
       'Delete organization',
-      'Detach',
+      'Detach Example University SSO',
       'Attach connection',
-      'Remove role',
+      'Remove role of Yu Chen',
       'Add administrator',
     ]) {
       expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
     }
+    expect(screen.queryByRole('searchbox', { name: 'Find a member' })).not.toBeInTheDocument();
     expect(
       screen.queryByLabelText('Monthly limit of the organization (USD)'),
     ).not.toBeInTheDocument();
@@ -227,7 +229,9 @@ describe('the Settings page of an organization, for the platform administrator',
 
     const suspend = await opened('Suspend organization');
     expect(suspend).toHaveAccessibleName('Suspend Example University?');
-    expect(suspend).toHaveTextContent('The gateway refuses its 24 members at once');
+    expect(suspend).toHaveTextContent(
+      'The gateway refuses its 24 members: their sign-ins, their sessions and their API keys. It does not refuse a platform administrator.',
+    );
     fireEvent.click(within(suspend).getByRole('button', { name: 'Suspend organization' }));
     await waitFor(() => expect(suspendOrganization).toHaveBeenCalledWith('o-1'));
     expect(await screen.findByRole('button', { name: 'Restore organization' })).toBeInTheDocument();
@@ -245,11 +249,16 @@ describe('the Settings page of an organization, for the platform administrator',
 
     const dialog = await opened('Delete organization');
     expect(dialog).toHaveTextContent('This removes Example University. You cannot undo it.');
-    expect(dialog).toHaveTextContent('The gateway suspends the accounts of its 24 members');
+    expect(dialog).toHaveTextContent(
+      'The gateway suspends the accounts of its 24 members: the sessions end and the API keys are revoked. It does not suspend a platform administrator, or an account that waits for approval.',
+    );
     const box = within(dialog).getByRole('checkbox', {
       name: 'Turn off the SSO connections of this organization',
     });
     expect(box).toBeChecked();
+    expect(box).toHaveAccessibleDescription(
+      'Their SSO_PROVIDERS entries are switched off, so nobody signs in through them. Admin → Settings can switch them on again.',
+    );
     const confirm = within(dialog).getByRole('button', { name: 'Delete organization' });
     expect(confirm).toBeDisabled();
     const typed = within(dialog).getByLabelText('Type Example University to confirm');
@@ -310,8 +319,8 @@ describe('the Settings page of an organization, for the platform administrator',
       name: 'Turn off the SSO connections of this organization',
     });
     fireEvent.click(box);
-    expect(dialog).toHaveTextContent(
-      'The entries stay on. A person who signs in through one for the first time then gets a personal account, in no organization.',
+    expect(box).toHaveAccessibleDescription(
+      'The entries stay on. Where an entry makes accounts (auto_create), a person who signs in through it for the first time gets a personal account, in no organization.',
     );
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
     await waitFor(() =>
@@ -323,6 +332,35 @@ describe('the Settings page of an organization, for the platform administrator',
     );
     await waitFor(() => expect(push).toHaveBeenCalledWith('/dashboard/admin/organizations'));
   });
+
+  it.each(['organization_changed', 'confirm_name_mismatch'])(
+    'reads the organization again after a refusal %s',
+    async (code) => {
+      vi.mocked(deleteOrganization).mockRejectedValueOnce(
+        new APIError('HTTP_409', 'The organization changed. Nothing was deleted.', 409, {
+          organization_refusal: code,
+        }),
+      );
+      view();
+      const dialog = await opened('Delete organization');
+      const reads = vi.mocked(getOrganization).mock.calls.length;
+      fireEvent.change(within(dialog).getByLabelText('Type Example University to confirm'), {
+        target: { value: 'Example University' },
+      });
+      fireEvent.change(within(dialog).getByLabelText('Your password'), {
+        target: { value: 'my password' },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
+
+      // The dialog keeps the name it was opened with: it says to open it again.
+      expect(
+        await within(dialog).findByText(
+          'The organization changed. Nothing was deleted. Close this dialog and open it again: the page now reads the organization as it is.',
+        ),
+      ).toBeVisible();
+      await waitFor(() => expect(getOrganization).toHaveBeenCalledTimes(reads + 1));
+    },
+  );
 
   it('reads the organization again when it changed while it was deleted', async () => {
     vi.mocked(deleteOrganization).mockRejectedValueOnce(
@@ -365,7 +403,7 @@ describe('the Settings page of an organization, for the platform administrator',
       ),
     );
 
-    const detach = await opened('Detach');
+    const detach = await opened('Detach Example University SSO');
     expect(detach).toHaveAccessibleName('Detach Example University SSO?');
     expect(detach).toHaveTextContent('The members of Example University stay members.');
     fireEvent.click(within(detach).getByRole('button', { name: 'Detach connection' }));
@@ -380,8 +418,12 @@ describe('the Settings page of an organization, for the platform administrator',
       name: 'Member to give the administrator role',
     });
     await waitFor(() => expect(picker).toHaveTextContent('Lei Wang · lei.wang@example.edu'));
-    expect(() => chooseOption('Member to give the administrator role', /Root/)).toThrow();
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    expect(
+      within(openOptions(picker))
+        .getAllByRole('option')
+        .map((option) => option.textContent),
+    ).toEqual(['Lei Wang · lei.wang@example.edu']);
+    fireEvent.keyDown(picker, { key: 'Escape' });
 
     const give = await opened('Add administrator');
     expect(give).toHaveAccessibleName(
@@ -395,12 +437,27 @@ describe('the Settings page of an organization, for the platform administrator',
       expect(setOrganizationRole).toHaveBeenCalledWith('o-1', 'u-lei', 'admin', 'my password'),
     );
 
-    fireEvent.click(screen.getAllByRole('button', { name: 'Remove role' })[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove role of Yu Chen' }));
     const take = await screen.findByRole('dialog');
     expect(take).toHaveAccessibleName('Take back the role of Yu Chen?');
     fireEvent.click(within(take).getByRole('button', { name: 'Remove role' }));
     await waitFor(() =>
       expect(setOrganizationRole).toHaveBeenLastCalledWith('o-1', 'u-yu', 'member', undefined),
+    );
+  });
+
+  it('takes a limit of an organization above the highest limit of a member', async () => {
+    view();
+    const field = await screen.findByLabelText('Monthly limit of the organization (USD)');
+    fireEvent.change(field, { target: { value: '2000000' } });
+    fireEvent.click(
+      within(field.closest('form') as HTMLElement).getByRole('button', { name: 'Save' }),
+    );
+    await waitFor(() =>
+      expect(setOrganizationLimit).toHaveBeenCalledWith('o-1', {
+        amount: 2000000,
+        currency: 'USD',
+      }),
     );
   });
 
@@ -466,11 +523,107 @@ describe('the choices of the Settings page, while they are read', () => {
     expect(
       await screen.findByText('The members could not be read, so no administrator can be added.'),
     ).toBeVisible();
+    // The search stays: its text can be changed, or the read tried again.
+    expect(screen.getByRole('searchbox', { name: 'Find a member' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('button', { name: 'Add administrator' })).toBeEnabled();
     expect(listOrganizationMembers).toHaveBeenLastCalledWith(
-      { status: 'active', sortBy: 'name', order: 'asc', limit: 500 },
+      { status: 'active', sortBy: 'name', order: 'asc', limit: 50 },
       '/admin/organizations/o-1',
     );
+  });
+
+  it('send to the search when the first members by name are all administrators', async () => {
+    vi.mocked(listOrganizationMembers).mockResolvedValue({
+      total: 120,
+      members: [MEMBERS.members[1], MEMBERS.members[2]],
+    });
+    view();
+
+    expect(
+      await screen.findByText(
+        'The first 50 members by name are administrators already. Find the others with the search.',
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add administrator' })).toBeDisabled();
+  });
+
+  it('say nothing of a search while it is read, and then what it found', async () => {
+    let found: (list: MemberList) => void = () => {};
+    vi.mocked(listOrganizationMembers).mockImplementation((query) =>
+      query.search
+        ? new Promise((resolve) => {
+            found = resolve;
+          })
+        : Promise.resolve({ total: 120, members: [MEMBERS.members[1], MEMBERS.members[2]] }),
+    );
+    view();
+    const hint = await screen.findByText(
+      'The first 50 members by name are administrators already. Find the others with the search.',
+    );
+
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find a member' }), {
+      target: { value: 'zoe' },
+    });
+    // While the search is read, the hint does not speak of it.
+    await waitFor(() => expect(hint).toBeEmptyDOMElement());
+    expect(
+      screen.queryByText('No active member that is not an administrator matches this search.'),
+    ).not.toBeInTheDocument();
+
+    await act(async () =>
+      found({
+        total: 1,
+        members: [
+          member({ user_id: 'u-zoe', email: 'zoe.zhou@example.edu', user_name: 'Zoe Zhou' }),
+        ],
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('combobox', { name: 'Member to give the administrator role' }),
+      ).toHaveTextContent('Zoe Zhou · zoe.zhou@example.edu'),
+    );
+  });
+
+  it('find a member to give the role on the gateway, beyond the first members by name', async () => {
+    vi.mocked(listOrganizationMembers).mockImplementation(async (query) =>
+      query.search
+        ? {
+            total: 1,
+            members: [
+              member({ user_id: 'u-zoe', email: 'zoe.zhou@example.edu', user_name: 'Zoe Zhou' }),
+            ],
+          }
+        : { total: 120, members: MEMBERS.members },
+    );
+    view();
+
+    const hint = await screen.findByText(
+      'The first 50 members by name. Find the others with the search.',
+    );
+    // Said to a screen reader too: a live region that the choice points to.
+    expect(hint).toHaveAttribute('role', 'status');
+    expect(
+      screen.getByRole('combobox', { name: 'Member to give the administrator role' }),
+    ).toHaveAccessibleDescription('The first 50 members by name. Find the others with the search.');
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find a member' }), {
+      target: { value: ' zoe ' },
+    });
+    const picker = screen.getByRole('combobox', { name: 'Member to give the administrator role' });
+    await waitFor(() => expect(picker).toHaveTextContent('Zoe Zhou · zoe.zhou@example.edu'));
+    expect(listOrganizationMembers).toHaveBeenLastCalledWith(
+      { status: 'active', search: 'zoe', sortBy: 'name', order: 'asc', limit: 50 },
+      '/admin/organizations/o-1',
+    );
+
+    vi.mocked(listOrganizationMembers).mockResolvedValue({ total: 0, members: [] });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Find a member' }), {
+      target: { value: 'nobody' },
+    });
+    expect(
+      await screen.findByText('No active member that is not an administrator matches this search.'),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add administrator' })).toBeDisabled();
   });
 });

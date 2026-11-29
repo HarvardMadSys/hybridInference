@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import { organizationPagesHref } from '@/components/features/admin/organizations/organizationStatus';
 
 export default async function PlatformOrganizationIndexPage({
   params,
@@ -6,5 +7,5 @@ export default async function PlatformOrganizationIndexPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  redirect(`/dashboard/admin/organizations/${encodeURIComponent(id)}/overview`);
+  redirect(organizationPagesHref(id));
 }

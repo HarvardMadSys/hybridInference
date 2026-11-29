@@ -215,13 +215,27 @@ export function useOrganizationAudit(params: AuditQuery) {
   });
 }
 
+/** The account lists of Admin → Users, which show the status of each account. */
+export const ADMIN_USERS_QUERY_KEY = ['admin', 'users'] as const;
+
 function useOrganizationWrite<V>(write: (variables: V, root: string) => Promise<unknown>) {
   const queryClient = useQueryClient();
-  const { id, apiRoot } = useOrganizationScope();
+  const { id, apiRoot, reader } = useOrganizationScope();
   return useMutation({
     mutationKey: writeKey(id),
     mutationFn: (variables: V) => write(variables, apiRoot),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: organizationQueryKey(id) }),
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: organizationQueryKey(id) }),
+        // A member action of the platform administrator also changes the account in
+        // Admin → Users, and the organization may be the reader's own as well.
+        ...(reader === 'platform'
+          ? [
+              queryClient.invalidateQueries({ queryKey: ADMIN_USERS_QUERY_KEY }),
+              queryClient.invalidateQueries({ queryKey: organizationQueryKey(null) }),
+            ]
+          : []),
+      ]),
   });
 }
 

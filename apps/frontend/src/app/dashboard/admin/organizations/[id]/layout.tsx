@@ -2,13 +2,18 @@
 
 import type { ReactNode } from 'react';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, usePathname } from 'next/navigation';
 import { AdminBackLink, AdminFrame } from '@/components/features/admin/AdminFrame';
 import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
 import { BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
 import { OrganizationTabNav } from '@/components/features/organization/OrganizationTabNav';
-import { OrganizationPeriodProvider } from '@/components/features/organization/parts';
+import {
+  OrganizationPeriodProvider,
+  RetryButton,
+  useFailedRead,
+} from '@/components/features/organization/parts';
+import { useAdminTwoFactorPassed } from '@/components/features/twoFactor/AdminTwoFactorGate';
 import { useOrganization } from '@/lib/hooks/queries/useOrganization';
 import { PlatformOrganizationScope } from '@/lib/hooks/organizationScope';
 import { APIError } from '@/lib/utils/errors';
@@ -33,9 +38,14 @@ export default function PlatformOrganizationLayout({ children }: { children: Rea
 }
 
 function OrganizationFrame({ id, children }: { id: string; children: ReactNode }) {
-  const query = useOrganization();
+  // The header is drawn above the gate of the second factor: it reads the
+  // organization only once the gate lets administration through.
+  const query = useOrganization(useAdminTwoFactorPassed());
   const { data } = query;
+  const read = useFailedRead(query);
   const missing = query.error instanceof APIError && query.error.statusCode === 404;
+  // The Settings page reads the same organization and says itself that the read failed.
+  const onSettings = (usePathname() ?? '').endsWith('/settings');
 
   return (
     <AdminFrame
@@ -71,11 +81,22 @@ function OrganizationFrame({ id, children }: { id: string; children: ReactNode }
         </div>
       ) : (
         <OrganizationPeriodProvider>
+          {read.failed && !data && !onSettings ? (
+            <div className="mt-4">
+              <AdminNotice
+                role="alert"
+                action={<RetryButton busy={read.retrying} onRetry={() => void query.refetch()} />}
+              >
+                The organization could not be read, so its name and status are not shown.
+              </AdminNotice>
+            </div>
+          ) : null}
           {data?.status === 'suspended' ? (
             <div className="mt-4">
               <AdminNotice tone="warning" role="status">
-                This organization is suspended. The gateway refuses its members: their sign-ins,
-                their sessions and their API keys. Restore it on the Settings page.
+                This organization is suspended. The gateway refuses the sign-ins, the sessions and
+                the API keys of its members, except a platform administrator. Restore it on the
+                Settings page.
               </AdminNotice>
             </div>
           ) : null}

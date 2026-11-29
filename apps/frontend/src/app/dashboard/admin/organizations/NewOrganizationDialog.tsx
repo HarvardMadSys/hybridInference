@@ -4,7 +4,7 @@ import { useId, useRef, useState } from 'react';
 import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
 import { FORM_LABEL } from '@/components/features/admin/adminStyles';
 import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
-import { readLimit } from '@/components/features/organization/limits';
+import { ORGANIZATION_LIMIT_MAX_USD, readLimit } from '@/components/features/organization/limits';
 import { RetryButton } from '@/components/features/organization/parts';
 import { InputField } from '@/components/ui/InputField';
 import { Select } from '@/components/ui/Select';
@@ -59,7 +59,7 @@ export function NewOrganizationDialog({
       setError('Choose an SSO connection.');
       return;
     }
-    const read = readLimit(limit, null, currency, null);
+    const read = readLimit(limit, null, currency, null, ORGANIZATION_LIMIT_MAX_USD);
     if ('problem' in read) {
       setError(`Enter an amount in ${currency}, such as 500 or 1200.50, or leave it empty.`);
       return;

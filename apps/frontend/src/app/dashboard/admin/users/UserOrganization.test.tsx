@@ -264,6 +264,24 @@ describe('the organization of an account in the Users table', () => {
     expect(cell('jing.yang@example.edu')).not.toHaveTextContent('suspended');
   });
 
+  it('does not say that the gateway refuses an account with the admin role', () => {
+    const platform = {
+      ...member,
+      id: 'user-9',
+      email: 'root@platform.example.org',
+      role: 'admin' as const,
+      organization: { ...member.organization, status: 'suspended' as const },
+    };
+    table([platform], true);
+
+    const cell = (screen.getByText('root@platform.example.org').closest('tr') as HTMLElement)
+      .children[2] as HTMLElement;
+    expect(within(cell).getByText('suspended')).toHaveAttribute(
+      'title',
+      'The organization is suspended. The admin role keeps this account working.',
+    );
+  });
+
   it('says in the details of an account that its organization is suspended, and links the organization', async () => {
     const held = {
       ...member,

@@ -1,5 +1,6 @@
 import type { StatusTone } from '@/components/features/console-shared/StatusPill';
 import type { OrganizationStatus } from '@/lib/api/organization';
+import { organizationPagesRoot } from '@/lib/api/organizationRoots';
 
 /**
  * The pill of an organization's status. A suspended organization has the
@@ -20,7 +21,7 @@ export function organizationStatusTone(status: OrganizationStatus | undefined): 
       };
 }
 
-/** Where the pages of one organization start. */
+/** One page of an organization, for the platform administrator: its Overview by default. */
 export function organizationPagesHref(id: string, page = 'overview'): string {
-  return `/dashboard/admin/organizations/${encodeURIComponent(id)}/${page}`;
+  return `${organizationPagesRoot(id)}/${page}`;
 }

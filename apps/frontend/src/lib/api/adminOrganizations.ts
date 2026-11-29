@@ -1,12 +1,8 @@
 import { fetchWithAuth } from './client';
 import { apiErrorFromResponse } from './detail';
 import { config } from '@/config/env';
-import type {
-  MonthlyLimit,
-  Organization,
-  OrganizationPeriod,
-  OrganizationRole,
-} from './organization';
+import type { Organization, OrganizationPeriod, OrganizationRole } from './organization';
+import { limitBody, queryString as query, type MonthlyLimit } from './organizationRequest';
 import { organizationRootFor } from './organizationRoots';
 import { APIError } from '@/lib/utils/errors';
 import type { Currency } from '@/lib/utils/money';
@@ -139,27 +135,12 @@ export function organizationRefusal(error: unknown): string | null {
   return typeof code === 'string' ? code : null;
 }
 
-function query(params: Record<string, string | number | undefined>): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== '') search.set(key, String(value));
-  }
-  const text = search.toString();
-  return text ? `?${text}` : '';
-}
-
 async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit =
     body === undefined
       ? { method }
       : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   return answer<T>(await fetchWithAuth(API_BASE, path, init));
-}
-
-function limitBody(limit: MonthlyLimit): Record<string, unknown> {
-  return limit.currency === 'USD'
-    ? { monthly_limit_usd: limit.amount }
-    : { monthly_limit: limit.amount, currency: limit.currency };
 }
 
 export async function listOrganizations(params: OrganizationListQuery): Promise<OrganizationList> {
@@ -229,7 +210,10 @@ export async function setOrganizationRole(
   );
 }
 
-/** The gateway refuses the members of a suspended organization; nothing else changes. */
+/**
+ * The gateway refuses the members of a suspended organization, except a
+ * platform administrator; nothing else changes.
+ */
 export function suspendOrganization(id: string): Promise<Organization> {
   return send<Organization>('POST', `${organizationRootFor(id)}/suspend`);
 }
@@ -238,7 +222,10 @@ export function restoreOrganization(id: string): Promise<Organization> {
   return send<Organization>('POST', `${organizationRootFor(id)}/restore`);
 }
 
-/** Delete an organization. This cannot be undone: its active members are suspended. */
+/**
+ * Delete an organization. This cannot be undone: its active members are
+ * suspended, except a platform administrator.
+ */
 export function deleteOrganization(
   id: string,
   input: DeleteOrganization,

@@ -12,3 +12,8 @@ export const OWN_ORGANIZATION_ROOT = '/user/organization';
 export function organizationRootFor(id: string): string {
   return `/admin/organizations/${encodeURIComponent(id)}`;
 }
+
+/** The console's pages of one organization, for the platform administrator. */
+export function organizationPagesRoot(id: string): string {
+  return `/dashboard/admin/organizations/${encodeURIComponent(id)}`;
+}

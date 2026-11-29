@@ -1,7 +1,11 @@
 'use client';
 
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
-import { OWN_ORGANIZATION_ROOT, organizationRootFor } from '@/lib/api/organizationRoots';
+import {
+  OWN_ORGANIZATION_ROOT,
+  organizationPagesRoot,
+  organizationRootFor,
+} from '@/lib/api/organizationRoots';
 
 /**
  * Which organization the pages of the organization console show, and to whom.
@@ -37,7 +41,7 @@ export function platformOrganizationScope(id: string): OrganizationScope {
   return {
     id,
     apiRoot: organizationRootFor(id),
-    pagesRoot: `/dashboard/admin/organizations/${encodeURIComponent(id)}`,
+    pagesRoot: organizationPagesRoot(id),
     reader: 'platform',
   };
 }

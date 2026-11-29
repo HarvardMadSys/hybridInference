@@ -14,7 +14,7 @@ import {
 } from '@/lib/api/adminOrganizations';
 import type { MonthlyLimit, OrganizationRole } from '@/lib/api/organization';
 import { useMoney } from '@/lib/hooks/useMoney';
-import { organizationQueryKey } from './useOrganization';
+import { ADMIN_USERS_QUERY_KEY, organizationQueryKey } from './useOrganization';
 
 const THIRTY_S = 30 * 1000;
 
@@ -23,9 +23,6 @@ const THIRTY_S = 30 * 1000;
  * filter of Admin → Users reads (`['admin', 'organizations', 'names']`).
  */
 export const ADMIN_ORGANIZATIONS_QUERY_KEY = ['admin', 'organizations'] as const;
-
-/** The account lists of Admin → Users, which show the organization of each account. */
-const ADMIN_USERS_QUERY_KEY = ['admin', 'users'] as const;
 
 /** The list of organizations, with the usage of a period when it names one. */
 export function useAdminOrganizationList(params: OrganizationListQuery) {
@@ -43,7 +40,8 @@ export function useAdminOrganizationList(params: OrganizationListQuery) {
  * A change that the platform administrator makes to one organization. It
  * changes the list, the pages of that organization and the accounts of Admin →
  * Users together, so all three are read again before the change is reported
- * done.
+ * done. The organization may also be the reader's own, so its own console is
+ * read again too.
  */
 function usePlatformWrite<V, R>(id: string | null, write: (variables: V) => Promise<R>) {
   const queryClient = useQueryClient();
@@ -53,6 +51,7 @@ function usePlatformWrite<V, R>(id: string | null, write: (variables: V) => Prom
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ADMIN_ORGANIZATIONS_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: ADMIN_USERS_QUERY_KEY }),
+        queryClient.invalidateQueries({ queryKey: organizationQueryKey(null) }),
         id === null
           ? Promise.resolve()
           : queryClient.invalidateQueries({ queryKey: organizationQueryKey(id) }),
@@ -109,6 +108,8 @@ export function useDeleteOrganization(id: string) {
       return Promise.all([
         queryClient.invalidateQueries({ queryKey: ADMIN_ORGANIZATIONS_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: ADMIN_USERS_QUERY_KEY }),
+        // The organization may also have been the reader's own.
+        queryClient.invalidateQueries({ queryKey: organizationQueryKey(null) }),
       ]);
     },
   });

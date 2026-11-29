@@ -261,7 +261,11 @@ export function UserRow({
                   {user.organization.status === 'suspended' ? (
                     <span
                       className="text-amber-700"
-                      title="The organization is suspended: the gateway refuses this account."
+                      title={
+                        user.role === 'admin'
+                          ? 'The organization is suspended. The admin role keeps this account working.'
+                          : 'The organization is suspended: the gateway refuses this account.'
+                      }
                     >
                       suspended
                     </span>

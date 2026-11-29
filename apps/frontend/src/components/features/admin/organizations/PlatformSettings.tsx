@@ -21,8 +21,14 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { Select } from '@/components/ui/Select';
-import { readLimit } from '@/components/features/organization/limits';
-import { LimitBar, RetryButton, useFailedRead } from '@/components/features/organization/parts';
+import { ORGANIZATION_LIMIT_MAX_USD, readLimit } from '@/components/features/organization/limits';
+import { SearchBox } from '@/components/features/console-shared/SearchBox';
+import {
+  LimitBar,
+  RetryButton,
+  SEARCH_MAX_LENGTH,
+  useFailedRead,
+} from '@/components/features/organization/parts';
 import { memberName } from '@/components/features/organization/text';
 import { connectionChoice, organizationRefusal } from '@/lib/api/adminOrganizations';
 import type {
@@ -73,12 +79,14 @@ function BoxRef({
   hint: (checked: boolean) => string;
 }) {
   const [checked, setChecked] = useState(valueRef.current);
+  const hintId = useId();
   return (
     <div>
       <label className="flex items-start gap-2 text-[13px] text-gray-900">
         <input
           type="checkbox"
           className={`${CHECKBOX} mt-0.5`}
+          aria-describedby={hintId}
           checked={checked}
           onChange={(event) => {
             valueRef.current = event.target.checked;
@@ -87,7 +95,9 @@ function BoxRef({
         />
         {label}
       </label>
-      <p className={`${FIELD_HINT} ml-6`}>{hint(checked)}</p>
+      <p id={hintId} className={`${FIELD_HINT} ml-6`}>
+        {hint(checked)}
+      </p>
     </div>
   );
 }
@@ -116,9 +126,9 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
       busyLabel: 'Suspending…',
       body: (
         <p>
-          The gateway refuses its {members(organization.member_count)} at once: their sign-ins,
-          their sessions and their API keys. Nothing is deleted, and a restore brings everything
-          back.
+          The gateway refuses its {members(organization.member_count)}: their sign-ins, their
+          sessions and their API keys. It does not refuse a platform administrator. Nothing is
+          deleted, and a restore brings everything back.
         </p>
       ),
       run: async () => {
@@ -158,7 +168,8 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
           <ul className="list-disc space-y-1 pl-5">
             <li>
               The gateway suspends the accounts of its {members(organization.member_count)}: the
-              sessions end and the API keys are revoked.
+              sessions end and the API keys are revoked. It does not suspend a platform
+              administrator, or an account that waits for approval.
             </li>
             <li>The memberships, the administrators and the limits are removed.</li>
             <li>Its SSO connections belong to no organization.</li>
@@ -170,7 +181,7 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
             hint={(checked) =>
               checked
                 ? 'Their SSO_PROVIDERS entries are switched off, so nobody signs in through them. Admin → Settings can switch them on again.'
-                : 'The entries stay on. A person who signs in through one for the first time then gets a personal account, in no organization.'
+                : 'The entries stay on. Where an entry makes accounts (auto_create), a person who signs in through it for the first time gets a personal account, in no organization.'
             }
           />
           {withoutPassword ? null : <p>Confirm with your password.</p>}
@@ -194,10 +205,19 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
           );
         } catch (error) {
           const code = organizationRefusal(error);
-          if (code === 'organization_changed' || code === 'settings_changed') {
-            // The organization or the settings changed meanwhile: show them as they are now.
+          if (
+            code === 'organization_changed' ||
+            code === 'settings_changed' ||
+            code === 'confirm_name_mismatch'
+          ) {
+            // The organization (its name) or the settings changed meanwhile: show them as they
+            // are now. This dialog keeps the name it was opened with, so the next try needs a
+            // new dialog.
             void queryClient.invalidateQueries({ queryKey: organizationQueryKey(organization.id) });
             void queryClient.invalidateQueries({ queryKey: ADMIN_ORGANIZATIONS_QUERY_KEY });
+            throw new Error(
+              `${getErrorMessage(error)} Close this dialog and open it again: the page now reads the organization as it is.`,
+            );
           }
           throw error;
         }
@@ -267,6 +287,7 @@ export function DetachConnection({
       <button
         type="button"
         className={BUTTON_SECONDARY}
+        aria-label={`Detach ${label}`}
         disabled={confirmation.busy}
         onClick={() =>
           confirmation.request({
@@ -395,6 +416,7 @@ export function RemoveAdministrator({
       <button
         type="button"
         className={BUTTON_SECONDARY}
+        aria-label={`Remove role of ${name}`}
         disabled={confirmation.busy}
         onClick={() =>
           confirmation.request({
@@ -421,11 +443,16 @@ export function RemoveAdministrator({
   );
 }
 
+/** How many members the choice of a new administrator shows: a search finds the others. */
+const CHOICES = 50;
+const SEARCH_DELAY_MS = 300;
+
 /**
  * Give a member the administrator role. The member list of the organization
  * gives the choices: active members that are not administrators, of the
- * organization or of the platform. The platform administrator confirms, as for
- * a higher role in Admin → Users.
+ * organization or of the platform, the first by name, or those that a search
+ * by name or email finds on the gateway. The platform administrator confirms,
+ * as for a higher role in Admin → Users.
  */
 export function AddAdministrator({ organization }: { organization: Organization }) {
   const toast = useAccountToast();
@@ -434,11 +461,18 @@ export function AddAdministrator({ organization }: { organization: Organization 
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   const password = useRef('');
+  const [searchInput, setSearchInput] = useState('');
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(searchInput.trim()), SEARCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
   const query = useOrganizationMembers({
     status: 'active',
+    search: search || undefined,
     sortBy: 'name',
     order: 'asc',
-    limit: 500,
+    limit: CHOICES,
   });
   const read = useFailedRead(query);
   const choices = query.data?.members.filter(
@@ -446,92 +480,125 @@ export function AddAdministrator({ organization }: { organization: Organization 
   );
   const [chosen, setChosen] = useState('');
   const selectId = useId();
+  const hintId = useId();
   const userId =
     choices && choices.some((member) => member.user_id === chosen)
       ? chosen
       : (choices?.[0]?.user_id ?? '');
   const picked = choices?.find((member) => member.user_id === userId);
+  const more = !!query.data && query.data.total > query.data.members.length;
+  // What the choice holds, said where a screen reader hears it: the hint is a
+  // live region, and the choice and the button point to it. While a new search
+  // is read, the choice still holds the answer of the one before: the hint
+  // then says nothing, so that it never speaks of a search it has no answer for.
+  let hint: string | null = null;
+  if (choices && !query.isPlaceholderData) {
+    if (choices.length === 0) {
+      hint = more
+        ? search
+          ? `The first ${CHOICES} members that match are administrators already. Narrow the search.`
+          : `The first ${CHOICES} members by name are administrators already. Find the others with the search.`
+        : search
+          ? 'No active member that is not an administrator matches this search.'
+          : 'No active member can be given the role: each one is an administrator already.';
+    } else if (more) {
+      hint = search
+        ? `The first ${CHOICES} members that match. Narrow the search to find the others.`
+        : `The first ${CHOICES} members by name. Find the others with the search.`;
+    }
+  }
 
-  if (read.failed && !choices) {
-    return (
-      <AdminNotice
-        role="alert"
-        action={<RetryButton busy={read.retrying} onRetry={() => void query.refetch()} />}
-      >
-        The members could not be read, so no administrator can be added.
-      </AdminNotice>
-    );
-  }
-  if (choices && choices.length === 0) {
-    return (
-      <p className="text-[12px] text-gray-500">
-        No active member can be given the role: each one is an administrator already.
-      </p>
-    );
-  }
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Select
-        id={selectId}
-        aria-label="Member to give the administrator role"
-        value={userId}
-        onValueChange={setChosen}
-        options={(choices ?? []).map((member) => {
-          const name = memberName(member);
-          return {
-            value: member.user_id,
-            label: member.email && member.email !== name ? `${name} · ${member.email}` : name,
-            keywords: member.email ?? undefined,
-          };
-        })}
-        placeholder="Loading…"
-        searchPlaceholder="Search members"
-        disabled={!choices || confirmation.busy}
-        className="min-w-[16rem]"
-      />
-      <button
-        type="button"
-        className={BUTTON_SECONDARY}
-        disabled={!picked || confirmation.busy}
-        onClick={() => {
-          if (!picked) return;
-          const name = memberName(picked);
-          password.current = '';
-          confirmation.request({
-            title: `Give ${name} the administrator role of ${organization.name}?`,
-            confirmLabel: 'Add administrator',
-            busyLabel: 'Adding…',
-            body: (
-              <div className="space-y-2">
-                <p>
-                  An organization administrator reads the usage of each member, sets their limits
-                  and models, and removes members.
-                  {withoutPassword ? null : ' Confirm with your password.'}
-                </p>
-                <ReauthPassword valueRef={password} label="Your password" />
-              </div>
-            ),
-            run: async () => {
-              const given = password.current;
-              if (!given && !withoutPassword) {
-                throw new Error('Enter your password to give the role.');
-              }
-              await spendSso(() =>
-                setRole.mutateAsync({
-                  userId: picked.user_id,
-                  role: 'admin',
-                  ...(given ? { password: given } : {}),
-                }),
-              );
-              password.current = '';
-              toast.success(`${name} is an administrator of ${organization.name}.`);
-            },
-          });
-        }}
-      >
-        Add administrator
-      </button>
-      {confirmation.dialog}
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        {/* The search has the width of the choice beside it, not that of the whole row. */}
+        <div className="flex w-full sm:w-72">
+          <SearchBox
+            value={searchInput}
+            onChange={setSearchInput}
+            placeholder="Find a member by name or email"
+            label="Find a member"
+            maxLength={SEARCH_MAX_LENGTH}
+          />
+        </div>
+        <Select
+          id={selectId}
+          aria-label="Member to give the administrator role"
+          value={userId}
+          onValueChange={setChosen}
+          options={(choices ?? []).map((member) => {
+            const name = memberName(member);
+            return {
+              value: member.user_id,
+              label: member.email && member.email !== name ? `${name} · ${member.email}` : name,
+              keywords: member.email ?? undefined,
+            };
+          })}
+          placeholder={
+            choices ? 'No member to choose' : read.failed ? 'Members not read' : 'Loading…'
+          }
+          searchPlaceholder="Search these members"
+          disabled={!choices || choices.length === 0 || confirmation.busy}
+          aria-describedby={hint ? hintId : undefined}
+          className="min-w-[16rem]"
+        />
+        <button
+          type="button"
+          className={BUTTON_SECONDARY}
+          disabled={!picked || confirmation.busy}
+          aria-describedby={hint ? hintId : undefined}
+          onClick={() => {
+            if (!picked) return;
+            const name = memberName(picked);
+            password.current = '';
+            confirmation.request({
+              title: `Give ${name} the administrator role of ${organization.name}?`,
+              confirmLabel: 'Add administrator',
+              busyLabel: 'Adding…',
+              body: (
+                <div className="space-y-2">
+                  <p>
+                    An organization administrator reads the usage of each member, sets their limits
+                    and models, and removes members.
+                    {withoutPassword ? null : ' Confirm with your password.'}
+                  </p>
+                  <ReauthPassword valueRef={password} label="Your password" />
+                </div>
+              ),
+              run: async () => {
+                const given = password.current;
+                if (!given && !withoutPassword) {
+                  throw new Error('Enter your password to give the role.');
+                }
+                await spendSso(() =>
+                  setRole.mutateAsync({
+                    userId: picked.user_id,
+                    role: 'admin',
+                    ...(given ? { password: given } : {}),
+                  }),
+                );
+                password.current = '';
+                toast.success(`${name} is an administrator of ${organization.name}.`);
+              },
+            });
+          }}
+        >
+          Add administrator
+        </button>
+        {confirmation.dialog}
+      </div>
+      {/* A failed read keeps the search: the text can be changed, or the same read tried again. */}
+      {read.failed && !choices ? (
+        <AdminNotice
+          role="alert"
+          action={<RetryButton busy={read.retrying} onRetry={() => void query.refetch()} />}
+        >
+          The members could not be read, so no administrator can be added.
+        </AdminNotice>
+      ) : null}
+      <p id={hintId} role="status" className={FIELD_HINT}>
+        {hint}
+      </p>
     </div>
   );
 }
@@ -559,7 +626,7 @@ export function OrganizationLimit({ organization }: { organization: Organization
     }
   }, [initial]);
 
-  const read = readLimit(value, stored, currency, null);
+  const read = readLimit(value, stored, currency, null, ORGANIZATION_LIMIT_MAX_USD);
   const unchanged = 'amount' in read && !read.changed;
 
   async function submit(): Promise<void> {

@@ -401,7 +401,7 @@ describe('an organization that the platform administrator opened', () => {
     ]);
   });
 
-  it('sends a write below its root, and reads again only the answers of that organization', async () => {
+  it('sends a write below its root, and reads again that organization and the accounts of Admin → Users', async () => {
     const { client, wrapper } = platformWrapperFor('o-2');
     const invalidate = vi.spyOn(client, 'invalidateQueries');
     const { result } = renderHook(() => useRemoveOrganizationMember(), { wrapper });
@@ -411,7 +411,12 @@ describe('an organization that the platform administrator opened', () => {
     });
 
     expect(api.removeOrganizationMember).toHaveBeenCalledWith('u-mei', '/admin/organizations/o-2');
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: organizationQueryKey('o-2') });
+    expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
+      ['organization', 'o-2'],
+      ['admin', 'users'],
+      // The organization may also be the reader's own.
+      ['organization', null],
+    ]);
     expect(organizationQueryKey('o-2')).toEqual(['organization', 'o-2']);
   });
 
