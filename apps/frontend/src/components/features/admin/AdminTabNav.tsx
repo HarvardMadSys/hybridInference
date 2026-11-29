@@ -7,6 +7,7 @@ import { useRevealCurrent } from '@/components/ui/useRevealCurrent';
 
 const TABS = [
   { slug: 'users', label: 'Users' },
+  { slug: 'organizations', label: 'Organizations' },
   { slug: 'requests', label: 'Recent Requests' },
   { slug: 'providers', label: 'Providers' },
   { slug: 'routing', label: 'Routing' },

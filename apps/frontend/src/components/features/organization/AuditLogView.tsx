@@ -1,7 +1,6 @@
 'use client';
 
 import { Fragment, useEffect, useId, useState } from 'react';
-import { useAuth } from '@/components/providers';
 import { useLocale } from '@/components/providers/LocaleProvider';
 import { useT } from '@/components/providers/useT';
 import {
@@ -23,7 +22,7 @@ import {
 } from '@/components/features/console-shared/AuditEntryDetails';
 import { Select } from '@/components/ui/Select';
 import type { AuditCategory, AuditEntry, OrganizationPeriod } from '@/lib/api/organization';
-import { useOrganizationAudit } from '@/lib/hooks';
+import { useOrganization, useOrganizationAudit } from '@/lib/hooks';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import {
@@ -61,9 +60,9 @@ export function AuditLogView() {
   const t = useT();
   const fmt = useFormatter();
   const locale = useLocale() === 'zh-CN' ? 'zh-CN' : 'en-US';
-  const { state } = useAuth();
   const baseId = useId();
-  const organizationName = state.user?.organization?.name ?? '';
+  // The organization this page shows: the reader's own, or the one a platform administrator opened.
+  const organizationName = useOrganization().data?.name ?? '—';
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<CategoryChoice>('all');

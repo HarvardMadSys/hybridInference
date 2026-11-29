@@ -63,6 +63,12 @@ describe('pauseText', () => {
     );
   });
 
+  it('says that the organization of the owner is suspended, and when it is checked again', () => {
+    const text = pauseText(paused('organization_suspended'), english);
+    expect(text).toMatch(/^Paused: your organization is suspended\. It is checked again after /);
+    expect(text).toMatch(/it continues when a platform administrator restores the organization\.$/);
+  });
+
   it('is nothing for a batch that is not paused', () => {
     expect(pauseText({ paused_until: null } as ConsoleBatch, english)).toBeNull();
   });

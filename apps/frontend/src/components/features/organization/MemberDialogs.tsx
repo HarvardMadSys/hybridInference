@@ -22,6 +22,7 @@ import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { readLimit } from './limits';
 import { errorText, memberName } from './text';
 import { RetryButton, useFailedRead } from './parts';
+import { useOrganizationScope } from '@/lib/hooks/organizationScope';
 
 /**
  * Which member dialog is open: its monthly limit, its models, the revoking of
@@ -57,6 +58,7 @@ function LimitDialog({
   const money = useMoney();
   const toast = useAccountToast();
   const save = useSetMemberMonthlyLimit();
+  const forPlatform = useOrganizationScope().reader === 'platform';
   // The limit is typed in the currency the member's own row was read in, so a
   // USD row is never relabelled and saved as another currency's amount.
   const currency = moneyCurrency(member);
@@ -163,10 +165,12 @@ function LimitDialog({
       {platform === null ? null : (
         <p>
           {fill(
-            t(
-              'organization.limit_dialog.platform',
-              'The platform administrator set a limit of {amount} for this account. The lower of the two limits applies.',
-            ),
+            forPlatform
+              ? 'The account has a monthly quota of {amount} in Admin → Users. The lower of the two limits applies.'
+              : t(
+                  'organization.limit_dialog.platform',
+                  'The platform administrator set a limit of {amount} for this account. The lower of the two limits applies.',
+                ),
             { amount: money.value(member, 'platform_monthly_limit') },
           )}
         </p>

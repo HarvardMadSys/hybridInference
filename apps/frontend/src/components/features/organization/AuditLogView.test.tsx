@@ -5,9 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuditEntry, AuditPage } from '@/lib/api/organization';
 import { chooseOption } from '@/test-utils/select';
 
-const state = vi.hoisted(() => ({ audit: vi.fn(), refetch: vi.fn() }));
+const state = vi.hoisted(() => ({
+  audit: vi.fn(),
+  refetch: vi.fn(),
+  // The organization the page shows, which the scope gives.
+  organization: { id: 'o-1', name: 'Example University' } as { id: string; name: string },
+}));
 vi.mock('@/lib/hooks', () => ({
   useOrganizationAudit: (query: unknown) => state.audit(query),
+  useOrganization: () => ({ data: state.organization }),
 }));
 vi.mock('@/components/providers', () => ({
   useAuth: () => ({
@@ -95,6 +101,7 @@ function rows(): string[][] {
 beforeEach(() => {
   state.audit.mockReset();
   state.refetch.mockReset();
+  state.organization = { id: 'o-1', name: 'Example University' };
 });
 afterEach(cleanup);
 
@@ -410,5 +417,46 @@ describe('the audit log of the organization', () => {
 
     expect(screen.getByRole('status')).toHaveTextContent('Loading...');
     expect(screen.getByRole('searchbox', { name: 'Search the log' })).toBeInTheDocument();
+  });
+});
+
+describe('the audit log of an organization that a platform administrator opened', () => {
+  it('names the organization the page shows, not the one the reader belongs to', () => {
+    // The reader belongs to Example University and opened another organization.
+    state.organization = { id: 'o-2', name: 'Other College' };
+    answer({ total: 1, entries: [ENTRIES[2]] });
+
+    render(<AuditLogView />);
+
+    expect(rows()[0][2]).toBe('Other College');
+    expect(screen.queryByText('Example University')).not.toBeInTheDocument();
+  });
+
+  it('says in words that the organization was suspended and restored', () => {
+    const status = { target_type: 'organization', target_user_id: null, target_email: null };
+    answer({
+      total: 2,
+      entries: [
+        entry({
+          id: 6,
+          action: 'organization.restore',
+          actor: 'platform_administrator',
+          ...status,
+        }),
+        entry({
+          id: 5,
+          action: 'organization.suspend',
+          actor: 'platform_administrator',
+          ...status,
+        }),
+      ],
+    });
+
+    render(<AuditLogView />);
+
+    expect(rows().map((cells) => cells[1])).toEqual([
+      'Organization restored',
+      'Organization suspended',
+    ]);
   });
 });

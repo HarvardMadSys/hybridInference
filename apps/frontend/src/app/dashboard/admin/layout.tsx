@@ -6,9 +6,6 @@ import { useRouter } from 'next/navigation';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { useAuth } from '@/components/providers';
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
-import { AdminSsoReturn } from '@/components/features/admin/AdminSsoReturn';
-import { AdminTabNav } from '@/components/features/admin/AdminTabNav';
-import { AdminTwoFactorGate } from '@/components/features/twoFactor/AdminTwoFactorGate';
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const { state } = useAuth();
@@ -47,45 +44,10 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           // console's users, and stays in English whatever language the reader
           // chose. `lang` says so to screen readers and browser translation.
           <div lang="en" className="w-full pb-20">
-            {/* One short line of chrome: where you are and the way back, so
-              the tab's own content starts near the top of the window. */}
-            <header className="flex items-center gap-2">
-              <Link
-                href="/dashboard"
-                className="group flex items-center gap-1 rounded text-[13px] text-gray-500 transition hover:text-gray-900"
-              >
-                <svg
-                  className="h-3.5 w-3.5 transition group-hover:-translate-x-px"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                  strokeWidth={2.5}
-                  aria-hidden="true"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M10.5 19.5L3 12m0 0l7.5-7.5M3 12h18"
-                  />
-                </svg>
-                Dashboard
-              </Link>
-              <span aria-hidden="true" className="text-[13px] text-gray-300">
-                /
-              </span>
-              <h1 className="text-[18px] font-semibold tracking-tight text-gray-900">Admin</h1>
-            </header>
-
-            <AdminTwoFactorGate>
-              {/* A guarded change confirmed at the identity provider comes back here. */}
-              <AdminSsoReturn userId={state.user.id ?? ''}>
-                {/* Top-level tab toggle */}
-                <AdminTabNav />
-
-                {/* Tab content */}
-                <main>{children}</main>
-              </AdminSsoReturn>
-            </AdminTwoFactorGate>
+            {/* Each part draws its own frame (`AdminFrame`): the tabs have the
+              Admin header and the row of tabs, and the pages of one
+              organization have that organization's header and tabs. */}
+            {children}
           </div>
         )}
       </ProtectedRoute>
