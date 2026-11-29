@@ -768,3 +768,60 @@ describe('CreateBatchView: a new file whose identification fails', () => {
     expect(vi.mocked(uploadSourceFile).mock.calls[0][1]).toMatchObject({ expectedUserId: 'alice' });
   });
 });
+
+describe('CreateBatchView: a list the report cuts short', () => {
+  it('counts the lines of the file models it does not list', async () => {
+    const listed = Array.from({ length: 50 }, (_, index) => ({
+      name: `model-${index}`,
+      rows: 1,
+      available: true,
+      canonical: `model-${index}`,
+    }));
+    vi.mocked(preflightSource).mockResolvedValue(
+      report({ detected: { ...report().detected, models: listed, models_other_rows: 84 } }),
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    await uploadAFile();
+    expect(await screen.findByText('Model model-49: 1 lines')).toBeInTheDocument();
+    expect(screen.getByText('Other models, not listed here: 84 lines')).toBeInTheDocument();
+  });
+
+  it('says the other parameters it lists are not all, counting lines, not names', async () => {
+    // 50 names are listed; 84 lines carry a name past them.
+    const otherParams = Object.fromEntries(
+      Array.from({ length: 50 }, (_, index) => [`p${String(index).padStart(2, '0')}`, 100]),
+    );
+    vi.mocked(preflightSource).mockImplementation(async (request) =>
+      request.phase === 'identify'
+        ? report({ other_params: otherParams, other_params_other_rows: 84 })
+        : VALID,
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    await uploadAFile();
+    await screen.findByTestId('recognized-type');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    const note = await screen.findByTestId('other-params');
+    expect(note).toHaveTextContent(
+      /kept as they are: p00 \(100\) · p01 \(100\) · .* · p49 \(100\) · and others not listed here, on 84 lines$/,
+    );
+  });
+
+  it('adds nothing to the lists it gives in full', async () => {
+    vi.mocked(preflightSource).mockImplementation(async (request) =>
+      request.phase === 'identify'
+        ? report({ other_params: { top_p: 2 }, other_params_other_rows: 0 })
+        : VALID,
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    await uploadAFile();
+    expect(await screen.findByText('Model model-z: 2 lines')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByTestId('other-params')).toHaveTextContent(
+      /^Other parameters in the file, kept as they are: top_p \(2\)$/,
+    );
+    expect(screen.queryByText(/not listed here/)).not.toBeInTheDocument();
+  });
+});

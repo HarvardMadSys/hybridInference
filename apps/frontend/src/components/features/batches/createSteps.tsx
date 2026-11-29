@@ -372,6 +372,15 @@ export function UploadStep({
                   )}
                 </li>
               ))}
+              {detected.models_other_rows > 0 && (
+                // The report lists the first 50 models and counts the lines of any other.
+                <li>
+                  {fill(
+                    t('batches.create.model_other', 'Other models, not listed here: {count} lines'),
+                    { count: detected.models_other_rows.toLocaleString() },
+                  )}
+                </li>
+              )}
               {detected.model_unset_rows > 0 && (
                 <li>
                   {fill(t('batches.create.model_unset', 'No model: {count} lines'), {
@@ -657,9 +666,16 @@ export function ConfigureStep({
         </>
       )}
       {others.length > 0 && (
-        <p className="text-xs text-gray-600">
+        <p className="text-xs text-gray-600" data-testid="other-params">
           {t('batches.create.other_params', 'Other parameters in the file, kept as they are:')}{' '}
           {others.map(([key, count]) => `${key} (${count})`).join(' · ')}
+          {/* The report lists the first 50 names and counts, once each, the lines
+              carrying any other: a count of lines, not of names. */}
+          {identified.other_params_other_rows > 0 &&
+            ` · ${fill(
+              t('batches.create.other_params_more', 'and others not listed here, on {count} lines'),
+              { count: identified.other_params_other_rows.toLocaleString() },
+            )}`}
         </p>
       )}
       <div className="flex flex-wrap justify-between gap-2">
