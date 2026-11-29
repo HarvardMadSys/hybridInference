@@ -71,20 +71,6 @@ async def test_a_new_key_lands_in_the_default_project(store):
     assert key["project_id"] == default_project_id(_USER)
     assert default is not None
     assert default["id"] == default_project_id(_USER)
-    async with store._pool.acquire() as conn:
-        # The row a rolled-back release needs: no settings of its own, and
-        # the account's quota, which that release enforces from it.
-        placeholder = await conn.fetchrow(
-            "SELECT budget_daily_usd, budget_monthly_usd, max_concurrent_requests, status "
-            "FROM organizations WHERE id = $1",
-            legacy_org_id(_USER),
-        )
-    assert dict(placeholder) == {
-        "budget_daily_usd": key["quota_daily_cost_usd"],
-        "budget_monthly_usd": None,
-        "max_concurrent_requests": None,
-        "status": "active",
-    }
 
 
 async def test_a_named_project_can_be_created_updated_and_lists_its_spend(store):
@@ -511,17 +497,3 @@ async def test_requests_are_checked_against_the_record_not_a_keys_copy(store):
             "SELECT quota_daily_cost_usd FROM api_keys WHERE key_hash = 'h-copy'"
         )
     assert float(copy) == 2
-
-
-async def test_a_quota_edit_reaches_the_organization(store):
-    """The organization is where a rolled-back release enforces the account quota from."""
-    await store.create_key(key_hash="h-org-a", key_prefix="hyi-oga", user_id=_USER)
-
-    await store.update_key(_USER, quota_daily_cost_usd=1, quota_monthly_cost_usd=2)
-
-    async with store._pool.acquire() as conn:
-        org = await conn.fetchrow(
-            "SELECT budget_daily_usd, budget_monthly_usd FROM organizations WHERE id = $1",
-            legacy_org_id(_USER),
-        )
-    assert (float(org["budget_daily_usd"]), float(org["budget_monthly_usd"])) == (1, 2)

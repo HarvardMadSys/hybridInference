@@ -2,6 +2,8 @@
 
 The previous release keeps running on the result, so most of this is about
 what its writes do afterwards, written here as the SQL that release issues.
+Those tests stop at :data:`BRIDGED`: ``0030_legacy_orgs_unused`` dropped the
+triggers they exercise.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 PREVIOUS = "0017_revoke_scoped_keys"
+#: The last revision with the triggers this revision added.
+BRIDGED = "0029_orgs"
 
 #: The lock the previous release's quota writers take, shared, per transaction.
 _WRITER_LOCK = (
@@ -199,7 +203,7 @@ async def test_the_previous_release_keeps_working_after_it_runs(scratch):
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-old")
         await _key(conn, "h-old", "u-old", daily=7)
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, BRIDGED)
 
     async with mig.connected(scratch) as conn:
         # It provisions an account, a project and a key its own way ...
@@ -262,7 +266,7 @@ async def test_an_account_quota_write_reaches_the_organization(scratch):
     await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-keyless")
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, BRIDGED)
 
     upsert = (
         "INSERT INTO account_quotas (user_id, quota_daily_cost_usd, quota_monthly_cost_usd) "

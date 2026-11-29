@@ -40,6 +40,9 @@ from tests.fixtures import migrations as mig, postgres
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 PREVIOUS = "0021_sso_identities"
+#: The last revision before ``0030_legacy_orgs_unused``, the first that raises
+#: the compatibility floor and the one that dropped the bridges.
+BRIDGED = "0029_orgs"
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate")
 VERSION_TABLE = "hybridinference_alembic_version"
 
@@ -152,7 +155,7 @@ async def test_a_usd_database_upgrades_without_changing_an_amount():
     async with database(PREVIOUS) as (name, conn):
         await _seed(conn, shared=True)
         before = await _usd_amounts(conn)
-        await mig.upgrade(name)
+        await mig.upgrade(name, BRIDGED)
         assert await accounting_schema_problems(conn) == []
         after = await _usd_amounts(conn)
         # The tables that were there keep every amount; a later revision's are new and empty.
@@ -220,13 +223,21 @@ async def test_running_the_revision_again_on_its_own_objects_converts_nothing(le
 
 
 async def test_the_bridges_carry_exact_native_quotas_on_a_native_ledger(monkeypatch):
-    async with database("head") as (_name, conn):
+    async with database(BRIDGED) as (_name, conn):
         await _seed(conn)
+        _offline(monkeypatch)
+        # The offline migration runs only at the head of its own chain: the
+        # release that ran on this revision. This release's no longer converts
+        # organizations, so the placeholder is made afterwards, as that release
+        # makes one for a new account.
+        chain = code_chain()
+        monkeypatch.setattr(
+            "migrations.compat.code_chain", lambda: chain[: chain.index(BRIDGED) + 1]
+        )
+        await migrate_currency(conn, POLICY, apply=True)
         await conn.execute(
             "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u1', 'Personal', 'personal')"
         )
-        _offline(monkeypatch)
-        await migrate_currency(conn, POLICY, apply=True)
         exact = Decimal("1.234567890123")
         await conn.execute(
             "UPDATE account_quotas SET quota_daily_cost_amount = $1, accounting_currency = 'CNY' "
@@ -244,7 +255,7 @@ async def test_the_bridges_carry_exact_native_quotas_on_a_native_ledger(monkeypa
 
 
 async def test_the_bridges_behave_as_before_on_a_usd_ledger():
-    async with database("head") as (_name, conn):
+    async with database(BRIDGED) as (_name, conn):
         await _seed(conn)
         await conn.execute(
             "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u1', 'Personal', 'personal')"
