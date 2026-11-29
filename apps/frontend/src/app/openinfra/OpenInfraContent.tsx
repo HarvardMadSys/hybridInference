@@ -18,8 +18,10 @@ import { smallButton } from './InfraDialog';
 import {
   DEFAULT_HOURS,
   RANGES,
+  bucketTokens,
   deployFromHash,
   deployKey,
+  deploySummaries,
   filterDash,
   filterHist,
   findDeploy,
@@ -28,11 +30,11 @@ import {
   kpisFromHist,
   perMin,
   prefillDecodeTps,
-  preferLive,
   resolveDeploy,
   viewFleet,
   type RangeKpis,
 } from './model';
+import { Disclosure, Glossary, ModelCards } from './overview';
 import {
   EngineCards,
   GpuFleet,
@@ -43,6 +45,27 @@ import {
   type Tile,
 } from './sections';
 import { ChartPanel } from './TimeSeriesChart';
+
+/**
+ * The charts every reader sees, in the order they tell the story: how much a
+ * model serves, how fast, and how full it is. The others wait behind "More".
+ */
+const KEY_CHARTS = {
+  gpu: ['gpu-sm', 'gpu-vram', 'gpu-power', 'gpu-temp'],
+  engine: ['requests-per-min', 'tokens-per-min', 'ttft', 'itl', 'requests', 'kv-cache'],
+} as const;
+
+/** *charts* split into the key ones, in *keys*' order, and the rest, in theirs. */
+export function splitCharts(
+  charts: readonly ChartSpec[],
+  keys: readonly string[],
+): { key: ChartSpec[]; more: ChartSpec[] } {
+  const byId = new Map(charts.map((spec) => [spec.id, spec]));
+  return {
+    key: keys.flatMap((id) => byId.get(id) ?? []),
+    more: charts.filter((spec) => !keys.includes(spec.id)),
+  };
+}
 
 /** How often the page asks for fresh numbers while it is visible. */
 export const REFRESH_MS = 30_000;
@@ -170,7 +193,7 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
     },
     {
       key: 'ram',
-      label: t('openinfra.kpi.ram', 'RAM'),
+      label: t('openinfra.kpi.ram', 'Memory'),
       value: f.pct(ramPct),
       hint: fill(t('openinfra.kpi.memory_hint', '{range} · {used} / {total} GB'), {
         range,
@@ -182,7 +205,7 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
   const gpu: Tile[] = [
     {
       key: 'sm',
-      label: t('openinfra.kpi.sm', 'SM util'),
+      label: t('openinfra.kpi.sm', 'GPU busy'),
       value: f.pct(k.avg_utilization_pct),
       hint: fill(t('openinfra.kpi.sm_hint', '{range} · tensor {tensor}'), {
         range,
@@ -191,7 +214,7 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
     },
     {
       key: 'vram',
-      label: t('openinfra.kpi.vram', 'VRAM'),
+      label: t('openinfra.kpi.vram', 'GPU memory'),
       value: f.pct(memPct),
       hint: fill(t('openinfra.kpi.memory_hint', '{range} · {used} / {total} GB'), {
         range,
@@ -203,18 +226,18 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
   const engine: Tile[] = [
     {
       key: 'queue',
-      label: t('openinfra.kpi.queue', 'Queue'),
+      label: t('openinfra.kpi.queue', 'Waiting'),
       value: f.n(k.queue_reqs, 1),
-      hint: fill(t('openinfra.kpi.queue_hint', '{range} · {running} running'), {
+      hint: fill(t('openinfra.kpi.queue_hint', '{range} · {running} in progress'), {
         range,
         running: f.n(k.running_reqs, 1),
       }),
     },
     {
       key: 'tokens',
-      label: t('openinfra.kpi.tokens', 'Prefill + decode'),
+      label: t('openinfra.kpi.tokens', 'Tokens / min'),
       value: total === null ? NONE : f.compact(perMin(total)),
-      hint: fill(t('openinfra.kpi.tokens_hint', '{range} · tokens / min'), { range }),
+      hint: fill(t('openinfra.kpi.tokens_hint', '{range} · read and written'), { range }),
     },
     {
       key: 'cache',
@@ -223,15 +246,15 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
         k.cache_hit_rate === null || k.cache_hit_rate === undefined
           ? NONE
           : f.pct(k.cache_hit_rate * 100),
-      hint: fill(t('openinfra.kpi.cache_hit_hint', '{range} · prefix cache'), { range }),
+      hint: fill(t('openinfra.kpi.cache_hit_hint', '{range} · prompt tokens reused'), { range }),
     },
     {
       key: 'kv',
-      label: t('openinfra.kpi.kv_fill', 'KV fill'),
+      label: t('openinfra.kpi.kv_fill', 'Context memory'),
       value: f.pct((k.token_usage || 0) * 100),
       hint:
         k.used_tokens !== null && k.used_tokens !== undefined
-          ? fill(t('openinfra.kpi.kv_fill_hint', '{range} · {tokens} tokens'), {
+          ? fill(t('openinfra.kpi.kv_fill_hint', '{range} · {tokens} tokens held'), {
               range,
               tokens: f.compact(k.used_tokens),
             })
@@ -380,114 +403,52 @@ export function OpenInfraContent(): JSX.Element {
   const view = useMemo(() => (dash ? filterDash(dash, deploy) : null), [dash, deploy]);
   const histView = useMemo(() => filterHist(historyRows(hist), dash, deploy), [hist, dash, deploy]);
   const charts = useMemo(() => buildCharts(histView, f), [histView, f]);
+  const gpuCharts = useMemo(() => splitCharts(charts.gpu, KEY_CHARTS.gpu), [charts]);
+  const engineCharts = useMemo(() => splitCharts(charts.engine, KEY_CHARTS.engine), [charts]);
   const kpis = useMemo(() => (view ? kpisFromHist(view, histView) : null), [view, histView]);
+  const models = useMemo(() => (dash ? deploySummaries(dash) : []), [dash]);
   const shown = dash ? findDeploy(dash, deploy) : null;
-  const tabs = dash ? preferLive(dash.sglang) : [];
   const fleet = view ? viewFleet(view) : null;
   const kpiTiles = kpis && hours !== null ? tiles(kpis, hours, f) : null;
+  const showLess = t('openinfra.more.hide', 'Show less');
 
   return (
     <div className="space-y-8">
-      <header className="space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <h1 className="text-3xl font-bold tracking-tight text-gray-950">
-              {t('openinfra.title', 'OpenInfra')}
-            </h1>
-            <p className="max-w-3xl text-gray-600">
-              {t(
-                'openinfra.subtitle',
-                'Live GPU, host and inference-engine metrics from this deployment’s own servers.',
-              )}
-            </p>
-            {shown ? (
-              <p className="text-sm text-gray-500">
-                {fill(t('openinfra.deploy_line', '{name} · GPU {gpus} · {host}'), {
-                  name: deployKey(shown),
-                  gpus: shown.gpu_indexes || NONE,
-                  host: shown.hostname || shown.node_id || NONE,
-                })}
-              </p>
-            ) : null}
-          </div>
-          {phase === 'ready' && dash ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {fleet ? (
-                <span
-                  className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${PILL[fleet]}`}
-                >
-                  {fleetLabel(fleet, f)}
-                </span>
-              ) : null}
-              <UpdatedAgo ts={dash.generated_at} f={f} />
-              <button
-                type="button"
-                className={smallButton}
-                disabled={loading}
-                onClick={() => {
-                  if (hours !== null) void load(hours);
-                }}
-              >
-                {loading
-                  ? t('openinfra.refreshing', 'Refreshing…')
-                  : t('openinfra.refresh', 'Refresh')}
-              </button>
-              {isAdmin ? <ExportControl f={f} /> : null}
-            </div>
-          ) : null}
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-3xl font-bold tracking-tight text-gray-950">
+            {t('openinfra.title', 'OpenInfra')}
+          </h1>
+          <p className="max-w-3xl text-gray-600">
+            {t(
+              'openinfra.subtitle',
+              'Live numbers from the GPUs and models behind this site. Pick a model to see how fast it answers and how busy its GPUs are.',
+            )}
+          </p>
         </div>
-        {phase === 'ready' ? (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <nav
-              aria-label={t('openinfra.tabs.deployments', 'Deployments')}
-              className="flex flex-wrap gap-1.5"
+        {phase === 'ready' && dash ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {fleet ? (
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${PILL[fleet]}`}
+              >
+                {fleetLabel(fleet, f)}
+              </span>
+            ) : null}
+            <UpdatedAgo ts={dash.generated_at} f={f} />
+            <button
+              type="button"
+              className={smallButton}
+              disabled={loading}
+              onClick={() => {
+                if (hours !== null) void load(hours);
+              }}
             >
-              {tabs.map((server) => {
-                const id = deployKey(server);
-                const on = shown ? deployKey(shown) === id : false;
-                return (
-                  <button
-                    key={server.id}
-                    type="button"
-                    aria-pressed={on}
-                    onClick={() => chooseDeploy(id)}
-                    className={`rounded-full border px-3 py-1 text-sm font-medium ${
-                      on
-                        ? 'border-gray-900 bg-gray-900 text-white'
-                        : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
-                    }`}
-                  >
-                    {id}
-                  </button>
-                );
-              })}
-            </nav>
-            <div
-              role="group"
-              aria-label={t('openinfra.tabs.range', 'Time range')}
-              className="flex gap-1"
-            >
-              {RANGES.map((range) => {
-                const { label, title } = rangeButtonLabel(range.hours, f);
-                const on = range.hours === hours;
-                return (
-                  <button
-                    key={range.hours}
-                    type="button"
-                    title={title}
-                    aria-pressed={on}
-                    onClick={() => chooseHours(range.hours)}
-                    className={`rounded-md border px-2.5 py-1 text-sm font-medium tabular-nums ${
-                      on
-                        ? 'border-gray-900 bg-gray-900 text-white'
-                        : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+              {loading
+                ? t('openinfra.refreshing', 'Refreshing…')
+                : t('openinfra.refresh', 'Refresh')}
+            </button>
+            {isAdmin ? <ExportControl f={f} /> : null}
           </div>
         ) : null}
       </header>
@@ -522,44 +483,145 @@ export function OpenInfraContent(): JSX.Element {
         </p>
       ) : null}
 
-      {phase === 'ready' && view && kpiTiles ? (
+      {phase === 'ready' && dash && view && kpiTiles ? (
         <>
+          <section className="space-y-3" aria-labelledby="openinfra-models">
+            <SectionHeading
+              id="openinfra-models"
+              title={t('openinfra.models.title', 'Models')}
+              subtitle={fill(
+                t(
+                  'openinfra.models.subtitle',
+                  '{count} models · {gpus} GPUs online · {tokens} tokens served in the last 24 hours',
+                ),
+                {
+                  count: f.n(models.length),
+                  gpus: f.n(dash.kpis.gpus_online),
+                  tokens: f.compact(bucketTokens(dash.served.day)),
+                },
+              )}
+            />
+            <ModelCards
+              models={models}
+              selected={shown ? deployKey(shown) : ''}
+              onSelect={chooseDeploy}
+              f={f}
+            />
+            <Disclosure
+              label={t('openinfra.glossary.open', 'What do these numbers mean?')}
+              hideLabel={t('openinfra.glossary.close', 'Hide the explanations')}
+            >
+              <Glossary f={f} />
+            </Disclosure>
+          </section>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-gray-200 bg-gray-50 px-4 py-3">
+            <div className="min-w-0">
+              <div className="text-xs font-medium uppercase tracking-wide text-gray-500">
+                {t('openinfra.details.label', 'Showing details for')}
+              </div>
+              {shown ? (
+                <p className="break-words font-medium text-gray-900">
+                  {fill(t('openinfra.deploy_line', '{name} · GPU {gpus} · {host}'), {
+                    name: deployKey(shown),
+                    gpus: shown.gpu_indexes || NONE,
+                    host: shown.hostname || shown.node_id || NONE,
+                  })}
+                </p>
+              ) : null}
+            </div>
+            <div
+              role="group"
+              aria-label={t('openinfra.tabs.range', 'Time range')}
+              className="flex gap-1"
+            >
+              {RANGES.map((range) => {
+                const { label, title } = rangeButtonLabel(range.hours, f);
+                const on = range.hours === hours;
+                return (
+                  <button
+                    key={range.hours}
+                    type="button"
+                    title={title}
+                    aria-pressed={on}
+                    onClick={() => chooseHours(range.hours)}
+                    className={`rounded-md border px-2.5 py-1 text-sm font-medium tabular-nums ${
+                      on
+                        ? 'border-gray-900 bg-gray-900 text-white'
+                        : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <ServedSection view={view} f={f} />
-
-          <section className="space-y-3" aria-labelledby="openinfra-host">
-            <SectionHeading
-              id="openinfra-host"
-              title={t('openinfra.host.title', 'Host')}
-              subtitle={t('openinfra.host.subtitle', 'CPU and system memory')}
-            />
-            <KpiTiles tiles={kpiTiles.host} label={t('openinfra.host.kpis', 'Host figures')} />
-            <ChartGrid charts={charts.host} deploy={deploy} f={f} columns="two" />
-          </section>
-
-          <section className="space-y-3" aria-labelledby="openinfra-gpu">
-            <SectionHeading
-              id="openinfra-gpu"
-              title={t('openinfra.gpu.title', 'GPU')}
-              subtitle={t('openinfra.gpu.subtitle', 'SM, memory, power and interconnect')}
-            />
-            <KpiTiles tiles={kpiTiles.gpu} label={t('openinfra.gpu.kpis', 'GPU figures')} />
-            <ChartGrid charts={charts.gpu} deploy={deploy} f={f} columns="three" />
-            <GpuFleet view={view} f={f} />
-          </section>
 
           <section className="space-y-3" aria-labelledby="openinfra-engine">
             <SectionHeading
               id="openinfra-engine"
-              title={t('openinfra.engine.title', 'Engine')}
-              subtitle={t('openinfra.engine.subtitle', 'SGLang and vLLM serving')}
+              title={t('openinfra.engine.title', 'Speed and load')}
+              subtitle={t(
+                'openinfra.engine.subtitle',
+                'How quickly answers start and stream, and how much is waiting',
+              )}
             />
             <KpiTiles
               tiles={kpiTiles.engine}
               label={t('openinfra.engine.kpis', 'Engine figures')}
             />
-            <ChartGrid charts={charts.engine} deploy={deploy} f={f} columns="three" />
-            <EngineCards view={view} f={f} />
-            <RecentRequests view={view} f={f} />
+            <ChartGrid charts={engineCharts.key} deploy={deploy} f={f} columns="three" />
+            <Disclosure
+              label={t(
+                'openinfra.more.engine',
+                'More engine charts, every figure and recent requests',
+              )}
+              hideLabel={showLess}
+            >
+              <ChartGrid charts={engineCharts.more} deploy={deploy} f={f} columns="three" />
+              <EngineCards view={view} f={f} />
+              <RecentRequests view={view} f={f} />
+            </Disclosure>
+          </section>
+
+          <section className="space-y-3" aria-labelledby="openinfra-gpu">
+            <SectionHeading
+              id="openinfra-gpu"
+              title={t('openinfra.gpu.title', 'GPUs')}
+              subtitle={t(
+                'openinfra.gpu.subtitle',
+                'How hard the GPUs work and how much memory they use',
+              )}
+            />
+            <KpiTiles tiles={kpiTiles.gpu} label={t('openinfra.gpu.kpis', 'GPU figures')} />
+            <ChartGrid charts={gpuCharts.key} deploy={deploy} f={f} columns="two" />
+            <GpuFleet view={view} f={f} />
+            {gpuCharts.more.length ? (
+              <Disclosure
+                label={fill(t('openinfra.more.gpu', 'More GPU charts ({count})'), {
+                  count: f.n(gpuCharts.more.length),
+                })}
+                hideLabel={showLess}
+              >
+                <ChartGrid charts={gpuCharts.more} deploy={deploy} f={f} columns="three" />
+              </Disclosure>
+            ) : null}
+          </section>
+
+          <section className="space-y-3" aria-labelledby="openinfra-host">
+            <SectionHeading
+              id="openinfra-host"
+              title={t('openinfra.host.title', 'Host machine')}
+              subtitle={t(
+                'openinfra.host.subtitle',
+                'The server the GPUs are in: its CPU and memory',
+              )}
+            />
+            <KpiTiles tiles={kpiTiles.host} label={t('openinfra.host.kpis', 'Host figures')} />
+            <ChartGrid charts={charts.host} deploy={deploy} f={f} columns="two" />
           </section>
 
           <p className="text-xs text-gray-500">
