@@ -1,6 +1,6 @@
 # Drop the organizations of revision 0015
 
-Status: proposed. The first contract revisions of this repository, as
+Status: accepted; release 1 is implemented (`0030_legacy_orgs_unused`), release 2 is not. The first contract revisions of this repository, as
 [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md)
 §5.1 describes them: a release stops using the objects, a later one drops them.
 
@@ -49,7 +49,8 @@ Revision `0030_legacy_orgs_unused`, a **contract** that raises the floor to
 `0018_projects_owned_by_accounts`; a floor already higher (`0022_ledger_currency`)
 stays, because the floor only rises. Every release since `0018` keeps working on
 its result; releases before it refuse to start, as they must, because release 1
-no longer writes what they read. In one transaction, after locking `projects`:
+no longer writes what they read. In one transaction, after taking its locks
+(see "Locks" below):
 
 1. gives an owning account to each project that still has none but a personal
    placeholder organization (the adoption the startup backfill does today);
@@ -63,6 +64,22 @@ no longer writes what they read. In one transaction, after locking `projects`:
    release from before `0018`. The accounting trigger of `organizations` stays:
    the startup check of release 0 requires it, and release 0 still inserts
    placeholders.
+
+#### Locks
+
+The release before serves while `0030` runs, so the revision must neither
+deadlock with it nor block it for long. It first takes the advisory lock every
+key and quota writer takes in shared mode (`0018`'s `LOCK_QUOTA_WRITERS`), in
+exclusive mode, then `organizations` and `projects`. Two lookups of the
+release before read `projects` and `account_quotas` in one statement, in
+opposite orders (a key's auth context, and the session quota), so no single
+order for those two is safe: the revision takes `account_quotas` with `NOWAIT`,
+and when it is busy, rolls back to a savepoint, releasing `projects`, and tries
+again for up to 3 s. Each single wait is at most 3 s (the migration's lock
+timeout); a run can last about 9 s in the worst case, and hold the advisory lock,
+which blocks key and quota writes, for about 6 s. `python -m migrations upgrade`
+exits 75 on a deadlock (40P01) as on a lock timeout: nothing changed, run it
+again later.
 
 The service then:
 
@@ -78,6 +95,8 @@ The service then:
   schema of release 2;
 - answers 409 for a duplicate name from either index (`idx_projects_org_name` for
   a project release 0 wrote, `idx_projects_user_name` for any);
+- names the columns of its project queries (no `SELECT *`), so a cached plan
+  does not fail when release 2 drops `projects.org_id` while it serves;
 - leaves `organizations` out of the accounting schema lists (`AMOUNT_COLUMNS`,
   `ACCOUNTING_TRIGGERS`): the startup check stops requiring it, and the offline
   currency migration stops converting it. With the bridge triggers gone, nothing
@@ -93,7 +112,10 @@ creates its own tables at start. The migration rules ask for this check before
 the first contract. `gateway_ops.py` has no database connection of its own: it
 reads the label with `docker image inspect`, and the floor with
 `python -m migrations status` in a one-off container of the image that ran the
-migrations. When it cannot read the floor, it refuses.
+migrations. When it cannot read the floor, it refuses. A labelled image is asked
+itself: `migrations status` in that image must exit 0, so an image older than the
+floor is refused before it is started. An image not present on the host is
+reported as such.
 
 For an account owner nothing changes: the same projects, keys, quotas, and a 409
 on a duplicate name.
