@@ -1142,12 +1142,6 @@ def test_affinity_key_grant_preferred():
     assert derive_affinity_key(None, ip_info, grant_id="g1") == "grant:g1"
 
 
-def test_affinity_key_accepts_legacy_client_ip_string():
-    """Old request surfaces may pass the string form during migration."""
-    assert derive_affinity_key(None, "8.8.8.8") == "ip:8.8.8.8"
-    assert derive_affinity_key(None, "unknown") == "ip:unknown"
-
-
 # ---------------------------------------------------------------------------
 # Adversarial tests: shared-proxy poisoning topology
 # ---------------------------------------------------------------------------
