@@ -5,7 +5,7 @@ identity provider in this process), ``app`` (the gateway's auth, account and
 admin routes), ``browser`` (one cookie jar) and ``store``. The helpers walk a
 browser through a sign-in: ``start`` it, let the provider ``answer``.
 
-Use with ``pytest_plugins = ["tests.servers.conftest_auth", "tests.fixtures.sso_app"]``.
+Use with ``pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]``.
 """
 
 from __future__ import annotations

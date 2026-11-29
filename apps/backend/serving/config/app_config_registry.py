@@ -15,7 +15,7 @@ name. Entries come from four places:
 4. **Custom** — any other well-formed name an administrator adds for a
    reference the registry cannot see.
 
-``tests/unit/config/test_app_config_registry.py`` fails when a ``Settings``
+``tests/unit/serving/config/test_app_config_registry.py`` fails when a ``Settings``
 field is in none of the static entries, :data:`ENVIRONMENT_ONLY`, the runtime
 settings or :data:`UNREGISTERED_SETTINGS_FIELDS`.
 """
@@ -1213,7 +1213,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     ),
     # --- batch inference ---------------------------------------------------
     # Read through serving.batch.config, which falls back to the same defaults
-    # and bounds; tests/unit/config/test_app_config_registry.py holds the two
+    # and bounds; tests/unit/serving/config/test_app_config_registry.py holds the two
     # to each other.
     ConfigEntry(
         "BATCH_ENABLED",
@@ -1915,7 +1915,7 @@ ALERTS_RUNTIME_GROUP = "alerts.runtime"
 #: (``python -m serving.config.manage live activate``), and again after one
 #: deactivates it in a process that never applied it. A key moves into a group
 #: only once its adapter, every reader on its execution path and the tests
-#: are in place; ``tests/unit/config/test_live_groups.py`` holds the list to
+#: are in place; ``tests/unit/serving/config/test_live_groups.py`` holds the list to
 #: the readers.
 MANAGED_GROUPS: Mapping[str, GroupContract] = {
     ALERTS_RUNTIME_GROUP: GroupContract(
