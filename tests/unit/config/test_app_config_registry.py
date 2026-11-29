@@ -597,6 +597,26 @@ def test_api_key_authorization_callbacks_are_an_integration_list_admin_checks() 
         assert problem is not None and problem.startswith("callback 2 "), bad
 
 
+def test_reserved_models_are_an_integration_list_admin_checks() -> None:
+    """Beside the callbacks they name, off by default, and refused when unreadable."""
+    from serving.config.app_config import _value_problem, security_relevant
+
+    entry = {e.key: e for e in registry.static_entries()}["API_KEY_AUTHORIZATION_RESERVED_MODELS"]
+    assert (entry.category, entry.type, entry.default, entry.secret) == (
+        "integrations",
+        "list",
+        None,
+        False,
+    )
+    # Taking an entry out hands the model to every caller its role admits.
+    assert security_relevant(entry.key)
+    assert _value_problem(entry, "") is None
+    assert _value_problem(entry, "agent.example.org=model-a, localhost:3000=model-b") is None
+    for bad in ("model-b", "=model-b", "agent.example.org=", "https://agent.example.org/=m"):
+        problem = _value_problem(entry, f"agent.example.org=model-a, {bad}")
+        assert problem is not None and problem.startswith("entry 2 "), bad
+
+
 def test_the_jwt_algorithms_offered_are_the_ones_a_shared_secret_can_sign() -> None:
     import jwt
 

@@ -217,7 +217,9 @@ gateway's side of its contracts (backend paths relative to
   are `utils/key_authorization.py`, and the console's consent page is
   `apps/frontend/src/app/authorize/key/`. `API_KEY_AUTHORIZATION_CALLBACKS`
   lists the callbacks; the key is an ordinary key on the approving user's own
-  account. See
+  account. `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves models for the
+  keys one application created (`reserved_models.py`, a reason of the shared
+  access check in `model_access.py`). See
   [docs/developer/api-key-authorization.md](docs/developer/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the

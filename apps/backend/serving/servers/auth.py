@@ -41,6 +41,7 @@ from serving.observability.rejection_log import (
     release_cached_body,
 )
 from serving.observability.tracked_tasks import tracked_task
+from serving.reserved_models import KEY_APPLICATION_KEY, key_application_of
 from serving.servers.deps import (
     auth_database_detail,
     get_log_store,
@@ -835,6 +836,11 @@ def _user_context(
     project_allowed = identity.get("project_allowed_models")
     if api_key_id is not None and project_allowed is not None:
         context[PROJECT_ALLOWED_MODELS_KEY] = list(project_allowed)
+    # The application that created the key, on the same condition: a model
+    # reserved for it is reached with its key, not on behalf of someone else.
+    application = key_application_of(identity)
+    if api_key_id is not None and application is not None:
+        context[KEY_APPLICATION_KEY] = application
     return context
 
 
@@ -1825,6 +1831,13 @@ async def optional_verify_api_key(
         ),
         # So do the account's user tags' (serving.user_tags).
         **tag_context(row),
+        # A model reserved for an application is listed for its keys only
+        # (serving.reserved_models).
+        **(
+            {KEY_APPLICATION_KEY: key_application_of(row)}
+            if key_application_of(row) is not None
+            else {}
+        ),
     }
 
 

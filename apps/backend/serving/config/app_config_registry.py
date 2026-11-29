@@ -323,6 +323,13 @@ def _callbacks_validator(text: str) -> None:
     validate_callbacks_setting(text)
 
 
+def _reserved_models_validator(text: str) -> None:
+    """Refuse a reserved-model entry that names no application or no model."""
+    from serving.reserved_models import validate_reserved_models_setting
+
+    validate_reserved_models_setting(text)
+
+
 _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     *(
         ConfigEntry(
@@ -1663,6 +1670,18 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "authorization off.",
         type="list",
         validator=_callbacks_validator,
+    ),
+    ConfigEntry(
+        "API_KEY_AUTHORIZATION_RESERVED_MODELS",
+        "integrations",
+        "Comma-separated <application>=<model> pairs, such as agent.example.org=model-a. The "
+        "application is the host of its API key authorization callback, as the consent page "
+        "shows it; the model is a canonical model id. A model listed here is listed for and "
+        "served to the API keys that application created through API key authorization, and "
+        "to no other caller. The role the model requires and every other limit still apply. "
+        "Empty reserves no model.",
+        type="list",
+        validator=_reserved_models_validator,
     ),
     ConfigEntry(
         "GATEWAY_GRANT_DISPATCH_TOKEN",

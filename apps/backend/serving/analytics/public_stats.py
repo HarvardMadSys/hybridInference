@@ -58,6 +58,7 @@ from serving.analytics import agent_catalog as catalog
 from serving.analytics.language_id import detect_message, user_languages
 from serving.config.settings import has_role
 from serving.model_access import default_required_role_for_model
+from serving.reserved_models import reserved_models
 from serving.utils.geo_resolver import ALPHA2_TO_ALPHA3
 from serving.utils.logging import get_logger
 
@@ -367,17 +368,22 @@ def public_model_names(
     the same cost-derived default the registry's gate enforces (a paid or
     unknown-cost model publishes as pro; a provably free one stays free), and
     ``admin_only`` always hides. An auto model is public when its tier has a
-    public candidate.
+    public candidate. A model reserved for an application
+    (:mod:`serving.reserved_models`) is offered to that application's keys
+    only, so it is not public whatever its role.
 
     Args:
         models_config: The parsed ``models.yaml``.
         overrides: Runtime required role by canonical model id.
     """
+    reserved = reserved_models()
     names: dict[str, str] = {}
     for model in models_config.get("models") or []:
         if not isinstance(model, dict) or model.get("id") is None:
             continue
         model_id = str(model["id"])
+        if model_id in reserved:
+            continue
         # Same default the registry's gate derives (issue #1576): a paid or
         # unknown-cost model without an explicit required_role publishes as
         # pro, so the public page's visibility agrees with what the gate

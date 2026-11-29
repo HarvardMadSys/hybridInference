@@ -32,6 +32,45 @@ compared. Each entry must:
 - have no query string, fragment or user information;
 - name its host with letters, digits, hyphens and dots.
 
+## Reserve models for an application
+
+A deployment can offer some models through one application and nowhere else:
+for example, models that users reach through a coding agent but not with a key
+they create themselves.
+
+Add one entry for each model to the `API_KEY_AUTHORIZATION_RESERVED_MODELS`
+setting, under **Admin → Settings → Integrations**. The setting is a
+comma-separated list of `<application>=<model>` pairs:
+
+```text
+app.example.org=model-a, app.example.org=model-b
+```
+
+- The application is its callback's host, as the consent page shows it and as
+  its keys are named: `app.example.org`, or `localhost:3000` when the callback
+  has a port that is not its scheme's default.
+- The model is its canonical id, not an alias. An alias follows its model.
+- To reserve a model for several applications, give it one entry for each.
+
+A reserved model is listed for and served to the API keys that application
+created through API key authorization. Every other caller is answered as for a
+model that does not exist: another key of the same account, the playground and
+the rest of the console, and an anonymous request. The model is also left out
+of the public statistics.
+
+A reservation only narrows access. The application's key still needs the role
+the model requires, and the account's quota, its disabled models and every
+allowlist still apply. To give every user of the application a model, reserve
+it and set its `required_role` to `free`.
+
+Changes apply without a restart, and saving the setting asks the administrator
+to confirm: removing an entry gives the model to every caller its role allows.
+An entry that names no application, which only an environment value can hold,
+keeps its model from everyone.
+
+The application must offer the model itself. Add its id wherever the
+application lists the models of this gateway.
+
 ## What the user sees
 
 The application sends the browser to the console's consent page,
@@ -118,3 +157,6 @@ Each code gets one exchange attempt, whatever its outcome.
 - The key belongs to the user's own account and spends its quota. Revoking it
   on the API keys page cuts the application off.
 - Failed exchanges are limited for each client address.
+- A reserved model follows the key, not the program that sends the request. An
+  application that hands the key to the user, or runs the user's code beside
+  it, lets the user call the model from elsewhere with that key.

@@ -438,9 +438,21 @@ _KEY_INSERT_NATIVE_VALUES = "$15, $16, $17"
 #: at the key.
 _KEY_LIMIT_COLUMNS = "k.budget_daily_usd, k.budget_monthly_usd, k.allowed_models"
 
-#: What the auth lookups add about the presented key itself: its limits, and
-#: how a refusal names it.
-_AUTH_KEY_COLUMNS = f"k.key_prefix, k.name AS key_name, {_KEY_LIMIT_COLUMNS}"
+#: The application that created the key through API key authorization, by its
+#: callback's host; NULL for every other key. The exchange writes both values
+#: into the key's metadata (``serving.utils.key_authorization.key_metadata``),
+#: and a model reserved for an application is served to its keys only
+#: (``serving.reserved_models``).
+_KEY_APPLICATION_COLUMN = (
+    "CASE WHEN k.metadata->>'created_by' = 'api_key_authorization' "
+    "THEN k.metadata->>'callback_host' END AS key_application"
+)
+
+#: What the auth lookups add about the presented key itself: its limits, how a
+#: refusal names it, and the application that created it.
+_AUTH_KEY_COLUMNS = (
+    f"k.key_prefix, k.name AS key_name, {_KEY_LIMIT_COLUMNS}, {_KEY_APPLICATION_COLUMN}"
+)
 
 #: The native ledger amounts of the key's budgets, read with their USD
 #: equivalents wherever a gate compares them. The account quota's are the
@@ -2416,13 +2428,15 @@ class PostgresOperationalStore(
     async def get_auth_context_lightweight(self, key_hash: str) -> Row | None:
         """Lightweight identity lookup (no quota check, no last_used write).
 
-        Carries the key's model allowlist, which the model listings apply.
+        Carries the key's model allowlist and the application that created the
+        key, both of which the model listings apply.
         """
         identity = _JOINED_USER_IDENTITY
         async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 f"SELECT k.user_id, {identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
                 "u.max_concurrent_requests, k.allowed_models, "
+                f"{_KEY_APPLICATION_COLUMN}, "
                 "p.allowed_models AS project_allowed_models, ut.tag_policies "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
