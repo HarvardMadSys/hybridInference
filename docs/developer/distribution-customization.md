@@ -64,7 +64,11 @@ with the deployment's identity, public site and feature policy.
   `python -m serving.analytics.public_stats` with the backend's environment,
   `DB_*` and `BACKEND_EXTENSIONS` included (for example through
   `docker compose exec backend`); without a stored model catalog, its snapshot
-  has no per-model section.
+  has no per-model section. The charts cover the last 13 weeks, and the
+  headline numbers count everything the retained tables hold. To count rows
+  pruned before those tables existed, stream their `api_logs` archives through
+  `python -m serving.analytics.public_stats_backfill`, which refuses any range
+  it would count twice.
 - `accounting.currency` defaults to `USD`. Switching to `CNY` needs an offline
   ledger migration first, and once the gateway runs on a ledger Admin refuses
   the change; see [Accounting Currency](accounting.md).

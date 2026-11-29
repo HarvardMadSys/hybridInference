@@ -22,12 +22,15 @@ from serving.servers.auth import (
     enforce_daily_quota,
     hash_api_key,
     optional_verify_api_key,
-    verify_api_key,
     verify_batch_management_identity,
 )
-from serving.storage.base import OperationalStore
-
-KEY = "hyi-limited-key"
+from tests.fixtures.key_auth import (
+    KEY,
+    _refusal,
+    _row,
+    _store,
+    _verify,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -35,62 +38,6 @@ def _auth_on(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     monkeypatch.setenv("API_KEY_SECRET", "test-secret")
     monkeypatch.delenv("RAG_API_KEY", raising=False)
-
-
-def _row(**overrides) -> dict:
-    """An auth-context row as ``get_auth_context_with_spend`` returns it."""
-    row = {
-        "id": 21,
-        "user_id": "owner-1",
-        "user_name": "Owner",
-        "quota_daily_cost_usd": 100.0,
-        "role": "free",
-        "email": "owner@example.com",
-        "email_verified": True,
-        "preferences": {},
-        "max_concurrent_requests": None,
-        "key_prefix": "hyi-limited1",
-        "key_name": "ci",
-        "budget_daily_usd": None,
-        "budget_monthly_usd": None,
-        "allowed_models": None,
-        "key_spent_today_usd": 0,
-        "key_spent_month_usd": 0,
-        "cost_usd": 0.0,
-    }
-    row.update(overrides)
-    return row
-
-
-def _store(row: dict | None) -> MagicMock:
-    """A spec'd store, so the merged single-round-trip lookup is the one used."""
-    store = MagicMock(spec=OperationalStore)
-    store.get_auth_context_with_spend = AsyncMock(return_value=row)
-    store.get_auth_context_by_key_hash = AsyncMock(return_value=row)
-    store.get_auth_context_lightweight = AsyncMock(return_value=row)
-    store.get_user_cost_today = AsyncMock(return_value=0.0)
-    store.get_key_spend = AsyncMock(return_value=(0.0, 0.0))
-    store.update_key_last_used = AsyncMock()
-    return store
-
-
-async def _verify(store, *, x_on_behalf_of: str | None = None) -> dict:
-    # Every header explicitly: the dependency's defaults are ``Header`` markers.
-    return await verify_api_key(
-        request=MagicMock(spec=Request),
-        authorization=f"Bearer {KEY}",
-        x_api_key=None,
-        x_on_behalf_of=x_on_behalf_of,
-        op_store=store,
-    )
-
-
-async def _refusal(store) -> HTTPException:
-    with pytest.raises(HTTPException) as caught:
-        await _verify(store)
-    await asyncio.sleep(0)  # let the fire-and-forget rejection log run
-    assert caught.value.status_code == 429
-    return caught.value
 
 
 async def test_a_key_under_its_budgets_passes_and_carries_its_allowlist():

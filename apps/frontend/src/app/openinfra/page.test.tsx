@@ -78,35 +78,52 @@ afterEach(() => {
 });
 
 describe('OpenInfraPage', () => {
-  it('shows the first deployment, one tab per name, with every section', async () => {
+  it('shows every model as a card, the first one opened, with every section', async () => {
     render(<OpenInfraContent />);
     expect(screen.getByText('Loading OpenInfra…')).toBeInTheDocument();
     await loaded();
 
-    const tabs = within(screen.getByRole('navigation', { name: 'Deployments' })).getAllByRole(
-      'button',
-    );
-    // The offline row left under chat-model's name gets no tab of its own.
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['chat-model', 'code-model', 'embed-model']);
-    expect(tabs[0]).toHaveAttribute('aria-pressed', 'true');
+    const cards = within(screen.getByRole('navigation', { name: 'Models' })).getAllByRole('button');
+    // The offline row left under chat-model's name gets no card of its own.
+    expect(cards.map((card) => card.getAttribute('aria-label'))).toEqual([
+      'chat-model',
+      'code-model',
+      'embed-model',
+    ]);
+    expect(cards[0]).toHaveAttribute('aria-pressed', 'true');
     // The address now names it, so it can be shared. An effect writes it,
     // after the render that shows the page.
     await waitFor(() => expect(window.location.hash).toBe('#chat-model'));
     expect(screen.getByText('chat-model · GPU 0,1 · node-a')).toBeInTheDocument();
     expect(api.getOpenInfraHistory).toHaveBeenCalledWith(2);
 
-    for (const name of ['Host', 'GPU', 'Engine']) {
+    for (const name of ['Models', 'Served', 'Speed and load', 'GPUs', 'Host machine']) {
       expect(screen.getByRole('heading', { level: 2, name })).toBeInTheDocument();
     }
+    expect(
+      screen.getByText('3 models · 6 GPUs online · 2M tokens served in the last 24 hours'),
+    ).toBeInTheDocument();
     // Served by chat-model alone: 10 requests and 14K tokens in the last hour.
     expect(screen.getByText('14K')).toBeInTheDocument();
     // Its node and its two GPUs.
     expect(screen.getByText(/lab · 2 GPU/)).toBeInTheDocument();
     expect(screen.getAllByText('#0')).toHaveLength(1);
     expect(screen.getAllByText('#1')).toHaveLength(1);
-    // Every chart, labelled for a screen reader.
-    expect(screen.getByRole('img', { name: 'GPU SM (%)' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'TTFT (s)' })).toBeInTheDocument();
+    // The charts that matter most, labelled for a screen reader; the
+    // specialist ones wait behind "More".
+    for (const name of ['Requests / min (requests/min)', 'TTFT (s)', 'GPU SM (%)', /^CPU \(/]) {
+      expect(screen.getByRole('img', { name })).toBeInTheDocument();
+    }
+    expect(screen.queryByRole('img', { name: /^DCGM NVLink/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'More GPU charts (6)' }));
+    expect(screen.getByRole('img', { name: /^DCGM NVLink/ })).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and recent requests',
+      }),
+    );
     expect(screen.getAllByRole('img', { name: /\)$/ }).length).toBeGreaterThanOrEqual(28);
     // Its requests, and nobody else's.
     const table = screen.getByRole('table');
@@ -115,18 +132,60 @@ describe('OpenInfraPage', () => {
     expect(screen.getByText('healthy')).toBeInTheDocument();
   });
 
-  it('switches deployment from its tab and the address', async () => {
+  it('says on each card what the model runs on and how busy it is', async () => {
+    const data = dashboard();
+    data.sglang = data.sglang.map((s) =>
+      s.id === 'node-a-code' ? { ...s, status: 'degraded' as const } : s,
+    );
+    api.getOpenInfraDashboard.mockResolvedValue(ok(data));
+    render(<OpenInfraContent />);
+    await loaded();
+
+    const chat = screen.getByRole('button', { name: 'chat-model' });
+    expect(chat).toHaveAccessibleDescription(
+      /^chat-model-instruct · 2× Example 80GB · node-a · sglang/,
+    );
+    // Tokens in the last day, requests a minute and time to first token now.
+    expect(within(chat).getByText('336K')).toBeInTheDocument();
+    expect(within(chat).getByText('30')).toBeInTheDocument();
+    expect(within(chat).getByText('0.50s')).toBeInTheDocument();
+    expect(within(chat).getByText('Online')).toBeInTheDocument();
+
+    // A degraded engine is one with a long queue or busy SMs: very busy.
+    const code = screen.getByRole('button', { name: 'code-model' });
+    expect(within(code).getByText('Very busy')).toBeInTheDocument();
+    expect(within(code).getByText('672K')).toBeInTheDocument();
+    expect(
+      within(screen.getByRole('button', { name: 'embed-model' })).getByText('1M'),
+    ).toBeVisible();
+  });
+
+  it('explains its terms on request', async () => {
+    render(<OpenInfraContent />);
+    await loaded();
+    expect(screen.queryByText(/^Time to first token:/)).not.toBeInTheDocument();
+
+    const open = screen.getByRole('button', { name: 'What do these numbers mean?' });
+    expect(open).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(open);
+    expect(screen.getByText(/^Time to first token:/)).toBeInTheDocument();
+    expect(screen.getByText(/^GPU memory that holds the conversations/)).toBeInTheDocument();
+    const close = screen.getByRole('button', { name: 'Hide the explanations' });
+    expect(close).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(close);
+    expect(screen.queryByText(/^Time to first token:/)).not.toBeInTheDocument();
+  });
+
+  it('switches deployment from its card and the address', async () => {
     render(<OpenInfraContent />);
     await loaded();
 
     fireEvent.click(screen.getByRole('button', { name: 'code-model' }));
     expect(window.location.hash).toBe('#code-model');
     expect(screen.getByText('code-model · GPU 2,3 · node-a')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'code-model' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    expect(screen.getByText('vllm')).toBeInTheDocument();
+    const card = screen.getByRole('button', { name: 'code-model' });
+    expect(card).toHaveAttribute('aria-pressed', 'true');
+    expect(card).toHaveAccessibleDescription(/ · vllm/);
 
     act(() => {
       window.history.pushState(null, '', '/openinfra#embed-model');
@@ -145,6 +204,14 @@ describe('OpenInfraPage', () => {
 
     render(<OpenInfraContent />);
     await loaded();
+    expect(
+      within(screen.getByRole('button', { name: 'embed-model' })).getByText('Idle'),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and recent requests',
+      }),
+    );
     expect(screen.getByText('node-b · idle')).toBeInTheDocument();
     cleanup();
 
@@ -153,7 +220,10 @@ describe('OpenInfraPage', () => {
         <OpenInfraContent />
       </LocaleProvider>,
     );
-    expect(await screen.findByText('node-b · 空闲')).toBeInTheDocument();
+    const card = await screen.findByRole('button', { name: 'embed-model' });
+    expect(within(card).getByText('空闲')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '更多引擎图表、全部指标和最近请求' }));
+    expect(screen.getByText('node-b · 空闲')).toBeInTheDocument();
   });
 
   it('opens on the deployment and range the address names', async () => {
@@ -440,7 +510,7 @@ describe('OpenInfraPage, for a reader who chose Chinese', () => {
       </LocaleProvider>,
     );
     expect(await screen.findByRole('heading', { name: '服务量' })).toBeInTheDocument();
-    for (const heading of ['主机', 'GPU', '推理引擎']) {
+    for (const heading of ['模型', '速度与负载', 'GPU', '主机']) {
       expect(screen.getByRole('heading', { level: 2, name: heading })).toBeInTheDocument();
     }
     fireEvent.click(screen.getByRole('button', { name: '放大：TTFT' }));

@@ -22,11 +22,7 @@ from serving.servers.auth import verify_batch_management_identity
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.routers import batch_console, batches, files
 from serving.servers.streaming_response import SEND_PART_BYTES
-from tests.unit.serving.servers.routers.test_batch_download_timeout import (
-    OWNER,
-    SlowBatchStore,
-    SlowFileStore,
-)
+from tests.fixtures.batch_downloads import OWNER, SlowBatchStore, SlowFileStore
 
 RENDERED = [
     "/v1/batches/batch_1/output.jsonl",

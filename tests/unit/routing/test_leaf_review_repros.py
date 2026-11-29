@@ -13,10 +13,8 @@ import pytest
 from routing.backends import FixedCloudBackend, LocalBackend
 from routing.dispatch import DispatchMismatchError, ExecuteEndpoint
 from routing.hybrid import HybridRouter
-from tests.unit.routing import (
-    test_dispatch_contract as contract,
-    test_routewise_router as routewise_tests,
-)
+from tests.fixtures import routewise as routewise_tests
+from tests.unit.routing import test_dispatch_contract as contract
 
 
 @pytest.mark.asyncio

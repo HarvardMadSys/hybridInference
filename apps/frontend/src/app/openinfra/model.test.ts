@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  bucketTokens,
   deployFromHash,
+  deploySummaries,
   filterDash,
   filterHist,
   historyRows,
@@ -174,5 +176,54 @@ describe('the figures', () => {
     expect(prefillDecodeTps(engine('x', 'x', 'node-a', '0'))).toBe(6_000);
     expect(prefillDecodeTps({ prefill_tps: '5', gen_throughput: null })).toBe(5);
     expect(prefillDecodeTps({})).toBeNull();
+  });
+});
+
+describe('the overview', () => {
+  it("adds up a bucket's cached, computed and generated tokens", () => {
+    expect(bucketTokens({ reqs: 9, cache_tokens: 100, prefill_tokens: 20, decode_tokens: 3 })).toBe(
+      123,
+    );
+    expect(bucketTokens(undefined)).toBe(0);
+  });
+
+  it('sums up each deployment for its card, in tab order', () => {
+    const data = dashboard();
+    // A second live replica of chat-model on node-b, which served too.
+    data.sglang.push(engine('node-b-chat-2', 'chat-model', 'node-b', '1', { req_per_min: 10 }));
+    data.served.servers.push({
+      id: 'node-b-chat-2',
+      name: 'chat-model',
+      hour: { reqs: 1, cache_tokens: 0, prefill_tokens: 0, decode_tokens: 0 },
+      day: { reqs: 1, cache_tokens: 4_000, prefill_tokens: 0, decode_tokens: 0 },
+    });
+    const [chat, code, embed] = deploySummaries(data);
+    expect(chat).toEqual({
+      key: 'chat-model',
+      model: 'chat-model-instruct',
+      engine: 'sglang',
+      status: 'online',
+      host: 'node-a',
+      gpus: 2,
+      gpuName: 'Example 80GB',
+      // Every engine under the name counts: 336K + 4K.
+      tokensDay: 340_000,
+      // The live engines' rates, not the offline row's.
+      reqPerMin: 40,
+      ttftS: 0.5,
+    });
+    expect(code).toMatchObject({ key: 'code-model', engine: 'vllm', model: 'code-model-32b' });
+    expect(embed).toMatchObject({ key: 'embed-model', gpus: 1, host: 'node-b' });
+  });
+
+  it('reports no rates for a deployment with no live engine', () => {
+    const data = dashboard();
+    data.sglang = data.sglang.map((s) =>
+      s.id === 'node-b-embed' ? { ...s, status: 'idle' as const } : s,
+    );
+    const embed = deploySummaries(data).find((s) => s.key === 'embed-model');
+    expect(embed).toMatchObject({ status: 'idle', reqPerMin: null, ttftS: null });
+    // What it served while it ran still counts.
+    expect(embed?.tokensDay).toBe(1_008_000);
   });
 });

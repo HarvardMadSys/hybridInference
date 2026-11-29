@@ -1064,3 +1064,62 @@ async def test_the_cache_drops_cached_contexts_when_a_limit_changes(keys):
     await cached.update_key_settings(uid, f"{_PREFIX}-cache", {"allowed_models": ["m-a"]})
 
     assert (await cached.get_auth_context_lightweight("hash-cache"))["allowed_models"] == ["m-a"]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        # As the exchange writes it (serving.utils.key_authorization.key_metadata).
+        (
+            {"created_by": "api_key_authorization", "callback_host": "agent.example.org"},
+            "agent.example.org",
+        ),
+        # A host alone proves nothing: only the exchange's own mark counts.
+        ({"callback_host": "agent.example.org"}, None),
+        ({"created_by": "console", "callback_host": "agent.example.org"}, None),
+        ({"created_by": "api_key_authorization"}, None),
+        ({"team": "ml"}, None),
+        (None, None),
+    ],
+)
+async def test_every_auth_lookup_names_the_application_that_created_the_key(
+    keys, metadata, expected
+):
+    """A model reserved for an application is served to its keys only (serving.reserved_models)."""
+    store, pool = keys
+    uid = "u-admkey-app"
+    await _user(store, uid)
+    await _key(pool, uid, "app", "active", None if metadata is None else json.dumps(metadata))
+
+    lookups = (
+        store.get_auth_context_by_key_hash,
+        store.get_auth_context_with_spend,
+        store.get_auth_context_lightweight,
+    )
+    for lookup in lookups:
+        row = await lookup("hash-app")
+        assert row is not None and row["key_application"] == expected, lookup.__name__
+
+
+async def test_a_key_keeps_its_application_when_it_is_rotated(keys):
+    store, pool = keys
+    uid = "u-admkey-approt"
+    await _user(store, uid)
+    await _key(
+        pool,
+        uid,
+        "approt-old",
+        "active",
+        json.dumps({"created_by": "api_key_authorization", "callback_host": "agent.example.org"}),
+    )
+
+    await store.rotate_key(
+        uid,
+        f"{_PREFIX}-approt-old",
+        new_key_hash="hash-approt-new",
+        new_key_prefix=f"{_PREFIX}-approt-new",
+        api_key_encrypted=None,
+    )
+
+    row = await store.get_auth_context_with_spend("hash-approt-new")
+    assert row is not None and row["key_application"] == "agent.example.org"

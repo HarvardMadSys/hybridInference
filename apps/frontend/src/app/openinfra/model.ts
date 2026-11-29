@@ -8,6 +8,7 @@ import type {
   OpenInfraHistory,
   OpenInfraHistoryRow,
   OpenInfraKpis,
+  OpenInfraStatus,
   ServedBucket,
 } from '@/lib/api/openinfra';
 
@@ -321,6 +322,63 @@ function addServed(a: ServedBucket, b: Partial<ServedBucket> | undefined): Serve
     prefill_tokens: a.prefill_tokens + (b?.prefill_tokens || 0),
     decode_tokens: a.decode_tokens + (b?.decode_tokens || 0),
   };
+}
+
+/** A served bucket's tokens: prompt tokens read from the cache or computed, and generated ones. */
+export function bucketTokens(bucket: Partial<ServedBucket> | undefined): number {
+  return (bucket?.cache_tokens || 0) + (bucket?.prefill_tokens || 0) + (bucket?.decode_tokens || 0);
+}
+
+/** A deployment as the overview shows it: what it runs on, and how busy it is. */
+export interface DeploySummary {
+  /** Its tab's name, the one the address names after `#`. */
+  key: string;
+  /** The model it serves, short, when that says more than its name. */
+  model: string | null;
+  engine: string;
+  status: OpenInfraStatus;
+  host: string;
+  gpus: number;
+  /** Its GPUs' model, without the vendor's prefix. */
+  gpuName: string | null;
+  /** Tokens served in the last 24 hours by every engine under its name. */
+  tokensDay: number;
+  /** Requests a minute, as its live engines report them now; null when none does. */
+  reqPerMin: number | null;
+  /** Mean seconds to the first token, as its live engines report them now. */
+  ttftS: number | null;
+}
+
+/** Every deployment in tab order, with what its card in the overview shows. */
+export function deploySummaries(data: OpenInfraDashboard): DeploySummary[] {
+  const tokens = new Map(data.served.servers.map((row) => [row.id, bucketTokens(row.day)]));
+  return preferLive(data.sglang).map((shown) => {
+    const key = deployKey(shown);
+    const members = data.sglang.filter((server) => deployKey(server) === key);
+    // An idle engine, stopped by the proxy that starts it on demand, reports no rates.
+    const live = members.filter(
+      (server) => server.status === 'online' || server.status === 'degraded',
+    );
+    const indexes = parseIndexes(shown.gpu_indexes);
+    const gpus = data.gpus.filter(
+      (g) => g.node_id === shown.node_id && indexes.includes(Number(g.gpu_index)),
+    );
+    const rates = live.map((server) => toNum(server.req_per_min));
+    const model = shortModel(shown.model_name);
+    const gpuName = gpus.find((g) => g.name)?.name ?? null;
+    return {
+      key,
+      model: model && model !== key ? model : null,
+      engine: shown.engine || 'sglang',
+      status: shown.status,
+      host: shown.hostname || shown.node_id || '',
+      gpus: gpus.length || indexes.length,
+      gpuName: gpuName ? gpuName.replace(/^NVIDIA\s+/, '') : null,
+      tokensDay: sum(members.map((server) => tokens.get(server.id))),
+      reqPerMin: rates.some((rate) => rate !== null) ? sum(rates) : null,
+      ttftS: mean(live.map((server) => toNum(server.ttft_avg_s))),
+    };
+  });
 }
 
 /** What the view's engines served over the last hour and the last 24 hours. */

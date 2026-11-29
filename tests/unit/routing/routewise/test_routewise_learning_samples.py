@@ -26,7 +26,7 @@ import pytest
 
 from routing.routewise.config import RouteWiseConfig
 from serving.servers.routers.completions_logging import CompletionsLogger
-from tests.unit.routing.test_routewise_router import _make_router_with_two_api
+from tests.fixtures.routewise import _make_router_with_two_api
 
 A = "test-model:api-a"  # cheaper (3/15 per M)
 B = "test-model:api-b"  # pricier (4/20 per M)

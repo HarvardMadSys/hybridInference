@@ -23,7 +23,7 @@ from routing.strategies.routewise import RouteWiseParams
 from serving.admin import provider_quotas
 from serving.servers.registry import register_from_models_yaml
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 @pytest.mark.unit
@@ -65,7 +65,7 @@ class TestRouteWiseConfigDefaults:
             assert not hasattr(cfg, moved)
 
 
-_EXAMPLE = Path(__file__).resolve().parents[3] / "config" / "examples" / "models.routewise.json"
+_EXAMPLE = Path(__file__).resolve().parents[4] / "config" / "examples" / "models.routewise.json"
 
 
 def _example_model() -> dict:

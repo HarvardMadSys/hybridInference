@@ -29,6 +29,25 @@ export interface PublicStats {
     accounts: number;
     cached_input_share: number;
   };
+  /**
+   * The headline numbers over everything recorded since ``since``, not only the
+   * window the charts cover. Absent from snapshots made before it was added.
+   */
+  all_time?: {
+    since: string;
+    tokens: number;
+    input_tokens: number;
+    output_tokens: number;
+    requests: number;
+    accounts: number;
+    countries: { total: number; total_min_requests: number; continents: number };
+    languages: {
+      total: number;
+      accounts_classified: number;
+      accounts_non_english: number;
+    } | null;
+    agents: { clients_total: number; clients_multi_account: number; products_total: number };
+  };
   /** Accounts at snapshot time; absent from snapshots made before it was added. */
   registrations?: { approved: number; waiting: number } | null;
   daily: { date: string; input_tokens: number; output_tokens: number; requests: number }[];
