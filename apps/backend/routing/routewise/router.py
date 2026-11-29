@@ -3202,7 +3202,8 @@ class RouteWiseRouter:
         # Appending a system message later can therefore leave this raw-message
         # anchor valid even though the upstream prompt prefix changed. #1636
         # adds locality selection and anchor checks, but it does not normalize
-        # system messages; that cache-identity issue is tracked separately.
+        # system messages; this inherited cache-identity gap needs its own
+        # tracking issue.
         fingerprint = conversation_fingerprint(
             messages,
             tools=params.get("tools") if params is not None else None,
