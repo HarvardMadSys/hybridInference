@@ -29,12 +29,16 @@ from serving.reserved_models import (
     KEY_APPLICATION_KEY,
     MIN_SECRET_LENGTH,
     SECRET_HEADER,
+    application_has_secret,
     is_model_reserved_from,
     key_application_of,
+    known_applications,
     requesting_application,
+    reserved_for,
     reserved_models,
     validate_application_secrets_setting,
     validate_reserved_models_setting,
+    with_reservation,
 )
 from serving.utils.key_authorization import key_metadata, parse_callback
 
@@ -55,9 +59,9 @@ def _route(canonical: str = RESERVED, *, required_role: str = "free"):
     )
 
 
-def _key_from(application: str | None, **extra) -> dict:
+def _key_from(application: str | None, *, role: str = "free", **extra) -> dict:
     """A key's context; *application* is the one its request was proven to come from."""
-    ctx = {"user_id": "owner-1", "role": "free", "authenticated": True, "api_key_id": 21, **extra}
+    ctx = {"user_id": "owner-1", "role": role, "authenticated": True, "api_key_id": 21, **extra}
     if application is not None:
         ctx[KEY_APPLICATION_KEY] = application
     return ctx
@@ -176,14 +180,56 @@ async def test_an_unreserved_model_is_untouched():
         assert await model_access_denial(_route(OPEN), OPEN, user_ctx) is None
 
 
-async def test_a_reservation_never_opens_a_model():
-    """Every other rule still holds for the application's key."""
-    key = _key_from(AGENT)
+class _Resolver:
+    """A runtime visibility override, as Admin sets one."""
 
+    def __init__(self, role: str) -> None:
+        self.role = role
+
+    async def get_effective_required_role(self, model_id, default_role):
+        return self.role
+
+
+@pytest.mark.parametrize("required_role", ["pro", "internal", "admin"])
+async def test_every_user_of_the_application_reaches_a_model_kept_for_a_higher_role(required_role):
+    """The deployment offers it through the application to all its users."""
+    for role in ("free", "pro"):
+        key = _key_from(AGENT, role=role)
+        assert await model_access_denial(_route(required_role=required_role), RESERVED, key) is None
+        # A runtime override that keeps it internal does not hold them back either.
+        assert (
+            await model_access_denial(
+                _route(), RESERVED, key, visibility_resolver=_Resolver(required_role)
+            )
+            is None
+        )
+
+
+async def test_everyone_else_is_still_held_to_the_role():
+    """The role is lifted for the application's requests and for nobody else's."""
+    internal = _route(required_role="internal")
+    for user_ctx in (None, _key_from(None), _key_from("other.example.org")):
+        assert await model_access_denial(internal, RESERVED, user_ctx) is ModelAccessDenial.RESERVED
+    # An unreserved internal model stays internal, the application's key included.
     assert (
-        await model_access_denial(_route(required_role="pro"), RESERVED, key)
+        await model_access_denial(_route(OPEN, required_role="internal"), OPEN, _key_from(AGENT))
         is ModelAccessDenial.ROLE
     )
+
+
+async def test_removing_the_reservation_returns_the_model_to_its_role(monkeypatch):
+    monkeypatch.delenv(ENV_RESERVED_MODELS)
+    internal = _route(required_role="internal")
+
+    for user_ctx in (_key_from(AGENT), _key_from(None)):
+        assert await model_access_denial(internal, RESERVED, user_ctx) is ModelAccessDenial.ROLE
+    assert await model_access_denial(internal, RESERVED, _key_from(None, role="internal")) is None
+
+
+async def test_every_other_rule_still_holds_for_the_applications_key():
+    """Only the role is lifted: what the account, its key and its tags allow still applies."""
+    key = _key_from(AGENT)
+
     assert (
         await model_access_denial(_route(), RESERVED, {**key, "disabled_models": [RESERVED]})
         is ModelAccessDenial.DISABLED
@@ -339,3 +385,59 @@ def test_admin_refuses_a_secret_that_cannot_be_used(bad):
 
     # Admin shows the message and logs keep it.
     assert SECRET not in str(refused.value)
+
+
+# --- editing one model's reservation ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "applications", "expected"),
+    [
+        ("", ["agent.example.org"], "agent.example.org=m"),
+        ("", [], ""),
+        (
+            "a.example.org=x,agent.example.org=m,b.example.org=y",
+            [],
+            "a.example.org=x,b.example.org=y",
+        ),
+        # Replaced where it stood, the others kept as written and in order.
+        (
+            "a.example.org=x,agent.example.org=m,b.example.org=y",
+            ["agent.example.org", "other.example.org"],
+            "a.example.org=x,agent.example.org=m,other.example.org=m,b.example.org=y",
+        ),
+        # An entry reserving it for nobody is replaced too; another model's is not.
+        ("=m, =x", ["agent.example.org"], "agent.example.org=m,=x"),
+        # A model id is matched whole.
+        ("agent.example.org=m2", ["agent.example.org"], "agent.example.org=m2,agent.example.org=m"),
+    ],
+)
+def test_one_models_reservation_is_rewritten_and_nothing_else(raw, applications, expected):
+    assert with_reservation(raw, "m", applications) == expected
+
+
+def test_the_result_reads_back_as_what_was_chosen(monkeypatch):
+    raw = with_reservation(f"{AGENT}=other, ={RESERVED}", RESERVED, [AGENT, "b.example.org"])
+    monkeypatch.setenv(ENV_RESERVED_MODELS, raw)
+
+    assert reserved_for(RESERVED) == [AGENT, "b.example.org"]
+    assert reserved_for("other") == [AGENT]
+    assert reserved_for("unreserved") == []
+    validate_reserved_models_setting(raw)
+
+
+def test_the_applications_are_the_listed_callbacks_hosts(monkeypatch):
+    monkeypatch.setenv(
+        "API_KEY_AUTHORIZATION_CALLBACKS",
+        "https://agent.example.org/connected, http://localhost:3000/cb, https://b.example.org:8443/x",
+    )
+    assert known_applications() == ["agent.example.org", "b.example.org:8443", "localhost:3000"]
+
+
+def test_whether_an_application_has_a_secret(monkeypatch):
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET}, b.example.org=short")
+    assert application_has_secret(AGENT)
+    assert application_has_secret(AGENT.upper())
+    # A secret too short to be accepted is no secret.
+    assert not application_has_secret("b.example.org")
+    assert not application_has_secret("c.example.org")

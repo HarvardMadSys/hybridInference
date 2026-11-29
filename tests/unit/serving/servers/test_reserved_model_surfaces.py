@@ -251,3 +251,36 @@ async def test_a_request_on_behalf_of_someone_else_names_no_application(monkeypa
 
     assert ctx["user_id"] == "end-user-1"
     assert KEY_APPLICATION_KEY not in ctx
+
+
+async def test_an_internal_model_reserved_for_the_application_serves_its_free_users(
+    mock_db_logger,
+):
+    """Kept for internal accounts everywhere else; offered to every user of the application."""
+    router_exec = FixedRouter()
+    router_exec.register_route(
+        RESERVED, [(DummyAdapter(_mk_cfg(RESERVED)), 1.0)], required_role="internal"
+    )
+    router_exec.register_route(OPEN, [(DummyAdapter(_mk_cfg(OPEN)), 1.0)])
+
+    def app_for(user_ctx):
+        app = FastAPI()
+        app.state.services = AppServices(router=router_exec, db_logger=mock_db_logger)
+        install_error_handlers(app)
+        app.dependency_overrides[verify_api_key] = lambda: user_ctx
+        app.dependency_overrides[optional_verify_api_key] = lambda: user_ctx
+        app.include_router(completions.router)
+        app.include_router(models.router)
+        return app
+
+    body = {"model": RESERVED, "messages": [{"role": "user", "content": "Hi"}]}
+    free_through_agent = {**_key_ctx(AGENT), "role": "free"}
+    served = await _post(app_for(free_through_agent), "/v1/chat/completions", body)
+    assert served.status_code != status.HTTP_404_NOT_FOUND
+    assert await _listed(app_for(free_through_agent)) == [RESERVED, OPEN]
+
+    # The same free user's own key, and even an internal one's, reach it only that way.
+    for user_ctx in ({**_key_ctx(None), "role": "free"}, {**_key_ctx(None), "role": "internal"}):
+        refused = await _post(app_for(user_ctx), "/v1/chat/completions", body)
+        assert refused.status_code == status.HTTP_404_NOT_FOUND
+        assert await _listed(app_for(user_ctx)) == [OPEN]

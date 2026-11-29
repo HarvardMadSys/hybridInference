@@ -1685,8 +1685,8 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "application is the host of its API key authorization callback, as the consent page "
         "shows it; the model is a canonical model id. A model listed here is listed for and "
         "served to requests that carry an API key that application created through API key "
-        "authorization and the application's secret, and to no other caller. The role the "
-        "model requires and every other limit still apply. Empty reserves no model.",
+        "authorization and the application's secret, whatever the user's role, and to no "
+        "other caller. Every other limit still applies. Empty reserves no model.",
         type="list",
         validator=_reserved_models_validator,
     ),

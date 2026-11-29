@@ -49,7 +49,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # service accounts, organizations (with suspend, restore and delete, and the 16
     # routes of the organization console for one organization:
     # organizations/{organization_id}/overview, /members, ...)
-    expected = 204
+    expected = 205
     # (incl. disable/enable/enable-env and the by-ref disable/enable pair used
     # by the quota dashboard), visibility, concurrency,
     # global + per-model routewise settings/probes/decisions, routing-weight,
@@ -120,6 +120,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # 174 -> 175: openinfra/export, the OpenInfra metrics as a JSON download.
     # 175 -> 176: email/test, the gateway's fixed test email through the saved settings.
     # 176 -> 177: users/duplicate-accounts, the on-demand scan for accounts one person holds.
+    # 204 -> 205: models/{model_id}/reservation, which applications a model is reserved for.
     routes = [r for r in _admin_api_routes() if r.path.startswith("/admin")]
     assert len(routes) == expected, (
         f"admin route count drifted: expected {expected}, got {len(routes)}"
