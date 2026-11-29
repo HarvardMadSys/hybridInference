@@ -29,7 +29,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, embeddings, responses
 from serving.servers.routers.completions_cost import CostTracker
 from serving.servers.routers.completions_logging import CompletionsLogger
-from tests.unit.serving.servers.test_auto_mode_surfaces import (
+from tests.fixtures.auto_mode_gateway import (
     MID,
     _anthropic,
     _capture_interactive_load,
@@ -991,7 +991,7 @@ async def test_client_disconnect_while_priming_cancels_upstream_immediately(
     adapter = gateway.adapters[MID]
     if surface == "chat-buffered":
         from serving.config.runtime_settings import RuntimeSettings
-        from tests.unit.serving.servers.test_auto_mode_surfaces import _SettingsStore
+        from tests.fixtures.auto_mode_gateway import _SettingsStore
 
         gateway.app.state.services.runtime_settings = RuntimeSettings(
             _SettingsStore({"force_chat_completions_streaming": True})

@@ -26,7 +26,7 @@ import pytest
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.latency import PREFILL_FIT_MIN_SAMPLES, ProviderProfile
 from routing.routewise.router import RouteWiseRouter
-from tests.unit.routing.test_routewise_router import _FakeRouteTable, _make_adapter
+from tests.fixtures.routewise import _FakeRouteTable, _make_adapter
 
 
 class _Status(RuntimeError):

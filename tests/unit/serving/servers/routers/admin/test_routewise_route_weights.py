@@ -18,11 +18,7 @@ from serving.servers.routers.admin.provider_routes import (
     MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
     apply_persisted_model_router_strategy_overrides,
 )
-from tests.unit.serving.servers.routers.admin.test_admin_provider_routes import (  # noqa: F401  (fixture import)
-    AUTH,
-    _compat_adapter,
-    admin_client,
-)
+from tests.fixtures.admin_routes import AUTH, _compat_adapter
 
 MODEL = "canary-model"
 STAGING = f"{MODEL}:staging-api"
@@ -77,7 +73,7 @@ async def _switch(client, strategy: str):
 
 @pytest.mark.asyncio
 async def test_a_switch_to_routewise_is_refused_while_a_canary_route_exists(
-    admin_client,  # noqa: F811
+    admin_client,
 ):
     client, op_store, route_executor, _fake_routewise, _verify = admin_client
     _register(route_executor, staging_weight=0.01)
@@ -96,7 +92,7 @@ async def test_a_switch_to_routewise_is_refused_while_a_canary_route_exists(
 
 
 @pytest.mark.asyncio
-async def test_unequal_production_weights_are_refused_too(admin_client):  # noqa: F811
+async def test_unequal_production_weights_are_refused_too(admin_client):
     client, _op_store, route_executor, _fake_routewise, _verify = admin_client
     _register(route_executor, staging_weight=1.0, prod_b_weight=0.3)
     assert (await _switch(client, "fixed")).status_code == 200
@@ -110,7 +106,7 @@ async def test_unequal_production_weights_are_refused_too(admin_client):  # noqa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("zeroed_by", ["models.yaml", "weight override"])
 async def test_a_switch_is_allowed_once_the_canary_is_weighted_0(
-    admin_client,  # noqa: F811
+    admin_client,
     zeroed_by,
 ):
     client, _op_store, route_executor, _fake_routewise, _verify = admin_client
@@ -128,7 +124,7 @@ async def test_a_switch_is_allowed_once_the_canary_is_weighted_0(
 
 
 @pytest.mark.asyncio
-async def test_a_model_already_on_routewise_is_not_refused(admin_client):  # noqa: F811
+async def test_a_model_already_on_routewise_is_not_refused(admin_client):
     client, _op_store, route_executor, _fake_routewise, _verify = admin_client
     _register(route_executor, staging_weight=0.01)
 
@@ -139,7 +135,7 @@ async def test_a_model_already_on_routewise_is_not_refused(admin_client):  # noq
 
 
 @pytest.mark.asyncio
-async def test_a_persisted_switch_is_still_applied_at_startup(admin_client):  # noqa: F811
+async def test_a_persisted_switch_is_still_applied_at_startup(admin_client):
     """Refusing there would silently move a running model on its next restart."""
     _client, op_store, route_executor, _fake_routewise, _verify = admin_client
     _register(route_executor, staging_weight=0.01)

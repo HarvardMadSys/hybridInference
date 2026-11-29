@@ -31,7 +31,7 @@ from tests.fixtures.completions import (
     _mk_cfg,
     _wait_for_db_log_kwargs,
 )
-from tests.unit.serving.servers.routers.test_embeddings_logging import (
+from tests.fixtures.embeddings_app import (
     _build_app as _build_embeddings_app,
     _CapturingLogger,
     _FakeAdapter,

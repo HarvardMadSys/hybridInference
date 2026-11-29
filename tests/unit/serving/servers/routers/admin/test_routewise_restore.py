@@ -24,10 +24,7 @@ from serving.servers.routers.admin.provider_routes import (
     _apply_model_router_strategy,
     reconcile_live_routes_from_store,
 )
-from tests.unit.serving.servers.routers.admin.test_admin_provider_routes import (  # noqa: F401  (fixture import)
-    _register_on_demand_only_route,
-    admin_client,
-)
+from tests.fixtures.admin_routes import _register_on_demand_only_route
 
 
 def _services(route_executor, op_store, models_config) -> tuple[AppServices, ModelRouterRegistry]:
@@ -51,7 +48,7 @@ def _assert_serving(router, services, op_store) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_routewise_model_keeps_its_warm_router(admin_client):  # noqa: F811
+async def test_a_routewise_model_keeps_its_warm_router(admin_client):
     _client, op_store, route_executor, _fake, _verify = admin_client
     _register_on_demand_only_route(route_executor, model_id="rw-model")
     services, registry = _services(route_executor, op_store, {"rw-model": {"router": "routewise"}})
@@ -73,7 +70,7 @@ async def test_a_routewise_model_keeps_its_warm_router(admin_client):  # noqa: F
 
 @pytest.mark.asyncio
 async def test_a_model_returned_to_routewise_is_served_by_a_started_router(
-    admin_client,  # noqa: F811
+    admin_client,
 ):
     _client, op_store, route_executor, _fake, _verify = admin_client
     _register_on_demand_only_route(route_executor, model_id="rw-model")
@@ -96,7 +93,7 @@ async def test_a_model_returned_to_routewise_is_served_by_a_started_router(
 
 
 @pytest.mark.asyncio
-async def test_a_restored_routewise_override_is_started(admin_client):  # noqa: F811
+async def test_a_restored_routewise_override_is_started(admin_client):
     _client, op_store, route_executor, _fake, _verify = admin_client
     _register_on_demand_only_route(route_executor, model_id="fx-model")
     services, registry = _services(route_executor, op_store, {"fx-model": {"router": "fixed"}})
