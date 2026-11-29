@@ -94,6 +94,8 @@ def _elapsed(
 
 def _jobs_from_payload(payload: Any) -> list[dict[str, Any]]:
     pages = payload if isinstance(payload, list) else [payload]
+    if not pages:
+        raise MetricsError("Actions payload must contain a jobs array")
     jobs: list[dict[str, Any]] = []
     for page in pages:
         if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
@@ -103,7 +105,13 @@ def _jobs_from_payload(payload: Any) -> list[dict[str, Any]]:
                 raise MetricsError("Actions jobs entries must be objects")
             jobs.append(job)
     if not jobs:
-        raise MetricsError("Actions payload contains no jobs")
+        # A run cancelled before any job started, as when a newer push
+        # supersedes it while it waits, has none: there is nothing to
+        # summarize. A payload that counts jobs it does not list is an error.
+        for page in pages:
+            total = page.get("total_count")
+            if isinstance(total, int) and total > 0:
+                raise MetricsError(f"Actions payload counts {total} jobs but lists none")
     return jobs
 
 
@@ -121,6 +129,7 @@ def summarize_jobs(payload: Any, run_created_at: str) -> dict[str, Any]:
 
     Out-of-order or unparseable job timestamps are clamped and reported under
     ``anomalies`` instead of aborting: a timing report must never fail the build.
+    A run with no jobs gives a report with none (``job_count`` 0).
     """
     run_created = _parse_timestamp(run_created_at, "run_created_at")
     metrics: list[JobMetric] = []
@@ -179,6 +188,8 @@ def summarize_jobs(payload: Any, run_created_at: str) -> dict[str, Any]:
 
 def render_markdown(report: dict[str, Any], run_id: str) -> str:
     """Render a compact GitHub job-summary table."""
+    if not report["jobs"]:
+        return f"## CI timing\n\nRun `{run_id}` has no jobs, so there is nothing to summarize.\n"
     summary = report["summary"]
     anomalies = report.get("anomalies") or []
     flagged = {anomaly["job"] for anomaly in anomalies}
@@ -243,6 +254,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["run_id"] = str(args.run_id)
         for anomaly in report["anomalies"]:
             print(f"warning: {anomaly['job']}: {anomaly['issue']}", file=sys.stderr)
+        if not report["jobs"]:
+            print(
+                f"notice: run {args.run_id} has no jobs, so there is nothing to summarize",
+                file=sys.stderr,
+            )
         _write_atomic(args.output, json.dumps(report, indent=2, sort_keys=True) + "\n")
         if args.markdown:
             _write_atomic(args.markdown, render_markdown(report, str(args.run_id)))

@@ -212,6 +212,50 @@ def test_still_rejects_structurally_invalid_payload() -> None:
         summarize_jobs({"total_count": 0}, "2026-07-22T08:41:14Z")
 
 
+def test_reports_no_jobs_for_a_run_cancelled_before_any_job_started() -> None:
+    """Regression: a dev push run superseded while it waited failed this workflow.
+
+    ``gh api --paginate --slurp`` gave exactly this payload for run 46179917562,
+    and the summary failed with "Actions payload contains no jobs".
+    """
+    report = summarize_jobs([{"total_count": 0, "jobs": []}], "2026-11-28T19:12:02Z")
+
+    assert report == {
+        "version": 1,
+        "summary": {
+            "job_count": 0,
+            "measured_job_count": 0,
+            "queue_p50_seconds": None,
+            "queue_p95_seconds": None,
+            "max_duration_seconds": None,
+        },
+        "jobs": [],
+        "anomalies": [],
+    }
+    assert render_markdown(report, "46179917562") == (
+        "## CI timing\n\nRun `46179917562` has no jobs, so there is nothing to summarize.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        pytest.param([], "jobs array", id="no-pages"),
+        pytest.param([{"total_count": 0, "jobs": []}, {}], "jobs array", id="page-without-jobs"),
+        pytest.param(
+            [{"total_count": 2, "jobs": []}], "counts 2 jobs but lists none", id="counted-unlisted"
+        ),
+        pytest.param({"jobs": ["Backend"]}, "must be objects", id="job-not-an-object"),
+        pytest.param({"jobs": [{"conclusion": "success"}]}, "job name", id="job-without-name"),
+    ],
+)
+def test_a_malformed_payload_is_not_taken_for_a_run_with_no_jobs(
+    payload: object, message: str
+) -> None:
+    with pytest.raises(MetricsError, match=message):
+        summarize_jobs(payload, "2026-11-28T19:12:02Z")
+
+
 def test_cli_exits_zero_on_out_of_order_timestamps(tmp_path: Path) -> None:
     jobs_path = tmp_path / "jobs.json"
     output_path = tmp_path / "metrics.json"
@@ -352,3 +396,56 @@ def test_cli_writes_json_and_markdown(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert json.loads(output_path.read_text(encoding="utf-8"))["run_id"] == "123"
     assert "CI timing" in markdown_path.read_text(encoding="utf-8")
+
+
+def _run_cli(
+    tmp_path: Path, payload: str, run_id: str
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    jobs_path = tmp_path / "jobs.json"
+    output_path = tmp_path / "metrics.json"
+    markdown_path = tmp_path / "metrics.md"
+    jobs_path.write_text(payload, encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SUMMARIZER),
+            "--jobs",
+            str(jobs_path),
+            "--run-id",
+            run_id,
+            "--run-created-at",
+            "2026-11-28T19:12:02Z",
+            "--output",
+            str(output_path),
+            "--markdown",
+            str(markdown_path),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, output_path, markdown_path
+
+
+def test_cli_exits_zero_with_a_notice_for_a_run_with_no_jobs(tmp_path: Path) -> None:
+    result, output_path, markdown_path = _run_cli(
+        tmp_path, '[{"total_count":0,"jobs":[]}]', "46179917562"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "notice: run 46179917562 has no jobs, so there is nothing to summarize" in result.stderr
+    assert "error" not in result.stderr
+    report = json.loads(output_path.read_text(encoding="utf-8"))
+    assert report["run_id"] == "46179917562"
+    assert report["summary"]["job_count"] == 0
+    assert report["jobs"] == []
+    assert "nothing to summarize" in markdown_path.read_text(encoding="utf-8")
+
+
+def test_cli_still_fails_on_a_payload_without_a_jobs_array(tmp_path: Path) -> None:
+    result, output_path, markdown_path = _run_cli(tmp_path, "[]", "46179917562")
+
+    assert result.returncode == 2
+    assert "error: Actions payload must contain a jobs array" in result.stderr
+    assert not output_path.exists()
+    assert not markdown_path.exists()
