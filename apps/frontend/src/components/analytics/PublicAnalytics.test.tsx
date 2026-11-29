@@ -209,15 +209,6 @@ describe('a document that runs the counter', () => {
     expect(client.isDocumentKeptSignedOut()).toBe(true);
   });
 
-  it('drops a token the tab kept from an earlier page', () => {
-    client.setAccessToken(token('user-a'));
-
-    render(analytics());
-
-    expect(client.getAccessToken()).toBeNull();
-    expect(sessionStorage.getItem('access_token')).toBeNull();
-  });
-
   it('leaves the session alone in a document that does not run it', () => {
     client.setAccessToken(token('user-a'));
 

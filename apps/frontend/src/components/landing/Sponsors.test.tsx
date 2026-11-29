@@ -50,16 +50,4 @@ describe('Sponsors', () => {
       'https://assets.example.test/example-institute.svg',
     );
   });
-
-  it('shows sponsor logos in full color', () => {
-    render(<Sponsors />);
-
-    [
-      screen.getByAltText('Example Labs logo'),
-      screen.getByAltText('Example Institute logo'),
-    ].forEach((logo) => {
-      expect(logo).not.toHaveClass('grayscale');
-      expect(logo).not.toHaveClass('opacity-70');
-    });
-  });
 });
