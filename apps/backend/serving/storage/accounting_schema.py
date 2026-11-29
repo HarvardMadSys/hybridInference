@@ -9,6 +9,13 @@ module names them for the readers, the writers and the offline currency
 migration, and checks them read-only at startup, so a database whose schema
 lacks them -- one only an older release migrated, say -- stops
 the gateway instead of serving with a ledger that keeps only USD.
+
+``organizations``, the personal organizations of ``0015_projects``, is not
+listed although ``0022_ledger_currency`` gave it native budgets and a trigger.
+This release does not write it, and ``0030_legacy_orgs_unused`` dropped the
+triggers that copied the account quota there, so nothing updates its rows; a
+later revision drops the table. The startup check does not require it, and the
+offline currency migration does not convert it.
 """
 
 from __future__ import annotations
@@ -30,10 +37,6 @@ AMOUNT_COLUMNS: dict[str, dict[str, str]] = {
     "provider_hourly_stats": {"total_cost_usd": "total_cost_amount"},
     "routewise_probe_samples": {"cost_usd": "cost_amount"},
     "api_key_daily_cost": {"cost_usd": "cost_amount"},
-    "organizations": {
-        "budget_daily_usd": "budget_daily_amount",
-        "budget_monthly_usd": "budget_monthly_amount",
-    },
     "projects": {
         "budget_daily_usd": "budget_daily_amount",
         "budget_monthly_usd": "budget_monthly_amount",
@@ -68,7 +71,6 @@ ACCOUNTING_TRIGGERS: dict[str, tuple[str, ...]] = {
     "provider_hourly_stats": ("provider_hourly_stats_accounting_amounts",),
     "routewise_probe_samples": ("routewise_probe_samples_accounting_amounts",),
     "api_key_daily_cost": ("api_key_daily_cost_accounting_amounts",),
-    "organizations": ("organizations_accounting_budget_amounts",),
     "projects": ("projects_accounting_budget_amounts",),
     "spend_counters": ("spend_counters_accounting_amounts",),
     "account_quotas": ("account_quotas_accounting_amounts",),

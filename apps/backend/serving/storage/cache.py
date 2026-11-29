@@ -2291,7 +2291,6 @@ class CachedOperationalStore(OperationalStore):
         day: str | None = None,
         api_key_id: int | None = None,
         requests: int = 1,
-        org_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
         """Delegate the atomic native counter increment to the wrapped store."""
@@ -2301,7 +2300,6 @@ class CachedOperationalStore(OperationalStore):
             day=day,
             api_key_id=api_key_id,
             requests=requests,
-            org_id=org_id,
             project_id=project_id,
         )
 

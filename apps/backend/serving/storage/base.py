@@ -1846,7 +1846,6 @@ class OperationalStore(ABC):
         day: str | None = None,
         api_key_id: int | None = None,
         requests: int = 1,
-        org_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
         """Write native accounting money; implementations must persist it atomically.
@@ -1921,7 +1920,6 @@ class OperationalStore(ABC):
                     day=increment.day,
                     api_key_id=increment.api_key_id,
                     requests=increment.requests,
-                    org_id=increment.org_id,
                     project_id=increment.project_id,
                 )
                 continue

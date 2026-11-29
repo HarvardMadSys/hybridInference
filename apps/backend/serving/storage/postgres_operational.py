@@ -5132,7 +5132,6 @@ class PostgresOperationalStore(
         day: str | None = None,
         api_key_id: int | None = None,
         requests: int = 1,
-        org_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
         """Atomically add native money to the counters, with its legacy USD equivalent.

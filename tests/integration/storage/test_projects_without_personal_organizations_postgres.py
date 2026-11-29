@@ -11,9 +11,15 @@ Accounts and keys are synthetic.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
+import asyncpg
 import pytest
 import pytest_asyncio
 
+from migrations.compat import require_schema
+from serving.servers.routers.projects import _is_duplicate_name
+from serving.storage.accounting_schema import require_accounting_schema
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.project_backfill import backfill_projects, default_project_id
 from tests.fixtures import migrations as mig, postgres
@@ -154,3 +160,66 @@ async def test_no_account_path_writes_a_personal_organization(database):
             ),
         }
     assert written == dict.fromkeys(written, 0)
+
+
+@pytest.mark.parametrize("database", ["dropped"], indirect=True)
+async def test_the_service_runs_where_the_next_release_dropped_the_organizations(database):
+    store = database
+    # The startup checks.
+    await require_schema(store._pool)
+    await require_accounting_schema(store._pool)
+
+    await _create_every_kind_of_account(store)
+    assert await _projects_and_keys(store) == _expected()
+
+    # A rename, and a name in use refused by the index on the account.
+    renamed = await store.update_project("u-password", "proj_named", {"name": "Renamed"})
+    assert renamed["name"] == "Renamed"
+    with pytest.raises(asyncpg.UniqueViolationError) as refused:
+        await store.create_project(project_id="proj_again", user_id="u-password", name="renamed")
+    assert _is_duplicate_name(refused.value)
+
+    # Cost recording, in USD and in the ledger's own counters.
+    await store.increment_user_cost("u-password", 0.25, project_id="proj_named")
+    await store.increment_user_cost_amount(
+        "u-password", Decimal("0.5"), project_id=default_project_id("u-password")
+    )
+    assert (await store.get_project_spend("proj_named"))[0] == pytest.approx(0.25)
+    assert (await store.get_project_spend(default_project_id("u-password")))[0] == pytest.approx(
+        0.5
+    )
+
+    # A hard delete, which names the placeholder organization only where its table exists.
+    await store.delete_user("u-password")
+    claim = await store.begin_hard_delete_user("u-password")
+    counts = await store.hard_delete_user("u-password", claim_token=claim)
+    assert counts["users"] == 1
+    async with store._pool.acquire() as conn:
+        assert not await conn.fetchval("SELECT 1 FROM projects WHERE user_id = 'u-password'")
+        assert not await conn.fetchval("SELECT 1 FROM users WHERE id = 'u-password'")
+
+
+class _DroppedAfterTheCheck:
+    """A connection on which ``organizations`` still exists when asked, and is gone at once."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    async def fetchval(self, query, *args):
+        if "to_regclass('organizations')" in query:
+            return "organizations"
+        return await self._conn.fetchval(query, *args)
+
+
+@pytest.mark.parametrize("database", ["dropped"], indirect=True)
+async def test_a_table_dropped_after_the_check_costs_the_erasure_only_that_delete(database):
+    """The next release's revision may drop ``organizations`` between the check and the delete."""
+    from serving.storage.postgres_operational import _delete_legacy_organization
+
+    async with database._pool.acquire() as conn, conn.transaction():
+        await _delete_legacy_organization(_DroppedAfterTheCheck(conn), "u-gone")
+        # The savepoint kept the erasure's transaction usable.
+        assert await conn.fetchval("SELECT count(*) FROM users") == 0
