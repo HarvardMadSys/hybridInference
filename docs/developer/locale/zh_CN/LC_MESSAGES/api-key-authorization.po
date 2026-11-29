@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 04:26+0000\n"
+"POT-Creation-Date: 2026-11-28 19:45-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -263,9 +263,9 @@ msgstr ""
 
 #: ../developer/api-key-authorization.md
 msgid ""
-"The account may no longer create keys, for example because it was "
-"suspended"
-msgstr "该账号已不能再创建 key，例如已被停用"
+"The account may no longer create keys, for example because it or its "
+"[organization](organizations.md) was suspended"
+msgstr "该账号已不能再创建 key，例如它或它所在的[机构](organizations.md)已被停用"
 
 #: ../developer/api-key-authorization.md
 msgid "404"
@@ -341,4 +341,3 @@ msgstr "这个 key 属于用户自己的账号，消耗该账号的配额。在 
 #: ../developer/api-key-authorization.md:120
 msgid "Failed exchanges are limited for each client address."
 msgstr "失败的兑换按客户端地址限流。"
-
