@@ -232,8 +232,9 @@ Release 1 (the first pull request):
 
 Release 2 (the second pull request), repeated in its own section when it opens:
 
-10. The contract runs on a database at `0030`, raises the floor to `0030`, and
-    leaves none of the dropped objects. A backend whose chain lacks `0030`
+10. The contract runs on a database at the revision before it
+    (`0032_stats_retained_country`), raises the floor to `0030`, and leaves none
+    of the dropped objects. A backend whose chain lacks `0030`
     refuses to start. Shown by migration and `require_schema` tests.
 11. With an ownerless project, the revision refuses before it changes anything
     and names it. Shown by a migration test.
