@@ -536,6 +536,46 @@ after a restart.
 {"admin_activity": {"enabled": true, "lookback_days": 30}}
 ```
 
+### Daily alert report
+
+Two kinds of alert name something you fix on a provider's side, when you get to
+it, and are no longer paged one by one. They are counted in one **Daily alert
+report** card (`daily_alert_report`) instead:
+
+- **Concurrency**: a provider circuit that opened because the upstream refused
+  the gateway for too many concurrent requests (`concurrency_limit_exceeded`,
+  "Too many concurrent requests").
+- **Credential**: an upstream that rejected the gateway's credential
+  (`upstream_auth`), a provider circuit that opened because the key was invalid,
+  expired or revoked or the account ran out of balance ("Insufficient balance",
+  "Please recharge", `insufficient_quota`), and key-pool exhaustion bursts
+  (`key_pool_exhaustion_burst`).
+
+Every other circuit trip, and every other alert type, pages as before. An
+incident whose firings were all held closes without a recovery message; one
+that was paged first still gets its recovery.
+
+Once a day, at 13:23 UTC by default, one replica reads alert history for the
+time since the last report and sends the card even on a quiet day. It lists
+each held alert with its incidents, how many firings were held, and when it was
+first and last seen, then every other alert type with its incidents, how many
+firings were paged or not delivered, and how many a mute, a snooze or a policy
+held back. A delivered report writes a `daily_alert_report.sent` row to the
+audit log, and the next report starts there; a report the channel refused is
+covered by the next one, for up to seven days. Mute `daily_alert_report` to stop
+the card; held alerts are still recorded in alert history.
+
+The report reads [alert history](alert-history.md), so nothing is held while
+history is off (`ALERT_HISTORY_ENABLED=false`) or the report is: those alerts
+then page as before. In `ALERT_RULES`, `daily_report.enabled: false` turns the
+report off, `daily_report.hour_utc` (0 to 23) moves it, and
+`daily_report.report_only` lists the categories held for it; an empty list
+pages everything again and keeps the report. All three apply after a restart.
+
+```json
+{"daily_report": {"enabled": true, "hour_utc": 13, "report_only": ["concurrency", "credential"]}}
+```
+
 ## The first admin account
 
 A new deployment creates its first administrator on the console's setup page.

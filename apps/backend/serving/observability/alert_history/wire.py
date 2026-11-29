@@ -185,6 +185,8 @@ class EventIn(_Strict):
             "rate_limited",
             "resolution_silenced",
             "source_suppressed",
+            "report_only_concurrency",
+            "report_only_credential",
             "other",
         ]
         | None

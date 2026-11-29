@@ -86,7 +86,8 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         label="Key-pool exhaustion burst",
         description=(
             "One endpoint's key-pool refusals, which bypass the circuit breaker, piled up "
-            "within the window."
+            "within the window. Held for the daily report unless daily_report.report_only "
+            "leaves out credential."
         ),
         group="Request errors",
         key_pattern="key_pool_exhaustion_burst:<endpoint>",
@@ -108,14 +109,21 @@ ALERT_TYPES: tuple[AlertType, ...] = (
     AlertType(
         id="circuit_open",
         label="Provider circuit opened",
-        description="A provider's circuit breaker tripped on its failure streak or availability.",
+        description=(
+            "A provider's circuit breaker tripped on its failure streak or availability. A trip "
+            "caused by a concurrency limit or a rejected credential or balance is held for the "
+            "daily report instead."
+        ),
         group="Providers",
         key_pattern="circuit_open:<provider>",
     ),
     AlertType(
         id="upstream_auth",
         label="Upstream rejected gateway credential",
-        description="An upstream endpoint refused the credential the gateway presents to it.",
+        description=(
+            "An upstream endpoint refused the credential the gateway presents to it. Held for "
+            "the daily report unless daily_report.report_only leaves out credential."
+        ),
         group="Providers",
         key_pattern="upstream_auth:<endpoint>",
     ),
@@ -167,6 +175,16 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         ),
         group="Auth",
         key_pattern="admin_dangerous_action:<window end>",
+    ),
+    AlertType(
+        id="daily_alert_report",
+        label="Daily alert report",
+        description=(
+            "Once a day, the alerts since the last report: those held for it (concurrency "
+            "limits, rejected credentials and balances) and every other type, paged or not."
+        ),
+        group="Platform",
+        key_pattern="daily_alert_report:<window end>",
     ),
     AlertType(
         id="db_disconnect",
