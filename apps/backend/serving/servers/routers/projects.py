@@ -44,14 +44,18 @@ router = APIRouter(prefix="/user/projects", tags=["User Dashboard"])
 
 _MAX_PROJECTS = 100
 
-#: The unique index on an account's active project names. It is on
-#: ``projects.org_id``, which holds one value per account (``legacy_org_id``).
-_NAME_INDEX = "idx_projects_org_name"
+#: The unique indexes on an account's active project names, any case.
+#: ``idx_projects_user_name`` is on the owning account. ``idx_projects_org_name``
+#: is on ``projects.org_id``, which only a release from before
+#: ``0030_legacy_orgs_unused`` fills; PostgreSQL names the older index when a
+#: name is refused by both.
+_NAME_INDEXES = ("idx_projects_user_name", "idx_projects_org_name")
 
 
 def _is_duplicate_name(exc: Exception) -> bool:
     """Whether *exc* is a write refused for reusing an active project's name."""
-    return _NAME_INDEX in str(exc)
+    text = str(exc)
+    return any(index in text for index in _NAME_INDEXES)
 
 
 async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectResponse:

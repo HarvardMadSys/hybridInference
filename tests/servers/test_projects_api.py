@@ -108,6 +108,47 @@ async def test_create_project_rejects_a_duplicate_name(client, op_store):
     op_store.create_project.assert_not_awaited()
 
 
+def _refused_by(index: str) -> Exception:
+    """What asyncpg raises for a write a unique index refuses, as far as the API reads it."""
+    return Exception(f'duplicate key value violates unique constraint "{index}"')
+
+
+@pytest.mark.parametrize("index", ["idx_projects_user_name", "idx_projects_org_name"])
+@pytest.mark.asyncio
+async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store, index):
+    """The list read first misses a create that commits in between; the index does not."""
+    op_store.list_projects.return_value = []
+    op_store.create_project.side_effect = _refused_by(index)
+
+    with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
+        response = await client.post("/user/projects", json={"name": "Eval"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "A project with that name already exists."
+
+
+@pytest.mark.parametrize("index", ["idx_projects_user_name", "idx_projects_org_name"])
+@pytest.mark.asyncio
+async def test_renaming_to_a_name_in_use_is_a_409(client, op_store, index):
+    op_store.update_project.side_effect = _refused_by(index)
+
+    with patch.object(projects, "log_admin_action", new_callable=AsyncMock):
+        response = await client.patch("/user/projects/proj_eval", json={"name": "Taken"})
+
+    assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_another_unique_violation_is_not_a_name_conflict(client, op_store):
+    op_store.update_project.side_effect = _refused_by("projects_pkey")
+
+    with (
+        patch.object(projects, "log_admin_action", new_callable=AsyncMock),
+        pytest.raises(Exception, match="projects_pkey"),
+    ):
+        await client.patch("/user/projects/proj_eval", json={"name": "Other"})
+
+
 @pytest.mark.asyncio
 async def test_create_project_returns_it(client, op_store):
     op_store.list_projects.return_value = []

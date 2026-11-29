@@ -285,14 +285,10 @@ class _SimulatedConnection:
         elif "DELETE FROM site_settings" in sql:
             self._ops.append(("delete", args[0], args[0] in self._settings()))
         elif any(
-            table in sql
-            for table in (
-                "INSERT INTO organizations",
-                "INSERT INTO org_members",
-                "INSERT INTO projects",
-                "UPDATE api_keys SET project_id",
-            )
+            table in sql for table in ("INSERT INTO projects", "UPDATE api_keys SET project_id")
         ):
+            # The Default project. No personal organization: any other
+            # statement, an INSERT INTO organizations or org_members, fails below.
             pass
         elif "INSERT INTO admin_audit_log" in sql:
             self._ops.append(("audit", args))
