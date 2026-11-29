@@ -1,4 +1,5 @@
 import { useT, type Translate } from '@/components/providers/useT';
+import { LANDING_CARD, LANDING_ICON_TILE, SectionHeading } from './SectionHeading';
 
 interface UseCaseApp {
   name: string;
@@ -69,33 +70,26 @@ const useCaseList = (t: Translate): UseCase[] => [
 export function UseCases(): JSX.Element {
   const t = useT();
   return (
-    <section className="w-full py-16" aria-label={t('landing.use_cases.label', 'use cases')}>
-      <div className="mx-auto max-w-3xl text-center">
-        <p className="text-sm font-semibold uppercase tracking-wider text-crimson">
-          {t('landing.use_cases.eyebrow', 'Use cases')}
-        </p>
-        <h2 className="mt-2 font-serif text-3xl font-bold tracking-tight text-gray-900 sm:text-4xl">
-          {t('landing.use_cases.title', 'Supported use cases')}
-        </h2>
-        <p className="mt-3 text-base text-gray-600">
-          {t(
-            'landing.use_cases.subtitle',
-            'Drop us in wherever you need an OpenAI- or Anthropic-compatible endpoint.',
-          )}
-        </p>
-      </div>
+    <section
+      className="w-full py-12 sm:py-16"
+      aria-label={t('landing.use_cases.label', 'use cases')}
+    >
+      <SectionHeading
+        id="landing-use-cases"
+        eyebrow={t('landing.use_cases.eyebrow', 'Use cases')}
+        title={t('landing.use_cases.title', 'Supported use cases')}
+        subtitle={t(
+          'landing.use_cases.subtitle',
+          'Drop us in wherever you need an OpenAI- or Anthropic-compatible endpoint.',
+        )}
+      />
 
-      <div className="mx-auto mt-12 grid max-w-4xl gap-6 sm:grid-cols-2">
+      <div className="mt-10 grid gap-4 sm:grid-cols-2">
         {useCaseList(t).map((useCase) => (
-          <div
-            key={useCase.title}
-            className="group relative overflow-hidden rounded-2xl border border-gray-200 bg-white p-6 shadow-subtle transition-all duration-200 hover:-translate-y-1 hover:border-crimson/30 hover:shadow-card"
-          >
-            <span className="inline-flex h-12 w-12 items-center justify-center rounded-xl bg-crimson/10 text-crimson transition-colors duration-200 group-hover:bg-crimson group-hover:text-white">
-              {useCase.icon}
-            </span>
-            <h3 className="mt-5 font-serif text-lg font-semibold text-gray-900">{useCase.title}</h3>
-            <p className="mt-2 text-sm leading-relaxed text-gray-600">{useCase.body}</p>
+          <div key={useCase.title} className={LANDING_CARD}>
+            <span className={LANDING_ICON_TILE}>{useCase.icon}</span>
+            <h3 className="mt-4 text-base font-semibold text-gray-900">{useCase.title}</h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-gray-600">{useCase.body}</p>
             <ul className="mt-4 flex flex-wrap gap-2">
               {useCase.apps.map((app) => (
                 <li key={app.name}>
@@ -104,7 +98,7 @@ export function UseCases(): JSX.Element {
                       href={app.href}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center rounded-full border border-gray-200 bg-gray-50 px-3 py-1 text-xs font-medium text-gray-700 transition-colors duration-200 hover:border-crimson hover:bg-crimson/5 hover:text-crimson"
+                      className="inline-flex items-center rounded-md bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700 transition-colors duration-200 hover:bg-crimson/10 hover:text-crimson"
                     >
                       {app.name}
                       <span className="sr-only">
@@ -112,7 +106,7 @@ export function UseCases(): JSX.Element {
                       </span>
                     </a>
                   ) : (
-                    <span className="inline-flex items-center rounded-full border border-gray-200 bg-gray-50 px-3 py-1 text-xs font-medium text-gray-700">
+                    <span className="inline-flex items-center rounded-md bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
                       {app.name}
                     </span>
                   )}

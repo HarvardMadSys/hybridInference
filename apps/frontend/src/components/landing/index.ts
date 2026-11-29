@@ -6,3 +6,5 @@ export { UseCases } from './UseCases';
 export { CodeExample } from './CodeExample';
 export { Sponsors } from './Sponsors';
 export { Updates } from './Updates';
+export { Resources } from './Resources';
+export { UsageStats } from './UsageStats';

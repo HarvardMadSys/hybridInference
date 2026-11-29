@@ -5041,6 +5041,50 @@
     "source": "away",
     "text": "命令"
   },
+  "landing.resources.docs_body": {
+    "source": "Guides, models and API reference",
+    "text": "使用指南、模型与 API 参考"
+  },
+  "landing.resources.docs_title": {
+    "source": "Documentation",
+    "text": "文档"
+  },
+  "landing.resources.eyebrow": {
+    "source": "Community",
+    "text": "社区"
+  },
+  "landing.resources.github_body": {
+    "source": "Source, issues and releases",
+    "text": "源代码、问题反馈与版本发布"
+  },
+  "landing.resources.openinfra_body": {
+    "source": "Live view of the serving infrastructure",
+    "text": "推理基础设施的实时视图"
+  },
+  "landing.resources.openinfra_title": {
+    "source": "OpenInfra",
+    "text": "OpenInfra"
+  },
+  "landing.resources.stats_body": {
+    "source": "Tokens, countries and clients, updated daily",
+    "text": "Token、国家和地区与客户端，每日更新"
+  },
+  "landing.resources.stats_title": {
+    "source": "Usage stats",
+    "text": "使用统计"
+  },
+  "landing.resources.status_body": {
+    "source": "Uptime and incidents",
+    "text": "可用性与故障"
+  },
+  "landing.resources.status_title": {
+    "source": "Status",
+    "text": "服务状态"
+  },
+  "landing.resources.title": {
+    "source": "Get involved",
+    "text": "参与其中"
+  },
   "landing.sponsors.label": {
     "source": "sponsors",
     "text": "赞助方"
@@ -5081,6 +5125,10 @@
     "source": "Get started in three steps",
     "text": "三步就能用起来"
   },
+  "landing.updates.eyebrow": {
+    "source": "News",
+    "text": "新闻"
+  },
   "landing.updates.label": {
     "source": "updates",
     "text": "最新动态"
@@ -5088,6 +5136,38 @@
   "landing.updates.title": {
     "source": "Latest Updates",
     "text": "最新动态"
+  },
+  "landing.usage.accounts": {
+    "source": "accounts",
+    "text": "个账户"
+  },
+  "landing.usage.countries": {
+    "source": "countries & territories",
+    "text": "个国家和地区"
+  },
+  "landing.usage.label": {
+    "source": "usage",
+    "text": "使用量"
+  },
+  "landing.usage.more": {
+    "source": "See the usage stats",
+    "text": "查看使用统计"
+  },
+  "landing.usage.requests": {
+    "source": "requests routed",
+    "text": "次请求"
+  },
+  "landing.usage.since": {
+    "source": "Live from the gateway since {date}.",
+    "text": "自 {date} 起的网关实时数据。"
+  },
+  "landing.usage.tokens": {
+    "source": "tokens served",
+    "text": "个 Token"
+  },
+  "landing.usage.window": {
+    "source": "Live from the gateway over the last {days} days.",
+    "text": "最近 {days} 天的网关实时数据。"
   },
   "landing.use_cases.assistants_body": {
     "source": "Build conversational assistants and agents that plan, reason, and act on your behalf.",

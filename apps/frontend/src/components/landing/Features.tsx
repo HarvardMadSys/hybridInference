@@ -2,6 +2,8 @@
 
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT, type Translate } from '@/components/providers/useT';
+import { LANDING_CARD, LANDING_ICON_TILE, SectionHeading } from './SectionHeading';
+
 interface Feature {
   title: string;
   body: string;
@@ -84,34 +86,28 @@ export function Features(): JSX.Element {
   const branding = useBranding();
   const t = useT();
   return (
-    <section className="w-full py-16">
-      <div className="mx-auto max-w-3xl text-center">
-        <p className="text-sm font-semibold uppercase tracking-wider text-crimson">
-          {t('landing.features.eyebrow', 'Features')}
-        </p>
-        <h2 className="mt-2 font-serif text-3xl font-bold tracking-tight text-gray-900 sm:text-4xl">
-          {t('landing.features.why', 'Why')}{' '}
-          <span className="text-crimson">{branding.siteHost}</span>
-        </h2>
-        <p className="mt-3 text-base text-gray-600">
-          {t(
-            'landing.features.subtitle',
-            'Everything you need to build and ship LLM-powered applications.',
-          )}
-        </p>
-      </div>
+    <section className="w-full py-12 sm:py-16" aria-labelledby="landing-features">
+      <SectionHeading
+        id="landing-features"
+        eyebrow={t('landing.features.eyebrow', 'Features')}
+        title={
+          <>
+            {t('landing.features.why', 'Why')}{' '}
+            <span className="text-crimson">{branding.siteHost}</span>
+          </>
+        }
+        subtitle={t(
+          'landing.features.subtitle',
+          'Everything you need to build and ship LLM-powered applications.',
+        )}
+      />
 
-      <div className="mt-12 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {featureList(t).map((feature) => (
-          <div
-            key={feature.title}
-            className="group relative overflow-hidden rounded-2xl border border-gray-200 bg-white p-6 shadow-subtle transition-all duration-200 hover:-translate-y-1 hover:border-crimson/30 hover:shadow-card"
-          >
-            <span className="inline-flex h-12 w-12 items-center justify-center rounded-xl bg-crimson/10 text-crimson transition-colors duration-200 group-hover:bg-crimson group-hover:text-white">
-              {feature.icon}
-            </span>
-            <h3 className="mt-5 font-serif text-lg font-semibold text-gray-900">{feature.title}</h3>
-            <p className="mt-2 text-sm leading-relaxed text-gray-600">{feature.body}</p>
+          <div key={feature.title} className={LANDING_CARD}>
+            <span className={LANDING_ICON_TILE}>{feature.icon}</span>
+            <h3 className="mt-4 text-base font-semibold text-gray-900">{feature.title}</h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-gray-600">{feature.body}</p>
           </div>
         ))}
       </div>

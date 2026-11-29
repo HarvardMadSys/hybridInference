@@ -7,8 +7,10 @@ import {
   Features,
   Hero,
   HowItWorks,
+  Resources,
   Sponsors,
   Updates,
+  UsageStats,
   UseCases,
 } from '@/components/landing';
 import { UpdatesBanner } from '@/components/ui/UpdatesBanner';
@@ -26,21 +28,30 @@ function ClassicLanding(): JSX.Element {
   const isExample = distribution.id === 'example';
 
   return (
-    <div className={`flex w-full flex-col ${isExample ? 'gap-6' : 'gap-4'}`}>
+    <div className={`flex w-full flex-col ${isExample ? 'gap-6' : ''}`}>
       <UpdatesBanner />
-      {isExample ? <DeveloperHome /> : <Hero />}
-      <Updates />
-      {!isExample && (
+      {isExample ? (
         <>
+          <DeveloperHome />
+          <Updates />
+        </>
+      ) : (
+        <>
+          <Hero />
+          <UsageStats />
           <Features />
           <UseCases />
           <HowItWorks />
           <CodeExample />
+          {/* News after the product, as an announcement that cannot wait
+              belongs in the banner above. */}
+          <Updates />
+          <Resources />
         </>
       )}
       <Sponsors />
       <footer
-        className={`${isExample ? 'mt-10' : 'mt-16'} border-t border-gray-200 px-4 py-8 text-center text-xs text-gray-500 sm:px-6 lg:px-8`}
+        className={`${isExample ? 'mt-10' : 'mt-6'} border-t border-gray-200 px-4 py-8 text-center text-xs text-gray-500 sm:px-6 lg:px-8`}
       >
         <p>{t('chrome.footer.no_warranty', 'Service is provided without guarantee.')}</p>
         <p className="mt-1">
