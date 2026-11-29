@@ -139,6 +139,15 @@ export function pauseText(batch: ConsoleBatch, t: Translate): string | null {
       { until },
     );
   }
+  if (batch.paused_reason === 'organization_suspended') {
+    return fill(
+      t(
+        'batches.paused.organization_suspended',
+        'Paused: your organization is suspended. It is checked again after {until}, and it continues when a platform administrator restores the organization.',
+      ),
+      { until },
+    );
+  }
   if (batch.paused_reason === 'role') {
     return fill(
       t(

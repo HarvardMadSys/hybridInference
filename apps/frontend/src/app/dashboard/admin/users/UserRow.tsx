@@ -251,8 +251,22 @@ export function UserRow({
               <div className="truncate text-gray-700" title={user.organization.name}>
                 {user.organization.name}
               </div>
-              {user.organization.role === 'admin' && (
-                <div className="text-[11px] text-gray-500">Administrator</div>
+              {(user.organization.role === 'admin' || user.organization.status === 'suspended') && (
+                <div className="text-[11px] text-gray-500">
+                  {user.organization.role === 'admin' ? 'Administrator' : null}
+                  {user.organization.role === 'admin' && user.organization.status === 'suspended'
+                    ? ' · '
+                    : null}
+                  {/* The account can be active while the gateway refuses it: this says why. */}
+                  {user.organization.status === 'suspended' ? (
+                    <span
+                      className="text-amber-700"
+                      title="The organization is suspended: the gateway refuses this account."
+                    >
+                      suspended
+                    </span>
+                  ) : null}
+                </div>
               )}
             </>
           ) : (

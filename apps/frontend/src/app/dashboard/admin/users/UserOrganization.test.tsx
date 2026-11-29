@@ -227,6 +227,72 @@ describe('the organization of an account in the Users table', () => {
     expect(within(line).getByText('Example University')).toBeInTheDocument();
     expect(within(line).getByText('Organization administrator')).toBeInTheDocument();
   });
+
+  it('marks an account whose organization is suspended, under the name of the organization', () => {
+    const held = {
+      ...member,
+      organization: { ...member.organization, status: 'suspended' as const },
+    };
+    const heldAdministrator = {
+      ...administrator,
+      organization: { ...administrator.organization, status: 'suspended' as const },
+    };
+    const active = {
+      ...personal,
+      id: 'user-4',
+      email: 'jing.yang@example.edu',
+      organization: {
+        id: 'o-2',
+        name: 'Example Labs',
+        role: 'member' as const,
+        status: 'active' as const,
+      },
+    };
+    table([held, heldAdministrator, active], true);
+
+    const cell = (email: string) =>
+      (screen.getByText(email).closest('tr') as HTMLElement).children[2] as HTMLElement;
+    expect(cell('lei.wang@example.edu')).toHaveTextContent('Example Universitysuspended');
+    expect(within(cell('lei.wang@example.edu')).getByText('suspended')).toHaveAttribute(
+      'title',
+      'The organization is suspended: the gateway refuses this account.',
+    );
+    expect(cell('yu.chen@example.edu')).toHaveTextContent(
+      'Example UniversityAdministrator · suspended',
+    );
+    expect(cell('jing.yang@example.edu')).toHaveTextContent('Example Labs');
+    expect(cell('jing.yang@example.edu')).not.toHaveTextContent('suspended');
+  });
+
+  it('says in the details of an account that its organization is suspended, and links the organization', async () => {
+    const held = {
+      ...member,
+      organization: { ...member.organization, status: 'suspended' as const },
+    };
+    vi.mocked(getUserDetail).mockResolvedValue({
+      ...held,
+      models_used: [],
+      disabled_models: [],
+      usage_today_usd: 0,
+      usage_today_requests: 0,
+      usage_month_usd: 0,
+      usage_month_requests: 0,
+      last_request_at: null,
+    } as unknown as UserDetail);
+    table([held], true);
+
+    fireEvent.click(screen.getByText('lei.wang@example.edu'));
+
+    const label = await screen.findByText('Organization', { selector: 'span' });
+    const line = label.parentElement as HTMLElement;
+    expect(within(line).getByRole('link', { name: 'Example University' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/organizations/o-1/overview',
+    );
+    expect(line).toHaveTextContent(
+      'Organization suspended: the gateway refuses this account until it is restored',
+    );
+  });
 });
 
 function renderHookWith<T>(hook: () => T) {

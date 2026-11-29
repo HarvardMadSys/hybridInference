@@ -2103,6 +2103,10 @@
     "source": "Paused: your monthly quota is spent. It is checked again after {until}; it resumes once your quota is raised, or when it renews on the 1st (UTC).",
     "text": "已暂停：本月额度已用完。将在 {until} 之后再次检查；额度调高后，或每月 1 日（UTC）额度重置后恢复。"
   },
+  "batches.paused.organization_suspended": {
+    "source": "Paused: your organization is suspended. It is checked again after {until}, and it continues when a platform administrator restores the organization.",
+    "text": "已暂停：你所在的机构已被停用。将在 {until} 之后重新检查；平台管理员恢复该机构后，任务会继续。"
+  },
   "batches.paused.other": {
     "source": "Paused until {until}.",
     "text": "已暂停，直到 {until}。"

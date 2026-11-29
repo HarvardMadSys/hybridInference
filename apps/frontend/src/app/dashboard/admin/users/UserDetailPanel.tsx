@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useRef, useState, type ReactNode } from 'react';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
@@ -874,13 +875,29 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
         {detail.organization && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-gray-100 px-4 py-2.5 text-[12px] text-gray-700">
             <span className="mr-1 text-[11px] font-medium text-gray-500">Organization</span>
-            <span className="font-medium text-gray-900">{detail.organization.name}</span>
+            <Link
+              href={`/dashboard/admin/organizations/${encodeURIComponent(detail.organization.id)}/overview`}
+              prefetch={false}
+              className="font-medium text-gray-900 hover:underline"
+            >
+              {detail.organization.name}
+            </Link>
             <span className="text-gray-300" aria-hidden="true">
               ·
             </span>
             <span>
               {detail.organization.role === 'admin' ? 'Organization administrator' : 'Member'}
             </span>
+            {detail.organization.status === 'suspended' ? (
+              <>
+                <span className="text-gray-300" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-amber-700">
+                  Organization suspended: the gateway refuses this account until it is restored
+                </span>
+              </>
+            ) : null}
           </div>
         )}
         {detail.models_used.length > 0 && (
