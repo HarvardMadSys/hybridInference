@@ -107,6 +107,7 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 **`X-Nimbus-Remote-TTFT-Ms`**：这个请求走云端预计多久出首 token。
 
 - 取值：`cloud_ttft.fixed_ms + cloud_ttft.per_input_token_ms × n`，`n` 是网关估算的 prompt token 数，和上下文窗口检查用的是同一个估算。
+- **同时发这条直线本身**（2026-11-29 补充）：`X-Nimbus-Remote-TTFT-Fixed-Ms` 和 `X-Nimbus-Remote-TTFT-Per-Token-Ms`，就是 `cloud_ttft` 的两个数，每 token 的那个数按完整精度写。原因：Nimbus 的首 token 期限按它自己数出来的精确 token 数算，cutoff 却按网关这个估算值算；估算偏低时（回放的合成文本偏低 4.1%，代码和工具 JSON 偏得更多），cutoff 比"期限 − provider 直线 − margin"晚，15 万 token 以上的 prompt 晚 60 到 160 毫秒，送到云端的请求就可能超时。Nimbus 收到这两个 header 后，用精确 token 数代入直线，cutoff 与网关的估算无关。两个 header 只在云端接得住时发（传 `inf` 时不发），要么都发要么都不发。旧 header 保留：不认识新 header 的 Nimbus 仍按旧值算。
 - 它只表示云端的首 token 时间，不掺别的量。
 - 云端此刻接不住这个请求时（没有可用的 key、熔断都开着、模态不支持、上下文窗口放不下、超过 `cloud_max_input_tokens`；判断和 `greedy` 的 `_cloud_takes` 是同一个查询），传 `inf`。Nimbus 对它不设 cutoff，请求就不会因为“云端更快”被退回。这和 `greedy` 的规则“只有云端接得住才设期限”是同一个意思。
 - 传了 `inf` 之后，Nimbus 仍会在三种情况下退回（对照 `llm_nimbus/router.py` 的 `_admit` 和 `policies.py` 核实过）：

@@ -8,7 +8,11 @@ gateway's: it holds the engine's queue, counts the prompt's exact tokens, and
 follows the engine's cache. This router sends it each request with what only the
 gateway knows -- how soon the cloud would answer instead, and how long the
 request has been here (``serving.adapters.engine_admission``) -- and carries out
-the answer:
+the answer. The cloud's time goes as the line it is, a fixed part and a time per
+prompt token, beside this gateway's own evaluation of it at its estimate of the
+prompt: the process counts the prompt exactly and takes the request's deadline
+from that count, so it evaluates the line at the same count and its cutoff sits
+the cloud's time and its margin before the deadline, whatever the estimate missed:
 
 - **A response**: the request stays on the engine.
 - **A decline** (``EngineDeclined``): nothing reached the engine, and the request
@@ -528,15 +532,19 @@ class NimbusRouter:
             else None
         )
         takes = bool(cloud) and GreedyRouter._cloud_takes(fixed, model_id, cloud, media)
+        line = self._params.cloud_ttft
         return AdmissionSurfacePlan(
             local=local,
             cloud=cloud,
             terms=AdmissionTerms(
-                remote_ttft_ms=(
-                    cloud_ttft_ms(self._params.cloud_ttft, prompt_tokens) if takes else math.inf
-                ),
+                remote_ttft_ms=cloud_ttft_ms(line, prompt_tokens) if takes else math.inf,
                 session_id=session_id,
                 request_id=request_id,
+                prompt_tokens=prompt_tokens,
+                # The line itself, for the process to count at its exact tokens;
+                # none when no cloud route takes the request.
+                remote_ttft_fixed_ms=line.fixed_ms if takes else None,
+                remote_ttft_per_token_ms=line.per_input_token_ms if takes else None,
             ),
             unsupported=unsupported,
             capped=capped,
@@ -619,6 +627,10 @@ class NimbusRouter:
             "model_id": model_id,
             "reason": step.offload,
             "router": "nimbus",
+            # Named here, not left to the formatter: the plain one adds no
+            # request context, and the line is read beside the process's record.
+            "request_id": plan.terms.request_id,
+            "estimated_prompt_tokens": plan.prompt_tokens,
         }
         declined = self._decline(ledger)
         if declined is not None:

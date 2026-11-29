@@ -8,6 +8,7 @@ test says, and records what the gateway told it about each request.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -18,9 +19,11 @@ from routing.nimbus import (
     OFFLOAD_UNSUPPORTED_LOCAL,
     NimbusRouter,
     NimbusRoutingError,
+    cloud_ttft_ms,
     unsupported_locally,
 )
 from routing.offload import OFFLOAD_LAST_RESORT
+from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from routing.strategies import build_router, validate_router_config
@@ -33,6 +36,7 @@ from serving.adapters.upstream_limiter import (
     reset_upstream_limiter,
 )
 from serving.utils import context as req_ctx
+from serving.utils.logging import JsonFormatter, PlainFormatter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -335,6 +339,41 @@ async def test_the_cloud_time_grows_with_the_prompt():
     assert terms.remote_ttft_ms == pytest.approx(400 + 0.1 * 2500, rel=0.1)
 
 
+async def test_the_process_is_given_the_cloud_line_to_count_at_its_own_tokens():
+    # The time is the line at this gateway's byte estimate of the prompt. The
+    # process counts the prompt exactly and takes the deadline from that count,
+    # so it is given the line too, and its cutoff does not move with the estimate.
+    process = _Process()
+    router = await _nimbus(process, _Cloud())
+
+    await _stream(router, LONG_MESSAGES)
+
+    [terms] = process.told
+    line = (terms.remote_ttft_fixed_ms, terms.remote_ttft_per_token_ms)
+    assert line == (CLOUD_TTFT["fixed_ms"], CLOUD_TTFT["per_input_token_ms"])
+    estimate = estimate_prefill_tokens(LONG_MESSAGES)
+    assert terms.prompt_tokens == estimate
+    assert terms.remote_ttft_ms == pytest.approx(line[0] + line[1] * estimate)
+    # Code and tool JSON run well under four bytes a token: at the process's
+    # count, the line gives the provider's time, which the estimate's does not.
+    exact = int(estimate * 1.3)
+    assert line[0] + line[1] * exact == pytest.approx(
+        cloud_ttft_ms(router.params.cloud_ttft, exact)
+    )
+    assert cloud_ttft_ms(router.params.cloud_ttft, exact) - terms.remote_ttft_ms > 70
+
+
+async def test_a_request_no_cloud_route_takes_is_given_no_line():
+    process = _Process()
+    router = await _nimbus(process, _Cloud(), cloud_max_input_tokens=100)
+
+    await _stream(router, LONG_MESSAGES)
+
+    [terms] = process.told
+    assert math.isinf(terms.remote_ttft_ms)
+    assert (terms.remote_ttft_fixed_ms, terms.remote_ttft_per_token_ms) == (None, None)
+
+
 @pytest.mark.parametrize("mode", ["stream", "chat"])
 async def test_a_declined_request_goes_to_the_cloud_once(mode):
     process, cloud = _Process(answer_with=_declined()), _Cloud()
@@ -355,6 +394,77 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode):
     assert (process.calls, cloud.calls) == (1, 1)
     # The cloud route is told nothing about admission.
     assert cloud.told == [None]
+
+
+def _printed(caplog: pytest.LogCaptureFixture, event: str) -> tuple[str, dict[str, Any]]:
+    """The one *event* logged, as each formatter writes it.
+
+    The formatters print an allowlist of fields and drop the rest without a
+    word, so a field is recorded only if it is read here, off the line.
+    """
+    (record,) = [r for r in caplog.records if r.getMessage() == event]
+    return PlainFormatter(fmt="%(message)s").format(record), json.loads(
+        JsonFormatter().format(record)
+    )
+
+
+def _assert_printed(printed: tuple[str, dict[str, Any]], fields: dict[str, Any]) -> None:
+    plain, as_json = printed
+    for key, value in fields.items():
+        assert as_json[key] == value, key
+        assert f"{key}={json.dumps(value)}" in plain, key
+
+
+async def test_a_decline_is_logged_with_what_ties_it_to_both_sides_records(caplog):
+    process, cloud = _Process(answer_with=_declined()), _Cloud()
+    router = await _nimbus(process, cloud)
+
+    with caplog.at_level(logging.INFO, logger="routing.nimbus"):
+        await _stream(router, LONG_MESSAGES, request_id="req-1")
+
+    _assert_printed(
+        _printed(caplog, "route_offload"),
+        {
+            "reason": "declined_at_cutoff",
+            "router": "nimbus",
+            "model_id": MODEL,
+            # This gateway's id and the process's own: the line joins the two records.
+            "request_id": "req-1",
+            "engine_request_id": "r7",
+            "ttft_left_ms": 420.0,
+            "estimated_prompt_tokens": estimate_prefill_tokens(LONG_MESSAGES),
+        },
+    )
+
+
+async def test_a_request_kept_from_the_process_is_logged_with_what_it_asked(caplog):
+    params = {"response_format": {"type": "json_object"}}
+    router = await _nimbus(_Process(), _Cloud())
+
+    with caplog.at_level(logging.INFO, logger="routing.nimbus"):
+        await _stream(router, request_id="req-2", **params)
+
+    _assert_printed(
+        _printed(caplog, "route_offload"),
+        {
+            "reason": OFFLOAD_UNSUPPORTED_LOCAL,
+            "router": "nimbus",
+            "request_id": "req-2",
+            "unsupported": unsupported_locally(params),
+        },
+    )
+
+
+async def test_routes_that_stop_being_servable_are_logged_with_the_reasons(caplog):
+    router = await _nimbus(_Process(), _Cloud())
+    get_upstream_limiter().set_engine_queues("another-model", {PROCESS_URL: 1})
+
+    with caplog.at_level(logging.ERROR, logger="routing.nimbus"):
+        router.refresh_route_table()
+
+    problems = router.route_problems()
+    assert problems
+    _assert_printed(_printed(caplog, "nimbus_routes_invalid"), {"problems": problems})
 
 
 @pytest.mark.parametrize("mode", ["stream", "chat"])
