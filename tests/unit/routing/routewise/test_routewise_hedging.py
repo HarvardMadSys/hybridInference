@@ -23,7 +23,7 @@ from routing.routewise.hedging import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
 
 def _bound_adapter(executor):
@@ -206,6 +206,22 @@ def _warm_envelope(
         router.envelope.observe(pool, upper, now=base_ts)
 
 
+async def _within_loop_turns(condition: Callable[[], bool], turns: int = 100) -> bool:
+    """Run the event loop for up to *turns* iterations; return whether *condition* holds.
+
+    The bound is in loop turns, not seconds. The hedge races in these tests
+    take a fixed handful of turns however slowly the runner goes, so a stall
+    cannot trip it. A wait on a gate the test holds outlasts the turns, and so
+    does a wait on a timer longer than the turns themselves, which take
+    microseconds each.
+    """
+    for _ in range(turns):
+        if condition():
+            return True
+        await asyncio.sleep(0)
+    return condition()
+
+
 # ===========================================================================
 # TestHedgedAdapterNonStreaming
 # ===========================================================================
@@ -359,7 +375,9 @@ class TestHedgedAdapterNonStreaming:
 
         request = asyncio.create_task(hedged.chat_completion([{"role": "user", "content": "hi"}]))
         try:
-            await asyncio.wait_for(cancellation_started.wait(), timeout=5)
+            assert await _within_loop_turns(cancellation_started.is_set), (
+                "the losing backup was not cancelled within the race's loop turns"
+            )
             assert "capacity" not in events
         finally:
             # Open the gate however the checks went: a teardown that cancels the
@@ -932,20 +950,23 @@ class TestHedgedAdapterStreaming:
         )
 
         stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
-        # The backup's cleanup is held until allow_cleanup is set, so a first
-        # output that arrives while it is held shows the primary did not wait
-        # for it; the bound only turns a regression into a failure. It must
-        # not cancel the stream: a race cancelled after the backup started
-        # waits for that leg to stop -- here, for the held cleanup -- and the
-        # test would wait on its own gate.
+        # The backup's cleanup is held until allow_cleanup is set. A primary that
+        # waits for it has no output within the race's loop turns, even with a
+        # time limit, unless the limit is shorter than the turns themselves (see
+        # _within_loop_turns). The output is awaited in a task of its own, never
+        # cancelled: a race cancelled after the backup started waits for that
+        # leg to stop -- here, for the held cleanup -- and the test would wait
+        # on its own gate.
         first_output = asyncio.create_task(stream.__anext__())
         try:
-            done, _ = await asyncio.wait({first_output}, timeout=5)
-            assert done, (
-                "the primary's first output did not arrive while the backup's cleanup was held"
+            assert await _within_loop_turns(first_output.done), (
+                "the primary's first output did not arrive within the race's loop turns"
+                " while the backup's cleanup was held"
             )
             assert "primary" in first_output.result()
-            await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+            assert await _within_loop_turns(cleanup_started.is_set), (
+                "the losing backup was not cancelled within the race's loop turns"
+            )
             assert release_calls == []
         finally:
             # Open the gate however the checks went: a teardown that cancels the
