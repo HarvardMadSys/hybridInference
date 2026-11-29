@@ -216,6 +216,21 @@ def _reset_setup_state():
 
 
 @pytest.fixture(autouse=True)
+def _reset_report_only_policy():
+    """Hold no alert for the daily report unless a test asks to.
+
+    ``bootstrap.initialize()`` installs the policy in module state; left in
+    place, a later test that captures alert history would see its circuit and
+    credential pages held instead of sent.
+    """
+    from serving.observability.report_only import reset_report_only_policy
+
+    reset_report_only_policy()
+    yield
+    reset_report_only_policy()
+
+
+@pytest.fixture(autouse=True)
 def _reset_app_config():
     """Forget database-backed configuration a previous test loaded.
 
