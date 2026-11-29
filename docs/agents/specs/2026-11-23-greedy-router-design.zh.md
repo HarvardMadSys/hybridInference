@@ -1,7 +1,7 @@
 # Greedy Router 设计：本地优先的 Spillover 与 Cutoff
 
 - 日期：2026-11-23
-- 状态：草案，待评审。尚未实施，本文不改变任何运行行为。
+- 状态：已撤销（2026-11-29）。本文描述的 `greedy` 路由策略和按引擎登记的队列实现过（#1843、#1844、#1845），之后从代码中删除：对外只保留 `fixed` 和 `nimbus` 两种策略。`fixed` 的 queue-wait offload 保持原样；Cutoff 和 Spillover 两个基线需要引擎的精确 token 数和缓存状态，由引擎旁的 Nimbus 进程运行，不在网关里另做一份。本文只作为设计记录保留，文中的接口在代码里已不存在。
 - 前序设计：[可组合的 Hybrid Routing 设计](2026-09-14-composable-hybrid-routing-design.zh.md)。那份设计把 GreedyRouter 留作未来扩展，本文补上其中不做预测的那一种，见 3.3。
 - 将接替：`FixedRouter` 里的 [queue-wait offload](../../developer/routing.md#queue-wait-offload) 这一个功能。`FixedRouter` 本身保留；offload 在迁移完成后删除，见第 10 节。
 - 对齐对象：Nimbus 项目里的 Cutoff 和 Spillover 两个基线，逐项对照见 5.6。
