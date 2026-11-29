@@ -193,8 +193,12 @@ Release 1 (the first pull request):
 7. The migration rules accept `0030` as a contract. Shown by
    `test_migration_hygiene.py`.
 8. A local deployment upgraded from the current release starts, and a project
-   and a key can be made in the console. Shown by hand on the example
-   deployment, with a freshly built image.
+   and a key can be made through the console. Shown by hand on a local
+   deployment with a database, the gateway and the console run from source:
+   the example deployment runs without a database. The migration runs while the
+   current release still serves; afterwards the current release starts again on
+   the result. `make deploy` and `make rollback` are covered by the unit tests of
+   criterion 6, not by this check.
 9. `make test`, `make test-db-local` and `make docs-verify` pass.
 
 Release 2 (the second pull request), repeated in its own section when it opens:

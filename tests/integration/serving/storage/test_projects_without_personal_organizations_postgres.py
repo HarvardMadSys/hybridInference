@@ -195,7 +195,8 @@ async def test_the_service_runs_where_the_next_release_dropped_the_organizations
     await require_schema(store._pool)
     await require_accounting_schema(store._pool)
     # The first query after the drops is one the connection prepared before them,
-    # in a transaction, where asyncpg cannot prepare it again: one request's 500.
+    # in a transaction, where asyncpg cannot prepare it again. It names its
+    # columns, none of them dropped, so the cached plan still holds.
     assert await store.get_default_project("u-warm") is None
 
     await _create_every_kind_of_account(store)
