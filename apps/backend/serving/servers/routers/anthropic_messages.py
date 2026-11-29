@@ -31,7 +31,6 @@ from fastapi.responses import JSONResponse
 
 from routing.endpoint_health import failure_may_lose_prefix_cache
 from routing.endpoints import endpoint_id_for_adapter
-from routing.greedy import GreedyRouter
 from routing.nimbus import NimbusRouter
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import (
@@ -55,10 +54,7 @@ from serving.adapters.reasoning_effort import (
 )
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
-    UpstreamQueueWaitExpired,
     UpstreamSaturated,
-    dispatch_queue_context,
-    get_upstream_limiter,
 )
 from serving.auto_mode import (
     AnthropicStreamModelRenamer,
@@ -566,43 +562,35 @@ def _prompt_tokens(body: dict[str, Any], adapter) -> int:
     return estimate_prefill_tokens(messages, tools=tools, response_format=output_format)
 
 
-# --- Greedy models -----------------------------------------------------------
+# --- Nimbus models -----------------------------------------------------------
 
-#: What :func:`_unless_spilled` returns for a dispatch that left its engine's queue.
+#: What :func:`_unless_spilled` returns for a dispatch its admission process declined.
 _SPILLED: Any = object()
 
 
 @dataclass(slots=True)
-class _GreedySpill:
-    """A greedy model's request on its way to a local engine, and what happens if it stays full.
+class _Spill:
+    """A nimbus model's request on its way to its admission process, and what a decline does.
 
-    The dispatch carries ``deadline`` into the engine's queue
-    (``serving.adapters.upstream_limiter``). Left there unsent at the deadline --
-    nothing has reached the engine, and nothing but keepalives the client -- the
-    request is served once more, as the client sent it, on the model's cloud
-    routes as they are then (:class:`_SpillCarry`), and logged with ``offload``
-    as the reason it left its engine. That is this surface's one fallback: the
-    cloud failing is the client's answer.
-
-    A nimbus model's request is the same with the engine's line kept by its
-    admission process (``routing.nimbus``): no ``deadline``, and what ends the
-    wait is the process's decline (``EngineDeclined``), whose own reason
-    replaces ``offload`` then.
+    The engine's line is kept by the admission process beside it
+    (``routing.nimbus``). Declined (``EngineDeclined``) -- nothing has reached
+    the engine, and nothing but keepalives the client -- the request is served
+    once more, as the client sent it, on the model's cloud routes as they are
+    then (:class:`_SpillCarry`), and logged with ``offload``, the process's own
+    reason, as the reason it left its engine. That is this surface's one
+    fallback: the cloud failing is the client's answer.
     """
 
-    deadline: float | None
     offload: str
-    #: The router whose rule this is, for the ``route_offload`` line.
-    router: str = "greedy"
 
 
 @dataclass(slots=True)
 class _SpillCarry:
-    """What a request that left its engine's queue carries into its second pass.
+    """What a request its admission process declined carries into its second pass.
 
     The second pass is the same request, on the cloud routes only: it keeps the
     first pass's ``request_id`` and ``start``, so its log row counts the time
-    the request waited in the engine's queue and matches its ``route_offload``
+    the request waited at the process and matches its ``route_offload``
     line. ``dispatched`` is set once the second pass claims a cloud route, after
     which it logs its own outcome. A failure before that is logged by the first
     pass, whose stream may already have answered 200.
@@ -640,18 +628,6 @@ def _message_modalities(body: dict[str, Any]) -> frozenset[str]:
         if isinstance(message, dict):
             scan(message.get("content"))
     return frozenset(found)
-
-
-def _greedy_router(services: MessagesServices, canonical: str) -> GreedyRouter | None:
-    """Return the router of ``canonical`` when it is a greedy one (``router: greedy``)."""
-    registry = getattr(services.app_services, "model_router_registry", None)
-    if registry is None:
-        return None
-    try:
-        router = registry.get_router(canonical)
-    except Exception:  # pragma: no cover - a model the registry cannot build is not greedy
-        return None
-    return router if isinstance(router, GreedyRouter) else None
 
 
 def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter | None:
@@ -697,15 +673,12 @@ def _pick_on(
     endpoints: frozenset[str],
     *,
     modalities: frozenset[str] = frozenset(),
-    prefer_room: bool = False,
 ):
     """Return the adapter this surface picks among ``endpoints``, or None when none is eligible.
 
     The surface's own rule (``_pick_dispatch_adapter``): admission first, in
     route order, then the key-tier preference, among the routes that accept the
-    request's media. With ``prefer_room``, an engine with a free place goes
-    ahead of a full one (``engine_has_room``): this surface tries one adapter,
-    where the router's own walk would pass a full engine for a free one.
+    request's media.
     """
     if not endpoints:
         return None
@@ -714,22 +687,14 @@ def _pick_on(
         for entry in router_exec.eligible_adapters(canonical, endpoint_scope=endpoints)
         if adapter_supports_modalities(entry[0], modalities)
     ]
-    if prefer_room:
-        limiter = get_upstream_limiter()
-        with_room = [
-            entry
-            for entry in eligible
-            if limiter.engine_has_room(getattr(entry[0].config, "base_url", None))
-        ]
-        eligible = with_room or eligible
     if not eligible:
         return None
     adapter, _weight = _pick_adapter_for_role(eligible, user_role)
     return adapter
 
 
-def _log_offload(model_id: str, reason: str, request_id: str, *, router: str = "greedy") -> None:
-    """Log that a greedy or nimbus model's request goes to the cloud, as its router logs its own."""
+def _log_offload(model_id: str, reason: str, request_id: str) -> None:
+    """Log that a nimbus model's request goes to the cloud, as its router logs its own."""
     logger.info(
         "route_offload",
         extra={
@@ -737,20 +702,16 @@ def _log_offload(model_id: str, reason: str, request_id: str, *, router: str = "
             "model_id": model_id,
             "reason": reason,
             "request_id": request_id,
-            "router": router,
+            "router": "nimbus",
             "surface": "anthropic_messages",
         },
     )
 
 
-async def _unless_spilled(dispatch: Awaitable[Any], spill: _GreedySpill | None) -> Any:
-    """Await a dispatch, or return :data:`_SPILLED` when it left its engine's queue for the cloud."""
+async def _unless_spilled(dispatch: Awaitable[Any], spill: _Spill | None) -> Any:
+    """Await a dispatch, or return :data:`_SPILLED` when its admission process declined it."""
     try:
         return await dispatch
-    except UpstreamQueueWaitExpired:
-        if spill is None:
-            raise
-        return _SPILLED
     except EngineDeclined as declined:
         if spill is None:
             raise
@@ -2318,7 +2279,7 @@ async def execute_messages(
     op_store = services.op_store
     model_visibility_resolver = services.visibility
     completions_logger = services.completions_logger
-    # A greedy model's second pass is the same request (_SpillCarry).
+    # A declined request's second pass is the same request (_SpillCarry).
     request_id = carry.request_id if carry is not None else f"amsg_{int(time.time() * 1_000_000)}"
     start = carry.start if carry is not None else time.time()
     # The log row's id, for a batch attempt running this request.
@@ -2552,8 +2513,8 @@ async def execute_messages(
 
     forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
 
-    def _greedy_refusal(status: int, detail: str, error_code: str) -> MessagesError:
-        """Refuse a greedy model's request no route its router allows may take."""
+    def _unroutable(status: int, detail: str, error_code: str) -> MessagesError:
+        """Refuse a nimbus model's request no route its router allows may take."""
         if carry is None:
             detached_tasks.rejection_log(  # its row is written after the 4xx is sent
                 log_rejection_from(
@@ -2568,86 +2529,20 @@ async def execute_messages(
             )
         return _messages_error(status, detail)
 
-    # A greedy model's request goes to one of its local engines first, and to
-    # the cloud when the engines stay full (routing/greedy.py). This surface
-    # picks its own adapter, so it asks the model's router where, by the
-    # router's own rule. Not for an auto or rerouted request, which a second
-    # pass could serve under another model, nor for a batch item, which is
-    # served as written on its own routes.
-    offload_reason = carry.offload if carry is not None else None
-    greedy_spill: _GreedySpill | None = None
-    greedy = (
-        _greedy_router(services, canonical)
-        if auto_selection is None
-        and reroute_info is None
-        and constraints.adapter_requirement is None
-        else None
-    )
-    if greedy is not None:
-        plan_messages, plan_tools = _prefill_inputs(body)
-        modalities = _message_modalities(body)
-        plan = greedy.surface_plan(
-            canonical,
-            estimate_prefill_tokens(plan_messages, tools=plan_tools),
-            required_modalities=modalities,
-        )
-        user_role = (user_ctx or {}).get("role", "free")
-        # A second pass goes to the cloud routes as they are now, never back to
-        # the engines it left.
-        local = (
-            None
-            if carry is not None
-            else _pick_on(
-                router_exec,
-                canonical,
-                user_role,
-                plan.local,
-                modalities=modalities,
-                prefer_room=True,
-            )
-        )
-        chosen = local or _pick_on(
-            router_exec, canonical, user_role, plan.cloud, modalities=modalities
-        )
-        if chosen is None:
-            # The router's rule takes the choice from here: no route it allows
-            # may take the request, so nothing is sent, not even to the route
-            # this surface would have picked without it.
-            if plan.too_long and not (plan.local or plan.cloud):
-                return _greedy_refusal(
-                    400,
-                    f"Prompt is too long for every route of model '{model_id}'",
-                    "prompt_too_long",
-                )
-            return _greedy_refusal(
-                503,
-                f"No provider is currently available for model '{model_id}'",
-                "no_provider_available",
-            )
-        if chosen is not adapter:
-            try:
-                require_source_pricing(chosen.config)
-            except HTTPException as exc:
-                return _messages_error(
-                    exc.status_code, safe_detail_text(exc.detail, exc.status_code)
-                )
-            adapter = chosen
-        if local is not None and plan.deadline is not None:
-            greedy_spill = _GreedySpill(deadline=plan.deadline, offload=plan.offload)
-        elif local is None and offload_reason is None:
-            # No local engine could take it at all.
-            offload_reason = OFFLOAD_LAST_RESORT
-            _log_offload(canonical, OFFLOAD_LAST_RESORT, request_id)
     # A nimbus model's request goes to the admission process beside its engine
     # first, and to the cloud when the process declines it (routing/nimbus.py).
-    # The same shape as the greedy model's above, with the process keeping the
-    # engine's line: this surface asks the router where, tells the process what
-    # the router would, and serves a declined request once more on the cloud.
+    # This surface picks its own adapter, so it asks the model's router where,
+    # by the router's own rule, tells the process what the router would, and
+    # serves a declined request once more on the cloud. Not for an auto or
+    # rerouted request, which a second pass could serve under another model,
+    # nor for a batch item, which is served as written on its own routes.
+    offload_reason = carry.offload if carry is not None else None
+    admission_spill: _Spill | None = None
+    # What the process is told goes with the dispatch to its route.
     admission_terms: dict[str, Any] = {}
     nimbus = (
         _nimbus_router(services, canonical)
-        if greedy is None
-        and auto_selection is None
+        if auto_selection is None
         and reroute_info is None
         and constraints.adapter_requirement is None
         else None
@@ -2676,12 +2571,12 @@ async def execute_messages(
         )
         if chosen is None:
             if asked.too_long and not (asked.local or asked.cloud):
-                return _greedy_refusal(
+                return _unroutable(
                     400,
                     f"Prompt is too long for every route of model '{model_id}'",
                     "prompt_too_long",
                 )
-            return _greedy_refusal(
+            return _unroutable(
                 503,
                 f"No provider is currently available for model '{model_id}'",
                 "no_provider_available",
@@ -2696,25 +2591,15 @@ async def execute_messages(
             adapter = chosen
         if local is not None:
             # Its reason is the process's own, known when it declines.
-            greedy_spill = _GreedySpill(deadline=None, offload=OFFLOAD_LAST_RESORT, router="nimbus")
+            admission_spill = _Spill(offload=OFFLOAD_LAST_RESORT)
             admission_terms = admission_context(asked.terms)
         elif offload_reason is None:
             # Never sent to the process: its route cannot serve the request as
             # asked, or none could take it at all.
             offload_reason = asked.offload
-            _log_offload(canonical, offload_reason, request_id, router="nimbus")
-    # The deadline goes with the dispatch into its engine's queue, and what an
-    # admission process is told with the dispatch to its route.
-    queue_terms = {
-        **(
-            dispatch_queue_context(deadline=greedy_spill.deadline)
-            if greedy_spill is not None and greedy_spill.deadline is not None
-            else {}
-        ),
-        **admission_terms,
-    }
+            _log_offload(canonical, offload_reason, request_id)
 
-    async def _serve_on_cloud(spill: _GreedySpill) -> MessagesOutcome:
+    async def _serve_on_cloud(spill: _Spill) -> MessagesOutcome:
         """Serve the request once more, as the client sent it, on the model's cloud routes.
 
         Under the same id and start, and on the same model, so the log row is
@@ -2722,7 +2607,7 @@ async def execute_messages(
         second pass that fails before it reaches a cloud route logs nothing, so
         its failure is logged here: the stream may already have answered 200.
         """
-        _log_offload(canonical, spill.offload, request_id, router=spill.router)
+        _log_offload(canonical, spill.offload, request_id)
         handed = _SpillCarry(request_id=request_id, start=start, offload=spill.offload)
         outcome = await execute_messages(
             _copy_of(request_payload_for_log),
@@ -2991,7 +2876,7 @@ async def execute_messages(
             # (``dispatch_watch.report_sent``); see the usage resolution below.
             upstream_dispatch = DispatchRecord()
             stream_failed = False
-            # Left its engine's queue for the cloud before any frame (_GreedySpill).
+            # Declined to the cloud before any frame (_Spill).
             spilled = False
             sent_frames = False
             stream_status_code: int = 200
@@ -3074,7 +2959,7 @@ async def execute_messages(
 
                 # The adapter runs in the reader's copy of this context.
                 with req_ctx.push(
-                    **{req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch, **queue_terms}
+                    **{req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch, **admission_terms}
                 ):
                     reader_task = asyncio.create_task(
                         pump_stream(upstream, chunk_queue, end=_STREAM_SENTINEL)
@@ -3172,12 +3057,11 @@ async def execute_messages(
                             break
                         if isinstance(item, Exception):
                             if (
-                                greedy_spill is not None
-                                and isinstance(item, (UpstreamQueueWaitExpired, EngineDeclined))
+                                admission_spill is not None
+                                and isinstance(item, EngineDeclined)
                                 and not sent_frames
                             ):
-                                if isinstance(item, EngineDeclined):
-                                    greedy_spill.offload = item.decision
+                                admission_spill.offload = item.decision
                                 spilled = True
                                 break
                             raise item
@@ -3409,10 +3293,10 @@ async def execute_messages(
                         # a stream the client cut short is logged with.
                         charge=not stream_failed,
                     )
-            if spilled and greedy_spill is not None:
+            if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
                 # answer is this stream's.
-                outcome = await _serve_on_cloud(greedy_spill)
+                outcome = await _serve_on_cloud(admission_spill)
                 if isinstance(outcome, MessagesStream):
                     try:
                         async for frame in outcome.frames:
@@ -3436,7 +3320,7 @@ async def execute_messages(
     # Marked when the request leaves the gateway, for billing a cancellation.
     dispatch = dispatch_watch.DispatchRecord()
     try:
-        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch, **queue_terms}):
+        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch, **admission_terms}):
             resp = await _unless_spilled(
                 adapter.messages(
                     body,
@@ -3444,7 +3328,7 @@ async def execute_messages(
                     usage_sink=request_usage,
                     extra_headers=forwarded_headers,
                 ),
-                greedy_spill,
+                admission_spill,
             )
         if resp is not _SPILLED:
             prefill_load.release(prefill_lease, prefill_confirmed=True)
@@ -3678,9 +3562,9 @@ async def execute_messages(
         # nothing at all.
         health_registry.end_dispatch(dispatch_claim)
 
-    if resp is _SPILLED and greedy_spill is not None:
-        # Left its engine's queue unsent: the cloud serves it, and logs it.
-        return await _serve_on_cloud(greedy_spill)
+    if resp is _SPILLED and admission_spill is not None:
+        # Declined by its admission process: the cloud serves it, and logs it.
+        return await _serve_on_cloud(admission_spill)
     # Every branch above returns, so reaching here means the adapter produced a
     # response. Recorded before logging so a slow log store can't delay the
     # recovery signal that closes an open circuit.

@@ -195,7 +195,7 @@ def test_token_limits_are_numbers_rather_than_credentials():
 async def test_per_token_rate_router_params_are_not_treated_as_credentials(
     configuration, monkeypatch
 ):
-    """Greedy/Nimbus latency lines carry ``per_token_ms`` and ``per_input_token_ms``."""
+    """A nimbus model's cloud latency line carries ``per_input_token_ms``."""
     value = {
         "models": [
             {
@@ -211,31 +211,6 @@ async def test_per_token_rate_router_params_are_not_treated_as_credentials(
                         "base_url": "http://127.0.0.1:8001/v1",
                         "deployment_type": "self_hosted",
                         "admission": "nimbus",
-                    },
-                    {
-                        "kind": "openai_compat",
-                        "base_url": "https://provider.example/v1",
-                        "deployment_type": "provider_api",
-                    },
-                ],
-            },
-            {
-                "id": "greedy-cutoff-model",
-                "provider": "sglang",
-                "router": "greedy",
-                "router_params": {
-                    "engine_queue_limit": 1,
-                    "cutoff": {
-                        "ttft_budget": {"fixed_ms": 816.6, "per_token_ms": 0.086145},
-                        "cloud_ttft": {"fixed_ms": 784.3, "per_input_token_ms": 0.036542},
-                        "margin_ms": 30.0,
-                    },
-                },
-                "route": [
-                    {
-                        "kind": "sglang",
-                        "base_url": "http://127.0.0.1:30000/v1",
-                        "deployment_type": "self_hosted",
                     },
                     {
                         "kind": "openai_compat",
@@ -262,6 +237,20 @@ async def test_per_token_rate_router_params_are_not_treated_as_credentials(
     assert get("models", configured=True) == document
     await app_config.load(store, bootstrap=False)
     assert get("models") == document
+
+
+@pytest.mark.parametrize("field_name", ["per_token_ms", "per_input_token_ms"])
+def test_a_per_token_rate_is_not_a_credential(field_name):
+    document = {
+        "models": [
+            {
+                "id": "one",
+                "route": [{"kind": "vllm", "base_url": "http://127.0.0.1:30000/v1"}],
+                "extra_body": {field_name: 0.086145},
+            }
+        ]
+    }
+    validate("MODEL_CATALOG", json.dumps(document))
 
 
 @pytest.mark.parametrize(

@@ -42,6 +42,7 @@ affinity, execution and accounting are its own, and each step runs through
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
 from contextlib import aclosing
@@ -50,10 +51,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from routing.backends import FixedCloudBackend, LocalBackend
 from routing.endpoints import endpoint_id_for_adapter
-
-# The step bookkeeping, the caller-owned check and the range helpers are the
-# greedy router's own, used as they are so the two routers cannot drift apart.
-from routing.greedy import GreedyRouter, _caller_owns_dispatch, _fits_window, _Step
+from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.pool_attempts import (
     AttemptLedger,
@@ -64,7 +62,12 @@ from routing.pool_attempts import (
 )
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
-from routing.routers import AllCircuitsOpenError
+from routing.routers import (
+    AllCircuitsOpenError,
+    _configured_context_window,
+    _serves_caller,
+    adapter_supports_modalities,
+)
 from serving.adapters.engine_admission import AdmissionTerms, admission_context
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -79,8 +82,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection
 
     from routing.routers import FixedRouter, RoutingObservation
-    from routing.strategies.greedy import CloudTtft
-    from routing.strategies.nimbus import NimbusParams
+    from routing.strategies.nimbus import CloudTtft, NimbusParams
 
 logger = get_logger(__name__)
 
@@ -117,9 +119,8 @@ class NimbusRoutingError(RuntimeError):
 def cloud_ttft_ms(cloud_ttft: CloudTtft, prompt_tokens: int) -> float:
     """Return the cloud's first-token time for a prompt, in milliseconds.
 
-    The line the greedy router's Cutoff uses (``routing.greedy.cutoff_deadline``):
-    a fixed part plus a time per prompt token, the prompt counted whole whatever
-    is cached.
+    A line over the prompt's length: a fixed part plus a time per prompt token,
+    the prompt counted whole whatever is cached.
     """
     return cloud_ttft.fixed_ms + cloud_ttft.per_input_token_ms * prompt_tokens
 
@@ -156,6 +157,147 @@ def _asks_for_tools(params: Mapping[str, Any]) -> bool:
     return bool(params.get("tools")) and params.get("tool_choice") != "none"
 
 
+def _fits_window(adapter: Any, prompt_tokens: int) -> bool:
+    """Whether a prompt of the estimated length fits the route's configured window.
+
+    A route with no configured window is taken to fit, as the shared router
+    takes it: it learns otherwise only from the upstream's refusal.
+    """
+    window = _configured_context_window(adapter)
+    return window is None or prompt_tokens <= window
+
+
+def _caller_owns_dispatch(options: RoutingRequestOptions | None) -> bool:
+    """Whether the caller already chose the endpoint, so there is no split to make.
+
+    A pin, a binding, a required target or a plan that owns the candidate order
+    leaves nothing for this router to decide; the shared router runs it as is.
+    """
+    if options is None:
+        return False
+    return bool(
+        options.pin_provider
+        or options.bound_endpoint is not None
+        or options.require_target
+        or not options.allow_fallback
+    )
+
+
+def _in_range(
+    pool: LocalBackend | FixedCloudBackend,
+    imposed: frozenset[str] | None,
+    model_id: str,
+) -> frozenset[str]:
+    """Return a pool's endpoints for ``model_id`` inside the caller's range.
+
+    The pool's own range is the one it enforces (``dispatch_scope``, derived
+    again whenever the route table is refreshed), read as the pool reads it.
+    Both sides are expanded to canonical endpoints first, as the hybrid layer
+    does, because the caller's range may name provider labels. An empty grant
+    stays empty.
+    """
+    declared = pool.dispatch_scope(model_id)
+    if not declared:
+        return frozenset()
+    own = pool.scope_endpoints(declared, model_id)
+    if imposed is None:
+        return own
+    return own & pool.scope_endpoints(imposed, model_id)
+
+
+def _cloud_takes(
+    fixed: FixedRouter,
+    model_id: str,
+    cloud: frozenset[str],
+    routing_options: RoutingRequestOptions | None,
+) -> bool:
+    """Return whether a cloud route could serve this request right now.
+
+    Asked of the shared router's own candidate query (``eligible_adapters``:
+    weight and circuit) over a range already fitted to the prompt, narrowed by
+    the request's media and the caller's keys. A request no cloud route can take
+    is sent to the process with no cloud time: declining it would only fail it.
+    """
+    modalities = routing_options.required_modalities if routing_options is not None else None
+    try:
+        candidates = fixed.eligible_adapters(model_id, endpoint_scope=cloud)
+    except Exception:  # the route can vanish between the plan and the read
+        return False
+    return any(
+        adapter_supports_modalities(adapter, modalities) and _serves_caller(adapter)
+        for adapter, _weight in candidates
+    )
+
+
+def _frame(routing: dict[str, Any]) -> str:
+    """Build a synthetic routing frame, as the shared router's ``routing_chunk`` does."""
+    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+
+
+@dataclass(frozen=True, slots=True)
+class _Step:
+    """What one step's routing metadata says about the step before it.
+
+    The serving layer reads a routing frame flagged ``fallback`` as the start of
+    a new upstream and lets its keys replace the ones before it, and a pool that
+    moves on to another of its routes sends such a frame of its own. So a step
+    restates its history in the frame it opens with, on every frame its pool
+    sends, and on the response or the error it ends with.
+
+    Attributes:
+        after_local: Whether the local step ran before this one, which makes this
+            step a new attempt.
+        earlier: The failed attempts of the step before this one.
+        offload: Why the request left its engine (``_routing["offload"]``), or
+            None when it did not.
+    """
+
+    after_local: bool = False
+    earlier: tuple[dict[str, Any], ...] = ()
+    offload: str | None = None
+
+    def mark(self, routing: dict[str, Any]) -> None:
+        """Mark a routing block as offloaded, as the shared router marks its own.
+
+        ``setdefault``, so a block built further upstream keeps what it says.
+        """
+        if self.offload is not None:
+            routing.setdefault("offload", self.offload)
+
+    def lead_frame(self) -> str | None:
+        """Return the routing frame this step opens with, or None when it has nothing to say."""
+        routing: dict[str, Any] = {}
+        if self.after_local:
+            routing["fallback"] = True
+        if self.earlier:
+            routing["failed_attempts"] = list(self.earlier)
+        self.mark(routing)
+        return _frame(routing) if routing else None
+
+    def stamp(self, routing: dict[str, Any]) -> None:
+        """Restate this step's history on a routing frame its pool sent."""
+        self.mark(routing)
+        if self.earlier and routing.get("fallback"):
+            existing = routing.get("failed_attempts")
+            routing["failed_attempts"] = [
+                *self.earlier,
+                *(existing if isinstance(existing, list) else []),
+            ]
+
+    def served(self, response: dict[str, Any], backend: str) -> dict[str, Any]:
+        """Record on a response which step answered it, and why it left its engine."""
+        merge_attempt_history(response, list(self.earlier))
+        routing = response.get("_routing")
+        if not isinstance(routing, dict):
+            routing = {}
+            response["_routing"] = routing
+        if self.after_local:
+            routing["fallback"] = True
+        self.mark(routing)
+        tag_backend(response, backend)
+        return response
+
+
 @dataclass(frozen=True, slots=True)
 class _Plan:
     """One request's terms, decided when it arrives.
@@ -164,9 +306,9 @@ class _Plan:
     to an admission process: no declared route can take it, or its route cannot
     serve it as asked (``unsupported`` then says what). ``terms`` is what the
     process is told. The cloud step works its range out again just before it
-    runs, as the greedy router's does. ``capped`` and ``too_long`` say why the
-    ranges were narrower than the pools', for the error a request no side can
-    take is told.
+    runs, so a route table edited meanwhile is read as it stands. ``capped`` and
+    ``too_long`` say why the ranges were narrower than the pools', for the error
+    a request no side can take is told.
     """
 
     base: RoutingRequestOptions
@@ -518,7 +660,7 @@ class NimbusRouter:
         local: frozenset[str] = frozenset()
         too_long_local: frozenset[str] = frozenset()
         if unsupported is None:
-            in_range = GreedyRouter._in_range(local_pool, imposed, model_id)
+            in_range = _in_range(local_pool, imposed, model_id)
             if in_range and _asks_for_tools(asks):
                 reads_tools = self._reading_tools(in_range)
                 if not reads_tools:
@@ -531,7 +673,7 @@ class NimbusRouter:
             if required_modalities
             else None
         )
-        takes = bool(cloud) and GreedyRouter._cloud_takes(fixed, model_id, cloud, media)
+        takes = bool(cloud) and _cloud_takes(fixed, model_id, cloud, media)
         line = self._params.cloud_ttft
         return AdmissionSurfacePlan(
             local=local,
@@ -577,7 +719,7 @@ class NimbusRouter:
     ) -> tuple[frozenset[str], frozenset[str], bool]:
         """Return the cloud endpoints a step may use now, those too small, and whether the cap cut it."""
         _fixed, _local_pool, cloud_pool = self._require_attached()
-        cloud = GreedyRouter._in_range(cloud_pool, imposed, model_id) & self._cloud_scope()
+        cloud = _in_range(cloud_pool, imposed, model_id) & self._cloud_scope()
         cloud, too_long = self._fitting(model_id, cloud, prompt_tokens)
         cap = self._params.cloud_max_input_tokens
         capped = bool(cloud) and cap is not None and prompt_tokens > cap

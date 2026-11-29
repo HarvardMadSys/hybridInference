@@ -202,7 +202,6 @@ def build_router(
 # import from routing.routers / routing.routewise at their top.
 from routing.strategies import (
     fixed,  # noqa: F401
-    greedy,  # noqa: F401
     nimbus,  # noqa: F401
 )
 
