@@ -11,12 +11,13 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from tests.integration.serving.servers.routers import test_organizations_postgres as shared
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
+from tests.fixtures import organizations_app as shared
+from tests.fixtures.organizations_app import (
     _carol,
     _organization_with_an_administrator,
     _seed_usage,
 )
+from tests.fixtures.sso_app import existing_user
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -74,7 +75,7 @@ async def test_the_request_volume_counts_four_windows_that_end_now(
     state = await _organization_with_an_administrator(app, idp, store)
     alice, headers, _ = state["alice"]
     _bob, _bob_headers, bob_id = state["bob"]
-    outsider_id = await shared.existing_user(store, "someone@elsewhere.org")
+    outsider_id = await existing_user(store, "someone@elsewhere.org")
     pool = clean_organizations
     await _joined(pool, bob_id, 25)
     for _ in range(3):
@@ -191,7 +192,7 @@ async def test_the_audit_log_is_narrowed_to_one_member_and_has_no_address(
     alice, headers, alice_id = state["alice"]
     _bob, _bob_headers, bob_id = state["bob"]
     _carol_browser, _carol_headers, carol_id = await _carol(app, idp, store)
-    outsider_id = await shared.existing_user(store, "someone@elsewhere.org")
+    outsider_id = await existing_user(store, "someone@elsewhere.org")
     for member_id, limit in ((bob_id, "5"), (carol_id, "6")):
         saved = await alice.put(
             f"{ORGANIZATION}/members/{member_id}/monthly-limit",

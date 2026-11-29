@@ -33,7 +33,17 @@ from serving.servers.auth import (
 )
 from serving.servers.routers import agent_grants, internal_lookups
 from serving.storage.batch_store import PAUSE_ORGANIZATION_SUSPENDED, BatchStore
+from tests.fixtures import organizations_app as shared
 from tests.fixtures.oidc_provider import ISSUER
+from tests.fixtures.organizations_app import (
+    BOB,
+    _audit_actions,
+    _make_organization,
+    _member,
+    _organization_with_an_administrator,
+    _password_session,
+    _platform_admin,
+)
 from tests.fixtures.sso_app import (
     EMAIL,
     PASSWORD,
@@ -42,16 +52,6 @@ from tests.fixtures.sso_app import (
     location,
     new_browser,
     start,
-)
-from tests.integration.serving.servers.routers import test_organizations_postgres as shared
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
-    BOB,
-    _audit_actions,
-    _make_organization,
-    _member,
-    _organization_with_an_administrator,
-    _password_session,
-    _platform_admin,
 )
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]

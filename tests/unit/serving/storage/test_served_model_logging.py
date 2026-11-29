@@ -2,43 +2,18 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
-
 import pytest
 
-from serving.storage.postgres_log import PostgresLogStore
+from tests.fixtures.api_log_capture import (
+    _log,
+    _store_with_capture,
+)
 
 # conn.execute is called as (sql, $1, $2, ...), so args[0] is the SQL string and
 # placeholder $N maps to args[N]. served_model_id is $34, served_endpoint_id $35.
 MODEL_ID_ARG = 2
 SERVED_MODEL_ARG = 34
 SERVED_ENDPOINT_ARG = 35
-
-
-def _store_with_capture():
-    conn = MagicMock()
-    conn.execute = AsyncMock(return_value="INSERT 0 1")
-    acquire_cm = MagicMock()
-    acquire_cm.__aenter__ = AsyncMock(return_value=conn)
-    acquire_cm.__aexit__ = AsyncMock(return_value=None)
-    pool = MagicMock()
-    pool.acquire.return_value = acquire_cm
-    return PostgresLogStore(pool, store_full_prompts=True), conn
-
-
-async def _log(store, **overrides):
-    base = {
-        "request_id": "req-1",
-        "model_id": "glm-5.1",
-        "provider": "zhipu",
-        "prompt": [{"role": "user", "content": "hi"}],
-        "response": {"message": {"content": "ok"}},
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        "latency_ms": 10,
-        "status_code": 200,
-    }
-    base.update(overrides)
-    await store.log_request(**base)
 
 
 @pytest.mark.asyncio

@@ -19,62 +19,30 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving import quota
-from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
     intake_slot_key,
     static_limits_provider,
 )
-from serving.servers.deps import AppServices, get_current_user
-from serving.servers.routers import playground
 from serving.spend_ledger import ledger_for
-from serving.stream import done_sentinel
-from serving.utils import context as req_ctx
+from tests.fixtures.playground import (
+    INTERNAL,
+    _Adapter,
+    _chat,
+    _client,
+    _Deployment,
+    _Store,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable
 
-INTERNAL = {"user_id": "u-internal", "role": "internal", "is_admin": False}
+    from httpx import AsyncClient
+
 ADMIN = {"user_id": "u-admin", "role": "admin", "is_admin": True}
-
-
-class _Adapter(BaseAdapter):
-    """Streams one token; records the caller role the key pool would read."""
-
-    def __init__(self, model_id: str, provider: str, base_url: str) -> None:
-        super().__init__(
-            ModelConfig(
-                id=model_id,
-                name=model_id,
-                provider=provider,
-                base_url=base_url,
-                endpoint_id=f"{model_id}:{provider}",
-            )
-        )
-        self.roles: list[Any] = []
-        self.params: list[dict[str, Any]] = []
-        self.gate: asyncio.Event | None = None
-        self.usage: dict[str, Any] | None = None
-
-    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        return self.format_response(content="ok", model=self.config.id)
-
-    async def stream_chat_completion(
-        self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        self.roles.append(req_ctx.get().get(req_ctx.USER_ROLE))
-        self.params.append(dict(params))
-        if self.gate is not None:
-            await self.gate.wait()
-        yield self.format_stream_chunk(model=self.config.id, content="ok")
-        if self.usage is not None:
-            yield f"data: {json.dumps({'choices': [], 'usage': self.usage})}\n\n"
-        yield done_sentinel()
 
 
 class _ReasoningAdapter(_Adapter):
@@ -102,92 +70,11 @@ class _ReasoningDeployment:
         return self.router.routes[model_id].adapters[0][0]
 
 
-class _Deployment:
-    def __init__(self) -> None:
-        self.lan = _Adapter("open-model", "lan", "http://10.0.0.5:8000/v1")
-        self.staging = _Adapter("open-model", "staging", "https://staging.example/v1")
-        self.private = _Adapter("admin-model", "private", "https://private.example/v1")
-        self.router = FixedRouter()
-        self.router.register_route("open-model", [(self.lan, 1.0), (self.staging, 0.0001)])
-        self.router.register_route("admin-model", [(self.private, 1.0)], required_role="admin")
-        self.router._select_adapter = self._first  # type: ignore[assignment]
-
-    def _first(self, model_id: str, *, pin_provider: str | None = None, **_: Any) -> Any:
-        route = self.router.routes[model_id]
-        for adapter, _weight in route.adapters:
-            if pin_provider in (None, adapter.config.provider):
-                return adapter
-        return None
-
-    @property
-    def calls(self) -> int:
-        return len(self.lan.roles) + len(self.staging.roles) + len(self.private.roles)
-
-
-class _Store:
-    """The store surface the playground's quota gate and spend ledger use."""
-
-    def __init__(self, *, daily_quota: float = 100.0, spent_today: float = 0.0) -> None:
-        self.daily_quota = daily_quota
-        self.spent_today = spent_today
-        self.increments: list[dict[str, Any]] = []
-
-    async def get_quota_context_for_user(self, user_id: str) -> list[dict[str, Any]]:
-        return [{"quota_daily_cost_usd": self.daily_quota, "quota_monthly_cost_usd": None}]
-
-    async def get_user_preferences(self, user_id: str) -> dict[str, Any]:
-        """The playground reads the models that are off for the account; none here."""
-        return {}
-
-    async def get_user_cost_today(self, user_id: str) -> float:
-        return self.spent_today
-
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost: float,
-        *,
-        day: str,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        **_: Any,
-    ) -> None:
-        self.increments.append(
-            {"user_id": user_id, "cost": cost, "api_key_id": api_key_id, "day": day}
-        )
-
-
 class _ConcurrencyResolver:
     """A resolver that says no model is concurrency-exempt."""
 
     async def is_exempt(self, model: str) -> bool:
         return False
-
-
-def _client(
-    deployment: _Deployment,
-    user: dict[str, Any],
-    limit: int = 8,
-    store: Any = None,
-    limiter: UserConcurrencyLimiter | None = None,
-    concurrency_resolver: Any = None,
-) -> AsyncClient:
-    app = FastAPI()
-    app.include_router(playground.router)
-    limits = {"free": limit, "pro": limit, "internal": limit, "admin": limit}
-    app.state.services = AppServices(
-        router=deployment.router,
-        user_concurrency_limiter=limiter or UserConcurrencyLimiter(static_limits_provider(limits)),
-        operational_store=store,
-        model_concurrency_resolver=concurrency_resolver,
-    )
-    app.dependency_overrides[get_current_user] = lambda: user
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
-
-
-async def _chat(client: AsyncClient, model: str, **extra: Any) -> Any:
-    body = {"model": model, "messages": [{"role": "user", "content": "hi"}], **extra}
-    return await client.post("/internal/playground/chat", json=body)
 
 
 async def _until(condition: Callable[[], bool]) -> None:

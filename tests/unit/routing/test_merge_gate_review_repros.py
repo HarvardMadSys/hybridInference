@@ -15,10 +15,7 @@ from routing.hybrid import HybridRouter
 from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter, ProviderPinError, TargetUnavailableError
 from serving.adapters.base import ModelConfig
-from tests.unit.routing import (
-    test_dispatch_contract as contract,
-    test_hybrid_router as hybrid_tests,
-)
+from tests.fixtures import dispatch_contract as contract, hybrid_router as hybrid_fixtures
 
 
 def _adapter(model_id, endpoint_id, *, provider="shared-provider"):
@@ -67,7 +64,7 @@ async def test_hybrid_binding_lookup_stays_in_the_requested_model(streaming):
     local = _adapter("model-b", "model-b:local", provider="local")
     table = _table(a, b, local)
     router = HybridRouter(
-        policy=hybrid_tests._ForceBackend(
+        policy=hybrid_fixtures._ForceBackend(
             "cloud", target=RoutingTarget(endpoint_id="shared-route-id")
         ),
         local=LocalBackend(table, endpoint_scope={"model-b:local"}, model_scope={"model-b"}),
@@ -134,34 +131,34 @@ async def test_inconsistent_binding_cannot_execute_a_different_endpoint(streamin
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_feedback_keeps_the_backend_that_executed_before_refresh(new_owner, streaming):
     """Moving/removing an endpoint does not move ownership of an earlier request."""
-    local = hybrid_tests._CountingBackend("local", owns=False)
-    cloud = hybrid_tests._CountingBackend("cloud", owns=True)
-    router = HybridRouter(policy=hybrid_tests._ForceBackend("cloud"), local=local, cloud=cloud)
+    local = hybrid_fixtures._CountingBackend("local", owns=False)
+    cloud = hybrid_fixtures._CountingBackend("cloud", owns=True)
+    router = HybridRouter(policy=hybrid_fixtures._ForceBackend("cloud"), local=local, cloud=cloud)
     request_id = "request-before-refresh"
-    await _request(router, hybrid_tests._MODEL_ID, streaming, request_id=request_id)
+    await _request(router, hybrid_fixtures._MODEL_ID, streaming, request_id=request_id)
     assert cloud.targets_seen == [None], "the cloud backend actually handled the request"
     cloud.owns = False
     local.owns = new_owner == "local"
     router.record_observation(
-        hybrid_tests._observation(hybrid_tests._CLOUD_ENDPOINT, request_id=request_id)
+        hybrid_fixtures._observation(hybrid_fixtures._CLOUD_ENDPOINT, request_id=request_id)
     )
-    assert (cloud.observations, local.observations) == ([hybrid_tests._CLOUD_ENDPOINT], [])
+    assert (cloud.observations, local.observations) == ([hybrid_fixtures._CLOUD_ENDPOINT], [])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_each_attempt_keeps_feedback_after_both_scopes_change(monkeypatch, streaming):
     """The failed local attempt and cloud answer keep distinct owners after refresh."""
-    local = hybrid_tests._CountingBackend("local", owns=True)
-    cloud = hybrid_tests._CountingBackend("cloud", owns=True)
+    local = hybrid_fixtures._CountingBackend("local", owns=True)
+    cloud = hybrid_fixtures._CountingBackend("cloud", owns=True)
     router = HybridRouter(
-        policy=hybrid_tests._ForceBackend("local", fallbacks=("cloud",)),
+        policy=hybrid_fixtures._ForceBackend("local", fallbacks=("cloud",)),
         local=local,
         cloud=cloud,
     )
     failure = ConnectionError("local failed")
-    failure._routing = {"endpoint_id": hybrid_tests._LOCAL_ENDPOINT}
-    response = {"choices": [], "_routing": {"endpoint_id": hybrid_tests._CLOUD_ENDPOINT}}
+    failure._routing = {"endpoint_id": hybrid_fixtures._LOCAL_ENDPOINT}
+    response = {"choices": [], "_routing": {"endpoint_id": hybrid_fixtures._CLOUD_ENDPOINT}}
 
     async def fail_chat(*args, **kwargs):
         raise failure
@@ -181,18 +178,21 @@ async def test_each_attempt_keeps_feedback_after_both_scopes_change(monkeypatch,
     monkeypatch.setattr(cloud, "chat_completion", succeed_chat)
     monkeypatch.setattr(local, "stream_chat_completion", fail_stream)
     monkeypatch.setattr(cloud, "stream_chat_completion", succeed_stream)
-    await _request(router, hybrid_tests._MODEL_ID, streaming, request_id="two-attempts")
+    await _request(router, hybrid_fixtures._MODEL_ID, streaming, request_id="two-attempts")
     local.owns = cloud.owns = False
     router.record_observation(
-        hybrid_tests._observation(
-            hybrid_tests._LOCAL_ENDPOINT, request_id="two-attempts", terminal=False, success=False
+        hybrid_fixtures._observation(
+            hybrid_fixtures._LOCAL_ENDPOINT,
+            request_id="two-attempts",
+            terminal=False,
+            success=False,
         )
     )
     router.record_observation(
-        hybrid_tests._observation(hybrid_tests._CLOUD_ENDPOINT, request_id="two-attempts")
+        hybrid_fixtures._observation(hybrid_fixtures._CLOUD_ENDPOINT, request_id="two-attempts")
     )
-    assert local.observations == [hybrid_tests._LOCAL_ENDPOINT]
-    assert cloud.observations == [hybrid_tests._CLOUD_ENDPOINT]
+    assert local.observations == [hybrid_fixtures._LOCAL_ENDPOINT]
+    assert cloud.observations == [hybrid_fixtures._CLOUD_ENDPOINT]
     assert "two-attempts" not in router._backend_decisions
 
 
@@ -213,24 +213,24 @@ async def test_model_scoped_binding_accepts_an_alias(streaming):
 @pytest.mark.asyncio
 async def test_fallback_feedback_uses_the_executing_backend_not_the_initial_policy(monkeypatch):
     """Dispatch ownership must track the actual fallback, including overlapping claims."""
-    local = hybrid_tests._CountingBackend("local", owns=True)
-    cloud = hybrid_tests._CountingBackend("cloud", owns=True)
+    local = hybrid_fixtures._CountingBackend("local", owns=True)
+    cloud = hybrid_fixtures._CountingBackend("cloud", owns=True)
 
     async def fail_primary(*args, **kwargs):
         raise ConnectionError("local failed before cloud fallback")
 
     monkeypatch.setattr(local, "chat_completion", fail_primary)
     router = HybridRouter(
-        policy=hybrid_tests._ForceBackend("local", fallbacks=("cloud",)),
+        policy=hybrid_fixtures._ForceBackend("local", fallbacks=("cloud",)),
         local=local,
         cloud=cloud,
     )
     request_id = "request-served-by-fallback"
     await router.chat_completion(
-        hybrid_tests._MODEL_ID, hybrid_tests._MESSAGES, request_id=request_id
+        hybrid_fixtures._MODEL_ID, hybrid_fixtures._MESSAGES, request_id=request_id
     )
     assert cloud.targets_seen == [None]
     router.record_observation(
-        hybrid_tests._observation(hybrid_tests._CLOUD_ENDPOINT, request_id=request_id)
+        hybrid_fixtures._observation(hybrid_fixtures._CLOUD_ENDPOINT, request_id=request_id)
     )
-    assert (cloud.observations, local.observations) == ([hybrid_tests._CLOUD_ENDPOINT], [])
+    assert (cloud.observations, local.observations) == ([hybrid_fixtures._CLOUD_ENDPOINT], [])

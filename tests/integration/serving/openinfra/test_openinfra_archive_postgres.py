@@ -13,7 +13,7 @@ import pytest_asyncio
 from serving.openinfra import archive, config, maintenance, store
 from serving.openinfra.wire import parse_snapshot
 from tests.fixtures import postgres
-from tests.integration.serving.openinfra.test_openinfra_store_postgres import TABLES, body, engine
+from tests.fixtures.openinfra_store import TABLES, body, engine
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 

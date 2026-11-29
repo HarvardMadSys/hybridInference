@@ -23,7 +23,7 @@ from serving.observability.alert_runtime import AlertRuntimeConfig
 from serving.observability.alert_transitions import DEFAULT_CLEAR_AFTER_SEC
 
 # A fixture the tests below request by name; imported for pytest, not called.
-from tests.unit.serving.observability.test_alert_runtime import (
+from tests.fixtures.alert_runtime import (
     SLACK_A,
     SLACK_B,
     config_env,  # noqa: F401

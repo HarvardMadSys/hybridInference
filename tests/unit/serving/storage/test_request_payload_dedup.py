@@ -26,7 +26,7 @@ import pytest
 from serving.storage.bounded_log import LOGGED_FIELDS_MAX_CHARS
 from serving.storage.database import DatabaseLogger
 from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY, strip_duplicated_payload_keys
-from tests.unit.serving.storage.test_served_model_logging import _log, _store_with_capture
+from tests.fixtures.api_log_capture import _log, _store_with_capture
 
 # conn.execute is called as (sql, $1, $2, ...), so placeholder $N maps to args[N].
 PROMPT_ARG = 18

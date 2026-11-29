@@ -19,10 +19,9 @@ from serving.config.app_config_registry import ALERTS_RUNTIME_GROUP
 from serving.config.settings import get_settings
 from serving.observability import alert_runtime
 from serving.observability.alert_config import _expand_env
-from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 # A fixture the tests below request by name; imported for pytest, not called.
-from tests.unit.serving.observability.test_alert_runtime import (
+from tests.fixtures.alert_runtime import (
     SLACK_A,
     SLACK_B,
     boot,
@@ -30,6 +29,7 @@ from tests.unit.serving.observability.test_alert_runtime import (
     entry,
     settle,
 )
+from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 KEY = "FAILED_REQUEST_ALERT_THRESHOLD"
 REFERENCE = "${FAILED_REQUEST_ALERT_THRESHOLD:-9}"

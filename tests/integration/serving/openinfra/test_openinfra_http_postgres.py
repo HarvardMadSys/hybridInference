@@ -17,7 +17,7 @@ from serving.servers.deps import get_db_logger
 from serving.servers.routers import openinfra
 from tests.fixtures import postgres
 from tests.fixtures.application_documents import seed_site
-from tests.integration.serving.openinfra.test_openinfra_store_postgres import TABLES
+from tests.fixtures.openinfra_store import TABLES
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 

@@ -21,14 +21,14 @@ from serving.shared_spend.ledger import SharedSpendLedger
 from serving.spend_ledger import SPEND_CHECK_KEY, ledger_for
 from serving.storage.cache import CachedOperationalStore, InMemoryCache
 from serving.utils import context as req_ctx
-from tests.fixtures.shared_spend import FakeSharedBackend
-from tests.unit.serving.servers.routers.test_playground_access import (
+from tests.fixtures.playground import (
     INTERNAL,
     _chat,
     _client,
     _Deployment,
     _Store,
 )
+from tests.fixtures.shared_spend import FakeSharedBackend
 
 pytestmark = pytest.mark.asyncio
 

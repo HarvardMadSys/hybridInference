@@ -34,10 +34,15 @@ from serving.adapters.remote_media import (
     inline_remote_media,
     is_public_address,
 )
+from tests.fixtures.remote_media import (
+    PNG,
+    _image,
+    _MediaServer,
+    _serve_bytes,
+    _user,
+)
 
 pytestmark = pytest.mark.unit
-
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
 
 # ---------------------------------------------------------------------------
@@ -120,14 +125,6 @@ def test_the_guard_refuses_before_a_socket_exists(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _user(*parts: dict[str, Any]) -> list[dict[str, Any]]:
-    return [{"role": "user", "content": [{"type": "text", "text": "look"}, *parts]}]
-
-
-def _image(url: str, **extra: Any) -> dict[str, Any]:
-    return {"type": "image_url", "image_url": {"url": url, **extra}}
-
-
 @pytest.mark.asyncio
 async def test_messages_without_remote_media_come_back_untouched():
     raw = base64.b64encode(PNG).decode()
@@ -191,19 +188,6 @@ async def test_too_many_distinct_urls_are_refused_before_any_fetch(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-class _MediaServer:
-    def __init__(self) -> None:
-        self.hits: list[str] = []
-        self.routes: dict[str, Any] = {}
-
-    async def handle(self, request: web.Request) -> web.StreamResponse:
-        self.hits.append(request.path)
-        route = self.routes.get(request.path)
-        if route is None:
-            return web.Response(status=404)
-        return await route(request)
-
-
 @pytest.fixture
 async def media(monkeypatch):
     """A local media server, and a guard that admits 127.0.0.1 and nothing else."""
@@ -222,13 +206,6 @@ async def media(monkeypatch):
         yield server
     finally:
         await runner.cleanup()
-
-
-def _serve_bytes(body: bytes, content_type: str, **headers: str):
-    async def handler(_request: web.Request) -> web.Response:
-        return web.Response(body=body, headers={"Content-Type": content_type, **headers})
-
-    return handler
 
 
 @pytest.mark.asyncio

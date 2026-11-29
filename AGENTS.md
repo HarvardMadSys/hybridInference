@@ -174,8 +174,9 @@ and [configuration.md](docs/developer/configuration.md).
 ### 6.4 Tests: markers and tiers
 
 Tests mirror `apps/backend`: put one in the directory of the package it
-exercises, such as `tests/unit/serving/storage/` for `serving/storage/`
-([contributing.md](docs/developer/contributing.md#tests) has the rule).
+exercises, such as `tests/unit/serving/storage/` for `serving/storage/`. A test
+module never imports another; what several share goes in `tests/fixtures/`
+([contributing.md](docs/developer/contributing.md#tests) has both rules).
 
 `make test` skips tests marked `dbtest` (need PostgreSQL; mostly
 `tests/integration/`) and `external` (call live servers; `tests/external/`); opt

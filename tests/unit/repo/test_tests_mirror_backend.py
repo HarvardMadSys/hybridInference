@@ -13,11 +13,14 @@ The directory is the convention; the marker is still what decides the tier.
 Most test directories have no ``__init__.py``, and pytest's default ``prepend``
 import mode imports a module there under its file name alone. Two such
 ``test_x.py`` anywhere it collects stop the whole run with ``import file
-mismatch``; the last test here names them first.
+mismatch``; a test here names them first. The same mode is why no test module
+imports another: imported by its dotted path, it loads a second time beside the
+copy pytest collected, so what several modules share lives in ``tests/fixtures/``.
 """
 
 from __future__ import annotations
 
+import ast
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -111,3 +114,29 @@ def test_test_modules_import_under_distinct_names() -> None:
         names.setdefault(_import_name(path, tracked), []).append(str(path))
     clashes = {name: paths for name, paths in names.items() if len(paths) > 1}
     assert not clashes, f"pytest would import these under one name; rename one: {clashes}"
+
+
+def _imported(path: PurePosixPath, node: ast.AST) -> list[str]:
+    """The modules an import statement in *path* may load, by dotted name."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if not isinstance(node, ast.ImportFrom):
+        return []
+    package = path.parent.parts[: len(path.parent.parts) - node.level + 1] if node.level else ()
+    base = ".".join((*package, *(node.module.split(".") if node.module else ())))
+    return [base, *(f"{base}.{alias.name}" for alias in node.names)]
+
+
+def test_no_test_module_imports_another() -> None:
+    tracked = _tracked("tests", "distributions")
+    test_modules = {".".join(p.with_suffix("").parts) for p in tracked if _is_test_module(p)}
+    found = []
+    for path in sorted(p for p in tracked if p.suffix == ".py"):
+        tree = ast.parse((REPO / path).read_text(encoding="utf-8"), str(path))
+        for node in ast.walk(tree):
+            found += [
+                f"{path}:{node.lineno} imports {name}"
+                for name in _imported(path, node)
+                if name in test_modules
+            ]
+    assert not found, "move what they share to tests/fixtures/:\n" + "\n".join(found)

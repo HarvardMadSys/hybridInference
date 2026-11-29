@@ -10,7 +10,7 @@ import pytest
 from routing.dispatch import binding_for_adapter
 from routing.endpoint_health import _CircuitState
 from routing.protocols import RoutingRequestOptions
-from tests.unit.routing import test_dispatch_contract as contract
+from tests.fixtures import dispatch_contract as contract
 
 
 async def _request(router, streaming, options):

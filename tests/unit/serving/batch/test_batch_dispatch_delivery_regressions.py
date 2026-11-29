@@ -10,7 +10,7 @@ import pytest
 from serving.batch import delivery, dispatch
 from serving.batch.attempts import observe_billing
 from serving.servers.routers import anthropic_messages
-from tests.unit.serving.batch.test_batch_dispatch import _body, _owner, _setup, _Upstream
+from tests.fixtures.batch_dispatch import _body, _owner, _setup, _Upstream
 
 
 @pytest.mark.parametrize(

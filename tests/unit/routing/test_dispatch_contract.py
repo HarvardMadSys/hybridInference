@@ -13,7 +13,7 @@ its own. The router that chose the endpoint keeps all of it.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
@@ -24,7 +24,7 @@ from routing.backends import (
     RouteWiseCloudBackend,
     TreeBackend,
 )
-from routing.decisions import FallbackAttempt, RoutingDecision, RoutingTarget
+from routing.decisions import RoutingDecision
 from routing.dispatch import (
     DelegatePool,
     DispatchMismatchError,
@@ -35,96 +35,26 @@ from routing.dispatch import (
     check_dispatch,
     dispatch_for_attempt,
 )
-from routing.endpoint_health import EndpointHealthRegistry
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid import HybridRouter
 from routing.protocols import RoutingRequestOptions
-from routing.routers import AllCircuitsOpenError, FixedRouter, TargetUnavailableError
-from serving.adapters.base import BaseAdapter, ModelConfig
+from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from serving.adapters.base import ModelConfig
+from tests.fixtures.dispatch_contract import (
+    _CHEAP_ENDPOINT,
+    _CLOUD_ENDPOINT,
+    _LOCAL_ENDPOINT,
+    _LOCAL_URL,
+    _MESSAGES,
+    _MODEL_ID,
+    _adapter,
+    _PlannedPolicy,
+    _RecordingAdapter,
+    _routewise_router,
+    _shared_router,
+)
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
-_MODEL_ID = "compose-model"
-_MESSAGES = [{"role": "user", "content": "hello"}]
-_LOCAL_URL = "http://localhost:11434/v1"
-_LOCAL_ENDPOINT = f"{_MODEL_ID}:local-11434"
 _SECOND_LOCAL_ENDPOINT = f"{_MODEL_ID}:local-11500"
-_CLOUD_ENDPOINT = f"{_MODEL_ID}:zai-api"
-_CHEAP_ENDPOINT = f"{_MODEL_ID}:cloud-b"
-
-
-class _RecordingAdapter(BaseAdapter):
-    """Adapter double that counts dispatches, can fail, and records parameters."""
-
-    def __init__(
-        self,
-        config: ModelConfig,
-        *,
-        chat_error: BaseException | None = None,
-        stream_error: BaseException | None = None,
-    ) -> None:
-        super().__init__(config)
-        self.chat_error = chat_error
-        self.stream_error = stream_error
-        self.chat_calls = 0
-        self.stream_calls = 0
-        self.seen_params: list[dict[str, Any]] = []
-        self.stream_closed = False
-
-    async def chat_completion(
-        self,
-        messages: list[dict[str, Any]],
-        **params: Any,
-    ) -> dict[str, Any]:
-        self.chat_calls += 1
-        self.seen_params.append(dict(params))
-        if self.chat_error is not None:
-            raise self.chat_error
-        return self.format_response(content="ok", model=self.config.id)
-
-    async def stream_chat_completion(
-        self,
-        messages: list[dict[str, Any]],
-        **params: Any,
-    ) -> AsyncGenerator[str, None]:
-        self.stream_calls += 1
-        self.seen_params.append(dict(params))
-        try:
-            if self.stream_error is not None:
-                raise self.stream_error
-            yield 'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
-        finally:
-            self.stream_closed = True
-
-
-def _adapter(
-    endpoint_id: str,
-    *,
-    provider: str,
-    base_url: str,
-    chat_error: BaseException | None = None,
-    stream_error: BaseException | None = None,
-) -> _RecordingAdapter:
-    return _RecordingAdapter(
-        ModelConfig(
-            id=_MODEL_ID,
-            name=_MODEL_ID,
-            provider=provider,
-            base_url=base_url,
-            endpoint_id=endpoint_id,
-            pricing={"prompt": "1", "completion": "1"},
-            input_modalities=["text"],
-        ),
-        chat_error=chat_error,
-        stream_error=stream_error,
-    )
-
-
-def _shared_router(*adapters: _RecordingAdapter) -> FixedRouter:
-    router = FixedRouter(health_registry=EndpointHealthRegistry())
-    router.register_route(_MODEL_ID, [(adapter, 1.0) for adapter in adapters])
-    return router
 
 
 def _leaf(adapter: _RecordingAdapter, **overrides: Any) -> LeafBackend:
@@ -470,16 +400,6 @@ async def test_a_pool_delegation_lets_its_router_choose_inside_the_range() -> No
     assert first.chat_calls + second.chat_calls == 1
 
 
-def _routewise_router(table: FixedRouter) -> Any:
-    from routing.routewise.config import RouteWiseConfig
-    from routing.routewise.router import RouteWiseRouter
-
-    return RouteWiseRouter(
-        route_table=table,
-        config=RouteWiseConfig(budget_alpha=0.0, random_seed=0, routewise_probe_enabled=False),
-    )
-
-
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
@@ -541,32 +461,6 @@ class _DelegateToLocalPolicy:
 
     def fallback_backends(self, *args: Any, **kwargs: Any) -> tuple[str, ...]:
         return ()
-
-
-class _PlannedPolicy:
-    """Policy that names the candidate order itself, as ``FixedPolicy`` does."""
-
-    def __init__(self, *, primary: str, primary_endpoint: str, fallback_endpoint: str) -> None:
-        self._primary = primary
-        self._primary_endpoint = primary_endpoint
-        self._fallback_endpoint = fallback_endpoint
-
-    def select_backend(self, *args: Any, **kwargs: Any) -> RoutingDecision:
-        return RoutingDecision(
-            backend=self._primary,
-            target=RoutingTarget(endpoint_id=self._primary_endpoint),
-        )
-
-    def fallback_backends(self, *args: Any, **kwargs: Any) -> tuple[str, ...]:
-        return ()
-
-    def fallback_attempts(self, *args: Any, **kwargs: Any) -> tuple[FallbackAttempt, ...]:
-        return (
-            FallbackAttempt(
-                backend="cloud",
-                target=RoutingTarget(endpoint_id=self._fallback_endpoint),
-            ),
-        )
 
 
 @pytest.mark.unit
