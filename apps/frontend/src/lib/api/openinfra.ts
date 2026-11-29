@@ -231,6 +231,18 @@ export interface OpenInfraDashboard {
   request_shape?: { window_ms: number; servers: OpenInfraRequestShape[] };
 }
 
+/**
+ * `GET /public-openinfra/requests`: every request event the gateway keeps for
+ * one engine, newest first. The snapshot lists only the newest of them.
+ */
+export interface OpenInfraRequests {
+  generated_at: number;
+  engine: string;
+  /** Events kept per engine; older ones are deleted. */
+  kept: number;
+  requests: OpenInfraRequestEvent[];
+}
+
 /** One point of one GPU, engine or node. Its fields depend on which. */
 export interface OpenInfraHistoryRow {
   ts: number;
@@ -269,6 +281,15 @@ function isDashboard(value: unknown): value is OpenInfraDashboard {
   );
 }
 
+function isRequests(value: unknown): value is OpenInfraRequests {
+  return (
+    isObject(value) &&
+    typeof value.engine === 'string' &&
+    typeof value.kept === 'number' &&
+    Array.isArray(value.requests)
+  );
+}
+
 function isHistory(value: unknown): value is OpenInfraHistory {
   return (
     isObject(value) &&
@@ -303,6 +324,15 @@ async function getDocument<T>(
  */
 export function getOpenInfraDashboard(): Promise<OpenInfraResult<OpenInfraDashboard>> {
   return getDocument('/public-openinfra', isDashboard);
+}
+
+/**
+ * Fetch every request event kept for the engine `engine` (its id). `unavailable`
+ * when the deployment does not publish OpenInfra, or no such engine reported.
+ */
+export function getOpenInfraRequests(engine: string): Promise<OpenInfraResult<OpenInfraRequests>> {
+  const query = new URLSearchParams({ engine });
+  return getDocument(`/public-openinfra/requests?${query.toString()}`, isRequests);
 }
 
 /**

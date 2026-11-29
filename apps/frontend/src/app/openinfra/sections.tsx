@@ -1,16 +1,19 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
-import type {
-  OpenInfraEngine,
-  OpenInfraGpu,
-  OpenInfraStatus,
-  ServedBucket,
+import {
+  getOpenInfraRequests,
+  type OpenInfraEngine,
+  type OpenInfraGpu,
+  type OpenInfraRequestEvent,
+  type OpenInfraStatus,
+  type ServedBucket,
 } from '@/lib/api/openinfra';
 import { fill } from '@/lib/utils/interpolate';
 import { ROLE } from './charts';
 import { NONE, type InfraFormat } from './format';
+import { smallButton } from './InfraDialog';
 import { perMin, prefillDecodeTps, servedTotals, shortModel, type DashboardView } from './model';
 
 /** Green under 40%, amber under 75%, red from there: a utilization bar's color. */
@@ -546,7 +549,7 @@ export function RequestShape({ view, f }: { view: DashboardView; f: InfraFormat 
       <p className="mt-1 text-xs text-gray-500">
         {t(
           'openinfra.shape.help',
-          'How large requests are: the tokens one reads (input), the part of those reused from cache, and the tokens it writes (output). P10 and P90 are the sizes a tenth of requests fall below and above. From the requests the engine logged, a sample of all it served.',
+          'How large requests are: the tokens one reads (input), the part of those reused from cache, and the tokens it writes (output). P10 and P90 are the sizes a tenth of requests fall below and above. From the requests the engine reported, a sample of all it served; only its newest 200 are kept, so a busy engine’s span is shorter.',
         )}
       </p>
       {rows.length === 0 ? (
@@ -635,9 +638,59 @@ export function RequestShape({ view, f }: { view: DashboardView; f: InfraFormat 
 }
 
 /** The latest requests the view's engine logged: their shape and latency, nothing they said. */
-export function RecentRequests({ view, f }: { view: DashboardView; f: InfraFormat }) {
+/** Requests listed before the reader asks for every one kept. */
+export const PREVIEW_REQUESTS = 10;
+
+const newestFirst = (rows: readonly OpenInfraRequestEvent[]) =>
+  [...rows].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+/**
+ * The newest requests of the view's engine, and on request every one the
+ * gateway keeps for it (`engineId`; none for a view of several engines, which
+ * lists what the snapshot holds).
+ */
+export function RecentRequests({
+  view,
+  f,
+  engineId = '',
+}: {
+  view: DashboardView;
+  f: InfraFormat;
+  engineId?: string;
+}) {
   const { t } = f;
-  const rows = [...view.requests].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  const [kept, setKept] = useState<{ engine: string; rows: OpenInfraRequestEvent[] } | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [fetching, setFetching] = useState<'idle' | 'loading' | 'error'>('idle');
+  // The engine shown now, so a list that arrives after the reader moved on is dropped.
+  const current = useRef(engineId);
+  current.current = engineId;
+  useEffect(() => {
+    setExpanded(false);
+    setFetching('idle');
+  }, [engineId]);
+
+  const all = kept && kept.engine === engineId ? kept.rows : null;
+  const latest = newestFirst(view.requests);
+  const rows = expanded ? (all ? newestFirst(all) : latest) : latest.slice(0, PREVIEW_REQUESTS);
+  const canExpand = engineId ? true : latest.length > PREVIEW_REQUESTS;
+  const showAll = async () => {
+    if (!engineId) {
+      setExpanded(true);
+      return;
+    }
+    const asked = engineId;
+    setFetching('loading');
+    const result = await getOpenInfraRequests(asked);
+    if (current.current !== asked) return;
+    if (result.status === 'ok') {
+      setKept({ engine: asked, rows: result.data.requests });
+      setExpanded(true);
+      setFetching('idle');
+    } else {
+      setFetching('error');
+    }
+  };
   const cell = (v: number | null, digits?: 0 | 1 | 2) =>
     v === null || Number.isNaN(v) ? NONE : digits === undefined ? f.compact(v) : f.n(v, digits);
   const head = (label: string, left = false, title?: string) => (
@@ -651,35 +704,58 @@ export function RecentRequests({ view, f }: { view: DashboardView; f: InfraForma
   );
   return (
     <Card>
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 className="font-semibold text-gray-900">
-          {t('openinfra.requests.title', 'Recent requests')}
-        </h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs text-gray-500">
           {rows.length
             ? fill(t('openinfra.requests.count', '{count} anonymized · no prompts'), {
-                count: String(rows.length),
+                count: f.n(rows.length),
               })
             : t('openinfra.requests.anonymized', 'anonymized · no prompts')}
         </span>
+        {expanded ? (
+          <button type="button" className={smallButton} onClick={() => setExpanded(false)}>
+            {fill(t('openinfra.requests.fewer', 'Show the newest {count}'), {
+              count: f.n(PREVIEW_REQUESTS),
+            })}
+          </button>
+        ) : canExpand ? (
+          <button
+            type="button"
+            className={smallButton}
+            disabled={fetching === 'loading'}
+            onClick={() => void showAll()}
+          >
+            {fetching === 'loading'
+              ? t('openinfra.requests.loading', 'Loading…')
+              : t('openinfra.requests.all', 'Show every request kept')}
+          </button>
+        ) : null}
       </div>
       <p className="mt-1 text-xs text-gray-500">
         {t(
           'openinfra.requests.help',
-          'Per-request shape and latency from engine logs. No prompts, completions, IP addresses or request ids. Out is generated tokens until the request leaves the decode batch (from generation throughput × time / running).',
+          'Each request’s size and speed, from the engine’s logs (SGLang) or its metrics (vLLM, which lists a request that finished alone in its second). No prompts, completions, IP addresses or request ids. Only each model’s newest requests are kept. Where SGLang logs no finish line, out is estimated from generation throughput × time / running.',
         )}
       </p>
+      {fetching === 'error' ? (
+        <p role="alert" className="mt-2 text-xs text-amber-700">
+          {t(
+            'openinfra.requests.failed',
+            'The full list could not be loaded; the newest requests are shown.',
+          )}
+        </p>
+      ) : null}
       {rows.length === 0 ? (
         <p className="mt-3 text-sm text-gray-500">
           {t(
             'openinfra.requests.empty',
-            'No per-request metadata yet for this deployment. Rows appear after the next reporter flush from engine logs.',
+            'No requests yet for this deployment. They appear within a minute of the next one it answers.',
           )}
         </p>
       ) : (
-        <div className="mt-3 overflow-x-auto">
+        <div className={`mt-3 overflow-x-auto ${expanded ? 'max-h-[32rem] overflow-y-auto' : ''}`}>
           <table className="w-full min-w-[56rem] text-xs tabular-nums">
-            <thead className="border-b border-gray-200">
+            <thead className="sticky top-0 border-b border-gray-200 bg-white">
               <tr>
                 {head(t('openinfra.requests.col_time', 'time'), true)}
                 {head(t('openinfra.requests.col_model', 'model'), true)}

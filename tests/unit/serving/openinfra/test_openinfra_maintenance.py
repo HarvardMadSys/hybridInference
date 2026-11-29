@@ -59,7 +59,12 @@ def steps(monkeypatch):
         taken.append(("prune", now, days, archived_only))
         return {"openinfra_gpu_samples": 0}
 
+    async def trim(conn):
+        taken.append(("trim",))
+        return 0
+
     monkeypatch.setattr(store, "convert_six_second_buckets", convert)
+    monkeypatch.setattr(store, "trim_request_events", trim)
     monkeypatch.setattr(store, "refresh_rollups", refresh)
     monkeypatch.setattr(archive, "archive_ended_weeks", archive_weeks)
     monkeypatch.setattr(archive, "prune", prune)
@@ -73,7 +78,7 @@ def steps(monkeypatch):
 async def test_without_an_archive_directory_nothing_is_deleted(steps):
     conn = FakeConn(locked=True)
     assert await maintenance.run_maintenance(FakePool(conn), now=42) is True
-    assert steps == [("convert",), ("rollups", 42)]
+    assert steps == [("convert",), ("rollups", 42), ("trim",)]
     assert "pg_try_advisory_lock" in conn.calls[0]
     assert "pg_advisory_unlock" in conn.calls[-1]
 
@@ -82,7 +87,7 @@ async def test_without_an_archive_directory_nothing_is_deleted(steps):
 async def test_deleting_unarchived_rows_takes_the_switch(steps, monkeypatch):
     monkeypatch.setattr(config, "delete_unarchived", lambda: True)
     await maintenance.run_maintenance(FakePool(FakeConn(locked=True)), now=42)
-    assert steps == [("convert",), ("rollups", 42), ("prune", 42, 7, False)]
+    assert steps == [("convert",), ("rollups", 42), ("trim",), ("prune", 42, 7, False)]
 
 
 @pytest.mark.asyncio
@@ -90,7 +95,7 @@ async def test_with_an_archive_directory_only_archived_weeks_are_deleted(steps, 
     monkeypatch.setattr(config, "archive_dir", lambda: Path("/archive"))
     await maintenance.run_maintenance(FakePool(FakeConn(locked=True)), now=42)
     # Archiving is a job of its own: a long one never holds up the rollups.
-    assert steps == [("convert",), ("rollups", 42), ("prune", 42, 7, True)]
+    assert steps == [("convert",), ("rollups", 42), ("trim",), ("prune", 42, 7, True)]
 
 
 @pytest.mark.asyncio

@@ -677,15 +677,30 @@ export function OpenInfraContent(): JSX.Element {
             <Disclosure
               label={t(
                 'openinfra.more.engine',
-                'More engine charts, every figure, request shape and recent requests',
+                'More engine charts, every figure and request shape',
               )}
               hideLabel={showLess}
             >
               <ChartGrid charts={engineCharts.more} deploy={deploy} f={f} columns="three" />
               <EngineCards view={view} f={f} />
               <RequestShape view={view} f={f} />
-              <RecentRequests view={view} f={f} />
             </Disclosure>
+          </section>
+
+          <section className="space-y-3" aria-labelledby="openinfra-requests">
+            <SectionHeading
+              id="openinfra-requests"
+              title={t('openinfra.requests.title', 'Recent requests')}
+              subtitle={t(
+                'openinfra.requests.subtitle',
+                'The latest requests this model answered: how big and how fast, never what they said',
+              )}
+            />
+            <RecentRequests
+              view={view}
+              f={f}
+              engineId={view.sglang.length === 1 ? view.sglang[0].id : ''}
+            />
           </section>
 
           <section className="space-y-3" aria-labelledby="openinfra-gpu">

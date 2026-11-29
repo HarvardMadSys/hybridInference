@@ -476,6 +476,75 @@ async def test_request_events_list_each_engines_newest_first(pool):
     assert rows[0]["server_id"] == "chat-a"
 
 
+async def test_each_engine_keeps_only_its_newest_request_events(pool, monkeypatch):
+    monkeypatch.setattr(store, "REQUESTS_KEPT", 5)
+    chat = [{"ts": T0 - i * 1_000, "input_len": i} for i in range(20)]
+    code = [{"ts": T0 - i * 1_000, "input_len": 100 + i} for i in range(3)]
+    await ingest(
+        pool,
+        body(engines=[engine(requests=chat), engine("code-a", name="code", requests=code)]),
+        T0,
+    )
+    # The next snapshot's events push the oldest of what is kept out.
+    later = [{"ts": T0 + 1_000, "input_len": 99}]
+    await ingest(pool, body(engines=[engine(requests=later)]), T0 + 1_000)
+
+    rows = await fetch(
+        pool,
+        "SELECT engine_id, input_len FROM openinfra_request_events ORDER BY engine_id, ts DESC",
+    )
+    assert [(r["engine_id"], r["input_len"]) for r in rows] == [
+        ("chat-a", 99),
+        ("chat-a", 0),
+        ("chat-a", 1),
+        ("chat-a", 2),
+        ("chat-a", 3),
+        # The engine with fewer keeps them all.
+        ("code-a", 100),
+        ("code-a", 101),
+        ("code-a", 102),
+    ]
+
+
+async def test_the_scheduled_trim_works_through_a_backlog(pool, monkeypatch):
+    monkeypatch.setattr(store, "REQUESTS_KEPT", 3)
+    monkeypatch.setattr(store, "TRIM_BATCH", 4)
+    async with pool.acquire() as conn:
+        # Written before the cap, as a release without it did, or the D1 import does.
+        await conn.executemany(
+            "INSERT INTO openinfra_request_events (engine_id, ts, input_len) VALUES ($1, $2, $3)",
+            [("chat-a", T0 + i, i) for i in range(12)] + [("code-a", T0 + i, i) for i in range(2)],
+        )
+        assert await store.trim_request_events(conn) == 9
+        assert await store.trim_request_events(conn) == 0
+    rows = await fetch(
+        pool, "SELECT engine_id, input_len FROM openinfra_request_events ORDER BY engine_id, ts"
+    )
+    assert [(r["engine_id"], r["input_len"]) for r in rows] == [
+        ("chat-a", 9),
+        ("chat-a", 10),
+        ("chat-a", 11),
+        ("code-a", 0),
+        ("code-a", 1),
+    ]
+
+
+async def test_an_engines_requests_are_every_one_kept(pool):
+    events = [{"ts": T0 - i * 1_000, "input_len": i} for i in range(20)]
+    await ingest(pool, body(engines=[engine(requests=events)]), T0)
+    await ingest(pool, body(engines=[engine(requests=events[:1])]), T0 + 1_000)
+    async with pool.acquire() as conn:
+        doc = await dashboard.build_requests(conn, "chat-a", now=T0)
+        assert await dashboard.build_requests(conn, "missing", now=T0) is None
+        assert await dashboard.build_requests(conn, "chat-a", retired=("chat-a",)) is None
+    assert doc is not None
+    assert doc["engine"] == "chat-a"
+    assert doc["kept"] == store.REQUESTS_KEPT
+    # Past the dashboard's own list, newest first, each event once.
+    assert len(doc["requests"]) == 20
+    assert [r["input_len"] for r in doc["requests"][:3]] == [0, 1, 2]
+
+
 async def test_request_shapes_summarize_each_engines_last_hour(pool):
     # Ten events with inputs 100..1000, a fifth of each read from cache, and
     # outputs 10..100; an eleventh gives only its input.

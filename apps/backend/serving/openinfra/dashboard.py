@@ -10,6 +10,9 @@ console's ``/openinfra`` page replaces, so a reader of either knows the other:
 - the history (:func:`build_history`): time series for GPUs, engines and
   hosts, one point per ``grain_ms``, the window's own spacing or the one
   asked for;
+- an engine's requests (:func:`build_requests`): every request event the
+  database keeps for one engine, newest first, of which the dashboard lists
+  only the newest;
 - the export (:func:`build_export`): identities, served totals and the
   history of the last days, for an administrator to download.
 
@@ -307,6 +310,37 @@ async def build_dashboard(
         "served": served,
         "requests": requests,
         "request_shape": {"window_ms": store.REQUEST_SHAPE_MS, "servers": shapes},
+    }
+
+
+async def build_requests(
+    conn: Any,
+    engine_id: str,
+    *,
+    retired: Sequence[str] = (),
+    now: int | None = None,
+) -> dict[str, Any] | None:
+    """Every request event kept for *engine_id*, newest first; ``None`` for no such engine.
+
+    A retired engine is no such engine. Its events are those the dashboard
+    lists under it, up to :data:`~serving.openinfra.store.REQUESTS_KEPT`.
+    """
+    now = now_ms() if now is None else now
+    if engine_id in retired:
+        return None
+    row = await conn.fetchrow(
+        "SELECT id, server_id FROM openinfra_engines WHERE id = $1", engine_id
+    )
+    if row is None:
+        return None
+    requests = await store.load_recent_requests(
+        conn, [(row["id"], row["server_id"] or row["id"])], limit=store.REQUESTS_KEPT
+    )
+    return {
+        "generated_at": now,
+        "engine": row["id"],
+        "kept": store.REQUESTS_KEPT,
+        "requests": requests,
     }
 
 

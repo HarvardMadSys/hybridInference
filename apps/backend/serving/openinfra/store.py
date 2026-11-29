@@ -31,6 +31,12 @@ sums of the request, cached-prefill, uncached-prefill and decode rates. A
 bucket whose samples have been deleted (:func:`serving.openinfra.archive.prune`)
 is never recomputed, so its rollup stays as it was.
 
+**Request events.** Each engine keeps only its newest :data:`REQUESTS_KEPT`
+request events: a snapshot that brings some deletes those of its engines past
+that, in the same transaction (:func:`trim_request_events`), and the
+scheduled maintenance trims every engine, for events written before the cap
+or by the D1 import. They are the page's recent requests, not a history.
+
 **Retired engines** (:func:`serving.openinfra.config.retired_engines`) stay
 out of every read: live rows, served totals, history and request events.
 Their rows, samples and rollups are kept.
@@ -54,7 +60,7 @@ from serving.openinfra.fields import (
     REQUEST_FIELDS,
 )
 from serving.openinfra.prometheus import engine_metrics
-from serving.openinfra.wire import IngestError
+from serving.openinfra.wire import MAX_REQUESTS, IngestError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -78,11 +84,17 @@ STALE_MS = 90_000
 #: How far back a grain with no rollups, or one that fell behind, is computed.
 ROLLUP_20M_BACKFILL_HOURS = 36
 ROLLUP_1H_BACKFILL_HOURS = 30 * 24
-#: Request events listed per engine.
+#: Request events the dashboard lists per engine.
 REQUESTS_PER_ENGINE = 40
+#: Request events kept per engine; older ones are deleted. The page lists them
+#: all on request (``GET /public-openinfra/requests``).
+REQUESTS_KEPT = 200
+#: Request events one trim statement deletes.
+TRIM_BATCH = 20_000
 #: How far back the request-shape summary reads. An hour is enough events to
 #: place a percentile on a busy engine and few enough to sort on every build of
-#: the dashboard document.
+#: the dashboard document. Only :data:`REQUESTS_KEPT` events an engine are
+#: kept, so a busy engine's summary covers its newest of them, a shorter span.
 REQUEST_SHAPE_MS = 3_600_000
 #: The token counts of a request event the shape summary describes: the whole
 #: input, the part of it read from cache, and the output.
@@ -469,6 +481,14 @@ class SnapshotWrite:
                 await conn.executemany(_INSERT_ENGINE_SAMPLE, self.engine_samples)
             if self.requests:
                 await conn.executemany(_INSERT_REQUEST, self.requests)
+                # A snapshot brings at most MAX_REQUESTS an engine, so one batch
+                # as large deletes all it pushed past the cap.
+                await trim_request_events(
+                    conn,
+                    {row[0] for row in self.requests},
+                    batch=max(REQUESTS_KEPT, MAX_REQUESTS),
+                    once=True,
+                )
 
 
 # --- reads -------------------------------------------------------------------
@@ -499,10 +519,52 @@ async def load_snapshot(
     return _live(nodes, now), _live(gpus, now), _live(engines, now)
 
 
+#: An engine's request events past its newest :data:`REQUESTS_KEPT`, a batch at a
+#: time. Newest by time, then by insertion, so ties are broken the same way
+#: every time; the identity index serves the per-engine order.
+_TRIM_REQUESTS = (
+    "DELETE FROM openinfra_request_events WHERE id IN ("
+    "SELECT id FROM openinfra_request_events WHERE engine_id = $1 "
+    "ORDER BY ts DESC, id DESC OFFSET $2 LIMIT $3)"
+)
+
+
+async def trim_request_events(
+    conn: Any,
+    engine_ids: Iterable[str] | None = None,
+    *,
+    batch: int = TRIM_BATCH,
+    once: bool = False,
+) -> int:
+    """Delete request events past each engine's newest :data:`REQUESTS_KEPT`; the rows deleted.
+
+    Only *engine_ids*' events, or every engine's when it is ``None``, *batch*
+    rows a statement until none is left, or one statement an engine with
+    *once*: a snapshot trims what it brought, never a backlog, which the
+    scheduled maintenance works through.
+    """
+    if engine_ids is None:
+        rows = await conn.fetch(
+            "SELECT engine_id FROM openinfra_request_events GROUP BY engine_id "
+            "HAVING COUNT(*) > $1",
+            REQUESTS_KEPT,
+        )
+        engine_ids = [row["engine_id"] for row in rows]
+    deleted = 0
+    for engine_id in sorted(engine_ids):
+        while True:
+            status = await conn.execute(_TRIM_REQUESTS, engine_id, REQUESTS_KEPT, batch)
+            count = int(status.split()[-1])
+            deleted += count
+            if once or count < batch:
+                break
+    return deleted
+
+
 async def load_recent_requests(
-    conn: Any, engines: Sequence[tuple[str, str]]
+    conn: Any, engines: Sequence[tuple[str, str]], limit: int = REQUESTS_PER_ENGINE
 ) -> list[dict[str, Any]]:
-    """Each engine's newest :data:`REQUESTS_PER_ENGINE` request events, engine by engine.
+    """Each engine's newest *limit* request events, engine by engine.
 
     *engines* are (row id, server id) pairs. An event carries no model, so a
     server split into a row per model has its events, stored under the server
@@ -520,7 +582,7 @@ async def load_recent_requests(
         ") r ORDER BY ids.position, r.ts DESC",
         [row_id for row_id, _ in engines],
         [base_id for _, base_id in engines],
-        REQUESTS_PER_ENGINE,
+        limit,
     )
     return [dict(row) for row in rows]
 
