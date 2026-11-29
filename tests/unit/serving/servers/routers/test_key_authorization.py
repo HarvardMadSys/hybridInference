@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serving.config.settings import get_settings
-from serving.exceptions import APIKeyLimitReachedError
+from serving.exceptions import APIKeyLimitReachedError, KeyOwnerSuspendedError
 from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import key_authorization as router_module, user_routes
@@ -290,6 +290,7 @@ class FakeStore:
         self.users: dict[str, dict[str, Any]] = {}
         self.keys: list[dict[str, Any]] = []
         self.active_keys: dict[str, int] = {}
+        self.suspended_organizations: dict[str, dict[str, Any]] = {}
 
     async def create_api_key_authorization_code(
         self,
@@ -317,6 +318,11 @@ class FakeStore:
 
     async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         return self.users.get(user_id)
+
+    async def get_suspended_organization(
+        self, user_id: str, *, fresh: bool = False
+    ) -> dict[str, Any] | None:
+        return self.suspended_organizations.get(user_id)
 
     async def count_active_keys(self, user_id: str) -> int:
         return self.active_keys.get(user_id, 0)
@@ -710,6 +716,33 @@ def test_an_account_gone_since_the_approval_is_refused(client, store) -> None:
     code = _issued_code(client)
     del store.users["user_1"]
     assert _exchange(client, code).status_code == 403
+
+
+def test_a_member_of_an_organization_suspended_since_the_approval_gets_no_key(
+    client, store
+) -> None:
+    code = _issued_code(client)
+    store.suspended_organizations["user_1"] = {
+        "organization_id": "o-campus",
+        "organization_name": "Campus",
+    }
+    response = _exchange(client, code)
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    assert store.keys == []
+
+
+def test_an_account_suspended_while_its_key_waits_for_the_lock_gets_none(client, store) -> None:
+    """A delete of the account's organization suspended it after the exchange read it."""
+    code = _issued_code(client)
+
+    async def create_key(**kwargs: Any) -> dict[str, Any]:
+        raise KeyOwnerSuspendedError
+
+    store.create_key = create_key
+    response = _exchange(client, code)
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
 
 
 def test_the_key_ceiling_applies_at_the_exchange(client, store, monkeypatch) -> None:

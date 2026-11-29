@@ -26,6 +26,7 @@ from serving.auth import sso_accounts
 from serving.exceptions import (
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
+    KeyOwnerSuspendedError,
     PreferencesTooLargeError,
     ProjectNotFoundError,
     UserNotFoundError,
@@ -587,6 +588,8 @@ async def issue_account_key(
     Raises:
         ProjectNotFoundError: The project is not an active one of the account's.
         APIKeyLimitReachedError: The account already holds the most active keys it may.
+        KeyOwnerSuspendedError: The account was suspended, also while the key waited
+            for the account's lock.
     """
     if project_id:
         project = await op_store.get_project(user_id, project_id)
@@ -681,6 +684,10 @@ async def create_api_key(
                 "deployment if you need more."
             ),
         ) from exc
+    except KeyOwnerSuspendedError as exc:
+        # The session was admitted, and the account was suspended before the
+        # key was written: a delete of its organization held the key lock.
+        raise HTTPException(status_code=409, detail=KeyOwnerSuspendedError.MESSAGE) from exc
 
     logger.info(f"API key created for user: {current_user['user_id']}")
     await log_admin_action(
