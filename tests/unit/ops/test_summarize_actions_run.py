@@ -243,8 +243,19 @@ def test_reports_no_jobs_for_a_run_cancelled_before_any_job_started() -> None:
         pytest.param([], "jobs array", id="no-pages"),
         pytest.param([{"total_count": 0, "jobs": []}, {}], "jobs array", id="page-without-jobs"),
         pytest.param(
-            [{"total_count": 2, "jobs": []}], "counts 2 jobs but lists none", id="counted-unlisted"
+            [{"total_count": 2, "jobs": []}],
+            "gives total_count 2 but lists 0 jobs",
+            id="counted-unlisted",
         ),
+        # Nothing says the run has no jobs: the API gives total_count on every page.
+        pytest.param([{"jobs": []}], "a page gives no total_count", id="uncounted"),
+        pytest.param(
+            [{"total_count": 0, "jobs": []}, {"jobs": []}],
+            "a page gives no total_count",
+            id="a-page-uncounted",
+        ),
+        pytest.param([{"total_count": False, "jobs": []}], "not a count: False", id="false"),
+        pytest.param([{"total_count": "0", "jobs": []}], "not a count: '0'", id="string"),
         pytest.param({"jobs": ["Backend"]}, "must be objects", id="job-not-an-object"),
         pytest.param({"jobs": [{"conclusion": "success"}]}, "job name", id="job-without-name"),
     ],
@@ -252,6 +263,54 @@ def test_reports_no_jobs_for_a_run_cancelled_before_any_job_started() -> None:
 def test_a_malformed_payload_is_not_taken_for_a_run_with_no_jobs(
     payload: object, message: str
 ) -> None:
+    with pytest.raises(MetricsError, match=message):
+        summarize_jobs(payload, "2026-11-28T19:12:02Z")
+
+
+def _page(total_count: int, *names: str) -> dict[str, object]:
+    """One page of ``gh api --paginate --slurp``: every page repeats ``total_count``."""
+    return {
+        "total_count": total_count,
+        "jobs": [
+            _job(
+                name,
+                created="2026-11-28T19:12:02Z",
+                started="2026-11-28T19:12:04Z",
+                completed="2026-11-28T19:13:04Z",
+            )
+            for name in names
+        ],
+    }
+
+
+def test_accepts_pages_that_list_every_job_they_count() -> None:
+    report = summarize_jobs(
+        [_page(3, "Backend", "Docs"), _page(3, "Frontend")], "2026-11-28T19:12:02Z"
+    )
+
+    assert report["summary"]["job_count"] == 3
+    assert [job["name"] for job in report["jobs"]] == ["Backend", "Docs", "Frontend"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        # A page lost from the listing would undercount the run.
+        pytest.param(
+            [_page(3, "Backend", "Docs")], "gives total_count 3 but lists 2 jobs", id="lost"
+        ),
+        pytest.param(
+            [_page(1, "Backend", "Docs")], "gives total_count 1 but lists 2 jobs", id="extra"
+        ),
+        pytest.param(
+            [_page(3, "Backend", "Docs"), _page(4, "Frontend")],
+            r"pages disagree on total_count: \[3, 4\]",
+            id="disagree",
+        ),
+        pytest.param([_page(True, "Backend")], "not a count: True", id="true"),
+    ],
+)
+def test_rejects_a_listing_that_disagrees_with_its_count(payload: object, message: str) -> None:
     with pytest.raises(MetricsError, match=message):
         summarize_jobs(payload, "2026-11-28T19:12:02Z")
 
