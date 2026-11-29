@@ -16,7 +16,7 @@ path shares, including the stale sweep, which is handed nothing else.
 The catalog is what the admin dashboard lists and what the mute endpoints accept.
 A key whose type is not listed here is never muted, only ever sent: a new alert
 must be registered before it can be silenced, and
-``tests/unit/observability/test_alert_types.py`` fails until it is.
+``tests/unit/serving/observability/test_alert_types.py`` fails until it is.
 """
 
 from __future__ import annotations

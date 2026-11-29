@@ -32,7 +32,7 @@ from serving.auth import oidc
 from serving.config import sso as sso_config
 from tests.fixtures.sso_app import location, new_browser
 
-pytest_plugins = ["tests.servers.conftest_auth", "tests.fixtures.sso_app"]
+pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
 
 KEYCLOAK = os.environ.get("SSO_KEYCLOAK_URL", "").rstrip("/")
 pytestmark = [
