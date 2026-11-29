@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 19:23-0500\n"
+"POT-Creation-Date: 2026-11-28 19:45-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -1089,8 +1089,8 @@ msgid ""
 "`account`."
 msgstr "成员用完自己的上限时（机构给它的上限，或者你设的配额），得到的是账号的拒绝响应，其中 `scope` 为 `account`。"
 
-#: ../developer/organizations.md:354 ../developer/organizations.md:442
-#: ../developer/organizations.md:508 ../developer/organizations.md:568
+#: ../developer/organizations.md:354 ../developer/organizations.md:444
+#: ../developer/organizations.md:513 ../developer/organizations.md:573
 msgid "Things to know:"
 msgstr "需要了解的几点："
 
@@ -1271,17 +1271,21 @@ msgstr ""
 
 #: ../developer/organizations.md:423
 msgid ""
-"The figures of a member are those of its whole account, also from before "
-"it joined. Only the spend of this month (`spent_month_usd`) starts when "
-"the account joins: it is the amount that the limit of the organization is"
-" compared with."
-msgstr "成员的数字是它整个账号的数字，加入之前的也算在内。只有本月花费（`spent_month_usd`）从账号加入时开始计：机构的上限就是和这个数额比较的。"
+"The figures start on the day each account became a member, as on the "
+"pages of the organization: what an account did before it joined is not "
+"counted. The day of the joining counts whole, so on that day a row can "
+"count more requests than the Overview of the organization, which starts "
+"at the moment of the joining. `spent_month_usd` is the amount that the "
+"limit of the organization is compared with."
+msgstr ""
+"这些数字从每个账号成为成员的那一天算起，与机构自己的页面一致：账号加入之前做的事不计入。加入的那一天按整天计算，所以在这一天，一行的请求数可能比机构的"
+" Overview 多，因为 Overview 从加入的那一刻算起。`spent_month_usd` 是与机构上限比较的金额。"
 
-#: ../developer/organizations.md:428
+#: ../developer/organizations.md:430
 msgid "The pages of one organization"
 msgstr "单个机构的页面"
 
-#: ../developer/organizations.md:430
+#: ../developer/organizations.md:432
 #, python-brace-format
 msgid ""
 "Each route below `/user/organization` in [What an organization "
@@ -1295,13 +1299,13 @@ msgstr ""
 "](#what-an-organization-administrator-can-change)两节里 `/user/organization`"
 " 之下的每一个路由，在 `/admin/organizations/{id}` 之下也会回答你，参数相同，返回也相同。例如："
 
-#: ../developer/organizations.md:444
+#: ../developer/organizations.md:446
 msgid ""
 "**The rules of the organization console apply.** A member action is not "
 "for an organization administrator or for a platform administrator."
 msgstr "**机构控制台的规则同样适用**。成员操作不对机构管理员生效，也不对平台管理员生效。"
 
-#: ../developer/organizations.md:446
+#: ../developer/organizations.md:448
 msgid ""
 "**What you do there is the action of the organization.** The audit log of"
 " the organization records it with \"Platform administrator\" as the "
@@ -1314,63 +1318,72 @@ msgstr ""
 "administrator”。你在这里移除的成员，机构可以恢复，而这个成员会被告知是平台管理员移除了它。如果要用机构无法撤销的方式停掉一个账号，请在"
 " **Admin → Users** 里停用它。"
 
-#: ../developer/organizations.md:451
+#: ../developer/organizations.md:453
 #, python-brace-format
 msgid ""
 "**The audit log** at `/admin/organizations/{id}/audit-log` shows you the "
 "account of a platform administrator. The organization does not see it."
 msgstr "`/admin/organizations/{id}/audit-log` 的**审计日志**会向你显示平台管理员的账号。机构看不到它。"
 
-#: ../developer/organizations.md:453
+#: ../developer/organizations.md:455
 msgid "**A suspended organization** can be read and changed through these routes."
 msgstr "**被停用的机构**可以通过这些路由读取和修改。"
 
-#: ../developer/organizations.md:455
+#: ../developer/organizations.md:457
 msgid "Suspend, restore and delete an organization"
 msgstr "停用、恢复和删除机构"
 
-#: ../developer/organizations.md:457
+#: ../developer/organizations.md:459
 msgid "Suspend and restore"
 msgstr "停用和恢复"
 
-#: ../developer/organizations.md:459
+#: ../developer/organizations.md:461
 msgid ""
 "To suspend an organization is to stop its members and to change nothing "
 "else:"
 msgstr "停用一个机构，就是让它的成员停下来，其他什么都不改："
 
-#: ../developer/organizations.md:467
+#: ../developer/organizations.md:469
 msgid "While an organization is suspended, the gateway refuses each member:"
 msgstr "机构被停用期间，网关拒绝它的每一个成员："
 
-#: ../developer/organizations.md:469
+#: ../developer/organizations.md:471
 msgid ""
 "a request with an API key, on each route. A list of models, a file upload"
 " and a batch result cost nothing, and are refused too;"
 msgstr "带 API key 的请求，任何路由都一样。列出模型、上传文件、读取批量结果不花钱，也同样被拒绝；"
 
-#: ../developer/organizations.md:471
+#: ../developer/organizations.md:473
 msgid ""
 "a request that a service sends on behalf of a member, and a model call of"
 " the Cloud Agent for a member;"
 msgstr "某个服务代成员发出的请求，以及 Cloud Agent 为成员发起的模型调用；"
 
-#: ../developer/organizations.md:473
+#: ../developer/organizations.md:475
 msgid "each page of the console. A member can still sign out;"
 msgstr "控制台的每一个页面。成员仍然可以退出登录；"
 
-#: ../developer/organizations.md:474
+#: ../developer/organizations.md:476
 msgid ""
 "a sign-in through single sign-on, which is the only way that a member "
 "signs in. A person who signs in through an SSO connection of the "
-"organization for the first time gets no account."
-msgstr "通过单点登录的登录，这是成员唯一的登录方式。第一次通过这个机构的 SSO 连接登录的人，不会得到账号。"
+"organization for the first time gets no account;"
+msgstr "通过单点登录的登录，这是成员唯一的登录方式。第一次通过这个机构的 SSO 连接登录的人，不会得到账号；"
 
-#: ../developer/organizations.md:478
+#: ../developer/organizations.md:479
+msgid ""
+"an application that asks for an API key on the account of a member, with "
+"[API key authorization](api-key-authorization.md). It gets "
+"`access_denied` and no key."
+msgstr ""
+"通过 [API key 授权](api-key-authorization.md)为成员的账号申请 API key 的应用。它会得到 "
+"`access_denied`，拿不到 key。"
+
+#: ../developer/organizations.md:483
 msgid "A request with an API key gets a 403 that names the organization:"
 msgstr "带 API key 的请求得到一个 403，其中有机构的名称："
 
-#: ../developer/organizations.md:490
+#: ../developer/organizations.md:495
 msgid ""
 "On `/v1/messages` and the routes below `/anthropic`, the answer has the "
 "Anthropic error form, as each refusal there has. Its type is "
@@ -1379,13 +1392,13 @@ msgstr ""
 "在 `/v1/messages` 以及 `/anthropic` 之下的路由上，响应采用 Anthropic "
 "的错误格式，那里的每一种拒绝都是这样。它的类型是 `permission_error`，消息是 `Organization suspended`。"
 
-#: ../developer/organizations.md:494
+#: ../developer/organizations.md:499
 msgid ""
 "The console and the sign-in page tell a member what they tell a suspended"
 " account."
 msgstr "控制台和登录页面对成员的提示，和对被停用账号的提示相同。"
 
-#: ../developer/organizations.md:497
+#: ../developer/organizations.md:502
 msgid ""
 "A suspension applies to each member, an organization administrator too. "
 "It does not apply to a member that is a platform administrator: an "
@@ -1396,7 +1409,7 @@ msgstr ""
 "停用对每一个成员生效，机构管理员也不例外。它不对身为平台管理员的成员生效：角色为 `admin` 的账号。`ADMIN_EMAILS` "
 "里的地址，要等账号拥有这个角色后才算数。那是你的账号，它必须能登录，才能恢复这个机构。"
 
-#: ../developer/organizations.md:503
+#: ../developer/organizations.md:508
 #, python-brace-format
 msgid ""
 "Only the status of the organization changes. The accounts, the API keys "
@@ -1407,13 +1420,13 @@ msgstr ""
 "改变的只有机构的状态。账号、API key 和会话都保持原样。所以 `POST "
 "/admin/organizations/{id}/restore` 会让一切恢复：原来的 API key 可以用，原来打开的会话也可以继续用。"
 
-#: ../developer/organizations.md:510
+#: ../developer/organizations.md:515
 msgid ""
 "**A request that runs** when you suspend the organization finishes. The "
 "next request is refused."
 msgstr "你停用机构时**正在进行的请求**会执行完。下一个请求被拒绝。"
 
-#: ../developer/organizations.md:512
+#: ../developer/organizations.md:517
 msgid ""
 "**How fast.** The gateway process that handled your call refuses a member"
 " from the next request. A different process of the same deployment "
@@ -1424,7 +1437,7 @@ msgstr ""
 "**多快生效**。处理你这次调用的网关进程，从下一个请求起就拒绝成员。同一部署的其他进程，对带 API key 的请求也是从下一个请求起拒绝，但 "
 "`GET /v1/models` 可能要 30 秒，会话可能要 60 秒。恢复也有同样的延迟。"
 
-#: ../developer/organizations.md:517
+#: ../developer/organizations.md:522
 msgid ""
 "**A batch** of a member waits while the organization is suspended, and is"
 " not failed. It continues within 5 minutes after a restore. A batch whose"
@@ -1433,7 +1446,7 @@ msgstr ""
 "机构被停用期间，成员的**批量请求**会等待，不会被判为失败。恢复之后，它会在 5 "
 "分钟内继续。等待期间超过截止时间的批量请求会过期，和其他被暂停的批量请求一样。"
 
-#: ../developer/organizations.md:520
+#: ../developer/organizations.md:525
 #, python-brace-format
 msgid ""
 "**The status** of an organization is the field `status` of `GET "
@@ -1442,17 +1455,17 @@ msgstr ""
 "机构的**状态**是 `GET /admin/organizations/{id}` 里的 `status` 字段：`active` 或 "
 "`suspended`。"
 
-#: ../developer/organizations.md:523
+#: ../developer/organizations.md:528
 msgid "Delete"
 msgstr "删除"
 
-#: ../developer/organizations.md:525
+#: ../developer/organizations.md:530
 msgid ""
 "A delete cannot be undone. To stop an organization for some time, suspend"
 " it."
 msgstr "删除不能撤销。如果只是想让一个机构停一段时间，请停用它。"
 
-#: ../developer/organizations.md:535
+#: ../developer/organizations.md:540
 msgid ""
 "`confirm_name` is the name of the organization, exactly. The call asks "
 "you to confirm who you are, as the call that gives the administrator role"
@@ -1461,11 +1474,11 @@ msgstr ""
 "`confirm_name` 是机构的名称，必须完全一致。这个调用要求你确认身份，和授予管理员角色的调用一样。`ADMIN_TOKEN` "
 "不能删除机构。"
 
-#: ../developer/organizations.md:539
+#: ../developer/organizations.md:544
 msgid "A delete does this:"
 msgstr "删除会做这些事："
 
-#: ../developer/organizations.md:541
+#: ../developer/organizations.md:546
 msgid ""
 "It suspends the account of each member that is active. The sessions end, "
 "the API keys are revoked, and the suspension message names the "
@@ -1473,13 +1486,13 @@ msgid ""
 " that waits for approval."
 msgstr "停用每一个处于可用状态的成员账号。它们的会话结束，API key 被吊销，停用说明里写着机构的名称。平台管理员的账号和等待审批的账号不会被停用。"
 
-#: ../developer/organizations.md:545
+#: ../developer/organizations.md:550
 msgid ""
 "It removes the organization with its memberships, its administrators, its"
 " limits, and the models that it turned off for a member."
 msgstr "移除这个机构，连同它的成员关系、管理员、上限，以及它为成员关闭的模型。"
 
-#: ../developer/organizations.md:547
+#: ../developer/organizations.md:552
 msgid ""
 "It switches the `SSO_PROVIDERS` entries of its SSO connections off "
 "(`\"enabled\": false`). If such an entry stays on and has `auto_create`, "
@@ -1491,11 +1504,11 @@ msgstr ""
 " `auto_create`，每个第一次通过它登录的人都会得到一个个人账号。发送 `\"disable_connections\": false`"
 " 可以让这些条目保持原样。"
 
-#: ../developer/organizations.md:552
+#: ../developer/organizations.md:557
 msgid "The accounts, their usage and the audit rows of the organization stay."
 msgstr "账号、它们的用量以及这个机构的审计记录都会保留。"
 
-#: ../developer/organizations.md:554
+#: ../developer/organizations.md:559
 msgid ""
 "The answer has the number of accounts that were suspended, and the `id` "
 "of each entry that was switched off. A refusal has a `code`:"
@@ -1595,7 +1608,7 @@ msgstr ""
 "删除在开始关闭条目之后失败了。机构仍然存在。响应里的消息会说明条目是已经关闭，还是可能已经关闭。请先在 **Admin → Settings** "
 "里查看 `SSO_PROVIDERS`，再重新发送这个调用"
 
-#: ../developer/organizations.md:570
+#: ../developer/organizations.md:575
 msgid ""
 "**The entries are switched off before the organization is deleted**, "
 "because an entry can be switched on again and a delete cannot be undone. "
@@ -1607,7 +1620,7 @@ msgstr ""
 "**先关闭条目，再删除机构**，因为条目可以重新开启，而删除不能撤销。这两步不在同一个事务里。如果第二步失败，机构仍然存在，但没有人能通过它的 "
 "SSO 连接开始登录。请重新发送这个调用，或者在 **Admin → Settings** 里把条目重新开启。"
 
-#: ../developer/organizations.md:575
+#: ../developer/organizations.md:580
 msgid ""
 "**An entry that is off stops each account that signs in through it**: an "
 "account that is in no organization and an account with the `admin` role "
@@ -1617,14 +1630,14 @@ msgstr ""
 "**被关闭的条目会挡住每一个通过它登录的账号**：不属于任何机构的账号和角色为 `admin` 的账号也一样。只通过它登录的账号可以用 "
 "**Forgot password** 设置密码，这需要部署能够发送邮件。"
 
-#: ../developer/organizations.md:579
+#: ../developer/organizations.md:584
 msgid ""
 "**A different gateway process** applies the change of `SSO_PROVIDERS` "
 "within 10 seconds. Until then, a first sign-in on that process can still "
 "make a personal account."
 msgstr "**其他网关进程**会在 10 秒内应用 `SSO_PROVIDERS` 的这次修改。在那之前，那个进程上的首次登录仍然可能创建个人账号。"
 
-#: ../developer/organizations.md:582
+#: ../developer/organizations.md:587
 msgid ""
 "**To make an account active again**, use **Admin → Users**. The account "
 "is then in no organization, and its API keys stay revoked. It has no "
@@ -1634,7 +1647,7 @@ msgstr ""
 "**要让一个账号重新可用**，请用 **Admin → Users**。此后这个账号不属于任何机构，它的 API key "
 "仍然是吊销状态。它没有密码，因为成员没有密码。账号的主人可以用 **Forgot password** 设置密码，这需要部署能够发送邮件。"
 
-#: ../developer/organizations.md:586
+#: ../developer/organizations.md:591
 msgid ""
 "**To use an SSO connection again**, attach it to an organization first, "
 "and switch its entry on in **Admin → Settings** after that. In the other "
@@ -1644,11 +1657,11 @@ msgstr ""
 "**要重新使用一个 SSO 连接**，请先把它挂接到一个机构，然后再在 **Admin → Settings** "
 "里开启它的条目。顺序反过来的话，设置了 `auto_create` 的条目在挂接之前会创建个人账号。"
 
-#: ../developer/organizations.md:590
+#: ../developer/organizations.md:595
 msgid "The audit log"
 msgstr "审计日志"
 
-#: ../developer/organizations.md:592
+#: ../developer/organizations.md:597
 msgid ""
 "Each action on this page writes a row to the audit log, with the "
 "organization it belongs to. You read the rows of one organization with "
@@ -1761,7 +1774,7 @@ msgid ""
 " of accounts that were suspended, and the SSO connections"
 msgstr "你删除一个机构。记录里有成员数量、被停用的账号数量，以及它的 SSO 连接"
 
-#: ../developer/organizations.md:612
+#: ../developer/organizations.md:617
 msgid ""
 "You can do the actions of an organization administrator too, through [the"
 " pages of one organization](#the-pages-of-one-organization). The row is "
@@ -1770,7 +1783,7 @@ msgstr ""
 "机构管理员能做的操作，你也可以通过[单个机构的页面](#the-pages-of-one-"
 "organization)来做。写下的记录是一样的，操作者是你。"
 
-#: ../developer/organizations.md:616
+#: ../developer/organizations.md:621
 msgid ""
 "A delete that switches `SSO_PROVIDERS` entries off also writes a "
 "`config.update` row, as a save in **Admin → Settings** does. That row "
@@ -1782,11 +1795,11 @@ msgstr ""
 " 里保存设置时一样。这条记录不属于任何机构。返回 `delete_incomplete` "
 "的删除可能已经关闭了条目，却没有写这条记录。这种情况下，设置本身仍然记着最后是谁修改了它。"
 
-#: ../developer/organizations.md:622
+#: ../developer/organizations.md:627
 msgid "Stop using an organization"
 msgstr "停止使用一个机构"
 
-#: ../developer/organizations.md:624
+#: ../developer/organizations.md:629
 msgid ""
 "Take the administrator role back from each of its administrators and "
 "clear its monthly limit. The members keep their accounts and sign in "
@@ -1817,3 +1830,12 @@ msgstr "收回它每一位管理员的管理员角色，并清除它的每月上
 #~ "limits and the spend of this month"
 #~ msgstr "列出所有机构：名称、成员数、SSO 连接、管理员、上限和本月花费"
 
+#~ msgid ""
+#~ "The figures of a member are those"
+#~ " of its whole account, also from "
+#~ "before it joined. Only the spend "
+#~ "of this month (`spent_month_usd`) starts "
+#~ "when the account joins: it is the"
+#~ " amount that the limit of the "
+#~ "organization is compared with."
+#~ msgstr "成员的数字是它整个账号的数字，加入之前的也算在内。只有本月花费（`spent_month_usd`）从账号加入时开始计：机构的上限就是和这个数额比较的。"

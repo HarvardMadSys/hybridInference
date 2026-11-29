@@ -8,14 +8,15 @@
   platform administrator; the status of the organization of an account in **Admin → Users**. Unchanged:
   the `/v1` request and response formats, the member rule, the limits, and the organization console of
   #1829
-- Based on: `guanzheh/claude/org-backend` @ `38cac901` (#1840) and `guanzheh/claude/org-console` @
-  `02ac77fc` (#1841). Both are open. This work needs both. The first text of this record was on
-  `bf946e25` and `5c35136c`; §18 has what the commits after them changed here
+- Based on: `dev` @ `5bd0145d`, which has #1840 (merged as `ccacb26a`) and #1841 (merged as
+  `5bd0145d`). The first text of this record was on `bf946e25` and `5c35136c`, and the second on
+  `38cac901`; §18 has what changed here each time
 - Related records: [organization admin console](2026-11-18-organization-admin-console-design.md) (the
-  record of #1829; "the organization record" below), [enterprise single sign-on](2026-11-13-enterprise-sso-oidc-design.md),
-  [admin second factor](2026-11-15-admin-two-factor-design.md),
-  [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md),
-  [audit attribution](2026-10-25-audit-attribution-design.md)
+  record of #1829; "the organization record" below), [single sign-on](../../developer/sso.md) (its design
+  record `2026-11-13-enterprise-sso-oidc-design.md` was removed in #1857), the admin second factor
+  (`2026-11-15-admin-two-factor-design.md`, removed in #1857),
+  [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md), audit attribution
+  (`2026-10-25-audit-attribution-design.md`, removed in #1857)
 
 ## 1. Background and goals
 
@@ -86,29 +87,24 @@ record, so there is no third value.
 A suspension applies to **each member that is not a platform administrator**.
 
 - An organization administrator is a member. The suspension applies.
-- A platform administrator is an account with the `admin` role, or with an address in `ADMIN_EMAILS`.
-  This is the rule of the organization record §4.4 for the account that keeps its password. The status
-  check never refuses such an account, and a delete of its organization never suspends it. If they did,
-  a platform administrator who is a member could lock the deployment: nobody could sign in to restore
-  the organization. A delete can turn off the SSO connection that such an account signs in through.
-  §5.2 says who that stops and how the caller is protected.
-- An address in `ADMIN_EMAILS` counts whatever the role of the account says. An account with the role
-  `free` gets the `admin` role with its next token. With the role only, a suspension would refuse the
-  sign-in that gives that token.
-- An account with a listed address and a different role (`pro`, `internal`) does not get the `admin`
-  role. The suspension does not apply to it, but it cannot restore the organization. This is the rule
-  of the organization record, used here without a change.
+- A platform administrator is an account with the `admin` role. This is the rule of the organization
+  record for the account that keeps its password (`is_sso_only`, `is_protected`, the limits in SQL).
+  The status check never refuses such an account, and a delete of its organization never suspends it.
+  If they did, a platform administrator who is a member could lock the deployment: nobody could sign
+  in to restore the organization. A delete can turn off the SSO connection that such an account signs
+  in through. §5.2 says who that stops and how the caller is protected.
+- An address in `ADMIN_EMAILS` counts once its account has the role, which it gets at the next start of
+  the gateway or at its next sign-in. While its organization is suspended, the sign-in and the refresh
+  that would give the role are refused, so the next start gives it. Until then `ADMIN_TOKEN` can restore
+  the organization. Nobody is locked out.
 
 This is not the rule of `is_protected` and of `member_quota_join`, which also leave organization
 administrators out. So it gets an expression of its own, in `storage/organizations.py`:
 
 ```sql
 (o.status = 'suspended'
- AND (u.role IS DISTINCT FROM 'admin'
-      AND NOT COALESCE(lower(u.email) = ANY($n::text[]), FALSE)))
+ AND (u.role IS DISTINCT FROM 'admin'))
 ```
-
-`$n` is the list of the `ADMIN_EMAILS` addresses. Each statement that uses the expression passes it.
 
 Each reader of §4.4 uses this expression and no copy of it. The delete (§5) does not read the status. It
 uses the second half, the exemption, from the same definition. The comparison is `IS DISTINCT FROM`, so
@@ -170,6 +166,7 @@ calls it, at the point where it has the account and before it does anything for 
 | `get_current_user` | Each console route, the playground, and each route below `/user/organization`. `/auth/logout` stays open, so a member can sign out | Account reader | A 403 in the form of the answer for an account that is not active. The detail names the organization |
 | The internal lookups | `/internal/users/{id}/status`, `/agent-access`, `/model-catalog` | Account reader | The answer for a suspended account |
 | The grant routes and the identity route | The mint and the renewal of an agent grant, `/v1/identity/token` | Account reader | A 403 |
+| The exchange of a key authorization code | `POST /v1/auth/keys`: an application gets a key on the account that approved its code | Account reader | `access_denied`, the answer for an account that may not create keys |
 
 ```json
 {
@@ -187,7 +184,7 @@ calls it, at the point where it has the account and before it does anything for 
   The organization limit of #1840 has the same form on these routes. To give more there is a change of
   each refusal on these routes, and is not in this work.
 
-- **A complete list.** The table is the list of authenticators at `38cac901`. A test keeps it complete.
+- **A complete list.** The table is the list of authenticators at `5bd0145d`. A test keeps it complete.
   It walks each route of the application (`create_app().routes`, as the body limit test does). Each route
   must have one of the listed functions as a dependency, or be named in a table of the test. The table
   gives, for a route whose handler calls an authenticator itself, that function; and for a public or an
@@ -240,9 +237,10 @@ without the cache.
 - **The login event** of the SSO callback has the reason `sso_organization_suspended`: the callback
   writes its events as `sso_<code>`. An operator can tell it from a suspended account. The redirect to
   the console carries `suspended` for both.
-- The exemption of §4.2 applies: the platform administrator signs in, and can link an identity of a
-  connection of a suspended organization. A first sign-in makes no account for an `ADMIN_EMAILS`
-  address in any case (the single sign-on record), so the exemption changes nothing there.
+- The exemption of §4.2 applies: an account with the `admin` role signs in, and can link an identity of
+  a connection of a suspended organization. An `ADMIN_EMAILS` address without the role is refused as
+  each member (§4.2). A first sign-in makes no account for such an address in any case (the single
+  sign-on record).
 
 ### 4.6 How fast a change applies
 
@@ -266,9 +264,9 @@ without the cache.
 | The account is suspended and the organization is suspended | The refusal of the account. A restore of the organization does not change the account |
 | A member that the organization removed, then the organization is suspended and restored | The member stays removed |
 | A restore of a removed member while the organization is suspended | Allowed. The account is active, and the suspension still applies |
-| An attach of a connection while the organization is suspended | Allowed. The new members are refused as the others are. No session has to be ended, because the check is at each request |
-| An account loses the `admin` role while its organization is suspended | The suspension applies from the next read: 60 seconds at most. Not if its address is in `ADMIN_EMAILS` |
-| An address is put in `ADMIN_EMAILS` while the organization of its account is suspended | The suspension stops for the account at the next read with the new list that is not cached: 60 seconds at most after the process has the list |
+| An attach of a connection while the organization is suspended | Allowed. The new members are refused as the others are, at each request. The attach also ends their sessions from before, as the organization record says |
+| An account loses the `admin` role while its organization is suspended | The suspension applies from the next read: 60 seconds at most |
+| An address is put in `ADMIN_EMAILS` while the organization of its account is suspended | The suspension stays until the account has the `admin` role: at the next start of the gateway (§4.2) |
 | The organization turned a model off for a member, or revoked a key of a member (the organization record §7.5, §7.6) | A suspend and a restore change neither |
 | A sign-in at the same moment as a suspend | If the session is made, its first request is refused |
 | A change of the limit, the name or the administrators while suspended | Allowed |
@@ -389,11 +387,13 @@ and no identity that an entry which stays on serves.
      sign-in that waits for it would insert a membership after the delete.
    - **The key lock for all accounts** is the form for a write that covers many accounts. A lock for each
      account can use up the lock table. The lock alone is not enough: a creation of a key that waits
-     for it would insert a live key after the delete. So `create_key` reads the account after it has
-     the lock, and refuses when the account row exists and is `suspended`. This check does not refuse
-     an id with no account row. The two routes that make a key answer 409 then.
-   - **The order.** From a read of the code at `38cac901`, no path takes these two locks in the other
-     order, so the order cannot deadlock.
+     for it would insert a live key after the delete. So the insert of a key (`_insert_key`, which each
+     way to make a key uses) reads the account after it has the lock, and refuses when the account row
+     exists and is `suspended`. This check does not refuse an id with no account row. The two routes
+     that make a key answer 409 then, and the exchange of a key authorization code `access_denied`.
+   - **The order.** From a read of the code at `5bd0145d`, no path takes these two locks in the other
+     order: the attach, the creation of an organization and a sign-in take the membership lock and no
+     key lock. So the order cannot deadlock.
 2. Under the locks it reads the organization again. Nothing is deleted in these cases:
    - The organization is gone: a 404. This is the second of two deletes at the same time.
    - The name is not `confirm_name` any more: a 409 (`organization_changed`).
@@ -466,9 +466,9 @@ The platform administrator reads these audit rows with the `organization_id` fil
 - **Without `period`** a row has no usage: `requests`, the spend and the share are null, and the gateway
   reads no usage. **Without `limit`** the answer has each row; with it, 200 at most. So a call with no
   parameter gets each organization and no page, as before this work, in an answer that has more
-  fields. #1841 calls the route in this way, for the organization
-  filter of **Admin → Users**: a page of 50 would hide the organizations after the first 50 from that
-  filter, and a read of the usage would be made for a list of names.
+  fields: a client that read the list before this work reads the same rows. The organization filter of
+  **Admin → Users** reads `GET /admin/organizations/names` (#1840), which gives only the id and the
+  name.
 - An order by `requests` or by `spend` needs a period: without one, a 400. Rows with one figure stay in
   the order of their names.
 - Each row: id, name, domains, status, number of members, requests and spend in the period, share of
@@ -486,18 +486,20 @@ The platform administrator reads these audit rows with the `organization_id` fil
 
 | Figure | Source | Same as the Overview of the organization? |
 |---|---|---|
-| Spend in the period | `user_daily_cost` of the members | Yes. The same statement, grouped by organization |
-| Requests in the period | `user_usage_daily` and its live part (the rollup behind **Admin → Users**). A row is each logged request, also free and failed | The same count |
+| Spend in the period | `user_daily_cost` of the members, from the day each joined | Yes. The same statement and the same cut, grouped by organization |
+| Requests in the period | `user_usage_daily` and its live part (the rollup behind **Admin → Users**), from the day each member joined. A row is each logged request, also free and failed | The same count, except on the day of the joining (below) |
 | Members | `org_memberships` | Yes |
 | Spend of this month | The counter row of the organization in `spend_counters` | Yes |
 
-- **The figures of a member are of its whole account.** #1840 changed this on 2026-11-23: the days and the
-  requests from before the join count too, as in **Admin → Users**. The list follows. Only the counter
-  of the monthly limit starts at the join, so the spend of this month can be less than the spend of the
-  members in the same days.
+- **The figures start on the day each account became a member.** #1840 counted the whole account from
+  2026-11-23, and went back to the joining before it merged, as its maintainers asked: an attach makes
+  members of accounts that did nothing for the organization. The list follows. The cost counters and the
+  rollup hold UTC days, so the day of the joining counts whole. The Overview starts its requests at the
+  instant, so on that one day the list can count more requests than the Overview.
 
 - The rollup has a reader for all time and a reader for one account. The list needs a new reader for a
-  range of days, by account. The key of the rollup is the account and the day, so this is one statement.
+  range of days, by account and day, so that it can drop the days before the joining. The key of the
+  rollup is the account and the day, so this is one statement.
 - The list does not read `api_logs`, except the live part of the rollup: the days from the settled day
   of the rollup on (today, and yesterday during the first hour of a UTC day), and a day that the rollup
   did not fill yet.
@@ -527,7 +529,7 @@ parameters of its handler a second time, and a filter added to one side would be
 | `GET /members/{user_id}/models`, `PUT /members/{user_id}/models` | The same (the organization record §7.5) |
 | `POST /members/{user_id}/keys/{key_id}/revoke` | The same (the organization record §7.6) |
 
-This is each route below `/user/organization` at `38cac901`, except the route that reads the organization
+This is each route below `/user/organization` at `5bd0145d`, except the route that reads the organization
 itself, which `GET /admin/organizations/{id}` gives.
 
 - **The rules do not change.** A member action does not apply to an organization administrator or to an
@@ -597,6 +599,7 @@ New audit actions. The actor is the platform administrator and the target is the
 | Each route that takes a session | The 403 of §4.4 for a session |
 | The SSO callback, `/auth/refresh` and `/auth/switch` | The refusals of §4.5, each with an outcome that exists today |
 | The internal lookups, the grant routes and `/v1/identity/token` | The answers of §4.4 |
+| `POST /v1/auth/keys`, the exchange of a key authorization code | `access_denied` for a member of a suspended organization (§4.4) |
 
 ## 11. Data model
 
@@ -610,9 +613,8 @@ ALTER TABLE orgs
 
 - No other column. The time and the actor of a suspension are in the audit row, and no page shows them
   from the organization.
-- The name is `0024_organization_status` after `0023_orgs`. The number is the next free one
-  when the pull request merges. `dev` is at `0022` today and one open pull request more adds a `0023`, so
-  the numbers can move. The check for one head decides.
+- The name is `0030_organization_status` after `0029_orgs`, the head of `dev`. If another revision takes
+  `0030` first, this one takes the next number. The check for one head decides.
 
 ## 12. Console
 
@@ -658,10 +660,10 @@ Each line is a behavior that can be observed. "Hand" says if the walk of §14 re
 | # | Behavior | Shown by | Hand |
 |---|---|---|---|
 | 1 | After a suspend, the next request with the API key of a member gets the 403 of §4.4. One case for each place of the table of §4.4 that takes a key: an inference route, a batch route that costs nothing (list, cancel), a file upload, `/v1/models` and a balance route. A request on behalf of a member gets the same 403 and is not served as the service account | Database test of the authenticators that these routes depend on. The test of criterion 4 ties each route to one of them. The walk of §14 sends two of the routes over HTTP | Yes |
-| 2 | A grant model call gets the same 403 at the next call. The mint and the renewal of a grant and `/v1/identity/token` refuse. The internal lookups answer as for a suspended account | Database test for the grant call, the three internal lookups and the mint. The renewal and the identity route: the database test of the function that they share, and a check that each handler calls it | No |
+| 2 | A grant model call gets the same 403 at the next call. The mint and the renewal of a grant and `/v1/identity/token` refuse. The internal lookups answer as for a suspended account. The exchange of a key authorization code makes no key and answers `access_denied` | Database test for the grant call, the three internal lookups and the mint. The renewal and the identity route: the database test of the function that they share, and a check that each handler calls it. The exchange: unit tests with a store that answers for the organization, and with a suspension at the insert | No |
 | 3 | A session of a member gets the 403 of §4.4 on a console route, on the playground and on `/user/organization`. `/auth/logout` works for this session | Database test for a console route, `/user/organization` and the sign-out. The playground by the test of criterion 4: it depends on the same function | Yes |
 | 4 | Each route of the application has a listed authenticator as a dependency or is named in the table of the test of §4.4. The test fails for a route that is in neither place | The test, and one case with a route added on purpose | No |
-| 5 | The status check does not refuse a member that is a platform administrator, by the `admin` role or by an `ADMIN_EMAILS` address: not for a key, not for a session, not at sign-in. A delete does not suspend it. An organization administrator is refused | Database tests. For each of the two kinds of platform administrator: the authenticators of a key, a session over HTTP and an SSO sign-in; and a refresh, which gives an account with a listed address the role. Of the store: each lookup, and the delete | No |
+| 5 | The status check does not refuse a member that is a platform administrator (the `admin` role): not for a key, not for a session, not at sign-in. A delete does not suspend it. An organization administrator is refused, and so is an `ADMIN_EMAILS` address without the role, until the next start of the gateway gives it the role | Database tests: the authenticators of a key, a session over HTTP, a refresh and an SSO sign-in, for an `admin` account and for a listed address before and after the start. Of the store: each lookup, and the delete | No |
 | 6 | A suspend writes the status and the audit row and no other row. After a restore, the same key gets a 200 and a session that was open works, with no other step | Database test | Yes |
 | 7 | A running batch of a member pauses at a suspend, and a batch that waits for validation is not failed. After a restore both continue within 5 minutes: the running batch when the restore lifts its pause, or when a pause that was written just after the restore ends; the waiting batch when its lease ends | Unit test of the worker, which also holds the pause to 5 minutes. Database tests of the validator, of the lift of a pause and of the restore route | No |
 | 8 | The SSO callback refuses a member with the outcome of a suspended account. The login event has the reason `sso_organization_suspended`. No success is recorded and no row of the account is written. A password sign-in of a member gets the same refusal while the organization is active and while it is suspended, and makes no session. The accounts that a suspension applies to are the accounts that sign in through single sign-on only | Database test for the SSO callback and for the password. Database test that compares the rule of the two routes, the rule in the store and the account reader. Unit tests: one definition for the two rules, and the refusal in the source of the two handlers. The phone sign-in is not changed by this work, and its test is in #1840 | SSO |
@@ -670,12 +672,12 @@ Each line is a behavior that can be observed. "Hand" says if the walk of §14 re
 | 11 | On one process, a key lookup and an answer of the account reader that were cached before a suspend are not used after it. The same for a restore, for a delete, and for a change of the `admin` role of a member. The three writes are in the list of writes that evict. The account reader caches the answer "none". After a delete, the cached account row of each account is read again | Unit test of the cached store. Database test for the change of the role | No |
 | 12 | Delete answers, in this order: 404 for an unknown id; 409 for a wrong `confirm_name`; 409 for an `SSO_PROVIDERS` document that does not validate; 409 for a caller who would lose the only way to sign in. Each 409 has its `code`, and none of the four uses the confirmation. A caller with a password, or with an identity that an entry which stays on serves, passes the last check. With the right name, a caller whose confirmation is missing or wrong is refused, and `ADMIN_TOKEN` is refused. In each case no row and no setting changes | Database test with the settings store | The wrong name |
 | 13 | After a delete with no `disable_connections` in the body: no organization, membership, connection owner or counter row of it remains. Each member account that was `active` and not a platform administrator is suspended, with its sessions ended, its keys revoked and a message that names the organization. An account that waited for approval is not changed. The usage rows, the projects and the audit rows remain, and the `organization_id` filter reads these audit rows. Each `SSO_PROVIDERS` entry of its connections is off: `POST /auth/sso/discover` answers `available: false` for an address of the organization, and a sign-in through the entry does not start. One `config.update` row with no `organization_id` records the change of the setting. The `organization.delete` row and the answer hold the entries and the number of suspended accounts | Database test with the settings store attached and `SSO_PROVIDERS` as a stored row | Yes |
-| 14 | A creation of a key for a member that waits for the delete is refused. After the delete no live key of a suspended account remains. The two routes that make a key answer 409 for a suspended account | Database test with two connections. Database test of the Admin route. For the route of the account, a test in which the store refuses | No |
+| 14 | A creation of a key for a member that waits for the delete is refused. After the delete no live key of a suspended account remains. The two routes that make a key answer 409 for a suspended account, and the exchange of a key authorization code `access_denied` | Database test with two connections. Database test of the Admin route. For the route of the account, a test in which the store refuses | No |
 | 15 | A failure inside the transaction of a delete, forced at the audit insert, leaves each row as it was. The entries are off, and the answer says so. A second delete completes and writes no setting | Database test with the settings store and a forced failure | No |
 | 16 | With `disable_connections: false`: the check of the caller is skipped, no setting changes and no `config.update` row is written. A first sign-in through an entry with `auto_create` then makes a personal account, as today. The same delete with an entry that was off before writes no setting and no `config.update` row | Database test with the settings store | No |
 | 17 | A save of the settings between the read and the write of the route: 409 `settings_changed`, and nothing is deleted. An attach or a change of the name between the checks and the transaction: 409 `organization_changed`, and nothing is deleted. Two deletes at the same time: one deletes, and the other gets a 404. A sign-in that waits for the delete makes no member | Database test with the settings store and two connections | No |
 | 18 | After a delete, an account that is made active again in **Admin → Users** is in no organization, and its keys stay revoked. A former member can have a password again, which a member cannot. When the connection is attached to a new organization, the accounts that match the member rule become members and stay suspended | Database test | No |
-| 19 | For one organization and one period, the list gives the spend, the requests, the members and the spend of this month that the Overview gives | Database test that reads both | Yes |
+| 19 | For one organization and one period, the list gives the spend, the requests, the members and the spend of this month that the Overview gives, from the day each account became a member | Database test that reads both, with members that joined inside the period. Database test of the store for a member that joined on a day of the period | Yes |
 | 20 | Totals, share, status counts, search by name and by domain, each sort in both orders, the pages, and `available_connections`. Without a period: each organization and not a page, no usage in a row or in the totals, and no read of the usage; an order by a figure of a period is refused | Database tests. Unit tests of the view: rows with one figure, an offset after the last row, nobody spent, and amounts in a ledger currency that is not USD | Yes |
 | 21 | The list runs the same number of statements for one organization and for twenty: five reads with a period, three without | Database test that counts the statements of the read in the store | No |
 | 22 | Each read route of §7, except the audit log, returns the body that the organization route returns to an administrator of that organization. Each route of §7 answers 401, 403, 403 and 200 to no session, a member, an organization administrator and the platform administrator, and 404 for an unknown id. They answer for a suspended organization too, reads and a write. A member of a different organization that is named below this one gets a 404. `ADMIN_TOKEN` is answered, and its writes name no account. The two sets of routes have the same parameters | Database tests. Unit test that compares each route of the two sets | No |
@@ -732,7 +734,7 @@ Two pull requests. Each one can be reviewed alone.
 2. **Console:** the tab, the pages of one organization, Settings, the mark in **Admin → Users**, and
    their tests.
 
-Order: 1 needs #1840. 2 needs #1841 and 1. Between the merges nothing that a user sees changes, except
+Order: #1840 and #1841 are merged. 2 needs 1. Between the merges nothing that a user sees changes, except
 that the routes of 1 answer.
 
 ## 17. Alternatives considered
@@ -744,7 +746,7 @@ that the routes of 1 answer.
 | How to suspend an organization | Remove each member, as the organization console does | A removal revokes the API keys, and a restore does not bring them back. A suspend must be undone with one step |
 | What a suspend does to open sessions | End them one time, at the suspend | A session that starts after it is missed: a member that an attach adds, an account that loses the `admin` role, a sign-in at the same moment. The check at each request has no such case, and a restore brings the sessions back |
 | An `admin` account that is a member | Refuse it as each member | The platform administrator could then lock the deployment with one click |
-| Who is a platform administrator for a suspension | The `admin` role only | The organization record counts an `ADMIN_EMAILS` address too, and such an account with the role `free` gets the `admin` role with its next token. With the role only, a suspension refuses the sign-in that gives that token, and a delete suspends the account |
+| Who is a platform administrator for a suspension | The `admin` role, or an `ADMIN_EMAILS` address | The organization record decides with the role alone (`is_sso_only`, `is_protected`, the limits in SQL). A second rule here would let a suspension and single sign-on only disagree about an account. A listed address gets the role at the next start of the gateway, and `ADMIN_TOKEN` can restore the organization until then. The text of this record on `38cac901` counted the address, as the organization record did then |
 | The password and the phone sign-in | A check of the organization there too | These routes refuse each account that a suspension applies to (§4.5). Such a check could refuse nobody that the route admits, so no test through the route can show that it works |
 | The states | A third value `deleted`, with the record kept | Nothing would read it, and the RFC says that a delete cannot be undone. The audit rows keep the history |
 | The confirmation of a delete | The typed name in the console only | A call with a wrong id would then delete an organization. The gateway must check too |
@@ -754,7 +756,7 @@ that the routes of 1 answer.
 | The order of the two writes of a delete | The delete first, then the entries | If the second write failed, the entries would stay on after a delete that cannot be undone, and a second delete could not correct it |
 | The two writes of a delete | One transaction | `app_config.update` opens a transaction of its own, with a lock and a version check, and reloads the settings after it. To put the delete inside it would need a second way to write a setting |
 | After a failed delete | Turn the entries on again | That write can fail too. A second delete is the way forward |
-| The requests in the list | Count `api_logs`, as the Overview does | One read of the list would scan the log of each member of each organization. **Admin → Users** left this path for the rollup (#1567, #1572) |
+| The requests in the list | Count `api_logs`, as the Overview does | One read of the list would scan the log of each member of each organization. **Admin → Users** left this path for the rollup (#1567, #1572). The rollup counts whole days, the one difference from the Overview (§6) |
 | Search and sort of the list | In SQL | The domains are in `SSO_PROVIDERS`, not in a table. The number of organizations is small |
 | The message at sign-in | A new message "your organization is suspended" | A new sign-in string changes the Site UI contract. The message of a suspended account says what the person must do: contact an administrator |
 | The date range | A control with two dates | The console has none, and the periods of the organization console make the list and the Overview comparable |
@@ -787,3 +789,14 @@ Later on 2026-11-23 the author of the RFC changed decision 2:
 | # | Question | Decision |
 |---|---|---|
 | 11 | Two gateway pull requests or one | One. The gateway is one pull request and the console is the second (§16) |
+
+On 2026-11-28 #1840 and #1841 merged into `dev`. Before it merged, #1840 changed three more things that
+this record depends on, and `dev` gained a way to make an API key. This work follows #1840 as it merged:
+
+| # | What changed | Decision |
+|---|---|---|
+| 12 | #1840 merged as `ccacb26a`, with its revision renumbered to `0029_orgs` | This work is on `dev` (`5bd0145d`). Its revision is `0030_organization_status` (§11) |
+| 13 | A platform administrator is the `admin` role alone. An `ADMIN_EMAILS` address counts once its account has the role | §4.2 uses the same rule. This replaces decision 9 |
+| 14 | The figures of an organization start when each account became a member | The list counts from the day of the joining (§6). This replaces the last sentence of decision 10 |
+| 15 | `POST /v1/auth/keys` makes an API key for the account that approved a code | It answers `access_denied` for a member of a suspended organization, and for an account that a delete suspends while the key waits (§4.4) |
+| 16 | `GET /admin/organizations/names` gives the filter of **Admin → Users** its names | §6 keeps a call with no parameter as it was before this work, for any other client |

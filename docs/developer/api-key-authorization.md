@@ -99,7 +99,7 @@ Errors are JSON in OAuth's shape, `{"error": "...", "error_description": "..."}`
 |---|---|---|
 | 400 | `invalid_request` | The body is malformed: no code, a verifier of the wrong length or characters, or a method other than `S256` |
 | 400 | `invalid_grant` | The code is unknown, expired or already used, the verifier does not match, or the callback was taken off the list. Start again from the consent page |
-| 403 | `access_denied` | The account may no longer create keys, for example because it was suspended |
+| 403 | `access_denied` | The account may no longer create keys, for example because it or its [organization](organizations.md) was suspended |
 | 404 | `not_configured` | This gateway does not offer API key authorization |
 | 409 | `key_limit_reached` | The account already holds the most active API keys it may |
 | 429 | `rate_limited` | Too many failed exchanges came from this address. Wait as long as `Retry-After` says |

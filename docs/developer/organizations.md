@@ -420,9 +420,11 @@ when `status` or `search` narrows the rows. `total` is the number of rows
 after the two. `available_connections` has the `SSO_PROVIDERS` entries that
 belong to no organization.
 
-The figures of a member are those of its whole account, also from before it
-joined. Only the spend of this month (`spent_month_usd`) starts when the
-account joins: it is the amount that the limit of the organization is
+The figures start on the day each account became a member, as on the pages
+of the organization: what an account did before it joined is not counted. The
+day of the joining counts whole, so on that day a row can count more requests
+than the Overview of the organization, which starts at the moment of the
+joining. `spent_month_usd` is the amount that the limit of the organization is
 compared with.
 
 ### The pages of one organization
@@ -473,7 +475,10 @@ While an organization is suspended, the gateway refuses each member:
 - each page of the console. A member can still sign out;
 - a sign-in through single sign-on, which is the only way that a member
   signs in. A person who signs in through an SSO connection of the
-  organization for the first time gets no account.
+  organization for the first time gets no account;
+- an application that asks for an API key on the account of a member, with
+  [API key authorization](api-key-authorization.md). It gets `access_denied`
+  and no key.
 
 A request with an API key gets a 403 that names the organization:
 
