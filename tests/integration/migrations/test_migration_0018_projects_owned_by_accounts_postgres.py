@@ -2,6 +2,8 @@
 
 The previous release keeps running on the result, so most of this is about
 what its writes do afterwards, written here as the SQL that release issues.
+Those tests stop at :data:`BRIDGED`: ``0030_legacy_orgs_unused`` dropped the
+triggers they exercise.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 PREVIOUS = "0017_revoke_scoped_keys"
+#: The last revision with the triggers this revision added.
+BRIDGED = "0029_orgs"
 
 #: The lock the previous release's quota writers take, shared, per transaction.
 _WRITER_LOCK = (
@@ -199,7 +203,7 @@ async def test_the_previous_release_keeps_working_after_it_runs(scratch):
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-old")
         await _key(conn, "h-old", "u-old", daily=7)
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, BRIDGED)
 
     async with mig.connected(scratch) as conn:
         # It provisions an account, a project and a key its own way ...
@@ -262,7 +266,7 @@ async def test_an_account_quota_write_reaches_the_organization(scratch):
     await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-keyless")
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, BRIDGED)
 
     upsert = (
         "INSERT INTO account_quotas (user_id, quota_daily_cost_usd, quota_monthly_cost_usd) "
@@ -288,50 +292,38 @@ async def test_an_account_quota_write_reaches_the_organization(scratch):
         assert (await _org_budgets(conn))["org_p_u-late"] == (4, 40)
 
 
-async def test_backfill_gives_every_account_a_default_project_and_adopts_old_ones(scratch):
+async def test_backfill_gives_every_account_a_default_project(scratch):
+    """The adoption it once did is ``0030_legacy_orgs_unused``'s; it writes no organization."""
     await mig.upgrade(scratch)
     async with mig.connected(scratch) as conn:
         await conn.execute(
-            "INSERT INTO users (id, email, password_hash) VALUES "
-            "('u-bare', 'bare@x.test', 'h'), ('u-old', 'old@x.test', 'h')"
+            "INSERT INTO users (id, email, password_hash) VALUES ('u-bare', 'bare@x.test', 'h')"
         )
         await conn.execute(
             "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id) "
             "VALUES ('h-bare', 'hyi-bare', 'u-bare', 'u-bare')"
-        )
-        # A project the previous release created while the migration ran.
-        await conn.execute(
-            "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u-old', 'Old', 'personal')"
-        )
-        await conn.execute(
-            "INSERT INTO projects (id, org_id, name, is_default) "
-            "VALUES ('proj_d_u-old', 'org_p_u-old', 'Default', TRUE)"
         )
 
         first = await backfill_projects(conn)
         second = await backfill_projects(conn)
 
         projects = {
-            row["id"]: (row["user_id"], row["name"], row["is_default"])
-            for row in await conn.fetch("SELECT id, user_id, name, is_default FROM projects")
+            row["id"]: (row["user_id"], row["org_id"], row["name"], row["is_default"])
+            for row in await conn.fetch(
+                "SELECT id, user_id, org_id, name, is_default FROM projects"
+            )
         }
         key = await conn.fetchrow(
             "SELECT project_id, org_id FROM api_keys WHERE key_hash = 'h-bare'"
         )
-        member = await conn.fetchval(
-            "SELECT role FROM org_members WHERE org_id = 'org_p_u-bare' AND user_id = 'u-bare'"
-        )
+        organizations = await conn.fetchval("SELECT count(*) FROM organizations")
+        members = await conn.fetchval("SELECT count(*) FROM org_members")
 
     assert first == 1
     assert second == 0
-    assert projects == {
-        "proj_d_u-bare": ("u-bare", "Default", True),
-        "proj_d_u-old": ("u-old", "Default", True),
-    }
-    # What the previous release's own backfill looks for is all there, so a
-    # rolled-back release leaves the account alone.
-    assert dict(key) == {"project_id": "proj_d_u-bare", "org_id": "org_p_u-bare"}
-    assert member == "owner"
+    assert projects == {"proj_d_u-bare": ("u-bare", None, "Default", True)}
+    assert dict(key) == {"project_id": "proj_d_u-bare", "org_id": None}
+    assert (organizations, members) == (0, 0)
 
 
 async def test_rows_whose_account_is_gone_are_left_as_they_are(scratch):

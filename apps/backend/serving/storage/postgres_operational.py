@@ -424,15 +424,26 @@ def _decode_grant(row: Any) -> Row:
 _KEY_INSERT_COLUMNS = (
     "key_hash, key_prefix, user_id, user_name, quota_daily_cost_usd, "
     "quota_monthly_cost_usd, expires_at, notes, metadata, account_id, "
-    "api_key_encrypted, name, project_id, org_id"
+    "api_key_encrypted, name, project_id"
 )
-_KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, $14"
+_KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13"
+
+#: The columns of a project row the store returns, by name. ``SELECT *`` would
+#: return ``projects.org_id`` too, which a later revision drops while this
+#: release serves: a statement a pooled connection prepared before then would
+#: change its result columns, and PostgreSQL refuses it inside a transaction
+#: (asyncpg's ``InvalidCachedStatementError``).
+PROJECT_COLUMNS = (
+    "id, user_id, name, description, is_default, status, budget_daily_usd, "
+    "budget_monthly_usd, budget_daily_amount, budget_monthly_amount, accounting_currency, "
+    "max_concurrent_requests, allowed_models, settings, created_at, archived_at"
+)
 
 #: The native ledger quota a new key is inserted with, after the columns above.
 _KEY_INSERT_NATIVE_COLUMNS = (
     "quota_daily_cost_amount, quota_monthly_cost_amount, accounting_currency"
 )
-_KEY_INSERT_NATIVE_VALUES = "$15, $16, $17"
+_KEY_INSERT_NATIVE_VALUES = "$14, $15, $16"
 
 #: A key's own limits (P2a), on top of its account's quota. NULL means no limit
 #: at the key.
@@ -935,11 +946,7 @@ async def _insert_key(
             monthly_amount = quota.native_limit(
                 current, "quota_monthly_cost_amount", "quota_monthly_cost_usd"
             )
-    from serving.storage.project_backfill import (
-        default_project_id,
-        ensure_default_project,
-        legacy_org_id,
-    )
+    from serving.storage.project_backfill import default_project_id, ensure_default_project
 
     target_project = project_id or default_project_id(user_id)
     project_query = "SELECT 1 FROM projects WHERE id = $1 AND user_id = $2 AND status = 'active'"
@@ -966,8 +973,6 @@ async def _insert_key(
         api_key_encrypted,
         name,
         target_project,
-        # Read by the previous release only; see ``legacy_org_id``.
-        legacy_org_id(user_id),
         daily_amount,
         monthly_amount,
         policy.currency,
@@ -990,6 +995,26 @@ async def _insert_key(
         quota_monthly_cost_amount=monthly_amount,
     )
     return dict(row)
+
+
+async def _delete_legacy_organization(conn: asyncpg.Connection, user_id: str) -> None:
+    """Delete the account's personal organization of ``0015_projects``, where it still exists.
+
+    Nothing writes or reads it any more, but the first projects release named
+    it after the account (``user_name``), so an erasure deletes it too. A
+    database the revision that drops ``organizations`` has reached has no such
+    table; one that revision reaches between the check and the delete loses only
+    this statement, in a savepoint of its own.
+    """
+    import asyncpg
+
+    if await conn.fetchval("SELECT to_regclass('organizations')") is None:
+        return
+    try:
+        async with conn.transaction():
+            await conn.execute("DELETE FROM organizations WHERE id = $1", f"org_p_{user_id}")
+    except asyncpg.UndefinedTableError:
+        pass
 
 
 def _coerce_user_row(row: Any) -> Row | None:
@@ -1676,8 +1701,6 @@ class PostgresOperationalStore(
             ):
                 raise HardDeleteStateChanged(f"Account {user_id} was not claimed for hard-delete.")
 
-            from serving.storage.project_backfill import legacy_org_id
-
             await conn.execute(
                 "DELETE FROM spend_counters "
                 "WHERE scope_id IN (SELECT id FROM projects WHERE user_id = $1)",
@@ -1685,9 +1708,7 @@ class PostgresOperationalStore(
             )
             await conn.execute("DELETE FROM projects WHERE user_id = $1", user_id)
             await conn.execute("DELETE FROM account_quotas WHERE user_id = $1", user_id)
-            # The placeholder organization (``legacy_org_id``), which an older
-            # release may have named after the account, goes with it too.
-            await conn.execute("DELETE FROM organizations WHERE id = $1", legacy_org_id(user_id))
+            await _delete_legacy_organization(conn, user_id)
 
             keys_status = await conn.execute(
                 "DELETE FROM api_keys WHERE account_id = $1 OR user_id = $1",
@@ -2651,8 +2672,6 @@ class PostgresOperationalStore(
         (:func:`_ledger_budget_changes`): the native ``budget_*_amount``, when
         given, on a non-USD ledger.
         """
-        from serving.storage.project_backfill import ensure_legacy_org, legacy_org_id
-
         budgets = _ledger_budget_changes(
             {
                 "budget_daily_usd": budget_daily_usd,
@@ -2663,18 +2682,16 @@ class PostgresOperationalStore(
         )
         columns = list(budgets)
         placeholders = ", ".join(
-            f"${index}::{_COLUMN_CASTS[column]}" for index, column in enumerate(columns, start=8)
+            f"${index}::{_COLUMN_CASTS[column]}" for index, column in enumerate(columns, start=7)
         )
-        async with self._pool.acquire() as conn, conn.transaction():
-            await ensure_legacy_org(conn, user_id=user_id)
+        async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 "INSERT INTO projects "
-                f"(id, user_id, org_id, name, allowed_models, max_concurrent_requests, description, "
+                f"(id, user_id, name, allowed_models, max_concurrent_requests, description, "
                 f"{', '.join(columns)}) "
-                f"VALUES ($1, $2, $3, $4, $5, $6, $7, {placeholders}) RETURNING *",
+                f"VALUES ($1, $2, $3, $4, $5, $6, {placeholders}) RETURNING {PROJECT_COLUMNS}",
                 project_id,
                 user_id,
-                legacy_org_id(user_id),
                 name,
                 allowed_models,
                 max_concurrent_requests,
@@ -2687,7 +2704,7 @@ class PostgresOperationalStore(
         """List active projects owned by the account."""
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT * FROM projects WHERE user_id = $1 AND status = 'active' "
+                f"SELECT {PROJECT_COLUMNS} FROM projects WHERE user_id = $1 AND status = 'active' "
                 "ORDER BY is_default DESC, created_at DESC",
                 user_id,
             )
@@ -2697,7 +2714,10 @@ class PostgresOperationalStore(
         """Return Default, provisioning it if startup backfill has not reached this account."""
         from serving.storage.project_backfill import ensure_default_project
 
-        query = "SELECT * FROM projects WHERE user_id = $1 AND is_default AND status = 'active'"
+        query = (
+            f"SELECT {PROJECT_COLUMNS} FROM projects "
+            "WHERE user_id = $1 AND is_default AND status = 'active'"
+        )
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             row = await conn.fetchrow(query, user_id)
@@ -2712,7 +2732,8 @@ class PostgresOperationalStore(
         """Return an active project owned by the account."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM projects WHERE id = $1 AND user_id = $2 AND status = 'active'",
+                f"SELECT {PROJECT_COLUMNS} FROM projects "
+                "WHERE id = $1 AND user_id = $2 AND status = 'active'",
                 project_id,
                 user_id,
             )
@@ -2746,7 +2767,8 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 f"UPDATE projects SET {', '.join(assignments)} "
-                "WHERE id = $1::text AND user_id = $2::text AND status = 'active' RETURNING *",
+                "WHERE id = $1::text AND user_id = $2::text AND status = 'active' "
+                f"RETURNING {PROJECT_COLUMNS}",
                 project_id,
                 user_id,
                 *values,
@@ -5126,7 +5148,6 @@ class PostgresOperationalStore(
         day: str | None = None,
         api_key_id: int | None = None,
         requests: int = 1,
-        org_id: str | None = None,
         project_id: str | None = None,
     ) -> None:
         """Atomically add native money to the counters, with its legacy USD equivalent.

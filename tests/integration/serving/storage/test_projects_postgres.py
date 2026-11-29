@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
 from serving.exceptions import ProjectNotFoundError
-from serving.storage.postgres_operational import PostgresOperationalStore
-from serving.storage.project_backfill import (
-    default_project_id,
-    ensure_default_project,
-    legacy_org_id,
+from serving.servers.deps import (
+    get_current_user,
+    get_db_logger,
+    get_embedding_adapters,
+    get_model_visibility_resolver,
+    get_operational_store,
+    get_router,
 )
+from serving.servers.routers import projects as projects_api
+from serving.storage.postgres_operational import PostgresOperationalStore
+from serving.storage.project_backfill import default_project_id, ensure_default_project
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -21,6 +29,8 @@ pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 _USER = "u-projects-test"
 _FOREIGN_USER = "u-projects-foreign"
 _PROJECT_IDS = ("proj_eval_test", "proj_archive_test", "proj_auth_test")
+#: The personal organization the release before ``0030_legacy_orgs_unused`` made.
+_PLACEHOLDER = f"org_p_{_USER}"
 
 
 @pytest_asyncio.fixture
@@ -38,7 +48,7 @@ async def store():
         await conn.execute(
             "DELETE FROM projects WHERE user_id = ANY($1::text[])", [_USER, _FOREIGN_USER]
         )
-        await conn.execute("DELETE FROM organizations WHERE id = $1", legacy_org_id(_USER))
+        await conn.execute("DELETE FROM organizations WHERE id = $1", _PLACEHOLDER)
         await conn.execute("DELETE FROM users WHERE id = ANY($1::text[])", [_USER, _FOREIGN_USER])
 
     async with pool.acquire() as conn:
@@ -71,20 +81,6 @@ async def test_a_new_key_lands_in_the_default_project(store):
     assert key["project_id"] == default_project_id(_USER)
     assert default is not None
     assert default["id"] == default_project_id(_USER)
-    async with store._pool.acquire() as conn:
-        # The row a rolled-back release needs: no settings of its own, and
-        # the account's quota, which that release enforces from it.
-        placeholder = await conn.fetchrow(
-            "SELECT budget_daily_usd, budget_monthly_usd, max_concurrent_requests, status "
-            "FROM organizations WHERE id = $1",
-            legacy_org_id(_USER),
-        )
-    assert dict(placeholder) == {
-        "budget_daily_usd": key["quota_daily_cost_usd"],
-        "budget_monthly_usd": None,
-        "max_concurrent_requests": None,
-        "status": "active",
-    }
 
 
 async def test_a_named_project_can_be_created_updated_and_lists_its_spend(store):
@@ -205,10 +201,16 @@ async def test_hard_delete_erases_personal_projects_and_their_counters(store):
     await store.create_key(key_hash="h-projects-erase", key_prefix="hyi-era", user_id=_USER)
     await store.increment_user_cost(_USER, 1, project_id=default_project_id(_USER))
     async with store._pool.acquire() as conn:
-        # An older release named the account's organization after the account.
+        # The first projects release named the account's organization after the account.
         await conn.execute(
-            "UPDATE organizations SET name = 'Project Tester' WHERE id = $1",
-            legacy_org_id(_USER),
+            "INSERT INTO organizations (id, name, kind) VALUES ($1, 'Project Tester', 'personal')",
+            _PLACEHOLDER,
+        )
+        await conn.execute(
+            "INSERT INTO projects (id, user_id, org_id, name) "
+            "VALUES ('proj_eval_test', $1, $2, 'Written by release 0')",
+            _USER,
+            _PLACEHOLDER,
         )
     await store.delete_user(_USER)
     claim = await store.begin_hard_delete_user(_USER)
@@ -216,9 +218,7 @@ async def test_hard_delete_erases_personal_projects_and_their_counters(store):
     await store.hard_delete_user(_USER, claim_token=claim)
 
     async with store._pool.acquire() as conn:
-        assert not await conn.fetchval(
-            "SELECT 1 FROM organizations WHERE id = $1", legacy_org_id(_USER)
-        )
+        assert not await conn.fetchval("SELECT 1 FROM organizations WHERE id = $1", _PLACEHOLDER)
         assert not await conn.fetchval("SELECT 1 FROM projects WHERE user_id = $1", _USER)
         assert not await conn.fetchval(
             "SELECT 1 FROM spend_counters WHERE scope_id = $1", default_project_id(_USER)
@@ -400,7 +400,89 @@ async def test_an_active_project_name_is_unique_per_account(store):
     await store.create_project(project_id="proj_eval_test", user_id=_USER, name="Eval")
     with pytest.raises(asyncpg.UniqueViolationError) as caught:
         await store.create_project(project_id="proj_archive_test", user_id=_USER, name="eval")
+    assert caught.value.constraint_name == "idx_projects_user_name"
     assert _is_duplicate_name(caught.value)
+    await store.create_project(project_id="proj_archive_test", user_id=_USER, name="Other")
+    with pytest.raises(asyncpg.UniqueViolationError) as caught:
+        await store.update_project(_USER, "proj_archive_test", {"name": "EVAL"})
+    assert _is_duplicate_name(caught.value)
+
+
+async def test_a_name_is_refused_against_a_project_an_older_release_wrote(store):
+    """That project carries its personal organization; the new one does not."""
+    import asyncpg
+
+    from serving.servers.routers.projects import _is_duplicate_name
+
+    async with store._pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')",
+            _PLACEHOLDER,
+            _USER,
+        )
+        await conn.execute(
+            "INSERT INTO projects (id, user_id, org_id, name) VALUES ('proj_eval_test', $1, $2, 'Eval')",
+            _USER,
+            _PLACEHOLDER,
+        )
+    with pytest.raises(asyncpg.UniqueViolationError) as caught:
+        await store.create_project(project_id="proj_archive_test", user_id=_USER, name="EVAL")
+    assert caught.value.constraint_name == "idx_projects_user_name"
+    assert _is_duplicate_name(caught.value)
+
+
+@pytest_asyncio.fixture
+async def console(store):
+    """The console's projects API on the real store; ``signed_in`` says whose session it is."""
+    app = FastAPI()
+    app.include_router(projects_api.router)
+    signed_in = {"user_id": _USER}
+    app.dependency_overrides[get_current_user] = lambda: dict(signed_in)
+    app.dependency_overrides[get_operational_store] = lambda: store
+    app.dependency_overrides[get_db_logger] = lambda: MagicMock()
+    app.dependency_overrides[get_router] = lambda: None
+    app.dependency_overrides[get_embedding_adapters] = lambda: {}
+    app.dependency_overrides[get_model_visibility_resolver] = lambda: None
+    with patch.object(projects_api, "log_admin_action", new_callable=AsyncMock):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            yield http, signed_in
+
+
+@pytest.mark.parametrize("existing_has_org_id", [False, True], ids=["release-1", "release-0"])
+async def test_the_console_refuses_a_name_in_use_on_create_and_rename(
+    store, console, existing_has_org_id
+):
+    http, signed_in = console
+    async with store._pool.acquire() as conn:
+        if existing_has_org_id:
+            await conn.execute(
+                "INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')",
+                _PLACEHOLDER,
+                _USER,
+            )
+        await conn.execute(
+            "INSERT INTO projects (id, user_id, org_id, name) VALUES ('proj_eval_test', $1, $2, 'Eval')",
+            _USER,
+            _PLACEHOLDER if existing_has_org_id else None,
+        )
+        await conn.execute(
+            "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'h')",
+            _FOREIGN_USER,
+            f"{_FOREIGN_USER}@x.test",
+        )
+
+    created = await http.post("/user/projects", json={"name": "eVAL"})
+    other = await http.post("/user/projects", json={"name": "Other"})
+    renamed = await http.patch(f"/user/projects/{other.json()['id']}", json={"name": " EVAL "})
+    signed_in["user_id"] = _FOREIGN_USER
+    elsewhere = await http.post("/user/projects", json={"name": "Eval"})
+
+    assert created.status_code == 409
+    assert other.status_code == 201
+    assert renamed.status_code == 409
+    assert renamed.json()["detail"] == "A project with that name already exists."
+    # Another account may use the name.
+    assert elsewhere.status_code == 201
 
 
 async def test_revoking_keys_never_brings_back_a_quota_an_admin_replaced(store):
@@ -433,25 +515,6 @@ async def test_a_role_quota_reaches_an_account_without_keys(store):
 
     daily, _ = await store.get_account_budgets(_USER)
     assert daily == 4.0
-
-
-async def test_every_key_keeps_the_organization_id_a_rolled_back_release_needs(store):
-    """The previous release's backfill moves a key with no organization id to Default."""
-    await store.create_project(project_id="proj_auth_test", user_id=_USER, name="Named")
-    await store.create_key(
-        key_hash="h-legacy-org", key_prefix="hyi-lgo", user_id=_USER, project_id="proj_auth_test"
-    )
-    async with store._pool.acquire() as conn:
-        key = await conn.fetchrow(
-            "SELECT org_id, project_id FROM api_keys WHERE key_hash = 'h-legacy-org'"
-        )
-        member = await conn.fetchval(
-            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
-            legacy_org_id(_USER),
-            _USER,
-        )
-    assert dict(key) == {"org_id": legacy_org_id(_USER), "project_id": "proj_auth_test"}
-    assert member == "owner"
 
 
 async def test_a_budget_set_before_the_first_key_applies_to_it(store):
@@ -511,17 +574,3 @@ async def test_requests_are_checked_against_the_record_not_a_keys_copy(store):
             "SELECT quota_daily_cost_usd FROM api_keys WHERE key_hash = 'h-copy'"
         )
     assert float(copy) == 2
-
-
-async def test_a_quota_edit_reaches_the_organization(store):
-    """The organization is where a rolled-back release enforces the account quota from."""
-    await store.create_key(key_hash="h-org-a", key_prefix="hyi-oga", user_id=_USER)
-
-    await store.update_key(_USER, quota_daily_cost_usd=1, quota_monthly_cost_usd=2)
-
-    async with store._pool.acquire() as conn:
-        org = await conn.fetchrow(
-            "SELECT budget_daily_usd, budget_monthly_usd FROM organizations WHERE id = $1",
-            legacy_org_id(_USER),
-        )
-    assert (float(org["budget_daily_usd"]), float(org["budget_monthly_usd"])) == (1, 2)

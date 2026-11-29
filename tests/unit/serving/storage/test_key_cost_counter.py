@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.storage import postgres_operational
-from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown
+from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown, OperationalStore
 from serving.storage.postgres_operational import COST_INCREMENTS_SQL, PostgresOperationalStore
 
 pytestmark = pytest.mark.asyncio
@@ -159,3 +159,21 @@ async def test_an_untold_outcome_is_reported_as_unknown(monkeypatch):
 
 async def test_the_store_declares_atomic_batches():
     assert PostgresOperationalStore(MagicMock()).atomic_cost_increments is True
+
+
+async def test_a_store_without_atomic_batches_writes_a_native_increment_with_its_project():
+    """The default batch: one call per increment, native ones in the ledger currency."""
+    store = MagicMock(increment_user_cost_amount=AsyncMock(), increment_user_cost=AsyncMock())
+    native = CostIncrement(
+        "u1", "2026-11-28", 7, Decimal("0.5"), 2, "proj_a", cost_amount=Decimal("3.359")
+    )
+    usd = CostIncrement("u1", "2026-11-28", None, Decimal("0.25"), 1, None)
+
+    await OperationalStore.increment_user_costs(store, [native, usd])
+
+    store.increment_user_cost_amount.assert_awaited_once_with(
+        "u1", Decimal("3.359"), day="2026-11-28", api_key_id=7, requests=2, project_id="proj_a"
+    )
+    store.increment_user_cost.assert_awaited_once_with(
+        "u1", 0.25, day="2026-11-28", api_key_id=None, requests=1, project_id=None
+    )
