@@ -49,12 +49,12 @@ from serving.config.batch_routes import (
     route_batch_allowed,
 )
 from serving.model_access import model_access_denial, route_canonical_model_id
-from serving.request_limits import (
+from serving.protocols.request_limits import (
     chat_limit_problem,
     messages_limit_problem,
     responses_limit_problem,
 )
-from serving.responses_translator import (
+from serving.protocols.responses_translator import (
     merge_leading_system_messages,
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -711,7 +711,7 @@ def _responses_input_problem(value: Any) -> str | None:
             return f"input.{index}.content: must be a string or an array"
         if kind == "function_call_output" and not isinstance(item.get("output"), str):
             # An object would be sent as its JSON text and a file part dropped
-            # (serving.responses_translator); only text is carried as written.
+            # (serving.protocols.responses_translator); only text is carried as written.
             return f"input.{index}.output: only text tool outputs are supported in batches"
     return None
 

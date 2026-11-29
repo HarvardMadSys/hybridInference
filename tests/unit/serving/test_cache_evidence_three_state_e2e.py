@@ -5,7 +5,7 @@ each of the three cache-evidence states survives it intact, using the real
 production functions at every hop -- not re-implementations of them:
 
     the chat usage an adapter reports   (``UsageInfo.to_dict``)
-      -> the Responses translator        (serving/responses_translator.py)
+      -> the Responses translator        (serving/protocols/responses_translator.py)
       -> the usage payload the client (and the FI Gateway) receives
       -> the batch worker reading it back (``extract_cache_tokens`` in
          serving/batch/dispatch.py, the item's cache count)
@@ -29,7 +29,7 @@ import pytest
 
 from routing.routers import RoutingObservation
 from serving.adapters.base import UsageInfo
-from serving.responses_translator import chat_response_to_responses
+from serving.protocols.responses_translator import chat_response_to_responses
 from serving.utils.token_utils import extract_cache_tokens, normalize_usage
 
 # The three states, in the shape an adapter reports them: no cache fields at

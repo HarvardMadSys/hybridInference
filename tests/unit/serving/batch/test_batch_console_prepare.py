@@ -152,8 +152,8 @@ def test_an_integer_past_pythons_conversion_limit_is_a_line_problem():
 
 
 async def test_preflight_rejects_online_message_limits_before_schema_validation(monkeypatch):
-    from serving import request_limits
     from serving.batch.config import batch_config
+    from serving.protocols import request_limits
 
     monkeypatch.setattr(request_limits, "MAX_MESSAGES", 1)
     monkeypatch.setattr(cp, "resolve_model", AsyncMock(return_value="m"))

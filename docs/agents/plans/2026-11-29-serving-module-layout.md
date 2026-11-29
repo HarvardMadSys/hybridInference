@@ -1,7 +1,9 @@
 # Group serving's top-level modules into packages
 
-Status: proposed. Nothing has moved yet; phase 1 (section 3) is the first
-change, and phases 2 to 5 wait for the work section 3 names.
+Status: in progress. Phase 1 is implemented: `openai_chat_serializer`,
+`request_limits`, `responses_translator` and `structured_output` are in
+`serving/protocols/`, with an alias at each old path. Phases 2 to 5 wait for
+the work section 3 names.
 
 Purpose: put the modules at the top of `apps/backend/serving/` into packages
 that say what they are, without breaking an import path that code outside this
@@ -153,7 +155,7 @@ becomes `models/effort_capabilities.py`.
 
 | Phase | Moves | Waits for | Also changes |
 |---|---|---|---|
-| 1 | `protocols/`: `openai_chat_serializer`, `request_limits`, `responses_translator`, `structured_output` | Nothing (below) | `ops/ci/pytest-file-durations.json` |
+| 1 | `protocols/`: `openai_chat_serializer`, `request_limits`, `responses_translator`, `structured_output` | Nothing (below) | `ops/ci/pytest-file-durations.json`, and comments that name the old paths |
 | 2 | `protocols/`: `stream`, `schemas`; `auth/`: `setup_state` | Phase 1 in a published release, so a deployment and the overlay's guards have run with an alias | provider-adapters.md, and the zh_CN entry of its `schemas.py` sentence; `serving.setup_state` in three test modules (section 5) |
 | 3 | `spend/`: all five | The shared spend plan: its section 7 lands, or its owner agrees and the plan's paths change in the same pull request; #1625 merged or closed | architecture.md, accounting.md and their zh_CN catalogs; four `serving.spend_ledger.*` patch targets |
 | 4 | `accounts/`, `api_schemas/` | The organizations work: release 2 (`0032_drop_legacy_orgs`) merged and the three records deleted as shipped; #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
@@ -194,8 +196,10 @@ sys.modules[__name__] = structured_output
 The import system returns whatever `sys.modules` holds for the name once the
 module has run, and sets it as the parent's attribute, so both paths reach one
 module object. An alias always names the final path: a module that moves again
-updates its earlier aliases instead of chaining them. Checked on Python 3.11, 3.12 and 3.13, with either path imported
-first: `import serving.old`, `import serving.old as m`, `from serving import old`,
+updates its earlier aliases instead of chaining them.
+
+Checked on Python 3.11, 3.12 and 3.13, with either path imported first:
+`import serving.old`, `import serving.old as m`, `from serving import old`,
 `importlib.import_module`, private names, `mock.patch("serving.old.X")`,
 `monkeypatch.setattr` with the string or the module, `importlib.reload`,
 `typing.get_type_hints`, and pickles. A pickle records the new path; one that
@@ -243,10 +247,10 @@ names in `caplog` and `getLogger`, `sys.modules` keys, and comments.
   and `monkeypatch.setattr` fail when they resolve the target: loudly. So does
   a name a scan derives from a file's path, such as the callers the
   registration-gate test lists by dotted name.
-- Two old names fail silently instead: a fake put in `sys.modules` under an old
-  key is never imported by code that names the new path, and a logger name
-  stops matching. The guard therefore searches for the old names as text, not
-  only as imports.
+- Two kinds of old name fail silently instead: a fake put in `sys.modules`
+  under an old key is never imported by code that names the new path, and a
+  logger name stops matching. The guard therefore searches for the old names as
+  text, not only as imports.
 
 Phase 1 has no string target. Five patches take the module object: four of
 `request_limits` (`test_batches_router.py`, `test_batch_console_prepare.py`) and
@@ -260,8 +264,8 @@ registration-gate scan, and in a sample log line of the example's smoke test.
 `tests/unit/serving/test_moved_modules.py` holds the table of old and new paths
 and checks that:
 
-- every old path imports and is the new module itself, so deleting an alias
-  while its row is there fails;
+- every old path imports, is the new module itself and passes a patch through
+  to it, so deleting an alias while its row is there fails;
 - an alias holds nothing but the alias, so no code grows back at the old path;
 - nothing tracked names an old path, as an import or as text, except the
   aliases, this plan and the guard, so the aliases serve only code outside the
@@ -284,5 +288,6 @@ release notes name the paths:
    tags with no compatibility promise, several a day, so the window is set
    here: a deployment's own extensions upgrade on their own schedule.
 
-Removing an alias deletes its file and its row in the guard together. When the
-last alias of the last phase goes, this plan is deleted (AGENTS.md section 8).
+Removing an alias deletes its file and its row in the guard together, and
+updates this plan's status. When the last alias of the last phase goes, this
+plan is deleted (AGENTS.md section 8).

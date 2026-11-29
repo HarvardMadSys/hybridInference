@@ -6,7 +6,7 @@ translates a Responses request into a Chat Completions request and **delegates
 to the chat execution** (:func:`~serving.servers.routers.completions.execute_chat`,
 called once, under the same execution context and admission), then translates
 the result back into a Responses object. Field translation lives in
-``serving.responses_translator``; this router owns:
+``serving.protocols.responses_translator``; this router owns:
 
   - auth, concurrency (shared dependencies)
   - request/response envelope translation + dispatch
@@ -28,8 +28,8 @@ from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 
 from serving.observability import detached_tasks
-from serving.request_limits import responses_limit_problem
-from serving.responses_translator import (
+from serving.protocols.request_limits import responses_limit_problem
+from serving.protocols.responses_translator import (
     ResponsesStreamTranslator,
     assistant_message_from_chat,
     chat_response_to_responses,
@@ -313,7 +313,7 @@ async def execute_responses(
         raise HTTPException(400, "Missing required parameter: 'model'")
     if "input" not in body and "previous_response_id" not in body:
         raise HTTPException(400, "Missing required parameter: 'input'")
-    # Element counts before translation walks the input (serving/request_limits.py).
+    # Element counts before translation walks the input (serving/protocols/request_limits.py).
     limit_problem = responses_limit_problem(body)
     if limit_problem is not None:
         raise HTTPException(400, limit_problem)

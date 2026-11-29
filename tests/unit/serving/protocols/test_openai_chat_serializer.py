@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from serving.openai_chat_serializer import (
+from serving.protocols.openai_chat_serializer import (
     SerializerMode,
     resolve_mode,
     sanitize_chunk,

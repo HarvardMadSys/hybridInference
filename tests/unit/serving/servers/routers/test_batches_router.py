@@ -2147,7 +2147,7 @@ async def test_invalid_responses_parameters_refuse_entire_batch(client, store, e
 
 @pytest.mark.parametrize("target", ["chat", "messages", "responses"])
 async def test_admission_checks_online_element_limits(client, store, monkeypatch, target):
-    from serving import request_limits
+    from serving.protocols import request_limits
 
     monkeypatch.setattr(request_limits, "MAX_MESSAGES", 1)
     if target == "responses":
@@ -2170,7 +2170,7 @@ async def test_admission_checks_online_element_limits(client, store, monkeypatch
 
 @pytest.mark.parametrize("case", ["instructions", "stop"])
 async def test_responses_admission_checks_translated_chat_limits(client, store, monkeypatch, case):
-    from serving import request_limits
+    from serving.protocols import request_limits
 
     body = {"model": MODEL, "input": "hello"}
     if case == "instructions":

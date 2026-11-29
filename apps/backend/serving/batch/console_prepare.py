@@ -55,7 +55,7 @@ from serving.batch.admission import MAX_JSON_DEPTH, has_invalid_unicode, nests_t
 from serving.batch.delivery import READ_LEASE_SECONDS, LeaseKeeper
 from serving.batch.targets import TARGET_URLS, ItemRejected, resolve_model
 from serving.batch.validation import LineTooLong, iter_lines
-from serving.request_limits import chat_limit_problem
+from serving.protocols.request_limits import chat_limit_problem
 from serving.schemas import ChatCompletionRequest, EmbeddingRequest
 from serving.storage.batch_file_store import CHUNK_BYTES
 from serving.storage.batch_store import TARGET_CHAT, TARGET_EMBEDDINGS

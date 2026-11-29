@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from serving import structured_output
-from serving.structured_output import (
+from serving.protocols import structured_output
+from serving.protocols.structured_output import (
     MAX_CHECKED_SCHEMA_CHARS,
     MAX_STRUCTURED_RETRIES,
     RequestedFormat,
