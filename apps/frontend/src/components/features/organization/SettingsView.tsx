@@ -27,6 +27,16 @@ import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { readLimit } from './limits';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
+import {
+  AddAdministrator,
+  AttachConnection,
+  DetachConnection,
+  OrganizationLimit,
+  OrganizationStatusActions,
+  RemoveAdministrator,
+} from '@/components/features/admin/organizations/PlatformSettings';
+import { organizationStatusTone } from '@/components/features/admin/organizations/organizationStatus';
+import { useOrganizationScope } from '@/lib/hooks/organizationScope';
 import { LimitBar, RetryButton, useFailedRead } from './parts';
 import { errorText, memberName, relativeTime, type StatusTone } from './text';
 
@@ -191,12 +201,18 @@ function DefaultLimit({ organization }: { organization: Organization }) {
  * The organization as it is set up: its record, its SSO connections and its
  * administrators, which the platform administrator decides, and its limits,
  * of which an organization administrator sets the default for a member.
+ *
+ * The platform administrator reads the same page with the controls that only
+ * it has (`PlatformSettings`): the status, the connections, the
+ * administrators and the limit of the organization. Those are in English, as
+ * the rest of the Admin console.
  */
 export function SettingsView() {
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
   const { state } = useAuth();
+  const platform = useOrganizationScope().reader === 'platform';
   const query = useOrganization();
   const { data, isLoading, refetch } = query;
   const read = useFailedRead(query);
@@ -217,12 +233,23 @@ export function SettingsView() {
 
   return (
     <div className="space-y-8">
-      <AdminSection title={t('organization.settings.organization', 'Organization')}>
+      <AdminSection
+        title={t('organization.settings.organization', 'Organization')}
+        actions={platform ? <OrganizationStatusActions organization={data} /> : undefined}
+      >
         <dl className={`${PANEL} ${FACTS} p-4`}>
           <dt className={TERM}>{t('organization.settings.name', 'Name')}</dt>
           <dd className={VALUE}>{data.name}</dd>
           <dt className={TERM}>{t('organization.settings.id', 'ID')}</dt>
           <dd className={`${VALUE} break-all font-mono text-[12px]`}>{data.id}</dd>
+          {platform ? (
+            <>
+              <dt className={TERM}>Status</dt>
+              <dd className={VALUE}>
+                <StatusPill tone={organizationStatusTone(data.status)} />
+              </dd>
+            </>
+          ) : null}
           <dt className={TERM}>{t('organization.settings.created', 'Created')}</dt>
           <dd className={VALUE}>
             {fmt.date(data.created_at, { year: 'numeric', month: 'short', day: 'numeric' })}
@@ -234,10 +261,14 @@ export function SettingsView() {
 
       <AdminSection
         title={t('organization.settings.sso', 'Single sign-on')}
-        description={t(
-          'organization.settings.sso_description',
-          'An account becomes a member when it has an email in these domains and signs in through the connection. The platform administrator sets the connections up.',
-        )}
+        description={
+          platform
+            ? 'The SSO_PROVIDERS entries that belong to this organization. An account becomes a member when it has an email in their domains and signs in through one.'
+            : t(
+                'organization.settings.sso_description',
+                'An account becomes a member when it has an email in these domains and signs in through the connection. The platform administrator sets the connections up.',
+              )
+        }
       >
         {data.connections.length === 0 ? (
           <AdminEmptyState
@@ -255,6 +286,11 @@ export function SettingsView() {
                     {connection.display_name || connection.provider_id}
                   </h3>
                   <StatusPill tone={connectionState(connection, t)} />
+                  {platform ? (
+                    <div className="ml-auto">
+                      <DetachConnection organization={data} connection={connection} />
+                    </div>
+                  ) : null}
                 </div>
                 {connection.available ? (
                   <dl className={FACTS}>
@@ -272,10 +308,12 @@ export function SettingsView() {
                 ) : (
                   <p className="text-[12px] text-gray-500">
                     {fill(
-                      t(
-                        'organization.settings.sso_gone',
-                        'The deployment has no provider {id} any more, so nobody signs in through this connection. Ask the platform administrator to attach its new id.',
-                      ),
+                      platform
+                        ? 'The deployment has no provider {id} any more, so nobody signs in through this connection. Detach it, and attach the new entry.'
+                        : t(
+                            'organization.settings.sso_gone',
+                            'The deployment has no provider {id} any more, so nobody signs in through this connection. Ask the platform administrator to attach its new id.',
+                          ),
                       { id: connection.provider_id },
                     )}
                   </p>
@@ -284,73 +322,100 @@ export function SettingsView() {
             ))}
           </div>
         )}
+        {platform ? (
+          <div className="mt-3">
+            <AttachConnection organization={data} />
+          </div>
+        ) : null}
       </AdminSection>
 
       <AdminSection
         title={t('organization.settings.administrators', 'Organization administrators')}
-        description={t(
-          'organization.settings.administrators_description',
-          'The platform administrator gives this role and takes it back.',
-        )}
+        description={
+          platform
+            ? 'An organization administrator reads the usage of each member and changes the members in the organization console.'
+            : t(
+                'organization.settings.administrators_description',
+                'The platform administrator gives this role and takes it back.',
+              )
+        }
       >
-        <div className={`${PANEL} overflow-x-auto`}>
-          <table className="min-w-full">
-            <tbody>
-              {data.administrators.map((administrator) => {
-                const name = memberName(administrator);
-                return (
-                  <tr
-                    key={administrator.user_id}
-                    className="border-b border-gray-100 last:border-b-0"
-                  >
-                    <td className={`${TABLE_CELL} whitespace-nowrap font-medium text-gray-900`}>
-                      {name}
-                      {administrator.user_id === state.user?.id ? (
-                        <span className="ml-1.5 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-gray-600">
-                          {t('organization.members.you_badge', 'You')}
-                        </span>
+        {platform && data.administrators.length === 0 ? (
+          <AdminEmptyState title="No administrator yet. Give the role to a member below." />
+        ) : (
+          <div className={`${PANEL} overflow-x-auto`}>
+            <table className="min-w-full">
+              <tbody>
+                {data.administrators.map((administrator) => {
+                  const name = memberName(administrator);
+                  return (
+                    <tr
+                      key={administrator.user_id}
+                      className="border-b border-gray-100 last:border-b-0"
+                    >
+                      <td className={`${TABLE_CELL} whitespace-nowrap font-medium text-gray-900`}>
+                        {name}
+                        {administrator.user_id === state.user?.id ? (
+                          <span className="ml-1.5 rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-gray-600">
+                            {t('organization.members.you_badge', 'You')}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className={`${TABLE_CELL} text-gray-500`}>
+                        {administrator.email && administrator.email !== name
+                          ? administrator.email
+                          : ''}
+                      </td>
+                      <td className={`${TABLE_CELL} whitespace-nowrap text-right text-gray-500`}>
+                        {fill(t('organization.settings.last_sign_in', 'Last sign-in {when}'), {
+                          when: relativeTime(administrator.last_login_at, t, fmt),
+                        })}
+                      </td>
+                      {platform ? (
+                        <td className={`${TABLE_CELL} w-px whitespace-nowrap text-right`}>
+                          <RemoveAdministrator organization={data} administrator={administrator} />
+                        </td>
                       ) : null}
-                    </td>
-                    <td className={`${TABLE_CELL} text-gray-500`}>
-                      {administrator.email && administrator.email !== name
-                        ? administrator.email
-                        : ''}
-                    </td>
-                    <td className={`${TABLE_CELL} whitespace-nowrap text-right text-gray-500`}>
-                      {fill(t('organization.settings.last_sign_in', 'Last sign-in {when}'), {
-                        when: relativeTime(administrator.last_login_at, t, fmt),
-                      })}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {platform ? (
+          <div className="mt-3">
+            <AddAdministrator organization={data} />
+          </div>
+        ) : null}
       </AdminSection>
 
       <AdminSection title={t('organization.settings.limits', 'Limits')}>
         <div className={`${PANEL} space-y-5 p-4`}>
-          <div className="max-w-md">
-            <p className={FORM_LABEL}>
-              {t('organization.settings.limit', 'Monthly limit of the organization')}
-            </p>
-            <p className="text-[18px] font-semibold tracking-tight text-gray-900 tabular-nums">
-              {limit === null
-                ? t('organization.limit.none', 'No limit')
-                : money.value(data, 'monthly_limit', { maximumFractionDigits: 2 })}
-            </p>
-            <p className="mb-1.5 mt-0.5 text-[12px] text-gray-500">
-              {fill(
-                t(
-                  'organization.settings.spent',
-                  '{amount} spent this month (UTC). Set by the platform administrator.',
-                ),
-                { amount: money.value(data, 'spent_month', { maximumFractionDigits: 2 }) },
-              )}
-            </p>
-            <LimitBar spent={moneyAmount(data, 'spent_month')} limit={limit} />
-          </div>
+          {platform ? (
+            <OrganizationLimit organization={data} />
+          ) : (
+            <div className="max-w-md">
+              <p className={FORM_LABEL}>
+                {t('organization.settings.limit', 'Monthly limit of the organization')}
+              </p>
+              <p className="text-[18px] font-semibold tracking-tight text-gray-900 tabular-nums">
+                {limit === null
+                  ? t('organization.limit.none', 'No limit')
+                  : money.value(data, 'monthly_limit', { maximumFractionDigits: 2 })}
+              </p>
+              <p className="mb-1.5 mt-0.5 text-[12px] text-gray-500">
+                {fill(
+                  t(
+                    'organization.settings.spent',
+                    '{amount} spent this month (UTC). Set by the platform administrator.',
+                  ),
+                  { amount: money.value(data, 'spent_month', { maximumFractionDigits: 2 }) },
+                )}
+              </p>
+              <LimitBar spent={moneyAmount(data, 'spent_month')} limit={limit} />
+            </div>
+          )}
           <DefaultLimit organization={data} />
         </div>
       </AdminSection>
