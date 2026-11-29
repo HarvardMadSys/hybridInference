@@ -2,14 +2,20 @@ import { fetchWithAuth } from './client';
 import { readJson } from './detail';
 import { config } from '@/config/env';
 import type { Currency } from '@/lib/utils/money';
+import { OWN_ORGANIZATION_ROOT } from './organizationRoots';
+
+export { OWN_ORGANIZATION_ROOT, organizationRootFor } from './organizationRoots';
 
 /**
  * The organization console: what an organization administrator sees of the
  * organization's members and can change.
  *
- * No call names the organization. The gateway takes it from the membership of
- * the account that asks, and answers 403 to an account that is not an
- * administrator of an organization.
+ * By default no call names the organization. The gateway takes it from the
+ * membership of the account that asks, and answers 403 to an account that is
+ * not an administrator of an organization. Each call also takes the root of
+ * another organization's routes: the platform administrator reads and changes
+ * any organization below `/admin/organizations/{id}`, through the same
+ * handlers (`organizationRootFor`).
  *
  * Money follows the accounting contract: the `*_usd` fields, and on a ledger
  * that is not in USD the native amounts under the same names without the
@@ -21,16 +27,19 @@ import type { Currency } from '@/lib/utils/money';
  */
 
 const API_BASE = config.apiBase;
-const ROOT = '/user/organization';
 
 export type OrganizationPeriod = '1d' | '7d' | '30d';
 export type OrganizationRole = 'member' | 'admin';
+/** While an organization is `suspended`, the gateway refuses its members. */
+export type OrganizationStatus = 'active' | 'suspended';
 
 /** The organization of an account, on the account's own profile (`GET /user/me`). */
 export interface OrganizationRef {
   id: string;
   name: string;
   role: OrganizationRole;
+  /** In the account lists of the platform administrator; absent from an older gateway. */
+  status?: OrganizationStatus;
 }
 
 interface Money {
@@ -60,6 +69,8 @@ export interface OrganizationAdministrator {
 export interface Organization extends Money {
   id: string;
   name: string;
+  /** Absent from a gateway that does not send it yet: read it as `active`. */
+  status?: OrganizationStatus;
   created_at: string;
   member_count: number;
   /** `null` is no limit. */
@@ -424,11 +435,16 @@ function query(params: Record<string, string | number | undefined>): string {
   return text ? `?${text}` : '';
 }
 
-async function read<T>(path: string): Promise<T> {
-  return readJson<T>(await fetchWithAuth(API_BASE, `${ROOT}${path}`));
+async function read<T>(root: string, path: string): Promise<T> {
+  return readJson<T>(await fetchWithAuth(API_BASE, `${root}${path}`));
 }
 
-async function write<T>(method: 'POST' | 'PUT', path: string, body?: unknown): Promise<T> {
+async function write<T>(
+  root: string,
+  method: 'POST' | 'PUT',
+  path: string,
+  body?: unknown,
+): Promise<T> {
   const init: RequestInit =
     body === undefined
       ? { method }
@@ -437,7 +453,7 @@ async function write<T>(method: 'POST' | 'PUT', path: string, body?: unknown): P
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         };
-  return readJson<T>(await fetchWithAuth(API_BASE, `${ROOT}${path}`, init));
+  return readJson<T>(await fetchWithAuth(API_BASE, `${root}${path}`, init));
 }
 
 function limitBody(limit: MonthlyLimit): Record<string, unknown> {
@@ -450,8 +466,8 @@ function member(userId: string): string {
   return `/members/${encodeURIComponent(userId)}`;
 }
 
-export function getOrganization(): Promise<Organization> {
-  return read<Organization>('');
+export function getOrganization(root = OWN_ORGANIZATION_ROOT): Promise<Organization> {
+  return read<Organization>(root, '');
 }
 
 /**
@@ -462,12 +478,17 @@ export function getOrganization(): Promise<Organization> {
 export function getOrganizationOverview(
   period: OrganizationPeriod,
   granularity?: 'hour' | 'day',
+  root = OWN_ORGANIZATION_ROOT,
 ): Promise<OrganizationOverview> {
-  return read<OrganizationOverview>(`/overview${query({ period, granularity })}`);
+  return read<OrganizationOverview>(root, `/overview${query({ period, granularity })}`);
 }
 
-export function listOrganizationMembers(params: MemberQuery): Promise<MemberList> {
+export function listOrganizationMembers(
+  params: MemberQuery,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<MemberList> {
   return read<MemberList>(
+    root,
     `/members${query({
       search: params.search,
       status: params.status,
@@ -489,19 +510,26 @@ export function listOrganizationMembers(params: MemberQuery): Promise<MemberList
 }
 
 /** The two cards above the member list. */
-export function getOrganizationMembersSummary(): Promise<MembersSummary> {
-  return read<MembersSummary>('/members/summary');
+export function getOrganizationMembersSummary(
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<MembersSummary> {
+  return read<MembersSummary>(root, '/members/summary');
 }
 
 export function getOrganizationMember(
   userId: string,
   period: OrganizationPeriod,
+  root = OWN_ORGANIZATION_ROOT,
 ): Promise<MemberDetail> {
-  return read<MemberDetail>(`${member(userId)}${query({ period })}`);
+  return read<MemberDetail>(root, `${member(userId)}${query({ period })}`);
 }
 
-export function listOrganizationRequests(params: RequestQuery): Promise<RequestPage> {
+export function listOrganizationRequests(
+  params: RequestQuery,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<RequestPage> {
   return read<RequestPage>(
+    root,
     `/usage/requests${query({
       period: params.period,
       search: params.search,
@@ -515,19 +543,24 @@ export function listOrganizationRequests(params: RequestQuery): Promise<RequestP
 
 export async function listOrganizationModelUsage(
   period: OrganizationPeriod,
+  root = OWN_ORGANIZATION_ROOT,
 ): Promise<ModelUsage[]> {
-  const answer = await read<{ models: ModelUsage[] }>(`/usage/models${query({ period })}`);
+  const answer = await read<{ models: ModelUsage[] }>(root, `/usage/models${query({ period })}`);
   return answer.models;
 }
 
 /** The members with their usage in the period, the largest spend first. */
-export function listOrganizationMemberUsage(params: {
-  period: OrganizationPeriod;
-  search?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<MemberList> {
+export function listOrganizationMemberUsage(
+  params: {
+    period: OrganizationPeriod;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  },
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<MemberList> {
   return read<MemberList>(
+    root,
     `/usage/members${query({
       period: params.period,
       search: params.search,
@@ -537,8 +570,12 @@ export function listOrganizationMemberUsage(params: {
   );
 }
 
-export function listOrganizationAudit(params: AuditQuery): Promise<AuditPage> {
+export function listOrganizationAudit(
+  params: AuditQuery,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<AuditPage> {
   return read<AuditPage>(
+    root,
     `/audit-log${query({
       period: params.period,
       category: params.category,
@@ -551,49 +588,79 @@ export function listOrganizationAudit(params: AuditQuery): Promise<AuditPage> {
 }
 
 /** Set a member's monthly limit, or clear it so the organization's default applies. */
-export async function setMemberMonthlyLimit(userId: string, limit: MonthlyLimit): Promise<void> {
-  await write<{ message: string }>('PUT', `${member(userId)}/monthly-limit`, limitBody(limit));
+export async function setMemberMonthlyLimit(
+  userId: string,
+  limit: MonthlyLimit,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<void> {
+  await write<{ message: string }>(
+    root,
+    'PUT',
+    `${member(userId)}/monthly-limit`,
+    limitBody(limit),
+  );
 }
 
 /** Set the default monthly limit of a member, or clear it. */
-export function setDefaultMemberLimit(limit: MonthlyLimit): Promise<Organization> {
-  return write<Organization>('PUT', '/default-member-limit', limitBody(limit));
+export function setDefaultMemberLimit(
+  limit: MonthlyLimit,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<Organization> {
+  return write<Organization>(root, 'PUT', '/default-member-limit', limitBody(limit));
 }
 
 /** The requests of the members in the last hour, day, week and month. */
-export function getOrganizationRequestVolume(): Promise<RequestVolume> {
-  return read<RequestVolume>('/usage/volume');
+export function getOrganizationRequestVolume(root = OWN_ORGANIZATION_ROOT): Promise<RequestVolume> {
+  return read<RequestVolume>(root, '/usage/volume');
 }
 
 /** The models of one member: those it can use, and those that are off for it. */
-export function getMemberModels(userId: string): Promise<MemberModels> {
-  return read<MemberModels>(`${member(userId)}/models`);
+export function getMemberModels(
+  userId: string,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<MemberModels> {
+  return read<MemberModels>(root, `${member(userId)}/models`);
 }
 
 /**
  * Replace the models the organization turns off for one member; an empty list
  * turns none off. The list of the platform administrator is not touched.
  */
-export function setMemberModels(userId: string, disabledModels: string[]): Promise<MemberModels> {
-  return write<MemberModels>('PUT', `${member(userId)}/models`, {
+export function setMemberModels(
+  userId: string,
+  disabledModels: string[],
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<MemberModels> {
+  return write<MemberModels>(root, 'PUT', `${member(userId)}/models`, {
     disabled_models: disabledModels,
   });
 }
 
 /** Revoke one API key of a member. A revoked key stays revoked. */
-export async function revokeMemberKey(userId: string, keyId: number): Promise<void> {
+export async function revokeMemberKey(
+  userId: string,
+  keyId: number,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<void> {
   await write<{ message: string }>(
+    root,
     'POST',
     `${member(userId)}/keys/${encodeURIComponent(String(keyId))}/revoke`,
   );
 }
 
 /** Suspend a member's account: its sessions end and its API keys are revoked. */
-export async function removeOrganizationMember(userId: string): Promise<void> {
-  await write<{ message: string }>('POST', `${member(userId)}/remove`);
+export async function removeOrganizationMember(
+  userId: string,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<void> {
+  await write<{ message: string }>(root, 'POST', `${member(userId)}/remove`);
 }
 
 /** Make a member that the organization removed active again. */
-export async function restoreOrganizationMember(userId: string): Promise<void> {
-  await write<{ message: string }>('POST', `${member(userId)}/restore`);
+export async function restoreOrganizationMember(
+  userId: string,
+  root = OWN_ORGANIZATION_ROOT,
+): Promise<void> {
+  await write<{ message: string }>(root, 'POST', `${member(userId)}/restore`);
 }

@@ -226,10 +226,15 @@ export function auditEvent(action: string, t: Translate): string {
   }
 }
 
-/** Who did it: a member by its email, the platform administrator, or the system. */
+/**
+ * Who did it: a member by its email, the platform administrator, or the
+ * system. The gateway names the account of a platform administrator only to
+ * the platform administrator; an organization reads the role alone.
+ */
 export function auditActor(entry: AuditEntry, t: Translate): string {
   if (entry.actor === 'platform_administrator') {
-    return t('organization.audit.actor.platform', 'Platform administrator');
+    const role = t('organization.audit.actor.platform', 'Platform administrator');
+    return entry.actor_email ? `${role} (${entry.actor_email})` : role;
   }
   if (entry.actor === 'member') {
     return (

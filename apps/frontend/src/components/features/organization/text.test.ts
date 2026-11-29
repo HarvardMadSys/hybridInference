@@ -161,6 +161,18 @@ describe('audit rows', () => {
     );
   });
 
+  it('names the account of a platform administrator when the gateway sends it, to the platform', () => {
+    expect(
+      auditActor(
+        entry('organization.member.remove', null, {
+          actor: 'platform_administrator',
+          actor_email: 'root@platform.example.org',
+        }),
+        t,
+      ),
+    ).toBe('Platform administrator (root@platform.example.org)');
+  });
+
   it('reads a limit in the currency it was recorded in', () => {
     const usd = entry('organization.member_limit.set', {
       old: '20.0000',

@@ -5,18 +5,23 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useT } from '@/components/providers/useT';
 import { revealHorizontally } from '@/components/ui/revealHorizontally';
+import { OWN_ORGANIZATION, useOrganizationScope } from '@/lib/hooks/organizationScope';
 
-export const ORGANIZATION_ROOT = '/dashboard/organization';
+export const ORGANIZATION_ROOT = OWN_ORGANIZATION.pagesRoot;
 
-/** The address of one page of the organization console. */
-export function organizationHref(slug: string): string {
-  return `${ORGANIZATION_ROOT}/${slug}`;
+/**
+ * The address of one page of the organization console: below *root*, the
+ * pages of the organization that the scope shows (`useOrganizationScope`).
+ */
+export function organizationHref(slug: string, root: string = ORGANIZATION_ROOT): string {
+  return `${root}/${slug}`;
 }
 
 /** The row of tabs under the organization's name: one page each, as the admin area has. */
 export function OrganizationTabNav() {
   const pathname = usePathname() ?? '';
   const t = useT();
+  const { pagesRoot } = useOrganizationScope();
   const scrollerRef = useRef<HTMLElement>(null);
   const tabs = [
     { slug: 'overview', label: t('organization.tabs.overview', 'Overview') },
@@ -42,7 +47,7 @@ export function OrganizationTabNav() {
     >
       <div className="flex w-max items-center gap-1">
         {tabs.map((tab) => {
-          const href = organizationHref(tab.slug);
+          const href = organizationHref(tab.slug, pagesRoot);
           const isActive = pathname === href || pathname.startsWith(`${href}/`);
           return (
             // Fetched on demand, as the admin tabs are: every tab is in view.

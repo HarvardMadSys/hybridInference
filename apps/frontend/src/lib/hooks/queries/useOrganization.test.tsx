@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import * as api from '@/lib/api/organization';
+import { PlatformOrganizationScope } from '@/lib/hooks/organizationScope';
 import { APIError } from '@/lib/utils/errors';
 
 vi.mock('@/lib/api/organization', () => ({
@@ -32,6 +33,7 @@ vi.mock('@/lib/api/organization', () => ({
 
 import {
   ORGANIZATION_QUERY_KEY,
+  organizationQueryKey,
   useOrganization,
   useOrganizationMember,
   useOrganizationMemberModels,
@@ -61,14 +63,28 @@ const MODELS: api.MemberModels = {
   platform_disabled_models: [],
 };
 
-function wrapperFor(currency: 'USD' | 'CNY' = 'USD') {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+/** The root of the routes of the reader's own organization, which each call is given. */
+const OWN = '/user/organization';
+
+function wrapperFor(currency: 'USD' | 'CNY' = 'USD', client?: QueryClient) {
+  const queries = client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => (
     <SiteConfigProvider initialConfig={{ ...buildTimeSiteConfig, accounting: { currency } }}>
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      <QueryClientProvider client={queries}>{children}</QueryClientProvider>
     </SiteConfigProvider>
   );
-  return { client, wrapper };
+  return { client: queries, wrapper };
+}
+
+/** The same, inside the pages of one organization that the platform administrator opened. */
+function platformWrapperFor(id: string, client?: QueryClient) {
+  const inner = wrapperFor('USD', client);
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <inner.wrapper>
+      <PlatformOrganizationScope id={id}>{children}</PlatformOrganizationScope>
+    </inner.wrapper>
+  );
+  return { client: inner.client, wrapper };
 }
 
 beforeEach(() => {
@@ -130,7 +146,7 @@ describe('reading the organization', () => {
     const { result } = renderHook(() => useOrganizationMembers(query), { wrapper });
 
     await waitFor(() => expect(result.current.data).toEqual({ total: 0, members: [] }));
-    expect(api.listOrganizationMembers).toHaveBeenCalledWith(query);
+    expect(api.listOrganizationMembers).toHaveBeenCalledWith(query, OWN);
   });
 
   it('asks for one member by its id and the period', async () => {
@@ -138,7 +154,7 @@ describe('reading the organization', () => {
     const { result } = renderHook(() => useOrganizationMember('u-lei', '30d'), { wrapper });
 
     await waitFor(() => expect(result.current.data).toBeDefined());
-    expect(api.getOrganizationMember).toHaveBeenCalledWith('u-lei', '30d');
+    expect(api.getOrganizationMember).toHaveBeenCalledWith('u-lei', '30d', OWN);
   });
 
   it('asks for the two cards, the request volume and an hourly series', async () => {
@@ -157,8 +173,8 @@ describe('reading the organization', () => {
     await waitFor(() => expect(result.current.volume.data).toEqual(VOLUME));
     await waitFor(() => expect(result.current.daily.data).toBeDefined());
     // The series of hours and the series of days of one period are two answers.
-    expect(api.getOrganizationOverview).toHaveBeenCalledWith('7d', 'hour');
-    expect(api.getOrganizationOverview).toHaveBeenCalledWith('7d', undefined);
+    expect(api.getOrganizationOverview).toHaveBeenCalledWith('7d', 'hour', OWN);
+    expect(api.getOrganizationOverview).toHaveBeenCalledWith('7d', undefined, OWN);
     expect(api.getOrganizationOverview).toHaveBeenCalledTimes(2);
   });
 
@@ -173,7 +189,7 @@ describe('reading the organization', () => {
     rerender({ userId: 'u-lei' });
 
     await waitFor(() => expect(result.current.data).toEqual(MODELS));
-    expect(api.getMemberModels).toHaveBeenCalledWith('u-lei');
+    expect(api.getMemberModels).toHaveBeenCalledWith('u-lei', OWN);
   });
 
   it('asks for nothing while a read is turned off', async () => {
@@ -189,7 +205,7 @@ describe('reading the organization', () => {
 
     rerender({ enabled: true });
     await waitFor(() => expect(result.current.data).toEqual([]));
-    expect(api.listOrganizationModelUsage).toHaveBeenCalledWith('7d');
+    expect(api.listOrganizationModelUsage).toHaveBeenCalledWith('7d', OWN);
   });
 
   it('keeps the answers of one ledger currency apart from those of another', async () => {
@@ -201,7 +217,7 @@ describe('reading the organization', () => {
       .getQueryCache()
       .getAll()
       .map((query) => query.queryKey);
-    expect(keys).toEqual([['organization', 'record', 'USD']]);
+    expect(keys).toEqual([['organization', null, 'record', 'USD']]);
 
     const cny = wrapperFor('CNY');
     const second = renderHook(() => useOrganization(), { wrapper: cny.wrapper });
@@ -211,7 +227,7 @@ describe('reading the organization', () => {
         .getQueryCache()
         .getAll()
         .map((query) => query.queryKey),
-    ).toEqual([['organization', 'record', 'CNY']]);
+    ).toEqual([['organization', null, 'record', 'CNY']]);
   });
 });
 
@@ -238,10 +254,11 @@ describe('changing the organization', () => {
       });
     });
 
-    expect(api.setMemberMonthlyLimit).toHaveBeenCalledWith('u-lei', {
-      amount: 90,
-      currency: 'USD',
-    });
+    expect(api.setMemberMonthlyLimit).toHaveBeenCalledWith(
+      'u-lei',
+      { amount: 90, currency: 'USD' },
+      OWN,
+    );
     // A limit changes the member's row, the organization's totals and the log together.
     expect(api.getOrganization).toHaveBeenCalledTimes(2);
     expect(api.listOrganizationMembers).toHaveBeenCalledTimes(2);
@@ -269,11 +286,11 @@ describe('changing the organization', () => {
       await result.current.revoke.mutateAsync({ userId: 'u-lei', keyId: 41 });
     });
 
-    expect(api.setDefaultMemberLimit).toHaveBeenCalledWith({ amount: null, currency: 'CNY' });
-    expect(api.removeOrganizationMember).toHaveBeenCalledWith('u-mei');
-    expect(api.restoreOrganizationMember).toHaveBeenCalledWith('u-mei');
-    expect(api.setMemberModels).toHaveBeenCalledWith('u-lei', ['glm-4.6']);
-    expect(api.revokeMemberKey).toHaveBeenCalledWith('u-lei', 41);
+    expect(api.setDefaultMemberLimit).toHaveBeenCalledWith({ amount: null, currency: 'CNY' }, OWN);
+    expect(api.removeOrganizationMember).toHaveBeenCalledWith('u-mei', OWN);
+    expect(api.restoreOrganizationMember).toHaveBeenCalledWith('u-mei', OWN);
+    expect(api.setMemberModels).toHaveBeenCalledWith('u-lei', ['glm-4.6'], OWN);
+    expect(api.revokeMemberKey).toHaveBeenCalledWith('u-lei', 41, OWN);
   });
 
   it.each([
@@ -305,8 +322,9 @@ describe('changing the organization', () => {
         await (result.current.write.mutateAsync as (input: unknown) => Promise<unknown>)(variables);
       });
 
-      // The whole prefix: the member, its models, the cards and the log change together.
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: ORGANIZATION_QUERY_KEY });
+      // The whole prefix of the organization: the member, its models, the cards
+      // and the log change together.
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['organization', null] });
       expect(ORGANIZATION_QUERY_KEY).toEqual(['organization']);
       expect(api.getOrganizationMember).toHaveBeenCalledTimes(2);
       expect(api.getMemberModels).toHaveBeenCalledTimes(2);
@@ -332,6 +350,86 @@ describe('changing the organization', () => {
     });
 
     expect(api.getOrganization).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('an organization that the platform administrator opened', () => {
+  it('reads it below /admin/organizations/{id}', async () => {
+    const { wrapper } = platformWrapperFor('o-2');
+    const { result } = renderHook(
+      () => ({ record: useOrganization(), overview: useOrganizationOverview('30d') }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.overview.data).toBeDefined());
+
+    expect(api.getOrganization).toHaveBeenCalledWith('/admin/organizations/o-2');
+    expect(api.getOrganizationOverview).toHaveBeenCalledWith(
+      '30d',
+      undefined,
+      '/admin/organizations/o-2',
+    );
+  });
+
+  it('keeps the answers of two organizations apart, and apart from those of its own', async () => {
+    vi.mocked(api.getOrganization).mockImplementation(
+      async (root) => ({ id: root, name: `name of ${root}` }) as api.Organization,
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const first = renderHook(() => useOrganization(), {
+      wrapper: platformWrapperFor('o-1', client).wrapper,
+    });
+    await waitFor(() => expect(first.result.current.data).toBeDefined());
+    const second = renderHook(() => useOrganization(), {
+      wrapper: platformWrapperFor('o-2', client).wrapper,
+    });
+    await waitFor(() => expect(second.result.current.data).toBeDefined());
+    const own = renderHook(() => useOrganization(), { wrapper: wrapperFor('USD', client).wrapper });
+    await waitFor(() => expect(own.result.current.data).toBeDefined());
+
+    expect(second.result.current.data?.name).toBe('name of /admin/organizations/o-2');
+    expect(own.result.current.data?.name).toBe('name of /user/organization');
+    expect(
+      client
+        .getQueryCache()
+        .getAll()
+        .map((query) => query.queryKey),
+    ).toEqual([
+      ['organization', 'o-1', 'record', 'USD'],
+      ['organization', 'o-2', 'record', 'USD'],
+      ['organization', null, 'record', 'USD'],
+    ]);
+  });
+
+  it('sends a write below its root, and reads again only the answers of that organization', async () => {
+    const { client, wrapper } = platformWrapperFor('o-2');
+    const invalidate = vi.spyOn(client, 'invalidateQueries');
+    const { result } = renderHook(() => useRemoveOrganizationMember(), { wrapper });
+
+    await act(async () => {
+      await result.current.mutateAsync('u-mei');
+    });
+
+    expect(api.removeOrganizationMember).toHaveBeenCalledWith('u-mei', '/admin/organizations/o-2');
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: organizationQueryKey('o-2') });
+    expect(organizationQueryKey('o-2')).toEqual(['organization', 'o-2']);
+  });
+
+  it('does not tell the console of the reader that its own role went', async () => {
+    vi.mocked(api.getOrganization).mockRejectedValue(
+      new APIError('FORBIDDEN', 'Admin access required.', 403),
+    );
+    const onRefused = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderHook(() => useOrganizationRefused(onRefused), {
+      wrapper: wrapperFor('USD', client).wrapper,
+    });
+    const opened = renderHook(() => useOrganization(), {
+      wrapper: platformWrapperFor('o-2', client).wrapper,
+    });
+    await waitFor(() => expect(opened.result.current.isError).toBe(true));
+
+    expect(onRefused).not.toHaveBeenCalled();
   });
 });
 

@@ -14,6 +14,7 @@ import { fill } from '@/lib/utils/interpolate';
 import { moneyAmount } from '@/lib/utils/money';
 import { AXIS_AMOUNT, SeriesFigure, SpendByModel, seriesCurrency } from './figures';
 import { organizationHref } from './OrganizationTabNav';
+import { useOrganizationScope } from '@/lib/hooks/organizationScope';
 import {
   ChangeNote,
   LimitBar,
@@ -55,6 +56,7 @@ export function OverviewView() {
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
+  const { pagesRoot } = useOrganizationScope();
   const { period, setPeriod } = useOrganizationPeriod();
   // What the reader chose for the series; until then, what the period has by itself.
   const [chosen, setChosen] = useState<Granularity | null>(null);
@@ -226,7 +228,11 @@ export function OverviewView() {
           <h3 className="text-[13px] font-semibold text-gray-900">
             {t('organization.overview.by_model', 'Spend by model')}
           </h3>
-          <Link href={`${organizationHref('usage')}?view=models`} prefetch={false} className={LINK}>
+          <Link
+            href={`${organizationHref('usage', pagesRoot)}?view=models`}
+            prefetch={false}
+            className={LINK}
+          >
             {t('organization.overview.view_by_model', 'View by model')}
           </Link>
         </div>
@@ -270,7 +276,7 @@ export function OverviewView() {
             {t('organization.overview.top_members', 'Top members')}
           </h3>
           <Link
-            href={`${organizationHref('usage')}?view=members`}
+            href={`${organizationHref('usage', pagesRoot)}?view=members`}
             prefetch={false}
             className={LINK}
           >
