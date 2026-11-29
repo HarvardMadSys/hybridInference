@@ -46,14 +46,4 @@ describe('Markdown', () => {
 
     expect(parsed.texts).toEqual(['first', 'second', 'third', 'third, longer']);
   });
-
-  it('parses again when the text or the tone changes', () => {
-    const { rerender } = render(<Markdown text="a" />);
-
-    rerender(<Markdown text="a" />);
-    rerender(<Markdown text="ab" />);
-    rerender(<Markdown text="ab" tone="dark" />);
-
-    expect(parsed.texts).toEqual(['a', 'ab', 'ab']);
-  });
 });

@@ -201,10 +201,9 @@ export async function getMyBatchCapabilities(): Promise<BatchCapabilities> {
   return jsonOrThrow<BatchCapabilities>(resp);
 }
 
-/** Filters of the batch list: a category (or exact status), and a name or exact id. */
+/** Filters of the batch list: a category, and a name or exact id. */
 interface MyBatchFilters {
   category?: BatchCategory | '';
-  status?: BatchStatus | '';
   q?: string;
 }
 
@@ -217,7 +216,6 @@ export async function listMyBatches(
   const params = new URLSearchParams({ limit: String(limit) });
   if (after) params.set('after', after);
   if (filters.category) params.set('category', filters.category);
-  if (filters.status) params.set('status', filters.status);
   if (filters.q?.trim()) params.set('q', filters.q.trim());
   const resp = await fetchWithAuth(API_BASE, `/user/batches?${params.toString()}`);
   const page = await jsonOrThrow<ConsoleBatchPage>(resp);
