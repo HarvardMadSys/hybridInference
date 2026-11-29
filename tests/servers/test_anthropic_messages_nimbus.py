@@ -9,6 +9,7 @@ cloud, which writes the only log row, with the process's own reason.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,7 @@ from serving.adapters.upstream_limiter import (
     reset_upstream_limiter,
 )
 from serving.utils import context as req_ctx
+from serving.utils.logging import JsonFormatter, PlainFormatter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -223,11 +225,12 @@ async def test_the_process_takes_the_request_before_a_cloud_route_listed_first(
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_a_declined_request_is_served_once_more_by_the_cloud(
-    anthropic_test_client, nimbus, process, cloud, logged, stream
+    anthropic_test_client, nimbus, process, cloud, logged, stream, caplog
 ):
     process.answer_with = EngineDeclined("declined_at_cutoff", ttft_left_ms=300.0)
 
-    status, text = await _post(anthropic_test_client, stream=stream)
+    with caplog.at_level(logging.INFO, logger="serving.servers.routers.anthropic_messages"):
+        status, text = await _post(anthropic_test_client, stream=stream)
 
     assert (status, text) == (200, "cloud")
     assert (process.reached, cloud.reached) == (1, 1)
@@ -237,6 +240,18 @@ async def test_a_declined_request_is_served_once_more_by_the_cloud(
         ("cloud", "declined_at_cutoff")
     ]
     assert cloud.told == [None]
+    # The line, as each formatter writes it, says which router and surface sent it.
+    (record,) = [r for r in caplog.records if r.getMessage() == "route_offload"]
+    plain = PlainFormatter(fmt="%(message)s").format(record)
+    as_json = json.loads(JsonFormatter().format(record))
+    for key, value in {
+        "reason": "declined_at_cutoff",
+        "router": "nimbus",
+        "surface": "anthropic_messages",
+    }.items():
+        assert as_json[key] == value
+        assert f"{key}={json.dumps(value)}" in plain
+    assert as_json["request_id"] and f'request_id="{as_json["request_id"]}"' in plain
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])

@@ -1,7 +1,7 @@
 """One attempt delegated to an execution backend, and what a request keeps of them.
 
 A router that composes backends -- :class:`routing.hybrid.HybridRouter`, and the
-greedy router's local and cloud pools (:mod:`routing.greedy`) -- runs each
+nimbus router's local and cloud pools (:mod:`routing.nimbus`) -- runs each
 attempt the same way, whatever order it plans them in:
 
 - the instruction is checked before the backend runs, so a mismatched one is a

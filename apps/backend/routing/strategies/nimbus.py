@@ -11,7 +11,7 @@ parameters are what this gateway tells the process about the cloud:
 ``router_params``           Meaning
 ==========================  =====================================================
 ``cloud_ttft``              The cloud's first-token time, a line over the prompt's
-                            length: the greedy router's ``cutoff.cloud_ttft``.
+                            length: ``fixed_ms`` plus ``per_input_token_ms`` a token.
 ``cloud_max_input_tokens``  A longer prompt goes to no cloud route.
 ==========================  =====================================================
 
@@ -25,7 +25,20 @@ from pydantic import BaseModel, Field
 
 from routing.nimbus import NimbusRouter
 from routing.strategies import register_strategy
-from routing.strategies.greedy import CloudTtft  # noqa: TC001 - pydantic reads the field's type
+
+
+class CloudTtft(BaseModel):
+    """The cloud's first-token time for an uncached prompt: fixed plus per input token.
+
+    Attributes:
+        fixed_ms: Time for any prompt.
+        per_input_token_ms: Time added for each prompt token.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    fixed_ms: float = Field(ge=0, allow_inf_nan=False)
+    per_input_token_ms: float = Field(ge=0, allow_inf_nan=False)
 
 
 class NimbusParams(BaseModel):

@@ -4,6 +4,7 @@
 - 状态：草案，待评审。第 1 阶段（认出退回）、第 2 阶段（路由策略和流式 chat）和第 3 阶段（非流式 chat 和 `/v1/messages`）已实现，没有模型选用新策略、也没有路由带标记时不改变任何运行行为；第 4 阶段（联调）尚未实施。
 - 前序设计：[Greedy Router 设计](2026-11-23-greedy-router-design.zh.md)。那份设计的 3.4 节说 Nimbus 的接入是另一份设计，就是本文。
 - 顺序：fixed → greedy → Nimbus。`FixedRouter` 和 `greedy` 都保留，本文只新增一种按模型选用的路由策略。
+- 2026-11-29 更新：`greedy` 路由策略和按引擎登记的队列已从代码中删除，对外只保留 `fixed` 和 `nimbus`。本文里提到 `greedy`、引擎队列登记（`engine_queue_limit` 的登记、`UpstreamQueueWaitExpired` 触发的第二遍、`_buffers_for_an_engine_queue`）的地方是写作时的背景，现状是：两个池的构造和云端这一步在 `routing/nimbus.py` 里；`cloud_ttft` 的类型在 `routing/strategies/nimbus.py`；非流式缓冲的条件只剩“路由带 `admission` 标记”（`completions._buffers_for_admission`）；`/v1/messages` 的第二遍只在 Nimbus 退回时触发。
 - 代码参照：hybridInference `2027-osdi-nimbus` @ `3921ac7d`；Nimbus `murphy/llm-nimbus-full` @ `f95fd30`（准入模式在这个分支上，还没有合并）。
 - PR 目标分支：`2027-osdi-nimbus`。
 - 名字 2026-11-26 定了：`router: nimbus`、`EngineDeclined`、路由标记 `admission: "nimbus"`、header `X-Nimbus-Elapsed-Ms` 和 `X-Nimbus-Request-Id`、`route_offload` 的 `reason` 值 `unsupported_local`。
@@ -107,6 +108,7 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 **`X-Nimbus-Remote-TTFT-Ms`**：这个请求走云端预计多久出首 token。
 
 - 取值：`cloud_ttft.fixed_ms + cloud_ttft.per_input_token_ms × n`，`n` 是网关估算的 prompt token 数，和上下文窗口检查用的是同一个估算。
+- **同时发这条直线本身**（2026-11-29 补充）：`X-Nimbus-Remote-TTFT-Fixed-Ms` 和 `X-Nimbus-Remote-TTFT-Per-Token-Ms`，就是 `cloud_ttft` 的两个数，每 token 的那个数按完整精度写。原因：Nimbus 的首 token 期限按它自己数出来的精确 token 数算，cutoff 却按网关这个估算值算；估算偏低时（回放的合成文本偏低 4.1%，代码和工具 JSON 偏得更多），cutoff 比"期限 − provider 直线 − margin"晚，15 万 token 以上的 prompt 晚 60 到 160 毫秒，送到云端的请求就可能超时。Nimbus 收到这两个 header 后，用精确 token 数代入直线，cutoff 与网关的估算无关。两个 header 只在云端接得住时发（传 `inf` 时不发），要么都发要么都不发。旧 header 保留：不认识新 header 的 Nimbus 仍按旧值算。
 - 它只表示云端的首 token 时间，不掺别的量。
 - 云端此刻接不住这个请求时（没有可用的 key、熔断都开着、模态不支持、上下文窗口放不下、超过 `cloud_max_input_tokens`；判断和 `greedy` 的 `_cloud_takes` 是同一个查询），传 `inf`。Nimbus 对它不设 cutoff，请求就不会因为“云端更快”被退回。这和 `greedy` 的规则“只有云端接得住才设期限”是同一个意思。
 - 传了 `inf` 之后，Nimbus 仍会在三种情况下退回（对照 `llm_nimbus/router.py` 的 `_admit` 和 `policies.py` 核实过）：

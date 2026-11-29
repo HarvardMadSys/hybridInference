@@ -30,7 +30,7 @@ KEY_KINDS = {key: kind for kind, key in DOCUMENT_KEYS.items()}
 _REFERENCE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _CREDENTIAL = re.compile(r"(^|_)(api_keys?|token|password|secret|authorization|headers)(_|$)", re.I)
 # Per-token latency/price rates (e.g. ``per_token_ms``, ``per_input_token_ms``
-# in greedy/nimbus router parameters) name an LLM token unit, not a bearer token.
+# in nimbus router parameters) name an LLM token unit, not a bearer token.
 _TOKEN_UNIT_METRIC = re.compile(
     r"(^|_)per_(?:[a-z0-9]+_)*token_(ms|s|sec|seconds|usd|cny)$", re.IGNORECASE
 )
