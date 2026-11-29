@@ -22,6 +22,7 @@ from routing.nimbus import (
     cloud_ttft_ms,
     unsupported_locally,
 )
+from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, FixedRouter
@@ -428,8 +429,11 @@ async def test_a_request_kept_from_the_process_is_logged_with_what_it_asked(capl
 
 
 async def test_routes_that_stop_being_servable_are_logged_with_the_reasons(caplog):
-    router = await _nimbus(_Process(), _Cloud())
-    get_upstream_limiter().set_engine_queues("another-model", {PROCESS_URL: 1})
+    fixed = _fixed(_Process(), _Cloud())
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
+    assert isinstance(router, NimbusRouter)
+    router.attach_route_table(fixed, model_scope={MODEL})
+    fixed.register_route(MODEL, [(_Process(), 1.0)])
 
     with caplog.at_level(logging.ERROR, logger="routing.nimbus"):
         router.refresh_route_table()
@@ -543,6 +547,19 @@ async def test_tools_go_to_a_process_whose_route_takes_them_and_past_one_that_do
     assert _content(chunks) == "cloud"
     assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
     assert plain.calls == 0
+
+
+async def test_a_request_the_caller_keeps_off_the_process_goes_to_the_cloud_as_a_last_resort():
+    process, cloud = _Process(), _Cloud()
+    router = await _nimbus(process, cloud)
+
+    chunks = await _stream(
+        router, routing_options=RoutingRequestOptions(endpoint_scope=frozenset({CLOUD_ID}))
+    )
+
+    assert _content(chunks) == "cloud"
+    assert _routing(chunks)["offload"] == OFFLOAD_LAST_RESORT
+    assert process.calls == 0
 
 
 async def test_a_pinned_request_is_dispatched_by_the_shared_router_as_pinned():
