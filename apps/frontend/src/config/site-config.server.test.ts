@@ -276,6 +276,7 @@ describe('loadRuntimeSiteConfig', () => {
       agents: false,
       publicStats: false,
       openinfra: false,
+      organizations: true,
     });
     expect(recovered.agentsUrl).toBe('');
     expect(fetchMock).toHaveBeenCalledTimes(2);

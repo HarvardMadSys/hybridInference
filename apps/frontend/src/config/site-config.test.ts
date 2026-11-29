@@ -176,6 +176,32 @@ describe('resolveRuntimeSiteConfig', () => {
       }),
     ).toThrow();
   });
+  it('keeps organizations on unless the gateway sends an explicit false', () => {
+    // The gateway leaves the key out while organizations are on.
+    expect(resolveRuntimeSiteConfig(runtimeDocument).features.organizations).toBe(true);
+    for (const organizations of [true, null]) {
+      expect(
+        resolveRuntimeSiteConfig({
+          ...runtimeDocument,
+          features: { ...runtimeDocument.features, organizations },
+        }).features.organizations,
+      ).toBe(true);
+    }
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, organizations: false },
+      }).features.organizations,
+    ).toBe(false);
+    expect(buildTimeSiteConfig.features.organizations).toBe(true);
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, organizations: 'no' },
+      }),
+    ).toThrow();
+  });
+
   it('maps the complete v1 runtime branding document', () => {
     const resolved = resolveRuntimeSiteConfig(runtimeDocument);
 
@@ -226,6 +252,7 @@ describe('resolveRuntimeSiteConfig', () => {
       agents: false,
       publicStats: false,
       openinfra: false,
+      organizations: true,
     });
   });
 
@@ -458,6 +485,7 @@ describe('first-run setup and configuration health', () => {
       agents: false,
       publicStats: false,
       openinfra: false,
+      organizations: true,
     });
   });
 

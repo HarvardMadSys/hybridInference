@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Annotated, Any, get_args, get_origin, get_type
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from serving import organizations
 from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
 from serving.servers.deps import (
     OrganizationAdmin,
@@ -58,8 +59,10 @@ async def organization_of_path(
     administrator as the actor, in the audit log of the organization.
 
     Raises:
-        HTTPException: 404 for no such organization.
+        HTTPException: 404 while the deployment has organizations off, as the
+            organization console answers then, and for no such organization.
     """
+    organizations.require_enabled()
     if not op_store:
         raise HTTPException(500, "Database not configured")
     organization = await op_store.get_organization(organization_id)

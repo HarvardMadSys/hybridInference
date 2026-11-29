@@ -18,11 +18,14 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from fastapi import HTTPException
+
 from serving import quota
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditActor, AuditTarget
 from serving.auth.two_factor import has_authenticator
 from serving.config import sso as sso_config
+from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.model_access import (
     ORGANIZATION_DISABLED_MODELS_KEY,
     disabled_models_of,
@@ -37,6 +40,89 @@ if TYPE_CHECKING:
     from serving.config.sso import SsoProvider
 
 logger = get_logger(__name__)
+
+#: What a route of organizations answers while the deployment has them off.
+DISABLED_DETAIL = "Organizations are turned off on this deployment."
+
+
+def enabled() -> bool:
+    """Whether the deployment offers organizations (``features.organizations``).
+
+    On unless the site configuration says ``false``. A deployment turns them
+    off only while it has none (Admin refuses the save otherwise), so off
+    closes the pages and routes that manage organizations and changes no rule
+    of an account. A site document that does not validate keeps them on: the
+    platform administrator must still reach a suspended organization.
+    """
+    try:
+        distribution = get_active_distribution_config()
+    except DistributionConfigError:
+        return True
+    return distribution is None or distribution.features.organizations is not False
+
+
+def require_enabled() -> None:
+    """A dependency of the routes that manage organizations: 404 while they are off.
+
+    Raises:
+        HTTPException: 404 while the deployment has organizations off.
+    """
+    if not enabled():
+        raise HTTPException(status_code=404, detail=DISABLED_DETAIL)
+
+
+#: The setting whose ``features.organizations`` turns organizations on and off.
+SITE_CONFIGURATION_KEY = "SITE_CONFIGURATION"
+
+
+def turns_off(site_configuration: Any) -> bool:
+    """Whether a ``SITE_CONFIGURATION`` value to store says ``features.organizations: false``.
+
+    *site_configuration* is the JSON text a save or a restore stores. Text
+    that does not parse turns nothing off here; the setting's own validation
+    refuses it.
+    """
+    if not isinstance(site_configuration, str) or not site_configuration.strip():
+        return False
+    try:
+        document = json.loads(site_configuration)
+    except ValueError:
+        return False
+    features = document.get("features") if isinstance(document, Mapping) else None
+    return isinstance(features, Mapping) and features.get("organizations") is False
+
+
+async def refuse_turning_off(op_store: Any, site_configuration: Any) -> None:
+    """Refuse a ``SITE_CONFIGURATION`` that turns organizations off while one exists.
+
+    Off closes the pages that manage organizations and changes no rule: the
+    members of an organization would stay without a password, under its
+    limits and its suspension, with no page left to change that. An
+    organization is deleted first (``DELETE /admin/organizations/{id}``).
+
+    Raises:
+        HTTPException: 409 while an organization exists. A store that cannot
+            answer now raises its own error: an unknown answer is not "none".
+    """
+    if not turns_off(site_configuration):
+        return
+    lister = getattr(op_store, "list_organization_names", None)
+    if lister is None:
+        return
+    try:
+        existing = await lister()
+    except OrganizationsUnavailableError:
+        return  # A store that keeps no organizations has none.
+    if existing:
+        names = ", ".join(str(row.get("name") or row.get("id")) for row in existing[:5])
+        more = f" and {len(existing) - 5} more" if len(existing) > 5 else ""
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Organizations cannot be turned off while one exists. Delete each "
+                f"organization first ({names}{more}), in Admin, Organizations."
+            ),
+        )
 
 
 def configured_provider(provider_id: str) -> SsoProvider | None:

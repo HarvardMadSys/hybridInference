@@ -3,6 +3,7 @@
 import { useRef } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useRevealCurrent } from '@/components/ui/useRevealCurrent';
 
 const TABS = [
@@ -22,6 +23,9 @@ const TABS = [
 export function AdminTabNav() {
   const pathname = usePathname() ?? '';
   const scrollerRef = useRef<HTMLElement>(null);
+  const { features } = useSiteConfig();
+  // No Organizations tab while the deployment has organizations off.
+  const tabs = features.organizations ? TABS : TABS.filter((tab) => tab.slug !== 'organizations');
 
   // On a phone the row is wider than the screen: bring the current tab into
   // view on first load and after every navigation.
@@ -36,7 +40,7 @@ export function AdminTabNav() {
       className="relative -mx-1 mt-3 overflow-x-auto px-1 py-1 [scrollbar-width:thin]"
     >
       <div className="flex w-max items-center gap-1">
-        {TABS.map((tab) => {
+        {tabs.map((tab) => {
           const href = `/dashboard/admin/${tab.slug}`;
           const isActive = pathname === href || pathname.startsWith(`${href}/`);
           return (

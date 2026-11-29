@@ -775,10 +775,12 @@ async def require_organization_admin(
     of platform administrator admits nobody here.
 
     Raises:
-        HTTPException: 403 for an account that is not an organization administrator.
+        HTTPException: 404 while the deployment has organizations off, 403 for
+            an account that is not an organization administrator.
     """
     from serving import organizations
 
+    organizations.require_enabled()
     membership = (
         await organizations.membership_of(op_store, current_user["user_id"]) if op_store else None
     )
