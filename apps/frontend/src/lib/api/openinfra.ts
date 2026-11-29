@@ -165,6 +165,25 @@ export interface OpenInfraRequestEvent {
   batch_size: number | null;
 }
 
+/** Where one token count of an engine's requests falls. `count` is how many requests gave it. */
+export interface OpenInfraTokenSummary {
+  count: number;
+  mean: number | null;
+  p10: number | null;
+  p50: number | null;
+  p90: number | null;
+}
+
+/** One engine's request shape over the window: the tokens a request reads, reuses and writes. */
+export interface OpenInfraRequestShape {
+  server_id: string;
+  /** The request events summarized: the reporter's sample, not every request served. */
+  requests: number;
+  input_len: OpenInfraTokenSummary;
+  cache_len: OpenInfraTokenSummary;
+  output_len: OpenInfraTokenSummary;
+}
+
 /** Fleet-wide figures the gateway computes; the page recomputes them per deployment. */
 export interface OpenInfraKpis {
   nodes: number;
@@ -208,6 +227,8 @@ export interface OpenInfraDashboard {
   sglang: OpenInfraEngine[];
   served: { hour: ServedBucket; day: ServedBucket; servers: ServedServer[] };
   requests: OpenInfraRequestEvent[];
+  /** Each engine's request shape over the last `window_ms`. Absent from an older gateway. */
+  request_shape?: { window_ms: number; servers: OpenInfraRequestShape[] };
 }
 
 /** One point of one GPU, engine or node. Its fields depend on which. */

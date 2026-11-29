@@ -249,6 +249,26 @@ export function dashboard(): OpenInfraDashboard {
         batch_size: 12,
       },
     ],
+    request_shape: {
+      window_ms: 3_600_000,
+      servers: [
+        {
+          server_id: 'node-a-chat',
+          requests: 1_840,
+          input_len: { count: 1_840, mean: 9_120.5, p10: 640, p50: 7_300, p90: 21_500 },
+          cache_len: { count: 1_800, mean: 6_010, p10: 0, p50: 5_200, p90: 15_000 },
+          output_len: { count: 1_840, mean: 310.4, p10: 24, p50: 180, p90: 880 },
+        },
+        {
+          server_id: 'node-a-code',
+          requests: 420,
+          input_len: { count: 420, mean: 20_400, p10: 3_100, p50: 18_000, p90: 46_000 },
+          // This engine's log gives no cache figure.
+          cache_len: { count: 0, mean: null, p10: null, p50: null, p90: null },
+          output_len: { count: 420, mean: 790, p10: 60, p50: 520, p90: 2_100 },
+        },
+      ],
+    },
   };
 }
 

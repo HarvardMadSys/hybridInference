@@ -43,6 +43,7 @@ import {
   GpuFleet,
   KpiTiles,
   RecentRequests,
+  RequestShape,
   SectionHeading,
   ServedSection,
   type Tile,
@@ -676,12 +677,13 @@ export function OpenInfraContent(): JSX.Element {
             <Disclosure
               label={t(
                 'openinfra.more.engine',
-                'More engine charts, every figure and recent requests',
+                'More engine charts, every figure, request shape and recent requests',
               )}
               hideLabel={showLess}
             >
               <ChartGrid charts={engineCharts.more} deploy={deploy} f={f} columns="three" />
               <EngineCards view={view} f={f} />
+              <RequestShape view={view} f={f} />
               <RecentRequests view={view} f={f} />
             </Disclosure>
           </section>

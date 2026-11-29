@@ -217,7 +217,11 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
   `sglang`, in tab order), the requests and tokens served in the last hour and
-  day, and each engine's 40 most recent requests.
+  day, each engine's 40 most recent requests, and under `request_shape` each
+  engine's request shape over the last hour: the mean and the 10th, 50th and
+  90th percentile of the input, cached and output tokens of a request
+  (`input_len`, `cache_len`, `output_len`), each with the `count` of request
+  events that gave it. The events are the reporter's sample, not every request.
 - `GET /public-openinfra/history?hours=2&node=`: time series for every host, or
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in

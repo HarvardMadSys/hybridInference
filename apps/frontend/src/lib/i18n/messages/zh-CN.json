@@ -4072,8 +4072,8 @@
     "text": "当前查看"
   },
   "openinfra.more.engine": {
-    "source": "More engine charts, every figure and recent requests",
-    "text": "更多引擎图表、全部指标和最近请求"
+    "source": "More engine charts, every figure, request shape and recent requests",
+    "text": "更多引擎图表、全部指标、请求形态和最近请求"
   },
   "openinfra.more.gpu": {
     "source": "More GPU charts ({count})",
@@ -7312,5 +7312,69 @@
   "two_factor.verifying": {
     "source": "Verifying…",
     "text": "验证中…"
+  },
+  "openinfra.shape.title": {
+    "source": "Request shape distribution",
+    "text": "请求形态分布"
+  },
+  "openinfra.shape.window": {
+    "source": "tokens per request · last {minutes} min",
+    "text": "每个请求的 token 数 · 最近 {minutes} 分钟"
+  },
+  "openinfra.shape.help": {
+    "source": "How large requests are: the tokens one reads (input), the part of those reused from cache, and the tokens it writes (output). P10 and P90 are the sizes a tenth of requests fall below and above. From the requests the engine logged, a sample of all it served.",
+    "text": "请求有多大：一个请求读入的 token 数（输入）、其中从缓存复用的部分，以及它生成的 token 数（输出）。P10 和 P90 分别是十分之一的请求低于和高于的大小。数据来自引擎日志记录的请求，是全部请求的一个样本。"
+  },
+  "openinfra.shape.empty": {
+    "source": "No request was logged in this window.",
+    "text": "这段时间内没有记录到请求。"
+  },
+  "openinfra.shape.col_engine": {
+    "source": "engine",
+    "text": "引擎"
+  },
+  "openinfra.shape.col_requests": {
+    "source": "requests",
+    "text": "请求数"
+  },
+  "openinfra.shape.input": {
+    "source": "input",
+    "text": "输入"
+  },
+  "openinfra.shape.input_title": {
+    "source": "Prompt tokens per request, cached ones included",
+    "text": "每个请求的提示词 token 数，含缓存命中的部分"
+  },
+  "openinfra.shape.cache": {
+    "source": "cache",
+    "text": "缓存"
+  },
+  "openinfra.shape.cache_title": {
+    "source": "Prompt tokens per request reused from cache",
+    "text": "每个请求从缓存复用的提示词 token 数"
+  },
+  "openinfra.shape.output": {
+    "source": "output",
+    "text": "输出"
+  },
+  "openinfra.shape.output_title": {
+    "source": "Generated tokens per request, until it leaves the decode batch",
+    "text": "每个请求在离开解码批次前生成的 token 数"
+  },
+  "openinfra.shape.mean": {
+    "source": "mean",
+    "text": "平均"
+  },
+  "openinfra.shape.median": {
+    "source": "median",
+    "text": "中位数"
+  },
+  "openinfra.shape.p10": {
+    "source": "P10",
+    "text": "P10"
+  },
+  "openinfra.shape.p90": {
+    "source": "P90",
+    "text": "P90"
   }
 }
