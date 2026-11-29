@@ -2,7 +2,7 @@
 
 Since ``0030_legacy_orgs_unused`` nothing writes ``organizations``,
 ``org_members``, ``projects.org_id`` or ``api_keys.org_id``. The release that
-drops them (``0031``) may run while this code serves, and this code is the
+drops them (``0032``) may run while this code serves, and this code is the
 oldest a rollback may return to afterwards: it must run on that schema too.
 Here the drops are applied by hand to a database of the test's own.
 

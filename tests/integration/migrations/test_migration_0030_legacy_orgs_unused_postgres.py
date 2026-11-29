@@ -168,7 +168,7 @@ async def test_the_revision_raises_the_floor_and_hands_projects_to_their_account
             )
         assert (await _owners(conn))["proj_b_late"] is None
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, REVISION)
 
     async with mig.connected(scratch) as conn:
         state = await read_state(conn)
@@ -283,7 +283,7 @@ async def test_projects_an_account_cannot_tell_apart_stop_the_revision(scratch, 
 
 
 async def test_only_code_from_0018_on_starts_on_the_result(scratch):
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, REVISION)
     chain = code_chain()
 
     def through(revision: str) -> tuple[str, ...]:
@@ -295,7 +295,7 @@ async def test_only_code_from_0018_on_starts_on_the_result(scratch):
         # The release that stopped reading the organizations, and the release before this one.
         for revision in (FLOOR, PREVIOUS):
             assert (await require_schema(conn, chain=through(revision))).floor == FLOOR
-        assert (await require_schema(conn)).revision == REVISION
+        assert (await require_schema(conn, chain=through(REVISION))).revision == REVISION
 
 
 # -- the release before keeps serving while the revision runs --------------------------
@@ -320,7 +320,8 @@ async def _serving(scratch, monkeypatch) -> None:
 
 
 def _upgrade() -> asyncio.Future:
-    return asyncio.ensure_future(asyncio.to_thread(cli.upgrade, "head"))
+    # Up to this revision: the ones after it are not what these tests time.
+    return asyncio.ensure_future(asyncio.to_thread(cli.upgrade, REVISION))
 
 
 #: A backend of this database that waits for a lock it has not been granted:

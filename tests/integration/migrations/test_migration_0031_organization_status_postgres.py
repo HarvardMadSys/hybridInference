@@ -1,4 +1,4 @@
-"""``0030_organization_status``: the status of an organization."""
+"""``0031_organization_status``: the status of an organization."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ async def scratch():
 
 
 async def test_every_organization_that_exists_becomes_active(scratch):
-    await mig.upgrade(scratch, "0029_orgs")
+    await mig.upgrade(scratch, "0030_legacy_orgs_unused")
     async with mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO orgs (id, name, monthly_limit_usd) VALUES ('o-1', 'Example One', 1000)"
@@ -75,8 +75,8 @@ async def test_the_revision_can_run_twice(scratch):
         await conn.execute("INSERT INTO orgs (id, name) VALUES ('o-1', 'Example One')")
         await conn.execute("UPDATE orgs SET status = 'suspended' WHERE id = 'o-1'")
         await conn.execute(
-            f"UPDATE {VERSION_TABLE} SET version_num = '0029_orgs' "
-            "WHERE version_num = '0030_organization_status'"
+            f"UPDATE {VERSION_TABLE} SET version_num = '0030_legacy_orgs_unused' "
+            "WHERE version_num = '0031_organization_status'"
         )
 
     await mig.upgrade(scratch)

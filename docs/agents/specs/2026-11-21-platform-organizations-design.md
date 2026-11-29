@@ -616,8 +616,9 @@ ALTER TABLE orgs
 
 - No other column. The time and the actor of a suspension are in the audit row, and no page shows them
   from the organization.
-- The name is `0030_organization_status` after `0029_orgs`, the head of `dev`. If another revision takes
-  `0030` first, this one takes the next number. The check for one head decides.
+- The name is `0031_organization_status`, after `0030_legacy_orgs_unused`. This work and #1916 both took
+  `0030` after `0029_orgs` and merged on the same day, so this one took the next number. The check for one
+  head decides.
 
 ## 12. Console
 
@@ -800,7 +801,7 @@ this record depends on, and `dev` gained a way to make an API key. This work fol
 
 | # | What changed | Decision |
 |---|---|---|
-| 12 | #1840 merged as `ccacb26a`, with its revision renumbered to `0029_orgs` | This work is on `dev` (`5bd0145d`). Its revision is `0030_organization_status` (§11) |
+| 12 | #1840 merged as `ccacb26a`, with its revision renumbered to `0029_orgs` | This work is on `dev` (`5bd0145d`). Its revision is `0030_organization_status` (§11). After #1916 merged with `0030_legacy_orgs_unused`, it became `0031_organization_status` |
 | 13 | A platform administrator is the `admin` role alone. An `ADMIN_EMAILS` address counts once its account has the role | §4.2 uses the same rule. This replaces decision 9 |
 | 14 | The figures of an organization start when each account became a member | The list counts from the day of the joining (§6). This replaces the last sentence of decision 10 |
 | 15 | `POST /v1/auth/keys` makes an API key for the account that approved a code | It answers `access_denied` for a member of a suspended organization, and for an account that a delete suspends while the key waits (§4.4) |
