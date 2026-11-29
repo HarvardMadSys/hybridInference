@@ -429,6 +429,7 @@ export interface PreflightReport {
     rows: { chat: number; embeddings: number; undetermined: number };
     url_missing_rows: number;
     models: { name: string; rows: number; available: boolean; canonical: string | null }[];
+    /** Lines whose model is not among the first 50 that `models` lists. */
     models_other_rows: number;
     model_unset_rows: number;
   };

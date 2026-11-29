@@ -1503,6 +1503,10 @@
     "source": "Use the file's model (not possible: the file names several models, none, or one you cannot use)",
     "text": "使用文件中的模型（不可用：文件中有多个模型、没有模型，或使用了你无权使用的模型）"
   },
+  "batches.create.model_other": {
+    "source": "Other models, not listed here: {count} lines",
+    "text": "此处未列出的其他模型：{count} 行"
+  },
   "batches.create.model_override": {
     "source": "Use one model for every request:",
     "text": "所有请求统一改为："
@@ -1546,6 +1550,10 @@
   "batches.create.other_params": {
     "source": "Other parameters in the file, kept as they are:",
     "text": "文件中的其他参数（原样保留）："
+  },
+  "batches.create.other_params_more": {
+    "source": "and others not listed here, on {count} lines",
+    "text": "以及此处未列出的其他参数，出现在 {count} 行中"
   },
   "batches.create.other_values": {
     "source": "other",
