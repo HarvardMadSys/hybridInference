@@ -122,7 +122,7 @@ export function ModelReservationSection({
         <div className="space-y-2">
           <p>
             A reserved model answers only its applications&apos; requests. Removing a reservation
-            opens the model to every account its role allows.
+            returns the model to its role: every account that role allows reaches it again.
             {withoutPassword ? null : ' Confirm the change with your password.'}
           </p>
           <ReauthPassword valueRef={password} label="Your password" />
@@ -171,7 +171,7 @@ export function ModelReservationSection({
   return (
     <AdminSection
       title={SECTION}
-      description="Reserve a model for applications that hold their users' API keys, such as an agent. Only a request with a key the application created and the application's secret reaches it; every other caller is told the model does not exist. The role and every other limit still apply."
+      description="Reserve a model for applications that hold their users' API keys, such as an agent. Only a request with a key the application created and the application's secret reaches it; every other caller is told the model does not exist. Every user of the application reaches it whatever their role, so a model kept for internal accounts can be offered through the application alone; quotas, disabled models and allowlists still apply."
     >
       {error && (
         <div className="mb-3">
@@ -223,7 +223,7 @@ export function ModelReservationSection({
             <thead className="bg-gray-50/80">
               <tr className="border-b border-gray-200">
                 <th className={TABLE_HEAD_CELL}>Model</th>
-                <th className={TABLE_HEAD_CELL}>Effective role</th>
+                <th className={TABLE_HEAD_CELL}>Role elsewhere</th>
                 {apps.map((app) => (
                   <th key={app.application} className={`${TABLE_HEAD_CELL} text-center`}>
                     <span className="font-mono text-[12px] normal-case">{app.application}</span>

@@ -130,7 +130,7 @@ describe('ModelReservationSection', () => {
     fireEvent.click(box('kimi-k3', AGENT));
     save();
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText(/opens the model to every account/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/returns the model to its role/)).toBeInTheDocument();
     // An authenticator confirms it: no password is asked for or sent.
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
 

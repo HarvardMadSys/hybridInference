@@ -81,10 +81,12 @@ and wherever the application runs the user's code beside it. Copied into
 another program, the key still reaches every other model its account may use,
 and none of the reserved ones.
 
-A reservation only narrows access. The application's key still needs the role
-the model requires, and the account's quota, its disabled models and every
-allowlist still apply. To give every user of the application a model, reserve
-it and set its `required_role` to `free`.
+Every user of the application reaches a reserved model, whatever their role.
+So a model kept for internal accounts can be offered to all of the
+application's users and to nobody else: reserve it and leave its
+`required_role` as it is. Removing the reservation returns the model to that
+role. Everything else still applies to the application's requests: the
+account's quota, its disabled models and every allowlist.
 
 Changes apply without a restart, and saving either setting asks the
 administrator to confirm: removing a reservation gives the model to every

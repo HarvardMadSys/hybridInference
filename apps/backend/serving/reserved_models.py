@@ -34,13 +34,15 @@ the request is attributed to the presented key. The access check
 (:func:`serving.model_access.model_access_denial`) reads that name and never
 sees the secret.
 
-**A reservation only narrows.** A reserved model is refused to every other
-caller: another API key of the same account, the console's own session, an
-inference grant, an anonymous caller. Every other rule still applies to the
-application's requests: the role the model requires, the account's and the
-organization's disabled models, the key's, the project's and the user tags'
-allowlists. So a reservation can never open a model to anyone who could not
-already reach it.
+**A reservation offers the model through its applications, and nowhere else.**
+A reserved model is refused to every other caller: another API key of the same
+account, the console's own session, an inference grant, an anonymous caller.
+The application's requests are not held to the role the model requires, so a
+model kept for internal accounts everywhere else is offered to every user of
+the application; removing the reservation returns it to its role. Every other
+rule still applies to them: the account's and the organization's disabled
+models, the key's, the project's and the user tags' allowlists, and the
+account's quota.
 
 **What it does not do.** The application decides which program its server
 sends requests for. One that relays whatever its users run reaches the model
@@ -333,6 +335,19 @@ def requesting_application(row: Mapping[str, Any] | None, headers: Any) -> str |
     except AttributeError:
         return None
     return application if _secret_matches(application, presented) else None
+
+
+def is_model_reserved_for(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:
+    """Return True if the request comes from an application the model is reserved for.
+
+    Such a request is not held to the role the model requires: the deployment
+    offers the model through that application to all of its users.
+    """
+    applications = reserved_models().get(canonical_model_id)
+    if not applications:
+        return False
+    application = (user_ctx or {}).get(KEY_APPLICATION_KEY)
+    return isinstance(application, str) and application.lower() in applications
 
 
 def is_model_reserved_from(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:
