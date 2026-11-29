@@ -677,5 +677,37 @@ export async function jsonOrThrow<T>(resp: Response): Promise<T> {
     }
   }
 
+  // A refused password sign-in for an address that an organization's single
+  // sign-on answers for says where to sign in. It depends on the domain of the
+  // address only, so it says nothing of an account.
+  const ssoSignIn = ssoSignInOf(errorData);
+  if (ssoSignIn) errorDetails = { ...errorDetails, sso_sign_in: ssoSignIn };
+  // A refusal that the console tells apart by its code, not by its sentence.
+  const refusal = resp.status === 409 ? conflictCodeOf(errorData) : null;
+  if (refusal) errorDetails = { ...errorDetails, refusal };
+
   throw new APIError(errorCode, errorMessage, resp.status, errorDetails);
+}
+
+/**
+ * The reason a 409 names in `error.type` of its body (`{ error: { type,
+ * message, code } }`), as the single sign-on and organization refusals of the
+ * gateway do: two refusals of one status are told apart by it, not by their
+ * sentence, which may change.
+ */
+function conflictCodeOf(body: unknown): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const error = (body as Record<string, unknown>).error;
+  if (!error || typeof error !== 'object') return null;
+  const type = (error as Record<string, unknown>).type;
+  return typeof type === 'string' && type ? type : null;
+}
+
+/** The `sso_sign_in` of an error body: the name of the provider to sign in through. */
+function ssoSignInOf(body: unknown): { provider_name: string } | null {
+  if (!body || typeof body !== 'object') return null;
+  const field = (body as Record<string, unknown>).sso_sign_in;
+  if (!field || typeof field !== 'object') return null;
+  const name = (field as Record<string, unknown>).provider_name;
+  return typeof name === 'string' && name ? { provider_name: name } : null;
 }

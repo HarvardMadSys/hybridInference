@@ -238,9 +238,10 @@ _PERF_BREAKDOWN_CACHE_TTL_SECONDS = 20.0
 # Bound on distinct filter tuples kept. A session of filter edits walks through
 # many keys, and each entry holds only a small summary.
 _PERF_BREAKDOWN_CACHE_MAX_ENTRIES = 32
-# (pool id, days, user_id, session_id, model_id, request_type, source, batch_id)
+# (pool id, days, user_id, session_id, model_id, request_type, source, batch_id,
+# hours)
 _PerfBreakdownKey = tuple[
-    int, int, str | None, str | None, str | None, str | None, str | None, str | None
+    int, int, str | None, str | None, str | None, str | None, str | None, str | None, int | None
 ]
 _PERF_BREAKDOWN_CACHE: dict[_PerfBreakdownKey, tuple[float, AdminRequestPerfBreakdownResponse]] = {}
 _PERF_BREAKDOWN_LOCK: asyncio.Lock | None = None
@@ -250,7 +251,7 @@ _PERF_BREAKDOWN_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
 # same treatment: its own keyed cache, sharing the TTL, entry cap and lock (one
 # heavy scan at a time across both views is exactly the bound that matters).
 # (pool id, days, user_id, session_id, model_id, request_type, source, batch_id,
-# served_model, served_endpoint)
+# served_model, served_endpoint, hours)
 _PerfTrendKey = tuple[
     int,
     int,
@@ -262,6 +263,7 @@ _PerfTrendKey = tuple[
     str | None,
     str | None,
     str | None,
+    int | None,
 ]
 _PERF_TREND_CACHE: dict[_PerfTrendKey, tuple[float, AdminRequestPerfTrendResponse]] = {}
 
@@ -269,6 +271,13 @@ _PERF_TREND_CACHE: dict[_PerfTrendKey, tuple[float, AdminRequestPerfTrendRespons
 # buckets is the case this view was built for, and longer windows coarsen rather
 # than return hundreds of points nobody can read on a sparkline.
 _TREND_BUCKET_MINUTES: tuple[tuple[int, int], ...] = ((1, 60), (7, 360), (30, 1440), (90, 1440))
+# The same for a sub-day ``hours`` window, keyed by its upper bound in hours: an
+# hour in 5-minute buckets and six in 15-minute ones keep roughly the dozen to
+# two dozen points a day of hourly buckets has, so a short spike is not averaged
+# into one bar.
+_TREND_BUCKET_MINUTES_BY_HOURS: tuple[tuple[int, int], ...] = ((1, 5), (6, 15), (24, 60))
+# Upper bound on ``hours``: a longer window is ``days``.
+_PERF_MAX_HOURS = 24
 # Fewer series than the flat table: each carries a full bucket grid, and a chart
 # with more lines than this is unreadable anyway. The cap only bites on an
 # unselected request — asking for one route (served_model / served_endpoint)
@@ -1238,12 +1247,15 @@ async def _load_request_perf_breakdown(
     request_type: str | None,
     source: str | None = None,
     batch_id: str | None = None,
+    hours: int | None = None,
 ) -> AdminRequestPerfBreakdownResponse:
     """Aggregate TTFT and decode throughput per served (model, endpoint) pair.
 
     One grouped scan over the filtered window. Callers go through
     :func:`_get_cached_request_perf_breakdown` so a burst of filter changes does
-    not run this repeatedly; ``days`` is expected pre-clamped by the handler.
+    not run this repeatedly; ``days`` and ``hours`` are expected pre-clamped by
+    the handler. ``hours``, when given, narrows the window to that many hours
+    (see :func:`_perf_window_start`).
 
     Rows are restricted to *successful streaming* requests
     (``status_code`` 200-399, ``stream = TRUE``): a failed request has no
@@ -1262,6 +1274,7 @@ async def _load_request_perf_breakdown(
         request_type=request_type,
         source=source,
         batch_id=batch_id,
+        start_time=_perf_window_start(datetime.now(UTC), hours),
     )
     where_clauses.append("l.status_code BETWEEN 200 AND 399")
     where_clauses.append("l.stream = TRUE")
@@ -1331,6 +1344,7 @@ async def _load_request_perf_breakdown(
     return AdminRequestPerfBreakdownResponse(
         generated_at=datetime.now(UTC),
         days=days,
+        hours=hours,
         groups=groups,
         truncated=truncated,
     )
@@ -1347,6 +1361,7 @@ async def _get_cached_request_perf_breakdown(
     source: str | None = None,
     batch_id: str | None = None,
     refresh: bool = False,
+    hours: int | None = None,
 ) -> AdminRequestPerfBreakdownResponse:
     """Load the per-route breakdown, reusing a recent result for these filters."""
     key: _PerfBreakdownKey = (
@@ -1358,6 +1373,7 @@ async def _get_cached_request_perf_breakdown(
         request_type or None,
         source or None,
         batch_id or None,
+        hours,
     )
     if not refresh:
         cached = _perf_cache_get(_PERF_BREAKDOWN_CACHE, key)
@@ -1381,6 +1397,7 @@ async def _get_cached_request_perf_breakdown(
             request_type=request_type,
             source=source,
             batch_id=batch_id,
+            hours=hours,
         )
         _perf_cache_put(_PERF_BREAKDOWN_CACHE, key, response)
         return response
@@ -1392,6 +1409,7 @@ async def _get_cached_request_perf_breakdown(
 )
 async def admin_recent_requests_performance(
     days: int = 7,
+    hours: int | None = None,
     user_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
@@ -1410,6 +1428,8 @@ async def admin_recent_requests_performance(
 
     Query Parameters:
     - days: Lookback window in days (default: 7, clamped to [1, 90])
+    - hours: A sub-day lookback in hours, clamped to [1, 24]; takes precedence
+      over ``days``
     - user_id: Filter by user ID, name, or email (substring match)
     - session_id: Filter to one session, as on ``/recent-requests``
     - model_id: Filter by requested model ID (substring match)
@@ -1426,9 +1446,11 @@ async def admin_recent_requests_performance(
     if not db_logger or not db_logger.pool:
         raise HTTPException(500, "Database not configured")
 
+    days, hours = _clamp_perf_window(days, hours)
     return await _get_cached_request_perf_breakdown(
         db_logger,
-        days=max(1, min(days, 90)),
+        days=days,
+        hours=hours,
         user_id=user_id,
         session_id=session_id,
         model_id=model_id,
@@ -1652,23 +1674,54 @@ async def admin_recent_requests_offloads(
     )
 
 
-def _trend_bucket_minutes(days: int) -> int:
-    """Bucket width for a *days* lookback: hourly for a day, coarser beyond."""
+def _clamp_perf_window(days: int, hours: int | None) -> tuple[int, int | None]:
+    """Clamp a performance view's lookback: ``days`` to [1, 90], ``hours`` to [1, 24].
+
+    A given ``hours`` wins, and ``days`` then becomes 1 — the day that bounds the
+    scan (see :func:`_perf_window_start`), and the value the response reports.
+    A full day of hours is ``days=1`` exactly, so it shares that form, cache
+    entry and ``hours: null``.
+    """
+    if hours is not None:
+        hours = max(1, min(hours, _PERF_MAX_HOURS))
+        return 1, (hours if hours < _PERF_MAX_HOURS else None)
+    return max(1, min(days, 90)), None
+
+
+def _perf_window_start(now: datetime, hours: int | None) -> datetime | None:
+    """Where an ``hours`` window starts, or None for a whole-day lookback.
+
+    Applied as a ``start_time`` on top of the one-day lookback the filters always
+    bind, so the scan stays on the timestamp index and the SQL keeps one shape.
+    """
+    return now - timedelta(hours=hours) if hours is not None else None
+
+
+def _trend_bucket_minutes(days: int, hours: int | None = None) -> int:
+    """Bucket width for a lookback: hourly for a day, finer below it, coarser beyond."""
+    if hours is not None:
+        for max_hours, minutes in _TREND_BUCKET_MINUTES_BY_HOURS:
+            if hours <= max_hours:
+                return minutes
+        return _TREND_BUCKET_MINUTES_BY_HOURS[-1][1]
     for max_days, minutes in _TREND_BUCKET_MINUTES:
         if days <= max_days:
             return minutes
     return _TREND_BUCKET_MINUTES[-1][1]
 
 
-def _trend_grid(now: datetime, days: int, bucket_minutes: int) -> list[datetime]:
+def _trend_grid(
+    now: datetime, days: int, bucket_minutes: int, hours: int | None = None
+) -> list[datetime]:
     """Bucket start times covering the window, oldest first.
 
     Aligned to absolute epoch multiples of the bucket width — the same flooring
     the SQL applies — so a fetched bucket lands on exactly one grid slot.
     """
     width = bucket_minutes * 60
+    window = hours * 3600 if hours is not None else days * 86400
     end = int(now.timestamp()) // width * width
-    start = end - (days * 86400 // width) * width
+    start = end - (window // width) * width
     return [datetime.fromtimestamp(ts, tz=UTC) for ts in range(start, end + width, width)]
 
 
@@ -1684,6 +1737,7 @@ async def _load_request_perf_trend(
     served_endpoint: str | None = None,
     source: str | None = None,
     batch_id: str | None = None,
+    hours: int | None = None,
 ) -> AdminRequestPerfTrendResponse:
     """Bucket TTFT and decode throughput over time, per served (model, endpoint).
 
@@ -1704,7 +1758,10 @@ async def _load_request_perf_trend(
     if not db_logger or not db_logger.pool:
         raise HTTPException(500, "Database not configured")
 
-    bucket_minutes = _trend_bucket_minutes(days)
+    bucket_minutes = _trend_bucket_minutes(days, hours)
+    # One clock for the WHERE bound and the grid, so the grid's first slot is the
+    # bucket the window's oldest row floors into.
+    now = datetime.now(UTC)
     where_clauses, params, needs_user_join = _build_recent_requests_filters(
         days=days,
         user_id=user_id,
@@ -1713,6 +1770,7 @@ async def _load_request_perf_trend(
         request_type=request_type,
         source=source,
         batch_id=batch_id,
+        start_time=_perf_window_start(now, hours),
     )
     where_clauses.append("l.status_code BETWEEN 200 AND 399")
     where_clauses.append("l.stream = TRUE")
@@ -1797,8 +1855,7 @@ async def _load_request_perf_trend(
             *params,
         )
 
-    now = datetime.now(UTC)
-    grid = _trend_grid(now, days, bucket_minutes)
+    grid = _trend_grid(now, days, bucket_minutes, hours)
     # rn > cap means busier routes crowded this one out; drop it but say so.
     truncated = any(int(row["rn"]) > _PERF_TREND_MAX_SERIES for row in rows)
 
@@ -1839,6 +1896,7 @@ async def _load_request_perf_trend(
     return AdminRequestPerfTrendResponse(
         generated_at=now,
         days=days,
+        hours=hours,
         bucket_minutes=bucket_minutes,
         series=series,
         truncated=truncated,
@@ -1858,6 +1916,7 @@ async def _get_cached_request_perf_trend(
     source: str | None = None,
     batch_id: str | None = None,
     refresh: bool = False,
+    hours: int | None = None,
 ) -> AdminRequestPerfTrendResponse:
     """Load the per-route trend, reusing a recent result for these filters."""
     key: _PerfTrendKey = (
@@ -1871,6 +1930,7 @@ async def _get_cached_request_perf_trend(
         batch_id or None,
         served_model or None,
         served_endpoint or None,
+        hours,
     )
     if not refresh:
         cached = _perf_cache_get(_PERF_TREND_CACHE, key)
@@ -1894,6 +1954,7 @@ async def _get_cached_request_perf_trend(
             served_endpoint=served_endpoint,
             source=source,
             batch_id=batch_id,
+            hours=hours,
         )
         _perf_cache_put(_PERF_TREND_CACHE, key, response)
         return response
@@ -1905,6 +1966,7 @@ async def _get_cached_request_perf_trend(
 )
 async def admin_recent_requests_performance_trend(
     days: int = 1,
+    hours: int | None = None,
     user_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
@@ -1926,6 +1988,8 @@ async def admin_recent_requests_performance_trend(
 
     Query Parameters:
     - days: Lookback window in days (default: 1, clamped to [1, 90])
+    - hours: A sub-day lookback in hours, clamped to [1, 24]; takes precedence
+      over ``days`` and buckets finer (5 minutes for an hour, 15 for up to six)
     - user_id: Filter by user ID, name, or email (substring match)
     - model_id: Filter by requested model ID (substring match)
     - request_type: ``"embedding"`` / ``"chat"``, as on ``/recent-requests``
@@ -1940,9 +2004,11 @@ async def admin_recent_requests_performance_trend(
     if not db_logger or not db_logger.pool:
         raise HTTPException(500, "Database not configured")
 
+    days, hours = _clamp_perf_window(days, hours)
     return await _get_cached_request_perf_trend(
         db_logger,
-        days=max(1, min(days, 90)),
+        days=days,
+        hours=hours,
         user_id=user_id,
         session_id=session_id,
         model_id=model_id,

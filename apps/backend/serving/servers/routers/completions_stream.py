@@ -19,7 +19,7 @@ time-to-first-token measurement.
 
 The streaming SSE wire format must remain byte-for-byte identical to the
 prior inline implementation; the existing FastAPI integration tests in
-``tests/servers/test_completions.py`` are the safety net.
+``tests/unit/serving/servers/routers/test_completions.py`` are the safety net.
 """
 
 from __future__ import annotations

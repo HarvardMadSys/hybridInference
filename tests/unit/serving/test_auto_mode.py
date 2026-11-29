@@ -2,7 +2,7 @@
 
 How a request is described to selection, which session it belongs to, how it is
 rewritten for the chosen model, and how the ``auto:`` section is loaded. The
-handlers that use these are covered in ``tests/servers/test_auto_mode_surfaces.py``.
+handlers that use these are covered in ``tests/unit/serving/servers/test_auto_mode_surfaces.py``.
 """
 
 from __future__ import annotations

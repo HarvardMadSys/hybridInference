@@ -7,6 +7,7 @@ import type {
   UsersSummary,
 } from '@/app/dashboard/admin/users/types';
 import type { ApiKeyListItem, Project } from './user';
+import type { OrganizationRef } from './organization';
 
 const API_BASE = config.apiBase;
 
@@ -16,6 +17,8 @@ const API_BASE = config.apiBase;
 
 export interface AdminUser {
   currency?: 'USD' | 'CNY';
+  /** The organization the account is a member of, and its role there; absent from an older gateway. */
+  organization?: OrganizationRef | null;
   id: string;
   /** `null` for an account that signs in with a login name instead. */
   email: string | null;
@@ -104,6 +107,8 @@ interface ListUsersOptions {
   provider?: string;
   activeWithinHours?: number;
   anomaly?: boolean;
+  /** The members of one organization, or `none` for the accounts that have none. */
+  organizationId?: string;
   includeUsageTotals?: boolean;
   /** Only the users a user tag applies to. */
   tag?: string;
@@ -129,6 +134,7 @@ export async function listUsers(opts: ListUsersOptions = {}): Promise<ListUsersR
     params.set('active_within_hours', String(opts.activeWithinHours));
   }
   if (opts.anomaly !== undefined) params.set('anomaly', String(opts.anomaly));
+  if (opts.organizationId) params.set('organization_id', opts.organizationId);
   if (opts.includeUsageTotals !== undefined) {
     params.set('include_usage_totals', String(opts.includeUsageTotals));
   }
@@ -280,8 +286,27 @@ export interface UserSsoIdentity {
   last_login_at: string | null;
 }
 
+/** An organization as the Users tab names it in its filter. */
+export interface AdminOrganization {
+  id: string;
+  name: string;
+}
+
+/**
+ * The organizations of the deployment, by their id and name only; none on a
+ * deployment that has no organization. Not their members, connections or
+ * spend, which `GET /admin/organizations` reads for each of them.
+ */
+export async function listAdminOrganizations(): Promise<AdminOrganization[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/organizations/names');
+  const body = await jsonOrThrow<{ organizations: AdminOrganization[] }>(resp);
+  return body.organizations;
+}
+
 export interface UserDetail {
   currency?: 'USD' | 'CNY';
+  /** The organization the account is a member of, and its role there. */
+  organization?: OrganizationRef | null;
   id: string;
   email: string | null;
   login_name?: string | null;
@@ -1097,12 +1122,15 @@ export interface AdminRequestPerfGroup {
 interface AdminRequestPerfBreakdownResponse {
   generated_at: string;
   days: number;
+  // The sub-day window in hours when one was asked for (`days` is then 1).
+  hours?: number | null;
   groups: AdminRequestPerfGroup[];
   truncated: boolean;
 }
 
 export async function getRecentRequestsPerformance({
   days,
+  hours,
   userId,
   sessionId,
   modelId,
@@ -1112,6 +1140,8 @@ export async function getRecentRequestsPerformance({
   refresh = false,
 }: RequestSourceFilter & {
   days?: number;
+  // A sub-day window, 1–24 hours; takes precedence over `days`.
+  hours?: number;
   userId?: string;
   sessionId?: string;
   modelId?: string;
@@ -1122,6 +1152,7 @@ export async function getRecentRequestsPerformance({
 } = {}): Promise<AdminRequestPerfBreakdownResponse> {
   const params = new URLSearchParams();
   if (days != null) params.set('days', String(days));
+  if (hours != null) params.set('hours', String(hours));
   if (userId) params.set('user_id', userId);
   if (sessionId) params.set('session_id', sessionId);
   if (modelId) params.set('model_id', modelId);
@@ -1224,6 +1255,8 @@ export interface AdminRequestPerfTrendSeries {
 export interface AdminRequestPerfTrendResponse {
   generated_at: string;
   days: number;
+  // The sub-day window in hours when one was asked for (`days` is then 1).
+  hours?: number | null;
   bucket_minutes: number;
   series: AdminRequestPerfTrendSeries[];
   truncated: boolean;
@@ -1231,6 +1264,7 @@ export interface AdminRequestPerfTrendResponse {
 
 export async function getRecentRequestsPerformanceTrend({
   days,
+  hours,
   userId,
   sessionId,
   modelId,
@@ -1242,6 +1276,9 @@ export async function getRecentRequestsPerformanceTrend({
   refresh = false,
 }: RequestSourceFilter & {
   days?: number;
+  // A sub-day window, 1–24 hours; takes precedence over `days` and buckets
+  // finer (5 minutes for an hour, 15 for up to six).
+  hours?: number;
   userId?: string;
   sessionId?: string;
   modelId?: string;
@@ -1255,6 +1292,7 @@ export async function getRecentRequestsPerformanceTrend({
 } = {}): Promise<AdminRequestPerfTrendResponse> {
   const params = new URLSearchParams();
   if (days != null) params.set('days', String(days));
+  if (hours != null) params.set('hours', String(hours));
   if (userId) params.set('user_id', userId);
   if (sessionId) params.set('session_id', sessionId);
   if (modelId) params.set('model_id', modelId);
@@ -3150,6 +3188,16 @@ type RouteCapabilityEdit =
   | { capabilities: RuntimeModelCapabilities; reset_capabilities?: undefined }
   | { capabilities?: undefined; reset_capabilities: true };
 
+/**
+ * The signed-in administrator's confirmation of a route save that sends the
+ * provider's stored keys to a host, port or scheme none of its routes uses:
+ * the password, or `''` when a code or a fresh single sign-on confirms
+ * instead. Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
+ */
+interface RouteSaveConfirmation {
+  password?: string;
+}
+
 interface UpdateProviderRoutePayload {
   upstream_provider: string;
   openrouter_provider?: string | null;
@@ -3290,7 +3338,7 @@ export async function updateProviderRouteStrategy(
 }
 
 export async function createProviderRouteModel(
-  payload: CreateProviderRouteModelPayload,
+  payload: CreateProviderRouteModelPayload & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(API_BASE, '/admin/routing/provider-route-models', {
     method: 'POST',
@@ -3314,7 +3362,7 @@ export async function verifyProviderRouteModel(
 export async function updateProviderRoute(
   modelId: string,
   routeId: string,
-  payload: UpdateProviderRoutePayload & RouteCapabilityEdit,
+  payload: UpdateProviderRoutePayload & RouteCapabilityEdit & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3334,6 +3382,7 @@ export async function updateProviderRoute(
         concurrency_limit: payload.concurrency_limit ?? null,
         ...(payload.capabilities ? { capabilities: payload.capabilities } : {}),
         ...(payload.reset_capabilities ? { reset_capabilities: true } : {}),
+        ...(payload.password !== undefined ? { password: payload.password } : {}),
       }),
     },
   );
@@ -3369,7 +3418,7 @@ export async function verifyProviderRoute(
 
 export async function createProviderRouteCandidate(
   modelId: string,
-  payload: CreateProviderRoutePayload,
+  payload: CreateProviderRoutePayload & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3386,7 +3435,7 @@ export async function createProviderRouteCandidate(
 export async function updateProviderRouteCandidate(
   modelId: string,
   routeId: string,
-  payload: UpdateProviderRouteCandidatePayload & RouteCapabilityEdit,
+  payload: UpdateProviderRouteCandidatePayload & RouteCapabilityEdit & RouteSaveConfirmation,
 ): Promise<ProviderRoute> {
   const resp = await fetchWithAuth(
     API_BASE,
