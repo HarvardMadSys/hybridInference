@@ -112,14 +112,16 @@ An account with the `admin` role is not held to these rules.
 
 ## Set an organization up
 
-The Admin console has no pages for these steps yet. Call the Admin API. Each
-call takes `Authorization: Bearer <token>`. The token is `ADMIN_TOKEN`, or the
-access token of an administrator's console session, which `POST /auth/login`
-returns as `access_token`.
+Do these steps on the **Organizations** tab of the Admin console, or call
+the Admin API. Each call takes `Authorization: Bearer <token>`. The token is
+`ADMIN_TOKEN`, or the access token of an administrator's console session,
+which `POST /auth/login` returns as `access_token`.
 
 1. **Connect the identity provider** as [Single Sign-On](sso.md) describes,
    and note the `id` of its entry in `SSO_PROVIDERS`.
-2. **Make the organization** from that SSO connection:
+2. **Make the organization** from that SSO connection. In the console, select
+   **New organization** and give a name, the connection and a monthly limit.
+   With the API:
 
    ```bash
    curl -s https://your-gateway.example/admin/organizations \
@@ -132,8 +134,10 @@ returns as `access_token`.
    number of accounts that had signed in through the connection and are now
    members. Leave `monthly_limit_usd` out for an organization without a limit.
 3. **Give the first administrator the role.** The person signs in through the
-   SSO connection once, which makes the account a member. Find the account in
-   **Admin → Users** and copy its user id. Then:
+   SSO connection once, which makes the account a member. In the console, open
+   the organization, go to **Settings**, choose the member under
+   **Organization administrators** and select **Add administrator**. With the
+   API, find the account in **Admin → Users** and copy its user id. Then:
 
    ```bash
    curl -s -X PUT \
@@ -385,11 +389,18 @@ organization, and the role of the account there, or `null`.
 `GET /admin/users/{user_id}/detail` has the same field.
 
 The account of a member of a suspended organization is `active` itself. The
-`status` of its organization shows the suspension.
+`status` of its organization shows the suspension. The **Organization**
+column says "suspended" under the name of such an organization, and the
+details of the account say that the gateway refuses the account.
 
 ## See each organization and its usage
 
-`GET /admin/organizations` lists the organizations with the usage of a period:
+The **Organizations** tab of the Admin console shows the organizations with
+the usage of a period: the totals, a tab for each status, a search by name or
+domain, and a sort on each figure. Select a row to open the pages of its
+organization.
+
+`GET /admin/organizations` gives the same list:
 
 ```bash
 curl -s "https://your-gateway.example/admin/organizations?period=7d&sort_by=spend&order=desc" \
@@ -429,6 +440,11 @@ compared with.
 
 ### The pages of one organization
 
+In the console, the pages of one organization are the five pages of the
+organization console, below `/dashboard/admin/organizations/{id}`. Its
+**Settings** page also has what only you change: the status, the SSO
+connections, the administrators and the monthly limit of the organization.
+
 Each route below `/user/organization` in
 [What an organization administrator sees](#what-an-organization-administrator-sees)
 and
@@ -458,7 +474,9 @@ Things to know:
 
 ### Suspend and restore
 
-To suspend an organization is to stop its members and to change nothing else:
+To suspend an organization is to stop its members and to change nothing else.
+In the console, select **Suspend organization** on its **Settings** page, and
+**Restore organization** to undo it. Each asks one time. With the API:
 
 ```bash
 curl -s -X POST \
@@ -528,6 +546,11 @@ Things to know:
 ### Delete
 
 A delete cannot be undone. To stop an organization for some time, suspend it.
+
+In the console, select **Delete organization** on the **Settings** page of
+the organization. Type its name and confirm who you are. The console always
+switches the SSO connections off. To keep them on, call the API with
+`"disable_connections": false`. With the API:
 
 ```bash
 curl -s -X DELETE \

@@ -623,7 +623,8 @@ ALTER TABLE orgs
 
 - **A new tab**, `/dashboard/admin/organizations`: the totals, the status tabs with their counts, the
   search, the table with a sort on each figure, and the **New organization** dialog (a name, one SSO
-  connection or more from `available_connections`, and a monthly limit in the ledger currency).
+  connection from `available_connections`, and a monthly limit in the ledger currency). More connections
+  are attached on the Settings page (decision 18).
 - **One organization**, `/dashboard/admin/organizations/[id]/…`: the five pages. This is the first route
   of the Admin Console that has an id in the path.
 - **The same views, with the organization as an input.** Today the views of #1841 read the organization of
@@ -642,9 +643,10 @@ ALTER TABLE orgs
   (give with the confirmation of today, remove), the limit of the organization, and the status. Suspend and
   restore ask one time. Delete asks for the name (`requireText`) and for the confirmation of the
   administrator. The dialog sends as `confirm_name` the name that it compared the typed text with:
-  `requireText` does not give the typed text to the action today. It has a box **Turn off the SSO
-  connections of this organization**, which is checked. The text below the box says what each choice
-  does (§5.2). A refusal of the gateway shows its message in the dialog, by its `code` (§5.1).
+  `requireText` does not give the typed text to the action today. The dialog always turns the SSO
+  connections off, as the gateway does by default, and says so; it has no choice for it (decision 17).
+  A refusal of the gateway shows its message in the dialog, by its `code` (§5.1). For `last_sign_in` the
+  dialog says to set a password first, because it cannot keep the connections on.
 - **A suspended organization** shows a line on each of its pages that says what the gateway refuses.
 - **A paused batch.** The gateway pauses a batch of a member with the reason `organization_suspended`.
   The batch pages get a sentence for this reason, beside the sentences for a spent quota. A member does
@@ -689,7 +691,7 @@ Each line is a behavior that can be observed. "Hand" says if the walk of §14 re
 | 25 | **Admin → Users** marks an account of a suspended organization, in the column and in the details | Console test | No |
 | 26 | The tab shows the totals, the rows, the status tabs, the search and the sort. A new organization appears in the list | Console tests with a stubbed API | Yes |
 | 27 | The five pages show the organization of the path. Data of a second organization that was opened before is not shown | Console test with two ids | Yes |
-| 28 | Settings: attach, detach, give and remove the administrator role, the limit, suspend, restore, and delete with the typed name and the box for the connections, which is checked at the start. Each dialog while its data loads, after a failed read, and in a retry | Console tests | Yes |
+| 28 | Settings: attach, detach, give and remove the administrator role, the limit, suspend, restore, and delete with the typed name, which always turns the connections off. Each dialog while its data loads, after a failed read, and in a retry | Console tests | Yes |
 | 29 | The catalog test and `npm run i18n:check` pass, and no existing English string changed | The two checks | No |
 | 30 | The previous release runs on a database that has the new revision | The migration test, and the restore drill of CI | No |
 
@@ -803,3 +805,10 @@ this record depends on, and `dev` gained a way to make an API key. This work fol
 | 14 | The figures of an organization start when each account became a member | The list counts from the day of the joining (§6). This replaces the last sentence of decision 10 |
 | 15 | `POST /v1/auth/keys` makes an API key for the account that approved a code | It answers `access_denied` for a member of a suspended organization, and for an account that a delete suspends while the key waits (§4.4) |
 | 16 | `GET /admin/organizations/names` gives the filter of **Admin → Users** its names | §6 keeps a call with no parameter as it was before this work, for any other client |
+
+On 2026-11-29 the author of the RFC decided after a check of the console by hand:
+
+| # | Question | Decision |
+|---|---|---|
+| 17 | Does the delete dialog offer to keep the SSO connections on? | No. The console always turns them off, which is the default of the gateway. The route keeps `disable_connections` for a call of the API, and Admin Settings turns an entry on again after the delete. A platform administrator who signs in only through such a connection gets the refusal `last_sign_in`, and sets a password first |
+| 18 | How many SSO connections does the **New organization** dialog take? | One, as the prototype of the RFC shows. The route takes one or more; the Settings page attaches the others |
