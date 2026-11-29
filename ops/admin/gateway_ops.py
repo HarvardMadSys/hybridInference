@@ -1,9 +1,11 @@
 """Gateway diagnostics, pinned-artifact deployment and isolated recovery drills.
 
 Compose arguments come from the Makefile as an argv list, never a shell command.
-Only deploy and rollback recreate application services. Each deployment keeps
-its record -- the images it is pinned to and the releases it ran -- in a state
-directory of its own, which the Makefile names after the selected distribution.
+Only deploy and rollback recreate application services, and neither starts an
+older backend image without versioned migrations on a database whose
+compatibility floor is set. Each deployment keeps its record -- the images it
+is pinned to and the releases it ran -- in a state directory of its own, which
+the Makefile names after the selected distribution.
 A restore drill runs in a throwaway PostgreSQL server with its own container,
 volume and network, never in the deployment's database server.
 """
@@ -35,6 +37,11 @@ _ARTIFACTS = "deploy/docker/docker-compose.artifacts.yml"
 _RESTORE_OVERLAY = "deploy/docker/docker-compose.restore-check.yml"
 _RESTORE_SERVICE = "restore-check"
 _GIB = 1 << 30
+#: The label of a backend image with versioned schema migrations
+#: (``deploy/docker/Dockerfile.backend``).
+_MIGRATIONS_LABEL = "org.hybridinference.schema.migrations"
+#: How ``python -m migrations status`` reports the compatibility floor.
+_FLOOR_LINE = re.compile(r"^compatibility floor: (\S+)\s*$", re.MULTILINE)
 
 # What the operations themselves raise and report; anything else is a bug.
 _FAILURES = (OSError, ValueError, subprocess.CalledProcessError, http.client.HTTPException)
@@ -295,6 +302,76 @@ def _image_environment(images: dict[str, str]) -> dict[str, str]:
     }
 
 
+def _has_migrations(image: str) -> bool:
+    """Whether backend *image* has versioned schema migrations, by its label; False if unreadable."""
+    label_format = f'{{{{ index .Config.Labels "{_MIGRATIONS_LABEL}" }}}}'
+    try:
+        label = command(
+            ["docker", "image", "inspect", "--format", label_format, image],
+            capture=True,
+            text=True,
+        ).stdout
+    except subprocess.CalledProcessError:
+        return False
+    return label.strip() == "alembic"
+
+
+def _compatibility_floor(compose: list[str], images: dict[str, str]) -> str | None:
+    """The database's compatibility floor as the backend of *images* reads it; None when unset.
+
+    This script has no database connection of its own: ``python -m migrations
+    status`` runs in a one-off container. It exits 1 when its own image would
+    refuse the database, and prints the floor all the same.
+
+    Raises:
+        ValueError: The floor could not be read.
+    """
+    if "backend" not in images:
+        raise ValueError("no running backend image to read the compatibility floor with")
+    argv = [*_artifact_command(compose), "run", "--rm", "--no-deps", "-T", "backend"]
+    argv += ["python", "-m", "migrations", "status"]
+    try:
+        output = command(
+            argv,
+            capture=True,
+            text=True,
+            env=_image_environment(images),
+            stdin=subprocess.DEVNULL,
+        ).stdout
+    except subprocess.CalledProcessError as exc:
+        output = exc.stdout or ""
+    found = _FLOOR_LINE.search(output or "")
+    if found is None:
+        raise ValueError(
+            f"the compatibility floor could not be read with backend image {images['backend']}"
+        )
+    return None if found[1] == "(none)" else found[1]
+
+
+def _refuse_without_migrations(
+    compose: list[str], image: str, migrated_with: dict[str, str]
+) -> None:
+    """Refuse to start backend *image* without migrations once the compatibility floor is set.
+
+    An image without the label predates versioned migrations: it ignores the
+    floor and creates its own tables at start. *migrated_with* are the images
+    whose backend ran the migrations the database is at; it reads the floor.
+    When the floor cannot be read, the image is refused too.
+    """
+    if _has_migrations(image):
+        return
+    without = f"it has no label {_MIGRATIONS_LABEL}=alembic, so it predates versioned migrations"
+    try:
+        floor = _compatibility_floor(compose, migrated_with)
+    except ValueError as exc:
+        raise ValueError(f"refusing to start backend image {image}: {without}, and {exc}") from exc
+    if floor is not None:
+        raise ValueError(
+            f"refusing to start backend image {image}: {without}, and the database supports "
+            f"no code older than {floor}"
+        )
+
+
 def _switch(compose: list[str], images: dict[str, str]) -> None:
     """Start the application services from *images*, without building or migrating."""
     command(
@@ -319,12 +396,19 @@ def _wait(args: argparse.Namespace) -> None:
 
 
 def _restore_previous(
-    args: argparse.Namespace, previous: dict[str, str], failure: BaseException
+    args: argparse.Namespace,
+    previous: dict[str, str],
+    failure: BaseException,
+    migrated_with: dict[str, str],
 ) -> NoReturn:
-    """Start the images that ran before the deploy again, accept them, and report why."""
+    """Start the images that ran before the deploy again, accept them, and report why.
+
+    *migrated_with* are the deploy's images, whose backend ran the migrations.
+    """
     reason = describe(failure)
     print(f"Deployment not accepted ({reason}); restoring the previous images", file=sys.stderr)
     try:
+        _refuse_without_migrations(args.compose, previous["backend"], migrated_with)
         _switch(args.compose, previous)
         _wait(args)
     except BaseException as restore_failure:
@@ -360,7 +444,7 @@ def deploy(args: argparse.Namespace) -> None:
         _switch(args.compose, images)
         _wait(args)
     except BaseException as failure:  # Ctrl-C and a short read too: never leave it half-switched
-        _restore_previous(args, previous, failure)
+        _restore_previous(args, previous, failure, images)
     # Only an accepted release becomes the one later commands start, and the
     # one before it what a rollback returns to; a failed attempt changes neither.
     _write_json(args.state / "previous.json", previous)
@@ -382,6 +466,12 @@ def rollback(args: argparse.Namespace) -> None:
         _IMAGE_ID.fullmatch(value) or _DIGEST.fullmatch(value) for value in previous.values()
     ):
         raise ValueError("Recorded rollback artifacts are invalid")
+    # The running backend ran the migrations the database is at; the recorded
+    # console only completes the images Compose needs to read the file.
+    running = _running_images(args.compose)
+    _refuse_without_migrations(
+        args.compose, previous["backend"], {"frontend": previous["frontend"], **running}
+    )
     _switch(args.compose, previous)
     # Pinned as soon as they run, accepted or not: a later `make up` must keep
     # what the operator rolled back to, never start the release they left.
