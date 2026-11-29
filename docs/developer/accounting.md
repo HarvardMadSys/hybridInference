@@ -93,5 +93,5 @@ If a distribution's own revisions already created these objects, with the same `
 
 1. Keep its released revisions (files, ids and parents), so a database that ran them never runs them again.
 2. Add one empty merge revision: `down_revision = ("<distribution head>", "0022_ledger_currency")`.
-3. Upgrade. `0022_ledger_currency` checks the function digest (`SYNC_FUNCTION_SHA256`), adds only what is missing, converts no amount, and replaces only the `account_quotas` and `organizations` bridge functions. It refuses a CNY database whose shared reservations or reconciliations lack native amounts. It does not raise the compatibility floor, so the distribution's previous image keeps starting.
+3. Upgrade. `0022_ledger_currency` checks the function digest (`SYNC_FUNCTION_SHA256`), adds only what is missing, converts no amount, and replaces only the `account_quotas` and `organizations` bridge functions, which `0030_legacy_orgs_unused` drops later. It refuses a CNY database whose shared reservations or reconciliations lack native amounts. It does not raise the compatibility floor, so the distribution's previous image keeps starting.
 4. Keep `accounting.currency` declared in `SITE_CONFIGURATION`.
