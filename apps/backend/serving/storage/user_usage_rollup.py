@@ -288,44 +288,46 @@ _METRICS_FOR_IDS_SQL = metrics_sql("= ANY($1::text[])")
 
 
 def request_counts_sql(user_match: str) -> str:
-    """SQL for ``user_id`` and ``request_count`` in a span of UTC days, per matching user.
+    """SQL for ``user_id``, ``day`` and ``request_count`` in a span of UTC days.
 
+    One row for each matching user and each UTC ``day`` (``date``) with a
+    logged request, so that a caller can drop the days it does not count.
     ``$1`` and ``$2`` are the first and the last day of the span (``date``).
     The three parts of :func:`metrics_sql` that have a day, each held to the
     span: the stored days, the days from the settled one on, and the days with
     no coverage row. A row with no timestamp is in no day and is not counted.
-    Users with no logged row in the span are absent from the result.
     """
     first, end = _day_start("$1::date"), _day_start("$2::date + 1")
+    day = "(l.timestamp AT TIME ZONE 'UTC')::date"
     return f"""
-SELECT user_id, SUM(request_count)::bigint AS request_count
+SELECT user_id, day, SUM(request_count)::bigint AS request_count
 FROM (
-    SELECT d.user_id, d.request_count
+    SELECT d.user_id, d.day, d.request_count
     FROM user_usage_daily d
     JOIN user_usage_daily_coverage c ON c.day = d.day AND c.definition = {_CURRENT}
     WHERE d.user_id {user_match}
       AND d.day >= $1::date AND d.day <= $2::date AND d.day < {SETTLED_DAY_SQL}
     UNION ALL
-    SELECT l.user_id, COUNT(*)
+    SELECT l.user_id, {day}, COUNT(*)
     FROM api_logs l
     WHERE l.user_id {user_match}
       AND l.timestamp >= GREATEST({_day_start(SETTLED_DAY_SQL)}, {first})
       AND l.timestamp < {end}
-    GROUP BY l.user_id
+    GROUP BY 1, 2
     UNION ALL
     SELECT counted.*
     FROM ({_GAP_RUNS_SQL}) gap
     CROSS JOIN LATERAL (
-        SELECT l.user_id, COUNT(*)
+        SELECT l.user_id, {day}, COUNT(*)
         FROM api_logs l
         WHERE l.user_id {user_match}
           AND l.timestamp >= GREATEST({_day_start("gap.first_day")}, {first})
           AND l.timestamp < LEAST({_day_start("gap.end_day")}, {end})
-        GROUP BY l.user_id
+        GROUP BY 1, 2
     ) counted
     WHERE gap.end_day > $1::date AND gap.first_day <= $2::date
 ) parts
-GROUP BY user_id
+GROUP BY user_id, day
 """
 
 

@@ -103,7 +103,8 @@ class OrganizationListItem(OrganizationResponse):
     """One organization in the list of the platform administrator.
 
     The usage is that of the period the list was asked for, and null in a list
-    that was asked for no period.
+    that was asked for no period. It starts on the day each account became a
+    member, as on the pages of the organization.
     """
 
     #: The email domains of its SSO connections.

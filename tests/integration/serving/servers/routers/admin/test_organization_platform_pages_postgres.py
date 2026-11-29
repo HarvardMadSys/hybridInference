@@ -102,7 +102,11 @@ def _names(listed: dict[str, Any]) -> list[str]:
 async def test_the_list_gives_the_figures_that_the_overview_of_an_organization_gives(
     app, idp, store, clean_organizations, members_sign_straight_in
 ):
-    """One period, two readers: the row of the list and the Overview of the organization."""
+    """One period, two readers: the row of the list and the Overview of the organization.
+
+    Each counts from the day an account became a member: Bob's requests of ten
+    days ago are from before he joined.
+    """
     state = await _organization_with_an_administrator(app, idp, store)
     root, root_headers = state["root"]
     alice, alice_headers, alice_id = state["alice"]
@@ -111,6 +115,13 @@ async def test_the_list_gives_the_figures_that_the_overview_of_an_organization_g
     outsider_id = await existing_user(store, "someone@elsewhere.org")
     now = datetime.now(UTC)
     earlier = [now - timedelta(days=2), now - timedelta(days=10)]
+    async with clean_organizations.acquire() as conn:
+        for user_id, days_ago in ((alice_id, 5), (bob_id, 7)):
+            await conn.execute(
+                "UPDATE org_memberships SET joined_at = $2 WHERE user_id = $1",
+                user_id,
+                now - timedelta(days=days_ago),
+            )
     await _usage(clean_organizations, bob_id, requests=3, cost="1.50", at=now)
     await _usage(clean_organizations, alice_id, requests=2, cost="0.50", at=earlier[0])
     await _usage(clean_organizations, bob_id, requests=4, cost="2.00", at=earlier[1])
@@ -118,7 +129,7 @@ async def test_the_list_gives_the_figures_that_the_overview_of_an_organization_g
     await _usage(clean_organizations, outsider_id, requests=5, cost="9.00", at=now)
     await _month_counter(clean_organizations, organization_id, 3.25)
     days = [moment.date() for moment in earlier]
-    expected = {"1d": (1.5, 3), "7d": (2.0, 5), "30d": (4.0, 9)}
+    expected = {"1d": (1.5, 3), "7d": (2.0, 5), "30d": (2.0, 5)}
 
     async def both(period: str) -> tuple[dict, dict]:
         [row] = (await _listed(root, root_headers, f"period={period}"))["organizations"]

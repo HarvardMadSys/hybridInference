@@ -304,8 +304,8 @@ _THIS_MONTH = "to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-D
 _SINCE_JOINED_LOG = "l.timestamp >= s.joined_at"
 _SINCE_JOINED_DAY = "c.day >= to_char(s.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
 
-#: The logged requests of each member of any organization in a span of UTC
-#: days (``$1``, ``$2``), from the rollup behind the Admin user list.
+#: The logged requests of each member of any organization on each UTC day of a
+#: span (``$1``, ``$2``), from the rollup behind the Admin user list.
 _MEMBER_REQUEST_COUNTS = user_usage_rollup.request_counts_sql(
     "IN (SELECT user_id FROM org_memberships)"
 )
@@ -742,7 +742,8 @@ class PostgresOrganizationsMixin:
         - ``administrators``: its members with the administrator role.
 
         With *first_day* and *last_day*, also the usage of its members in that
-        span:
+        span, from the day each became a member (:data:`_SINCE_JOINED_DAY`), as
+        the pages of the organization count it:
 
         - ``cost_usd`` and ``cost_amount``: what they spent, from the cost
           counters (``user_daily_cost``), as :meth:`get_organization_usage`
@@ -750,7 +751,9 @@ class PostgresOrganizationsMixin:
         - ``requests``: their logged requests, free and failed ones too, from
           the rollup behind the Admin user list
           (:func:`serving.storage.user_usage_rollup.request_counts_sql`). The
-          request log is read only for the days the rollup does not hold.
+          request log is read only for the days the rollup does not hold. The
+          rollup counts by UTC day, so the day of the joining counts whole here
+          too, where :meth:`get_organization_usage` starts at the instant.
 
         One read for each of these and one for the organizations: three, or
         five with a span. The number does not grow with the number of
@@ -766,10 +769,11 @@ class PostgresOrganizationsMixin:
             ]
             if first_day is not None and last_day is not None:
                 spent = await conn.fetch(
-                    "SELECT m.organization_id, SUM(c.cost_usd) AS cost_usd, "
+                    "SELECT s.organization_id, SUM(c.cost_usd) AS cost_usd, "
                     f"SUM({_AMOUNT}) AS cost_amount "
-                    "FROM user_daily_cost c JOIN org_memberships m ON m.user_id = c.user_id "
-                    "WHERE c.day >= $1 AND c.day <= $3 GROUP BY m.organization_id",
+                    "FROM user_daily_cost c JOIN org_memberships s ON s.user_id = c.user_id "
+                    f"WHERE c.day >= $1 AND c.day <= $3 AND {_SINCE_JOINED_DAY} "
+                    "GROUP BY s.organization_id",
                     first_day.isoformat(),
                     rate,
                     last_day.isoformat(),
@@ -780,6 +784,7 @@ class PostgresOrganizationsMixin:
                         "SELECT m.organization_id, SUM(r.request_count)::bigint AS requests "
                         f"FROM ({_MEMBER_REQUEST_COUNTS}) r "
                         "JOIN org_memberships m ON m.user_id = r.user_id "
+                        "WHERE r.day >= (m.joined_at AT TIME ZONE 'UTC')::date "
                         "GROUP BY m.organization_id",
                         first_day,
                         last_day,

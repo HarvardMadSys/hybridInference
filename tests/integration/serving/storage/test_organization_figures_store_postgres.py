@@ -50,6 +50,13 @@ async def test_the_figures_of_a_span_are_those_of_its_days_stored_in_the_rollup_
     first, last = today - timedelta(days=5), today - timedelta(days=3)
     second = timedelta(seconds=1)
     days = [first - timedelta(days=1), first, first + timedelta(days=1), last, today - timedelta(2)]
+    async with pool.acquire() as conn:
+        # Members since long before the span, so that each of its days counts.
+        await conn.execute(
+            "UPDATE org_memberships SET joined_at = $2 WHERE user_id = ANY($1::text[])",
+            [member, other],
+            _midnight(first) - timedelta(days=30),
+        )
 
     async def figures() -> tuple[int, float]:
         rows = await op_store.list_organizations(first_day=first, last_day=last)
@@ -111,6 +118,65 @@ async def test_the_figures_of_a_span_are_those_of_its_days_stored_in_the_rollup_
                 "DELETE FROM user_usage_daily WHERE user_id = ANY($1::text[])",
                 [member, other, outsider],
             )
+
+
+async def test_the_figures_start_on_the_day_an_account_became_a_member(store):
+    """What an account did before it joined is not counted, as on the organization's pages.
+
+    The cost counters and the rollup hold UTC days, so the day of the joining
+    counts whole.
+    """
+    op_store, pool = store
+    member = await _account(op_store, "fj1")
+    await _organization(op_store, "fj", ("itest-fj", [member]))
+    today = datetime.now(UTC).date()
+    first, last = today - timedelta(days=5), today - timedelta(days=3)
+    joined = _midnight(first + timedelta(days=1)) + timedelta(hours=12)
+    days = [first, first + timedelta(days=1), last]
+
+    async def figures() -> tuple[int, float]:
+        rows = await op_store.list_organizations(first_day=first, last_day=last)
+        [row] = [row for row in rows if row["id"] == "o-itest-fj"]
+        return row["requests"], float(row["cost_usd"])
+
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE org_memberships SET joined_at = $2 WHERE user_id = $1", member, joined
+            )
+            # The day before the joining, earlier on its day, and a day after it.
+            for at in (
+                _midnight(first) + timedelta(hours=1),
+                joined - timedelta(hours=6),
+                _midnight(last) + timedelta(hours=1),
+            ):
+                await _request(conn, member, at)
+            await conn.executemany(
+                "INSERT INTO user_daily_cost (user_id, day, cost_usd) VALUES ($1, $2, $3)",
+                [
+                    (member, first.isoformat(), 2),
+                    (member, (first + timedelta(days=1)).isoformat(), 4),
+                    (member, last.isoformat(), 8),
+                ],
+            )
+        counted = (2, 12.0)
+
+        # Counted from the request log, then from the rollup.
+        async with pool.acquire() as conn, conn.transaction():
+            await user_usage_rollup.invalidate_days(conn, days)
+        assert await figures() == counted
+        async with pool.acquire() as conn:
+            await user_usage_rollup.fill_days(conn, days)
+        assert await figures() == counted
+        # The spend is what the pages of the organization show for the span.
+        usage = await op_store.get_organization_usage("o-itest-fj", first_day=first, last_day=last)
+        assert sum(float(day["cost_usd"]) for day in usage["spend_days"]) == counted[1]
+    finally:
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("DELETE FROM api_logs WHERE request_id LIKE $1", TAG + "%")
+            await conn.execute("DELETE FROM user_daily_cost WHERE user_id = $1", member)
+            await user_usage_rollup.invalidate_days(conn, days)
+            await conn.execute("DELETE FROM user_usage_daily WHERE user_id = $1", member)
 
 
 async def test_an_organization_with_no_usage_has_zero_figures_and_its_administrators(store):
