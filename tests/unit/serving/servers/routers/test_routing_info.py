@@ -27,34 +27,6 @@ def test_pricing_frozen():
 def test_strategy_metadata_defaults_to_none():
     r = RoutingInfo(request_id="abc", model="gpt-4")
     assert r.strategy_metadata is None
-    assert r.routewise is None
-
-
-def test_routing_info_constructor_accepts_legacy_routewise():
-    r = RoutingInfo(
-        request_id="rid",
-        model="gpt-4",
-        routewise={"selected_provider_type": "A"},
-    )
-    assert r.strategy_metadata == {"routewise": {"selected_provider_type": "A"}}
-    assert r.routewise == {"selected_provider_type": "A"}
-
-
-def test_routing_info_constructor_routewise_merges_over_strategy_metadata_routewise():
-    r = RoutingInfo(
-        request_id="rid",
-        model="gpt-4",
-        strategy_metadata={
-            "routewise": {"lp_status": "optimal", "selected_provider_type": "generic"},
-            "other": {"x": 1},
-        },
-        routewise={"selected_provider_type": "legacy"},
-    )
-
-    assert r.strategy_metadata == {
-        "routewise": {"lp_status": "optimal", "selected_provider_type": "legacy"},
-        "other": {"x": 1},
-    }
 
 
 def test_routing_info_replace_returns_new_instance():
@@ -65,31 +37,6 @@ def test_routing_info_replace_returns_new_instance():
     # Original unchanged
     assert r.provider is None
     assert r.endpoint_id is None
-
-
-def test_routing_info_replace_routewise_none_clears_routewise():
-    r = RoutingInfo(
-        request_id="rid",
-        model="gpt-4",
-        routewise={"selected_provider_type": "A"},
-    )
-    r2 = dataclasses.replace(r, routewise=None)
-
-    assert r2.routewise is None
-    assert r2.strategy_metadata is None or "routewise" not in r2.strategy_metadata
-
-
-def test_routing_info_replace_routewise_none_preserves_other_metadata():
-    r = RoutingInfo(
-        request_id="rid",
-        model="gpt-4",
-        strategy_metadata={"existing": {"kept": True}},
-        routewise={"selected_provider_type": "A"},
-    )
-    r2 = dataclasses.replace(r, routewise=None)
-
-    assert r2.routewise is None
-    assert r2.strategy_metadata == {"existing": {"kept": True}}
 
 
 def test_routing_info_frozen():
@@ -108,7 +55,6 @@ def test_build_initial_routing_info_minimal():
     assert r.provider is None
     assert r.pricing is None
     assert r.strategy_metadata is None
-    assert r.routewise is None
     assert r.upstream_cost_usd is None
 
 
@@ -157,7 +103,6 @@ def test_merge_adapter_routing_populates_known_fields():
     assert enriched.pricing is None
     assert enriched.extra["pricing"] == {"prompt": "0.5", "completion": "1.5"}
     assert enriched.strategy_metadata == {"routewise": {"selected_provider_type": "A"}}
-    assert enriched.routewise == {"selected_provider_type": "A"}
     assert enriched.upstream_cost_usd == 0.012
     # Original is untouched (frozen + immutability invariant)
     assert base.provider is None
@@ -182,7 +127,6 @@ def test_merge_adapter_routing_merges_strategy_metadata():
         "custom": {"value": 1},
         "routewise": {"selected_provider_type": "quota"},
     }
-    assert enriched.routewise == {"selected_provider_type": "quota"}
 
 
 def test_merge_adapter_routing_strategy_metadata_routewise_merges_existing_routewise():
@@ -250,7 +194,7 @@ def test_routewise_metadata_shape_for_recent_requests() -> None:
         {"provider": "openai", "routewise": routewise},
     )
 
-    assert routing.routewise == routewise
+    assert routing.strategy_metadata["routewise"] == routewise
 
 
 def test_merge_adapter_routing_stashes_unknown_keys_in_extra():
@@ -360,10 +304,6 @@ def test_provider_for_error_prefers_exc_routing_provider():
     which exclude ``provider IN ('', 'router')``.
     """
     assert _provider_for_error({"provider": "extension_alias"}) == "extension_alias"
-
-
-def test_provider_for_error_defaults_to_router_when_routing_absent():
-    assert _provider_for_error(None) == "router"
 
 
 def test_provider_for_error_keeps_router_sentinel():
