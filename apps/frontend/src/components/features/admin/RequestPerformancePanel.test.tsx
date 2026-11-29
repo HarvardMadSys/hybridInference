@@ -23,6 +23,9 @@ function makeGroup(overrides: Partial<AdminRequestPerfGroup> = {}): AdminRequest
     request_count: 120,
     ttft_ms: { count: 120, mean: 480.5, p10: 210, p50: 425, p90: 1250 },
     decode_throughput_tps: { count: 90, mean: 42.4, p10: 18.2, p50: 40.1, p90: 63.7 },
+    prompt_tokens: { count: 118, mean: 12480, p10: 850, p50: 9200, p90: 31000 },
+    cache_read_tokens: { count: 100, mean: 8000, p10: 0, p50: 6400.4, p90: 101000 },
+    completion_tokens: { count: 118, mean: 412.3, p10: 40, p50: 300, p90: 1_300_000 },
     ...overrides,
   };
 }
@@ -92,11 +95,12 @@ describe('RequestPerformancePanel', () => {
 
   afterEach(cleanup);
 
-  it('renders mean / median / P10 / P90 for TTFT and decode throughput', async () => {
+  it('renders mean / median / P10 / P90 for each timing and each token count', async () => {
     render(<RequestPerformancePanel {...defaultProps} />);
 
     await screen.findByText('glm-4.6:local-12003');
-    // model, endpoint, requests, then TTFT mean/median/p10/p90, then decode.
+    // model, endpoint, requests, then mean/median/p10/p90 of TTFT, decode,
+    // input tokens, cached tokens and output tokens.
     expect(rowCells('glm-4.6:local-12003')).toEqual([
       'glm-4.6',
       'glm-4.6:local-12003',
@@ -109,7 +113,98 @@ describe('RequestPerformancePanel', () => {
       '40.1',
       '18.2',
       '63.7',
+      '12.5k',
+      '9.2k',
+      '850',
+      '31.0k',
+      '8.0k',
+      '6.4k',
+      '0',
+      '101k',
+      '412',
+      '300',
+      '40',
+      '1.3M',
     ]);
+  });
+
+  it('heads the token columns after the timings', async () => {
+    render(<RequestPerformancePanel {...defaultProps} />);
+
+    await screen.findByText('glm-4.6:local-12003');
+    const groups = screen
+      .getAllByRole('columnheader')
+      .filter((th) => th.getAttribute('colspan') === '4')
+      .map((th) => th.textContent);
+    expect(groups).toEqual([
+      'TTFT',
+      'Decode (tok/s)',
+      'Input (tok)',
+      'Cached (tok)',
+      'Output (tok)',
+    ]);
+  });
+
+  it('leaves the cached columns undefined for a route that never reports caching', async () => {
+    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      groups: [
+        makeGroup({
+          cache_read_tokens: { count: 0, mean: null, p10: null, p50: null, p90: null },
+        }),
+      ],
+      truncated: false,
+    });
+
+    render(<RequestPerformancePanel {...defaultProps} />);
+
+    await screen.findByText('glm-4.6:local-12003');
+    const cells = rowCells('glm-4.6:local-12003');
+    expect(cells.slice(11, 15)).toEqual(['12.5k', '9.2k', '850', '31.0k']);
+    expect(cells.slice(15, 19)).toEqual(['—', '—', '—', '—']);
+    expect(cells.slice(19)).toEqual(['412', '300', '40', '1.3M']);
+  });
+
+  it('shows no request shape for a gateway that does not send one', async () => {
+    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      groups: [
+        makeGroup({
+          prompt_tokens: undefined,
+          cache_read_tokens: undefined,
+          completion_tokens: undefined,
+        }),
+      ],
+      truncated: false,
+    });
+
+    render(<RequestPerformancePanel {...defaultProps} />);
+
+    await screen.findByText('glm-4.6:local-12003');
+    const cells = rowCells('glm-4.6:local-12003');
+    expect(cells.slice(7, 11)).toEqual(['42.4', '40.1', '18.2', '63.7']);
+    expect(cells.slice(11)).toEqual(Array(12).fill('—'));
+  });
+
+  it('picks the token unit from the rounded figure', async () => {
+    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      groups: [
+        makeGroup({
+          prompt_tokens: { count: 5, mean: 999.6, p10: 999.4, p50: 99_960, p90: 999_960 },
+        }),
+      ],
+      truncated: false,
+    });
+
+    render(<RequestPerformancePanel {...defaultProps} />);
+
+    await screen.findByText('glm-4.6:local-12003');
+    // mean, median, P10, P90: never "1000" or "1000k".
+    expect(rowCells('glm-4.6:local-12003').slice(11, 15)).toEqual(['1.0k', '100k', '999', '1.0M']);
   });
 
   it('keeps each endpoint of a model as its own row', async () => {
@@ -132,7 +227,7 @@ describe('RequestPerformancePanel', () => {
 
     await screen.findByText('glm-4.6:zai-api');
     expect(screen.getAllByText('glm-4.6')).toHaveLength(2);
-    expect(rowCells('glm-4.6:zai-api').slice(2)).toEqual([
+    expect(rowCells('glm-4.6:zai-api').slice(2, 11)).toEqual([
       '40',
       '2.1s',
       '2.0s',
@@ -162,7 +257,7 @@ describe('RequestPerformancePanel', () => {
     render(<RequestPerformancePanel {...defaultProps} />);
 
     await screen.findByText('glm-4.6:local-12003');
-    expect(rowCells('glm-4.6:local-12003').slice(-4)).toEqual(['—', '—', '—', '—']);
+    expect(rowCells('glm-4.6:local-12003').slice(7, 11)).toEqual(['—', '—', '—', '—']);
   });
 
   it('forwards the tab filters to the API', async () => {
@@ -287,7 +382,7 @@ describe('RequestPerformancePanel', () => {
     render(<RequestPerformancePanel {...defaultProps} />);
 
     await screen.findByText('glm-4.6:local-12003');
-    expect(rowCells('glm-4.6:local-12003').slice(-4)).toEqual(['1k', '2k', '1.5k', '2.5k']);
+    expect(rowCells('glm-4.6:local-12003').slice(7, 11)).toEqual(['1k', '2k', '1.5k', '2.5k']);
   });
 
   it('notes that an outcome filter does not narrow the summary', async () => {

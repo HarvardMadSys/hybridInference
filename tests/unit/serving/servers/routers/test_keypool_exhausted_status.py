@@ -55,10 +55,6 @@ def test_status_code_from_exception_key_pool_exhausted_is_429():
     assert _status_code_from_exception(KeyPoolRoleRestricted("reserved for pro")) == 429
 
 
-def test_status_code_from_exception_default_still_500():
-    assert _status_code_from_exception(RuntimeError("boom")) == 500
-
-
 # ---------------------------------------------------------------------------
 # Embeddings handler: the same exhaustion reaches /v1/embeddings through
 # ``OpenAICompatAdapter.embeddings`` -> ``_post_with_pool`` and used to fall

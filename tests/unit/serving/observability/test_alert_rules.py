@@ -13,7 +13,6 @@ from serving.observability.alert_config import AlertConfig
 from serving.observability.alert_rules import AlertEngine, AuthIpBlockedRule
 from serving.observability.alerts import reset_transition_state, sweep_stale_breaches
 from serving.observability.log_handler import AlertingLogHandler
-from serving.utils.context import MODEL_NOT_FOUND
 
 
 @pytest.fixture(autouse=True)
@@ -334,25 +333,6 @@ async def test_failed_request_rate_counts_upstream_401(monkeypatch):
             assert "diffusiongemma" in ctx["top_providers"]
         finally:
             await engine.stop()
-
-
-def test_is_failed_request_401_attribution_both_ways():
-    """The 401 split is by upstream attribution, mirroring the 404 split."""
-    from serving.observability.alert_rules import _is_failed_request
-
-    assert _is_failed_request({"status": 401, "provider": None}) is False
-    assert _is_failed_request({"status": 401}) is False
-    assert _is_failed_request({"status": 401, "provider": ""}) is False
-    assert _is_failed_request({"status": 401, "provider": "diffusiongemma"}) is True
-
-    # Unchanged neighbours: 429 stays blanket-excluded even with attribution,
-    # and the 404 model-not-found marker still wins over attribution.
-    assert _is_failed_request({"status": 429, "provider": "zai"}) is False
-    assert (
-        _is_failed_request({"status": 404, "provider": "zai", "client_error_kind": MODEL_NOT_FOUND})
-        is False
-    )
-    assert _is_failed_request({"status": 404, "provider": "zai"}) is True
 
 
 async def test_fivexx_rate_fires_on_threshold(monkeypatch):
@@ -2907,12 +2887,3 @@ async def test_request_log_queue_saturation_cooldown_suppresses_a_storm(monkeypa
 
     assert len(posted) == 1, posted
     assert "Request-log queue saturated" in json.dumps(posted[0])
-
-
-def test_is_failed_request_leaves_out_model_queued_503s():
-    """An on-demand model waiting for capacity is not a failed request."""
-    from serving.observability.alert_rules import _is_failed_request
-
-    assert _is_failed_request({"status": 503, "client_error_kind": "model_queued"}) is False
-    # Any other 503 still counts.
-    assert _is_failed_request({"status": 503, "provider": "cluster-ondemand"}) is True

@@ -1117,6 +1117,12 @@ export interface AdminRequestPerfGroup {
   request_count: number;
   ttft_ms: AdminRequestPerfDistribution;
   decode_throughput_tps: AdminRequestPerfDistribution;
+  // The shape of the same requests, in tokens per request. The input counts its
+  // cached tokens; the cached part is defined only where the provider reported
+  // it. Absent from a gateway older than this panel.
+  prompt_tokens?: AdminRequestPerfDistribution;
+  cache_read_tokens?: AdminRequestPerfDistribution;
+  completion_tokens?: AdminRequestPerfDistribution;
 }
 
 interface AdminRequestPerfBreakdownResponse {

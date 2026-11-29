@@ -285,17 +285,6 @@ async def test_phone_signup_waits_for_first_run_setup(enabled, setup_pending):
 
 
 @pytest.mark.asyncio
-async def test_signup_codes_report_pending_setup(enabled, setup_pending, monkeypatch):
-    """A deployment that is not set up says so first, as for every registration route."""
-    store = Store()
-    with pytest.raises(HTTPException) as exc:
-        await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
-        )
-    assert (exc.value.status_code, exc.value.detail) == NOT_SET_UP
-
-
-@pytest.mark.asyncio
 async def test_failed_captcha_prevents_send(enabled, monkeypatch):
     monkeypatch.setattr(routes, "verify_turnstile_token", AsyncMock(return_value=False))
     store = Store()

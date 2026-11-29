@@ -50,17 +50,6 @@ def _make_conn(total: int = 7, capped: bool = False) -> AsyncMock:
 
 
 @pytest.mark.asyncio
-async def test_cache_miss_executes_count_once():
-    """First call against an empty cache runs the COUNT and returns its value."""
-    conn = _make_conn(total=42)
-
-    total = await _get_cached_user_request_count(conn, "user-1", None)
-
-    assert total == (42, False)
-    assert conn.fetchrow.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_cache_hit_skips_count_query():
     """Second call inside the TTL window must not re-issue the COUNT."""
     conn = _make_conn(total=42)

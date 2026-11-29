@@ -249,14 +249,19 @@ async def build_dashboard(
     order: Sequence[str] = (),
     now: int | None = None,
 ) -> dict[str, Any]:
-    """The current state of every host, GPU and engine, with served totals and recent requests."""
+    """The current state of every host, GPU and engine, with served totals and recent requests.
+
+    ``request_shape`` summarizes those requests per engine over the last
+    :data:`~serving.openinfra.store.REQUEST_SHAPE_MS`: how many tokens one reads,
+    reuses from cache and writes.
+    """
     now = now_ms() if now is None else now
     nodes, gpus, engines = await store.load_snapshot(conn, retired=retired, now=now)
     served = await store.load_served(conn, retired=retired, now=now)
     engines = order_engines(engines, order, served_tokens(served))
-    requests = await store.load_recent_requests(
-        conn, [(engine["id"], engine.get("server_id") or engine["id"]) for engine in engines]
-    )
+    engine_ids = [(engine["id"], engine.get("server_id") or engine["id"]) for engine in engines]
+    requests = await store.load_recent_requests(conn, engine_ids)
+    shapes = await store.load_request_shapes(conn, engine_ids, now - store.REQUEST_SHAPE_MS)
     node_by_id = {node["id"]: node for node in nodes}
 
     online_gpus = [gpu for gpu in gpus if gpu["status"] != "offline"]
@@ -304,6 +309,7 @@ async def build_dashboard(
         "sglang": [_engine(engine, node_by_id.get(engine["node_id"])) for engine in engines],
         "served": served,
         "requests": requests,
+        "request_shape": {"window_ms": store.REQUEST_SHAPE_MS, "servers": shapes},
     }
 
 

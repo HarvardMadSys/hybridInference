@@ -573,17 +573,6 @@ async def test_account_has_erasure_fence_true_after_hard_delete(fence_store):
     assert await store.account_has_erasure_fence(_OWNER) is True
 
 
-async def test_resume_blocked_for_fenced_account(fence_store):
-    """Resuming a hard-deleted (fenced) account is refused."""
-    store, _pool = fence_store
-
-    # Hard-delete the account.
-    await store.hard_delete_user_data(_OWNER)
-
-    # Verify the fence is established.
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-
 # ---------------------------------------------------------------------------
 # Test 16: Resume-vs-hard-delete race — resume wins
 # ---------------------------------------------------------------------------

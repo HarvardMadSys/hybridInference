@@ -1037,11 +1037,7 @@ def _discover(rows: Mapping[str, ConfigRow] | None = None) -> dict[str, Discover
             return {}
 
     return registry.discover_documents(
-        document("models"),
-        document("routing"),
-        document("alerts"),
-        document("sso"),
-        document("mcp"),
+        document("models"), document("routing"), document("alerts"), document("sso")
     )
 
 

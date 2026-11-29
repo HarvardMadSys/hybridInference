@@ -545,6 +545,91 @@ async def test_an_engines_requests_are_every_one_kept(pool):
     assert [r["input_len"] for r in doc["requests"][:3]] == [0, 1, 2]
 
 
+async def test_request_shapes_summarize_each_engines_last_hour(pool):
+    # Ten events with inputs 100..1000, a fifth of each read from cache, and
+    # outputs 10..100; an eleventh gives only its input.
+    events = [
+        {"ts": T0 - i * 1_000, "input_len": 100 * i, "cache_len": 20 * i, "output_len": 10 * i}
+        for i in range(1, 11)
+    ]
+    await ingest(
+        pool, body(engines=[engine(requests=[*events, {"ts": T0, "input_len": 1_100}])]), T0
+    )
+    # A second engine, and one that logged nothing.
+    await ingest(
+        pool,
+        body(
+            node="node-b",
+            engines=[
+                engine("chat-b", node="node-b", requests=[{"ts": T0 + 1_000, "output_len": 7}]),
+                engine("quiet", node="node-b"),
+            ],
+        ),
+        T0 + 1_000,
+    )
+    engines = [("quiet", "quiet"), ("chat-b", "chat-b"), ("chat-a", "chat-a")]
+    async with pool.acquire() as conn:
+        shapes = await store.load_request_shapes(conn, engines, T0 - store.REQUEST_SHAPE_MS)
+        # Past the window's start, only the newest events are left.
+        late = await store.load_request_shapes(conn, engines, T0 - 2_500)
+        nothing = await store.load_request_shapes(conn, [], 0)
+
+    # In the order asked for, without the engine that logged nothing.
+    assert [s["server_id"] for s in shapes] == ["chat-b", "chat-a"]
+    chat_b, chat_a = shapes
+    assert chat_a["requests"] == 11
+    # percentile_cont interpolates at (n - 1) * q: over 100..1100 that is 200,
+    # 600 and 1000; over 20..200, 38, 110 and 182.
+    assert chat_a["input_len"] == {
+        "count": 11,
+        "mean": 600.0,
+        "p10": 200.0,
+        "p50": 600.0,
+        "p90": 1000.0,
+    }
+    assert chat_a["cache_len"] == {
+        "count": 10,
+        "mean": 110.0,
+        "p10": 38.0,
+        "p50": 110.0,
+        "p90": 182.0,
+    }
+    assert chat_a["output_len"] == {
+        "count": 10,
+        "mean": 55.0,
+        "p10": 19.0,
+        "p50": 55.0,
+        "p90": 91.0,
+    }
+    # A count no event gave has no summary, not a zero.
+    assert chat_b["requests"] == 1
+    assert chat_b["input_len"] == {"count": 0, "mean": None, "p10": None, "p50": None, "p90": None}
+    assert chat_b["output_len"]["p50"] == 7.0
+
+    # T0 - 2000, T0 - 1000 and the input-only event at T0.
+    assert [(s["server_id"], s["requests"]) for s in late] == [("chat-b", 1), ("chat-a", 3)]
+    assert late[1]["input_len"]["p50"] == 200.0
+    assert nothing == []
+
+
+async def test_the_dashboard_document_carries_the_request_shape(pool):
+    old = {"ts": T0 - 10 * MINUTE, "input_len": 9_000, "output_len": 900}
+    await ingest(pool, body(engines=[engine(requests=[old])]), T0)
+    fresh = {"ts": T0 + 61 * MINUTE, "input_len": 400, "cache_len": 100, "output_len": 40}
+    await ingest(pool, body(engines=[engine(requests=[fresh])]), T0 + 61 * MINUTE)
+    async with pool.acquire() as conn:
+        doc = await dashboard.build_dashboard(conn, now=T0 + 62 * MINUTE)
+    # Both are listed as recent requests; only the one in the last hour is in the shape.
+    assert len(doc["requests"]) == 2
+    assert doc["request_shape"]["window_ms"] == 3_600_000
+    (shape,) = doc["request_shape"]["servers"]
+    assert shape["server_id"] == "chat-a"
+    assert shape["requests"] == 1
+    assert shape["input_len"]["p50"] == 400.0
+    assert shape["cache_len"]["mean"] == 100.0
+    json.dumps(doc)
+
+
 async def test_the_dashboard_document(pool):
     await ingest(
         pool,

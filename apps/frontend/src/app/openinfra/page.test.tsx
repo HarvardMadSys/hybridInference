@@ -125,14 +125,38 @@ describe('OpenInfraPage', () => {
     }
     expect(screen.queryByRole('img', { name: /^DCGM NVLink/ })).not.toBeInTheDocument();
     // Its requests, in view without opening anything, and nobody else's.
-    const table = screen.getByRole('table');
+    const [table] = screen.getAllByRole('table');
+    expect(screen.getAllByRole('table')).toHaveLength(1);
     expect(within(table).getAllByRole('row')).toHaveLength(2);
     expect(within(table).getByText('chat-model-instruct')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'More GPU charts (6)' }));
     expect(screen.getByRole('img', { name: /^DCGM NVLink/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'More engine charts and every figure' }));
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and request shape',
+      }),
+    );
     expect(screen.getAllByRole('img', { name: /\)$/ }).length).toBeGreaterThanOrEqual(28);
+    // Their shape, behind "More", above the requests.
+    const [shape, requests] = screen.getAllByRole('table');
+    expect(requests).toBe(table);
+    // Two header rows, then the one engine: its sample, then mean, median,
+    // P10 and P90 of the input, cached and output tokens of a request.
+    const shapeRows = within(shape).getAllByRole('row');
+    expect(shapeRows).toHaveLength(3);
+    expect(within(shapeRows[2]).getByRole('rowheader')).toHaveTextContent('chat-model');
+    expect(
+      within(shapeRows[2])
+        .getAllByRole('cell')
+        .map((td) => td.textContent),
+    ).toEqual([
+      '1,840',
+      ...['9.1K', '7.3K', '640', '21.5K'],
+      ...['6K', '5.2K', '0', '15K'],
+      ...['310', '180', '24', '880'],
+    ]);
+    expect(screen.getByText('tokens per request · last 60 min')).toBeInTheDocument();
     expect(screen.getByText('healthy')).toBeInTheDocument();
   });
 
@@ -250,7 +274,11 @@ describe('OpenInfraPage', () => {
     expect(
       within(screen.getByRole('button', { name: 'embed-model' })).getByText('Idle'),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'More engine charts and every figure' }));
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and request shape',
+      }),
+    );
     expect(screen.getByText('node-b · idle')).toBeInTheDocument();
     cleanup();
 
@@ -261,7 +289,7 @@ describe('OpenInfraPage', () => {
     );
     const card = await screen.findByRole('button', { name: 'embed-model' });
     expect(within(card).getByText('空闲')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '更多引擎图表和全部指标' }));
+    fireEvent.click(screen.getByRole('button', { name: '更多引擎图表、全部指标和请求形态' }));
     expect(screen.getByText('node-b · 空闲')).toBeInTheDocument();
   });
 
@@ -518,6 +546,47 @@ describe('OpenInfraPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Admin access required.');
     expect(screen.getByRole('dialog', { name: 'Export data' })).toBeInTheDocument();
     expect(api.exportOpenInfra).toHaveBeenCalledWith(30);
+  });
+});
+
+describe('OpenInfraPage, the request shape', () => {
+  const open = () =>
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and request shape',
+      }),
+    );
+
+  it('leaves a token count no request gave as unknown, not zero', async () => {
+    window.history.replaceState(null, '', '/openinfra#code-model');
+    render(<OpenInfraContent />);
+    await loaded();
+    open();
+    const [shape] = screen.getAllByRole('table');
+    const cells = within(within(shape).getAllByRole('row')[2])
+      .getAllByRole('cell')
+      .map((td) => td.textContent);
+    expect(cells.slice(1, 5)).toEqual(['20.4K', '18K', '3.1K', '46K']);
+    expect(cells.slice(5, 9)).toEqual(['—', '—', '—', '—']);
+    expect(cells.slice(9)).toEqual(['790', '520', '60', '2.1K']);
+  });
+
+  it('says so when the engine shown logged no request in the window', async () => {
+    window.history.replaceState(null, '', '/openinfra#embed-model');
+    render(<OpenInfraContent />);
+    await loaded();
+    open();
+    expect(screen.getByText('No request was logged in this window.')).toBeInTheDocument();
+  });
+
+  it('is left out for a gateway that sends none', async () => {
+    const { request_shape: _shape, ...older } = dashboard();
+    api.getOpenInfraDashboard.mockResolvedValue(ok(older));
+    render(<OpenInfraContent />);
+    await loaded();
+    open();
+    expect(screen.queryByText('Request shape distribution')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('table')).toHaveLength(1);
   });
 });
 

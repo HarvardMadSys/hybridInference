@@ -134,6 +134,8 @@ def _row(
     ttft: int | None = 500,
     latency: int | None = 4500,
     completion: int | None = 41,
+    prompt: int | None = 100,
+    cache_read: int | None = None,
     user_id: str = "user-1",
     request_type: str | None = None,
     age_days: int = 1,
@@ -150,6 +152,8 @@ def _row(
         "ttft_ms": ttft,
         "latency_ms": latency,
         "completion_tokens": completion,
+        "prompt_tokens": prompt,
+        "cache_read_tokens": cache_read,
         "user_id": user_id,
         "request_type": request_type,
         "age_days": age_days,
@@ -168,8 +172,8 @@ async def _seed(pool: asyncpg.Pool, rows: list[dict[str, Any]]) -> None:
             INSERT INTO api_logs (
                 request_id, model_id, provider, served_model_id, served_endpoint_id,
                 stream, status_code, ttft_ms, latency_ms, prompt_tokens,
-                completion_tokens, user_id, metadata, timestamp
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,100,$10,$11,$12::jsonb,$13)
+                completion_tokens, user_id, metadata, timestamp, cache_read_tokens
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$14,$10,$11,$12::jsonb,$13,$15)
             """,
             [
                 (
@@ -188,6 +192,8 @@ async def _seed(pool: asyncpg.Pool, rows: list[dict[str, Any]]) -> None:
                     if r["request_type"]
                     else "{}",
                     r.get("at") or now - timedelta(days=r["age_days"]),
+                    r["prompt_tokens"],
+                    r["cache_read_tokens"],
                 )
                 for r in rows
             ],
@@ -352,6 +358,89 @@ async def test_unmeasurable_rows_count_as_traffic_but_not_as_samples(db_logger):
     assert local.request_count == 9
     assert local.ttft_ms.count == 7
     assert local.decode_throughput_tps.count == 5
+
+
+def _summary(dist: Any) -> dict[str, Any]:
+    return {
+        "count": dist.count,
+        "mean": dist.mean,
+        "p10": dist.p10,
+        "p50": dist.p50,
+        "p90": dist.p90,
+    }
+
+
+@pytest.mark.asyncio
+async def test_request_shape_is_summarized_over_the_same_rows(db_logger):
+    """Input, cached and output tokens per request, each over the rows that report it."""
+    rows = [
+        # Five requests that report all three: inputs 1k..5k, half of each read
+        # from cache, outputs 100..500.
+        *[
+            _row(f"full-{i}", prompt=1000 * i, cache_read=500 * i, completion=100 * i)
+            for i in range(1, 6)
+        ],
+        # Usage reported, but not how much was cached: an input and an output
+        # sample, no cache sample. A zero output is a real output.
+        _row("no-cache-figure", prompt=6000, cache_read=None, completion=0),
+        # A reported zero is a cache miss, which is a sample.
+        _row("cache-miss", prompt=7000, cache_read=0, completion=700),
+        # No usage at all: traffic, but a sample of nothing. Its zero output and
+        # cache figures would otherwise drag every low percentile to zero.
+        _row("no-usage", prompt=0, cache_read=0, completion=0),
+        _row("null-usage", prompt=None, cache_read=None, completion=None),
+        # Out of scope for the whole view, so for its shape too.
+        _row("failed", status=500, prompt=90_000, cache_read=90_000, completion=90_000),
+        _row("not-streamed", stream=False, prompt=90_000, cache_read=90_000, completion=90_000),
+        # Another endpoint keeps its own shape.
+        _row("remote", served_endpoint="glm-4.6:zai-api", prompt=40, cache_read=10, completion=4),
+    ]
+    await _seed(db_logger.pool, rows)
+
+    response = await _load_request_perf_breakdown(
+        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+    )
+    by_endpoint = {g.endpoint_id: g for g in response.groups}
+    local = by_endpoint["glm-4.6:local-12003"]
+
+    def expected(values: list[float]) -> dict[str, Any]:
+        return {
+            "count": len(values),
+            "mean": round(sum(values) / len(values), 2),
+            "p10": round(_percentile_cont(values, 0.1), 2),
+            "p50": round(_percentile_cont(values, 0.5), 2),
+            "p90": round(_percentile_cont(values, 0.9), 2),
+        }
+
+    assert local.request_count == 9
+    assert _summary(local.prompt_tokens) == expected([1000, 2000, 3000, 4000, 5000, 6000, 7000])
+    assert _summary(local.cache_read_tokens) == expected([500, 1000, 1500, 2000, 2500, 0])
+    assert _summary(local.completion_tokens) == expected([100, 200, 300, 400, 500, 0, 700])
+    # By hand, so a slip in `expected` cannot hide one in the query.
+    assert local.prompt_tokens.p50 == 4000.0
+    assert local.cache_read_tokens.count == 6
+    assert local.completion_tokens.mean == round(2200 / 7, 2)
+
+    remote = by_endpoint["glm-4.6:zai-api"]
+    assert (remote.prompt_tokens.p50, remote.cache_read_tokens.p50) == (40.0, 10.0)
+    assert remote.completion_tokens.p50 == 4.0
+
+
+@pytest.mark.asyncio
+async def test_request_shape_is_undefined_when_no_request_reports_usage(db_logger):
+    """A route whose requests report no usage shows no shape, not zeros."""
+    await _seed(db_logger.pool, [_row("a", prompt=0), _row("b", prompt=None)])
+
+    response = await _load_request_perf_breakdown(
+        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+    )
+    (group,) = response.groups
+
+    empty = {"count": 0, "mean": None, "p10": None, "p50": None, "p90": None}
+    assert group.request_count == 2
+    assert _summary(group.prompt_tokens) == empty
+    assert _summary(group.cache_read_tokens) == empty
+    assert _summary(group.completion_tokens) == empty
 
 
 @pytest.mark.asyncio

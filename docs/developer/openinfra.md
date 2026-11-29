@@ -227,7 +227,13 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
   `sglang`, in tab order), the requests and tokens served in the last hour and
-  day, and each engine's 40 most recent requests.
+  day, each engine's 40 most recent requests, and under `request_shape` each
+  engine's request shape over the last hour: the mean and the 10th, 50th and
+  90th percentile of the input, cached and output tokens of a request
+  (`input_len`, `cache_len`, `output_len`), each with the `count` of request
+  events that gave it. The events are the reporter's sample, not every request,
+  and only an engine's newest 200 are kept, so a busy engine's shape covers
+  those, a shorter span than the hour.
 - `GET /public-openinfra/requests?engine=`: every request event the gateway
   keeps for one engine (its newest 200), newest first, for the page's **Show
   every request kept**. An engine that has never reported, or a retired one,

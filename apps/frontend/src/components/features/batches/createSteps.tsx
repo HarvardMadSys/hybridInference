@@ -481,6 +481,8 @@ export function ConfigureStep({
     maxTokensAllowed ? null : 'max_tokens',
   ].filter(Boolean);
   const others = Object.entries(identified.other_params);
+  // Absent from an older gateway, which lists every parameter.
+  const otherParamsOtherRows = identified.other_params_other_rows ?? 0;
   const nameInvalid = !draft.name.trim() || draft.name.length > 128;
   const modelMissing = draft.modelMode === 'override' ? !draft.model : !fileModelUsable;
   return (
@@ -671,10 +673,10 @@ export function ConfigureStep({
           {others.map(([key, count]) => `${key} (${count})`).join(' · ')}
           {/* The report lists the first 50 names and counts, once each, the lines
               carrying any other: a count of lines, not of names. */}
-          {identified.other_params_other_rows > 0 &&
+          {otherParamsOtherRows > 0 &&
             ` · ${fill(
               t('batches.create.other_params_more', 'and others not listed here, on {count} lines'),
-              { count: identified.other_params_other_rows.toLocaleString() },
+              { count: otherParamsOtherRows.toLocaleString() },
             )}`}
         </p>
       )}

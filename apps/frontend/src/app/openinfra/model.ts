@@ -158,6 +158,7 @@ export interface DashboardView {
   kpis: ViewKpis;
   served: OpenInfraDashboard['served'];
   requests: OpenInfraDashboard['requests'];
+  request_shape?: OpenInfraDashboard['request_shape'];
 }
 
 /** The snapshot's figures, plus the rates a deployment's tiles add. */
@@ -214,6 +215,10 @@ export function filterDash(data: OpenInfraDashboard, deployId: string): Dashboar
       ram_total_mb: sum(nodes.map((item) => item.mem_total_mb)),
     },
     requests: data.requests.filter((r) => r.server_id === server.id),
+    request_shape: data.request_shape && {
+      ...data.request_shape,
+      servers: data.request_shape.servers.filter((s) => s.server_id === server.id),
+    },
   };
 }
 

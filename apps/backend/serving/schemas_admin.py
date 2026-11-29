@@ -1106,6 +1106,22 @@ class AdminRequestPerfGroup(BaseModel):
     request_count: int
     ttft_ms: AdminRequestPerfDistribution
     decode_throughput_tps: AdminRequestPerfDistribution
+    # The shape of the same requests, in tokens per request: what each asked the
+    # route to read and write, which is what its TTFT and decode rate answer to.
+    # ``prompt_tokens`` is the whole input, cached tokens included, and
+    # ``cache_read_tokens`` the part of it read from cache. Input and output are
+    # defined on requests whose usage was reported (a positive prompt count);
+    # the cached part only where the provider also said how much it reused, so
+    # an endpoint that never reports caching shows no figure instead of zeros.
+    prompt_tokens: AdminRequestPerfDistribution = Field(
+        default_factory=lambda: AdminRequestPerfDistribution(count=0)
+    )
+    cache_read_tokens: AdminRequestPerfDistribution = Field(
+        default_factory=lambda: AdminRequestPerfDistribution(count=0)
+    )
+    completion_tokens: AdminRequestPerfDistribution = Field(
+        default_factory=lambda: AdminRequestPerfDistribution(count=0)
+    )
 
 
 class AdminRequestPerfBreakdownResponse(BaseModel):

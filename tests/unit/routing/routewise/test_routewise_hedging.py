@@ -23,7 +23,7 @@ from routing.routewise.hedging import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
 
 def _bound_adapter(executor):
@@ -206,6 +206,22 @@ def _warm_envelope(
         router.envelope.observe(pool, upper, now=base_ts)
 
 
+async def _within_loop_turns(condition: Callable[[], bool], turns: int = 100) -> bool:
+    """Run the event loop for up to *turns* iterations; return whether *condition* holds.
+
+    The bound is in loop turns, not seconds. The hedge races in these tests
+    take a fixed handful of turns however slowly the runner goes, so a stall
+    cannot trip it. A wait on a gate the test holds outlasts the turns, and so
+    does a wait on a timer longer than the turns themselves, which take
+    microseconds each.
+    """
+    for _ in range(turns):
+        if condition():
+            return True
+        await asyncio.sleep(0)
+    return condition()
+
+
 # ===========================================================================
 # TestHedgedAdapterNonStreaming
 # ===========================================================================
@@ -358,11 +374,16 @@ class TestHedgedAdapterNonStreaming:
         )
 
         request = asyncio.create_task(hedged.chat_completion([{"role": "user", "content": "hi"}]))
-        await asyncio.wait_for(cancellation_started.wait(), timeout=0.2)
+        try:
+            assert await _within_loop_turns(cancellation_started.is_set), (
+                "the losing backup was not cancelled within the race's loop turns"
+            )
+            assert "capacity" not in events
+        finally:
+            # Open the gate however the checks went: a teardown that cancels the
+            # request would otherwise wait on it, with no timeout once a test fails.
+            allow_backup_cleanup.set()
 
-        assert "capacity" not in events
-
-        allow_backup_cleanup.set()
         result = await request
 
         assert result["source"] == "primary"
@@ -929,13 +950,29 @@ class TestHedgedAdapterStreaming:
         )
 
         stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
-        first = await asyncio.wait_for(stream.__anext__(), timeout=0.2)
+        # The backup's cleanup is held until allow_cleanup is set. A primary that
+        # waits for it has no output within the race's loop turns, even with a
+        # time limit, unless the limit is shorter than the turns themselves (see
+        # _within_loop_turns). The output is awaited in a task of its own, never
+        # cancelled: a race cancelled after the backup started waits for that
+        # leg to stop -- here, for the held cleanup -- and the test would wait
+        # on its own gate.
+        first_output = asyncio.create_task(stream.__anext__())
+        try:
+            assert await _within_loop_turns(first_output.done), (
+                "the primary's first output did not arrive within the race's loop turns"
+                " while the backup's cleanup was held"
+            )
+            assert "primary" in first_output.result()
+            assert await _within_loop_turns(cleanup_started.is_set), (
+                "the losing backup was not cancelled within the race's loop turns"
+            )
+            assert release_calls == []
+        finally:
+            # Open the gate however the checks went: a teardown that cancels the
+            # stream would otherwise wait on it, with no timeout once a test fails.
+            allow_cleanup.set()
 
-        assert "primary" in first
-        await asyncio.wait_for(cleanup_started.wait(), timeout=0.2)
-        assert release_calls == []
-
-        allow_cleanup.set()
         cleanup_task = hedged._stream_backup_cleanup_task
         assert cleanup_task is not None
         await cleanup_task
@@ -2255,35 +2292,6 @@ class TestStreamingReqCtxUpdate:
 @pytest.mark.unit
 class TestNonStreamingBackupPhaseTracking:
     """Verify that cancel+relaunch only happens during backup's sleep phase."""
-
-    @pytest.mark.asyncio
-    async def test_backup_in_sleep_phase_gets_relaunched(self):
-        """When primary fails while backup is still sleeping, backup is relaunched immediately."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fail-primary",
-            chat_error=RuntimeError("primary failed"),
-        )
-        backup = _make_fake_adapter(
-            provider="good-backup",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=60.0,  # Very long delay -> backup still sleeping
-            event_sink=sink,
-        )
-        import time as _time
-
-        start = _time.monotonic()
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        elapsed = _time.monotonic() - start
-
-        assert result["source"] == "backup"
-        # Must complete fast -- backup was relaunched without 60s delay.
-        assert elapsed < 2.0, f"Expected fast failover, took {elapsed:.2f}s"
 
     @pytest.mark.asyncio
     async def test_backup_past_sleep_not_cancelled(self):

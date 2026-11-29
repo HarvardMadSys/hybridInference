@@ -491,6 +491,152 @@ export function EngineCards({ view, f }: { view: DashboardView; f: InfraFormat }
   );
 }
 
+/**
+ * The shape of each engine's requests over the last hour or so: the tokens one
+ * reads, reuses from cache and writes, as a mean and three percentiles. A
+ * gateway that sends no shape gets no card.
+ */
+export function RequestShape({ view, f }: { view: DashboardView; f: InfraFormat }) {
+  const { t } = f;
+  const shape = view.request_shape;
+  if (!shape) return null;
+  const names = new Map(view.sglang.map((s) => [s.id, s.name || s.id]));
+  // The engines of the view, in its order; an engine that left it has no row.
+  const rows = shape.servers.filter((s) => names.has(s.server_id));
+  const minutes = Math.round(shape.window_ms / 60_000);
+  const groups: Array<{
+    key: 'input_len' | 'cache_len' | 'output_len';
+    label: string;
+    title: string;
+  }> = [
+    {
+      key: 'input_len',
+      label: t('openinfra.shape.input', 'input'),
+      title: t('openinfra.shape.input_title', 'Prompt tokens per request, cached ones included'),
+    },
+    {
+      key: 'cache_len',
+      label: t('openinfra.shape.cache', 'cache'),
+      title: t('openinfra.shape.cache_title', 'Prompt tokens per request reused from cache'),
+    },
+    {
+      key: 'output_len',
+      label: t('openinfra.shape.output', 'output'),
+      title: t(
+        'openinfra.shape.output_title',
+        'Generated tokens per request, until it leaves the decode batch',
+      ),
+    },
+  ];
+  const stats = [
+    t('openinfra.shape.mean', 'mean'),
+    t('openinfra.shape.median', 'median'),
+    t('openinfra.shape.p10', 'P10'),
+    t('openinfra.shape.p90', 'P90'),
+  ];
+  return (
+    <Card>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="font-semibold text-gray-900">
+          {t('openinfra.shape.title', 'Request shape distribution')}
+        </h3>
+        <span className="text-xs text-gray-500">
+          {fill(t('openinfra.shape.window', 'tokens per request · last {minutes} min'), {
+            minutes: String(minutes),
+          })}
+        </span>
+      </div>
+      <p className="mt-1 text-xs text-gray-500">
+        {t(
+          'openinfra.shape.help',
+          'How large requests are: the tokens one reads (input), the part of those reused from cache, and the tokens it writes (output). P10 and P90 are the sizes a tenth of requests fall below and above. From the requests the engine reported, a sample of all it served; only its newest 200 are kept, so a busy engine’s span is shorter.',
+        )}
+      </p>
+      {rows.length === 0 ? (
+        <p className="mt-3 text-sm text-gray-500">
+          {t('openinfra.shape.empty', 'No request was logged in this window.')}
+        </p>
+      ) : (
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full min-w-[52rem] text-xs tabular-nums">
+            <thead className="border-b border-gray-200">
+              <tr>
+                <th
+                  scope="col"
+                  rowSpan={2}
+                  className="px-2 py-1.5 text-left align-bottom font-medium text-gray-500"
+                >
+                  {t('openinfra.shape.col_engine', 'engine')}
+                </th>
+                <th
+                  scope="col"
+                  rowSpan={2}
+                  className="px-2 py-1.5 text-right align-bottom font-medium text-gray-500"
+                >
+                  {t('openinfra.shape.col_requests', 'requests')}
+                </th>
+                {groups.map((group) => (
+                  <th
+                    key={group.key}
+                    scope="colgroup"
+                    colSpan={stats.length}
+                    title={group.title}
+                    className="border-l border-gray-200 px-2 pt-1.5 text-center font-medium text-gray-500"
+                  >
+                    {group.label}
+                  </th>
+                ))}
+              </tr>
+              <tr>
+                {groups.map((group) =>
+                  stats.map((stat, i) => (
+                    <th
+                      key={`${group.key}-${i}`}
+                      scope="col"
+                      className={`whitespace-nowrap px-2 pb-1.5 text-right font-normal text-gray-500 ${
+                        i === 0 ? 'border-l border-gray-200' : ''
+                      }`}
+                    >
+                      {stat}
+                    </th>
+                  )),
+                )}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {rows.map((row) => (
+                <tr key={row.server_id} className="text-gray-800">
+                  <th
+                    scope="row"
+                    className="max-w-[14rem] truncate px-2 py-1 text-left font-medium text-gray-900"
+                  >
+                    {names.get(row.server_id)}
+                  </th>
+                  <td className="px-2 py-1 text-right">{f.n(row.requests)}</td>
+                  {groups.map((group) => {
+                    const d = row[group.key];
+                    // A count no request gave is unknown, not zero.
+                    const values =
+                      d.count > 0 ? [d.mean, d.p50, d.p10, d.p90] : [null, null, null, null];
+                    return values.map((value, i) => (
+                      <td
+                        key={`${group.key}-${i}`}
+                        className={`px-2 py-1 text-right ${i === 0 ? 'border-l border-gray-100' : ''}`}
+                      >
+                        {f.compact(value)}
+                      </td>
+                    ));
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 /** The latest requests the view's engine logged: their shape and latency, nothing they said. */
 /** Requests listed before the reader asks for every one kept. */
 export const PREVIEW_REQUESTS = 10;
