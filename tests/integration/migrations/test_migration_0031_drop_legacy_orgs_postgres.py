@@ -242,6 +242,29 @@ async def test_ownerless_projects_stop_the_revision_and_are_named(scratch):
     assert before[2].revision == PREVIOUS
 
 
+async def test_the_command_shows_the_way_out_of_the_refusal(scratch, monkeypatch, capsys):
+    """``python -m migrations upgrade`` prints the hint of the refusal, not only its message."""
+    await mig.upgrade(scratch, PREVIOUS)
+    async with mig.connected(scratch) as conn:
+        await conn.execute(
+            "INSERT INTO organizations (id, name, kind) VALUES ('org_team', 'Team', 'team')"
+        )
+        await conn.execute(
+            "INSERT INTO projects (id, user_id, org_id, name) "
+            "VALUES ('proj_team', NULL, 'org_team', 'Secret')"
+        )
+    _command_on(scratch, monkeypatch)
+
+    with pytest.raises(Exception, match="projects without an owning account: proj_team"):
+        await asyncio.to_thread(cli.upgrade, REVISION)
+
+    err = capsys.readouterr().err
+    assert "HINT: Give each project its account" in err
+    assert "DELETE FROM projects WHERE id = '<id>'" in err
+    async with mig.connected(scratch) as conn:
+        assert (await read_state(conn)).revision == PREVIOUS
+
+
 async def test_only_code_from_0030_on_starts_on_the_result(scratch):
     await mig.upgrade(scratch, REVISION)
     chain = code_chain()
@@ -285,7 +308,11 @@ async def _serving(scratch, monkeypatch) -> None:
         await conn.execute(
             "INSERT INTO account_quotas (user_id, quota_daily_cost_usd) VALUES ('u-a', 5)"
         )
-    # ``python -m migrations upgrade``, as a deploy runs it, on this database.
+    _command_on(scratch, monkeypatch)
+
+
+def _command_on(scratch, monkeypatch) -> None:
+    """Point ``python -m migrations upgrade``, as a deploy runs it, at this database."""
     for name, value in postgres.target().app_env().items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("DB_NAME", scratch)
