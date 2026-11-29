@@ -1,6 +1,6 @@
 # Drop the organizations of revision 0015
 
-Status: accepted; release 1 is implemented (`0030_legacy_orgs_unused`), release 2 is not. The first contract revisions of this repository, as
+Status: accepted; both releases are implemented, release 1 as `0030_legacy_orgs_unused` and release 2 as `0031_drop_legacy_orgs`. The first contract revisions of this repository, as
 [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md)
 §5.1 describes them: a release stops using the objects, a later one drops them.
 
@@ -135,6 +135,34 @@ Revision `0032_drop_legacy_orgs`, a contract that raises the floor to
 The code drops the guarded delete and the old index name. The release notes mark
 the release as breaking: a backend older than release 1 refuses to start once
 the revision ran, so the oldest release to roll back to is release 1.
+
+#### Release 2 as implemented
+
+The drops need `ACCESS EXCLUSIVE` on `users` as well as on `api_keys`,
+`projects`, `org_members` and `organizations`: dropping `org_members` drops its
+foreign key to `users`, and PostgreSQL drops the key's triggers on `users`
+under that lock. Release 1 takes these tables in opposite orders. The lookups
+of a request read `api_keys`, `users` and `projects`, in that order. A sign-up
+writes `users`, `projects` and then `api_keys`. A service account holds all
+three when it takes the advisory lock of the key writers. So no fixed order of
+waits is safe, and the advisory lock first, as `0030` takes it, would deadlock
+with a service account's creation.
+
+The revision waits for one lock only, `api_keys`, while it holds no other: the
+lookups take `api_keys` first, so they queue behind it and hold nothing else.
+Then it takes `users`, `projects`, `org_members` and `organizations`, in this
+order, with `NOWAIT`. When one is busy, it rolls back to its savepoint, which
+releases `api_keys` too, and tries again 50 ms later, for 3 s. It takes no
+advisory lock. A revision that never waits while it holds a lock cannot be in a
+deadlock. In the worst case a run gives up after about 6 s and exits 75,
+having changed nothing. Requests wait for it at most 3 s at a time. The
+refusal of ownerless projects runs after the locks and before the first change.
+
+The migration tests show each order of release 1 against the revision: a
+request's key and quota lookups, a key creation, a sign-up, a service account,
+a hard delete, and a table held past 3 s while requests go on. The fixed order
+of waits deadlocks with the sign-up and the hard delete, and the advisory lock
+first deadlocks with the service account; the tests fail on both.
 
 ## Not included
 
