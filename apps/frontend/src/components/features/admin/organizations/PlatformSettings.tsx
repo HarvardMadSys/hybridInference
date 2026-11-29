@@ -164,16 +164,18 @@ export function OrganizationStatusActions({ organization }: { organization: Orga
           );
         } catch (error) {
           const code = organizationRefusal(error);
+          // Whatever the refusal, the page may be out of date: a delete that stopped half way
+          // (`delete_incomplete`) has switched the connections off, and a 404 means that another
+          // delete finished first. Read the organization and the list again.
+          void queryClient.invalidateQueries({ queryKey: organizationQueryKey(organization.id) });
+          void queryClient.invalidateQueries({ queryKey: ADMIN_ORGANIZATIONS_QUERY_KEY });
           if (
             code === 'organization_changed' ||
             code === 'settings_changed' ||
             code === 'confirm_name_mismatch'
           ) {
-            // The organization (its name) or the settings changed meanwhile: show them as they
-            // are now. This dialog keeps the name it was opened with, so the next try needs a
-            // new dialog.
-            void queryClient.invalidateQueries({ queryKey: organizationQueryKey(organization.id) });
-            void queryClient.invalidateQueries({ queryKey: ADMIN_ORGANIZATIONS_QUERY_KEY });
+            // The organization (its name) or the settings changed meanwhile. This dialog keeps
+            // the name it was opened with, so the next try needs a new dialog.
             throw new Error(
               `${getErrorMessage(error)} Close this dialog and open it again: the page now reads the organization as it is.`,
             );

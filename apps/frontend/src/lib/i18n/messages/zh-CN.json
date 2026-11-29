@@ -5029,6 +5029,14 @@
     "source": "Member restored",
     "text": "恢复成员"
   },
+  "organization.audit.event.restore": {
+    "source": "Organization restored",
+    "text": "恢复机构"
+  },
+  "organization.audit.event.suspend": {
+    "source": "Organization suspended",
+    "text": "停用机构"
+  },
   "organization.audit.event.update": {
     "source": "Organization renamed",
     "text": "机构改名"

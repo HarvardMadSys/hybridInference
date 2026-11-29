@@ -221,6 +221,10 @@ export function auditEvent(action: string, t: Translate): string {
       return t('organization.audit.event.attach', 'SSO connection attached');
     case 'organization.connection.detach':
       return t('organization.audit.event.detach', 'SSO connection detached');
+    case 'organization.suspend':
+      return t('organization.audit.event.suspend', 'Organization suspended');
+    case 'organization.restore':
+      return t('organization.audit.event.restore', 'Organization restored');
     default:
       return action;
   }
@@ -234,7 +238,8 @@ export function auditEvent(action: string, t: Translate): string {
 export function auditActor(entry: AuditEntry, t: Translate): string {
   if (entry.actor === 'platform_administrator') {
     const role = t('organization.audit.actor.platform', 'Platform administrator');
-    return entry.actor_email ? `${role} (${entry.actor_email})` : role;
+    const account = entry.actor_email || entry.actor_user_id;
+    return account ? `${role} (${account})` : role;
   }
   if (entry.actor === 'member') {
     return (
