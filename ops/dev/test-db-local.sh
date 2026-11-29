@@ -95,7 +95,8 @@ up() {
           --label org.hybridinference.role=test-database \
           "${IMAGE}" \
           -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
-          -c max_connections=500 -c shared_buffers=512MB >/dev/null 2>&1 && break
+          -c max_connections=500 -c shared_buffers=128MB \
+          -c max_wal_size=64MB -c min_wal_size=32MB >/dev/null 2>&1 && break
         ;;
       created | restarting) ;;
       *) docker start "${CONTAINER}" >/dev/null 2>&1 && break ;;
