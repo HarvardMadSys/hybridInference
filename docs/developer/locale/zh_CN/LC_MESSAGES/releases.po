@@ -284,6 +284,18 @@ msgstr ""
 "上继续可用，所以恢复旧镜像和配置就是回滚；不要运行旧镜像的迁移。如果某个版本的迁移删除了旧代码还在用的东西，它的发布说明会写明，旧后端随后会拒绝在该数据库上启动。要回退到这样的版本之前，只能恢复升级前的备份，之后的写入会丢失。没有"
 " schema 降级命令；删除卷是重置，不是回滚。"
 
+#: ../developer/releases.md:126
+msgid ""
+"From the release with `0031_drop_legacy_orgs`, the oldest release to roll "
+"back to is the one with `0030_legacy_orgs_unused`. Upgrade through that "
+"release too: from an older one, both revisions run while the older backend "
+"still serves, and it fails every sign-up, key and project creation and hard "
+"delete until the new backend starts."
+msgstr ""
+"从包含 `0031_drop_legacy_orgs` 的版本起，最早可以回滚到的是包含 "
+"`0030_legacy_orgs_unused` 的版本。升级时也要经过这个版本：如果从更早的版本直接升级，两个 revision "
+"会在旧后端仍在服务时一起运行，在新后端启动之前，旧后端的每次注册、key 和项目创建以及永久删除都会失败。"
+
 #: ../developer/releases.md:127
 msgid ""
 "`make rollback` returns to the images the last accepted `make deploy` "
