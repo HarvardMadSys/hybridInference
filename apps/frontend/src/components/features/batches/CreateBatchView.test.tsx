@@ -811,17 +811,38 @@ describe('CreateBatchView: a list the report cuts short', () => {
   it('adds nothing to the lists it gives in full', async () => {
     vi.mocked(preflightSource).mockImplementation(async (request) =>
       request.phase === 'identify'
-        ? report({ other_params: { top_p: 2 }, other_params_other_rows: 0 })
+        ? report({
+            detected: { ...report().detected, models_other_rows: 0 },
+            other_params: { top_p: 2 },
+            other_params_other_rows: 0,
+          })
         : VALID,
     );
     render(<CreateBatchView copyFrom={null} />);
     await screen.findByText('Upload data', { selector: 'h2' });
     await uploadAFile();
     expect(await screen.findByText('Model model-z: 2 lines')).toBeInTheDocument();
+    expect(screen.queryByText(/not listed here/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(await screen.findByTestId('other-params')).toHaveTextContent(
       /^Other parameters in the file, kept as they are: top_p \(2\)$/,
     );
     expect(screen.queryByText(/not listed here/)).not.toBeInTheDocument();
+  });
+
+  it("adds nothing to an older gateway's parameters, which come with no count", async () => {
+    // A gateway older than the 50-name cap lists every parameter and sends no count.
+    const { other_params_other_rows: _omitted, ...older } = report({ other_params: { top_p: 2 } });
+    vi.mocked(preflightSource).mockImplementation(async (request) =>
+      request.phase === 'identify' ? older : VALID,
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    await uploadAFile();
+    await screen.findByTestId('recognized-type');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByTestId('other-params')).toHaveTextContent(
+      /^Other parameters in the file, kept as they are: top_p \(2\)$/,
+    );
   });
 });
