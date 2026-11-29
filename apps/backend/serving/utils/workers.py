@@ -1,8 +1,8 @@
 """How many worker processes serve this deployment.
 
 State kept in process memory — RouteWise's quota accounting, the target of a
-self-restart, a local engine's queue — is only ever one worker's. Whatever must
-know whether that is the whole deployment asks here.
+self-restart — is only ever one worker's. Whatever must know whether that is the
+whole deployment asks here.
 """
 
 from __future__ import annotations

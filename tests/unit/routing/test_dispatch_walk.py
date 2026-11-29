@@ -107,7 +107,7 @@ async def test_the_walk_names_the_routes_the_request_left_the_gateway_for():
     # the breaker charges neither.
     walk = dispatch_walk(caught.value)
     assert walk is not None
-    assert (walk.sent, walk.refused, walk.unsent) == ((f"{MODEL}:timed-out",), (), ())
+    assert (walk.sent, walk.refused) == ((f"{MODEL}:timed-out",), ())
 
 
 async def test_the_walk_names_every_route_that_refused_the_request():

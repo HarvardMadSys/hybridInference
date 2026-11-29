@@ -30,11 +30,9 @@ take this request".
 Some requests never go to the process (:func:`unsupported_locally`): what its
 route cannot serve as asked goes to the cloud at once.
 
-This gateway keeps no queue for these engines. The router registers none, and a
-route whose address has an engine queue registered by another model is left out:
-a request that waited here first would reach the process late, with its arrival
-and the engine's line both misread. Both pools wrap the shared ``FixedRouter``,
-scoped to the model's declared routes and to the rest, so selection, health,
+This gateway keeps no queue for these engines: the process holds the engine's
+line. Both pools wrap the shared ``FixedRouter``, scoped to the model's
+declared routes and to the rest, so selection, health,
 affinity, execution and accounting are its own, and each step runs through
 :mod:`routing.pool_attempts`. The design is
 ``docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md``.
@@ -72,7 +70,6 @@ from serving.adapters.engine_admission import AdmissionTerms, admission_context
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     engine_address,
-    get_upstream_limiter,
     is_local_endpoint,
 )
 from serving.utils import context as req_ctx
@@ -360,7 +357,7 @@ class NimbusRouter:
     Built by the strategy registry (``build_router``) with its parameters, then
     handed the shared ``FixedRouter`` by ``ModelRouterRegistry`` through
     :meth:`attach_route_table`, scoped to its one model. A ``ManagedRouter`` with
-    nothing of its own to start: it registers no engine queue.
+    nothing of its own to start.
 
     Args:
         params: The model's validated ``router_params``.
@@ -459,7 +456,6 @@ class NimbusRouter:
         - at least one route declares the process, and at least one does not;
         - a route that declares it is self-hosted by the gateway's one
           classification, so no outbound limit queues its requests here first;
-        - its address has no engine queue registered, by any model;
         - no route of the model reaches the same address without declaring it;
         - every other route is a cloud route: a self-hosted engine with no
           process in front has no queue at all under this router;
@@ -476,7 +472,6 @@ class NimbusRouter:
             problems.append(f'no route of model {model_id!r} declares admission: "nimbus"')
         if not others:
             problems.append(f"model {model_id!r} needs a cloud route beside its declared ones")
-        limiter = get_upstream_limiter()
         addresses = set()
         for adapter in declared:
             endpoint = endpoint_id_for_adapter(adapter)
@@ -486,11 +481,6 @@ class NimbusRouter:
                 problems.append(
                     f"route {endpoint} declares admission but is not self-hosted: "
                     "set deployment_type: self_hosted"
-                )
-            if limiter.engine_queue_limit(base_url) is not None:
-                problems.append(
-                    f"route {endpoint} declares admission and its address also has an engine "
-                    "queue registered: one engine has one queue"
                 )
             modalities = set(getattr(adapter.config, "input_modalities", None) or ["text"])
             if modalities - {"text"}:
@@ -516,17 +506,8 @@ class NimbusRouter:
         return frozenset(endpoint_id_for_adapter(adapter) for adapter in self._adapters())
 
     def _local_scope(self) -> frozenset[str]:
-        """Return the model's declared endpoints, read from the live table.
-
-        One whose address has gained an engine queue since is left out: a request
-        would wait in that line before the process ever saw it.
-        """
-        limiter = get_upstream_limiter()
-        return frozenset(
-            endpoint_id_for_adapter(adapter)
-            for adapter in self._declared_adapters()
-            if limiter.engine_queue_limit(getattr(adapter.config, "base_url", None)) is None
-        )
+        """Return the model's declared endpoints, read from the live table."""
+        return frozenset(endpoint_id_for_adapter(adapter) for adapter in self._declared_adapters())
 
     def _cloud_scope(self) -> frozenset[str]:
         """Return the model's cloud endpoints, read from the live table.
@@ -569,7 +550,7 @@ class NimbusRouter:
         Never raises, as the registry refreshes every router in one pass. Routes
         an edit left breaking what the process relies on are logged; the ranges
         (:meth:`_local_scope`, :meth:`_cloud_scope`) already leave out the ones
-        that would bypass or double the engine's queue.
+        that would bypass the process.
         """
         for pool in (self._local, self._cloud):
             refresh = getattr(pool, "refresh_route_table", None)

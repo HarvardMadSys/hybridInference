@@ -1,10 +1,10 @@
-"""A non-streaming chat to a model a registered engine queue serves goes upstream as a stream.
+"""A non-streaming chat to a model an admission process answers for goes upstream as a stream.
 
-The engine's queue gives a request's place back at the engine's first output, so
-a non-streaming request would hold one for its whole generation. On the online
-chat routes it is sent upstream as a stream and buffered into the same
-non-streaming answer, whatever ``force_chat_completions_streaming`` says, unless
-only the non-streaming path can serve it (a JSON ``response_format``).
+The process beside the engine serves streams only (``ModelConfig.admission``).
+On the online chat routes a non-streaming request is sent upstream as a stream
+and buffered into the same non-streaming answer, whatever
+``force_chat_completions_streaming`` says, unless only the non-streaming path
+can serve it (a JSON ``response_format``).
 """
 
 from __future__ import annotations
@@ -19,11 +19,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig, UsageInfo
-from serving.adapters.upstream_limiter import (
-    UpstreamConcurrencyLimiter,
-    get_upstream_limiter,
-    reset_upstream_limiter,
-)
+from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, reset_upstream_limiter
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import completions
@@ -42,7 +38,7 @@ PROMPT_TOKENS, COMPLETION_TOKENS = 7, 2
 class _Engine(BaseAdapter):
     """A self-hosted engine that gives the same reply whichever way it is asked."""
 
-    def __init__(self) -> None:
+    def __init__(self, admission: str | None = None) -> None:
         super().__init__(
             ModelConfig(
                 id=MODEL,
@@ -52,6 +48,7 @@ class _Engine(BaseAdapter):
                 context_length=8192,
                 max_output_length=4096,
                 supported_params=["temperature", "max_tokens"],
+                admission=admission,
             )
         )
         self.reply = "Test response"
@@ -114,13 +111,8 @@ async def _post(engine: _Engine, **body: Any) -> Any:
         )
 
 
-def _register() -> None:
-    get_upstream_limiter().set_engine_queues(MODEL, {ENGINE_URL: 1})
-
-
-async def test_a_non_streaming_request_to_a_registered_engine_is_buffered():
-    _register()
-    engine = _Engine()
+async def test_a_non_streaming_request_to_an_admission_process_is_buffered():
+    engine = _Engine(admission="nimbus")
 
     resp = await _post(engine)
 
@@ -137,8 +129,7 @@ async def test_a_non_streaming_request_to_a_registered_engine_is_buffered():
 async def test_the_buffered_answer_is_the_non_streaming_one():
     plain_engine = _Engine()
     plain = (await _post(plain_engine)).json()
-    _register()
-    buffered_engine = _Engine()
+    buffered_engine = _Engine(admission="nimbus")
     buffered = (await _post(buffered_engine)).json()
 
     assert (plain_engine.calls, buffered_engine.calls) == (["chat"], ["stream"])
@@ -153,8 +144,7 @@ async def test_the_buffered_answer_is_the_non_streaming_one():
 
 
 async def test_a_request_asking_for_json_keeps_the_non_streaming_path():
-    _register()
-    engine = _Engine()
+    engine = _Engine(admission="nimbus")
     engine.reply = '{"ok": true}'
 
     resp = await _post(engine, response_format={"type": "json_object"})
@@ -164,7 +154,7 @@ async def test_a_request_asking_for_json_keeps_the_non_streaming_path():
     assert engine.calls == ["chat"]
 
 
-async def test_a_model_no_registered_queue_serves_stays_non_streaming():
+async def test_a_model_no_admission_process_answers_for_stays_non_streaming():
     engine = _Engine()
 
     resp = await _post(engine)
@@ -173,7 +163,7 @@ async def test_a_model_no_registered_queue_serves_stays_non_streaming():
     assert engine.calls == ["chat"]
 
 
-def test_only_the_online_routes_buffer_for_an_engine_queue():
-    assert ChatOptions.online(None).buffers_for_engine_queues
-    assert not ChatOptions.delegated().buffers_for_engine_queues
-    assert not ChatOptions.batch().buffers_for_engine_queues
+def test_only_the_online_routes_buffer_for_an_admission_process():
+    assert ChatOptions.online(None).buffers_for_admission
+    assert not ChatOptions.delegated().buffers_for_admission
+    assert not ChatOptions.batch().buffers_for_admission

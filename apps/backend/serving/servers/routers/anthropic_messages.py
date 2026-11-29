@@ -3234,7 +3234,7 @@ async def execute_messages(
                 # recovering endpoint its whole cooldown.
                 health_registry.end_dispatch(dispatch_claim)
                 latency_ms = int((time.time() - start) * 1000)
-                # A request that left its engine's queue for the cloud sent
+                # A request its admission process declined sent the engine
                 # nothing: the cloud attempt below writes its row.
                 if log_store and not spilled:
                     final_acc = _finalize_response_acc(response_acc)

@@ -56,12 +56,7 @@ from routing.streaming import (
     has_non_empty_content,
 )
 from routing.telemetry import adapter_pricing_snapshot, failed_attempt, routing_chunk
-from serving.adapters.upstream_limiter import (
-    EngineHold,
-    UpstreamQueueWaitExpired,
-    dispatch_queue_context,
-    is_local_endpoint,
-)
+from serving.adapters.upstream_limiter import EngineHold
 from serving.config.app_config import config_value, on_change
 from serving.exceptions import operator_safe_error
 from serving.utils import context as req_ctx
@@ -550,13 +545,10 @@ class DispatchWalk:
         refused: The attempts the upstream refused as a malformed request
             (``counts_as_request_refusal``), which count toward the bound on
             how many routes such a request is sent to.
-        unsent: The engines passed over at the caller's queue deadline
-            (``_left_caller_queue``): nothing was sent to them.
     """
 
     sent: tuple[str, ...] = ()
     refused: tuple[str, ...] = ()
-    unsent: tuple[str, ...] = ()
 
 
 #: The attribute :class:`DispatchWalk` is kept under on the error a walk raises.
@@ -574,39 +566,9 @@ def dispatch_walk(exc: BaseException) -> DispatchWalk | None:
     return walk if isinstance(walk, DispatchWalk) else None
 
 
-def _left_caller_queue(exc: BaseException, engine_queue_deadline: float | None) -> bool:
-    """Return whether an attempt left an engine's queue at its caller's deadline.
-
-    Only for a dispatch that carries ``RoutingRequestOptions.engine_queue_deadline``:
-    its caller decides where the request goes next, and nothing was sent. So the
-    attempt is no failure at all. It is not recorded among the failed attempts,
-    does not drop the caller's affinity -- the engine was only full, and its cache
-    still holds the conversation -- is not retried, and is never the error the
-    request is reported with while another route has one.
-    """
-    return engine_queue_deadline is not None and isinstance(exc, UpstreamQueueWaitExpired)
-
-
-def engines_left_unsent(exc: BaseException) -> tuple[str, ...]:
-    """Return the engines a failed dispatch passed over at its caller's queue deadline.
-
-    A dispatch that carries ``RoutingRequestOptions.engine_queue_deadline`` walks
-    its route as usual, and an attempt still in an engine's queue at the deadline
-    leaves it unsent (:func:`_left_caller_queue`). When every attempt left that
-    way, the dispatch raises the first one's ``UpstreamQueueWaitExpired``. When
-    another route failed, it raises that route's error, and this names the
-    engines it passed over, so the caller knows one of them could still take the
-    request.
-    """
-    walk = dispatch_walk(exc)
-    return walk.unsent if walk is not None else ()
-
-
 def _raise_surfaced_error(
     attempts: Sequence[_RouteAttempt],
     failed_attempts: list[dict[str, Any]],
-    *,
-    unsent: Sequence[tuple[BaseAdapter, BaseException]] = (),
 ) -> NoReturn:
     """Raise the error the caller is told about, once every route has failed.
 
@@ -632,11 +594,7 @@ def _raise_surfaced_error(
     An attempt cut short for the offload route is represented by its retry, if
     it had one (``_reported_attempts``).
 
-    ``unsent`` are the attempts that left their caller's queue deadline unsent
-    (``_left_caller_queue``), as ``(adapter, error)``: none of them is a failure.
-    With no failure the first is raised; otherwise the surfaced failure names
-    their engines (:func:`engines_left_unsent`). Either way the error raised
-    carries the whole walk (:class:`DispatchWalk`).
+    The error raised carries the whole walk (:class:`DispatchWalk`).
     """
     walk = DispatchWalk(
         sent=tuple(
@@ -647,19 +605,7 @@ def _raise_surfaced_error(
             for attempt in attempts
             if counts_as_request_refusal(attempt.error)
         ),
-        unsent=tuple(endpoint_id_for_adapter(adapter) for adapter, _error in unsent),
     )
-    if not attempts:
-        adapter, unsent_error = unsent[0]
-        if not isinstance(getattr(unsent_error, "_routing", None), dict):
-            unsent_error._routing = {  # type: ignore[attr-defined]
-                "provider": adapter.config.provider,
-                "base_url": adapter.config.base_url,
-                "endpoint_id": endpoint_id_for_adapter(adapter),
-                "failed_attempts": failed_attempts,
-            }
-        setattr(unsent_error, _DISPATCH_WALK, walk)
-        raise unsent_error
     reported = _reported_attempts(attempts)
     selected = _select_surfaced_error(reported)
     exc = selected.error
@@ -1018,33 +964,6 @@ def adapter_in_endpoint_scope(adapter: BaseAdapter, scope: frozenset[str] | None
         endpoint_id_for_adapter(adapter) in scope
         or getattr(adapter.config, "provider", None) in scope
     )
-
-
-def _attempt_queue_context(
-    execution: BaseAdapter,
-    *,
-    caller_deadline: float | None,
-    offload_deadline: float | None,
-    hold: EngineHold | None,
-) -> dict[str, Any]:
-    """Return the request-context entries that carry one attempt's queue terms.
-
-    With a caller's engine-queue deadline (``RoutingRequestOptions``), an
-    attempt sent to a self-hosted engine waits in that engine's queue until it,
-    and any other attempt waits as long as the limiter would: the deadline is
-    for the engine's line, not for a cloud account's slot. Without one, the
-    deadline is this router's own, for an attempt it could still offload.
-    """
-    if caller_deadline is None:
-        deadline = offload_deadline
-    else:
-        config = execution.config
-        local = is_local_endpoint(
-            getattr(config, "base_url", None),
-            deployment_type=getattr(config, "deployment_type", "auto"),
-        )
-        deadline = caller_deadline if local else None
-    return dispatch_queue_context(deadline=deadline, hold=hold)
 
 
 def _schedules_by_priority(adapter: BaseAdapter) -> bool:
@@ -1439,7 +1358,6 @@ class FixedRouter:
         endpoint_scope: frozenset[str] | None,
         required_modalities: frozenset[str] | None,
         prefill_tokens: int,
-        queue_owned: bool = False,
     ) -> _PrimaryOffload:
         """Return how a request's primary attempt relates to its offload route.
 
@@ -1449,17 +1367,13 @@ class FixedRouter:
         ``policy`` the one its stream is watched under. A caller that owns the
         candidate order (``allow_fallback`` off) gets neither: this router will
         not walk on to the offload route on its behalf. Nor does a prompt over
-        the route's max input, which can never be offloaded, nor a request whose
-        caller owns its engine-queue deadline (``queue_owned``): that caller
-        decides where the request goes when it waits too long.
+        the route's max input, which can never be offloaded.
 
         Never raises. It runs between admission and the attempt, where the
         caller holds a dispatch claim and a prefill lease it has not yet
         entered the ``try`` that returns them; an offload lookup is not worth a
         stranded claim, so a failure here routes the request without offload.
         """
-        if queue_owned:
-            return _PrimaryOffload()
         try:
             target = self._request_offload_target(
                 model_id,
@@ -1491,7 +1405,6 @@ class FixedRouter:
         endpoint_scope: frozenset[str] | None,
         required_modalities: frozenset[str] | None,
         prefill_tokens: int,
-        queue_owned: bool = False,
     ) -> tuple[FallbackOrder, OffloadPolicy | None]:
         """Return the rest of the route, in the order this request should try it.
 
@@ -1500,8 +1413,7 @@ class FixedRouter:
         dispatch scope or the request's modalities -- with the offload route, if
         the model has a usable one, placed by :class:`FallbackOrder` instead. A
         prompt over the offload route's max input does not get it at all, not
-        even last. A request whose caller owns its engine-queue deadline
-        (``queue_owned``) has no offload route: its candidates keep route order.
+        even last.
         """
         route = self.routes.get(model_id)
         if route is None:
@@ -1515,7 +1427,7 @@ class FixedRouter:
             endpoint_scope=endpoint_scope,
             required_modalities=required_modalities,
         )
-        target = None if queue_owned else self._offload_target(model_id, route, candidates)
+        target = self._offload_target(model_id, route, candidates)
         if target is not None and not target[1].takes_input(prefill_tokens):
             candidates = [entry for entry in candidates if entry[0] is not target[0]]
             target = None
@@ -2320,7 +2232,6 @@ class FixedRouter:
         require_target: bool = False,
         fingerprint: str | None = None,
         use_affinity: bool = True,
-        queue_owned: bool = False,
     ) -> BaseAdapter | None:
         """Select an adapter using weighted random selection with optional affinity.
 
@@ -2357,11 +2268,6 @@ class FixedRouter:
             use_affinity: Whether the caller's affinity pin is followed and
                 updated (``RoutingRequestOptions.affinity``). ``False`` leaves the
                 pin untouched; the prefill-aware draw still knows the caller.
-            queue_owned: Whether the caller owns this request's engine-queue
-                deadline (``RoutingRequestOptions.engine_queue_deadline``). The
-                request then has no offload route, so the one the model's
-                policy names is an ordinary candidate here, as it is in the
-                request's fallback order (``_fallback_order``).
 
         Returns:
             Selected adapter or None if no route configured / no match.
@@ -2449,9 +2355,8 @@ class FixedRouter:
         # sees it only when it is the last candidate standing. Everything below
         # then works on the reduced list, which is also what drops an affinity
         # pin left on the offload route by an earlier last-resort pick. A prompt
-        # over the route's max input does not see it even then. A request whose
-        # caller owns its engine-queue deadline has no offload route at all.
-        target = None if queue_owned else self._offload_target(model_id, route, snapshot)
+        # over the route's max input does not see it even then.
+        target = self._offload_target(model_id, route, snapshot)
         if target is not None:
             ordinary = [
                 (adapter, weight) for adapter, weight in allowed if adapter is not target[0]
@@ -2651,7 +2556,6 @@ class FixedRouter:
         require_target: bool = False,
         fingerprint: str | None = None,
         use_affinity: bool = True,
-        queue_owned: bool = False,
     ) -> tuple[BaseAdapter | None, DispatchClaim | None]:
         """Select an adapter and claim the dispatch slot for its endpoint.
 
@@ -2683,8 +2587,6 @@ class FixedRouter:
         this raises :class:`TargetUnavailableError` rather than reselecting over
         the rest -- reselecting is how a planned candidate silently becomes a
         different one.
-
-        ``queue_owned`` is passed to every selection (see :meth:`_select_adapter`).
         """
         if pin_provider:
             return (
@@ -2696,7 +2598,6 @@ class FixedRouter:
                     endpoint_scope=endpoint_scope,
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
-                    queue_owned=queue_owned,
                 ),
                 None,
             )
@@ -2723,7 +2624,6 @@ class FixedRouter:
                 require_target=require_target,
                 fingerprint=fingerprint,
                 use_affinity=use_affinity,
-                queue_owned=queue_owned,
             )
             if preferred is not None:
                 preferred_endpoint = endpoint_id_for_adapter(preferred)
@@ -2751,7 +2651,6 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 fingerprint=fingerprint,
                 use_affinity=use_affinity,
-                queue_owned=queue_owned,
             )
             if adapter is None:
                 return None, None
@@ -2915,11 +2814,6 @@ class FixedRouter:
         required_modalities = (
             routing_options.required_modalities if routing_options is not None else frozenset()
         )
-        # A caller that decides itself where a request that waited too long
-        # goes; this router then runs none of its own offload for it.
-        engine_queue_deadline = (
-            routing_options.engine_queue_deadline if routing_options is not None else None
-        )
         prefill_tokens = estimate_prefill_tokens(
             messages,
             tools=params.get("tools"),
@@ -2951,7 +2845,6 @@ class FixedRouter:
                     require_target=require_target,
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
-                    queue_owned=engine_queue_deadline is not None,
                 )
                 if primary is not None:
                     lease = self._acquire_lease(primary, prefill_tokens, affinity_key, fingerprint)
@@ -2990,7 +2883,6 @@ class FixedRouter:
             endpoint_scope=endpoint_scope,
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
-            queue_owned=engine_queue_deadline is not None,
         )
         try:
             endpoint_id = endpoint_id_for_adapter(primary)
@@ -3003,15 +2895,11 @@ class FixedRouter:
                     req_ctx.UPSTREAM_PRIORITY: self._dispatch_priority(
                         execution, endpoint_id, prefill_tokens, affinity_key, fingerprint, messages
                     ),
+                    req_ctx.UPSTREAM_QUEUE_DEADLINE: primary_plan.deadline,
                     req_ctx.UPSTREAM_DISPATCH_WATCH: primary_report,
                     # A response that arrives whole has no first token to give
-                    # a held place at the engine up on.
-                    **_attempt_queue_context(
-                        execution,
-                        caller_deadline=engine_queue_deadline,
-                        offload_deadline=primary_plan.deadline,
-                        hold=None,
-                    ),
+                    # its place at the engine up on.
+                    req_ctx.UPSTREAM_ENGINE_HOLD: None,
                 },
             ):
                 self._ensure_health(endpoint_id)
@@ -3046,25 +2934,15 @@ class FixedRouter:
                 detail=operator_safe_error(primary_error),
                 exc=primary_error,
             )
-            # Left unsent at its caller's queue deadline: no failure at all.
-            unsent: list[tuple[BaseAdapter, BaseException]] = (
-                [(execution, primary_error)]
-                if _left_caller_queue(primary_error, engine_queue_deadline)
-                else []
-            )
-            failed_attempts = [] if unsent else [failed_attempt(execution, primary_error)]
+            failed_attempts = [failed_attempt(execution, primary_error)]
             # Kept in step with ``failed_attempts`` because that list holds only
             # rendered strings; ``_raise_surfaced_error`` below needs the exception
             # objects to decide which failure the caller is told about.
-            attempts = (
-                []
-                if unsent
-                else [
-                    _RouteAttempt(
-                        primary, primary_error, primary_plan.reason, primary, primary_report.sent
-                    )
-                ]
-            )
+            attempts = [
+                _RouteAttempt(
+                    primary, primary_error, primary_plan.reason, primary, primary_report.sent
+                )
+            ]
             # Attach routing to the surfaced error so the error-log path can
             # attribute the failure to the real upstream instead of the "router"
             # sentinel — mirrors the success-path resp["_routing"] injection.
@@ -3095,7 +2973,7 @@ class FixedRouter:
                 # candidates out of the order it planned -- and would try the
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
-            if use_affinity and not unsent:
+            if use_affinity:
                 self._drop_affinity(model_id)
             refused_window = _widest_refused_window(None, primary, primary_error)
             # Every other route in declaration order, bounded by the dispatch
@@ -3109,10 +2987,8 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 required_modalities=required_modalities,
                 prefill_tokens=prefill_tokens,
-                queue_owned=engine_queue_deadline is not None,
             )
-            if not unsent:
-                order.record_failure(primary_error, primary)
+            order.record_failure(primary_error, primary)
             while (candidate := order.next()) is not None:
                 adapter, offload_reason = candidate
                 # The offload route included: a window that cannot fit the
@@ -3158,23 +3034,19 @@ class FixedRouter:
                                 fingerprint,
                                 messages,
                             ),
-                            req_ctx.UPSTREAM_DISPATCH_WATCH: fallback_report,
-                            **_attempt_queue_context(
-                                execution,
-                                caller_deadline=engine_queue_deadline,
-                                # The offload attempt queues normally: there is
-                                # nowhere left to send it.
-                                offload_deadline=(
-                                    None
-                                    if offload_reason is not None
-                                    else self._queue_deadline(
-                                        order.offload_pending,
-                                        offload_policy,
-                                        refused_window=refused_window,
-                                    )
-                                ),
-                                hold=None,
+                            # The offload attempt queues normally: there is
+                            # nowhere left to send it.
+                            req_ctx.UPSTREAM_QUEUE_DEADLINE: (
+                                None
+                                if offload_reason is not None
+                                else self._queue_deadline(
+                                    order.offload_pending,
+                                    offload_policy,
+                                    refused_window=refused_window,
+                                )
                             ),
+                            req_ctx.UPSTREAM_DISPATCH_WATCH: fallback_report,
+                            req_ctx.UPSTREAM_ENGINE_HOLD: None,
                         },
                     ):
                         self._ensure_health(endpoint_id)
@@ -3207,15 +3079,6 @@ class FixedRouter:
                     _mark_offload(resp["_routing"], attempts)
                     return resp
                 except Exception as fallback_error:
-                    if _left_caller_queue(fallback_error, engine_queue_deadline):
-                        self._on_failure(
-                            endpoint_id,
-                            reason="chat_exception",
-                            detail=operator_safe_error(fallback_error),
-                            exc=fallback_error,
-                        )
-                        unsent.append((execution, fallback_error))
-                        continue
                     attempt = _RouteAttempt(
                         execution, fallback_error, offload_reason, adapter, fallback_report.sent
                     )
@@ -3237,7 +3100,7 @@ class FixedRouter:
                     continue
                 finally:
                     self._health_registry.end_dispatch(fallback_claim)
-            _raise_surfaced_error(attempts, failed_attempts, unsent=unsent)
+            _raise_surfaced_error(attempts, failed_attempts)
         finally:
             # Every exit, cancellation included: a claim the request keeps is a
             # cooldown the endpoint spends invisible to selection. Released after
@@ -3281,11 +3144,6 @@ class FixedRouter:
         required_modalities = (
             routing_options.required_modalities if routing_options is not None else frozenset()
         )
-        # As in chat_completion: the caller decides where a request that
-        # waited too long goes, so no offload, first-token wait or engine hold.
-        engine_queue_deadline = (
-            routing_options.engine_queue_deadline if routing_options is not None else None
-        )
         prefill_tokens = estimate_prefill_tokens(
             messages,
             tools=params.get("tools"),
@@ -3317,7 +3175,6 @@ class FixedRouter:
                     require_target=require_target,
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
-                    queue_owned=engine_queue_deadline is not None,
                 )
                 if primary is not None:
                     lease = self._acquire_lease(primary, prefill_tokens, affinity_key, fingerprint)
@@ -3347,14 +3204,9 @@ class FixedRouter:
             endpoint_scope=endpoint_scope,
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
-            queue_owned=engine_queue_deadline is not None,
         )
-        # For every stream of this request, whatever its offload plan says --
-        # unless its caller owns the queue terms, and the engine's registered
-        # queue alone decides how many go ahead of it.
-        engine_queue_limit = (
-            None if engine_queue_deadline is not None else self._engine_queue_limit(model_id)
-        )
+        # For every stream of this request, whatever its offload plan says.
+        engine_queue_limit = self._engine_queue_limit(model_id)
         chunks_yielded = False
         primary_report = _DispatchReport(self._prefill_load)
         primary_report.attach(lease)
@@ -3376,13 +3228,9 @@ class FixedRouter:
                         fingerprint,
                         messages,
                     ),
+                    req_ctx.UPSTREAM_QUEUE_DEADLINE: primary_plan.deadline,
                     req_ctx.UPSTREAM_DISPATCH_WATCH: primary_report,
-                    **_attempt_queue_context(
-                        execution,
-                        caller_deadline=engine_queue_deadline,
-                        offload_deadline=primary_plan.deadline,
-                        hold=self._hold_for(engine_queue_limit),
-                    ),
+                    req_ctx.UPSTREAM_ENGINE_HOLD: self._hold_for(engine_queue_limit),
                 },
             ):
                 # Emit synthetic _routing chunk so completions.py can recover
@@ -3433,25 +3281,15 @@ class FixedRouter:
                 detail=operator_safe_error(primary_error),
                 exc=primary_error,
             )
-            # Left unsent at its caller's queue deadline: no failure at all.
-            unsent: list[tuple[BaseAdapter, BaseException]] = (
-                [(execution, primary_error)]
-                if _left_caller_queue(primary_error, engine_queue_deadline)
-                else []
-            )
-            failed_attempts = [] if unsent else [failed_attempt(execution, primary_error)]
+            failed_attempts = [failed_attempt(execution, primary_error)]
             # Kept in step with ``failed_attempts`` because that list holds only
             # rendered strings; ``_raise_surfaced_error`` below needs the exception
             # objects to decide which failure the caller is told about.
-            attempts = (
-                []
-                if unsent
-                else [
-                    _RouteAttempt(
-                        primary, primary_error, primary_plan.reason, primary, primary_report.sent
-                    )
-                ]
-            )
+            attempts = [
+                _RouteAttempt(
+                    primary, primary_error, primary_plan.reason, primary, primary_report.sent
+                )
+            ]
             # Attach routing to the surfaced error so the error-log path can
             # attribute the failure to the real upstream. Unlike the
             # non-streaming twin below, this generator never gets a chance to
@@ -3493,7 +3331,7 @@ class FixedRouter:
                 # candidates out of the order it planned -- and would try the
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
-            if use_affinity and not unsent:
+            if use_affinity:
                 self._drop_affinity(model_id)
             # Once any chunk has been yielded to the client the SSE stream
             # has committed to a single provider. Falling back here would
@@ -3513,10 +3351,8 @@ class FixedRouter:
                 endpoint_scope=endpoint_scope,
                 required_modalities=required_modalities,
                 prefill_tokens=prefill_tokens,
-                queue_owned=engine_queue_deadline is not None,
             )
-            if not unsent:
-                order.record_failure(primary_error, primary)
+            order.record_failure(primary_error, primary)
             while (candidate := order.next()) is not None:
                 adapter, offload_reason = candidate
                 if _skips_for_context_window(model_id, adapter, refused_window):
@@ -3571,13 +3407,9 @@ class FixedRouter:
                                 fingerprint,
                                 messages,
                             ),
+                            req_ctx.UPSTREAM_QUEUE_DEADLINE: queue_deadline,
                             req_ctx.UPSTREAM_DISPATCH_WATCH: fallback_report,
-                            **_attempt_queue_context(
-                                execution,
-                                caller_deadline=engine_queue_deadline,
-                                offload_deadline=queue_deadline,
-                                hold=self._hold_for(engine_queue_limit),
-                            ),
+                            req_ctx.UPSTREAM_ENGINE_HOLD: self._hold_for(engine_queue_limit),
                         },
                     ):
                         # This attempt's reason when it is the offload route,
@@ -3618,15 +3450,6 @@ class FixedRouter:
                             chunks_yielded = True
                     return
                 except Exception as fallback_error:
-                    if _left_caller_queue(fallback_error, engine_queue_deadline):
-                        self._on_failure(
-                            adapter_endpoint_id,
-                            reason="stream_exception",
-                            detail=operator_safe_error(fallback_error),
-                            exc=fallback_error,
-                        )
-                        unsent.append((execution, fallback_error))
-                        continue
                     attempt = _RouteAttempt(
                         execution, fallback_error, offload_reason, adapter, fallback_report.sent
                     )
@@ -3674,7 +3497,7 @@ class FixedRouter:
                     # the outer unwind would be the last one only, and every
                     # earlier attempt's probe would sit out its whole deadline.
                     self._health_registry.end_dispatch(fallback_claim)
-            _raise_surfaced_error(attempts, failed_attempts, unsent=unsent)
+            _raise_surfaced_error(attempts, failed_attempts)
         finally:
             # Backstop for every exit this generator has: an upstream error
             # before the first token, and — the case that actually leaks in

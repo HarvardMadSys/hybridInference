@@ -22,7 +22,6 @@ from routing.nimbus import (
     cloud_ttft_ms,
     unsupported_locally,
 )
-from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, FixedRouter
@@ -32,7 +31,6 @@ from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     UpstreamConcurrencyLimiter,
-    get_upstream_limiter,
     reset_upstream_limiter,
 )
 from serving.utils import context as req_ctx
@@ -276,32 +274,6 @@ async def test_a_declared_route_serves_text_only():
     process = _Process(input_modalities=["text", "image"])
     with pytest.raises(NimbusRoutingError, match="other than text"):
         await _nimbus(process, _Cloud())
-
-
-async def test_a_declared_address_cannot_also_have_an_engine_queue():
-    get_upstream_limiter().set_engine_queues("another-model", {PROCESS_URL: 1})
-    with pytest.raises(NimbusRoutingError, match="one engine has one queue"):
-        await _nimbus(_Process(), _Cloud())
-
-
-async def test_this_router_registers_no_engine_queue():
-    router = await _nimbus(_Process(), _Cloud())
-
-    assert get_upstream_limiter().engine_queue_limit(PROCESS_URL) is None
-    assert await router.stop() is True
-
-
-async def test_an_address_that_gains_an_engine_queue_gets_no_more_requests():
-    process, cloud = _Process(), _Cloud()
-    router = await _nimbus(process, cloud)
-    get_upstream_limiter().set_engine_queues("another-model", {PROCESS_URL: 1})
-    router.refresh_route_table()
-
-    chunks = await _stream(router)
-
-    assert _content(chunks) == "cloud"
-    assert _routing(chunks)["offload"] == OFFLOAD_LAST_RESORT
-    assert process.calls == 0
 
 
 # -------------------------------------------------------------- requests

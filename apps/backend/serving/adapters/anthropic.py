@@ -99,11 +99,11 @@ def _carries_output(message: SSEMessage) -> bool:
     """Return whether one passthrough event carries generated output.
 
     Stricter than ``claude_format.is_output_event``, which the converted streams
-    use, because what it decides here is when a self-hosted engine's queue gets
-    its place back: an engine may open a content block before it has generated
-    anything, and an empty block start is not a first token. A delta counts when
-    it carries text, thinking or tool-call JSON; a block start when it opens a
-    tool call or already carries text or thinking.
+    use, because what it decides here is when a held place at a self-hosted
+    engine is given back: an engine may open a content block before it has
+    generated anything, and an empty block start is not a first token. A delta
+    counts when it carries text, thinking or tool-call JSON; a block start when
+    it opens a tool call or already carries text or thinking.
     """
     for payload in _data_lines(message):
         try:

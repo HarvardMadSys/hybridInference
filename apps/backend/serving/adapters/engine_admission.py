@@ -105,8 +105,7 @@ class AdmissionTerms:
 def admission_context(terms: AdmissionTerms) -> dict[str, Any]:
     """Return the request-context entry that carries ``terms`` to the adapter.
 
-    Push it around the dispatch with ``req_ctx.push(**...)``, as the queue terms
-    are (``upstream_limiter.dispatch_queue_context``).
+    Push it around the dispatch with ``req_ctx.push(**...)``.
     """
     return {req_ctx.UPSTREAM_ADMISSION: terms}
 

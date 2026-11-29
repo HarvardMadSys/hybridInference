@@ -51,20 +51,20 @@ def test_a_decline_in_a_stream_is_answered_503():
 
 
 def test_a_model_the_process_answers_for_buffers_its_non_streaming_requests():
-    options = ChatOptions(runtime_settings=None, buffers_for_engine_queues=True)
+    options = ChatOptions(runtime_settings=None, buffers_for_admission=True)
 
-    assert completions._buffers_for_an_engine_queue(options, {}, _route(None, "nimbus"))
-    # No process, no engine queue: sent as it was asked.
-    assert not completions._buffers_for_an_engine_queue(options, {}, _route(None, None))
+    assert completions._buffers_for_admission(options, {}, _route(None, "nimbus"))
+    # No process: sent as it was asked.
+    assert not completions._buffers_for_admission(options, {}, _route(None, None))
     # Only on the routes that may buffer at all.
     plain = ChatOptions(runtime_settings=None)
-    assert not completions._buffers_for_an_engine_queue(plain, {}, _route("nimbus"))
+    assert not completions._buffers_for_admission(plain, {}, _route("nimbus"))
 
 
 def test_a_request_for_json_is_not_buffered_even_then():
     # Only the non-streaming path checks a reply against its format; the nimbus
     # router sends such a request straight to the cloud instead.
-    options = ChatOptions(runtime_settings=None, buffers_for_engine_queues=True)
+    options = ChatOptions(runtime_settings=None, buffers_for_admission=True)
     params = {"response_format": {"type": "json_object"}}
 
-    assert not completions._buffers_for_an_engine_queue(options, params, _route("nimbus"))
+    assert not completions._buffers_for_admission(options, params, _route("nimbus"))
