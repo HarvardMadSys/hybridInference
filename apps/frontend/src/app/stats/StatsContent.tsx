@@ -138,85 +138,105 @@ function StatsBody({ stats }: { stats: PublicStats }) {
     .filter((c) => c.rows.length > 0);
   const agentProducts = agents.products.filter((p) => p.kind === 'coding' || p.kind === 'general');
   const chatApps = agents.products.filter((p) => p.kind === 'chat');
+  // The tiles count everything recorded; the charts cover the window. A snapshot
+  // made before all-time totals existed has only the window's.
+  const allTime = stats.all_time;
+  const tile = allTime ?? { ...totals, countries, languages, agents };
 
   return (
     <div className="space-y-12">
-      <div
-        className={`grid gap-4 sm:grid-cols-2 ${registrations ? 'lg:grid-cols-3' : 'lg:grid-cols-4'}`}
-      >
-        <Tile
-          label={t('stats.tile.tokens', 'Tokens served')}
-          value={f.compact(totals.tokens)}
-          note={fill(t('stats.tile.tokens_note', '{requests} requests from {accounts} accounts'), {
-            requests: f.compact(totals.requests),
-            accounts: f.whole(totals.accounts),
-          })}
-        />
-        {registrations && (
-          <>
-            <Tile
-              label={t('stats.tile.approved', 'Approved users')}
-              value={f.whole(registrations.approved)}
-              note={t('stats.tile.approved_note', 'Accounts with access to the API')}
-            />
-            <Tile
-              label={t('stats.tile.waiting', 'Waiting list')}
-              value={f.whole(registrations.waiting)}
-              note={
-                registrations.waiting > 0
-                  ? t('stats.tile.waiting_note', 'Sign-ups waiting for review')
-                  : t('stats.tile.waiting_none', 'No sign-ups are waiting for review')
-              }
-            />
-          </>
+      <div className="space-y-3">
+        {allTime && (
+          <p className="text-sm text-gray-500">
+            {fill(
+              t(
+                'stats.tiles.since',
+                'Totals since {since}. The charts below cover the last {days} days.',
+              ),
+              { since: f.date(allTime.since), days: String(stats.window.days) },
+            )}
+          </p>
         )}
-        <Tile
-          label={t('stats.tile.countries', 'Countries & territories')}
-          value={f.whole(countries.total)}
-          note={fill(
-            t(
-              'stats.tile.countries_note',
-              '{count} with {min}+ requests, on {continents} continents',
-            ),
-            {
-              count: String(countries.total_min_requests),
-              min: String(thresholds.min_country_requests),
-              continents: String(countries.continents),
-            },
+        <div
+          className={`grid gap-4 sm:grid-cols-2 ${registrations ? 'lg:grid-cols-3' : 'lg:grid-cols-4'}`}
+        >
+          <Tile
+            label={t('stats.tile.tokens', 'Tokens served')}
+            value={f.compact(tile.tokens)}
+            note={fill(
+              t('stats.tile.tokens_note', '{requests} requests from {accounts} accounts'),
+              {
+                requests: f.compact(tile.requests),
+                accounts: f.whole(tile.accounts),
+              },
+            )}
+          />
+          {registrations && (
+            <>
+              <Tile
+                label={t('stats.tile.approved', 'Approved users')}
+                value={f.whole(registrations.approved)}
+                note={t('stats.tile.approved_note', 'Accounts with access to the API')}
+              />
+              <Tile
+                label={t('stats.tile.waiting', 'Waiting list')}
+                value={f.whole(registrations.waiting)}
+                note={
+                  registrations.waiting > 0
+                    ? t('stats.tile.waiting_note', 'Sign-ups waiting for review')
+                    : t('stats.tile.waiting_none', 'No sign-ups are waiting for review')
+                }
+              />
+            </>
           )}
-        />
-        <Tile
-          label={t('stats.tile.languages', 'Languages')}
-          value={languages ? f.whole(languages.total) : '—'}
-          note={
-            languages
-              ? fill(
-                  t(
-                    'stats.tile.languages_note',
-                    '{count} of {classified} classified accounts also write in a language other than English',
-                  ),
-                  {
-                    count: f.whole(languages.accounts_non_english),
-                    classified: f.whole(languages.accounts_classified),
-                  },
-                )
-              : t('stats.tile.languages_none', 'Not measured on this deployment')
-          }
-        />
-        <Tile
-          label={t('stats.tile.agents', 'Agent clients')}
-          value={f.whole(agents.clients_total)}
-          note={fill(
-            t(
-              'stats.tile.agents_note',
-              '{multi} used by more than one account; {products} known agent products',
-            ),
-            {
-              multi: String(agents.clients_multi_account),
-              products: String(agents.products_total),
-            },
-          )}
-        />
+          <Tile
+            label={t('stats.tile.countries', 'Countries & territories')}
+            value={f.whole(tile.countries.total)}
+            note={fill(
+              t(
+                'stats.tile.countries_note',
+                '{count} with {min}+ requests, on {continents} continents',
+              ),
+              {
+                count: String(tile.countries.total_min_requests),
+                min: String(thresholds.min_country_requests),
+                continents: String(tile.countries.continents),
+              },
+            )}
+          />
+          <Tile
+            label={t('stats.tile.languages', 'Languages')}
+            value={tile.languages ? f.whole(tile.languages.total) : '—'}
+            note={
+              tile.languages
+                ? fill(
+                    t(
+                      'stats.tile.languages_note',
+                      '{count} of {classified} classified accounts also write in a language other than English',
+                    ),
+                    {
+                      count: f.whole(tile.languages.accounts_non_english),
+                      classified: f.whole(tile.languages.accounts_classified),
+                    },
+                  )
+                : t('stats.tile.languages_none', 'Not measured on this deployment')
+            }
+          />
+          <Tile
+            label={t('stats.tile.agents', 'Agent clients')}
+            value={f.whole(tile.agents.clients_total)}
+            note={fill(
+              t(
+                'stats.tile.agents_note',
+                '{multi} used by more than one account; {products} known agent products',
+              ),
+              {
+                multi: String(tile.agents.clients_multi_account),
+                products: String(tile.agents.products_total),
+              },
+            )}
+          />
+        </div>
       </div>
 
       <section className="space-y-4" aria-labelledby="stats-tokens">

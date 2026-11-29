@@ -149,6 +149,32 @@ describe('StatsPage', () => {
     expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/public-stats$/), expect.anything());
   });
 
+  it('counts everything recorded in the tiles and the window in the charts', async () => {
+    const allTime: NonNullable<PublicStats['all_time']> = {
+      since: '2026-03-02',
+      tokens: 2_100_000_000_000,
+      input_tokens: 2_090_000_000_000,
+      output_tokens: 10_000_000_000,
+      requests: 20_000_000,
+      accounts: 902,
+      countries: { total: 121, total_min_requests: 95, continents: 6 },
+      languages: { total: 31, accounts_classified: 800, accounts_non_english: 300 },
+      agents: { clients_total: 210, clients_multi_account: 70, products_total: 33 },
+    };
+    mockFetch({ json: async () => ({ ...stats, all_time: allTime }) });
+    render(<StatsPage />);
+
+    const tokens = await screen.findByText('Tokens served', { selector: 'p' });
+    expect(tokens.nextElementSibling).toHaveTextContent('2.1T');
+    expect(tokens.parentElement).toHaveTextContent('20M requests from 902 accounts');
+    expect(screen.getByText('Countries & territories').nextElementSibling).toHaveTextContent('121');
+    expect(screen.getByText('Languages').nextElementSibling).toHaveTextContent('31');
+    expect(screen.getByText('Agent clients').nextElementSibling).toHaveTextContent('210');
+    expect(screen.getByText(/^Totals since .*2026.*last 6 days\.$/)).toBeInTheDocument();
+    // The tokens chart's introduction stays with the window.
+    expect(screen.getByText(/^832B tokens over 6 days/)).toBeInTheDocument();
+  });
+
   it('folds traffic by model until it is opened', async () => {
     mockFetch({ json: async () => ({ ...stats, models }) });
     render(<StatsPage />);

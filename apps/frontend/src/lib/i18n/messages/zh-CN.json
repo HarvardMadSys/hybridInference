@@ -6733,6 +6733,10 @@
     "source": "Sign-ups waiting for review",
     "text": "等待审核的注册申请"
   },
+  "stats.tiles.since": {
+    "source": "Totals since {since}. The charts below cover the last {days} days.",
+    "text": "以上为自 {since} 起的累计数字，下方图表只显示最近 {days} 天。"
+  },
   "stats.title": {
     "source": "{app_name} usage stats",
     "text": "{app_name} 使用统计"

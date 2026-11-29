@@ -33,6 +33,7 @@ _TABLES = (
     "api_log_retained_language",
     "api_log_retained_language_sample",
     "api_log_retained_client",
+    "api_log_retained_country",
     "api_logs",
 )
 
@@ -109,6 +110,31 @@ async def test_a_week_the_country_rollup_dropped_keeps_its_weekly_counts(conn):
     # The totals count what the rollup still holds, and say from when.
     assert countries["total"] == 1
     assert countries["since"] == (W2 + timedelta(days=2, hours=5)).date().isoformat()
+
+
+async def test_the_all_time_country_count_outlives_the_rollup(conn):
+    await _request(conn, W1 + timedelta(hours=1))
+    # The rollup holds W1 from its first hour, so W1 is fully covered and closed.
+    await _country(conn, W1, "?", "?", 1)
+    for country, continent in (("FRA", "EU"), ("USA", "NA"), ("KEN", "AF")):
+        await _country(conn, W1 + timedelta(days=1, hours=3), country, continent, 150)
+    await _country(conn, W2 + timedelta(days=2, hours=5), "FRA", "EU", 20)
+
+    first = await _run(conn)
+    assert first["all_time"]["countries"] == {
+        "total": 3,
+        "total_min_requests": 3,
+        "continents": 3,
+    }
+
+    await conn.execute("DELETE FROM geo_hourly_coverage WHERE hour_bucket < $1", W2)
+    await conn.execute("DELETE FROM geo_hourly_demand WHERE hour_bucket < $1", W2)
+
+    second = await _run(conn)
+    # The window's totals lose W1; the all-time count keeps it from the checkpoint.
+    assert second["countries"]["total"] == 1
+    assert second["all_time"]["countries"]["total"] == 3
+    assert second["all_time"]["since"] == W1.date().isoformat()
 
 
 async def test_the_first_run_carries_nothing(conn):

@@ -395,8 +395,15 @@ def _fake_conn(
     retained_clients=None,
     geo_from=None,
     previous=None,
+    retained_countries=None,
+    live_countries=None,
+    before_retained=None,
+    before_logs=None,
 ):
     sample_texts = sample_texts or []
+
+    def in_weeks(rows, lo, hi):
+        return [r for r in rows or [] if lo <= ps._as_date(r["week"]) < hi]
 
     async def fetch(sql, *args):
         if sql is ps.DAILY_SQL:
@@ -413,11 +420,13 @@ def _fake_conn(
         if sql is ps.RETAINED_DAILY_SQL:
             return retained_rows or []
         if sql is ps.RETAINED_LANGUAGE_SQL:
-            return retained_languages or []
+            return in_weeks(retained_languages, *args)
         if sql is ps.RETAINED_LANGUAGE_SAMPLE_SQL:
-            return retained_language_samples or []
+            return in_weeks(retained_language_samples, *args)
         if sql is ps.RETAINED_CLIENT_SQL:
-            return retained_clients or []
+            return in_weeks(retained_clients, *args)
+        if sql is ps.RETAINED_COUNTRY_SQL:
+            return retained_countries or []
         if sql is ps.CLIENTS_SQL:
             if live_clients is not None:
                 return live_clients
@@ -432,6 +441,8 @@ def _fake_conn(
                 }
             ]
         if sql is ps.COUNTRIES_SQL:
+            if live_countries is not None:
+                return live_countries
             return [{"week": W2, "country_code": "FRA", "continent_code": "EU", "requests": 2}]
         if sql is ps.VISIBILITY_OVERRIDES_SQL:
             return [{"model_id": "internal-model", "required_role": "free"}]
@@ -456,6 +467,11 @@ def _fake_conn(
     async def fetchrow(sql, *args):
         if sql is ps.PREVIOUS_SNAPSHOT_SQL:
             return previous
+        zero = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
+        if sql is ps.RETAINED_TOTALS_BEFORE_SQL:
+            return before_retained or zero
+        if sql is ps.LOG_TOTALS_BEFORE_SQL:
+            return before_logs or zero
         assert sql is ps.REGISTRATIONS_SQL
         return {"approved": 40, "waiting": 9}
 
@@ -945,3 +961,133 @@ def test_the_language_query_parses_each_prompt_once():
     assert "OFFSET 0" in sql
     assert "jsonb_array_elements(d.doc)" in sql
     assert "jsonb_typeof(d.doc) = 'array'" in sql
+
+
+# --------------------------------------------------------------------------
+# All-time headline numbers and the weekly country checkpoint.
+# --------------------------------------------------------------------------
+
+W0 = date(2026, 6, 1)  # a week before the window
+
+
+def _country(week, code, continent, requests):
+    return {"week": week, "country_code": code, "continent_code": continent, "requests": requests}
+
+
+def test_country_checkpoint_reads_aged_weeks_and_rewrites_closed_covered_ones():
+    live = [
+        _country(W1, "FRA", "EU", 5),
+        _country(W2, "FRA", "EU", 3),
+        _country(W2, "DEU", "EU", 200),
+        _country(W3, "USA", "NA", 1),
+    ]
+    retained = [
+        _country(W0, "JPN", "AS", 4),
+        _country(W1, "FRA", "EU", 9),
+        _country(W1, "ITA", "EU", 1),
+        _country(W2, "FRA", "EU", 2),
+    ]
+    rows, weeks, write = ps.merge_country_checkpoint(live, retained, covered_from=W2, end=END)
+    by_week = {(r["week"], r["country_code"]): r["requests"] for r in rows}
+    assert by_week == {
+        (W0, "JPN"): 4,  # only the checkpoint holds it
+        (W1, "FRA"): 9,  # partly aged out: the checkpoint, not what is left
+        (W1, "ITA"): 1,
+        (W2, "FRA"): 3,  # fully held: the rollup replaces the checkpoint
+        (W2, "DEU"): 200,
+        (W3, "USA"): 1,
+    }
+    # W3 is still open, so only W2 is (re)written.
+    assert weeks == (W2,)
+    assert write == ((W2, "FRA", "EU", 3), (W2, "DEU", "EU", 200))
+
+
+def test_country_checkpoint_keeps_a_partial_week_without_one():
+    rows, weeks, write = ps.merge_country_checkpoint(
+        [_country(W1, "FRA", "EU", 5)], [], covered_from=W2, end=END
+    )
+    assert [r["requests"] for r in rows] == [5]
+    assert weeks == ()
+    assert write == ()
+
+
+@pytest.mark.asyncio
+async def test_all_time_counts_checkpoints_and_days_before_the_window():
+    old = ps.account_key("u-old")
+    conn = _fake_conn(
+        geo_from=datetime(2026, 8, 3, tzinfo=UTC),
+        retained_clients=[
+            {
+                "week": W0,
+                "account_key": old,
+                "agent": "",
+                "user_agent": "claude-cli/2.0",
+                "requests": 50,
+                "tokens": 900,
+            }
+        ],
+        retained_languages=[{"week": W0, "account_key": old, "language": "de"}],
+        retained_countries=[_country(W0, "DEU", "EU", 500)],
+        before_retained={"requests": 100, "input_tokens": 1000, "output_tokens": 10},
+        before_logs={"requests": 1, "input_tokens": 3, "output_tokens": 2},
+    )
+    held: list[ps.RetentionWrite] = []
+    payload = await ps.compute_snapshot(
+        conn, now=datetime(2026, 8, 12, 14, 27, tzinfo=UTC), retention_out=held
+    )
+    # The window is unchanged by what came before it.
+    assert payload["totals"]["requests"] == 2
+    assert payload["totals"]["accounts"] == 1
+    assert payload["countries"]["total"] == 1
+    all_time = payload["all_time"]
+    assert all_time["since"] == "2026-06-01"
+    assert all_time["requests"] == 2 + 100 + 1
+    assert all_time["tokens"] == 55 + 1010 + 5
+    assert all_time["input_tokens"] == 50 + 1000 + 3
+    assert all_time["accounts"] == 2
+    assert all_time["countries"] == {"total": 2, "total_min_requests": 1, "continents": 1}
+    assert all_time["languages"]["total"] == 1
+    assert all_time["agents"]["clients_total"] >= 1
+    # The before-window sums are taken up to the window's first retained day and log.
+    retained_before = next(
+        c for c in conn.fetchrow.await_args_list if c.args[0] is ps.RETAINED_TOTALS_BEFORE_SQL
+    )
+    assert retained_before.args[1] == date(2026, 7, 31)
+    logs_before = next(
+        c for c in conn.fetchrow.await_args_list if c.args[0] is ps.LOG_TOTALS_BEFORE_SQL
+    )
+    assert logs_before.args[1] == START
+    # W2 is closed and fully held by the rollup, so it is checkpointed.
+    assert held[0].country_weeks == (W2,)
+    assert held[0].country_rows == ((W2, "FRA", "EU", 2),)
+
+
+@pytest.mark.asyncio
+async def test_all_time_has_no_languages_when_none_were_ever_measured():
+    conn = _fake_conn(sample_texts=[])
+    payload = await ps.compute_snapshot(conn, now=datetime(2026, 8, 12, 14, 27, tzinfo=UTC))
+    assert payload["all_time"]["languages"] is None
+    assert payload["all_time"]["since"] == "2026-07-31"
+
+
+@pytest.mark.asyncio
+async def test_store_snapshot_refreshes_country_checkpoint():
+    conn = MagicMock()
+    conn.execute = AsyncMock()
+    tx = MagicMock()
+    tx.__aenter__ = AsyncMock(return_value=None)
+    tx.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction = MagicMock(return_value=tx)
+    retention = ps.RetentionWrite(
+        language_weeks=(),
+        language_rows=(),
+        language_messages=(),
+        client_weeks=(),
+        client_rows=(),
+        country_weeks=(W2,),
+        country_rows=((W2, "FRA", "EU", 3),),
+    )
+    await ps.store_snapshot(conn, {"schema_version": 1}, retention)
+    calls = [call.args for call in conn.execute.await_args_list]
+    assert calls[0] == (ps.DELETE_RETAINED_COUNTRY_WEEKS_SQL, [W2])
+    assert calls[1] == (ps.INSERT_RETAINED_COUNTRY_SQL, [W2], ["FRA"], ["EU"], [3])
