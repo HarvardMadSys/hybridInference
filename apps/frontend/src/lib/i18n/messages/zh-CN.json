@@ -3320,12 +3320,12 @@
     "text": "推理引擎指标"
   },
   "openinfra.engine.subtitle": {
-    "source": "SGLang and vLLM serving",
-    "text": "SGLang 与 vLLM 推理服务"
+    "source": "How quickly answers start and stream, and how much is waiting",
+    "text": "回答开始和输出的速度，以及排队的请求"
   },
   "openinfra.engine.title": {
-    "source": "Engine",
-    "text": "推理引擎"
+    "source": "Speed and load",
+    "text": "速度与负载"
   },
   "openinfra.engine_card.backup": {
     "source": "backup/min",
@@ -3528,11 +3528,11 @@
     "text": "GPU 指标"
   },
   "openinfra.gpu.subtitle": {
-    "source": "SM, memory, power and interconnect",
-    "text": "SM、显存、功耗与互联"
+    "source": "How hard the GPUs work and how much memory they use",
+    "text": "GPU 的繁忙程度和显存用量"
   },
   "openinfra.gpu.title": {
-    "source": "GPU",
+    "source": "GPUs",
     "text": "GPU"
   },
   "openinfra.gpu_card.bar": {
@@ -3580,11 +3580,11 @@
     "text": "主机指标"
   },
   "openinfra.host.subtitle": {
-    "source": "CPU and system memory",
-    "text": "CPU 与系统内存"
+    "source": "The server the GPUs are in: its CPU and memory",
+    "text": "GPU 所在服务器的 CPU 和内存"
   },
   "openinfra.host.title": {
-    "source": "Host",
+    "source": "Host machine",
     "text": "主机"
   },
   "openinfra.kpi.cache_hit": {
@@ -3592,8 +3592,8 @@
     "text": "缓存命中"
   },
   "openinfra.kpi.cache_hit_hint": {
-    "source": "{range} · prefix cache",
-    "text": "{range} · 前缀缓存"
+    "source": "{range} · prompt tokens reused",
+    "text": "{range} · 复用的提示 token"
   },
   "openinfra.kpi.cpu": {
     "source": "CPU",
@@ -3604,48 +3604,48 @@
     "text": "{range} · 负载 {load}"
   },
   "openinfra.kpi.kv_fill": {
-    "source": "KV fill",
-    "text": "KV 占用"
+    "source": "Context memory",
+    "text": "上下文缓存"
   },
   "openinfra.kpi.kv_fill_hint": {
-    "source": "{range} · {tokens} tokens",
-    "text": "{range} · {tokens} token"
+    "source": "{range} · {tokens} tokens held",
+    "text": "{range} · 占用 {tokens} token"
   },
   "openinfra.kpi.memory_hint": {
     "source": "{range} · {used} / {total} GB",
     "text": "{range} · {used} / {total} GB"
   },
   "openinfra.kpi.queue": {
-    "source": "Queue",
+    "source": "Waiting",
     "text": "排队"
   },
   "openinfra.kpi.queue_hint": {
-    "source": "{range} · {running} running",
-    "text": "{range} · {running} 个运行中"
+    "source": "{range} · {running} in progress",
+    "text": "{range} · {running} 个处理中"
   },
   "openinfra.kpi.ram": {
-    "source": "RAM",
+    "source": "Memory",
     "text": "内存"
   },
   "openinfra.kpi.sm": {
-    "source": "SM util",
-    "text": "SM 利用率"
+    "source": "GPU busy",
+    "text": "GPU 繁忙度"
   },
   "openinfra.kpi.sm_hint": {
     "source": "{range} · tensor {tensor}",
     "text": "{range} · Tensor {tensor}"
   },
   "openinfra.kpi.tokens": {
-    "source": "Prefill + decode",
-    "text": "预填充 + 解码"
+    "source": "Tokens / min",
+    "text": "每分钟 token"
   },
   "openinfra.kpi.tokens_hint": {
-    "source": "{range} · tokens / min",
-    "text": "{range} · token/分钟"
+    "source": "{range} · read and written",
+    "text": "{range} · 读入和写出"
   },
   "openinfra.kpi.vram": {
-    "source": "VRAM",
-    "text": "显存"
+    "source": "GPU memory",
+    "text": "GPU 显存"
   },
   "openinfra.loading": {
     "source": "Loading OpenInfra…",
@@ -3944,12 +3944,8 @@
     "text": "未知"
   },
   "openinfra.subtitle": {
-    "source": "Live GPU, host and inference-engine metrics from this deployment’s own servers.",
-    "text": "这个部署自有服务器的实时 GPU、主机和推理引擎指标。"
-  },
-  "openinfra.tabs.deployments": {
-    "source": "Deployments",
-    "text": "部署"
+    "source": "Live numbers from the GPUs and models behind this site. Pick a model to see how fast it answers and how busy its GPUs are.",
+    "text": "本站背后 GPU 和模型的实时数据。选择一个模型，查看它的回答速度和 GPU 的繁忙程度。"
   },
   "openinfra.tabs.range": {
     "source": "Time range",
@@ -3966,6 +3962,162 @@
   "openinfra.updated": {
     "source": "Updated {ago}",
     "text": "{ago}更新"
+  },
+  "openinfra.models.title": {
+    "source": "Models",
+    "text": "模型"
+  },
+  "openinfra.models.subtitle": {
+    "source": "{count} models · {gpus} GPUs online · {tokens} tokens served in the last 24 hours",
+    "text": "{count} 个模型 · {gpus} 块 GPU 在线 · 过去 24 小时处理 {tokens} token"
+  },
+  "openinfra.models.nav": {
+    "source": "Models",
+    "text": "模型"
+  },
+  "openinfra.models.empty": {
+    "source": "No model has reported yet.",
+    "text": "还没有模型上报数据。"
+  },
+  "openinfra.models.hardware": {
+    "source": "{count}× {gpu}",
+    "text": "{count}× {gpu}"
+  },
+  "openinfra.models.tokens": {
+    "source": "tokens in 24 h",
+    "text": "24 小时 token"
+  },
+  "openinfra.models.rpm": {
+    "source": "requests / min",
+    "text": "每分钟请求"
+  },
+  "openinfra.models.ttft": {
+    "source": "to first token",
+    "text": "首 token 延迟"
+  },
+  "openinfra.models.status.online": {
+    "source": "Online",
+    "text": "在线"
+  },
+  "openinfra.models.status.busy": {
+    "source": "Very busy",
+    "text": "非常繁忙"
+  },
+  "openinfra.models.status.idle": {
+    "source": "Idle",
+    "text": "空闲"
+  },
+  "openinfra.models.status.offline": {
+    "source": "Offline",
+    "text": "离线"
+  },
+  "openinfra.models.status.unknown": {
+    "source": "Unknown",
+    "text": "未知"
+  },
+  "openinfra.details.label": {
+    "source": "Showing details for",
+    "text": "当前查看"
+  },
+  "openinfra.more.engine": {
+    "source": "More engine charts, every figure and recent requests",
+    "text": "更多引擎图表、全部指标和最近请求"
+  },
+  "openinfra.more.gpu": {
+    "source": "More GPU charts ({count})",
+    "text": "更多 GPU 图表（{count}）"
+  },
+  "openinfra.more.hide": {
+    "source": "Show less",
+    "text": "收起"
+  },
+  "openinfra.glossary.open": {
+    "source": "What do these numbers mean?",
+    "text": "这些数字是什么意思？"
+  },
+  "openinfra.glossary.close": {
+    "source": "Hide the explanations",
+    "text": "收起说明"
+  },
+  "openinfra.glossary.tokens": {
+    "source": "Tokens",
+    "text": "Token"
+  },
+  "openinfra.glossary.tokens_def": {
+    "source": "The pieces of text a model reads and writes. A token is about three quarters of an English word.",
+    "text": "模型读写文本的基本单位。一个 token 大约相当于四分之三个英文单词。"
+  },
+  "openinfra.glossary.prefill": {
+    "source": "Prefill and decode",
+    "text": "预填充与解码"
+  },
+  "openinfra.glossary.prefill_def": {
+    "source": "A model first reads the whole request (prefill), then writes its answer one token at a time (decode).",
+    "text": "模型先读入整个请求（预填充），再逐个 token 写出回答（解码）。"
+  },
+  "openinfra.glossary.cache": {
+    "source": "Cache hit",
+    "text": "缓存命中"
+  },
+  "openinfra.glossary.cache_def": {
+    "source": "The share of prompt tokens reused from earlier requests instead of being read again. Higher means faster answers.",
+    "text": "提示中复用先前请求、无需重新读入的 token 占比。越高，回答越快。"
+  },
+  "openinfra.glossary.ttft": {
+    "source": "TTFT",
+    "text": "TTFT"
+  },
+  "openinfra.glossary.ttft_def": {
+    "source": "Time to first token: how long it takes before an answer starts to appear.",
+    "text": "首 token 时间：回答开始出现之前需要等待多久。"
+  },
+  "openinfra.glossary.itl": {
+    "source": "ITL",
+    "text": "ITL"
+  },
+  "openinfra.glossary.itl_def": {
+    "source": "Inter-token latency: the time between two tokens while an answer streams. Lower is faster.",
+    "text": "token 间延迟：回答输出时相邻两个 token 之间的时间。越低越快。"
+  },
+  "openinfra.glossary.e2e": {
+    "source": "E2E latency",
+    "text": "端到端延迟"
+  },
+  "openinfra.glossary.e2e_def": {
+    "source": "End to end: the whole time from a request arriving to its last token.",
+    "text": "从请求到达到输出最后一个 token 的总时间。"
+  },
+  "openinfra.glossary.queue": {
+    "source": "Queue",
+    "text": "排队"
+  },
+  "openinfra.glossary.queue_def": {
+    "source": "Requests waiting for the model to start on them.",
+    "text": "等待模型开始处理的请求。"
+  },
+  "openinfra.glossary.kv": {
+    "source": "Context memory (KV cache)",
+    "text": "上下文缓存（KV 缓存）"
+  },
+  "openinfra.glossary.kv_def": {
+    "source": "GPU memory that holds the conversations in progress. When it is full, new requests wait.",
+    "text": "保存进行中对话的 GPU 显存。占满时，新请求需要等待。"
+  },
+  "openinfra.glossary.sm": {
+    "source": "GPU busy (SM)",
+    "text": "GPU 繁忙度（SM）"
+  },
+  "openinfra.glossary.sm_def": {
+    "source": "The share of time the GPU’s compute units, its streaming multiprocessors, are working.",
+    "text": "GPU 计算单元（流式多处理器）处于工作状态的时间占比。"
+  },
+  "openinfra.glossary.vram": {
+    "source": "GPU memory (VRAM)",
+    "text": "GPU 显存（VRAM）"
+  },
+  "openinfra.glossary.vram_def": {
+    "source": "Memory on the GPU itself, holding mostly the model’s weights and its context memory.",
+    "text": "GPU 自身的内存，主要存放模型权重和上下文缓存。"
   },
   "settings.reauth.sso_button": {
     "source": "Confirm with {name}",
