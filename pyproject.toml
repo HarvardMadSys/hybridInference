@@ -83,7 +83,7 @@ target-version = "py311"
 src = ["apps/backend", "."]
 exclude = [
   ".venv",
-  # Frozen with its digest pinned (tests/unit/test_migration_hygiene.py): a
+  # Frozen with its digest pinned (tests/unit/migrations/test_migration_hygiene.py): a
   # formatter or lint-rule upgrade must not rewrite history.
   "apps/backend/migrations/baseline",
   "apps/backend/migrations/versions/0001_baseline.py",

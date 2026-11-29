@@ -109,7 +109,7 @@ def install_error_handlers(app: FastAPI) -> None:
     ``starlette.exceptions.HTTPException`` and ``fastapi.HTTPException`` after
     calling this function, and Starlette's ``add_exception_handler`` is a plain
     dict assignment, so the last registration wins (see
-    ``tests/unit/middleware/test_error_redaction.py`` for the assertion that
+    ``tests/unit/serving/servers/middleware/test_error_redaction.py`` for the assertion that
     pins this). It is kept -- and kept redacted in step with the live handler --
     because several test apps install only these handlers, and because a
     divergence here is exactly how a fixed leak comes back the day someone

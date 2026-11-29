@@ -23,16 +23,16 @@ import pytest
 # hand live provider keys to tests that meant to use fakes. CI has no such file,
 # which is why this only ever failed locally.
 #
-# Patched at conftest import time rather than in a fixture because a few test
-# modules (tests/api/*) call load_dotenv() at module scope, which runs during
-# collection — before any fixture. Tests that need a setting use monkeypatch;
+# Patched at conftest import time rather than in a fixture because a test
+# module that calls load_dotenv() at module scope runs it during collection —
+# before any fixture. Tests that need a setting use monkeypatch;
 # none should depend on a file outside the repository.
 #
 # The exception is the ``external`` tier, which exists to call live providers
 # and reads its credentials from a `.env` on purpose. Running it is already an
 # explicit opt-in (``-m external``), so opting back in here is too:
 #
-#     TESTS_ALLOW_DOTENV=1 uv run pytest -m external tests/api/
+#     TESTS_ALLOW_DOTENV=1 uv run pytest -m external tests/external/
 #
 # The variable is deliberately not honoured from a `.env` file — that would be
 # circular — so it has to be set on the command line, where it is visible.
