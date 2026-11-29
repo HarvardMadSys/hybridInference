@@ -17,11 +17,16 @@ from typing import TYPE_CHECKING, Any, Literal
 from serving import quota
 from serving.accounting import AccountingPolicy, get_accounting_policy, money_decimal
 from serving.audit import AuditTarget, audit_columns
-from serving.config.settings import ROLE_RANK, VALID_ROLES, get_settings
+from serving.config.settings import (
+    ROLE_RANK,
+    VALID_ROLES,
+    get_settings,
+)
 from serving.exceptions import (
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
     HardDeleteStateChanged,
+    KeyOwnerSuspendedError,
     LoginNameTakenError,
     PreferencesTooLargeError,
     ProjectNotFoundError,
@@ -47,6 +52,7 @@ from serving.storage.organizations import (
     PostgresOrganizationsMixin,
     member_quota_join,
     signs_in_through_sso_only,
+    suspended_for,
 )
 from serving.storage.phone_auth import PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
@@ -57,7 +63,7 @@ from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
 
@@ -531,8 +537,20 @@ _ACCOUNT_QUOTA_JOIN = (
 #: an identity that came without (``serving.organizations.check_fields``). An
 #: organization's counter is always written with its native amount, so it
 #: needs no rate.
-_ORGANIZATION_SCOPE_COLUMNS = (
+#:
+#: ``organization_suspended`` is whether its suspension refuses this account
+#: (:func:`serving.storage.organizations.suspended_for`). Every lookup carries
+#: it, and the place that authenticates the account reads it
+#: (``serving.organizations.suspended_in``): a lookup that left it out
+#: would let a member of a suspended organization pass. A lookup that reads no
+#: limit carries the status alone, with the name a refusal gives
+#: (:data:`_ORGANIZATION_STATUS_COLUMNS`).
+_ORGANIZATION_STATUS_COLUMNS = (
     "o.id AS organization_id, o.name AS organization_name, "
+    f"COALESCE({suspended_for('o', 'ou')}, FALSE) AS organization_suspended"
+)
+_ORGANIZATION_SCOPE_COLUMNS = (
+    f"{_ORGANIZATION_STATUS_COLUMNS}, "
     "o.monthly_limit_usd AS organization_limit_usd, "
     "o.monthly_limit_amount AS organization_limit_amount"
 )
@@ -541,6 +559,8 @@ _ORGANIZATION_COLUMNS = (
     "COALESCE(oc.cost_usd, 0) AS organization_spent_month_usd, "
     "COALESCE(oc.cost_amount, 0) AS organization_spent_month_amount"
 )
+
+
 _ORGANIZATION_SPEND_JOIN = (
     "LEFT JOIN spend_counters oc "
     "  ON oc.scope_id = 'o:' || o.id "
@@ -684,6 +704,21 @@ async def _lock_all_account_keys(conn: asyncpg.Connection) -> None:
     table.
     """
     await conn.execute(f"SELECT pg_advisory_xact_lock({_ALL_ACCOUNT_KEYS_LOCK})")
+
+
+def _suspension_columns(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``users`` columns a suspension writes, each with its value.
+
+    *fields* are the caller's (the message the account is shown); the status
+    is added to them. An unknown field raises ``ValueError``.
+    """
+    from .base import USERS_MUTABLE_COLUMNS
+
+    fields = {**fields, "status": "suspended"}
+    invalid = set(fields) - USERS_MUTABLE_COLUMNS.keys()
+    if invalid:
+        raise ValueError(f"Invalid column(s) for users: {invalid}")
+    return {USERS_MUTABLE_COLUMNS[key]: value for key, value in fields.items()}
 
 
 async def _sync_account_quota(
@@ -910,6 +945,13 @@ async def _insert_key(
         metadata = json.dumps(metadata)
 
     await _lock_account_keys(conn, user_id)
+    # A suspension revokes every key of the account under this lock. A create
+    # that waited for it (a delete of the account's organization holds the lock
+    # of all accounts) would insert a live key after that, on a suspended
+    # account. An id with no account row, which an administrator may mint a key
+    # for, is not refused.
+    if await conn.fetchval("SELECT status FROM users WHERE id = $1", user_id) == "suspended":
+        raise KeyOwnerSuspendedError
     if max_active_keys is not None:
         active = await conn.fetchval(
             "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND status = 'active'",
@@ -1046,6 +1088,7 @@ REQUEST_PATH_READS = (
     "get_user_cost_period",
     "get_organization_month_spend",
     "get_organization_spend_scope",
+    "get_suspended_organization",
 )
 
 
@@ -1440,25 +1483,40 @@ class PostgresOperationalStore(
         """Take the lock every write to *user_id*'s keys takes first."""
         await _lock_account_keys(conn, user_id)
 
+    async def _lock_all_accounts_on(self, conn: asyncpg.Connection) -> None:
+        """Take the lock a write to the keys of many accounts takes first."""
+        await _lock_all_account_keys(conn)
+
     async def _suspend_user_on(self, conn: asyncpg.Connection, user_id: str, **fields: Any) -> None:
         """Suspend *user_id* and revoke its keys and sessions, in the caller's transaction."""
-        from .base import USERS_MUTABLE_COLUMNS
-
-        fields = {**fields, "status": "suspended"}
-        invalid = set(fields) - USERS_MUTABLE_COLUMNS.keys()
-        if invalid:
-            raise ValueError(f"Invalid column(s) for users: {invalid}")
-        set_parts = []
-        params: list[Any] = [user_id]
-        for idx, (key, val) in enumerate(fields.items(), start=2):
-            set_parts.append(f"{USERS_MUTABLE_COLUMNS[key]} = ${idx}")
-            params.append(val)
+        _suspension_columns(fields)  # an unknown column is refused before the lock is taken
         await _lock_account_keys(conn, user_id)
-        await conn.execute(f"UPDATE users SET {', '.join(set_parts)} WHERE id = $1", *params)
-        await conn.execute("UPDATE api_keys SET status = 'revoked' WHERE user_id = $1", user_id)
+        await self._suspend_accounts_on(conn, [user_id], **fields)
+
+    async def _suspend_accounts_on(
+        self, conn: asyncpg.Connection, user_ids: Sequence[str], **fields: Any
+    ) -> None:
+        """Suspend accounts and revoke their keys and sessions, in the caller's transaction.
+
+        Three statements however many accounts. The caller holds the key lock:
+        of each account (:func:`_lock_account_keys`), or of all
+        (:func:`_lock_all_account_keys`) for a write that spans accounts.
+        """
+        columns = _suspension_columns(fields)
+        ids = list(user_ids)
+        set_parts = [f"{column} = ${idx}" for idx, column in enumerate(columns, start=2)]
         await conn.execute(
-            "UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1 AND revoked IS NOT TRUE",
-            user_id,
+            f"UPDATE users SET {', '.join(set_parts)} WHERE id = ANY($1::text[])",
+            ids,
+            *columns.values(),
+        )
+        await conn.execute(
+            "UPDATE api_keys SET status = 'revoked' WHERE user_id = ANY($1::text[])", ids
+        )
+        await conn.execute(
+            "UPDATE auth_sessions SET revoked = TRUE "
+            "WHERE user_id = ANY($1::text[]) AND revoked IS NOT TRUE",
+            ids,
         )
 
     async def update_user_last_login(self, user_id: str) -> None:
@@ -2416,14 +2474,17 @@ class PostgresOperationalStore(
     async def get_auth_context_lightweight(self, key_hash: str) -> Row | None:
         """Lightweight identity lookup (no quota check, no last_used write).
 
-        Carries the key's model allowlist, which the model listings apply.
+        Carries the key's model allowlist, which the model listings apply, and
+        whether the account's organization is suspended for it: the join for
+        the project's scope reads the organization already.
         """
         identity = _JOINED_USER_IDENTITY
         async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 f"SELECT k.user_id, {identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
                 "u.max_concurrent_requests, k.allowed_models, "
-                "p.allowed_models AS project_allowed_models, ut.tag_policies "
+                "p.allowed_models AS project_allowed_models, ut.tag_policies, "
+                f"{_ORGANIZATION_STATUS_COLUMNS} "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
                 f"{_PROJECT_SCOPE_JOIN}"
@@ -2461,9 +2522,12 @@ class PostgresOperationalStore(
                 "k.status AS key_status, "
                 "(k.expires_at IS NOT NULL AND k.expires_at <= NOW()) AS key_expired, "
                 "EXTRACT(EPOCH FROM (k.expires_at - NOW()))::float8 AS expires_in_sec, "
-                "u.status AS user_status "
+                "u.status AS user_status, "
+                f"COALESCE({suspended_for('o', 'u')}, FALSE) AS organization_suspended "
                 "FROM api_keys k "
                 "LEFT JOIN users u ON u.id = k.user_id "
+                "LEFT JOIN org_memberships om ON om.user_id = k.user_id "
+                "LEFT JOIN orgs o ON o.id = om.organization_id "
                 "WHERE k.key_hash = $1",
                 key_hash,
             )
@@ -2552,6 +2616,8 @@ class PostgresOperationalStore(
 
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
+            KeyOwnerSuspendedError: The account is suspended. A suspension
+                revokes every key, so none is made after it.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             return await _insert_key(
