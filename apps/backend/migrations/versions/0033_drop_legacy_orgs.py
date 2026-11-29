@@ -20,7 +20,7 @@ The release before this one keeps serving while this runs. The changes need
 column drops, ``org_members`` and ``organizations`` for the table drops, and
 ``users``, because dropping ``org_members`` drops its foreign key to ``users``
 (PostgreSQL drops the key's triggers on ``users`` under that lock). That
-release takes these tables in several orders:
+release takes these tables in several orders, among them:
 
 - the key lookup of every request, and the quota lookup of a session, read
   ``api_keys``, ``users`` and ``projects`` in one statement, in that order;
@@ -72,8 +72,8 @@ returns the same columns; its hard delete skips ``organizations`` once the
 table is gone, in a savepoint of its own; and its 409 recognizes
 ``idx_projects_user_name``.
 
-Revision ID: 0031_drop_legacy_orgs
-Revises: 0030_legacy_orgs_unused
+Revision ID: 0033_drop_legacy_orgs
+Revises: 0032_stats_retained_country
 Create Date: 2026-11-28
 """
 
@@ -83,8 +83,8 @@ from alembic import op
 
 from migrations.compat import raise_compat_floor
 
-revision = "0031_drop_legacy_orgs"
-down_revision = "0030_legacy_orgs_unused"
+revision = "0033_drop_legacy_orgs"
+down_revision = "0032_stats_retained_country"
 branch_labels = None
 depends_on = None
 compatibility = "contract"

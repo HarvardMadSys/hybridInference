@@ -1,7 +1,7 @@
-"""``0031_drop_legacy_orgs``: the personal organizations of ``0015_projects`` are dropped.
+"""``0033_drop_legacy_orgs``: the personal organizations of ``0015_projects`` are dropped.
 
-The release before it (the code of ``0030_legacy_orgs_unused``) keeps serving
-while it runs, so part of this is what that release's transactions do
+The release before it (any code from ``0030_legacy_orgs_unused`` on) keeps
+serving while it runs, so part of this is what that release's transactions do
 meanwhile, written here as the SQL that release issues. A release from before
 ``0030`` must refuse to start on the result.
 
@@ -20,9 +20,10 @@ from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
-PREVIOUS = "0030_legacy_orgs_unused"
-REVISION = "0031_drop_legacy_orgs"
-FLOOR = PREVIOUS
+#: The revision before this one. The floor is the release that stopped writing the organizations.
+PREVIOUS = "0032_stats_retained_country"
+REVISION = "0033_drop_legacy_orgs"
+FLOOR = "0030_legacy_orgs_unused"
 #: Where ``0030`` leaves the floor: its own, or the offline currency migration's.
 FLOORS_BEFORE = ("0018_projects_owned_by_accounts", "0022_ledger_currency")
 DROPPED_TABLES = ("organizations", "org_members")

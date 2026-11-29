@@ -1,6 +1,6 @@
 # Drop the organizations of revision 0015
 
-Status: accepted; both releases are implemented, release 1 as `0030_legacy_orgs_unused` and release 2 as `0031_drop_legacy_orgs`. The first contract revisions of this repository, as
+Status: accepted; both releases are implemented, release 1 as `0030_legacy_orgs_unused` and release 2 as `0033_drop_legacy_orgs`. The first contract revisions of this repository, as
 [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md)
 §5.1 describes them: a release stops using the objects, a later one drops them.
 
@@ -91,7 +91,7 @@ The service then:
 - still deletes the placeholder organization on a hard delete, but only when the
   table exists (`to_regclass`, as `reset_password.py` does for
   `org_memberships`), in a savepoint that ignores a table dropped in the
-  meantime by `0032`. The erasure stays complete, and the code runs on the
+  meantime by `0033`. The erasure stays complete, and the code runs on the
   schema of release 2;
 - answers 409 for a duplicate name from either index (`idx_projects_org_name` for
   a project release 0 wrote, `idx_projects_user_name` for any);
@@ -122,7 +122,7 @@ on a duplicate name.
 
 ### Release 2 (second pull request, after a release with the first)
 
-Revision `0031_drop_legacy_orgs`, a contract that raises the floor to
+Revision `0033_drop_legacy_orgs`, a contract that raises the floor to
 `0030_legacy_orgs_unused`. After taking its locks (see "Release 2 as
 implemented" below), it:
 

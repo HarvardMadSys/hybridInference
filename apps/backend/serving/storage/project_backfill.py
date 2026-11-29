@@ -10,7 +10,7 @@ where it stopped.
 
 A project and a key belong to their account alone: ``0030_legacy_orgs_unused``
 keeps an account's project names unique on ``projects.user_id``, and
-``0031_drop_legacy_orgs`` dropped the personal organizations of
+``0033_drop_legacy_orgs`` dropped the personal organizations of
 ``0015_projects`` that stood between them.
 """
 
