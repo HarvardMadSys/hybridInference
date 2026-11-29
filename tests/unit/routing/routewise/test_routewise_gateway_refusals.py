@@ -26,7 +26,7 @@ from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.upstream_limiter import UpstreamQueueWaitExpired, UpstreamSaturated
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.routing_info import RoutingInfo
-from tests.unit.routing.test_routewise_router import _make_router_with_two_api
+from tests.unit.routing.routewise.test_routewise_router import _make_router_with_two_api
 from tests.unit.serving.servers.routers.test_completions_stream import _make_session
 
 A = "test-model:api-a"

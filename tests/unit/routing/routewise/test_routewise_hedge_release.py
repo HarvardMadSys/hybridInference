@@ -22,7 +22,7 @@ import pytest
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.decisions import ProviderReservation, RoutingDecision, RoutingTrace
 from routing.routewise.router import RouteWiseRouter
-from tests.unit.routing.test_routewise_router import _FakeRouteTable, _make_adapter
+from tests.unit.routing.routewise.test_routewise_router import _FakeRouteTable, _make_adapter
 
 CONC = "test-model:conc"
 API = "test-model:api"

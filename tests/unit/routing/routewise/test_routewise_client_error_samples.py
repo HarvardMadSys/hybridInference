@@ -25,7 +25,7 @@ from routing.hybrid_attempt_history import attempt_record
 from routing.routers import RoutingObservation
 from routing.telemetry import failed_attempt
 from serving.servers.routers.completions_logging import CompletionsLogger
-from tests.unit.routing.test_routewise_router import _make_router_with_two_api
+from tests.unit.routing.routewise.test_routewise_router import _make_router_with_two_api
 
 _ENDPOINT = "test-model:api-a"
 _CLIENT_STATUSES = [400, 403, 404, 413, 422]

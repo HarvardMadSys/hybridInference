@@ -37,7 +37,7 @@ from routing.routewise.prefix_cache import (
 )
 from serving.utils import context as req_ctx
 from serving.utils.tokens import tokenize_text
-from tests.unit.routing.test_routewise_router import _make_router_with_two_api
+from tests.unit.routing.routewise.test_routewise_router import _make_router_with_two_api
 
 SECRET = b"unit-test-secret"
 
