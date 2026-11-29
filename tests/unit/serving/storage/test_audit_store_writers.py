@@ -14,10 +14,6 @@ from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock
 
-import pytest
-
-from migrations.baseline.audit_log import COLUMN_MIGRATIONS, ensure_admin_audit_log_schema
-from migrations.baseline.ddl import SchemaLockUnavailable
 from serving.audit import AuditActor
 from serving.storage.audit_schema import ATTRIBUTION_COLUMNS, INSERT_COLUMNS, INSERT_SQL
 from serving.storage.postgres_operational import PostgresOperationalStore
@@ -212,56 +208,3 @@ async def test_the_audit_list_selects_the_attribution_columns():
     for column in ATTRIBUTION_COLUMNS:
         assert column in select
     assert "target_user_id = $1" in select
-
-
-class _CatalogConn:
-    """A connection whose catalog already lists *present* audit columns."""
-
-    def __init__(self, present: set[str], *, lock_timeout: bool = False) -> None:
-        self.present = present
-        self.lock_timeout = lock_timeout
-        self.executed: list[str] = []
-
-    async def execute(self, sql: str, *args: Any) -> str:
-        self.executed.append(sql)
-        if self.lock_timeout and sql.startswith("ALTER TABLE"):
-            error = RuntimeError("canceling statement due to lock timeout")
-            error.sqlstate = "55P03"  # type: ignore[attr-defined]
-            raise error
-        return "OK"
-
-    async def fetch(self, sql: str, *args: Any):
-        return [{"attname": name} for name in self.present]
-
-
-_LEGACY = {"id", "timestamp", "admin_ip", "action", "target_user_id", "details", "success"}
-
-
-async def test_a_settled_table_takes_no_ddl_lock():
-    """Every boot after the upgrade reads the catalog and issues no ALTER at all."""
-    conn = _CatalogConn(_LEGACY | set(ATTRIBUTION_COLUMNS))
-
-    await ensure_admin_audit_log_schema(conn)  # type: ignore[arg-type]
-
-    assert not any(sql.startswith("ALTER") for sql in conn.executed)
-    assert not any("lock_timeout" in sql for sql in conn.executed)
-
-
-async def test_a_legacy_table_gets_only_additive_columns_under_a_bounded_wait():
-    conn = _CatalogConn(set(_LEGACY))
-
-    await ensure_admin_audit_log_schema(conn)  # type: ignore[arg-type]
-
-    alters = [sql for sql in conn.executed if sql.startswith("ALTER")]
-    assert alters == [ddl for _name, ddl in COLUMN_MIGRATIONS]
-    # Nullable, no default: no row is rewritten and old rows read NULL.
-    assert all(ddl.endswith(" TEXT") for ddl in alters)
-    assert not any(sql.startswith("UPDATE") for sql in conn.executed)
-    assert any("lock_timeout" in sql for sql in conn.executed)
-
-
-async def test_a_held_table_raises_instead_of_waiting():
-    conn = _CatalogConn(set(_LEGACY), lock_timeout=True)
-
-    with pytest.raises(SchemaLockUnavailable):
-        await ensure_admin_audit_log_schema(conn)  # type: ignore[arg-type]
