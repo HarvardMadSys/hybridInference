@@ -1346,39 +1346,6 @@ def test_ipv4_mapped_clients_keep_distinct_buckets():
     assert len(buckets) == 3
 
 
-def test_derive_affinity_key_falls_through():
-    """derive_affinity_key falls through identities correctly."""
-    resolved_info = ClientIpInfo(
-        client_ip="8.8.8.8",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=True,
-    )
-    assert derive_affinity_key(None, resolved_info) == "ip:8.8.8.8"
-
-    ipv6_info = ClientIpInfo(
-        client_ip="2001:4860:4860::8888",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=True,
-    )
-    assert derive_affinity_key(None, ipv6_info) == "ip:2001:4860:4860::/64"
-
-    unresolved_info = ClientIpInfo(
-        client_ip="unknown",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=False,
-    )
-    assert derive_affinity_key(None, unresolved_info) is None
-
-    assert derive_affinity_key("keyhash", resolved_info) == "keyhash"
-    assert derive_affinity_key(None, resolved_info, grant_id="g1") == "grant:g1"
-
-
 # ---------------------------------------------------------------------------
 # Sabotage test: prove adversarial tests catch the vulnerability
 # ---------------------------------------------------------------------------

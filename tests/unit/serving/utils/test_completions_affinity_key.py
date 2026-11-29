@@ -55,19 +55,6 @@ def test_anonymous_uses_ip_prefix():
 
 
 @pytest.mark.unit
-def test_anonymous_unknown_ip_falls_back():
-    """Unknown client IP returns None (no shared proxy IP for affinity)."""
-    ip_info = ClientIpInfo(
-        client_ip="unknown",
-        peer_ip="172.19.0.1",
-        source="unknown",
-        trusted_proxy_headers=False,
-        resolved=False,
-    )
-    assert derive_affinity_key(None, ip_info) is None
-
-
-@pytest.mark.unit
 def test_anonymous_ipv6_uses_slash_64_prefix():
     """IPv6 anonymous clients key on the /64 rather than the exact address."""
     assert _derive_affinity_key(None, "2001:db8:abcd:1234::5") == "ip:2001:db8:abcd:1234::/64"

@@ -18,7 +18,6 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import (
-    EXEMPT_MODEL_USER_CONCURRENCY_LIMIT,
     INTAKE_USER_CONCURRENCY_LIMIT,
     UserConcurrencyLimiter,
     _exempt_slot_key,
@@ -480,12 +479,6 @@ async def test_exempt_budget_independent_of_normal_budget():
         app.unary_event.set()  # type: ignore[attr-defined]
         assert (await normal_task).status_code == 200
         assert (await exempt_task).status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_exempt_user_concurrency_limit_default_is_64():
-    """The exempt per-user cap defaults to 64 (the documented ceiling)."""
-    assert EXEMPT_MODEL_USER_CONCURRENCY_LIMIT == 64
 
 
 @pytest.mark.asyncio

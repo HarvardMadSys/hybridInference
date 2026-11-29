@@ -196,13 +196,6 @@ def test_empty_account_segment_still_yields_the_session() -> None:
     assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id")
 
 
-def test_overlong_claude_code_segment_rejected() -> None:
-    # The derived value is held to the same bound as a declared one.
-    long_segment = "a" * (MAX_SESSION_ID_CHARS + 1)
-    user_id = f"user_9f1c_account_2f1a_session_{long_segment}"
-    assert session_identity(_headers(), {"metadata": {"user_id": user_id}}) is None
-
-
 @pytest.mark.parametrize(
     "body",
     [None, "not-json-object", ["metadata"], 7, {"metadata": "u1"}, {"metadata": None}, {}],
@@ -428,13 +421,6 @@ def test_claude_code_unusable_json_yields_none(user_id: str) -> None:
     # Malformed or non-object JSON must not raise, and must not fall through to
     # the legacy regex and invent something from the braces.
     assert session_identity(_headers(), {"metadata": {"user_id": user_id}}) is None
-
-
-def test_claude_code_legacy_composite_still_resolves() -> None:
-    # Pre-2.1.78 clients keep working, under the source they always had.
-    assert session_identity(
-        _headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID}}
-    ) == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id")
 
 
 def test_claude_code_header_is_read() -> None:

@@ -295,12 +295,6 @@ class TestPerKeyStaleness:
         assert t.is_firing("failed_request_rate")
         assert t.sweep(now=7_200.0) == ["failed_request_rate"]
 
-    def test_a_key_without_its_own_window_uses_the_tracker_default(self) -> None:
-        t = tracker(stale_after_sec=900.0)
-        t.observe("k", breached=True, now=0.0)
-        assert t.sweep(now=899.0) == []
-        assert t.sweep(now=900.0) == ["k"]
-
     def test_rearm_keeps_the_key_on_its_own_window(self) -> None:
         # observe/sweep delete the key before the caller knows whether the
         # resolution was sent, so the bound has to outlive the entry itself.

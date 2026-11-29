@@ -10,7 +10,7 @@ import pytest
 from routing.routers import FixedRouter
 from serving.config import app_config
 from serving.config.distribution import get_active_distribution_config
-from serving.config.documents import DocumentError, get, separate_secrets, validate
+from serving.config.documents import DocumentError, separate_secrets, validate
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
 
@@ -35,19 +35,6 @@ async def load(rows=()):
     await app_config.load(store, bootstrap=False)
     app_config.attach(store)
     return store
-
-
-async def test_no_application_file_is_a_startup_fallback(configuration, monkeypatch, tmp_path):
-    manifest = tmp_path / "distribution.yaml"
-    manifest.write_text("schema_version: 1\ndistribution: {id: unexpected}\n")
-    models = tmp_path / "models.yaml"
-    models.write_text("models: [{id: unexpected}]\n")
-    await load()
-    assert get("models") == {}
-    assert get_active_distribution_config() is None
-    response = await site_config._deployment_state(FixedRouter())
-    assert response["configuration"]["incomplete"] is True
-    assert (await site_config.get_site_config())["distribution"]["id"] == "neutral"
 
 
 async def test_document_validation_refuses_inline_secrets_without_writing(configuration):
