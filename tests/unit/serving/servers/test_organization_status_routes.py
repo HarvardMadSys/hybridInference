@@ -94,6 +94,7 @@ NAMED: dict[tuple[str, str], str] = {
             ("GET", "/public-stats"),
             ("GET", "/public-openinfra"),
             ("GET", "/public-openinfra/history"),
+            ("GET", "/public-openinfra/requests"),
             ("GET", "/routing"),
             ("GET", "/site-config"),
             ("GET", "/site-updates"),

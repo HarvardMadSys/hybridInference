@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:34+0000\n"
+"POT-Creation-Date: 2026-11-29 18:20+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -17,7 +17,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/public-path-table.md:1
 msgid "The Public Path Table"
@@ -187,11 +187,12 @@ msgstr "`apps/frontend/src/lib/server/gatewayRoutes.test.ts` 把网关的 route 
 
 #: ../developer/public-path-table.md:71
 msgid ""
-"`tests/unit/serving/servers/middleware/test_trailing_slash.py` checks that the gateway's "
-"own trailing-slash redirect covers the `entry_split` prefixes."
+"`tests/unit/serving/servers/middleware/test_trailing_slash.py` checks "
+"that the gateway's own trailing-slash redirect covers the `entry_split` "
+"prefixes."
 msgstr ""
-"`tests/unit/serving/servers/middleware/test_trailing_slash.py` 检查网关自己的尾斜杠重定向覆盖了 "
-"`entry_split` 前缀。"
+"`tests/unit/serving/servers/middleware/test_trailing_slash.py` "
+"检查网关自己的尾斜杠重定向覆盖了 `entry_split` 前缀。"
 
 #: ../developer/public-path-table.md:74
 msgid ""
@@ -754,11 +755,19 @@ msgstr "`/public-openinfra/history`"
 msgid "that page's charts, for the range it asks for"
 msgstr "该页面图表所需的、按其请求的时间范围给出的数据"
 
-#: ../developer/public-path-table.md:207
+#: ../developer/public-path-table.md
+msgid "`/public-openinfra/requests`"
+msgstr "`/public-openinfra/requests`"
+
+#: ../developer/public-path-table.md
+msgid "every request kept for one engine, for that page's request list"
+msgstr "为一个引擎保留的全部请求，供该页面的请求列表使用"
+
+#: ../developer/public-path-table.md:208
 msgid "Why `/pgadmin` is a route handler and not a rewrite"
 msgstr "为什么 `/pgadmin` 是 route handler 而不是 rewrite"
 
-#: ../developer/public-path-table.md:209
+#: ../developer/public-path-table.md:210
 msgid ""
 "pgAdmin must be reachable by admins only, and a rewrite cannot "
 "authenticate: it is a static mapping applied before any of your code "
@@ -772,7 +781,7 @@ msgstr ""
 "`afterFiles` rewrite，在检查调用方之后再代理到 pgAdmin。它的做法适用于任何以 route handler "
 "实现的需认证代理："
 
-#: ../developer/public-path-table.md:215
+#: ../developer/public-path-table.md:216
 msgid ""
 "**Fail closed.** `verifyAdmin()` calls `GET /internal/verify-admin` with "
 "the caller's cookie and a 5-second timeout, and only an explicit `200` "
@@ -783,13 +792,13 @@ msgstr ""
 "admin`，只有明确的 `200` 才放行。handler 把自己当作唯一的守卫，因为 pgAdmin "
 "可能没有自己的登录（`PGADMIN_CONFIG_SERVER_MODE` 设为 `False`）。"
 
-#: ../developer/public-path-table.md:219
+#: ../developer/public-path-table.md:220
 msgid ""
 "**Strip the console's session cookie** before forwarding, so the "
 "credential never reaches the proxied app."
 msgstr "**转发前去掉控制台的会话 cookie**，让这个凭据永远到不了被代理的应用。"
 
-#: ../developer/public-path-table.md:221
+#: ../developer/public-path-table.md:222
 msgid ""
 "**Drop hop-by-hop headers** (RFC 9110 §7.6.1), plus `host` and `content-"
 "length`, which `fetch` derives itself, and drop `content-encoding` on the"
@@ -801,7 +810,7 @@ msgstr ""
 "length`；返回时去掉 `content-encoding`，因为 `fetch` 已经解压了响应体。用 `getSetCookie()` "
 "重新拆分 `Set-Cookie`，因为 `Headers.forEach` 会把重复的值合并在一起。"
 
-#: ../developer/public-path-table.md:226
+#: ../developer/public-path-table.md:227
 msgid ""
 "**Keep the app's cookies to the app.** pgAdmin shares the console's "
 "origin. `scopeProxiedSetCookie()` drops a cookie named like the console's"
@@ -810,7 +819,7 @@ msgstr ""
 "**让应用的 cookie 只属于该应用。** pgAdmin 与控制台同源。`scopeProxiedSetCookie()` 会丢弃与控制台 "
 "cookie 同名的 cookie，并把其余的限定在 `/pgadmin` 下，不设置 `Domain`。"
 
-#: ../developer/public-path-table.md:229
+#: ../developer/public-path-table.md:230
 msgid ""
 "**Fold upstream-absolute redirects back to paths.** Werkzeug builds "
 "absolute redirects from the internal container name, which no browser can"
@@ -820,7 +829,7 @@ msgstr ""
 "**把上游的绝对重定向改写回路径。** Werkzeug "
 "用内部容器名构建绝对重定向，浏览器无法解析这个名字；`foldUpstreamRedirect()` 按主机名匹配，把它们改写成路径。"
 
-#: ../developer/public-path-table.md:232
+#: ../developer/public-path-table.md:233
 msgid ""
 "**Redirect with a bare path.** Behind a tunnel the app sees its bind "
 "address as `Host`, so an absolute URL would point at "
@@ -831,11 +840,11 @@ msgstr ""
 "`https://0.0.0.0:3001/...`。handler 自己写 `Location` 头，因为 "
 "`NextResponse.redirect()` 只接受绝对 URL。"
 
-#: ../developer/public-path-table.md:237
+#: ../developer/public-path-table.md:238
 msgid "The trailing-slash interaction"
 msgstr "尾斜杠重定向的冲突"
 
-#: ../developer/public-path-table.md:239
+#: ../developer/public-path-table.md:240
 msgid ""
 "`next.config.js` sets `skipTrailingSlashRedirect: true`, because proxied "
 "applications own their path semantics. Next removes a trailing slash, "
@@ -852,7 +861,7 @@ msgstr ""
 "`/pgadmin` 和 `/agents` 前缀以外的所有路径重新实现这个重定向：以 308 跳到去掉斜杠的路径，用 `new "
 "URL(request.url)` 构建。它不使用 `nextUrl.clone()`，因为后者会记住传入的斜杠，把请求重定向到它本来的位置。"
 
-#: ../developer/public-path-table.md:248
+#: ../developer/public-path-table.md:249
 msgid ""
 "Gateway paths skip the middleware, which would copy their bodies, so "
 "`redirects()` in `next.config.js` gives a gateway path that ends in a "
@@ -867,11 +876,11 @@ msgstr ""
 "Starlette，它会返回 `307`，带着根据它看到的 `Host` 和协议构建的绝对 `Location`，而在终止 TLS "
 "的入口后面，这个协议是 `http`。"
 
-#: ../developer/public-path-table.md:256
+#: ../developer/public-path-table.md:257
 msgid "Adding a public path"
 msgstr "新增一条公开路径"
 
-#: ../developer/public-path-table.md:258
+#: ../developer/public-path-table.md:259
 msgid ""
 "Add the path to `deploy/public-paths.json`. Mark it `entry_split` only if"
 " the deployments that split their entry should send it straight to the "
@@ -881,7 +890,7 @@ msgstr ""
 "把路径加到 `deploy/public-paths.json`。只有当拆分入口的部署应该把它直接发给网关时，才把它标记为 "
 "`entry_split`；那样它就成了新的分流前缀，这些部署都要重新运行探针。"
 
-#: ../developer/public-path-table.md:262
+#: ../developer/public-path-table.md:263
 msgid ""
 "Choose the mechanism. A gateway path that takes a request body needs a "
 "route handler: a `route.ts` that exports `gatewayRoute('<its prefix>')`, "
@@ -896,7 +905,7 @@ msgstr ""
 "的路径也可以改用 `rewrites()` 中的静态规则。当目标在构建后仍需可配置，或请求需要一项目标服务自己做不了的检查时，单独编写一个 "
 "handler。"
 
-#: ../developer/public-path-table.md:268
+#: ../developer/public-path-table.md:269
 msgid ""
 "Name it specifically. Prefer `/prefix/thing` over `/prefix/:path*` unless"
 " every current and future route under that prefix is authorized by "
@@ -905,14 +914,14 @@ msgstr ""
 "路径要写具体。优先用 `/prefix/thing`，而不是 "
 "`/prefix/:path*`，除非这个前缀下现有和将来的每条路由都从结构上保证了鉴权。"
 
-#: ../developer/public-path-table.md:271
+#: ../developer/public-path-table.md:272
 msgid ""
 "Rebuild the console. Once that image is deployed, a runtime handler's "
 "target can change by recreating the container; a static rewrite target "
 "needs another image build."
 msgstr "重新构建控制台。该镜像部署之后，运行时 handler 的目标可以通过重建容器来修改；静态 rewrite 的目标则需要再构建一次镜像。"
 
-#: ../developer/public-path-table.md:274
+#: ../developer/public-path-table.md:275
 msgid ""
 "Add the path to the tables above. The tests under [The manifest](#the-"
 "manifest) fail until the manifest, the route files, `next.config.js` and "
@@ -920,3 +929,4 @@ msgid ""
 msgstr ""
 "把路径加到上面的表中。在清单、route 文件、`next.config.js` 和中间件的 `matcher` 一致之前，[清单](#the-"
 "manifest)一节中列出的测试都会失败。"
+

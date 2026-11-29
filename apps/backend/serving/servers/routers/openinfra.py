@@ -1,4 +1,4 @@
-"""OpenInfra's HTTP surface: the reporters' ingest and the public page's two reads.
+"""OpenInfra's HTTP surface: the reporters' ingest and the public page's three reads.
 
 - ``POST /internal/openinfra/ingest``: one host's snapshot from its reporter
   (:mod:`serving.openinfra.wire`), with ``Authorization: Bearer <token>`` (or
@@ -14,6 +14,10 @@
   the spacing of the points in seconds, one of
   :data:`serving.openinfra.store.HISTORY_GRAIN_CHOICES`; without it (or with
   ``auto``) the window has its own.
+- ``GET /public-openinfra/requests?engine=``: every request event kept for
+  one engine (:func:`serving.openinfra.dashboard.build_requests`), of which
+  the dashboard lists only the newest; 404 for an engine that has not
+  reported, or a retired one.
 
 The reads are unauthenticated and serve only what the page shows, but answer
 404 unless the distribution publishes OpenInfra (``features.openinfra``).
@@ -22,8 +26,8 @@ history window the spacing of its points up to :data:`HISTORY_TTL_SEC`
 (:func:`history_ttl`), per distinct request, whoever asks and however often,
 and callers arriving meanwhile share the read; browsers and the edge may reuse
 it as long. The distinct requests are few by construction: a fixed set of
-windows and spacings times the hosts that exist, so no caller can make every
-request miss.
+windows and spacings times the hosts that exist, and the engines that exist for
+the request lists, so no caller can make every request miss.
 
 **Fine histories.** A window and spacing of more than
 :data:`FREE_HISTORY_POINTS` points a series (one-second points over more than
@@ -73,8 +77,11 @@ DASHBOARD_TTL_SEC = 5.0
 #: The longest a history document is reused; one whose points are closer
 #: together is reused for the spacing of its points.
 HISTORY_TTL_SEC = 30.0
-#: The longest ``node`` a history request may name.
+#: The longest ``node`` a history request may name, and ``engine`` a requests one.
 MAX_NODE_ID_LENGTH = 200
+#: How long an engine's request list is reused: as long as the dashboard,
+#: which lists the newest of the same events.
+REQUESTS_TTL_SEC = DASHBOARD_TTL_SEC
 #: The windows history is served at, in hours. A request for any other gets
 #: the next longer one, so the page's 2 h, 24 h and 7 d are served as asked.
 HISTORY_WINDOWS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 24.0, 48.0, 72.0, 168.0)
@@ -119,6 +126,13 @@ _HISTORIES: dict[tuple[float, int | None], SingleFlightCache[bytes]] = {
     for grain in (None, *HISTORY_GRAIN_CHOICES)
     if grain is None or history_points(window, grain) <= MAX_HISTORY_POINTS
 }
+#: One engine's request list, by engine id. Only engines that reported get
+#: here (:data:`_KNOWN_ENGINES`), so no caller can make every request miss.
+_REQUESTS: SingleFlightCache[bytes | None] = SingleFlightCache(REQUESTS_TTL_SEC, max_entries=64)
+#: The ids of the engines that have reported, for checking a requests ``engine``.
+_KNOWN_ENGINES: SingleFlightCache[frozenset[str]] = SingleFlightCache(
+    REQUESTS_TTL_SEC, max_entries=4
+)
 #: The ids of the hosts that have reported, for checking a history ``node``.
 _KNOWN_NODES: SingleFlightCache[frozenset[str]] = SingleFlightCache(HISTORY_TTL_SEC, max_entries=4)
 
@@ -131,6 +145,8 @@ def clear_caches() -> None:
     for cache in _HISTORIES.values():
         cache.clear()
     _KNOWN_NODES.clear()
+    _REQUESTS.clear()
+    _KNOWN_ENGINES.clear()
 
 
 def _published_pool(db: Any) -> Any:
@@ -307,6 +323,45 @@ async def get_history(
     return _json_response(
         body, history_ttl(window, grain_ms), shared=not needs_password(window, grain_ms)
     )
+
+
+async def _load_known_engines(pool: Any) -> frozenset[str]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id FROM openinfra_engines")
+    return frozenset(row["id"] for row in rows)
+
+
+@router.get("/public-openinfra/requests")
+async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> Response:
+    """Every request event kept for one *engine*, newest first: shape and latency, no content."""
+    pool = _published_pool(db)
+    if len(engine) > MAX_NODE_ID_LENGTH:
+        raise HTTPException(status_code=400, detail="engine is too long")
+    retired = config.retired_engines()
+    try:
+        known = await _KNOWN_ENGINES.get(pool, lambda: _load_known_engines(pool))
+    except Exception:
+        logger.warning("openinfra engine list read failed", exc_info=True)
+        raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
+    if engine not in known or engine in retired:
+        raise HTTPException(status_code=404, detail="No such engine has reported.")
+
+    async def compute() -> bytes | None:
+        async with (
+            pool.acquire() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            document = await dashboard.build_requests(conn, engine, retired=retired)
+        return None if document is None else _render(document)
+
+    try:
+        body = await _REQUESTS.get((pool, engine, retired), compute)
+    except Exception:
+        logger.warning("openinfra requests read failed", exc_info=True)
+        raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
+    if body is None:
+        raise HTTPException(status_code=404, detail="No such engine has reported.")
+    return _json_response(body, REQUESTS_TTL_SEC)
 
 
 def require_ingest_token(

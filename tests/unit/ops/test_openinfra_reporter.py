@@ -254,6 +254,129 @@ def test_one_second_flushes_count_their_counters(monkeypatch):
     assert "ts" not in sent[0]
 
 
+def _vllm_finished(count: int, **sums: float) -> str:
+    """vLLM 0.34 /metrics text after *count* finished requests, each histogram's sum as given."""
+    histograms = {
+        "e2e": "vllm:e2e_request_latency_seconds",
+        "prompt": "vllm:request_prompt_tokens",
+        "generated": "vllm:request_generation_tokens",
+        "computed": "vllm:request_prefill_kv_computed_tokens",
+        "queue": "vllm:request_queue_time_seconds",
+        "prefill": "vllm:request_prefill_time_seconds",
+        "tpot": "vllm:request_time_per_output_token_seconds",
+        # Observed as each first token comes out, not as a request finishes.
+        "ttft": "vllm:time_to_first_token_seconds",
+    }
+    lines = [
+        'vllm:num_requests_running{model_name="org/glm"} 1',
+        f'vllm:request_success_total{{model_name="org/glm",finished_reason="stop"}} {count}',
+    ]
+    for key, name in histograms.items():
+        lines.append(f'{name}_sum{{model_name="org/glm"}} {sums.get(key, 0.0)}')
+        lines.append(f'{name}_count{{model_name="org/glm"}} {count}')
+    return "\n".join(lines)
+
+
+_ONE_FINISHED = (
+    _vllm_finished(3, e2e=10.0, prompt=3000, generated=300, computed=1000, queue=0.3, prefill=0.6),
+    _vllm_finished(
+        4,
+        e2e=14.5,
+        prompt=12_000,
+        generated=700,
+        computed=2500,
+        queue=0.35,
+        prefill=0.85,
+        tpot=0.01,
+        ttft=9.0,
+    ),
+)
+
+
+def _vllm_flush(monkeypatch, texts: tuple[str, str], taken: float = 1_700_000_000.5) -> dict:
+    """The engine body the second of two one-second vLLM flushes posts."""
+    monkeypatch.setattr(reporter, "container_for_port", lambda port: None)
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        reporter, "post", lambda url, token, body: sent.append(body) or {"ok": True}
+    )
+    args = argparse.Namespace(
+        node_id="node-a", dashboard="https://gateway.example.org", token="t", skip_gpu=True
+    )
+    node = {"id": "node-a", "hostname": "node-a", "region": None, "cluster": None}
+    glm = {
+        "url": "http://127.0.0.1:18004/metrics",
+        "id": "glm",
+        "name": "glm",
+        "engine": "vllm",
+        "endpoint": "",
+    }
+    prev = reporter.flush(args, node, [], {"glm": _scraped(glm, texts[0])}, None, {}, 1.0, False)
+    reporter.flush(
+        args, node, [], {"glm": _scraped(glm, texts[1])}, None, prev, 1.0, False, taken=taken
+    )
+    assert "requests" not in sent[0]["sglang"][0]
+    return sent[-1]
+
+
+def test_a_vllm_request_that_finished_alone_is_listed_with_its_own_figures(monkeypatch):
+    """vLLM logs no request's figures; one finish in a second gives them all from the histograms."""
+    body = _vllm_flush(monkeypatch, _ONE_FINISHED)
+    [event] = body["sglang"][0]["requests"]
+    assert event == {
+        "ts": 1_700_000_000_500,
+        "input_len": 9000,
+        "output_len": 400,
+        "cache_len": 7500,
+        "uncached_len": 1500,
+        # Queue plus prefill: the TTFT histogram belongs to whichever request
+        # had its first token in the window.
+        "ttft_s": 0.3,
+        "queue_s": 0.05,
+        "prefill_s": 0.25,
+        "tpot_s": 0.01,
+        "e2e_s": 4.5,
+        "decode_tps": 100.0,
+        "spec_accept_len": None,
+        "spec_accept_rate": None,
+        "batch_size": None,
+    }
+    # The histograms behind it are not metrics the gateway stores.
+    assert not any(key.startswith("req_tpot") for key in body["sglang"][0]["metrics"])
+
+    # The gateway takes it, under the engine and its model.
+    write = SnapshotWrite(parse_snapshot(json.loads(json.dumps(body))), 1_700_000_001_000)
+    [row] = write.requests
+    assert row[:4] == ("glm", 1_700_000_000_500, "org/glm", 9000)
+    assert write.requests_dropped == 0
+
+
+def test_vllm_requests_that_finished_together_are_not_listed(monkeypatch):
+    """Two finishes in a second give only their means, which are no one request's."""
+    texts = (
+        _vllm_finished(3, e2e=10.0, prompt=3000),
+        _vllm_finished(5, e2e=19.0, prompt=12_000),
+    )
+    assert "requests" not in _vllm_flush(monkeypatch, texts)["sglang"][0]
+
+
+def test_a_restarted_vllm_lists_nothing_from_its_reset_counters(monkeypatch):
+    texts = (_vllm_finished(40, e2e=400.0, prompt=40_000), _vllm_finished(1, e2e=2.0, prompt=500))
+    assert "requests" not in _vllm_flush(monkeypatch, texts)["sglang"][0]
+
+
+def test_a_vllm_figure_whose_histogram_moved_otherwise_is_left_blank():
+    """A histogram that did not count exactly the one request gives that figure nothing."""
+    first = {"e2e_sum": 1.0, "e2e_count": 1, "prompt_hist_sum": 100, "prompt_hist_count": 1}
+    last = {"e2e_sum": 3.0, "e2e_count": 2, "prompt_hist_sum": 100, "prompt_hist_count": 1}
+    event = reporter.vllm_finished_request(first, last, 1_700_000_000.0)
+    assert event is not None
+    assert event["e2e_s"] == 2.0
+    assert event["input_len"] is None
+    assert event["cache_len"] is None
+    assert reporter.vllm_finished_request(first, first, 1_700_000_000.0) is None
+
+
 # --- Both engines' figures mean the same ------------------------------------
 #
 # The text follows SGLang 0.5.20 and vLLM 0.34: SGLang's prompt, generation,

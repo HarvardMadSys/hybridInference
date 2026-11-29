@@ -3771,6 +3771,10 @@
     "source": "Refreshing…",
     "text": "正在刷新…"
   },
+  "openinfra.requests.all": {
+    "source": "Show every request kept",
+    "text": "显示保留的全部请求"
+  },
   "openinfra.requests.anonymized": {
     "source": "anonymized · no prompts",
     "text": "已匿名 · 不含提示词"
@@ -3836,12 +3840,28 @@
     "text": "{count} 条，已匿名 · 不含提示词"
   },
   "openinfra.requests.empty": {
-    "source": "No per-request metadata yet for this deployment. Rows appear after the next reporter flush from engine logs.",
-    "text": "这个部署还没有单个请求的数据。下次上报程序从引擎日志上报后，这里就会出现。"
+    "source": "No requests yet for this deployment. They appear within a minute of the next one it answers.",
+    "text": "这个部署还没有请求记录。它回答下一个请求后，一分钟内就会出现在这里。"
+  },
+  "openinfra.requests.failed": {
+    "source": "The full list could not be loaded; the newest requests are shown.",
+    "text": "无法加载完整列表；这里显示的是最新的请求。"
+  },
+  "openinfra.requests.fewer": {
+    "source": "Show the newest {count}",
+    "text": "只显示最新的 {count} 条"
   },
   "openinfra.requests.help": {
-    "source": "Per-request shape and latency from engine logs. No prompts, completions, IP addresses or request ids. Out is generated tokens until the request leaves the decode batch (from generation throughput × time / running).",
-    "text": "来自引擎日志的单个请求形态和延迟。不含提示词、生成内容、IP 地址或请求 ID。输出是请求离开解码批次前生成的 token 数（按生成吞吐量 × 时间 / 运行中请求数估算）。"
+    "source": "Each request’s size and speed, from the engine’s logs (SGLang) or its metrics (vLLM, which lists a request that finished alone in its second). No prompts, completions, IP addresses or request ids. Only each model’s newest requests are kept. Where SGLang logs no finish line, out is estimated from generation throughput × time / running.",
+    "text": "每个请求的大小和速度，来自引擎日志（SGLang）或引擎指标（vLLM：只列出在那一秒内单独完成的请求）。不含提示词、生成内容、IP 地址或请求 ID。每个模型只保留最新的请求。SGLang 日志中没有完成记录时，输出 token 数按生成吞吐量 × 时间 / 运行中请求数估算。"
+  },
+  "openinfra.requests.loading": {
+    "source": "Loading…",
+    "text": "正在加载…"
+  },
+  "openinfra.requests.subtitle": {
+    "source": "The latest requests this model answered: how big and how fast, never what they said",
+    "text": "这个模型最近回答的请求：有多大、有多快，但从不记录内容"
   },
   "openinfra.requests.title": {
     "source": "Recent requests",
@@ -4072,8 +4092,8 @@
     "text": "当前查看"
   },
   "openinfra.more.engine": {
-    "source": "More engine charts, every figure and recent requests",
-    "text": "更多引擎图表、全部指标和最近请求"
+    "source": "More engine charts and every figure",
+    "text": "更多引擎图表和全部指标"
   },
   "openinfra.more.gpu": {
     "source": "More GPU charts ({count})",

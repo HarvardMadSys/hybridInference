@@ -14,6 +14,7 @@ import { dashboard, history } from './testFixtures';
 const api = vi.hoisted(() => ({
   getOpenInfraDashboard: vi.fn(),
   getOpenInfraHistory: vi.fn(),
+  getOpenInfraRequests: vi.fn(),
   exportOpenInfra: vi.fn(),
 }));
 vi.mock('@/lib/api/openinfra', async (importOriginal) => ({
@@ -64,6 +65,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   api.getOpenInfraDashboard.mockReset().mockResolvedValue(ok(dashboard()));
   api.getOpenInfraHistory.mockReset().mockResolvedValue(ok(history()));
+  api.getOpenInfraRequests.mockReset();
   api.exportOpenInfra.mockReset();
   auth.state = { isAuthenticated: false, user: null };
   saved.length = 0;
@@ -97,7 +99,14 @@ describe('OpenInfraPage', () => {
     expect(screen.getByText('chat-model · GPU 0,1 · node-a')).toBeInTheDocument();
     expect(api.getOpenInfraHistory).toHaveBeenCalledWith(2);
 
-    for (const name of ['Models', 'Served', 'Speed and load', 'GPUs', 'Host machine']) {
+    for (const name of [
+      'Models',
+      'Served',
+      'Speed and load',
+      'Recent requests',
+      'GPUs',
+      'Host machine',
+    ]) {
       expect(screen.getByRole('heading', { level: 2, name })).toBeInTheDocument();
     }
     expect(
@@ -115,20 +124,15 @@ describe('OpenInfraPage', () => {
       expect(screen.getByRole('img', { name })).toBeInTheDocument();
     }
     expect(screen.queryByRole('img', { name: /^DCGM NVLink/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('table')).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'More GPU charts (6)' }));
-    expect(screen.getByRole('img', { name: /^DCGM NVLink/ })).toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole('button', {
-        name: 'More engine charts, every figure and recent requests',
-      }),
-    );
-    expect(screen.getAllByRole('img', { name: /\)$/ }).length).toBeGreaterThanOrEqual(28);
-    // Its requests, and nobody else's.
+    // Its requests, in view without opening anything, and nobody else's.
     const table = screen.getByRole('table');
     expect(within(table).getAllByRole('row')).toHaveLength(2);
     expect(within(table).getByText('chat-model-instruct')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'More GPU charts (6)' }));
+    expect(screen.getByRole('img', { name: /^DCGM NVLink/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'More engine charts and every figure' }));
+    expect(screen.getAllByRole('img', { name: /\)$/ }).length).toBeGreaterThanOrEqual(28);
     expect(screen.getByText('healthy')).toBeInTheDocument();
   });
 
@@ -158,6 +162,45 @@ describe('OpenInfraPage', () => {
     expect(
       within(screen.getByRole('button', { name: 'embed-model' })).getByText('1M'),
     ).toBeVisible();
+  });
+
+  it('lists the newest requests, and every one kept for the model on request', async () => {
+    const data = dashboard();
+    const [chat] = data.requests;
+    const events = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({ ...chat, ts: chat.ts - i * 1_000 }));
+    data.requests = events(12);
+    api.getOpenInfraDashboard.mockResolvedValue(ok(data));
+    api.getOpenInfraRequests.mockResolvedValue(
+      ok({ generated_at: chat.ts, engine: 'node-a-chat', kept: 200, requests: events(15) }),
+    );
+
+    render(<OpenInfraContent />);
+    await loaded();
+    // A header row and the ten newest of the snapshot's twelve.
+    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(11);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show every request kept' }));
+    await waitFor(() =>
+      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(16),
+    );
+    expect(api.getOpenInfraRequests).toHaveBeenCalledWith('node-a-chat');
+    expect(screen.getByText('15 anonymized · no prompts')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show the newest 10' }));
+    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(11);
+  });
+
+  it('keeps the newest requests when the full list cannot be loaded', async () => {
+    api.getOpenInfraRequests.mockResolvedValue({ status: 'error' });
+    render(<OpenInfraContent />);
+    await loaded();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show every request kept' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The full list could not be loaded; the newest requests are shown.',
+    );
+    expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(2);
   });
 
   it('explains its terms on request', async () => {
@@ -207,11 +250,7 @@ describe('OpenInfraPage', () => {
     expect(
       within(screen.getByRole('button', { name: 'embed-model' })).getByText('Idle'),
     ).toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole('button', {
-        name: 'More engine charts, every figure and recent requests',
-      }),
-    );
+    fireEvent.click(screen.getByRole('button', { name: 'More engine charts and every figure' }));
     expect(screen.getByText('node-b · idle')).toBeInTheDocument();
     cleanup();
 
@@ -222,7 +261,7 @@ describe('OpenInfraPage', () => {
     );
     const card = await screen.findByRole('button', { name: 'embed-model' });
     expect(within(card).getByText('空闲')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '更多引擎图表、全部指标和最近请求' }));
+    fireEvent.click(screen.getByRole('button', { name: '更多引擎图表和全部指标' }));
     expect(screen.getByText('node-b · 空闲')).toBeInTheDocument();
   });
 

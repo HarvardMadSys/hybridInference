@@ -116,12 +116,22 @@ What each source needs:
   key, point `url` at `/metrics`: the reporter sends no key.
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
   `"engine": "vllm"`.
-- **Recent requests** come only from the engine's container logs, read once a
-  minute, whatever counters the engine has. This needs `docker` (the docker
-  group, or `sudo -n docker`); the unit's install commands add `openinfra` to
-  the docker group. Without it, everything else is still reported, the page's
-  recent requests stay empty, and the reporter says why once in its log
-  (`journalctl -u openinfra-reporter | grep 'engine logs'`).
+- **Recent requests** from SGLang come only from the engine's container logs,
+  read once a minute, whatever counters the engine has. This needs `docker`
+  (the docker group, or `sudo -n docker`); the unit's install commands add
+  `openinfra` to the docker group. Without it, everything else is still
+  reported, the page's recent requests stay empty, and the reporter says why
+  once in its log (`journalctl -u openinfra-reporter | grep 'engine logs'`).
+- **Recent requests** from vLLM come from its `/metrics`, every flush: vLLM
+  logs no request's tokens or timing, but observes them in histograms as each
+  request finishes. When exactly one request finished since the previous
+  scrape, each histogram grew by that request's own figure, so the reporter
+  sends it: its prompt, output and computed prompt tokens, its time queued and
+  in prefill, its time per output token and end-to-end time. Its time to first
+  token is queue plus prefill, from scheduling rather than arrival. A second
+  in which several requests finished gives only their means and lists none of
+  them, so a busy engine lists the requests that finished alone in their
+  second. Neither engine needs any flag for this.
 - **DCGM (optional).** Tensor-core, DRAM and NVLink charts need NVIDIA's
   dcgm-exporter, installed with the field list and override in
   `ops/openinfra/dcgm/`. The reporter reads `http://127.0.0.1:9400/metrics`
@@ -208,7 +218,7 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 
 ## What the page reads
 
-Both reads need no authentication, return only what the page shows, and answer
+The reads need no authentication, return only what the page shows, and answer
 `404` unless the deployment publishes OpenInfra. However many people ask, the
 gateway computes the dashboard at most once every 5 seconds and a history
 window at most once per point spacing (up to 30 seconds), and sends a matching
@@ -218,6 +228,10 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
   `sglang`, in tab order), the requests and tokens served in the last hour and
   day, and each engine's 40 most recent requests.
+- `GET /public-openinfra/requests?engine=`: every request event the gateway
+  keeps for one engine (its newest 200), newest first, for the page's **Show
+  every request kept**. An engine that has never reported, or a retired one,
+  answers `404`. Reused for 5 seconds, as the dashboard is.
 - `GET /public-openinfra/history?hours=2&node=`: time series for every host, or
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
@@ -257,7 +271,11 @@ The snapshots go to the `openinfra_*` tables:
   snapshot in each second is kept.
 - **Rollups**: the means of the samples in 20-minute and hourly buckets,
   refreshed one minute past every fifth minute.
-- **Request events** from the engine logs, each stored once.
+- **Request events**, from SGLang's logs or vLLM's histograms, each stored
+  once. Each engine keeps only its newest 200: a snapshot deletes what its
+  events push past that, and the five-minute job trims any engine still over
+  it. They are the page's recent requests, not a history, so a weekly archive
+  holds only those still kept when it is written.
 
 A sample row takes about 200 bytes for a GPU and 400 for an engine, index
 included, so a host with eight GPUs and two engines adds about 200 MB a day, or
