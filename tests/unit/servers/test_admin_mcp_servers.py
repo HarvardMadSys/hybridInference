@@ -151,7 +151,7 @@ async def test_the_audit_row_records_where_an_entry_points(monkeypatch: pytest.M
             json={
                 "id": "wiki",
                 "name": "Wiki",
-                "url": "https://wiki.example/mcp",
+                "url": "https://wiki.example/mcp?token=hidden",
                 "headers": {"Authorization": "${MCP_WIKI_TOKEN}"},
             },
         )

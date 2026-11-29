@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
@@ -52,6 +53,14 @@ def _document_with(servers: list[McpServerEntry]) -> McpServersDocument:
         raise HTTPException(400, documents.describe_validation_error(exc)) from None
 
 
+def _audit_url(url: str) -> str:
+    """Where an entry points, without a query a provider may use for its token."""
+    parsed = urlparse(url)
+    return (
+        f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme and parsed.netloc else ""
+    )
+
+
 def _response(document: McpServersDocument) -> dict[str, Any]:
     return {"servers": [entry.model_dump() for entry in document.servers]}
 
@@ -80,7 +89,7 @@ async def _save(
         details={
             "id": entry.id,
             "name": entry.name,
-            "url": entry.url,
+            "url": _audit_url(entry.url),
             "headers": sorted(entry.headers),
         },
         actor=actor,
