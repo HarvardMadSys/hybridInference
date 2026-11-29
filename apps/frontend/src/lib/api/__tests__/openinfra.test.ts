@@ -141,6 +141,16 @@ describe('exportOpenInfra', () => {
     expect((await exportOpenInfra(30)).filename).toBe('openinfra-export-30d.json');
   });
 
+  it('asks for the chosen granularity', async () => {
+    setAccessToken(makeFakeToken());
+    fetchMock.mockResolvedValueOnce(json({ days: 7 }));
+
+    expect((await exportOpenInfra(7, 60)).filename).toBe('openinfra-export-7d-60s.json');
+    const requested = new URL(String(fetchMock.mock.calls[0][0]), 'http://console.test');
+    expect(requested.searchParams.get('days')).toBe('7');
+    expect(requested.searchParams.get('grain')).toBe('60');
+  });
+
   it('throws the gateway’s refusal', async () => {
     setAccessToken(makeFakeToken());
     fetchMock.mockResolvedValueOnce(

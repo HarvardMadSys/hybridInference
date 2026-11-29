@@ -692,6 +692,21 @@ async def test_the_export_document(pool):
     json.dumps(export)
 
 
+async def test_the_export_follows_the_chosen_grain(pool):
+    for i in range(3):
+        await ingest(pool, body(engines=[engine()]), T0 + i * MINUTE)
+    async with pool.acquire() as conn:
+        await store.refresh_rollups(conn, T0 + 3 * MINUTE)
+        export = await dashboard.build_export(conn, 1, grain=store.GRAIN_1M, now=T0 + 3 * MINUTE)
+    assert export["grain_ms"] == store.GRAIN_1M
+    assert export["history"]["grain_ms"] == store.GRAIN_1M
+    assert [row["ts"] for row in export["history"]["sglang"]] == [
+        T0,
+        T0 + MINUTE,
+        T0 + 2 * MINUTE,
+    ]
+
+
 async def test_the_day_counts_only_the_time_a_reporter_was_reporting(pool):
     # One engine starts halfway through a bucket, another stops after five
     # minutes of it; each sends 6 requests a minute every 6 s.

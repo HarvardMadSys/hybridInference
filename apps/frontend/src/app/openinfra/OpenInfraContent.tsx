@@ -522,7 +522,7 @@ export function OpenInfraContent(): JSX.Element {
                 ? t('openinfra.refreshing', 'Refreshing…')
                 : t('openinfra.refresh', 'Refresh')}
             </button>
-            {isAdmin ? <ExportControl f={f} /> : null}
+            {isAdmin ? <ExportControl f={f} grain={grain} /> : null}
           </div>
         ) : null}
       </header>

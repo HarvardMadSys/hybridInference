@@ -3463,6 +3463,10 @@
     "source": "OpenInfra could not be loaded. Try again in a few minutes.",
     "text": "OpenInfra 加载失败，请过几分钟再试。"
   },
+  "openinfra.export.auto": {
+    "source": "Auto (1h)",
+    "text": "自动（1 小时）"
+  },
   "openinfra.export.cancel": {
     "source": "Cancel",
     "text": "取消"
@@ -3472,8 +3476,8 @@
     "text": "天数"
   },
   "openinfra.export.desc": {
-    "source": "Download up to 30 days of hourly rollups, the current snapshot and the served totals as JSON. Administrators only.",
-    "text": "以 JSON 下载最多 30 天的小时汇总、当前快照和服务量合计。仅限管理员。"
+    "source": "Download up to 30 days of history at the granularity chosen, with the identities and the served totals, as JSON. At most 86,400 points a line (one-second points over a day). Administrators only.",
+    "text": "以 JSON 下载最多 30 天、按所选粒度的历史数据，以及各项标识和服务量合计。每条曲线最多 86,400 个点（例如一天的逐秒数据）。仅限管理员。"
   },
   "openinfra.export.download": {
     "source": "Download JSON",

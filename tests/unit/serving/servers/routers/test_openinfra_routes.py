@@ -508,6 +508,7 @@ async def test_export_is_an_attachment(monkeypatch):
 
     async def fake_export(conn, days, **kwargs):
         seen["days"] = days
+        seen["grain"] = kwargs["grain"]
         return {"exported_at": 1_800_000_000_000, "days": 14, "servers": []}
 
     monkeypatch.setattr(dashboard, "build_export", fake_export)
@@ -517,10 +518,40 @@ async def test_export_is_an_attachment(monkeypatch):
         resp = await client.get("/admin/openinfra/export?days=14")
         too_many = await client.get("/admin/openinfra/export?days=31")
     assert resp.status_code == 200
-    assert seen == {"days": 14.0}
+    assert seen == {"days": 14, "grain": None}
     assert resp.headers["content-disposition"] == (
         'attachment; filename="openinfra-export-14d-2027-01-15.json"'
     )
     assert resp.headers["cache-control"] == "no-store"
     assert resp.json()["servers"] == []
     assert too_many.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_export_follows_the_chosen_grain(monkeypatch):
+    seen = []
+
+    async def fake_export(conn, days, **kwargs):
+        seen.append((days, kwargs["grain"]))
+        return {"exported_at": 1_800_000_000_000, "days": days, "servers": []}
+
+    monkeypatch.setattr(dashboard, "build_export", fake_export)
+    app = _app(_db())
+    app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        minute = await client.get("/admin/openinfra/export?days=7&grain=60")
+        auto = await client.get("/admin/openinfra/export?days=7&grain=auto")
+        second = await client.get("/admin/openinfra/export?days=1&grain=1")
+        too_fine = await client.get("/admin/openinfra/export?days=7&grain=5")
+        unknown = await client.get("/admin/openinfra/export?days=7&grain=7")
+    assert minute.status_code == auto.status_code == second.status_code == 200
+    # One-second points over a day is the most a series may have.
+    assert seen == [(7, 60_000), (7, None), (1, 1_000)]
+    assert minute.headers["content-disposition"] == (
+        'attachment; filename="openinfra-export-7d-60s-2027-01-15.json"'
+    )
+    assert auto.headers["content-disposition"] == (
+        'attachment; filename="openinfra-export-7d-2027-01-15.json"'
+    )
+    assert too_fine.status_code == 400
+    assert unknown.status_code == 400

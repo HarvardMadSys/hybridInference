@@ -261,9 +261,14 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   at most once every 30 seconds and sent as `Cache-Control: private`.
 
 Administrators can download the data with the **Export** button on the page, or
-with `GET /admin/openinfra/export?days=30` (1 to 30 days): one JSON file with
-the identities, the served totals and the history. The API answers whether or
-not the page is published.
+with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file
+with the identities, the served totals and the history. `grain` takes the
+history's spacings in seconds; without it (or with `auto`) the points are an
+hour apart. The button starts from the granularity the charts are drawn at.
+An export has at most 86,400 points a series (400 past that) and needs no
+password. Points finer than 20 minutes come from the per-second samples, so
+they reach back only `OPENINFRA_RETENTION_DAYS`. The API answers whether or not
+the page is published.
 
 ## Storage
 
