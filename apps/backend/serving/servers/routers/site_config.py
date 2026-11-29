@@ -64,18 +64,27 @@ async def _deployment_state(
 # Feature flags that are off unless a deployment turns them on, each newer than
 # some console still in use. Consoles read a missing one as off.
 _OPT_IN_FEATURES = frozenset({"public_stats", "phone_auth", "openinfra"})
+# Feature flags that are on unless a deployment turns them off, each newer than
+# some console still in use. Consoles read a missing one as on.
+_OPT_OUT_FEATURES = frozenset({"organizations"})
 
 
 def _public_features(features: dict[str, Any]) -> dict[str, Any]:
-    """Drop each opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``) that is off.
+    """Drop each opt-in flag that is off, and each opt-out flag that is on.
 
     Consoles parse ``features`` strictly, so an older console would reject the
     whole document, and with it every page, over a key it does not know.
-    Omitting an opt-in flag while it is off keeps such a console working; it
-    only ever sees the key on a deployment that turned the feature on, which
-    needs a console that has the feature anyway.
+    Omitting an opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``)
+    while it is off, and an opt-out flag (``organizations``) while it is on,
+    keeps such a console working: it only ever sees the key on a deployment
+    that changed the feature from its default, which needs a console that
+    knows the feature anyway.
     """
-    return {k: v for k, v in features.items() if k not in _OPT_IN_FEATURES or v is True}
+    return {
+        k: v
+        for k, v in features.items()
+        if (k not in _OPT_IN_FEATURES or v is True) and (k not in _OPT_OUT_FEATURES or v is False)
+    }
 
 
 @router.get("/site-config")

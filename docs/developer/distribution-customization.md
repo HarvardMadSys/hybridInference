@@ -57,6 +57,10 @@ with the deployment's identity, public site and feature policy.
 - `features.public_signup: false` closes sign-up in both the API and the
   console, whatever the ordinary sign-up switch says.
 - `features.rag: false` turns off the RAG endpoints.
+- `features.organizations: false` turns organizations off:
+  **Admin → Organizations**, the organization console and their API routes,
+  which then answer 404. Admin refuses the change while an organization
+  exists; see [Turn organizations off](organizations.md#turn-organizations-off).
 - `features.openinfra: true` publishes, at `/openinfra`, the GPU fleet and
   engine metrics that OpenInfra reporters collect. Collecting is the separate
   `OPENINFRA_INGEST_TOKEN` setting; see [OpenInfra](openinfra.md).

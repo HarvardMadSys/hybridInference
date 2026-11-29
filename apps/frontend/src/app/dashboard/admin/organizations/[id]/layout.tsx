@@ -18,6 +18,7 @@ import { useOrganization } from '@/lib/hooks/queries/useOrganization';
 import { PlatformOrganizationScope } from '@/lib/hooks/organizationScope';
 import { APIError } from '@/lib/utils/errors';
 import { organizationStatusTone } from '@/components/features/admin/organizations/organizationStatus';
+import { OrganizationsFeatureGate } from '@/components/features/admin/organizations/OrganizationsFeatureGate';
 
 const LIST = '/dashboard/admin/organizations';
 
@@ -31,9 +32,11 @@ export default function PlatformOrganizationLayout({ children }: { children: Rea
   const params = useParams<{ id: string }>();
   const id = params?.id ?? '';
   return (
-    <PlatformOrganizationScope id={id}>
-      <OrganizationFrame id={id}>{children}</OrganizationFrame>
-    </PlatformOrganizationScope>
+    <OrganizationsFeatureGate>
+      <PlatformOrganizationScope id={id}>
+        <OrganizationFrame id={id}>{children}</OrganizationFrame>
+      </PlatformOrganizationScope>
+    </OrganizationsFeatureGate>
   );
 }
 

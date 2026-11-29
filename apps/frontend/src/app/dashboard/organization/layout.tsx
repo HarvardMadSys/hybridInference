@@ -7,6 +7,7 @@ import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { OrganizationTabNav } from '@/components/features/organization/OrganizationTabNav';
 import { OrganizationPeriodProvider } from '@/components/features/organization/parts';
 import { useAuth } from '@/components/providers';
+import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { useOrganization, useOrganizationRefused } from '@/lib/hooks';
 
@@ -23,8 +24,11 @@ export default function OrganizationLayout({ children }: { children: React.React
   const { state, refreshUser } = useAuth();
   const router = useRouter();
   const t = useT();
+  const { features } = useSiteConfig();
   const organization = state.user?.organization;
-  const allowed = organization?.role === 'admin';
+  // The gateway names no organization while the deployment has them off; the
+  // switch is read here too, for a profile read before it was turned off.
+  const allowed = features.organizations && organization?.role === 'admin';
 
   // The profile has the name of the organization from when the page loaded.
   // After a rename by the platform administrator, the organization as it is

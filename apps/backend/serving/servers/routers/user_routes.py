@@ -408,13 +408,15 @@ async def get_current_user_info(
         created_at=user_row["created_at"],
         last_login_at=user_row["last_login_at"],
         locale=_extract_locale_preference(_coerce_preferences(user_row.get("preferences"))),
+        # None while the deployment has organizations off: the console then
+        # offers no organization console, whose routes answer 404.
         organization=(
             OrganizationRef(
                 id=membership["organization_id"],
                 name=membership["organization_name"],
                 role=membership["role"],
             )
-            if membership
+            if membership and organizations.enabled()
             else None
         ),
         sso_only=sso_only,

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from serving import organizations
 from serving.adapters import dynamic_keys, provider_registry
 from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
@@ -1670,6 +1671,9 @@ async def restore_config_backup(
     batch_store = getattr(services, "batch_store", None)
     app_config_dicts = [row.model_dump() for row in payload.app_config]
     admin_user_id = get_admin_user_id(request)
+    for row in payload.app_config:
+        if row.key == organizations.SITE_CONFIGURATION_KEY:
+            await organizations.refuse_turning_off(op_store, row.value)
 
     async def check_plan(transaction: Any, summary: app_config.RestoreSummary) -> None:
         await _check_confirmed_plan(

@@ -153,6 +153,9 @@ const featuresSchema = z
     public_stats: z.boolean().nullable().optional(),
     // Likewise for the public OpenInfra page (/openinfra).
     openinfra: z.boolean().nullable().optional(),
+    // The other way round: organizations are on, and the gateway sends this
+    // key only when the deployment turns them off.
+    organizations: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -226,6 +229,11 @@ export interface RuntimeSiteConfig {
     publicStats: boolean;
     /** The public OpenInfra page: live metrics of the deployment's own servers. */
     openinfra: boolean;
+    /**
+     * Organizations: Admin's Organizations tab and the organization console.
+     * On unless the deployment turns them off.
+     */
+    organizations: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */
   setup: {
@@ -261,6 +269,7 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     agents: false,
     publicStats: false,
     openinfra: false,
+    organizations: true,
   },
   setup: { required: false },
   configuration: { incomplete: false },
@@ -354,6 +363,8 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       publicStats: document.features.public_stats === true,
       // Opt-in only, the same way: publishing server metrics needs an explicit true.
       openinfra: document.features.openinfra === true,
+      // Opt-out: only an explicit false turns organizations off.
+      organizations: document.features.organizations !== false,
     },
     setup: { required: document.setup?.required === true },
     configuration: { incomplete: document.configuration?.incomplete === true },

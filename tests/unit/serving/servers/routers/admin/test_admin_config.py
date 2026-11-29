@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import time
@@ -1658,3 +1659,56 @@ async def test_a_sign_up_switch_changed_during_the_restore_is_not_reverted(confi
     assert store.rows == before
     op_store.set_setting.assert_not_awaited()
     audit.assert_not_awaited()
+
+
+def _site_configuration(organizations: bool) -> str:
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "distribution": {"id": "team"},
+            "features": {"organizations": organizations},
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_organizations_cannot_be_turned_off_while_one_exists(console_admin) -> None:
+    client, store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_organization_names = AsyncMock(
+        return_value=[{"id": "org_1", "name": "Example University"}]
+    )
+    writes = len(store.writes)
+
+    response = await client.patch(
+        "/admin/config",
+        json={
+            "values": {"SITE_CONFIGURATION": _site_configuration(False)},
+            "password": ADMIN_PASSWORD,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 409, response.text
+    assert "Example University" in response.json()["detail"]
+    assert len(store.writes) == writes
+
+
+@pytest.mark.asyncio
+async def test_organizations_can_be_turned_off_once_none_exists(console_admin) -> None:
+    client, store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_organization_names = AsyncMock(return_value=[])
+
+    response = await client.patch(
+        "/admin/config",
+        json={
+            "values": {"SITE_CONFIGURATION": _site_configuration(False)},
+            "password": ADMIN_PASSWORD,
+        },
+        headers=AUTH,
+    )
+
+    assert response.status_code == 200, response.text
+    assert {stored.key for stored in store.writes[-1]} == {"SITE_CONFIGURATION"}
+    op_store.list_organization_names.assert_awaited_once()

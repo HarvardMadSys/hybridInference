@@ -32,6 +32,7 @@ const initialConfig: RuntimeSiteConfig = {
     agents: true,
     publicStats: false,
     openinfra: false,
+    organizations: true,
   },
 };
 

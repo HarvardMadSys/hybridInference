@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 let pathname = '/dashboard';
 let agentsEnabled = false;
 let agentsUrl = '';
+let organizationsEnabled = true;
 let role = 'internal';
 let organization: { id: string; name: string; role: 'member' | 'admin' } | null = null;
 
@@ -18,7 +19,10 @@ vi.mock('@/components/providers', () => ({
 }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
-  useSiteConfig: () => ({ features: { agents: agentsEnabled }, agentsUrl }),
+  useSiteConfig: () => ({
+    features: { agents: agentsEnabled, organizations: organizationsEnabled },
+    agentsUrl,
+  }),
 }));
 
 let batchEntry: boolean | null = false;
@@ -40,6 +44,7 @@ function reset() {
   pathname = '/dashboard';
   agentsEnabled = false;
   agentsUrl = '';
+  organizationsEnabled = true;
   role = 'internal';
   organization = null;
   batchEntry = false;
@@ -296,6 +301,17 @@ describe('ConsoleNav organization console', () => {
     ['an account in no organization', null],
   ] as const)('shows no entry to %s', (_who, membership) => {
     organization = membership;
+
+    render(<ConsoleNav />);
+
+    expect(organizationLinks()).toEqual([]);
+    expect(screen.queryByText('Example University')).not.toBeInTheDocument();
+  });
+
+  it('offers no organization console while the deployment has organizations off', () => {
+    role = 'free';
+    organizationsEnabled = false;
+    organization = { id: 'o-1', name: 'Example University', role: 'admin' };
 
     render(<ConsoleNav />);
 
