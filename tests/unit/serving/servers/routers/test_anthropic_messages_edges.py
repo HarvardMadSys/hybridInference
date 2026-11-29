@@ -18,7 +18,7 @@ import pytest
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.upstream_limiter import UpstreamSaturated
-from serving.request_limits import MAX_MESSAGES
+from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
 
 NATIVE_MODEL = "claude-opus-4.7"

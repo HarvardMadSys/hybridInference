@@ -1,4 +1,4 @@
-"""Unit tests for serving.responses_translator.
+"""Unit tests for serving.protocols.responses_translator.
 
 Covers OpenAI Responses API <-> Chat Completions translation: request input/
 params, non-streaming response shaping, and the streaming event state machine.
@@ -11,7 +11,7 @@ import re
 
 import pytest
 
-from serving.responses_translator import (
+from serving.protocols.responses_translator import (
     ResponsesStreamTranslator,
     assistant_message_from_chat,
     chat_response_to_responses,

@@ -78,7 +78,7 @@ def test_messages_tool_requirement_rejects_adapter_without_tools():
     ],
 )
 async def test_responses_rejects_text_options_without_translation(monkeypatch, text):
-    from serving.responses_translator import responses_request_to_chat_params
+    from serving.protocols.responses_translator import responses_request_to_chat_params
 
     monkeypatch.setattr(targets, "_cached_route_model", AsyncMock(return_value=("model", None)))
     body = {"model": "model", "input": "hello", "text": text}

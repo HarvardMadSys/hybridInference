@@ -73,7 +73,7 @@ def merge_leading_system_messages(messages: list[dict[str, Any]]) -> list[dict[s
 
     - a Responses-API request carrying both the top-level ``instructions``
       field and a "developer" item folded to ``system`` (see
-      :func:`~serving.responses_translator.responses_input_to_messages`) —
+      :func:`~serving.protocols.responses_translator.responses_input_to_messages`) —
       both read as system-level context but land as separate entries;
     - any client posting straight to ``/v1/chat/completions`` with several
       system messages, or one left mid-transcript.

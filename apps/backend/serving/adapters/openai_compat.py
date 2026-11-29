@@ -15,8 +15,8 @@ from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES
+from serving.protocols.structured_output import requested_format, with_instruction
 from serving.stream import StreamText, done_sentinel
-from serving.structured_output import requested_format, with_instruction
 from serving.utils.logging import get_logger
 from serving.utils.messages import (
     flatten_text_content,

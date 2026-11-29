@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from serving.request_limits import (
+from serving.protocols.request_limits import (
     MAX_MESSAGES,
     MAX_PARTS_PER_MESSAGE,
     MAX_PARTS_PER_REQUEST,

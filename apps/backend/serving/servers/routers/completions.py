@@ -33,9 +33,10 @@ from serving.config.runtime_settings import RuntimeSettings, get_runtime_setting
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
-from serving.openai_chat_serializer import resolve_mode, sanitize_response
 from serving.pricing import require_route_pricing
-from serving.request_limits import chat_limit_problem
+from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
+from serving.protocols.request_limits import chat_limit_problem
+from serving.protocols.structured_output import conform_reply, requested_format
 from serving.schemas import (
     CONTENT_BLOCK_MODALITY,
     ChatCompletionRequest,
@@ -72,7 +73,6 @@ from serving.servers.surface_http import (
 )
 from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
-from serving.structured_output import conform_reply, requested_format
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db
@@ -465,7 +465,7 @@ class _UpstreamCalls:
     """The upstream calls a non-streaming chat request makes, so that each is billed.
 
     ``replies`` are the answers, in order: a request with ``response_format``
-    may be asked again (:func:`~serving.structured_output.conform_reply`), and
+    may be asked again (:func:`~serving.protocols.structured_output.conform_reply`), and
     each answer was a generation the upstream charged for. ``pending`` is the
     call in flight: whether it has left the gateway
     (:class:`~serving.adapters.dispatch_watch.DispatchRecord`) and the messages
@@ -1059,7 +1059,7 @@ async def execute_chat(
     pricing_lookup = services.pricing_lookup
     cost_tracker = services.cost_tracker
     # Element counts first: validation and every later step cost per element,
-    # and the byte limit alone admits millions of them (serving/request_limits.py).
+    # and the byte limit alone admits millions of them (serving/protocols/request_limits.py).
     limit_problem = chat_limit_problem(body)
     if limit_problem is not None:
         raise HTTPException(400, limit_problem)
