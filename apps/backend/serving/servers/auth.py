@@ -41,7 +41,7 @@ from serving.observability.rejection_log import (
     release_cached_body,
 )
 from serving.observability.tracked_tasks import tracked_task
-from serving.reserved_models import KEY_APPLICATION_KEY, key_application_of
+from serving.reserved_models import KEY_APPLICATION_KEY, requesting_application
 from serving.servers.deps import (
     auth_database_detail,
     get_log_store,
@@ -836,11 +836,6 @@ def _user_context(
     project_allowed = identity.get("project_allowed_models")
     if api_key_id is not None and project_allowed is not None:
         context[PROJECT_ALLOWED_MODELS_KEY] = list(project_allowed)
-    # The application that created the key, on the same condition: a model
-    # reserved for it is reached with its key, not on behalf of someone else.
-    application = key_application_of(identity)
-    if api_key_id is not None and application is not None:
-        context[KEY_APPLICATION_KEY] = application
     return context
 
 
@@ -1436,6 +1431,13 @@ async def verify_api_key(
         quota_daily_cost_usd=quota_daily_cost_usd,
         spent_today_usd=cost_spent,
     )
+    # The application the request comes from: the one that created the
+    # presented key, proven by its secret (serving.reserved_models). On the
+    # allowlists' condition: a model reserved for it is reached with its own
+    # key, not on behalf of someone else.
+    application = requesting_application(caller, request.headers)
+    if api_key_id is not None and application is not None:
+        context[KEY_APPLICATION_KEY] = application
     context[SPEND_CHECK_KEY] = check
     context["quota_daily_cost"] = limit_amount
     context["spent_today"] = spent_amount
@@ -1808,6 +1810,7 @@ async def optional_verify_api_key(
         return None
 
     user_role = row["role"] or "free"
+    application = requesting_application(row, request.headers)
     return {
         "user_id": row["user_id"],
         "role": user_role,
@@ -1831,13 +1834,9 @@ async def optional_verify_api_key(
         ),
         # So do the account's user tags' (serving.user_tags).
         **tag_context(row),
-        # A model reserved for an application is listed for its keys only
-        # (serving.reserved_models).
-        **(
-            {KEY_APPLICATION_KEY: key_application_of(row)}
-            if key_application_of(row) is not None
-            else {}
-        ),
+        # A model reserved for an application is listed for the requests that
+        # come from it: its key, with its secret (serving.reserved_models).
+        **({KEY_APPLICATION_KEY: application} if application is not None else {}),
     }
 
 

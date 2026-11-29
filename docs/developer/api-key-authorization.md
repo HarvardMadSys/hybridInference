@@ -52,24 +52,49 @@ app.example.org=model-a, app.example.org=model-b
 - The model is its canonical id, not an alias. An alias follows its model.
 - To reserve a model for several applications, give it one entry for each.
 
-A reserved model is listed for and served to the API keys that application
-created through API key authorization. Every other caller is answered as for a
-model that does not exist: another key of the same account, the playground and
-the rest of the console, and an anonymous request. The model is also left out
-of the public statistics.
+Then give the application a secret, in the
+`API_KEY_AUTHORIZATION_APPLICATION_SECRETS` setting beside it: a
+comma-separated list of `<application>=<secret>` pairs. A secret is at least
+32 printable characters, without spaces or commas; `openssl rand -hex 32`
+makes one. Hand it to the application's operator, who stores it on the
+application's server only.
+
+A request reaches a reserved model when it carries both:
+
+- an API key the application created through API key authorization, and
+- the application's secret, in the `X-Application-Secret` header.
+
+Every other request is answered as for a model that does not exist: the
+application's key without the secret, another key of the same account, the
+playground and the rest of the console, and an anonymous request. The model is
+also left out of the public statistics, and it cannot be used in a batch.
+
+The key alone is not enough because its user can read it, on the API keys page
+and wherever the application runs the user's code beside it. Copied into
+another program, the key still reaches every other model its account may use,
+and none of the reserved ones.
 
 A reservation only narrows access. The application's key still needs the role
 the model requires, and the account's quota, its disabled models and every
 allowlist still apply. To give every user of the application a model, reserve
 it and set its `required_role` to `free`.
 
-Changes apply without a restart, and saving the setting asks the administrator
-to confirm: removing an entry gives the model to every caller its role allows.
-An entry that names no application, which only an environment value can hold,
-keeps its model from everyone.
+Changes apply without a restart, and saving either setting asks the
+administrator to confirm: removing a reservation gives the model to every
+caller its role allows. An entry that names no application, which only an
+environment value can hold, keeps its model from everyone. An application
+with no secret reaches no reserved model.
 
-The application must offer the model itself. Add its id wherever the
-application lists the models of this gateway.
+To replace a secret, list the new one beside the old, change the application,
+then remove the old one.
+
+The application must do its part:
+
+- Offer the model. Add its id wherever the application lists the models of
+  this gateway.
+- Send the secret from its own server, on every request for a reserved model
+  and on the model listings it reads, and never give it to a user, a browser
+  or code the user controls.
 
 ## What the user sees
 
@@ -157,6 +182,7 @@ Each code gets one exchange attempt, whatever its outcome.
 - The key belongs to the user's own account and spends its quota. Revoking it
   on the API keys page cuts the application off.
 - Failed exchanges are limited for each client address.
-- A reserved model follows the key, not the program that sends the request. An
-  application that hands the key to the user, or runs the user's code beside
-  it, lets the user call the model from elsewhere with that key.
+- A reserved model needs the application's secret as well as its key, so a key
+  the user copies out of the application does not reach it. The gateway cannot
+  tell which program the application's server sends a request for: an
+  application that relays whatever its users run reaches the model for them.

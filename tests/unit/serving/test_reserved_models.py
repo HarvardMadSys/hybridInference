@@ -1,9 +1,12 @@
-"""A model reserved for an application is reached with that application's keys only.
+"""A model reserved for an application is reached by that application's requests only.
 
 ``API_KEY_AUTHORIZATION_RESERVED_MODELS`` names ``<application>=<model>``
-pairs. The reservation is one more reason in the access check every surface
-applies, so these tests pin the setting's reading, which callers it lets
-through, and that it only ever narrows.
+pairs. A request comes from an application when it carries a key the
+application created and the application's secret
+(``API_KEY_AUTHORIZATION_APPLICATION_SECRETS``); the auth dependency then names
+the application in the user context. The reservation is one more reason in the
+access check every surface applies, so these tests pin the settings' reading,
+which callers get through, and that a reservation only ever narrows.
 """
 
 from __future__ import annotations
@@ -20,12 +23,17 @@ from serving.model_access import (
 )
 from serving.model_catalog import agent_visible_models
 from serving.reserved_models import (
+    ENV_APPLICATION_SECRETS,
     ENV_RESERVED_MODELS,
     KEY_APPLICATION_COLUMN,
     KEY_APPLICATION_KEY,
+    MIN_SECRET_LENGTH,
+    SECRET_HEADER,
     is_model_reserved_from,
     key_application_of,
+    requesting_application,
     reserved_models,
+    validate_application_secrets_setting,
     validate_reserved_models_setting,
 )
 from serving.utils.key_authorization import key_metadata, parse_callback
@@ -48,6 +56,7 @@ def _route(canonical: str = RESERVED, *, required_role: str = "free"):
 
 
 def _key_from(application: str | None, **extra) -> dict:
+    """A key's context; *application* is the one its request was proven to come from."""
     ctx = {"user_id": "owner-1", "role": "free", "authenticated": True, "api_key_id": 21, **extra}
     if application is not None:
         ctx[KEY_APPLICATION_KEY] = application
@@ -215,7 +224,118 @@ async def test_the_agent_catalog_leaves_a_reserved_model_out():
         ({KEY_APPLICATION_COLUMN: ""}, None),
         ({KEY_APPLICATION_COLUMN: 7}, None),
         ({KEY_APPLICATION_COLUMN: AGENT}, AGENT),
+        ({KEY_APPLICATION_COLUMN: "Agent.Example.org"}, AGENT),
     ],
 )
 def test_the_application_of_a_lookup_row(row, expected):
     assert key_application_of(row) == expected
+
+
+# --- the application's secret ---------------------------------------------------
+
+SECRET = "s3cret-" + "a" * 32
+NEXT_SECRET = "s3cret-" + "b" * 32
+ROW = {KEY_APPLICATION_COLUMN: AGENT}
+
+
+def _headers(secret: str | None) -> dict:
+    """Request headers, as Starlette's case-insensitive mapping answers ``get``."""
+
+    class _Headers(dict):
+        def get(self, name, default=None):
+            return super().get(name.lower(), default)
+
+    return _Headers({} if secret is None else {SECRET_HEADER.lower(): secret})
+
+
+@pytest.fixture
+def secrets(monkeypatch):
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET}")
+
+
+def test_a_request_with_the_key_and_the_secret_comes_from_the_application(secrets):
+    assert requesting_application(ROW, _headers(SECRET)) == AGENT
+
+
+@pytest.mark.parametrize(
+    "presented",
+    [None, "", SECRET[:-1], SECRET + "x", SECRET.upper(), "é" * 40],
+    ids=["absent", "empty", "prefix", "longer", "other-case", "not-ascii"],
+)
+def test_the_key_alone_is_not_enough(secrets, presented):
+    """The user can read the key; only the application's server holds the secret."""
+    assert requesting_application(ROW, _headers(presented)) is None
+
+
+def test_the_secret_without_the_applications_key_is_not_enough(secrets):
+    for row in (None, {}, {KEY_APPLICATION_COLUMN: None}):
+        assert requesting_application(row, _headers(SECRET)) is None
+
+
+def test_one_applications_secret_does_not_speak_for_another(monkeypatch):
+    monkeypatch.setenv(
+        ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET}, other.example.org={NEXT_SECRET}"
+    )
+
+    assert requesting_application(ROW, _headers(NEXT_SECRET)) is None
+    assert (
+        requesting_application({KEY_APPLICATION_COLUMN: "other.example.org"}, _headers(SECRET))
+        is None
+    )
+
+
+def test_an_application_without_a_secret_reaches_nothing(monkeypatch):
+    monkeypatch.delenv(ENV_APPLICATION_SECRETS, raising=False)
+
+    assert requesting_application(ROW, _headers(SECRET)) is None
+    assert requesting_application(ROW, _headers(None)) is None
+
+
+def test_a_secret_can_be_replaced_without_an_outage(monkeypatch):
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET},{AGENT}={NEXT_SECRET}")
+
+    assert requesting_application(ROW, _headers(SECRET)) == AGENT
+    assert requesting_application(ROW, _headers(NEXT_SECRET)) == AGENT
+
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={NEXT_SECRET}")
+
+    assert requesting_application(ROW, _headers(SECRET)) is None
+    assert requesting_application(ROW, _headers(NEXT_SECRET)) == AGENT
+
+
+def test_a_secret_too_short_to_be_one_is_never_accepted(monkeypatch):
+    """An environment value is not validated. A weak secret must not work."""
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}=short")
+
+    assert requesting_application(ROW, _headers("short")) is None
+
+
+def test_a_request_without_headers_comes_from_no_application(secrets):
+    assert requesting_application(ROW, None) is None
+
+
+def test_admin_accepts_a_secret_long_enough_for_each_application():
+    validate_application_secrets_setting("")
+    validate_application_secrets_setting(f"{AGENT}={SECRET}, {AGENT}={NEXT_SECRET}")
+    # The application ends at the first "=": a secret may hold one.
+    validate_application_secrets_setting(f"localhost:3000={'=' * MIN_SECRET_LENGTH}")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        SECRET,
+        f"={SECRET}",
+        f"{AGENT}=",
+        f"{AGENT}={'a' * (MIN_SECRET_LENGTH - 1)}",
+        f"https://{AGENT}/callback={SECRET}",
+        f"{AGENT}={'a' * 20} {'a' * 20}",
+    ],
+    ids=["no-application", "empty-application", "no-secret", "short", "url", "space"],
+)
+def test_admin_refuses_a_secret_that_cannot_be_used(bad):
+    with pytest.raises(ValueError, match=r"^entry 2 ") as refused:
+        validate_application_secrets_setting(f"{AGENT}={SECRET}, {bad}")
+
+    # Admin shows the message and logs keep it.
+    assert SECRET not in str(refused.value)

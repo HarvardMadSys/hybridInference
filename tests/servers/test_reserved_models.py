@@ -2,9 +2,9 @@
 
 The reservation is a reason of the shared access check
 (``tests/unit/serving/test_reserved_models.py``). These tests hold the handlers
-and the auth dependency to it: only the application's key is served or shown
-the model, everyone else is answered as for a model that does not exist, and
-the application is read from the presented key and from nothing a caller sends.
+and the auth dependency to it: only the application's requests are served or
+shown the model, everyone else is answered as for a model that does not exist,
+and a request comes from the application only with its key and its secret.
 """
 
 from __future__ import annotations
@@ -15,9 +15,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import FastAPI, Request, status
 from httpx import ASGITransport, AsyncClient
+from starlette.datastructures import Headers
 
 from routing.routers import FixedRouter
-from serving.reserved_models import ENV_RESERVED_MODELS, KEY_APPLICATION_KEY
+from serving.reserved_models import (
+    ENV_APPLICATION_SECRETS,
+    ENV_RESERVED_MODELS,
+    KEY_APPLICATION_KEY,
+    SECRET_HEADER,
+)
 from serving.servers import auth as auth_module
 from serving.servers.auth import optional_verify_api_key, verify_api_key
 from serving.servers.deps import AppServices
@@ -31,11 +37,13 @@ AGENT = "agent.example.org"
 RESERVED = "reserved-model"
 OPEN = "open-model"
 KEY = "hyi-agent-key"
+SECRET = "s3cret-" + "a" * 32
 
 
 @pytest.fixture(autouse=True)
 def _reserved(monkeypatch):
     monkeypatch.setenv(ENV_RESERVED_MODELS, f"{AGENT}={RESERVED}")
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET}")
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     monkeypatch.setenv("API_KEY_SECRET", "test-secret")
     monkeypatch.delenv("RAG_API_KEY", raising=False)
@@ -171,9 +179,15 @@ def _store(row: dict) -> MagicMock:
     return store
 
 
-async def _verify(store, *, x_on_behalf_of: str | None = None) -> dict:
+def _request(secret: str | None) -> MagicMock:
+    request = MagicMock(spec=Request)
+    request.headers = Headers({} if secret is None else {SECRET_HEADER: secret})
+    return request
+
+
+async def _verify(store, *, secret: str | None = SECRET, x_on_behalf_of: str | None = None) -> dict:
     return await verify_api_key(
-        request=MagicMock(spec=Request),
+        request=_request(secret),
         authorization=f"Bearer {KEY}",
         x_api_key=None,
         x_on_behalf_of=x_on_behalf_of,
@@ -181,26 +195,39 @@ async def _verify(store, *, x_on_behalf_of: str | None = None) -> dict:
     )
 
 
-async def _listing_context(store) -> dict | None:
+async def _listing_context(store, *, secret: str | None = SECRET) -> dict | None:
     return await optional_verify_api_key(
-        request=MagicMock(spec=Request),
+        request=_request(secret),
         authorization=f"Bearer {KEY}",
         x_api_key=None,
         op_store=store,
     )
 
 
-async def test_the_inference_context_names_the_keys_application():
+async def test_the_inference_context_names_the_application_the_request_comes_from():
     assert (await _verify(_store(_row())))[KEY_APPLICATION_KEY] == AGENT
 
 
-async def test_the_listing_context_names_the_keys_application():
+async def test_the_listing_context_names_the_application_the_request_comes_from():
     ctx = await _listing_context(_store(_row()))
 
     assert ctx is not None and ctx[KEY_APPLICATION_KEY] == AGENT
 
 
-async def test_an_ordinary_key_names_no_application():
+@pytest.mark.parametrize("secret", [None, "", "not-the-secret", SECRET[:-1]])
+async def test_the_applications_key_without_its_secret_names_no_application(secret):
+    """A key copied out of the application is an ordinary key everywhere else."""
+    store = _store(_row())
+
+    ctx = await _verify(store, secret=secret)
+    listing = await _listing_context(store, secret=secret)
+
+    # Still a working key: only the reserved models are out of reach.
+    assert ctx["user_id"] == "owner-1" and KEY_APPLICATION_KEY not in ctx
+    assert listing is not None and KEY_APPLICATION_KEY not in listing
+
+
+async def test_an_ordinary_key_names_no_application_even_with_the_secret():
     store = _store(_row(key_application=None))
 
     assert KEY_APPLICATION_KEY not in await _verify(store)

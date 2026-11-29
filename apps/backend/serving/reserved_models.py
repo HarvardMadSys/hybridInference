@@ -3,37 +3,53 @@
 An application listed for API key authorization (:mod:`serving.utils.key_authorization`),
 such as a coding agent, receives an ordinary API key on each user's own
 account. A deployment may want a few models to be offered through that
-application and nowhere else. :data:`ENV_RESERVED_MODELS` says which:
+application and nowhere else. Two settings say so:
 
     API_KEY_AUTHORIZATION_RESERVED_MODELS=agent.example.org=model-a,agent.example.org=model-b
+    API_KEY_AUTHORIZATION_APPLICATION_SECRETS=agent.example.org=<secret>
 
-Each entry is ``<application>=<model>``. The application is named the way the
-consent page names it and the way its keys are named: by its callback's host
-(``Callback.host``, with the port only when it is not the scheme's default).
-The model is a canonical model id.
+Each entry of :data:`ENV_RESERVED_MODELS` is ``<application>=<model>``. The
+application is named the way the consent page names it and the way its keys
+are named: by its callback's host (``Callback.host``, with the port only when
+it is not the scheme's default). The model is a canonical model id.
 
-**A reservation only narrows.** A reserved model is listed for and served to
-the keys its applications created through API key authorization, and to no
-other caller: not another API key of the same account, not the console's own
-session, not an inference grant, not an anonymous caller. Every other rule
-still applies to the application's key: the role the model requires, the
-account's and the organization's disabled models, the key's, the project's and
-the user tags' allowlists. So a reservation can never open a model to anyone
-who could not already reach it.
-
-**What it does not do.** The application holds the key, and whoever can read it
-there can present it from somewhere else. A reservation decides which keys
-reach a model, not which program sends the request.
-
-A key says which application created it in its ``metadata``
+**A request reaches a reserved model with two things.** One is an API key the
+application created through API key authorization. A key says which
+application created it in its ``metadata``
 (:func:`serving.utils.key_authorization.key_metadata`), which only the
-exchange and an administrator can write. The auth lookups read it as
-``key_application``, and the auth dependency puts it in the user context under
-:data:`KEY_APPLICATION_KEY`, only when the request is attributed to that key.
+exchange and an administrator can write, and the auth lookups read it as
+``key_application``. The other is the application's secret, from
+:data:`ENV_APPLICATION_SECRETS`, in the :data:`SECRET_HEADER` request header.
+
+The key alone is not enough because the user can read it: on the console's API
+keys page, and wherever the application runs the user's code beside it. The
+secret is the application's own. Its server adds it to the requests it sends
+and never shows it to a user, so the key copied into another program reaches
+every model its account may use except the reserved ones. An application with
+no secret configured reaches no reserved model.
+
+The auth dependency checks both when a request arrives and names the
+application in the user context under :data:`KEY_APPLICATION_KEY`, only when
+the request is attributed to the presented key. The access check
+(:func:`serving.model_access.model_access_denial`) reads that name and never
+sees the secret.
+
+**A reservation only narrows.** A reserved model is refused to every other
+caller: another API key of the same account, the console's own session, an
+inference grant, an anonymous caller. Every other rule still applies to the
+application's requests: the role the model requires, the account's and the
+organization's disabled models, the key's, the project's and the user tags'
+allowlists. So a reservation can never open a model to anyone who could not
+already reach it.
+
+**What it does not do.** The application decides which program its server
+sends requests for. One that relays whatever its users run reaches the model
+for them.
 """
 
 from __future__ import annotations
 
+import hmac
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -48,31 +64,60 @@ logger = get_logger(__name__)
 #: The Admin setting listing ``<application>=<model>`` reservations.
 ENV_RESERVED_MODELS = "API_KEY_AUTHORIZATION_RESERVED_MODELS"
 
-#: Where the user context names the application that created the presented
-#: key. Absent for every caller but a key API key authorization created.
+#: The Admin setting listing ``<application>=<secret>`` pairs. An application
+#: may have several, so that a secret can be replaced without an outage.
+ENV_APPLICATION_SECRETS = "API_KEY_AUTHORIZATION_APPLICATION_SECRETS"
+
+#: The request header an application sends its secret in.
+SECRET_HEADER = "X-Application-Secret"
+
+#: The shortest secret accepted. A shorter one is a password, not a secret.
+MIN_SECRET_LENGTH = 32
+
+#: Where the user context names the application a request comes from: the one
+#: that created the presented key, when the request also carries its secret.
+#: Absent for every other caller.
 KEY_APPLICATION_KEY = "key_application"
 
-#: The column the auth lookups carry the same name in.
+#: The column the auth lookups name the application that created the key in.
 KEY_APPLICATION_COLUMN = "key_application"
 
 _SEPARATOR = "="
 
 
 def _entries(raw: str) -> list[str]:
-    """The comma-separated items of the setting, trimmed, blanks dropped."""
+    """The comma-separated items of a setting, trimmed, blanks dropped."""
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def _split(entry: str) -> tuple[str, str]:
-    """Split an entry into its application and its model.
+    """Split an entry into its application and what is said of it.
 
     The application ends at the first ``=``: a host has none, and a model id
-    may. An entry with no ``=`` is a model with no application.
+    or a secret may. An entry with no ``=`` names no application.
     """
-    application, separator, model = entry.partition(_SEPARATOR)
+    application, separator, value = entry.partition(_SEPARATOR)
     if not separator:
         return "", entry.strip()
-    return application.strip().lower(), model.strip()
+    return application.strip().lower(), value.strip()
+
+
+def _application_problem(application: str) -> str | None:
+    """Return why *application* is not a callback host as the consent page shows it."""
+    # Imported here: the settings registry imports this module's validators,
+    # and key_authorization reads settings.
+    from serving.utils.key_authorization import parse_callback
+
+    try:
+        host = parse_callback(f"https://{application}/", allow_query=False).host
+    except ValueError as exc:
+        return f"names an application that {exc}"
+    if host != application:
+        hint = f", such as {host}" if application.startswith(host) else ""
+        return (
+            f"must name the application by its callback's host as the consent page shows it{hint}"
+        )
+    return None
 
 
 def validate_reserved_models_setting(raw: str) -> None:
@@ -85,26 +130,44 @@ def validate_reserved_models_setting(raw: str) -> None:
         ValueError: An entry is not ``<application>=<model>``, or its
             application is not a host as the consent page shows it.
     """
-    # Imported here: the settings registry imports this module's validator,
-    # and key_authorization reads settings.
-    from serving.utils.key_authorization import parse_callback
-
     for number, entry in enumerate(_entries(raw), start=1):
         application, model = _split(entry)
         if not application or not model:
             raise ValueError(
                 f"entry {number} must be <application>=<model>, such as agent.example.org=model-a"
             )
-        try:
-            host = parse_callback(f"https://{application}/", allow_query=False).host
-        except ValueError as exc:
-            raise ValueError(f"entry {number} names an application that {exc}") from None
-        if host != application:
-            hint = f", such as {host}" if application.startswith(host) else ""
-            raise ValueError(
-                f"entry {number} must name the application by its callback's host as the "
-                f"consent page shows it{hint}"
-            )
+        problem = _application_problem(application)
+        if problem is not None:
+            raise ValueError(f"entry {number} {problem}")
+
+
+def _secret_problem(secret: str) -> str | None:
+    """Return why *secret* cannot be an application's secret."""
+    if len(secret) < MIN_SECRET_LENGTH:
+        return f"needs a secret of at least {MIN_SECRET_LENGTH} characters"
+    if any(not 0x21 <= ord(char) <= 0x7E for char in secret):
+        return "needs a secret of printable ASCII characters without spaces"
+    return None
+
+
+def validate_application_secrets_setting(raw: str) -> None:
+    """Refuse a value of :data:`ENV_APPLICATION_SECRETS` with an entry that cannot be used.
+
+    The registry's validator. The messages never quote a secret: Admin shows
+    them, and logs keep them.
+
+    Raises:
+        ValueError: An entry is not ``<application>=<secret>``, its application
+            is not a host as the consent page shows it, or its secret is too
+            short or not sendable in a header.
+    """
+    for number, entry in enumerate(_entries(raw), start=1):
+        application, secret = _split(entry)
+        if not application or not secret:
+            raise ValueError(f"entry {number} must be <application>=<secret>")
+        problem = _application_problem(application) or _secret_problem(secret)
+        if problem is not None:
+            raise ValueError(f"entry {number} {problem}")
 
 
 @lru_cache(maxsize=8)
@@ -147,18 +210,44 @@ def reserved_models() -> Mapping[str, frozenset[str]]:
     return _parse(config_value(ENV_RESERVED_MODELS) or "")
 
 
-def is_model_reserved_from(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:
-    """Return True if the model is reserved for applications the caller's key is not from.
+@lru_cache(maxsize=8)
+def _parse_secrets(raw: str) -> dict[str, tuple[bytes, ...]]:
+    """Return ``{application: secrets}`` for a raw setting value.
 
-    False for a model no entry names. For a reserved one, the caller must
-    present a key that one of the model's applications created; a caller with
-    no such key, or no key at all, is refused.
+    An entry that cannot be used is left out, which leaves its application
+    with one secret fewer and never with a weaker one. Nothing here logs the
+    entry: it holds a secret.
     """
-    applications = reserved_models().get(canonical_model_id)
-    if applications is None:
+    secrets: dict[str, list[bytes]] = {}
+    for number, entry in enumerate(_entries(raw), start=1):
+        application, secret = _split(entry)
+        if not application or not secret or _secret_problem(secret) is not None:
+            logger.warning(
+                "application_secret_ignored",
+                extra={"reason": f"{ENV_APPLICATION_SECRETS} entry {number} cannot be used"},
+            )
+            continue
+        secrets.setdefault(application, []).append(secret.encode())
+    return {application: tuple(values) for application, values in secrets.items()}
+
+
+def _secret_matches(application: str, presented: Any) -> bool:
+    """Whether *presented* is one of *application*'s secrets.
+
+    Compared in constant time, against every secret of the application, so the
+    time taken says nothing about which one matched or how much of it.
+    """
+    if not isinstance(presented, str) or not presented:
         return False
-    application = (user_ctx or {}).get(KEY_APPLICATION_KEY)
-    return not isinstance(application, str) or application.lower() not in applications
+    try:
+        candidate = presented.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    secrets = _parse_secrets(config_value(ENV_APPLICATION_SECRETS) or "").get(application, ())
+    matched = False
+    for secret in secrets:
+        matched |= hmac.compare_digest(secret, candidate)
+    return matched
 
 
 def key_application_of(row: Mapping[str, Any] | None) -> str | None:
@@ -166,4 +255,40 @@ def key_application_of(row: Mapping[str, Any] | None) -> str | None:
     if not row:
         return None
     application = row.get(KEY_APPLICATION_COLUMN)
-    return application if isinstance(application, str) and application else None
+    return application.lower() if isinstance(application, str) and application else None
+
+
+def requesting_application(row: Mapping[str, Any] | None, headers: Any) -> str | None:
+    """Return the application a request comes from, or None.
+
+    The application that created the presented key, when the request also
+    carries that application's secret in :data:`SECRET_HEADER`. None for a key
+    no application created, for a request without the secret or with a wrong
+    one, and for an application that has no secret configured.
+
+    Args:
+        row: The auth lookup's row for the presented key.
+        headers: The request's headers.
+    """
+    application = key_application_of(row)
+    if application is None:
+        return None
+    try:
+        presented = headers.get(SECRET_HEADER)
+    except AttributeError:
+        return None
+    return application if _secret_matches(application, presented) else None
+
+
+def is_model_reserved_from(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:
+    """Return True if the model is reserved for applications the request does not come from.
+
+    False for a model no entry names. For a reserved one, the request must come
+    from one of the model's applications (:func:`requesting_application`); any
+    other caller is refused.
+    """
+    applications = reserved_models().get(canonical_model_id)
+    if applications is None:
+        return False
+    application = (user_ctx or {}).get(KEY_APPLICATION_KEY)
+    return not isinstance(application, str) or application.lower() not in applications

@@ -218,8 +218,9 @@ gateway's side of its contracts (backend paths relative to
   `apps/frontend/src/app/authorize/key/`. `API_KEY_AUTHORIZATION_CALLBACKS`
   lists the callbacks; the key is an ordinary key on the approving user's own
   account. `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves models for the
-  keys one application created (`reserved_models.py`, a reason of the shared
-  access check in `model_access.py`). See
+  requests of one application: a key it created, sent with its secret from
+  `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` (`reserved_models.py`, a reason
+  of the shared access check in `model_access.py`). See
   [docs/developer/api-key-authorization.md](docs/developer/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the

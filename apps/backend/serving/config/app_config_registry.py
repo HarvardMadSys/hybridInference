@@ -330,6 +330,13 @@ def _reserved_models_validator(text: str) -> None:
     validate_reserved_models_setting(text)
 
 
+def _application_secrets_validator(text: str) -> None:
+    """Refuse an application secret that is too short or names no application."""
+    from serving.reserved_models import validate_application_secrets_setting
+
+    validate_application_secrets_setting(text)
+
+
 _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     *(
         ConfigEntry(
@@ -1677,11 +1684,23 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "Comma-separated <application>=<model> pairs, such as agent.example.org=model-a. The "
         "application is the host of its API key authorization callback, as the consent page "
         "shows it; the model is a canonical model id. A model listed here is listed for and "
-        "served to the API keys that application created through API key authorization, and "
-        "to no other caller. The role the model requires and every other limit still apply. "
-        "Empty reserves no model.",
+        "served to requests that carry an API key that application created through API key "
+        "authorization and the application's secret, and to no other caller. The role the "
+        "model requires and every other limit still apply. Empty reserves no model.",
         type="list",
         validator=_reserved_models_validator,
+    ),
+    ConfigEntry(
+        "API_KEY_AUTHORIZATION_APPLICATION_SECRETS",
+        "integrations",
+        "Comma-separated <application>=<secret> pairs: the secret each application sends in "
+        "the X-Application-Secret header to reach the models reserved for it. The application "
+        "is the host of its API key authorization callback; a secret is at least 32 printable "
+        "characters without spaces or commas. To replace a secret, list the new one beside the "
+        "old, change the application, then remove the old. An application without a secret "
+        "reaches no reserved model.",
+        secret=True,
+        validator=_application_secrets_validator,
     ),
     ConfigEntry(
         "GATEWAY_GRANT_DISPATCH_TOKEN",

@@ -617,6 +617,24 @@ def test_reserved_models_are_an_integration_list_admin_checks() -> None:
         assert problem is not None and problem.startswith("entry 2 "), bad
 
 
+def test_application_secrets_are_a_secret_setting_admin_checks() -> None:
+    """Masked like any credential, and refused when too weak to be one."""
+    from serving.config.app_config import _value_problem, security_relevant
+
+    entry = {e.key: e for e in registry.static_entries()}[
+        "API_KEY_AUTHORIZATION_APPLICATION_SECRETS"
+    ]
+    assert (entry.category, entry.default, entry.secret) == ("integrations", None, True)
+    assert security_relevant(entry.key)
+    secret = "s" * 32
+    assert _value_problem(entry, "") is None
+    assert _value_problem(entry, f"agent.example.org={secret}") is None
+    for bad in (secret, f"agent.example.org={secret[:-1]}", f"https://agent.example.org/={secret}"):
+        problem = _value_problem(entry, f"agent.example.org={secret}, {bad}")
+        assert problem is not None and problem.startswith("entry 2 "), bad
+        assert secret not in problem
+
+
 def test_the_jwt_algorithms_offered_are_the_ones_a_shared_secret_can_sign() -> None:
     import jwt
 

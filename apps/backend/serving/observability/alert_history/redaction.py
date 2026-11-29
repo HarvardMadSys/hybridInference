@@ -38,7 +38,7 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)\b((?:proxy-)?authori[sz]ation|x-api-key|api-key|cookie|set-cookie)\s*[:=]\s*[^\r\n,;]*"
+            r"(?i)\b((?:proxy-)?authori[sz]ation|x-api-key|api-key|x-application-secret|cookie|set-cookie)\s*[:=]\s*[^\r\n,;]*"
         ),
         r"\1: [redacted]",
     ),
