@@ -36,6 +36,10 @@ NEW_INDEXES = ("idx_projects_user_name", "idx_projects_user_default")
 KEY_WRITERS_LOCK = (
     "SELECT pg_advisory_xact_lock_shared(hashtextextended('hybridinference:api-keys', 0))"
 )
+#: The same lock, exclusive: a write that spans accounts (``_lock_all_account_keys``).
+ALL_KEY_WRITERS_LOCK = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('hybridinference:api-keys', 0))"
+)
 #: That release's key lookup of every request: ``projects``, then ``account_quotas``.
 KEY_LOOKUP = (
     "SELECT k.id FROM api_keys k LEFT JOIN users u ON u.id = k.user_id "
@@ -396,11 +400,24 @@ async def test_a_lookup_of_a_request_waits_for_the_revision_and_is_answered(
 
 
 async def test_a_deadlock_with_the_running_release_exits_75(scratch, monkeypatch, capsys):
-    """Creating a service account takes the advisory lock after its first writes."""
+    """Creating a service account takes the advisory lock after its first writes.
+
+    Which of two deadlocked transactions PostgreSQL ends is not left to a race:
+    it ends the one whose own deadlock check finds the cycle. Here the account's
+    write asks for the advisory lock first, queued behind the revision while
+    another key write holds it, and checks only after 30 s. The revision gets the
+    lock, then waits for ``organizations`` with the cycle already there: its
+    check, a second later, finds it.
+    """
     await _serving(scratch, monkeypatch)
-    async with mig.connected(scratch) as writer:
+    async with mig.connected(scratch) as writer, mig.connected(scratch) as holder:
+        # A key write that spans accounts, a role's quota, holds the advisory lock.
+        held = holder.transaction()
+        await held.start()
+        await holder.execute(ALL_KEY_WRITERS_LOCK)
         transaction = writer.transaction()
         await transaction.start()
+        await writer.execute("SET LOCAL deadlock_timeout = '30s'")
         await writer.execute(
             "INSERT INTO users (id, email, password_hash) VALUES ('u-svc', NULL, 'h')"
         )
@@ -408,13 +425,15 @@ async def test_a_deadlock_with_the_running_release_exits_75(scratch, monkeypatch
             "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u-svc', 'u-svc', 'personal')"
         )
         await _project(writer, "proj_d_u-svc", "u-svc", "Default", default=True)
+        ours = [writer.get_server_pid(), holder.get_server_pid()]
         run = _upgrade()
-        # The revision holds the advisory lock and waits for ``organizations``.
-        await _until_waiting(scratch, besides=[writer.get_server_pid()], table="organizations")
+        await _until_waiting(scratch, besides=ours)
         locked = asyncio.ensure_future(writer.execute(KEY_WRITERS_LOCK))
+        await _until_waiting(scratch, pid=ours[0])
+        await held.commit()
 
         assert await asyncio.wait_for(run, 30) == cli.EXIT_RETRY
-        # PostgreSQL ended the revision, which waited first; the write goes on.
+        # PostgreSQL ended the revision; the write goes on.
         await asyncio.wait_for(locked, 5)
         await transaction.commit()
     # Ended by PostgreSQL's deadlock check, not by the lock timeout, whose
