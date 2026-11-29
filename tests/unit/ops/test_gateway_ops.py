@@ -345,7 +345,7 @@ def test_rollback_to_an_image_docker_does_not_have_says_so(tmp_path, monkeypatch
 
     message = str(refused.value)
     assert f"backend image {OLD['backend']} could not be inspected" in message
-    assert "not present on this host" in message
+    assert message.endswith("it is not on this host, and an image id cannot be pulled")
     assert "predates" not in message
     assert not _switches(stack.calls)
     assert not stack.status_runs()
@@ -773,3 +773,17 @@ def test_explicit_probe_url_bypasses_compose_discovery(monkeypatch):
     assert ops.main() == 0
     resolve.assert_not_called()
     smoke.assert_called_once_with("https://gateway.example", "")
+
+
+def test_a_digest_docker_does_not_have_is_to_be_pulled_first(monkeypatch):
+    image = "registry/backend@sha256:" + "a" * 64
+    monkeypatch.setattr(
+        ops, "command", Mock(side_effect=subprocess.CalledProcessError(1, ["docker"]))
+    )
+
+    with pytest.raises(ValueError) as refused:
+        ops._has_migrations(image)
+
+    assert str(refused.value).endswith(
+        f"it is not on this host; pull it first (`docker pull {image}`)"
+    )

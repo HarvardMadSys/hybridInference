@@ -48,6 +48,13 @@ needs them, the revision takes its locks this way:
    not free at once, the revision lets go of ``projects`` and tries again, for
    as long as a statement may wait for a lock.
 
+No single wait lasts more than 3 s (the run's ``lock_timeout``), but they add
+up: first the advisory lock; then ``organizations`` and the retries share 3 s
+(:data:`LOCK_RETRY_SECONDS`), and the last retry may start a wait for
+``projects`` just before that time is up. So a run can last about 9 s before it
+gives up, and hold the advisory lock for about 6 s of it, while every write of
+a key or a quota waits.
+
 Each lock is the strongest any later statement needs (altering a column and
 dropping a trigger need ``ACCESS EXCLUSIVE``). One write of that release takes
 the advisory lock late: creating a service account writes its organization

@@ -306,7 +306,7 @@ def _has_migrations(image: str) -> bool:
     """Whether backend *image* has versioned schema migrations, by its label.
 
     Raises:
-        ValueError: The image cannot be inspected, so nothing can start it.
+        ValueError: The image cannot be inspected: it is not on this host.
     """
     label_format = f'{{{{ index .Config.Labels "{_MIGRATIONS_LABEL}" }}}}'
     try:
@@ -316,10 +316,15 @@ def _has_migrations(image: str) -> bool:
             text=True,
         ).stdout
     except subprocess.CalledProcessError as exc:
-        raise ValueError(
+        missing = (
             f"backend image {image} could not be inspected (`docker image inspect` exited "
-            f"with status {exc.returncode}): it is not present on this host"
-        ) from exc
+            f"with status {exc.returncode}): it is not on this host"
+        )
+        if _DIGEST.fullmatch(image):
+            missing += f"; pull it first (`docker pull {image}`)"
+        else:
+            missing += ", and an image id cannot be pulled"
+        raise ValueError(missing) from exc
     return label.strip() == "alembic"
 
 

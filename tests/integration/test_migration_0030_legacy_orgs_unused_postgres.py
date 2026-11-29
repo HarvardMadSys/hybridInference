@@ -319,6 +319,35 @@ def _upgrade() -> asyncio.Future:
     return asyncio.ensure_future(asyncio.to_thread(cli.upgrade, "head"))
 
 
+#: A backend of this database that waits for a lock it has not been granted:
+#: not one of ``$1``, ``$3`` when given; ``$2`` names the table, NULL an
+#: advisory lock.
+_WAITING = (
+    "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted "
+    "WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' "
+    "AND a.pid <> ALL($1::int[]) AND ($3::int IS NULL OR a.pid = $3::int) "
+    "AND CASE WHEN $2::text IS NULL THEN l.locktype = 'advisory' "
+    "ELSE l.relation = to_regclass($2::text) END "
+    "LIMIT 1"
+)
+
+
+async def _until_waiting(scratch, *, besides=(), pid=None, table=None, timeout=10.0) -> int:
+    """The pid of a backend, *pid* or any not of *besides*, once it waits for a lock on *table*.
+
+    *table* None: an advisory lock. Polled, never a fixed sleep: the test fails
+    after *timeout* seconds instead of going on before the wait began.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    async with mig.connected(scratch) as watch:
+        while (found := await watch.fetchval(_WAITING, list(besides), table, pid)) is None:
+            if loop.time() >= deadline:
+                pytest.fail(f"nothing waited for a lock on {table or 'the advisory lock'}")
+            await asyncio.sleep(0.02)
+    return found
+
+
 async def test_a_key_creation_in_flight_finishes_and_the_revision_waits_for_it(
     scratch, monkeypatch
 ):
@@ -330,8 +359,7 @@ async def test_a_key_creation_in_flight_finishes_and_the_revision_waits_for_it(
         await writer.execute(KEY_WRITERS_LOCK)
         await writer.fetch("SELECT * FROM account_quotas WHERE user_id = 'u-a'")
         run = _upgrade()
-        await asyncio.sleep(0.5)
-        assert not run.done()
+        await _until_waiting(scratch, besides=[writer.get_server_pid()])
         await asyncio.wait_for(writer.fetch("SELECT 1 FROM projects WHERE id = 'proj_d_u-a'"), 3)
         await writer.execute(
             "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, project_id, org_id) "
@@ -356,9 +384,11 @@ async def test_a_lookup_of_a_request_waits_for_the_revision_and_is_answered(
         await transaction.start()
         await slow.fetch(KEY_LOOKUP)
         run = _upgrade()
-        await asyncio.sleep(0.3)
+        ours = [slow.get_server_pid(), request.get_server_pid()]
+        await _until_waiting(scratch, besides=ours, table="projects")
         answered = asyncio.ensure_future(request.fetch(lookup))
-        await asyncio.sleep(0.3)
+        # Queued behind the revision; the quota lookup holds account_quotas meanwhile.
+        await _until_waiting(scratch, pid=ours[1], table="projects")
         assert not run.done()
         await transaction.commit()
         assert await asyncio.wait_for(run, 30) == 0
@@ -380,14 +410,16 @@ async def test_a_deadlock_with_the_running_release_exits_75(scratch, monkeypatch
         await _project(writer, "proj_d_u-svc", "u-svc", "Default", default=True)
         run = _upgrade()
         # The revision holds the advisory lock and waits for ``organizations``.
-        await asyncio.sleep(0.3)
+        await _until_waiting(scratch, besides=[writer.get_server_pid()], table="organizations")
         locked = asyncio.ensure_future(writer.execute(KEY_WRITERS_LOCK))
 
         assert await asyncio.wait_for(run, 30) == cli.EXIT_RETRY
         # PostgreSQL ended the revision, which waited first; the write goes on.
         await asyncio.wait_for(locked, 5)
         await transaction.commit()
-    assert "run the migration again" in capsys.readouterr().err
+    # Ended by PostgreSQL's deadlock check, not by the lock timeout, whose
+    # message also says to run it again.
+    assert "it deadlocked with a transaction of the running release" in capsys.readouterr().err
     async with mig.connected(scratch) as conn:
         assert (await read_state(conn)).revision == PREVIOUS
     assert await asyncio.to_thread(cli.upgrade, "head") == 0
