@@ -91,7 +91,7 @@ The service then:
 - still deletes the placeholder organization on a hard delete, but only when the
   table exists (`to_regclass`, as `reset_password.py` does for
   `org_memberships`), in a savepoint that ignores a table dropped in the
-  meantime by `0031`. The erasure stays complete, and the code runs on the
+  meantime by `0032`. The erasure stays complete, and the code runs on the
   schema of release 2;
 - answers 409 for a duplicate name from either index (`idx_projects_org_name` for
   a project release 0 wrote, `idx_projects_user_name` for any);
@@ -122,7 +122,7 @@ on a duplicate name.
 
 ### Release 2 (second pull request, after a release with the first)
 
-Revision `0031_drop_legacy_orgs`, a contract that raises the floor to
+Revision `0032_drop_legacy_orgs`, a contract that raises the floor to
 `0030_legacy_orgs_unused`. After locking the tables in a fixed order, it:
 
 1. refuses to run while a project has no owning account, naming the project ids,

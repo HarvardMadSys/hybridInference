@@ -11,8 +11,8 @@ When and by whom an organization was suspended is in its audit rows
 Expand only: earlier code does not read the column, and the default gives every
 row it writes the value it means.
 
-Revision ID: 0030_organization_status
-Revises: 0029_orgs
+Revision ID: 0031_organization_status
+Revises: 0030_legacy_orgs_unused
 Create Date: 2026-11-21
 """
 
@@ -20,8 +20,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0030_organization_status"
-down_revision = "0029_orgs"
+revision = "0031_organization_status"
+down_revision = "0030_legacy_orgs_unused"
 branch_labels = None
 depends_on = None
 compatibility = "expand"
