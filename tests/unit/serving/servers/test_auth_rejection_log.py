@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
@@ -58,7 +58,7 @@ def _build_app(
     app.dependency_overrides[get_log_store] = fake_log_store_dep
 
     @app.get("/v1/chat/completions")
-    async def hit(user: dict = pytest.importorskip("fastapi").Depends(verify_api_key)):
+    async def hit(user: dict = Depends(verify_api_key)):
         return {"ok": True}
 
     # Stub services so the helper can read log_store / runtime_settings.
@@ -154,8 +154,6 @@ def _build_blocked_app(
     app = FastAPI()
     app.dependency_overrides[get_operational_store] = fake_op_store_dep
     app.dependency_overrides[get_log_store] = fake_log_store_dep
-
-    from fastapi import Depends
 
     @app.post("/v1/chat/completions")
     async def hit(user: dict = Depends(verify_api_key)):
@@ -500,8 +498,6 @@ async def test_blocked_ip_on_a_typed_body_route_bounds_an_oversized_prompt(
 
     op = MagicMock()
     op.get_key_owner_for_audit = AsyncMock(return_value=None)
-
-    from fastapi import Depends
 
     from serving.servers.deps import get_log_store, get_operational_store
 

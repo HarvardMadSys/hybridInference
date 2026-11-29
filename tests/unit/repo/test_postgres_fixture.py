@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tomllib
 
 import asyncpg
 import pytest
@@ -219,7 +220,6 @@ def test_cli_refuses_a_bad_environment(monkeypatch, capsys):
 
 
 def test_cli_pythonpath_is_pytests():
-    tomllib = pytest.importorskip("tomllib")
     pyproject = tomllib.loads((postgres._REPO_ROOT / "pyproject.toml").read_text())
 
     assert tuple(pyproject["tool"]["pytest"]["ini_options"]["pythonpath"]) == postgres.PYTHONPATH

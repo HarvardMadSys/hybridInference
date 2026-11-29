@@ -50,12 +50,9 @@ def _no_dotenv(*args, **kwargs):
 
 
 if not _ALLOW_DOTENV:
-    try:
-        import dotenv
+    import dotenv
 
-        dotenv.load_dotenv = _no_dotenv
-    except ImportError:  # pragma: no cover - dotenv is a hard dependency in dev
-        pass
+    dotenv.load_dotenv = _no_dotenv
 
     # Belt and braces: any module that already bound the name keeps its own
     # reference, so replace it there too.
@@ -249,11 +246,7 @@ def _reset_dynamic_keys_registry():
     Tests that call ``bootstrap.initialize()`` or otherwise build
     adapters would otherwise leak entries between cases.
     """
-    try:
-        from serving.adapters import dynamic_keys
-    except ImportError:
-        yield
-        return
+    from serving.adapters import dynamic_keys
 
     dynamic_keys.reset()
     yield
