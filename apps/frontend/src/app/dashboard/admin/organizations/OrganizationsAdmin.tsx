@@ -132,7 +132,9 @@ function ShareCell({ share }: { share: number | null }) {
 /**
  * The spend of this month against the limit of the organization: a bar of one
  * length for each row, then "$756 / $2,500". At 80% of the limit the figure
- * turns amber, at the limit red.
+ * turns amber, at the limit red. The column reads from its heading on the left,
+ * as the share of the spend does, so the bar is under the heading; the figures
+ * have a box of one width and line up on their right edge.
  */
 function MonthCell({ organization }: { organization: OrganizationListItem }) {
   const money = useMoney();
@@ -142,16 +144,20 @@ function MonthCell({ organization }: { organization: OrganizationListItem }) {
   const use = limitUse(spent, limit);
   if (!use) {
     return (
-      <span className="whitespace-nowrap tabular-nums text-gray-700">
-        {spentText}
-        <span className="text-gray-400"> / no limit</span>
+      <span className="inline-flex items-center gap-2.5">
+        {/* No bar without a limit, but its place: the figure stays where the others are. */}
+        <span aria-hidden="true" className="w-16 shrink-0" />
+        <span className="min-w-[7.5rem] whitespace-nowrap text-right tabular-nums text-gray-700">
+          {spentText}
+          <span className="text-gray-400"> / no limit</span>
+        </span>
       </span>
     );
   }
   const tone =
     use.tone === 'over' ? 'text-red-600' : use.tone === 'near' ? 'text-amber-600' : 'text-gray-700';
   return (
-    <span className="inline-flex items-center justify-end gap-2.5">
+    <span className="inline-flex items-center gap-2.5">
       <span className="relative w-16 shrink-0">
         {/* The mark hangs left of the bar and moves nothing in the column. */}
         {use.tone === 'ok' ? null : (
@@ -309,18 +315,18 @@ export function OrganizationsAdmin() {
         </AdminEmptyState>
       ) : data ? (
         <div className={`${PANEL} overflow-x-auto`}>
-          {/* The columns of figures have the width of what they hold, so a heading stays
-              over its figures; the organization takes the rest of the width. Below the
-              smallest width they all fit in, the panel scrolls instead of squeezing them. */}
-          <table className="w-full min-w-[68rem] table-fixed">
+          {/* Each column has its share of the width, so the status stays near the name and a
+              heading stays over its figures. At the smallest width every column still holds
+              its content; below it, the panel scrolls instead of squeezing them. */}
+          <table className="w-full min-w-[72rem] table-fixed">
             <colgroup>
-              <col />
-              <col className="w-32" />
-              <col className="w-28" />
-              <col className="w-28" />
-              <col className="w-32" />
-              <col className="w-40" />
-              <col className="w-60" />
+              <col className="w-[24%]" />
+              <col className="w-[11%]" />
+              <col className="w-[9%]" />
+              <col className="w-[10%]" />
+              <col className="w-[10%]" />
+              <col className="w-[15%]" />
+              <col className="w-[21%]" />
             </colgroup>
             <thead>
               <tr className="border-b border-gray-100">
@@ -334,7 +340,7 @@ export function OrganizationsAdmin() {
                 <th scope="col" className={TABLE_HEAD_CELL}>
                   Share of spend
                 </th>
-                {header('month_spend', 'This month', true)}
+                {header('month_spend', 'This month')}
               </tr>
             </thead>
             <tbody>
@@ -377,7 +383,7 @@ export function OrganizationsAdmin() {
                   <td className={TABLE_CELL}>
                     <ShareCell share={organization.spend_share} />
                   </td>
-                  <td className={`${TABLE_CELL} text-right`}>
+                  <td className={TABLE_CELL}>
                     <MonthCell organization={organization} />
                   </td>
                 </tr>
