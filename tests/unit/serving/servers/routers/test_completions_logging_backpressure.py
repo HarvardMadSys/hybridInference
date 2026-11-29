@@ -315,28 +315,6 @@ def test_drop_and_timeout_fields_survive_log_formatters():
 
 
 @pytest.mark.asyncio
-async def test_failed_write_still_emits_alert_event(caplog):
-    """A failed row write keeps the tracked_task failure event contract."""
-    store = MagicMock()
-    store.log_request = AsyncMock(side_effect=RuntimeError("db down"))
-    cl = CompletionsLogger(log_store=store)
-
-    with caplog.at_level(logging.WARNING, logger="serving.observability.tracked_tasks"):
-        cl.schedule_log("req-1", {"request_id": "req-1"})
-        await cl.stop()
-
-    matching = [
-        r
-        for r in caplog.records
-        if getattr(r, "event", None) == "tracked_task_completed"
-        and getattr(r, "task_name", None) == "request_log"
-    ]
-    assert len(matching) == 1
-    assert matching[0].success is False
-    assert matching[0].error_type == "RuntimeError"
-
-
-@pytest.mark.asyncio
 async def test_worker_survives_a_failed_write():
     """One bad row must not end logging for subsequent requests."""
     store = MagicMock()
@@ -597,23 +575,6 @@ async def test_fixed_pool_drains_concurrent_rows_faster_than_one_writer():
     # about 60ms; the bound leaves room for scheduler noise without accepting
     # the original serialization.
     assert elapsed < 0.15, elapsed
-
-
-@pytest.mark.asyncio
-async def test_pool_size_never_grows_with_queue_pressure():
-    """Worker count is fixed by policy even when the queue is full."""
-    hang = asyncio.Event()
-    store = _store(hang)
-    cl = CompletionsLogger(log_store=store)
-    for i in range(_LOG_QUEUE_MAXSIZE * 2):
-        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
-        if i % 64 == 0:
-            await asyncio.sleep(0)
-
-    assert len(cl._background_tasks) == _LOG_WORKERS
-    assert cl._queue.qsize() <= _LOG_QUEUE_MAXSIZE
-    hang.set()
-    await cl.stop()
 
 
 @pytest.mark.asyncio

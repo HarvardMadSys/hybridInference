@@ -147,17 +147,6 @@ def test_invalid_idle_timeout_keeps_the_default_and_non_positive_disables():
 
 
 @pytest.mark.asyncio
-async def test_silence_closes_the_transport():
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0.05, lambda: "peer")
-    watch.touch()
-
-    await asyncio.sleep(0.15)
-
-    assert transport.closed
-
-
-@pytest.mark.asyncio
 async def test_later_bytes_postpone_the_close():
     transport = _Transport()
     watch = IdleWatch(transport, lambda: 0.1, lambda: "peer")

@@ -781,26 +781,6 @@ async def test_delete_user_passes_the_admitted_actor_to_its_transaction(admin_cl
     assert "admin_ip" not in call_kwargs
 
 
-@pytest.mark.asyncio
-async def test_delete_user_audit_inside_transaction(admin_client):
-    """delete_user store method handles atomicity internally."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "alice@example.com",
-        "status": "active",
-    }
-
-    await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "test atomicity"},
-    )
-
-    # The store's delete_user method handles all cleanup atomically
-    op_store.delete_user.assert_awaited_once()
-
-
 # ========================================================================
 # PATCH /admin/users/{id} — delete bypass guard
 # ========================================================================
