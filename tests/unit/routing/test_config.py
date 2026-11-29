@@ -1,4 +1,4 @@
-"""Unit tests for RoutingConfig migration of legacy fields."""
+"""Unit tests for RoutingConfig."""
 
 from __future__ import annotations
 
@@ -24,14 +24,19 @@ def test_no_warning_when_only_default_router_used(caplog):
 
 
 @pytest.mark.unit
-def test_legacy_routing_parameter_still_accepted(caplog):
-    """Legacy 'routing_parameter' block round-trips with a deprecation."""
+def test_routing_parameter_is_the_policy_local_share_without_a_warning(caplog):
+    """``routing_parameter`` is where the local share lives, not a legacy block.
+
+    The warning that called it deprecated sent admins to a model's
+    ``router_params``, which ``FixedRouter`` ignores, so following it moved the
+    split back to the default.
+    """
     with caplog.at_level(logging.WARNING, logger="routing.config"):
         cfg = RoutingConfig.model_validate({"routing_parameter": {"local_fraction": 0.3}})
     assert cfg.routing_parameter is not None
     assert cfg.routing_parameter.local_fraction == 0.3
     msgs = [r.getMessage() for r in caplog.records]
-    assert any("deprecated" in m.lower() for m in msgs)
+    assert not any("deprecated" in m.lower() for m in msgs)
 
 
 @pytest.mark.unit

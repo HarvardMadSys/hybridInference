@@ -201,6 +201,11 @@ source `yaml` (`yaml_weight`). **Models** edits the model catalog and the
 overrides on top of it: each model's required role, and whether it counts
 toward the per-user concurrency limit.
 
+Saving a route whose base URL would send the provider's stored keys to a host,
+port or scheme none of its routes uses asks you to confirm first, with a code,
+your password or a new single sign-on, as for the other guarded changes. See
+[Routing](routing.md#api-endpoints).
+
 The **Reasoning effort levels** summary shows the route's client choices and
 where they come from. **Advanced mapping** changes what each public level sends
 upstream, and **Use default effort settings** clears the effort override while
@@ -325,6 +330,24 @@ python -m serving.config.manage status
 
 A file passed to `document` is imported once, not read at runtime. The CLI
 never prints a secret value.
+
+Give `set` a secret on standard input with `--value-file -` (or a file with
+`--value-file PATH`), not as an argument: an argument is visible in the process
+list, on the host as well as in the container, and stays in shell history. One
+trailing line ending (LF or CRLF) is dropped, and an empty or blank value is
+refused, so an unset variable or an empty pipe stores nothing. `read -rs` keeps
+the value off the screen, and `docker exec` needs `-i`, not `-it`, to pass the
+pipe through:
+
+```bash
+read -rs VALUE
+printf '%s' "$VALUE" | docker exec -i hybridinference-backend \
+  python -m serving.config.manage set API_KEY_SECRET --value-file -
+```
+
+Without a pipe, on a terminal (`docker exec -it ... set KEY --value-file -`),
+`set` asks for the value and does not show it as it is typed. A secret given as
+an argument is still stored, with a warning.
 
 ### Missing settings
 

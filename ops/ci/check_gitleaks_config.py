@@ -94,8 +94,12 @@ def regression_cases(fixtures: dict[str, list[tuple[str, str]]]) -> tuple[dict, 
 
     # A value approved in one file must not migrate to another file's allowlist.
     foreign = {
-        "tests/servers/test_admin_provider_quotas.py": "cpk_" + "abcdef1234567890xyz",
-        "tests/unit/test_admin_provider_definitions.py": "sk-zai-toggle-" + "abcdefghij12",
+        "tests/unit/serving/servers/routers/admin/test_admin_provider_quotas.py": (
+            "cpk_" + "abcdef1234567890xyz"
+        ),
+        "tests/unit/serving/servers/routers/admin/test_admin_provider_definitions.py": (
+            "sk-zai-toggle-" + "abcdefghij12"
+        ),
     }
     for name, value in foreign.items():
         cases[name] = cases.get(name, "") + f'api_key = "{value}"\n'

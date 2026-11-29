@@ -16,6 +16,80 @@ describe('jsonOrThrow', () => {
     await expect(jsonOrThrow<{ hello: string }>(resp)).resolves.toEqual({ hello: 'world' });
   });
 
+  it('carries where to sign in instead, when a refused password sign-in names it', async () => {
+    const refusal = (body: unknown) =>
+      jsonOrThrow(
+        new Response(JSON.stringify(body), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ).catch((error: unknown) => error);
+
+    await expect(
+      refusal({
+        detail: 'Invalid email or password',
+        sso_sign_in: { provider_name: 'Example University' },
+      }),
+    ).resolves.toMatchObject({
+      code: 'INVALID_CREDENTIALS',
+      statusCode: 401,
+      details: { sso_sign_in: { provider_name: 'Example University' } },
+    });
+    // The gateway as it is deployed puts its errors in an `error` envelope; the
+    // field is beside it.
+    await expect(
+      refusal({
+        error: { type: 'unknown', message: 'Invalid email or password', code: 401 },
+        sso_sign_in: { provider_name: 'Example University' },
+      }),
+    ).resolves.toMatchObject({
+      code: 'INVALID_CREDENTIALS',
+      statusCode: 401,
+      details: { sso_sign_in: { provider_name: 'Example University' } },
+    });
+    // A wrong password of any other address has nothing of it.
+    const plain = (await refusal({ detail: 'Invalid email or password' })) as {
+      code: string;
+      details?: Record<string, unknown>;
+    };
+    expect(plain.code).toBe('INVALID_CREDENTIALS');
+    expect(plain.details?.sso_sign_in).toBeUndefined();
+    // Nor has a field that does not name a provider.
+    const empty = (await refusal({
+      detail: 'Invalid email or password',
+      sso_sign_in: { provider_name: '' },
+    })) as { details?: Record<string, unknown> };
+    expect(empty.details?.sso_sign_in).toBeUndefined();
+  });
+
+  it('keeps the reason a 409 names by its code, beside its sentence', async () => {
+    const refusal = (status: number, body: unknown) =>
+      jsonOrThrow(
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ).catch((error: unknown) => error);
+    const sentence = 'This single sign-on belongs to your organization and cannot be disconnected.';
+
+    // As the gateway sends it: the body is the `error` envelope.
+    await expect(
+      refusal(409, { error: { type: 'organization_identity', message: sentence, code: 409 } }),
+    ).resolves.toMatchObject({
+      message: sentence,
+      statusCode: 409,
+      details: { refusal: 'organization_identity' },
+    });
+    // The type of any other status is a category, not a reason.
+    const other = (await refusal(500, {
+      error: { type: 'unknown', message: 'Internal error', code: 500 },
+    })) as APIError;
+    expect(other.details?.refusal).toBeUndefined();
+    // Nor is there a code where the body has none.
+    const plain = (await refusal(409, { detail: 'Conflict' })) as APIError;
+    expect(plain.details?.refusal).toBeUndefined();
+  });
+
   it('classifies a non-JSON 504 (edge timeout HTML page) as TIMEOUT_ERROR, not NETWORK_ERROR', async () => {
     const resp = new Response('<html>gateway timeout</html>', {
       status: 504,

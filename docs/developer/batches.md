@@ -26,7 +26,7 @@ By default only `internal` users and administrators can create batches; the oper
 
 ## How it works
 
-Creating a batch stores its requests and runs nothing. Every request is checked first: direct requests before the create call answers, a file in the background. One invalid request refuses the whole batch, before any inference call. Checks apply the same per-request limits as interactive requests on messages, content parts, tools and stop sequences, and every JSON number must be finite, including numbers inside tool arguments and schemas.
+Creating a batch stores its requests and runs nothing. Every request is checked first: direct requests before the create call answers, a file in the background. One invalid request refuses the whole batch, before any inference call. Checks apply the same per-request limits as interactive requests on messages, content parts, tools and stop sequences, and every JSON number must be finite, including numbers inside tool arguments and schemas. The create call's body, and each line of an input file, may nest arrays and objects at most 128 levels deep.
 
 The gateway's worker then starts requests as their models have room, in no particular order. Each runs as if you had sent it to its endpoint yourself: the same models, fallback and price, logged under your account and counted toward your daily cost quota. By default it runs only on routes the gateway hosts itself (see [Which routes batch work may use](#which-routes-batch-work-may-use)). It takes no slot of your concurrent-request limit, because batch work has its own per-role quota, and a model runs fewer batch requests while interactive requests are in flight on it, so a batch slows down when interactive traffic is heavy.
 
@@ -295,6 +295,8 @@ A finished batch is deleted automatically after the retention period, seven days
 
 You can read, download, cancel, delete and list your batches with any of your API keys, even when your role no longer allows creating them or your daily quota is spent. Another user's batch reads as not found; administrators may read, cancel and delete any batch.
 
+Each time an administrator's key reads, cancels or deletes another user's batch or file through `/v1`, the audit log records it against that user, before anything is returned or changed: `batch.jobs.read`, `batch.jobs.cancel` and `batch.jobs.delete` for the batch, `batch.results.read` for each page of results that returns any and `batch.results.download` for `output.jsonl`, and `batch.files.read`, `batch.files.download` and `batch.files.delete` for a file. A read whose audit row cannot be written is not answered, and a cancel or delete is not made. A batch's cancel and delete rows name the status it was in, so a cancel of a batch that had already finished shows as such. A cancel or delete refused after its row was written (`409` while a request is still running, `404` when the batch or file has just gone) adds a second row with `success` false. Another user's uploaded input file holds their prompts, so its content downloads only where the request log keeps prompts (`db_store_full_content`) and answers `403` elsewhere, as **Prompts** on the admin console does; their results and output files download either way.
+
 ## Batches from a file
 
 Upload a JSONL file with one request per line, then create a batch from it:
@@ -312,6 +314,8 @@ curl -s https://your-gateway.example/v1/batches \
 Each line is `{"custom_id", "method": "POST", "url", "body"}`, with `url` equal to the batch's `endpoint`, and every line uses the same model. The batch is `validating` while the gateway reads the file in the background. If any line is invalid (not JSON, a repeated `custom_id`, another `url` or model, a body the endpoint would refuse), the batch is `failed`, nothing runs, and `errors` lists the problems by line number. Otherwise it runs, then is briefly `finalizing` while its result files are written, and ends with `output_file_id` (successful requests) and `error_file_id` (the others); either is `null` when it would be empty.
 
 Download the files with `GET /v1/files/{id}/content`. A result file is the same bytes on every download, and its size and SHA-256 (the `ETag`) are fixed when the batch ends. A download is a stream, so it may run as long as `STREAM_REQUEST_TIMEOUT_SECONDS` allows (an hour by default), not just the 120 seconds an ordinary request gets. `GET /v1/files` lists your files, `GET /v1/files/{id}` returns one and `DELETE /v1/files/{id}` deletes one for good; a deleted output file is not written again, though the batch still names it, and deleting an input file does not affect batches created from it.
+
+A download rendered from a batch's results or stored requests (a result file, `GET /v1/batches/{id}/output.jsonl`, the console's downloads) holds one of a gateway process's download slots while it runs: each process serves at most 8 at once, 2 per user. Another is refused with `429` and a `Retry-After`; try again once one of yours has finished. A download whose client reads nothing of it for 60 seconds is ended, which frees its slot, and so is one whose client reads it more slowly than 16 KiB/s on average, once it falls a minute behind that pace. Either way the client gets a truncated file and can download it again, so save a large file before working through it slowly. An uploaded input file takes no slot.
 
 With the OpenAI Python SDK:
 
@@ -462,6 +466,7 @@ Defaults; the operator may change any of them on the admin **Settings** tab. Spl
 | Requests per batch | 50,000 | `BATCH_MAX_REQUESTS` |
 | Unfinished batches per user (`validating`, `in_progress`, `finalizing` or `cancelling`) | 10 (`429` above it) | `BATCH_MAX_ACTIVE_PER_USER` |
 | Unfinished requests per user, across batches | 100,000 (`429` above it) | `BATCH_MAX_QUEUED_REQUESTS_PER_USER` |
+| Batches a user may create in any hour, finished and cancelled ones included | 60 (`429` above it) | `BATCH_MAX_CREATES_PER_HOUR` |
 | One line of an input file | 4 MiB | `BATCH_MAX_LINE_KB` |
 | Input files a user may keep | 512 MiB | `BATCH_FILES_MAX_TOTAL_MB_PER_USER` |
 | Uploads per user per hour, failed ones included (counted in each gateway process) | 60 | `BATCH_FILE_UPLOADS_PER_HOUR` |
@@ -484,7 +489,7 @@ A batch keeps the window and retention it was created with.
 | `409` | The `Idempotency-Key` was already used with a different request |
 | `410` | The `Idempotency-Key`'s batch has been deleted |
 | `413` | The body is larger than the size limit |
-| `429` | You have the most unfinished batches allowed, the batch would take your unfinished requests over their limit, your daily or monthly quota is used up, or the key has spent its own budget |
+| `429` | You have the most unfinished batches allowed, you created the most batches allowed in the last hour (`Retry-After` then gives the seconds until you may create another), the batch would take your unfinished requests over their limit, your daily or monthly quota is used up, or the key has spent its own budget |
 
 A file batch is counted against the limit on unfinished requests while its file is read, after the create call has answered; over the limit, it is `failed` with `queued_request_limit` in `errors`.
 
@@ -520,7 +525,7 @@ Every gateway process runs a worker, and one batch's requests may run in several
 
 Batches live in the operational database: `batch_jobs`, `batch_items`, `batch_attempts` (one row per attempt, with its charge), `batch_idempotency`, `batch_files`, `batch_file_chunks`, `batch_webhooks`, `batch_webhook_events`, `batch_model_limits`, `batch_user_state`, `batch_interactive_load` and `batch_read_leases`. Each request a batch runs is an `api_logs` row with `batch_job_id` set. Permanently deleting a user deletes their batches, files, idempotency records and webhook.
 
-The admin console's **Batches** tab lists every user's batches with per-user totals (`GET /admin/batch/summary`) and lets an administrator cancel one. Known cost leaves out attempts with unknown cost, and shows how many there are. **Prompts** opens a batch's stored requests and answers (`GET /admin/batch/jobs/{batch_id}/requests`) only where the request log keeps prompts (`db_store_full_content`), and answers `403` elsewhere; each page read is audited as `batch.requests.read` against the owner, and a page whose read cannot be audited is not returned. The tab's **Requests** page lists the attempts the worker ran. **Recent Requests** leaves batch requests out, so a large batch does not bury direct traffic; the request-log endpoints take `source=batch` or `source=interactive`, and `batch_id` for one batch. Rows logged while a model was queued for capacity (`error` starting `UpstreamModelQueued:`) are left out of every request count.
+The admin console's **Batches** tab lists every user's batches with per-user totals (`GET /admin/batch/summary`) and lets an administrator cancel one. Known cost leaves out attempts with unknown cost, and shows how many there are. **Prompts** opens a batch's stored requests and answers (`GET /admin/batch/jobs/{batch_id}/requests`) only where the request log keeps prompts (`db_store_full_content`), and answers `403` elsewhere; each page read is audited as `batch.requests.read` against the owner, and a page whose read cannot be audited is not returned. A page holds up to `limit` items (1–100, default 25) and also stops at about 8 MiB, so large requests and answers come a few to a page; when `has_more` is `true`, pass the page's `last_id` as `after`. The tab's **Requests** page lists the attempts the worker ran. **Recent Requests** leaves batch requests out, so a large batch does not bury direct traffic; the request-log endpoints take `source=batch` or `source=interactive`, and `batch_id` for one batch. Rows logged while a model was queued for capacity (`error` starting `UpstreamModelQueued:`) are left out of every request count.
 
 ### Which routes batch work may use
 

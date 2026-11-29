@@ -114,7 +114,8 @@ docs/
   agents/         design specs and plans
 ops/              maintenance and CI helper scripts (admin, ci, db, dev), and
                   the OpenInfra reporter that GPU hosts run (openinfra)
-tests/            see the test tiers below
+tests/            unit/ and integration/ mirror apps/backend; external/ and
+                  fixtures/ (see Tests below)
 ```
 
 The backend packages, `serving` and `routing`, are rooted at `apps/backend`.
@@ -153,11 +154,20 @@ declared in `pyproject.toml` are `unit`, `integration`, `external` and
 
 | Tier | Lives in | Marker | In `make test`? |
 |---|---|---|---|
-| Unit | `tests/unit/` | — | yes |
-| API surface | `tests/api/` | — | yes |
-| Server / observability | `tests/servers/`, `tests/observability/` | — | yes |
+| Unit, including the HTTP surface | `tests/unit/` | — | yes |
 | Needs a live Postgres | mostly `tests/integration/` | `dbtest` | no |
 | Hits live external servers | `tests/external/` | `external` | no |
+
+Inside `tests/unit/` and `tests/integration/`, the directories mirror
+`apps/backend`: a test goes in the directory of the package whose code it
+exercises. The tests of `serving/storage/` are in `tests/unit/serving/storage/`,
+and a test that sends a request through an HTTP route belongs to the router
+that serves it, under `tests/unit/serving/servers/routers/`. Three directories
+cover the rest of the repository: `deploy/`, `ops/`, and `repo/` for the
+documentation, repository-wide scans and the suite's own helpers. A test that
+needs PostgreSQL takes the same path under `tests/integration/`. Shared
+fixtures are in `tests/fixtures/`, and `tests/fixtures/server_app.py` holds the
+app and client fixtures the `serving/servers/` tests use in both tiers.
 
 `testpaths` is `["tests", "distributions"]`, so tests an overlay ships run in
 the default suite too.
@@ -171,6 +181,7 @@ make test-all                          # everything except -m external
 make test-external                     # only -m external
 
 uv run pytest tests/unit/routing/test_manager.py           # one file
+uv run pytest tests/unit/serving/storage/                  # one package
 uv run pytest -m dbtest tests/integration/                 # one tier
 ```
 
@@ -183,7 +194,7 @@ about 15 seconds.
 
 ```bash
 make test-db-local                                     # the dbtest tier
-make test-db-local ARGS="tests/integration/test_x.py"  # narrower
+make test-db-local ARGS="tests/integration/migrations"  # narrower
 eval "$(ops/dev/test-db-local.sh env)"                 # TEST_DB_* for plain pytest
 make test-db-local-reset                               # start this worktree's databases afresh
 make test-db-local-clean                               # drop removed worktrees' databases

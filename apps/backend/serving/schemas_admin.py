@@ -30,6 +30,7 @@ from serving.adapters.reasoning_effort import stored_effort_map, validate_effort
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.schemas_auth import SsoIdentity, normalize_login_name
+from serving.schemas_organization import OrganizationRef
 from serving.user_tags import (
     MAX_WINDOW_HOURS as USER_TAG_MAX_WINDOW_HOURS,
     TAG_NAME_PATTERN as USER_TAG_NAME_PATTERN,
@@ -289,6 +290,8 @@ class UserListItem(MoneyResponse):
     has_key: bool = False
     key_prefix: str | None = None
     key_status: str | None = None
+    #: The organization the account is a member of and its role there, if any.
+    organization: OrganizationRef | None = None
     usage_today_usd: Decimal = Field(default=Decimal("0"))
     usage_month_usd: Decimal = Field(default=Decimal("0"))
     usage_alltime_usd: Decimal = Field(default=Decimal("0"))
@@ -727,6 +730,8 @@ class UserDetailResponse(MoneyResponse):
     suspension_message: str | None = None
     # The single sign-on identities linked to the account.
     sso_identities: list[SsoIdentity] = Field(default_factory=list)
+    #: The organization the account is a member of and its role there, if any.
+    organization: OrganizationRef | None = None
     # The account's user-tag memberships (dismissed ones included) and the
     # limits the applied ones set.
     tag_memberships: list[UserTagMembership] = Field(default_factory=list)
@@ -832,6 +837,8 @@ class AuditLogEntry(BaseModel):
     source_ip: str | None = None
     target_type: str | None = None
     target_id: str | None = None
+    #: The organization the row belongs to; null for a row of none.
+    organization_id: str | None = None
 
 
 class ListAuditLogResponse(BaseModel):
@@ -1104,6 +1111,8 @@ class AdminRequestPerfBreakdownResponse(BaseModel):
 
     generated_at: datetime
     days: int
+    # The sub-day window in hours when one was asked for; ``days`` is then 1.
+    hours: int | None = None
     groups: list[AdminRequestPerfGroup]
     # True when more (model, endpoint) pairs matched than the response caps at,
     # so the UI can say the tail was dropped instead of implying full coverage.
@@ -1187,6 +1196,8 @@ class AdminRequestPerfTrendResponse(BaseModel):
 
     generated_at: datetime
     days: int
+    # The sub-day window in hours when one was asked for; ``days`` is then 1.
+    hours: int | None = None
     bucket_minutes: int
     series: list[AdminRequestPerfTrendSeries]
     # True when busier routes crowded others out of the response.
@@ -2342,6 +2353,15 @@ class RuntimeModelCapabilities(BaseModel):
         return self
 
 
+#: What ``password`` is on a route save (see ``provider_routes._verify_for_save``).
+_ROUTE_SAVE_PASSWORD = (
+    "The signed-in administrator's confirmation, needed only when the route would send the "
+    "provider's stored API keys to a scheme, host and port none of its routes uses: their "
+    "password, or an empty string when the account confirms with an authenticator code or a "
+    "fresh single sign-on instead. Verify ignores it"
+)
+
+
 class CreateProviderRouteRequest(MoneyInput):
     """Request payload for adding one runtime provider route candidate."""
 
@@ -2359,6 +2379,11 @@ class CreateProviderRouteRequest(MoneyInput):
     # Each route declares its own: routes of one model can differ, so a new
     # route never takes the first route's values without the admin saying so.
     capabilities: RuntimeModelCapabilities
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=_ROUTE_SAVE_PASSWORD,
+    )
 
 
 class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
@@ -2448,6 +2473,11 @@ class UpdateProviderRouteCandidateRequest(RouteCapabilityEdit):
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
     concurrency_limit: int | None = Field(None, ge=1)
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=_ROUTE_SAVE_PASSWORD,
+    )
 
 
 class UpdateProviderRouteStateRequest(BaseModel):
@@ -2469,7 +2499,8 @@ class UpdateProviderRouteBatchRequest(BaseModel):
 class UpdateProviderRouteRequest(RouteCapabilityEdit):
     """Request payload for updating one provider route target.
 
-    Verifying an edit reads the same body and ignores its capability fields.
+    Verifying an edit reads the same body and ignores its capability fields and
+    ``password``.
     """
 
     provider: str | None = Field(None, min_length=1, max_length=64)
@@ -2482,6 +2513,11 @@ class UpdateProviderRouteRequest(RouteCapabilityEdit):
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
     concurrency_limit: int | None = Field(None, ge=1)
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=_ROUTE_SAVE_PASSWORD,
+    )
 
 
 class VerifyProviderRouteResponse(BaseModel):

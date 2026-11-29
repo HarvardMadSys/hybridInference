@@ -434,10 +434,10 @@ demo-smoke: _require-demo  ## Verify the full demo through its frontend origin
 # just migrated, without running their migrations. Record
 # PREVIOUS_BACKEND_IMAGE, with the console that is running, as the release to
 # return to, in a record of the drill's own; gateway_ops then starts it as
-# `make rollback` does, through the pinned-artifact overlay and the base
-# file's pass-throughs, and runs the deploy acceptance on it. The full smoke
-# follows, its recreate included. The deployment's own record is never
-# touched, so `make demo` afterwards returns to the current image.
+# `make rollback` does, through the pinned-artifact overlay, and runs the
+# deploy acceptance on it. The full smoke follows, its recreate included. The
+# deployment's own record is never touched, so `make demo` afterwards returns
+# to the current image.
 DEMO_DRILL_STATE := $(OPS_STATE)/restore-drill
 DEMO_PREVIOUS_COMPOSE := env COMPOSE_PROFILES= docker compose $(COMPOSE_FILE_ARGS) $(DEMO_COMPOSE_FILE_ARG) $(DISTRIBUTION_ENV_FILES) $(COMPOSE_EXTRA_ENV_ARGS) $(LOCAL_ENV_ARGS)
 DEMO_PREVIOUS_PINNED := $(DEMO_PREVIOUS_COMPOSE) -f deploy/docker/docker-compose.artifacts.yml --env-file $(DEMO_DRILL_STATE)/images.env
