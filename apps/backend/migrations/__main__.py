@@ -84,7 +84,8 @@ def _hint(exc: BaseException) -> str | None:
 
     SQLAlchemy wraps the driver's error: asyncpg's has ``hint``, psycopg's
     ``diag.message_hint``. A revision that refuses to run says there how to fix
-    the data, and the traceback alone would not show it.
+    the data. The traceback carries it too, but deep inside, about 150 lines
+    above its end; printed first, the operator reads it.
     """
     seen: BaseException | None = exc
     visited: set[int] = set()
