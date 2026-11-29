@@ -10,6 +10,10 @@
   removing an id brings it back. Retire an id explicitly rather than inferring
   that one engine replaced another: one endpoint may serve several models, and
   the same localhost endpoint repeats across hosts.
+- ``OPENINFRA_HISTORY_PASSWORD``: the password a reader gives for a history
+  finer than the public read serves freely (more than 7,200 points a series,
+  such as one-second points over more than two hours). Empty, no such history
+  is served.
 - ``OPENINFRA_RETENTION_DAYS``: how many days samples and request events stay
   in the database once their week is archived (7 by default; 0 keeps them
   all).
@@ -33,6 +37,7 @@ from serving.config.distribution import DistributionConfigError, get_active_dist
 INGEST_TOKEN = "OPENINFRA_INGEST_TOKEN"
 ENGINE_ORDER = "OPENINFRA_ENGINE_ORDER"
 RETIRED_ENGINES = "OPENINFRA_RETIRED_ENGINES"
+HISTORY_PASSWORD = "OPENINFRA_HISTORY_PASSWORD"
 RETENTION_DAYS = "OPENINFRA_RETENTION_DAYS"
 ARCHIVE_DIR = "OPENINFRA_ARCHIVE_DIR"
 DELETE_UNARCHIVED = "OPENINFRA_DELETE_UNARCHIVED"
@@ -67,6 +72,11 @@ def engine_order() -> tuple[str, ...]:
 def retired_engines() -> tuple[str, ...]:
     """Engine ids left out of everything the routes serve."""
     return _names(RETIRED_ENGINES)
+
+
+def history_password() -> str:
+    """The password for a fine history, or ``""`` when none is served."""
+    return (config_value(HISTORY_PASSWORD) or "").strip()
 
 
 def retention_days() -> int:

@@ -3563,6 +3563,58 @@
     "source": "VRAM",
     "text": "显存"
   },
+  "openinfra.grain.auto": {
+    "source": "Auto",
+    "text": "自动"
+  },
+  "openinfra.grain.cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "openinfra.grain.hours": {
+    "source": "{count}h",
+    "text": "{count} 小时"
+  },
+  "openinfra.grain.label": {
+    "source": "Granularity",
+    "text": "粒度"
+  },
+  "openinfra.grain.locked": {
+    "source": "This site serves no history that fine, so the charts keep the range’s own granularity.",
+    "text": "本站不提供这么细的历史数据，图表仍按该时间范围的默认粒度显示。"
+  },
+  "openinfra.grain.minutes": {
+    "source": "{count}m",
+    "text": "{count} 分钟"
+  },
+  "openinfra.grain.needs_password": {
+    "source": "{grain} · password",
+    "text": "{grain} · 需密码"
+  },
+  "openinfra.grain.password": {
+    "source": "Password",
+    "text": "密码"
+  },
+  "openinfra.grain.password_desc": {
+    "source": "This much detail, more than 7,200 points a line (one-second points over more than 2 hours, for example), needs the password.",
+    "text": "这么细的数据（每条线超过 7,200 个点，例如超过 2 小时的每秒数据）需要密码。"
+  },
+  "openinfra.grain.password_submit": {
+    "source": "Show",
+    "text": "显示"
+  },
+  "openinfra.grain.password_title": {
+    "source": "Password needed",
+    "text": "需要密码"
+  },
+  "openinfra.grain.password_wrong": {
+    "source": "That password is not right.",
+    "text": "密码不正确。"
+  },
+  "openinfra.grain.seconds": {
+    "source": "{count}s",
+    "text": "{count} 秒"
+  },
   "openinfra.history_error": {
     "source": "The charts could not be refreshed; they show the last history loaded.",
     "text": "图表未能刷新，显示的是上次加载的历史数据。"

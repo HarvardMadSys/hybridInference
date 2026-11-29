@@ -8,7 +8,8 @@ console's ``/openinfra`` page replaces, so a reader of either knows the other:
   host, GPU and engine (``sglang``, which holds vLLM engines too), the requests
   and tokens served in the last hour and day, and recent requests;
 - the history (:func:`build_history`): time series for GPUs, engines and
-  hosts, one point per ``grain_ms``;
+  hosts, one point per ``grain_ms``, the window's own spacing or the one
+  asked for;
 - the export (:func:`build_export`): identities, served totals and the
   history of the last days, for an administrator to download.
 
@@ -314,14 +315,18 @@ async def build_history(
     conn: Any,
     hours: float,
     *,
+    grain: int | None = None,
     node: str = "",
     retired: Sequence[str] = (),
     now: int | None = None,
 ) -> dict[str, Any]:
-    """The time series of the last *hours* (clamped), for every host or only *node*."""
+    """The time series of the last *hours* (clamped), for every host or only *node*.
+
+    One point per *grain* milliseconds when given, else at the window's own spacing.
+    """
     now = now_ms() if now is None else now
     history = await store.load_history(
-        conn, clamp_hours(hours), node=node, retired=retired, now=now
+        conn, clamp_hours(hours), grain=grain, node=node, retired=retired, now=now
     )
     return {"generated_at": now, **history}
 

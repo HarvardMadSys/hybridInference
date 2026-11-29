@@ -192,6 +192,7 @@ const LABELS: Readonly<Record<string, string>> = {
   OPENINFRA_INGEST_TOKEN: 'OpenInfra ingest token',
   OPENINFRA_ENGINE_ORDER: 'OpenInfra engine order',
   OPENINFRA_RETIRED_ENGINES: 'OpenInfra retired engines',
+  OPENINFRA_HISTORY_PASSWORD: 'OpenInfra fine-history password',
   OPENINFRA_RETENTION_DAYS: 'Keep OpenInfra samples (days)',
   OPENINFRA_DELETE_UNARCHIVED: 'Delete unarchived OpenInfra samples',
   API_KEY_AUTHORIZATION_CALLBACKS: 'Applications that may request API keys',

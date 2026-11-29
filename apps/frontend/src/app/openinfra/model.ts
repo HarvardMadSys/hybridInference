@@ -58,6 +58,37 @@ export function hoursFromSearch(search: string): number {
   return DEFAULT_HOURS;
 }
 
+/**
+ * The spacings a reader may choose for the charts' points, in seconds, instead
+ * of the range's own.
+ */
+export const GRAINS = [1, 5, 10, 20, 60, 300, 1200, 3600] as const;
+
+/** The points a line may have without the password: one-second points over 2 hours. */
+export const FREE_POINTS = 7200;
+/** The points a line may have at all: one-second points over a day. */
+export const MAX_POINTS = 86_400;
+
+/** The windows the gateway serves, in hours; a range is rounded up to one. */
+const WINDOWS = [0.25, 0.5, 1, 2, 3, 6, 12, 24, 48, 72, 168];
+
+/**
+ * Whether the last `hours` may be drawn a point per `grain` seconds: by
+ * anyone (`open`), with the password (`password`), or not at all (`refused`).
+ */
+export function grainAccess(hours: number, grain: number): 'open' | 'password' | 'refused' {
+  const window = WINDOWS.find((w) => w >= hours) ?? 168;
+  const points = (window * 3600) / grain;
+  if (points > MAX_POINTS) return 'refused';
+  return points > FREE_POINTS ? 'password' : 'open';
+}
+
+/** The `?grain=` the address asks for, in seconds; null for the range's own spacing. */
+export function grainFromSearch(search: string): number | null {
+  const n = Number(new URLSearchParams(search).get('grain') ?? '');
+  return (GRAINS as readonly number[]).includes(n) ? n : null;
+}
+
 /** The deployment the address names after `#`; '' for none or the old `#fleet`. */
 export function deployFromHash(hash: string): string {
   let h = hash.replace(/^#/, '');

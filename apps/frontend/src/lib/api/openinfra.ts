@@ -284,10 +284,50 @@ export function getOpenInfraDashboard(): Promise<OpenInfraResult<OpenInfraDashbo
   return getDocument('/public-openinfra', isDashboard);
 }
 
-/** Fetch the history of the last `hours` hours, with the same three outcomes. */
-export function getOpenInfraHistory(hours: number): Promise<OpenInfraResult<OpenInfraHistory>> {
+/**
+ * A history's outcomes: the snapshot's three, and two refusals of a fine one
+ * (more points a line than anyone may read). `password`: the password is
+ * missing or wrong. `locked`: the deployment has set none, so serves none.
+ */
+export type OpenInfraHistoryResult =
+  | OpenInfraResult<OpenInfraHistory>
+  | { status: 'password' }
+  | { status: 'locked' };
+
+/** The spacing of a history's points, when the reader chose one. */
+export interface HistoryGrain {
+  /** Seconds between points. */
+  grain: number;
+  /** The password for a fine history, when the reader gave one. */
+  password?: string;
+}
+
+/**
+ * Fetch the history of the last `hours` hours, one point per `grain` seconds
+ * or, without one, at the range's own spacing.
+ */
+export async function getOpenInfraHistory(
+  hours: number,
+  chosen?: HistoryGrain,
+): Promise<OpenInfraHistoryResult> {
   const query = new URLSearchParams({ hours: String(hours) });
-  return getDocument(`/public-openinfra/history?${query.toString()}`, isHistory);
+  if (!chosen) return getDocument(`/public-openinfra/history?${query.toString()}`, isHistory);
+  query.set('grain', String(chosen.grain));
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (chosen.password) headers['X-OpenInfra-Password'] = chosen.password;
+  try {
+    const resp = await fetch(`${API_BASE}/public-openinfra/history?${query.toString()}`, {
+      headers,
+    });
+    if (resp.status === 401) return { status: 'password' };
+    if (resp.status === 403) return { status: 'locked' };
+    if (resp.status === 404) return { status: 'unavailable' };
+    if (!resp.ok) return { status: 'error' };
+    const body: unknown = await resp.json();
+    return isHistory(body) ? { status: 'ok', data: body } : { status: 'error' };
+  } catch {
+    return { status: 'error' };
+  }
 }
 
 /** How many days of history an administrator may export. */

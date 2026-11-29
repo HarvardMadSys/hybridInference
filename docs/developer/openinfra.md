@@ -54,6 +54,7 @@ within seconds:
 | `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
+| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as one-second points over more than 2 hours. See [What the page reads](#what-the-page-reads) |
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
@@ -222,6 +223,22 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
   it; `grain_ms` gives the spacing, from 5 seconds over 15 minutes to an hour
   over 2 days or more. A `node` that has never reported answers `404`.
+
+  `grain` chooses the spacing instead, in seconds: 1, 5, 10, 20, 60, 300, 1200
+  or 3600 (`auto` or nothing keeps the window's own; anything else answers
+  `400`). The page offers it as **Granularity** and records it as `?grain=`.
+  A window and spacing of up to 7,200 points a series is anyone's to read:
+  one-second points over 2 hours, five-second ones over 6. More than that is a
+  fine history, served only with the password below, and more than 86,400
+  points a series (one-second points over a day) is never served (`400`).
+
+  A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
+  `X-OpenInfra-Password` header: `401` without it or with another, `403`
+  while the deployment has set none. The page asks for it once and keeps it
+  for the browser tab. It is one shared password that anyone given it can pass
+  on, there to keep the costly reads to people you told, not to protect data:
+  the same samples are public at coarser spacings. A fine history is computed
+  at most once every 30 seconds and sent as `Cache-Control: private`.
 
 Administrators can download the data with the **Export** button on the page, or
 with `GET /admin/openinfra/export?days=30` (1 to 30 days): one JSON file with

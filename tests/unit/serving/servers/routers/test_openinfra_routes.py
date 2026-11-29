@@ -170,7 +170,116 @@ async def test_history_passes_the_normalized_window_and_node(monkeypatch, tmp_pa
     resp = await _call(_db(), "GET", "/public-openinfra/history?hours=1.3&node=node-a")
     assert resp.status_code == 200
     assert resp.headers["cache-control"] == "public, max-age=30"
-    assert builds == [("history", {"hours": 2.0, "node": "node-a", "retired": ()})]
+    assert builds == [("history", {"hours": 2.0, "grain": None, "node": "node-a", "retired": ()})]
+
+
+PASSWORD = "test-history-password"
+
+
+@pytest.mark.asyncio
+async def test_history_at_a_chosen_grain(monkeypatch, tmp_path, builds):
+    _publish(monkeypatch, tmp_path)
+    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=2&grain=1")
+    assert resp.status_code == 200
+    # One-second points over two hours are anyone's, reused for their second.
+    assert resp.headers["cache-control"] == "public, max-age=1"
+    assert builds == [("history", {"hours": 2.0, "grain": 1_000, "node": "", "retired": ()})]
+
+
+@pytest.mark.asyncio
+async def test_a_grain_is_cached_apart_from_the_windows_own(monkeypatch, tmp_path, builds):
+    _publish(monkeypatch, tmp_path)
+    db = _db()
+    async with AsyncClient(transport=ASGITransport(app=_app(db)), base_url="http://test") as client:
+        for query in ("hours=24", "hours=24&grain=auto", "hours=24&grain=300", "hours=24&grain=60"):
+            assert (await client.get(f"/public-openinfra/history?{query}")).status_code == 200
+    assert [call["grain"] for _, call in builds] == [None, 300_000, 60_000]
+
+
+@pytest.mark.parametrize(
+    ("raw", "grain"),
+    [(None, None), ("", None), ("auto", None), ("1", 1_000), ("5.0", 5_000), ("3600", 3_600_000)],
+)
+def test_history_grain_ms(raw, grain):
+    assert openinfra.history_grain_ms(raw) == grain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["0", "2", "0.5", "1.0004", "-1", "abc", "nan", "inf", "7200"])
+async def test_a_grain_that_is_not_offered_is_refused(monkeypatch, tmp_path, builds, raw):
+    _publish(monkeypatch, tmp_path)
+    resp = await _call(_db(), "GET", f"/public-openinfra/history?grain={raw}")
+    assert resp.status_code == 400
+    assert builds == []
+
+
+@pytest.mark.parametrize(
+    ("hours", "grain", "needed"),
+    [
+        (2, None, False),
+        (168, None, False),
+        (2, 1_000, False),
+        (3, 1_000, True),
+        (24, 1_000, True),
+        (6, 5_000, False),
+        (12, 5_000, True),
+        (72, 60_000, False),
+        (168, 60_000, True),
+        (168, 300_000, False),
+    ],
+)
+def test_more_than_7200_points_a_series_need_the_password(hours, grain, needed):
+    assert openinfra.needs_password(hours, grain) is needed
+
+
+@pytest.mark.asyncio
+async def test_a_fine_history_needs_the_password(monkeypatch, tmp_path, builds):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
+    path = "/public-openinfra/history?hours=24&grain=1"
+    db = _db()
+    async with AsyncClient(transport=ASGITransport(app=_app(db)), base_url="http://test") as client:
+        missing = await client.get(path)
+        wrong = await client.get(path, headers={"X-OpenInfra-Password": "not-it"})
+        assert builds == []
+        right = await client.get(path, headers={"X-OpenInfra-Password": PASSWORD})
+        # What one reader was served is not handed to the next without the password.
+        after = await client.get(path)
+    assert missing.status_code == wrong.status_code == after.status_code == 401
+    assert missing.json()["detail"]["error"]["type"] == "openinfra_password_required"
+    assert right.status_code == 200
+    assert right.headers["cache-control"] == "private, max-age=30"
+    assert builds == [("history", {"hours": 24.0, "grain": 1_000, "node": "", "retired": ()})]
+
+
+@pytest.mark.asyncio
+async def test_no_fine_history_while_no_password_is_set(monkeypatch, tmp_path, builds):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch)
+    resp = await _call(
+        _db(),
+        "GET",
+        "/public-openinfra/history?hours=3&grain=1",
+        headers={"X-OpenInfra-Password": ""},
+    )
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["error"]["type"] == "openinfra_fine_history_off"
+    assert builds == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["hours=48&grain=1", "hours=168&grain=5"])
+async def test_more_than_a_day_of_seconds_is_never_served(monkeypatch, tmp_path, builds, query):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
+    resp = await _call(
+        _db(),
+        "GET",
+        f"/public-openinfra/history?{query}",
+        headers={"X-OpenInfra-Password": PASSWORD},
+    )
+    assert resp.status_code == 400
+    assert builds == []
 
 
 @pytest.mark.parametrize(

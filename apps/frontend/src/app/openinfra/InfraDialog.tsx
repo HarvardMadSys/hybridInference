@@ -3,9 +3,10 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 
 /**
- * A modal panel for the page's chart zoom and export: focus moves to its first
- * control when it opens and back to the trigger when it closes, Escape and the
- * backdrop close it, and Tab stays inside.
+ * A modal panel for the page's chart zoom, export and password: focus moves to
+ * its first control (or the one marked `data-autofocus`) when it opens and
+ * back to the trigger when it closes, Escape and the backdrop close it, and
+ * Tab stays inside.
  */
 export function InfraDialog({
   title,
@@ -32,7 +33,11 @@ export function InfraDialog({
 
   useEffect(() => {
     const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    containerRef.current?.querySelector<HTMLElement>('button, select, input')?.focus();
+    const container = containerRef.current;
+    (
+      container?.querySelector<HTMLElement>('[data-autofocus]') ??
+      container?.querySelector<HTMLElement>('button, select, input')
+    )?.focus();
     return () => restore?.focus();
   }, []);
 
