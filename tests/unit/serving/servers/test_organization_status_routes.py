@@ -286,6 +286,15 @@ def test_each_handler_that_answers_for_an_account_by_its_id_asks_if_it_is_availa
         key_authorization.exchange_key_authorization_code,
     ):
         assert "organizations.account_available(" in inspect.getsource(handler), handler.__name__
+    # The two exchanges hand out a credential: they read the organization
+    # without the cache, as a sign-in does.
+    for handler in (
+        identity.exchange_authorization_code,
+        key_authorization.exchange_key_authorization_code,
+    ):
+        assert "account_available(store, user, fresh=True)" in inspect.getsource(handler), (
+            handler.__name__
+        )
     # The mint and the renewal of a grant check the account through one function.
     for handler in (agent_grants.mint_grant, agent_grants.renew_grant):
         assert "_active_user(" in inspect.getsource(handler), handler.__name__

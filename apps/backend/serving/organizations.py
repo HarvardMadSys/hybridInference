@@ -266,17 +266,24 @@ async def suspended_organization_of(
     return dict(answer) if isinstance(answer, Mapping) and answer else None
 
 
-async def account_available(op_store: Any, user: Mapping[str, Any] | None) -> bool:
+async def account_available(
+    op_store: Any, user: Mapping[str, Any] | None, *, fresh: bool = False
+) -> bool:
     """Whether an account may act now: it is active, and no suspended organization refuses it.
 
     *user* is the row of the account, None for an unknown one. For the places
     that read an account by its id and answer for it: an internal lookup, a
-    grant route, the exchange of an identity code. Each of them answers for a
-    member of a suspended organization as it does for a suspended account.
+    grant route, the exchange of an identity code or of an API key
+    authorization code. Each of them answers for a member of a suspended
+    organization as it does for a suspended account. *fresh* reads the
+    organization without the cache, for the two exchanges: they hand out a
+    credential, an identity token or an API key, and must not hand one out on
+    an answer up to a minute old. A grant route keeps the cached answer, because
+    each model call with the grant checks the organization again.
     """
     if user is None or user.get("status") != "active":
         return False
-    return await suspended_organization_of(op_store, user["id"]) is None
+    return await suspended_organization_of(op_store, user["id"], fresh=fresh) is None
 
 
 def suspended_message(organization: Mapping[str, Any]) -> str:

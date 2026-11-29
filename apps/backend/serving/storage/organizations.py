@@ -64,8 +64,9 @@ def not_platform_administrator(account: str) -> str:
     :data:`_SSO_ONLY_ACCOUNT`, :func:`is_protected` and
     :func:`serving.organizations.is_platform_administrator`. *account* is the
     alias of the account's row. An ``ADMIN_EMAILS`` address is one once it has
-    the role, which it gets at the next start of the gateway or at its next
-    sign-in.
+    the role: an account whose role is ``free`` gets it at the next start of the
+    gateway or at its next sign-in. An account with a listed address and
+    another role does not get it, and a suspension applies to it.
 
     Two rules of an organization leave a platform administrator out, and so
     apply to the same members. One is single sign-on only
@@ -303,6 +304,9 @@ _THIS_MONTH = "to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-D
 #: counter is one row for a UTC day, so the day of the joining counts whole.
 _SINCE_JOINED_LOG = "l.timestamp >= s.joined_at"
 _SINCE_JOINED_DAY = "c.day >= to_char(s.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+#: :data:`_SINCE_JOINED_DAY` for a row of the usage rollup (``r``), whose day is a
+#: ``date``: the same UTC day of the joining, which counts whole.
+_SINCE_JOINED_DATE = "r.day >= (s.joined_at AT TIME ZONE 'UTC')::date"
 
 #: The logged requests of each member of any organization on each UTC day of a
 #: span (``$1``, ``$2``), from the rollup behind the Admin user list.
@@ -781,11 +785,11 @@ class PostgresOrganizationsMixin:
                 async with conn.transaction():
                     await conn.execute(user_usage_rollup.NO_JIT_SQL)
                     asked = await conn.fetch(
-                        "SELECT m.organization_id, SUM(r.request_count)::bigint AS requests "
+                        "SELECT s.organization_id, SUM(r.request_count)::bigint AS requests "
                         f"FROM ({_MEMBER_REQUEST_COUNTS}) r "
-                        "JOIN org_memberships m ON m.user_id = r.user_id "
-                        "WHERE r.day >= (m.joined_at AT TIME ZONE 'UTC')::date "
-                        "GROUP BY m.organization_id",
+                        "JOIN org_memberships s ON s.user_id = r.user_id "
+                        f"WHERE {_SINCE_JOINED_DATE} "
+                        "GROUP BY s.organization_id",
                         first_day,
                         last_day,
                     )

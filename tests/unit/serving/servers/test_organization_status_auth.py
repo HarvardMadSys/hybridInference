@@ -1,8 +1,8 @@
 """The refusal of a member of a suspended organization, where no database is needed.
 
 What the store answers for whom is shown against PostgreSQL
-(``tests/integration/storage/test_organization_status_store_postgres.py``), and
-each surface over HTTP (``tests/integration/test_organization_status_postgres.py``).
+(``tests/integration/serving/storage/test_organization_status_store_postgres.py``), and
+each surface over HTTP (``tests/integration/serving/servers/routers/test_organization_status_postgres.py``).
 Here: what a place that authenticates does with that answer -- the body of the
 refusal, what is logged, what is not counted, and that a grant and a stored
 key carry it to their callers.

@@ -323,12 +323,14 @@ async def exchange_key_authorization_code(
 
     # Read again now: a suspension since the approval takes effect before a
     # key exists, not after. So does a suspension of the account's
-    # organization, which would refuse every request the key made.
+    # organization, which would refuse every request the key made. Read
+    # without the cache, as a sign-in reads it: a process that did not make
+    # the suspension would otherwise hold the old answer for up to a minute.
     user = await store.get_user_by_id(claim["user_id"])
     if (
         user is None
         or account_refusal(user) is not None
-        or not await organizations.account_available(store, user)
+        or not await organizations.account_available(store, user, fresh=True)
     ):
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE)
 

@@ -93,10 +93,13 @@ A suspension applies to **each member that is not a platform administrator**.
   If they did, a platform administrator who is a member could lock the deployment: nobody could sign
   in to restore the organization. A delete can turn off the SSO connection that such an account signs
   in through. §5.2 says who that stops and how the caller is protected.
-- An address in `ADMIN_EMAILS` counts once its account has the role, which it gets at the next start of
-  the gateway or at its next sign-in. While its organization is suspended, the sign-in and the refresh
-  that would give the role are refused, so the next start gives it. Until then `ADMIN_TOKEN` can restore
-  the organization. Nobody is locked out.
+- An address in `ADMIN_EMAILS` counts once its account has the role. An account whose role is `free`
+  gets it at the next start of the gateway or at its next sign-in. While its organization is suspended,
+  the sign-in and the refresh that would give the role are refused, so the next start gives it. Until
+  then `ADMIN_TOKEN` can restore the organization. Nobody is locked out.
+- An account with a listed address and another role (`pro`, `internal`) does not get the `admin` role,
+  at a start or at a sign-in. A suspension applies to it and a delete suspends it, as for each member.
+  To leave it out, give it the `admin` role in **Admin → Users**.
 
 This is not the rule of `is_protected` and of `member_quota_join`, which also leave organization
 administrators out. So it gets an expression of its own, in `storage/organizations.py`:
@@ -249,13 +252,13 @@ without the cache.
 | A request with an API key, a grant model call, the batch worker, the account that a request on behalf of an account is charged to | The next request | The next request. These reads are not cached |
 | `/v1/models`, and the service key of a request on behalf of an account | The next request | 30 seconds at most |
 | A session, an internal lookup, a grant route | The next request | 60 seconds at most |
-| A new sign-in | The next attempt | The next attempt |
+| A new sign-in, and the exchange of an identity code or of a key authorization code | The next attempt | The next attempt |
 
 - The handling process drops its cached key lookups and its cached answers of
   `get_suspended_organization` (`invalidate_auth_caches`).
 - The same bounds apply to a restore, to a delete, and to a change of the `admin` role of a member.
 - Suspend, restore and delete go into the list of organization writes that must evict
-  (`tests/unit/storage/test_cache_per_account_invalidation.py`).
+  (`tests/unit/serving/storage/test_cache_per_account_invalidation.py`).
 
 ### 4.7 With the other states
 
@@ -266,7 +269,7 @@ without the cache.
 | A restore of a removed member while the organization is suspended | Allowed. The account is active, and the suspension still applies |
 | An attach of a connection while the organization is suspended | Allowed. The new members are refused as the others are, at each request. The attach also ends their sessions from before, as the organization record says |
 | An account loses the `admin` role while its organization is suspended | The suspension applies from the next read: 60 seconds at most |
-| An address is put in `ADMIN_EMAILS` while the organization of its account is suspended | The suspension stays until the account has the `admin` role: at the next start of the gateway (§4.2) |
+| An address is put in `ADMIN_EMAILS` while the organization of its account is suspended | The suspension stays until the account has the `admin` role: at the next start of the gateway if its role is `free` (§4.2) |
 | The organization turned a model off for a member, or revoked a key of a member (the organization record §7.5, §7.6) | A suspend and a restore change neither |
 | A sign-in at the same moment as a suspend | If the session is made, its first request is refused |
 | A change of the limit, the name or the administrators while suspended | Allowed |

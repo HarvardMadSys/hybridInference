@@ -314,9 +314,10 @@ async def exchange_authorization_code(
     # Re-read the account at exchange time. The code was issued up to a minute
     # ago, and a suspension in between -- of the account, or of its organization
     # -- must take effect immediately rather than after the identity token
-    # expires downstream.
+    # expires downstream. So the organization is read without the cache, as a
+    # sign-in reads it: nothing here checks the token again when it is used.
     user = await store.get_user_by_id(claim["user_id"])
-    if not await organizations.account_available(store, user):
+    if not await organizations.account_available(store, user, fresh=True):
         raise _error(
             status.HTTP_403_FORBIDDEN,
             "account_unavailable",

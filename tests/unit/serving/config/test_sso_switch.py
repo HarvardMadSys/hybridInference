@@ -2,7 +2,7 @@
 
 The whole path -- the fresh read, the version, the stored row, the audit row --
 is shown with the real settings store in
-``tests/integration/test_organization_delete_postgres.py``. Here: the document
+``tests/integration/serving/servers/routers/test_organization_delete_postgres.py``. Here: the document
 itself, and the refusals that need no database.
 """
 

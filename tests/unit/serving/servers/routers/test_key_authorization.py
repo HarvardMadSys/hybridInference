@@ -291,6 +291,7 @@ class FakeStore:
         self.keys: list[dict[str, Any]] = []
         self.active_keys: dict[str, int] = {}
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
+        self.fresh_reads: list[bool] = []
 
     async def create_api_key_authorization_code(
         self,
@@ -322,6 +323,7 @@ class FakeStore:
     async def get_suspended_organization(
         self, user_id: str, *, fresh: bool = False
     ) -> dict[str, Any] | None:
+        self.fresh_reads.append(fresh)
         return self.suspended_organizations.get(user_id)
 
     async def count_active_keys(self, user_id: str) -> int:
@@ -730,6 +732,8 @@ def test_a_member_of_an_organization_suspended_since_the_approval_gets_no_key(
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
     assert store.keys == []
+    # Read without the cache: another process's answer can be a minute old.
+    assert store.fresh_reads == [True]
 
 
 def test_an_account_suspended_while_its_key_waits_for_the_lock_gets_none(client, store) -> None:
