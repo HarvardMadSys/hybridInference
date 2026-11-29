@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from serving.config.settings import has_role
+from serving.reserved_models import is_model_reserved_from
 from serving.user_tags import TAG_ALLOWED_MODELS_KEY
 
 DISABLED_MODELS_PREFERENCE_KEY = "disabled_models"
@@ -321,6 +322,7 @@ class ModelAccessDenial(enum.Enum):
     """
 
     UNPUBLISHED = "unpublished"
+    RESERVED = "reserved"
     ROLE = "role"
     DISABLED = "disabled"
     OUTSIDE_KEY = "outside_key"
@@ -356,7 +358,9 @@ async def model_access_denial(
     """Return why ``user_ctx`` may not use the model behind ``route``, or None.
 
     The check every surface applies before it serves or lists a model: the
-    route is published, the caller's role meets the role the model requires
+    route is published, the model is not reserved for an application whose key
+    the caller does not present (:mod:`serving.reserved_models`), the caller's
+    role meets the role the model requires
     (after the runtime visibility override), the caller has not disabled the
     model, the caller's API key and project allow it, the caller's user tags
     allow it, and, with ``grant_scope``, an inference grant names it. Overrides,
@@ -383,6 +387,8 @@ async def model_access_denial(
     if not route.published:
         return ModelAccessDenial.UNPUBLISHED
     canonical = route_canonical_model_id(route, model_id)
+    if is_model_reserved_from(canonical, user_ctx):
+        return ModelAccessDenial.RESERVED
     required = baseline_required_role(route)
     if visibility_resolver is not None:
         required = await visibility_resolver.get_effective_required_role(canonical, required)

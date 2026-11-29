@@ -94,6 +94,21 @@ def test_public_model_names_follow_the_role_a_pro_account_has():
     }
 
 
+def test_a_model_reserved_for_an_application_is_not_public(monkeypatch):
+    """Its traffic is the application's, whatever role the model asks for."""
+    monkeypatch.setenv(
+        "API_KEY_AUTHORIZATION_RESERVED_MODELS",
+        "agent.example.org=open-model, agent.example.org=internal-model",
+    )
+
+    names = ps.public_model_names(CATALOG, {})
+
+    assert "open-model" not in names and "open-alias" not in names
+    assert names["pro-model"] == "pro-model"
+    # Neither tier has a public candidate left.
+    assert not any(name.startswith("auto") for name in names)
+
+
 def test_public_model_names_ignore_an_unusable_auto_section():
     names = ps.public_model_names({**CATALOG, "auto": {"profiles": "nope"}}, {})
     assert not any(name.startswith("auto") for name in names)
