@@ -12,7 +12,6 @@ const TABS = [
   { slug: 'requests', label: 'Recent Requests' },
   { slug: 'providers', label: 'Providers' },
   { slug: 'routing', label: 'Routing' },
-  { slug: 'mcp', label: 'MCP Servers' },
   { slug: 'batches', label: 'Batches' },
   { slug: 'log', label: 'Log' },
   { slug: 'announcements', label: 'Announcements' },
