@@ -46,6 +46,8 @@ QUOTA_LOOKUP = (
 KEY_WRITERS_LOCK = (
     "SELECT pg_advisory_xact_lock_shared(hashtextextended('hybridinference:api-keys', 0))"
 )
+#: What a key creation reads next: a suspended account gets no key (``_insert_key``).
+KEY_OWNER_STATUS = "SELECT status FROM users WHERE id = $1"
 #: A sign-up's Default project and its keys (``ensure_default_project``).
 DEFAULT_PROJECT = (
     "INSERT INTO projects (id, user_id, name, is_default) "
@@ -354,12 +356,13 @@ async def test_a_lookup_of_a_request_waits_for_the_revision_and_is_answered(
 async def test_a_key_creation_in_flight_finishes_and_the_revision_waits_for_it(
     scratch, monkeypatch
 ):
-    """Key creation reads ``api_keys``, then ``projects``, then writes ``api_keys``."""
+    """Key creation reads ``users`` and ``api_keys``, then ``projects``, then writes ``api_keys``."""
     await _serving(scratch, monkeypatch)
     async with mig.connected(scratch) as writer:
         transaction = writer.transaction()
         await transaction.start()
         await writer.execute(KEY_WRITERS_LOCK)
+        await writer.fetchval(KEY_OWNER_STATUS, "u-a")
         await writer.fetchval(
             "SELECT COUNT(*) FROM api_keys WHERE user_id = 'u-a' AND status = 'active'"
         )
@@ -424,6 +427,7 @@ async def test_a_service_account_in_flight_finishes_where_0030_could_deadlock(sc
             "SELECT pg_advisory_xact_lock(hashtextextended('hybridinference:api-keys:' || $1, 0))",
             "u-svc",
         )
+        await writer.fetchval(KEY_OWNER_STATUS, "u-svc")
         await writer.fetch("SELECT 1 FROM projects WHERE id = 'proj_d_u-svc'")
         await writer.execute(
             "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, project_id) "
