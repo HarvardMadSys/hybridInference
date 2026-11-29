@@ -32,7 +32,7 @@ from serving.batch import delivery
 from serving.servers import streaming_response
 from serving.servers.routers import files
 from serving.servers.streaming_response import SEND_PART_BYTES
-from tests.unit.serving.batch.test_batch_delivery_pages import PagedStore
+from tests.fixtures.batch_pages import PagedStore
 
 MIB = 1024 * 1024
 

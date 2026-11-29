@@ -13,6 +13,11 @@ from pathlib import Path
 
 import pytest
 
+# pytest rewrites ``assert`` only in test modules, conftest files and plugins, so a
+# failing assert in a shared helper said only ``AssertionError``. Registered before
+# any of them is imported, ``tests/fixtures`` reports the values as a test does.
+pytest.register_assert_rewrite("tests.fixtures")
+
 # --- Never inherit whoever's .env is on this machine -------------------------
 #
 # ``bootstrap.initialize()`` calls ``load_dotenv()``, which searches upward from

@@ -40,9 +40,8 @@ from serving.shared_spend import ledger as shared_ledger, mode as spend_mode
 from serving.shared_spend.ledger import SharedSpendLedger
 from serving.spend_ledger import ledger_for
 from serving.storage.postgres_operational import PostgresOperationalStore
-from tests.fixtures import postgres
+from tests.fixtures import postgres, shared_spend_postgres as _base
 from tests.fixtures.spend_reservation import KEY_ID, LIMITS, _app, _client, _store
-from tests.integration.serving.storage import test_shared_spend_postgres as _base
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 

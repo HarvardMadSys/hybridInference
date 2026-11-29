@@ -9,7 +9,6 @@ revokes it, and is shown by its name, never by its value.
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -19,13 +18,13 @@ from serving import organizations as organization_rules
 from serving.model_access import disabled_models_of
 from serving.servers import auth
 from serving.servers.auth import generate_api_key, hash_api_key, verify_api_key
-from serving.servers.deps import get_router
-from serving.servers.routers import organization
-from tests.integration.serving.servers.routers import test_organizations_postgres as shared
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
+from tests.fixtures import organizations_app as shared
+from tests.fixtures.organizations_app import (
+    HIDDEN,
     _carol,
     _organization_with_an_administrator,
 )
+from tests.fixtures.sso_app import existing_user
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -34,35 +33,7 @@ pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 organization_routes = shared.organization_routes
 clean_organizations = shared.clean_organizations
 members_sign_straight_in = shared.members_sign_straight_in
-
-MODELS = ("model-a", "model-b", "model-c")
-
-
-def _route(model_id: str) -> SimpleNamespace:
-    adapter = SimpleNamespace(config=SimpleNamespace(id=model_id))
-    return SimpleNamespace(adapters=[(adapter, 1.0)])
-
-
-HIDDEN = "model-for-administrators"
-
-
-@pytest.fixture
-def deployment_models(app, monkeypatch):
-    """A deployment with three models every account is listed, and one it lists to nobody here."""
-    router = SimpleNamespace(
-        routes={name: _route(name) for name in (*MODELS, HIDDEN)}, embedding_routes={}
-    )
-    app.dependency_overrides[get_router] = lambda: router
-
-    async def listed(**context):
-        off = context["user_ctx"]["disabled_models"]
-        return SimpleNamespace(
-            data=[SimpleNamespace(id=name) for name in MODELS if name not in off]
-        )
-
-    monkeypatch.setattr(organization, "_build_model_list_async", listed)
-    yield router
-    app.dependency_overrides.pop(get_router, None)
+deployment_models = shared.deployment_models
 
 
 async def _key(store, user_id: str, name: str) -> tuple[str, int]:
@@ -173,7 +144,7 @@ async def test_the_models_of_an_administrator_and_of_a_stranger_are_not_set(
 ):
     state = await _organization_with_an_administrator(app, idp, store)
     alice, headers, alice_id = state["alice"]
-    stranger_id = await shared.existing_user(store, "someone@elsewhere.org")
+    stranger_id = await existing_user(store, "someone@elsewhere.org")
     body = {"disabled_models": ["model-a"]}
 
     own = await alice.put(
@@ -297,7 +268,7 @@ async def test_a_model_is_refused_on_behalf_of_a_member_as_for_its_own_key(
     state = await _organization_with_an_administrator(app, idp, store)
     alice, headers, _ = state["alice"]
     _bob, _bob_headers, bob_id = state["bob"]
-    service_id = await shared.existing_user(store, "service@elsewhere.org")
+    service_id = await existing_user(store, "service@elsewhere.org")
     service_key, _ = await _key(store, service_id, "service")
     monkeypatch.setattr(
         auth, "_impersonation_service_key_hashes", lambda: frozenset({hash_api_key(service_key)})

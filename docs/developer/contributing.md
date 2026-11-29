@@ -169,6 +169,14 @@ needs PostgreSQL takes the same path under `tests/integration/`. Shared
 fixtures are in `tests/fixtures/`, and `tests/fixtures/server_app.py` holds the
 app and client fixtures the `serving/servers/` tests use in both tiers.
 
+A test module does not import another one: imported by its dotted path, it
+loads a second time beside the copy pytest collected. Helpers and fixtures that
+several modules share go in `tests/fixtures/`, and
+`tests/unit/repo/test_tests_mirror_backend.py` fails on such an import. To use a
+shared fixture, a module binds it under its name, as in
+`store = grant_auth.store`; imported by name instead, it makes ruff report each
+test parameter of that name as a redefinition (F811).
+
 `testpaths` is `["tests", "distributions"]`, so tests an overlay ships run in
 the default suite too.
 

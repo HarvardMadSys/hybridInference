@@ -6,6 +6,9 @@ import aiohttp
 import pytest
 
 from serving.http import AsyncHTTPClient
+from tests.fixtures.upstream_errors import (
+    _ErrorResp,
+)
 
 
 @pytest.mark.unit
@@ -374,34 +377,6 @@ _SGLANG_UNDECODABLE_IMAGE = (
     'image file <_io.BytesIO object at 0x7b51e81a94e0>","type":"InternalServerError",'
     '"param":null,"code":500}'
 )
-
-
-class _BodyStream:
-    """``ClientResponse.content`` for a body already in hand."""
-
-    def __init__(self, body: bytes):
-        self._body = body
-        self.read_bytes = 0
-
-    async def iter_chunked(self, n: int):
-        for start in range(0, len(self._body), n):
-            chunk = self._body[start : start + n]
-            self.read_bytes += len(chunk)
-            yield chunk
-
-
-class _ErrorResp:
-    """An upstream error response as ``_upstream_status_error`` reads it."""
-
-    def __init__(self, status: int, body: str, reason: str = "Internal Server Error"):
-        self.status = status
-        self.reason = reason
-        self.request_info = None
-        self.history = ()
-        self.headers = {"Content-Type": "application/json"}
-        self.charset = None
-        self.content_length = len(body.encode())
-        self.content = _BodyStream(body.encode())
 
 
 @pytest.mark.unit

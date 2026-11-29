@@ -19,8 +19,8 @@ from serving.config import settings as config
 from serving.exceptions import KeyOwnerSuspendedError
 from serving.storage import organizations as orgs
 from serving.storage.cache import CachedOperationalStore, InMemoryCache
-from tests.integration.serving.storage import test_organizations_store_postgres as shared
-from tests.integration.serving.storage.test_organizations_store_postgres import (
+from tests.fixtures import organizations_store as shared
+from tests.fixtures.organizations_store import (
     PLATFORM,
     _account,
     _audit,

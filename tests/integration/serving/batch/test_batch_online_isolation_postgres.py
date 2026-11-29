@@ -34,9 +34,7 @@ from serving.servers.routers import batches, completions, embeddings, responses
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
-from tests.integration.serving.servers.routers import (
-    test_batch_expansion_http_postgres as _expansion,
-)
+from tests.fixtures import batch_expansion as _expansion
 
 # The PostgreSQL pool, the owner and the Batch settings of the Messages tests.
 pool = _expansion.pool

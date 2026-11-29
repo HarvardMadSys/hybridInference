@@ -21,16 +21,9 @@ from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.servers.auth import generate_api_key, hash_api_key
 from serving.servers.routers.admin import organizations as organization_routes_module
 from serving.storage import organizations as org_store
+from tests.fixtures import organizations_app as shared
 from tests.fixtures.oidc_provider import ISSUER
-from tests.fixtures.sso_app import (
-    PASSWORD,
-    Sso,
-    existing_user,
-    location,
-    new_browser,
-)
-from tests.integration.serving.servers.routers import test_organizations_postgres as shared
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
+from tests.fixtures.organizations_app import (
     BOB,
     PLATFORM,
     _audit_actions,
@@ -39,6 +32,13 @@ from tests.integration.serving.servers.routers.test_organizations_postgres impor
     _member,
     _platform_admin,
     _set_role,
+)
+from tests.fixtures.sso_app import (
+    PASSWORD,
+    Sso,
+    existing_user,
+    location,
+    new_browser,
 )
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]

@@ -23,7 +23,7 @@ from aiohttp import web
 from serving.adapters import remote_media
 from serving.adapters.remote_media import RemoteMediaRefused, inline_remote_media
 from serving.utils import context as req_ctx
-from tests.unit.serving.adapters.test_remote_media import (
+from tests.fixtures.remote_media import (
     PNG,
     _image,
     _MediaServer,

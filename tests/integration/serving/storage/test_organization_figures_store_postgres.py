@@ -13,8 +13,8 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from serving.storage import user_usage_rollup
-from tests.integration.serving.storage import test_organizations_store_postgres as shared
-from tests.integration.serving.storage.test_organizations_store_postgres import (
+from tests.fixtures import organizations_store as shared
+from tests.fixtures.organizations_store import (
     _account,
     _organization,
 )

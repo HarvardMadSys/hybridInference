@@ -41,8 +41,7 @@ from serving.shared_spend.store import (
 )
 from serving.spend_ledger import SpendCheck
 from serving.storage.pools import DatabaseBusyError, request_connection
-from tests.fixtures import postgres
-from tests.integration.serving.storage import test_shared_spend_postgres as _base
+from tests.fixtures import postgres, shared_spend_postgres as _base
 
 db = _base.db
 Gate = _base.Gate

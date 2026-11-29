@@ -29,11 +29,11 @@ from serving.servers.routers import anthropic_messages
 from serving.servers.routers.admin import organizations as admin_organizations
 from serving.storage.base import OrganizationsUnavailableError
 from serving.storage.batch_store import PAUSE_ORGANIZATION_SUSPENDED
-from tests.unit.serving import test_grant_model_auth as grant_tests
+from tests.fixtures import grant_auth as grant_fixtures
 
-_signing_secret = grant_tests._signing_secret
-store = grant_tests.store
-token = grant_tests.token
+_signing_secret = grant_fixtures._signing_secret
+store = grant_fixtures.store
+token = grant_fixtures.token
 
 SUSPENDED = {"organization_id": "o1", "organization_name": "Example University"}
 MESSAGE = (

@@ -13,8 +13,7 @@ import pytest
 from routing.backends import FixedCloudBackend, LocalBackend
 from routing.dispatch import DispatchMismatchError, ExecuteEndpoint
 from routing.hybrid import HybridRouter
-from tests.fixtures import routewise as routewise_tests
-from tests.unit.routing import test_dispatch_contract as contract
+from tests.fixtures import dispatch_contract as contract, routewise as routewise_fixtures
 
 
 @pytest.mark.asyncio
@@ -105,14 +104,14 @@ async def test_fixed_does_not_record_leaf_rejection_as_provider_failure(streamin
 
 def test_routewise_rejects_composite_before_consuming_quota():
     """A reservation release does not refund quota already consumed by commit."""
-    router, quota_adapter, api_adapter = routewise_tests._make_router_with_quota_and_api(
+    router, quota_adapter, api_adapter = routewise_fixtures._make_router_with_quota_and_api(
         prompt_price="3.0", completion_price="15.0"
     )
-    routewise_tests._warm_envelope(router, lower=0.0000001, upper=0.001)
+    routewise_fixtures._warm_envelope(router, lower=0.0000001, upper=0.001)
     for _ in range(25):
         router.predictor.update("test-model", 500)
     quota_adapter.reports_leg_outcomes = True
-    pool = routewise_tests._quota_pool(router)
+    pool = routewise_fixtures._quota_pool(router)
     remaining_before = pool.remaining
 
     with pytest.raises(DispatchMismatchError):
