@@ -210,6 +210,17 @@ msgstr "`features.rag: false` 会关闭 RAG 端点。"
 
 #: ../developer/distribution-customization.md:60
 msgid ""
+"`features.organizations: false` turns organizations off: **Admin → "
+"Organizations**, the organization console and their API routes, which "
+"then answer 404. Admin refuses the change while an organization exists; "
+"see [Turn organizations off](organizations.md#turn-organizations-off)."
+msgstr ""
+"`features.organizations: false` 会关闭机构功能：**Admin → "
+"Organizations**、机构控制台以及它们的 API 路由，这些路由随后返回 404。只要还有机构存在，Admin "
+"就会拒绝这项修改；见[关闭机构功能](organizations.md#turn-organizations-off)。"
+
+#: ../developer/distribution-customization.md:60
+msgid ""
 "`features.openinfra: true` publishes, at `/openinfra`, the GPU fleet and "
 "engine metrics that OpenInfra reporters collect. Collecting is the "
 "separate `OPENINFRA_INGEST_TOKEN` setting; see [OpenInfra](openinfra.md)."
