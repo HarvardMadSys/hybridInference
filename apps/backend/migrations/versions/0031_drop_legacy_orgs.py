@@ -28,8 +28,10 @@ release takes these tables in several orders:
   ``projects``, then attaches the keys in ``api_keys``. A service account then
   takes the advisory lock of the key writers (``_lock_account_keys``) and
   creates its key;
-- a key creation takes that advisory lock, then reads ``api_keys`` and
-  ``projects`` and writes ``api_keys``;
+- a key creation takes that advisory lock, reads ``projects`` and writes
+  ``api_keys``; a key the account makes itself first counts its keys in
+  ``api_keys``, a key an administrator makes does not, so it takes
+  ``projects`` before ``api_keys``;
 - a hard delete takes the advisory lock, locks the account's row in ``users``,
   deletes from ``projects``, ``organizations`` (where the table exists) and
   ``api_keys``, and last from ``users``, which reaches ``org_members``;
