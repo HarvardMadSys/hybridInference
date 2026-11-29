@@ -348,6 +348,29 @@ async def test_a_history_point_is_the_mean_of_its_samples(pool):
     assert history["gpu"][0]["gpu_index"] == 0
 
 
+async def test_a_history_at_a_chosen_grain(pool):
+    for second in range(3):
+        await ingest(
+            pool,
+            body(gpus=[{"index": 0, "utilization_pct": second}], engines=[engine()]),
+            T0 + second * 1_000,
+        )
+    async with pool.acquire() as conn:
+        seconds = await store.load_history(conn, 2, grain=1_000, now=T0 + 3_000)
+        # No rollups yet: an hour's point is computed from the samples, an hour apart.
+        hours = await store.load_history(conn, 2, grain=store.GRAIN_1H, now=T0 + 3_000)
+    assert seconds["grain_ms"] == 1_000
+    assert [(r["ts"], r["utilization_pct"]) for r in seconds["gpu"]] == [
+        (T0, 0.0),
+        (T0 + 1_000, 1.0),
+        (T0 + 2_000, 2.0),
+    ]
+    assert hours["grain_ms"] == store.GRAIN_1H
+    assert [(r["ts"], r["utilization_pct"]) for r in hours["gpu"]] == [
+        (store.bucket_start(T0, store.GRAIN_1H), 1.0)
+    ]
+
+
 async def test_fifteen_minutes_are_drawn_five_seconds_apart(pool):
     for second in range(12):
         await ingest(

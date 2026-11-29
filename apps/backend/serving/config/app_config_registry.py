@@ -1740,6 +1740,14 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         type="list",
     ),
     ConfigEntry(
+        "OPENINFRA_HISTORY_PASSWORD",
+        "integrations",
+        "Password a reader of the /openinfra page gives to draw more than 7,200 points a "
+        "line, such as one-second points over more than two hours. Empty, the page serves "
+        "no history that fine.",
+        secret=True,
+    ),
+    ConfigEntry(
         "OPENINFRA_RETENTION_DAYS",
         "integrations",
         "Days the per-second OpenInfra samples and request events stay in the database "

@@ -826,23 +826,52 @@ def history_grain(hours: float) -> int:
     return GRAIN_1H
 
 
+#: The spacings a reader may ask a history at instead of its window's own,
+#: down to the samples' one second.
+HISTORY_GRAIN_CHOICES: tuple[int, ...] = (
+    SAMPLE_MS,
+    5_000,
+    10_000,
+    20_000,
+    GRAIN_1M,
+    5 * GRAIN_1M,
+    GRAIN_20M,
+    GRAIN_1H,
+)
+
+
+def history_points(hours: float, grain: int) -> float:
+    """The points one series has over *hours* at one per *grain* milliseconds."""
+    return hours * 3_600_000 / grain
+
+
 async def load_history(
-    conn: Any, hours: float, *, node: str = "", retired: Sequence[str] = (), now: int
+    conn: Any,
+    hours: float,
+    *,
+    grain: int | None = None,
+    node: str = "",
+    retired: Sequence[str] = (),
+    now: int,
 ) -> dict[str, Any]:
     """The time series of the last *hours*, with ``grain_ms``, the spacing of their points.
 
-    Each point is the mean of the samples in it. A window drawn 20 minutes
-    apart or more comes from the rollups, or while they hold nothing for it,
-    from the samples a minute apart.
+    Each point is the mean of the samples in it. The spacing is *grain* (one
+    of :data:`HISTORY_GRAIN_CHOICES`) when given, else the window's own
+    (:func:`history_grain`). Points 20 minutes or an hour apart come from the
+    rollups; while those hold nothing for the window, they are computed from
+    the samples: a minute apart for the window's own spacing, at *grain* when
+    one was asked for.
     """
     since = now - int(hours * 3_600_000)
-    grain = history_grain(hours)
-    if grain < GRAIN_20M:
+    asked = grain is not None
+    grain = history_grain(hours) if grain is None else grain
+    if grain not in (GRAIN_20M, GRAIN_1H):
         rows = await _history_from_samples(conn, bucket_start(since, grain), node, retired, grain)
     else:
         rows = await _history_from_rollups(conn, grain, since, node, retired)
         if not any(rows.values()):
-            grain = GRAIN_1M
+            grain = grain if asked else GRAIN_1M
             rows = await _history_from_samples(
                 conn, bucket_start(since, grain), node, retired, grain
             )
