@@ -13,7 +13,7 @@ the retained tables, so the same rows are never added twice.
 
 Expand only: earlier code does not read either table.
 
-Revision ID: 0032_public_stats_retained_country
+Revision ID: 0032_stats_retained_country
 Revises: 0031_organization_status
 Create Date: 2026-11-29
 """
@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0032_public_stats_retained_country"
+revision = "0032_stats_retained_country"
 down_revision = "0031_organization_status"
 branch_labels = None
 depends_on = None
