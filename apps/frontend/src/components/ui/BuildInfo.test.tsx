@@ -3,9 +3,9 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/config/env', () => ({
-  config: { buildSha: 'abcdef1234567890', buildTimestamp: '' },
-}));
+const config = vi.hoisted(() => ({ buildSha: 'abcdef1234567890', buildTimestamp: '' }));
+
+vi.mock('@/config/env', () => ({ config }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useBranding: () => ({ commitUrlBase: 'https://github.com/example/runtime/commit' }),
@@ -14,7 +14,10 @@ vi.mock('@/components/providers/SiteConfigProvider', () => ({
 import { BuildInfo } from './BuildInfo';
 
 describe('BuildInfo', () => {
-  afterEach(() => cleanup());
+  afterEach(() => {
+    cleanup();
+    config.buildTimestamp = '';
+  });
 
   it('links build identity through the runtime repository URL', () => {
     render(<BuildInfo />);
@@ -23,5 +26,28 @@ describe('BuildInfo', () => {
       'href',
       'https://github.com/example/runtime/commit/abcdef1234567890',
     );
+  });
+
+  it('shows the deployment time in US Eastern standard time', () => {
+    config.buildTimestamp = '2026-11-29T18:23:00Z';
+    render(<BuildInfo />);
+
+    expect(screen.getByText('deployed 2026-11-29 13:23 EST')).toHaveAttribute(
+      'dateTime',
+      '2026-11-29T18:23:00Z',
+    );
+  });
+
+  it('labels a summer deployment EDT', () => {
+    config.buildTimestamp = '2026-07-04T03:05:00Z';
+    render(<BuildInfo />);
+
+    expect(screen.getByText('deployed 2026-07-03 23:05 EDT')).toBeInTheDocument();
+  });
+
+  it('says local build when no deployment time is set', () => {
+    render(<BuildInfo />);
+
+    expect(screen.getByText(/local build/)).toBeInTheDocument();
   });
 });
