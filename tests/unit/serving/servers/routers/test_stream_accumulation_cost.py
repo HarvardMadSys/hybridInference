@@ -25,7 +25,7 @@ from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.servers.routers import anthropic_messages as amod
 from serving.servers.routers.completions_stream import ToolCallAccumulator
-from tests.unit.serving.servers.routers.test_completions_stream import _make_session
+from tests.fixtures.completions import _make_session
 
 pytestmark = pytest.mark.unit
 

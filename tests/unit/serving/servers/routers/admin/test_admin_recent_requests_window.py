@@ -13,12 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from serving.servers.routers.admin import metrics
-from tests.unit.serving.servers.routers.admin.test_admin_recent_requests_source import (
-    _app,
-    _client,
-    _Pool,
-    _row,
-)
+from tests.fixtures.admin_requests import _app, _client, _Pool, _row
 
 START = "2026-10-01T10:00:00Z"
 END = "2026-10-01T11:00:00Z"

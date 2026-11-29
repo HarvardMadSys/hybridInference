@@ -1,5 +1,11 @@
 """An API key's auth context for ``verify_api_key``: a row, a store that returns it.
 
+``_verify`` and ``_refusal`` reach the key's limits only with user auth on: set
+``USER_AUTH_ENABLED=1`` and an ``API_KEY_SECRET``, and clear ``RAG_API_KEY``, as the
+``_auth_on`` fixture of each module that uses them does. With user auth off,
+``verify_api_key`` lets the request through as anonymous and no limit runs; without
+``API_KEY_SECRET`` the key cannot be hashed.
+
 They lived in ``tests/unit/serving/servers/test_auth_key_limits.py``, which
 other test modules imported. Imported from a test module, the helpers loaded a
 second copy of it; from here there is one.

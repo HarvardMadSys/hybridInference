@@ -22,7 +22,7 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.latency import ProviderProfile
 from routing.routewise.router import RouteWiseRouter
 from serving.utils import tokens
-from tests.unit.routing.routewise.test_routewise_router import _FakeRouteTable, _make_adapter
+from tests.fixtures.routewise import _FakeRouteTable, _make_adapter
 
 ENDPOINTS = ("m:conc", "m:api-a", "m:api-b")
 

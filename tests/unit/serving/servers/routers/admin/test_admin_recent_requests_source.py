@@ -10,24 +10,22 @@ none of them describes a different slice of traffic than the table beside it.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
 
-from routing.routers import FixedRouter
-from serving.servers.deps import AppServices, get_admin_audit_actor, verify_admin_access
-from serving.servers.routers import admin
 from serving.servers.routers.admin import metrics, request_volume
 from serving.servers.routers.admin._common import (
     REQUEST_SOURCE_FILTERS,
     request_source_is_batch,
     resolve_request_source_filter,
 )
-from tests.fixtures.audit import ADMIN_ACTOR
+from tests.fixtures.admin_requests import (
+    _app,
+    _client,
+    _Pool,
+    _row,
+)
 
 INTERACTIVE = "l.batch_job_id IS NULL"
 BATCH = "l.batch_job_id IS NOT NULL"
@@ -37,84 +35,6 @@ SUMMARIES = (
     "/admin/recent-requests/performance/trend",
 )
 EXPORT = "/admin/export/requests?start_time=2026-10-01T00:00:00Z"
-
-
-def _row(batch_job_id: str | None = None) -> dict[str, Any]:
-    """One logged request with every column the list and the export read."""
-    return {
-        "request_id": "req-1",
-        "user_id": "user-1",
-        "user_name": "Ada",
-        "user_email": "ada@example.com",
-        "model_id": "glm-4.6",
-        "provider": "zai",
-        "timestamp": datetime(2026, 10, 1, tzinfo=UTC),
-        "status_code": 200,
-        "latency_ms": 1200,
-        "ttft_ms": None,
-        "stream": False,
-        "prompt_tokens": 10,
-        "completion_tokens": 20,
-        "reasoning_tokens": None,
-        "cache_read_tokens": None,
-        "cache_write_tokens": None,
-        "total_tokens": 30,
-        "cost_usd": None,
-        "error": None,
-        "user_ip": None,
-        "peer_ip": None,
-        "ip_source": None,
-        "x_forwarded_for": None,
-        "user_agent": "hybridinference-batch-worker",
-        "referer": None,
-        "agent": None,
-        "session_id": None,
-        "session_id_source": None,
-        "request_surface": None,
-        "request_type": None,
-        "credential_state": None,
-        "credential_owner_id": None,
-        "terminal_state": None,
-        "routewise": None,
-        "num_turns": None,
-        "num_user_turns": None,
-        "num_tool_calls": None,
-        "batch_job_id": batch_job_id,
-    }
-
-
-class _Pool:
-    """A pool whose connection records every statement and answers ``rows``.
-
-    ``fetch`` answers the page (or a summary's groups: none, for ``rows=()``)
-    and ``fetchrow`` the list's total.
-    """
-
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
-        self.rows = list(rows or [])
-        self.fetches: list[tuple[str, tuple[Any, ...]]] = []
-        self.counts: list[tuple[str, tuple[Any, ...]]] = []
-
-        conn = MagicMock()
-        conn.fetch = AsyncMock(side_effect=self._fetch)
-        conn.fetchrow = AsyncMock(side_effect=self._fetchrow)
-        conn.execute = AsyncMock(return_value="OK")
-        acquire = MagicMock()
-        acquire.__aenter__ = AsyncMock(return_value=conn)
-        acquire.__aexit__ = AsyncMock(return_value=None)
-        self.pool = MagicMock()
-        self.pool.acquire = MagicMock(return_value=acquire)
-
-    async def _fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
-        self.fetches.append((query, args))
-        return list(self.rows)
-
-    async def _fetchrow(self, query: str, *args: Any) -> dict[str, Any]:
-        self.counts.append((query, args))
-        return {"total": len(self.rows)}
-
-    def statements(self) -> list[tuple[str, tuple[Any, ...]]]:
-        return [*self.fetches, *self.counts]
 
 
 @pytest.fixture(autouse=True)
@@ -130,23 +50,6 @@ def _isolate_caches():
     yield
     for cache in caches:
         cache.clear()
-
-
-def _app(pool: _Pool, **services: Any) -> FastAPI:
-    app = FastAPI(title="Admin request source filter test")
-    db_logger = MagicMock(pool=pool.pool)
-    db_logger.log_admin_action = AsyncMock()
-    app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=db_logger, **services
-    )
-    app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.include_router(admin.router)
-    return app
-
-
-def _client(app: FastAPI) -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
 def test_the_source_vocabulary():

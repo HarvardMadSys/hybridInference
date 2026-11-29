@@ -14,7 +14,7 @@ import pytest
 
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
-from tests.unit.routing.routewise.test_routewise_router import _FakeRouteTable, _make_adapter
+from tests.fixtures.routewise import _FakeRouteTable, _make_adapter
 
 
 def _warnings(caplog) -> list[logging.LogRecord]:

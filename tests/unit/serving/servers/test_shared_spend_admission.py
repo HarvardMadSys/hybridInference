@@ -33,15 +33,7 @@ from serving.shared_spend import ledger as shared_ledger, mode as spend_mode
 from serving.spend_ledger import ledger_for
 from serving.utils import context as req_ctx
 from tests.fixtures.shared_spend import FakeSharedBackend
-from tests.unit.serving.servers.test_spend_reservation import (
-    KEY_ID,
-    LIMITS,
-    USER,
-    _app,
-    _client,
-    _store,
-    _until,
-)
+from tests.fixtures.spend_reservation import KEY_ID, LIMITS, USER, _app, _client, _store, _until
 
 
 @pytest.fixture(autouse=True)
