@@ -11,7 +11,7 @@ result back into a Responses object. This module owns that translation.
 It is pure (no I/O, no logging). Three concerns:
 
 1. **Request → chat** — :func:`responses_input_to_messages` turns the
-   Responses ``input`` (+ ``instructions``) into OpenAI chat messages and
+   Responses ``input`` into OpenAI chat messages and
    :func:`responses_request_to_chat_params` extracts the sampling / tool /
    structured-output params.
 2. **Chat → response (non-streaming)** — :func:`chat_response_to_responses`
@@ -132,10 +132,8 @@ def _function_call_output_to_content(output: Any) -> Any:
     return json.dumps(output)
 
 
-def responses_input_to_messages(
-    input_value: Any, *, instructions: str | None = None
-) -> list[dict[str, Any]]:
-    """Translate the Responses ``input`` (+ ``instructions``) to chat messages.
+def responses_input_to_messages(input_value: Any) -> list[dict[str, Any]]:
+    """Translate the Responses ``input`` to chat messages.
 
     ``input`` may be a plain string (single user turn) or a list of input
     items. Supported item types:
@@ -147,16 +145,12 @@ def responses_input_to_messages(
     - ``function_call_output`` → a ``role: "tool"`` message keyed by
       ``call_id``.
 
-    ``instructions``, when provided, is prepended as a ``system`` message.
     Reasoning items and other unknown item types are skipped.
 
-    Prior-turn context (``previous_response_id``) is **not** handled here; the
-    router composes stored conversation messages around this result.
+    Neither ``instructions`` nor prior-turn context (``previous_response_id``)
+    is handled here; the caller prepends both to this result.
     """
     messages: list[dict[str, Any]] = []
-    if instructions:
-        messages.append({"role": "system", "content": instructions})
-
     if input_value is None:
         return messages
 

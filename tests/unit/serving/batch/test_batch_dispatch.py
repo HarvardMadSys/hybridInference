@@ -267,8 +267,8 @@ async def test_an_attempt_past_its_deadline_times_out():
 
 @pytest.mark.parametrize(
     "error",
-    [_StatusError(504), TimeoutError(), TimeoutError()],
-    ids=["upstream-504", "timeout-error", "asyncio-timeout"],
+    [_StatusError(504), TimeoutError()],
+    ids=["upstream-504", "timeout-error"],
 )
 async def test_an_upstream_timeout_is_marked_timed_out(error):
     # A 504 from the upstream, or the upstream call's own timeout (answered

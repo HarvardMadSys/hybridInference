@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tomllib
 
 import asyncpg
 import pytest
@@ -179,7 +180,6 @@ def test_assert_test_db_name_rejects_a_non_test_database():
     [
         ConnectionRefusedError("refused"),
         TimeoutError(),
-        TimeoutError(),
         asyncpg.InvalidPasswordError("bad password"),
         asyncpg.InvalidCatalogNameError("no such database"),
         asyncpg.CannotConnectNowError("starting up"),
@@ -219,7 +219,6 @@ def test_cli_refuses_a_bad_environment(monkeypatch, capsys):
 
 
 def test_cli_pythonpath_is_pytests():
-    tomllib = pytest.importorskip("tomllib")
     pyproject = tomllib.loads((postgres._REPO_ROOT / "pyproject.toml").read_text())
 
     assert tuple(pyproject["tool"]["pytest"]["ini_options"]["pythonpath"]) == postgres.PYTHONPATH

@@ -2,8 +2,9 @@
 
 The cache surface uses CacheBackend (self._cache) with delete_pattern()
 for invalidation — there is no _key_cache dict. After apply_role_quota,
-all auth:* and auth_light:* cache entries are cleared, mirroring
-the pattern used by update_key / revoke_key / regenerate_key.
+all auth:* and auth_light:* cache entries are cleared: a role's quota
+changes every account at once, where update_key / revoke_key /
+rotate_key evict only the cached entries of the account they name.
 """
 
 from __future__ import annotations

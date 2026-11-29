@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from ops.ci.merge_pytest_durations import MergeError, merge_duration_files
+from ops.ci.merge_pytest_durations import MergeError, main, merge_duration_files
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MERGER = REPO_ROOT / "ops/ci/merge_pytest_durations.py"
 
 
-def _write_manifest(path: Path, durations: dict[str, object], version: int = 1) -> None:
+def _write_manifest(path: Path, durations: dict[str, object], version: object = 1) -> None:
     path.write_text(
         json.dumps({"version": version, "durations": durations}),
         encoding="utf-8",
@@ -68,9 +68,10 @@ def test_rejects_invalid_duration_entries(
         merge_duration_files((shard,))
 
 
-def test_rejects_unknown_schema_version(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [2, True])
+def test_rejects_unknown_schema_version(tmp_path: Path, version: object) -> None:
     shard = tmp_path / "shard.json"
-    _write_manifest(shard, {"tests/test_a.py": 1.0}, version=2)
+    _write_manifest(shard, {"tests/test_a.py": 1.0}, version=version)
 
     with pytest.raises(MergeError, match="version 1"):
         merge_duration_files((shard,))
@@ -105,3 +106,17 @@ def test_cli_writes_merged_candidate(tmp_path: Path) -> None:
             "tests/test_b.py": 2.5,
         },
     }
+    assert not list(output.parent.glob(f".{output.name}.*.tmp"))
+
+
+def test_cli_failure_does_not_replace_existing_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    invalid = tmp_path / "invalid.json"
+    output = tmp_path / "candidate.json"
+    invalid.write_text("{not json", encoding="utf-8")
+    output.write_text("keep me\n", encoding="utf-8")
+
+    assert main([str(invalid), "--output", str(output)]) == 2
+    assert "error: cannot read duration manifest" in capsys.readouterr().err
+    assert output.read_text(encoding="utf-8") == "keep me\n"

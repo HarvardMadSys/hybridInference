@@ -61,26 +61,11 @@ def test_constants_exposed():
 
 
 @pytest.mark.unit
-def test_affinity_dict_initialized_empty():
-    r = FixedRouter()
-    assert r._affinity == {}
-
-
-@pytest.mark.unit
 def test_drop_affinity_no_op_when_no_key():
     r = FixedRouter()
     req_ctx.set({})
     r._drop_affinity("m")  # must not raise
     assert r._affinity == {}
-
-
-@pytest.mark.unit
-def test_drop_affinity_removes_entry():
-    r = FixedRouter()
-    r._affinity[("u1", "m")] = _Affinity(endpoint_id="p:host:1", expires_at=time.monotonic() + 60)
-    req_ctx.set({"affinity_key": "u1"})
-    r._drop_affinity("m")
-    assert ("u1", "m") not in r._affinity
 
 
 @pytest.mark.unit

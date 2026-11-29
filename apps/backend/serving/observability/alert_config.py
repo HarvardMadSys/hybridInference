@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import BaseModel, Field
 
 from serving.config.app_config import config_value
 from serving.config.app_config_registry import static_entry
@@ -308,11 +308,7 @@ class Rules(BaseModel):
     # itself, not on the failures leading to it. See AuthIpBlockedConfig.
     auth_ip_blocked: AuthIpBlockedConfig = Field(default_factory=AuthIpBlockedConfig)
     prefix_cache_pending_leak: PendingPrefixCacheLeakConfig = Field(
-        default_factory=PendingPrefixCacheLeakConfig,
-        validation_alias=AliasChoices(
-            "prefix_cache_pending_leak",
-            "pending_decisions_leak",
-        ),
+        default_factory=PendingPrefixCacheLeakConfig
     )
     tracked_task_failure_rate: TrackedTaskFailureRateConfig = Field(
         default_factory=TrackedTaskFailureRateConfig

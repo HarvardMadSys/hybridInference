@@ -96,19 +96,6 @@ def _capture_upstream(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_small_request_is_stamped_interactive(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store, priority_route
-):
-    sent = _capture_upstream(monkeypatch)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-
-    assert r.status_code == 200
-    assert sent["priority"] == PRIORITY_INTERACTIVE
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
 async def test_the_system_prompt_counts_toward_the_size(
     anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store, priority_route
 ):

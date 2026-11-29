@@ -57,12 +57,9 @@ def _make_rt(quota_value: float = 250.0) -> AsyncMock:
     return rt
 
 
-def _make_op_store(*, has_active_key: bool = False) -> AsyncMock:
+def _make_op_store() -> AsyncMock:
     """Return a minimal mock OperationalStore."""
     store = AsyncMock()
-    store.get_key_by_account_or_user.return_value = (
-        {"key_prefix": "abc123456789"} if has_active_key else None
-    )
     store.get_default_project.return_value = {"id": "proj_default", "name": "Default"}
     store.create_key = AsyncMock()
     store.revoke_key = AsyncMock()
@@ -101,7 +98,7 @@ def _make_db_logger() -> AsyncMock:
 async def test_create_api_key_uses_role_specific_quota():
     """create_api_key must seed the key with the role-specific quota."""
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=False)
+    op_store = _make_op_store()
     current_user = _make_current_user(role="pro")
     request = _make_request()
     db_logger = _make_db_logger()
@@ -124,7 +121,7 @@ async def test_create_api_key_uses_role_specific_quota():
 async def test_create_api_key_free_role_uses_role_specific_quota():
     """create_api_key respects the 'free' role key."""
     rt = _make_rt(75.0)
-    op_store = _make_op_store(has_active_key=False)
+    op_store = _make_op_store()
     current_user = _make_current_user(role="free")
     request = _make_request()
     db_logger = _make_db_logger()
@@ -146,7 +143,7 @@ async def test_create_api_key_free_role_uses_role_specific_quota():
 async def test_create_api_key_inherits_the_account_quota_under_the_cap():
     """An account with a key gets another: the store inherits its quota and enforces the cap."""
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=True)
+    op_store = _make_op_store()
     current_user = _make_current_user(role="pro")
 
     with _patch_auth(), patch.object(user_routes, "get_runtime_settings_instance", return_value=rt):
@@ -165,7 +162,7 @@ async def test_create_api_key_inherits_the_account_quota_under_the_cap():
 @pytest.mark.asyncio
 async def test_create_api_key_at_the_cap_returns_409():
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=True)
+    op_store = _make_op_store()
     op_store.create_key = AsyncMock(side_effect=APIKeyLimitReachedError(3))
 
     with (
@@ -191,7 +188,7 @@ async def test_create_api_key_propagates_duplicate_on_insert_race():
     Covers the concurrent-create race and any pre-check miss.
     """
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=False)
+    op_store = _make_op_store()
     op_store.create_key = AsyncMock(side_effect=DuplicateAPIKeyError("dup"))
     current_user = _make_current_user(role="pro")
     request = _make_request()
@@ -219,7 +216,7 @@ async def test_create_api_key_propagates_duplicate_on_insert_race():
 async def test_regenerate_api_key_rotates_without_reseeding_the_role_quota():
     """A rotation keeps the account's quota: no role default is read or written."""
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=True)
+    op_store = _make_op_store()
     op_store.rotate_key.return_value = {
         "id": 2,
         "created_at": None,
@@ -247,7 +244,7 @@ async def test_regenerate_api_key_rotates_without_reseeding_the_role_quota():
 async def test_regenerate_api_key_with_several_keys_returns_409():
     from serving.exceptions import AmbiguousAPIKeyError
 
-    op_store = _make_op_store(has_active_key=True)
+    op_store = _make_op_store()
     op_store.rotate_key.side_effect = AmbiguousAPIKeyError()
 
     with _patch_auth(), pytest.raises(HTTPException) as exc_info:
@@ -268,7 +265,7 @@ async def test_create_api_key_binds_the_named_project():
     from serving.schemas_auth import APIKeyCreateRequest
 
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=False)
+    op_store = _make_op_store()
     op_store.get_project.return_value = {"id": "proj_eval", "name": "Eval"}
 
     with _patch_auth(), patch.object(user_routes, "get_runtime_settings_instance", return_value=rt):
@@ -293,7 +290,7 @@ async def test_create_api_key_rejects_another_accounts_project():
     from serving.schemas_auth import APIKeyCreateRequest
 
     rt = _make_rt(250.0)
-    op_store = _make_op_store(has_active_key=False)
+    op_store = _make_op_store()
     op_store.get_project.return_value = None
 
     with (

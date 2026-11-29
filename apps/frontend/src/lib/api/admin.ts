@@ -879,11 +879,9 @@ interface AdminTtftScatterResponse {
  * provider's together run to megabytes).
  */
 export async function getTtftScatter({
-  refresh = false,
   provider,
-}: { refresh?: boolean; provider?: string } = {}): Promise<AdminTtftScatterResponse> {
+}: { provider?: string } = {}): Promise<AdminTtftScatterResponse> {
   const params = new URLSearchParams();
-  if (refresh) params.set('refresh', 'true');
   if (provider !== undefined) params.set('provider', provider);
   const query = params.toString();
   const resp = await fetchWithAuth(
@@ -2795,7 +2793,6 @@ export interface RouteWeight {
 }
 
 interface ListRouteWeightsResponse {
-  model_id?: string;
   routes: RouteWeight[];
 }
 
@@ -2857,11 +2854,8 @@ export interface RunRoutewiseProbeResponse {
   results: RoutewiseProbeRunResult[];
 }
 
-export async function listRouteWeights(modelId?: string): Promise<RouteWeight[]> {
-  const path = modelId
-    ? `/admin/routing/weights/${encodeURIComponent(modelId)}`
-    : '/admin/routing/weights';
-  const resp = await fetchWithAuth(API_BASE, path);
+export async function listRouteWeights(): Promise<RouteWeight[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/routing/weights');
   const data = await jsonOrThrow<ListRouteWeightsResponse>(resp);
   return data.routes;
 }
@@ -3319,11 +3313,8 @@ interface VerifyProviderRouteResponse {
   ok: boolean;
 }
 
-export async function listProviderRoutes(modelId?: string): Promise<ListProviderRoutesResponse> {
-  const path = modelId
-    ? `/admin/routing/provider-routes/${encodeURIComponent(modelId)}`
-    : '/admin/routing/provider-routes';
-  const resp = await fetchWithAuth(API_BASE, path);
+export async function listProviderRoutes(): Promise<ListProviderRoutesResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/routing/provider-routes');
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 

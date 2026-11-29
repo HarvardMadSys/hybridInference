@@ -94,13 +94,6 @@ def test_trusted_cloudflare_unaligned_network_fails():
         Settings(trusted_cloudflare_networks="172.19.0.2/24")
 
 
-def test_trusted_proxies_from_env_var(monkeypatch):
-    """TRUSTED_PROXIES env var works with comma-separated values."""
-    monkeypatch.setenv("TRUSTED_PROXIES", "172.16.0.0/12, 10.0.0.0/8")
-    s = Settings()
-    assert len(s.trusted_proxies_parsed) == 2
-
-
 def test_trusted_proxies_empty_env_var(monkeypatch):
     """Empty TRUSTED_PROXIES env var produces no trusted networks."""
     monkeypatch.setenv("TRUSTED_PROXIES", "")
@@ -113,13 +106,6 @@ def test_trusted_proxies_env_var_with_whitespace(monkeypatch):
     monkeypatch.setenv("TRUSTED_PROXIES", " 172.16.0.0/12 , 10.0.0.0/8 ")
     s = Settings()
     assert len(s.trusted_proxies_parsed) == 2
-
-
-def test_trusted_cloudflare_from_env_var(monkeypatch):
-    """TRUSTED_CLOUDFLARE_NETWORKS env var works."""
-    monkeypatch.setenv("TRUSTED_CLOUDFLARE_NETWORKS", "172.16.0.0/12")
-    s = Settings()
-    assert len(s.trusted_cloudflare_parsed) == 1
 
 
 def test_both_settings_from_env(monkeypatch):

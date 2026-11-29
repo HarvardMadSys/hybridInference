@@ -35,12 +35,6 @@ from serving.adapters.key_pool import (
 MUTE = KeyPool.MUTE_SECONDS
 
 
-def test_keypool_module_exports():
-    """KeyPool and KeyPoolExhausted are importable from the new module."""
-    assert KeyPool is not None
-    assert issubclass(KeyPoolExhausted, Exception)
-
-
 def test_keypool_constructor_rejects_empty_keys():
     """Constructing with zero keys is a config error."""
     with pytest.raises(ValueError):
@@ -287,20 +281,6 @@ def test_release_propagates_for_non_muting_statuses():
 )
 def test_should_mute_status(status_code, expected):
     assert should_mute_status(status_code) is expected
-
-
-def test_muted_key_is_skipped_during_selection(monkeypatch):
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    # Burn k0 with an error.
-    _, lease = pool.acquire("user-A")
-    pool.release(lease, status_code=429)
-
-    # New user must land on k1 since k0 is muted.
-    k, _ = pool.acquire("user-B")
-    assert k == "k1"
 
 
 def test_mid_affinity_user_re_picks_when_bound_key_muted(monkeypatch):

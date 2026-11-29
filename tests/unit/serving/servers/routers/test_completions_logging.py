@@ -31,7 +31,6 @@ def routing_info():
         endpoint_id="openai-prod",
         base_url="https://api.openai.com/v1",
         pricing=None,
-        routewise=None,
         upstream_cost_usd=0.012,
     )
 

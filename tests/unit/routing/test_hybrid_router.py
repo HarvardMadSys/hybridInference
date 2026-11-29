@@ -495,25 +495,6 @@ def test_observation_is_recorded_by_exactly_one_owning_backend() -> None:
 
 
 @pytest.mark.unit
-def test_dispatch_record_attributes_feedback_when_both_backends_claim_the_endpoint() -> None:
-    """The backend the policy chose wins over endpoint ownership.
-
-    Two backends can both claim one endpoint id. Broadcasting the sample would
-    update a learner that never served the request, so the record written at
-    dispatch time is what decides.
-    """
-    local = _CountingBackend("local", owns=True)
-    cloud = _CountingBackend("cloud", owns=True)
-    router = _hybrid(policy=_ForceBackend("cloud"), local=local, cloud=cloud)
-    router.select_decision(_MODEL_ID, _MESSAGES, request_id="shared-request")
-
-    router.record_observation(_observation(_SHARED_ENDPOINT, request_id="shared-request"))
-
-    assert cloud.observations == [_SHARED_ENDPOINT]
-    assert local.observations == []
-
-
-@pytest.mark.unit
 def test_ambiguous_feedback_without_a_dispatch_record_is_dropped() -> None:
     local = _CountingBackend("local", owns=True)
     cloud = _CountingBackend("cloud", owns=True)

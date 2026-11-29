@@ -125,17 +125,9 @@ class BucketMeanOutputPredictor:
         self,
         model_id: str,
         prompt_tokens: int | float,
-        output_tokens: int | float | None = None,
+        output_tokens: int | float,
     ) -> None:
-        """Record one observed completion length.
-
-        ``output_tokens`` is optional for legacy two-argument call sites.  When
-        omitted, the observation updates the model/global fallback means and
-        lands in bucket 0.
-        """
-        if output_tokens is None:
-            output_tokens = prompt_tokens
-            prompt_tokens = 0
+        """Record one observed completion length."""
         try:
             value = float(output_tokens)
         except (TypeError, ValueError):

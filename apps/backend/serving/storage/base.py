@@ -1161,23 +1161,6 @@ class OperationalStore(ABC):
         """Soft-revoke (status='revoked') or hard-delete the key."""
 
     @abstractmethod
-    async def regenerate_key(
-        self,
-        user_id: str,
-        *,
-        new_key_hash: str,
-        new_key_prefix: str,
-    ) -> str:
-        """Atomically replace the newest active key's hash/prefix. Returns old key_prefix."""
-
-    @abstractmethod
-    async def get_key_by_account_or_user(self, account_id: str) -> Row | None:
-        """Fetch the newest active key by account_id OR user_id.
-
-        Matching by user_id too also finds legacy keys whose account_id is NULL.
-        """
-
-    @abstractmethod
     async def get_active_key_by_account(self, account_id: str) -> Row | None:
         """Fetch the newest active key of a self-registered user by account_id."""
 

@@ -257,7 +257,5 @@ async def auth_db_logger(auth_backend):
 
     This fixture is for tests that still need raw PostgreSQL access.
     """
-    _, _, db_logger, backend = auth_backend
-    if backend != "postgres":
-        pytest.skip("This test requires PostgreSQL (auth_db_logger)")
+    _, _, db_logger, _ = auth_backend
     yield db_logger

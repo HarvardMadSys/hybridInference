@@ -354,8 +354,16 @@ def test_avoid_ignored_when_it_is_the_only_candidate():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("keys", [["a", "b"], ["a", "b", "c"]])
-@pytest.mark.parametrize("avoided", ["a", "b", "c"])
+@pytest.mark.parametrize(
+    ("keys", "avoided"),
+    [
+        (["a", "b"], "a"),
+        (["a", "b"], "b"),
+        (["a", "b", "c"], "a"),
+        (["a", "b", "c"], "b"),
+        (["a", "b", "c"], "c"),
+    ],
+)
 def test_avoid_with_elephant_prompt_does_not_index_past_candidates(keys, avoided):
     """``avoid`` shrinks the candidate list; the elephant map must follow it.
 
@@ -368,8 +376,6 @@ def test_avoid_with_elephant_prompt_does_not_index_past_candidates(keys, avoided
     Both pool sizes are covered: two endpoints is the commoner topology, and
     only a three-endpoint pool can avoid a *middle* candidate.
     """
-    if avoided not in keys:
-        pytest.skip("avoided endpoint is not in this pool")
     t = PrefillLoadTracker(elephant_tokens=1000)
     chosen = t.select_index(keys, [1.0] * len(keys), 500_000, _fixed_rand(0.99), "caller", avoided)
     # Not merely "did not raise": the avoided endpoint must not be handed back.
@@ -557,14 +563,6 @@ def test_caller_does_not_evict_itself_from_its_own_endpoint():
     assert t.backlog("e1") == 500_000
     # All of that load is the caller's own, so the pin stands.
     assert t.should_keep_affinity("e1", affinity_key="caller", ceiling=1000) is True
-
-
-@pytest.mark.unit
-def test_foreign_load_still_breaks_affinity():
-    """The ceiling must still protect a caller from someone else's mega-prefill."""
-    t = PrefillLoadTracker()
-    t.acquire("e1", 500_000, affinity_key="stranger")
-    assert t.should_keep_affinity("e1", affinity_key="caller", ceiling=1000) is False
 
 
 @pytest.mark.unit

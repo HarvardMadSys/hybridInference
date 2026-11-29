@@ -100,19 +100,3 @@ class TestBucketMeanOutputPredictor:
 
         assert pred.tokens == 128.0
         assert pred.source == "default"
-
-    def test_legacy_two_argument_update_lands_in_bucket_zero(self):
-        predictor = BucketMeanOutputPredictor(
-            default_output=500.0,
-            min_bucket_samples=1,
-            min_model_samples=1,
-            min_global_samples=1,
-        )
-
-        predictor.update("model-a", 200)
-
-        pred = predictor.predict("model-a", prompt_tokens=1)
-
-        assert pred.tokens == 200.0
-        assert pred.source == "bucket"
-        assert pred.bucket == 0

@@ -510,11 +510,10 @@ describe('admin user client', () => {
 });
 
 describe('route weight client', () => {
-  it('listRouteWeights hits model route weight endpoint', async () => {
+  it('listRouteWeights hits the route weight endpoint', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          model_id: 'gpt-4o-mini',
           routes: [
             {
               model_id: 'gpt-4o-mini',
@@ -532,7 +531,7 @@ describe('route weight client', () => {
       ),
     );
 
-    const out = await listRouteWeights('gpt-4o-mini');
+    const out = await listRouteWeights();
 
     expect(out[0]).toMatchObject({
       endpoint_id: 'gpt-4o-mini:local',
@@ -540,7 +539,7 @@ describe('route weight client', () => {
       effective_weight: 1,
     });
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain('/admin/routing/weights/gpt-4o-mini');
+    expect(String(url)).toMatch(/\/admin\/routing\/weights$/);
     expect(init.headers).toBeInstanceOf(Headers);
     expect((init.headers as Headers).get('Authorization')).toMatch(/^Bearer /);
   });
@@ -691,12 +690,10 @@ describe('offload route client', () => {
 });
 
 describe('provider route client', () => {
-  it('listProviderRoutes hits model provider routes endpoint', async () => {
+  it('listProviderRoutes hits the provider routes endpoint', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          model_id: 'minimax-fast',
-          strategy: 'routewise',
           provider_options: [
             {
               provider: 'openrouter',
@@ -744,14 +741,14 @@ describe('provider route client', () => {
       ),
     );
 
-    const out = await listProviderRoutes('minimax-fast');
+    const out = await listProviderRoutes();
 
     expect(out.routes[0].route_id).toBe('minimax-fast:featherless-api');
     expect(out.routes[0].quota_remaining).toBeNull();
     expect(out.provider_options[0].provider).toBe('openrouter');
     expect(out.openrouter_provider_options?.[0].provider).toBe('parasail');
     const [url] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain('/admin/routing/provider-routes/minimax-fast');
+    expect(String(url)).toMatch(/\/admin\/routing\/provider-routes$/);
   });
 
   it('listOpenRouterProviderOptions hits model endpoint discovery', async () => {

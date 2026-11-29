@@ -20,7 +20,6 @@ export function RequestVolumeCard({
   averageLatencyMs,
   afterFailed,
   afterAverage,
-  formatNumber = (value) => value.toLocaleString(),
   children,
 }: {
   /** The window, already in words: "Last hour". */
@@ -33,7 +32,6 @@ export function RequestVolumeCard({
   afterFailed?: ReactNode;
   /** More lines of the right-hand column, after the latency. */
   afterAverage?: ReactNode;
-  formatNumber?: (value: number) => string;
   children?: ReactNode;
 }) {
   const t = useT();
@@ -43,7 +41,7 @@ export function RequestVolumeCard({
         <div>
           <div className="text-[12px] font-medium text-gray-500">{label}</div>
           <div className="mt-1 text-[24px] font-bold tabular-nums text-gray-900">
-            {formatNumber(total)}
+            {total.toLocaleString()}
           </div>
           <div className="text-[11px] text-gray-400">
             {t('console.volume.requests', 'requests')}
@@ -51,11 +49,11 @@ export function RequestVolumeCard({
         </div>
         <div className="text-right text-[11px] text-gray-400">
           <div>
-            <span className="text-emerald-600">{formatNumber(ok)}</span>{' '}
+            <span className="text-emerald-600">{ok.toLocaleString()}</span>{' '}
             {t('console.volume.ok', 'ok')}
           </div>
           <div>
-            <span className="text-red-500">{formatNumber(failed)}</span>{' '}
+            <span className="text-red-500">{failed.toLocaleString()}</span>{' '}
             {t('console.volume.failed', 'err')}
           </div>
           {afterFailed}

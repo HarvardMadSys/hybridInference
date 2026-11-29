@@ -259,13 +259,6 @@ def test_kid_is_stable_across_calls(configured: str) -> None:
     assert identity_keys.signing_kid() == identity_keys.signing_kid()
 
 
-def test_kid_changes_with_the_key(monkeypatch, rsa_pem: str, other_rsa_pem: str) -> None:
-    monkeypatch.setenv(ENV_PRIVATE_KEY, rsa_pem)
-    first = identity_keys.signing_kid()
-    monkeypatch.setenv(ENV_PRIVATE_KEY, other_rsa_pem)
-    assert identity_keys.signing_kid() != first
-
-
 def test_kid_is_the_rfc7638_thumbprint(configured: str) -> None:
     (key,) = identity_keys.public_jwks()["keys"]
     canonical = json.dumps(

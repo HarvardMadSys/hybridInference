@@ -1531,23 +1531,6 @@ async def test_pending_prefix_cache_leak_rule_disabled_does_not_fire() -> None:
     assert mock_alert.await_count == 0
 
 
-def test_legacy_pending_decisions_leak_config_migrates_for_one_release() -> None:
-    """The retired key keeps custom thresholds while deployments migrate."""
-    from serving.observability.alert_config import Rules
-
-    rules = Rules.model_validate(
-        {
-            "pending_decisions_leak": {
-                "enabled": False,
-                "threshold_count": 999,
-            }
-        }
-    )
-
-    assert rules.prefix_cache_pending_leak.enabled is False
-    assert rules.prefix_cache_pending_leak.threshold_count == 999
-
-
 # ----------------------------------------------------------------------
 # TrackedTaskFailureRateRule
 # ----------------------------------------------------------------------

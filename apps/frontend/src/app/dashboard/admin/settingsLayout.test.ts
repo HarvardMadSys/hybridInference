@@ -19,7 +19,6 @@ import {
   runtimeGroupOf,
   sectionOfBlock,
   settingsTabKey,
-  tabOfRuntimeGroup,
   tabOfSection,
   type RuntimeGroupKey,
   type SettingsBlock,
@@ -318,7 +317,7 @@ describe('settingsLayout', () => {
     expect(isNamedCategory('added-later')).toBe(false);
     expect(tabOfSection('added-later')).toBe('other');
     expect(runtimeGroupOf('added_later')).toBe('other');
-    expect(tabOfRuntimeGroup('other')).toBe('other');
+    expect(blocksOf(tab('other'))).toContainEqual({ kind: 'runtime', group: 'other' });
   });
 
   it('lists every section the backend has today on the tab of its topic', () => {
@@ -399,20 +398,19 @@ describe('settingsLayout', () => {
       analytics: 'analytics',
       other: 'other',
     };
-    for (const [group, key] of Object.entries(expected)) {
-      expect(tabOfRuntimeGroup(group as RuntimeGroupKey), group).toBe(key);
-    }
     // Each is placed once, at the top of its tab: runtime switches are what
     // an administrator changes.
     const runtimeBlocks = SETTINGS_TABS.flatMap((candidate) =>
       (['blocks', 'advanced'] as const).flatMap((place) =>
         candidate[place].flatMap((block) =>
-          block.kind === 'runtime' ? [[block.group, place]] : [],
+          block.kind === 'runtime' ? [{ group: block.group, key: candidate.key, place }] : [],
         ),
       ),
     );
-    expect(runtimeBlocks.map(([group]) => group).sort()).toEqual(Object.keys(expected).sort());
-    expect(runtimeBlocks.every(([, place]) => place === 'blocks')).toBe(true);
+    expect(runtimeBlocks.map(({ group, key }) => [group, key]).sort()).toEqual(
+      Object.entries(expected).sort(),
+    );
+    expect(runtimeBlocks.every(({ place }) => place === 'blocks')).toBe(true);
   });
 
   it('leaves the model catalog to Routing → Models, and names it on no tab', () => {

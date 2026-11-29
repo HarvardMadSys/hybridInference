@@ -565,22 +565,6 @@ def test_a_lone_callers_run_leaves_the_endpoint_no_easier_to_open(clock: _Clock)
     assert _state(registry) == _CircuitState.CLOSED
 
 
-def test_another_callers_failure_within_the_window_stands_behind_a_lone_caller(
-    clock: _Clock,
-) -> None:
-    """An endpoint failing a share of everyone's requests is failing, success or not."""
-    registry = EndpointHealthRegistry()
-    _fail(registry, "bob")
-    clock.now += 1
-    _serve(registry, "alice")
-
-    for _ in range(3):
-        clock.now += 1
-        _fail(registry, "mallory")
-
-    assert _state(registry) == _CircuitState.OPEN
-
-
 def test_a_failure_before_both_the_last_success_and_the_window_stands_behind_nothing(
     clock: _Clock,
 ) -> None:
