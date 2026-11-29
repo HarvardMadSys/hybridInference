@@ -358,11 +358,14 @@ class TestHedgedAdapterNonStreaming:
         )
 
         request = asyncio.create_task(hedged.chat_completion([{"role": "user", "content": "hi"}]))
-        await asyncio.wait_for(cancellation_started.wait(), timeout=0.2)
+        try:
+            await asyncio.wait_for(cancellation_started.wait(), timeout=5)
+            assert "capacity" not in events
+        finally:
+            # Open the gate however the checks went: a teardown that cancels the
+            # request would otherwise wait on it, with no timeout once a test fails.
+            allow_backup_cleanup.set()
 
-        assert "capacity" not in events
-
-        allow_backup_cleanup.set()
         result = await request
 
         assert result["source"] == "primary"
@@ -929,13 +932,26 @@ class TestHedgedAdapterStreaming:
         )
 
         stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
-        first = await asyncio.wait_for(stream.__anext__(), timeout=0.2)
+        # The backup's cleanup is held until allow_cleanup is set, so a first
+        # output that arrives while it is held shows the primary did not wait
+        # for it; the bound only turns a regression into a failure. It must
+        # not cancel the stream: a race cancelled after the backup started
+        # waits for that leg to stop -- here, for the held cleanup -- and the
+        # test would wait on its own gate.
+        first_output = asyncio.create_task(stream.__anext__())
+        try:
+            done, _ = await asyncio.wait({first_output}, timeout=5)
+            assert done, (
+                "the primary's first output did not arrive while the backup's cleanup was held"
+            )
+            assert "primary" in first_output.result()
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+            assert release_calls == []
+        finally:
+            # Open the gate however the checks went: a teardown that cancels the
+            # stream would otherwise wait on it, with no timeout once a test fails.
+            allow_cleanup.set()
 
-        assert "primary" in first
-        await asyncio.wait_for(cleanup_started.wait(), timeout=0.2)
-        assert release_calls == []
-
-        allow_cleanup.set()
         cleanup_task = hedged._stream_backup_cleanup_task
         assert cleanup_task is not None
         await cleanup_task
