@@ -105,18 +105,28 @@ function StatusTabs({
   );
 }
 
-/** The share of the spend of all organizations: a bar of its length, and the percent. */
+/**
+ * The share of the spend of all organizations: a bar drawn on a track of one
+ * length for every row, as the bars of this month are, and the percent right
+ * after it. The bar and the figure have fixed places, so they line up down the
+ * column under its heading.
+ */
 function ShareCell({ share }: { share: number | null }) {
   if (share === null) return <span className="text-gray-400">—</span>;
   const percent = Math.round(share * 100);
   // Anything spent draws enough to be seen, also a share that rounds to 0%.
-  const width = share > 0 ? Math.max(2, Math.min(100, share * 100)) : 0;
+  const width = share > 0 ? Math.max(3, Math.min(100, share * 100)) : 0;
   return (
-    <span className="flex items-center gap-3">
-      <span aria-hidden="true" className="block h-2 w-24 shrink-0">
-        <span className="block h-full rounded-sm bg-blue-500" style={{ width: `${width}%` }} />
+    <span className="flex items-center gap-2.5">
+      <span
+        aria-hidden="true"
+        className="block h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-gray-300"
+      >
+        <span className="block h-full rounded-full bg-blue-500" style={{ width: `${width}%` }} />
       </span>
-      <span className="w-9 shrink-0 text-right tabular-nums text-gray-500">{percent}%</span>
+      <span className="w-9 shrink-0 text-right text-[12px] tabular-nums text-gray-500">
+        {percent}%
+      </span>
     </span>
   );
 }
@@ -301,7 +311,18 @@ export function OrganizationsAdmin() {
         </AdminEmptyState>
       ) : data ? (
         <div className={`${PANEL} overflow-x-auto`}>
-          <table className="min-w-full">
+          {/* Each column has its width, so a heading stays over its figures and the spare
+              width does not open gaps inside the figures of a row. */}
+          <table className="w-full min-w-[60rem] table-fixed">
+            <colgroup>
+              <col className="w-[27%]" />
+              <col className="w-[11%]" />
+              <col className="w-[8%]" />
+              <col className="w-[9%]" />
+              <col className="w-[10%]" />
+              <col className="w-[16%]" />
+              <col className="w-[19%]" />
+            </colgroup>
             <thead>
               <tr className="border-b border-gray-100">
                 {header('name', 'Organization')}
@@ -330,12 +351,12 @@ export function OrganizationsAdmin() {
                       href={organizationPagesHref(organization.id)}
                       prefetch={false}
                       onClick={(event) => event.stopPropagation()}
-                      className="block max-w-[20rem] truncate font-medium text-gray-900 hover:underline"
+                      className="block truncate font-medium text-gray-900 hover:underline"
                     >
                       {organization.name}
                     </Link>
                     {organization.domains.length > 0 ? (
-                      <div className="max-w-[20rem] truncate text-[12px] text-gray-500">
+                      <div className="truncate text-[12px] text-gray-500">
                         {organization.domains.join(', ')}
                       </div>
                     ) : null}
