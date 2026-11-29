@@ -11,7 +11,7 @@ Connect identity providers; SAML and CAS are not supported.
    `<FRONTEND_URL>/auth/sso/<id>/callback`. `<id>` is the short name you give
    the provider in the next step. Note the client id and secret.
 2. **Describe the provider** in the `SSO_PROVIDERS` setting, under
-   **Admin → Settings → Site & Setup → Advanced settings → Application**:
+   **Admin → Settings → Sign-in & security → Advanced settings**:
 
    ```json
    {
@@ -30,8 +30,8 @@ Connect identity providers; SAML and CAS are not supported.
    `client_secret` names a secret setting, never the secret itself.
 3. **Store the client secret.** Saving the provider adds the setting it names,
    here `SSO_EXAMPLE_UNIV_CLIENT_SECRET`, under
-   **Admin → Settings → Access & Limits**, in the **Security** section. Enter
-   the secret there.
+   **Admin → Settings → Sign-in & security**, in the **Security** section.
+   Enter the secret there.
 4. **Restart the gateway.** It reads the secret at startup.
 5. **Check `FRONTEND_URL`.** It must be the address users open the console at:
    the redirect URI is built from it, and a sign-in completes only through that
@@ -133,6 +133,11 @@ cannot be disconnected. The organization account's email may differ from the
 account's, but it cannot be another account's email: the user signs in to that
 account and connects there.
 
+An account connects an organization account only when the account's own email
+is in the provider's `domains`; links made before this rule stay. A member of
+an [organization](organizations.md) cannot disconnect the organization account
+its membership rests on.
+
 An administrator sees a user's links in the user's detail panel under **Admin →
 Users** and can unlink one, but cannot create one. Unlinking removes the link
 only; it does not end sessions or revoke API keys. A sign-in refused because
@@ -158,7 +163,9 @@ an authenticator app also needs a password.
 
 The gateway is not told when a provider disables an account. The member can no
 longer sign in through the provider, but open sessions and API keys keep
-working. Suspend the account in **Admin → Users** to end both.
+working. Suspend the account in **Admin → Users** to end both. An
+administrator of the member's [organization](organizations.md) can remove the
+member, which does the same.
 
 ## Stop offering a provider
 
@@ -201,7 +208,7 @@ the reason, and never contains a token or a secret.
 | Single sign-on is unavailable | The provider cannot be reached, the client secret setting is empty, the gateway has not restarted since the secret was stored, or `FRONTEND_URL` is not an absolute URL |
 | The sign-in took too long | The user took more than ten minutes, opened the callback in another browser, or reached the console through an address other than `FRONTEND_URL`. Every sign-in ends this way when the console calls the gateway on another host and `COOKIE_DOMAIN` does not cover both: see step 6 of [Connect a provider](#connect-a-provider). A link from **Settings** also ends this way when the user signed out before it completed |
 | Too many sign-in attempts | More than 120 sign-ins were started from one client address in an hour. Behind a reverse proxy the gateway sees the proxy's address for every browser, and all of them share that allowance, until it is told which proxies to trust: see [Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md) |
-| Single sign-on failed | The provider's answer did not validate, the account lacks a claim that `required_claims` asks for, or the member was linked through another provider that has the same issuer |
+| Single sign-on failed | The provider's answer did not validate, the account lacks a claim that `required_claims` asks for, the member was linked through another provider that has the same issuer, or the account is a member of a different [organization](organizations.md) |
 | The email could not be confirmed | The email is outside the provider's `domains`, or the provider does not report it as verified |
 | No account here yet | `auto_create` is off, or the address is on `ADMIN_EMAILS` |
 | Pending approval | The account was created and waits in **Admin → Users** |

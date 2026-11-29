@@ -46,8 +46,8 @@ engine does not read these metrics.
    answer. Without the flag they answer `404` and the page says "OpenInfra is
    not published for this site".
 
-The OpenInfra settings are in **Admin → Settings → Site & Setup → Advanced
-settings**, Integrations section, and apply within seconds:
+The OpenInfra settings are in **Admin → Settings → Integrations** and apply
+within seconds:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -91,6 +91,8 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `sglang[].engine` | `sglang` or `vllm` |
 | `sglang[].endpoint` | The address shown for it |
 | `sglang[].gpu_indexes` | The GPUs it runs on; its tab shows only those |
+| `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
+| `sglang[].on_demand_model` | The engine's model id in that list, such as `BAAI/bge-m3` |
 
 Try one snapshot before installing the service:
 
@@ -124,6 +126,24 @@ What each source needs:
   `ops/openinfra/dcgm/`. The reporter reads `http://127.0.0.1:9400/metrics`
   when it answers. PCIe throughput comes from DCGM too, or from
   `nvidia-smi dmon` without it.
+- **On-demand engines**, which a proxy stops after a spell without requests and
+  starts again on the next one, read as offline while stopped unless their
+  entry names the proxy in `on_demand_url` and `on_demand_model`. They then
+  show as idle, with no figures, while their port refuses connections and the
+  proxy lists the model with `"idle": true`, which FreeInference's idle proxies
+  say only of a model they stopped for want of requests or have not started
+  yet. Those proxies answer `GET /v1/models` on their own port without a key. A
+  model that failed to start, died or still holds its port reads as offline,
+  as does one whose proxy does not answer.
+
+The reporter gives each engine figure the same meaning on SGLang and vLLM.
+Token rates come from counters that move as each step runs: vLLM's own, and
+SGLang's `realtime_tokens_total` and (from 0.5.20)
+`prefill_effective_tokens_total`, because SGLang's per-request counters move
+only when a request ends. Latencies, request shapes, the cache hit rate and
+retractions (vLLM's preemptions) cover each second alone; a second without any
+is blank, not the average since the engine started. The speculative accept
+length counts the bonus token on both.
 
 The reporter sends a `curl` User-Agent, because some edges refuse Python's
 default; `OPENINFRA_USER_AGENT` overrides it. Command-line flags can replace
@@ -167,6 +187,8 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
   An engine sends parsed `metrics`, raw `prometheus` text, or both. Prometheus
   text that exposes several models gives each model its own engine,
   `<id>:<model>`.
+- An engine whose proxy has stopped it sends `"state": "idle"` in `server` and
+  needs no figures. It is stored as idle, with none, and keeps no sample.
 - Unknown fields and values of the wrong type are ignored, so older reporters
   keep working. A body of the wrong shape is refused whole.
 - A body may carry up to 64 GPUs and 16 engines, and up to 2 MiB. Only the

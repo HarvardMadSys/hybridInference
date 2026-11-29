@@ -30,6 +30,7 @@ from serving.servers.routers.admin import (
     model_visibility,
     offload_routes,
     openinfra,
+    organizations,
     provider_definitions,
     provider_keys,
     provider_routes,
@@ -74,6 +75,7 @@ router.include_router(model_concurrency.router)
 router.include_router(model_queue.router)
 router.include_router(model_visibility.router)
 router.include_router(offload_routes.router)
+router.include_router(organizations.router)
 router.include_router(openinfra.router)
 router.include_router(provider_definitions.router)
 router.include_router(provider_keys.router)

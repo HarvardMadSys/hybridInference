@@ -618,6 +618,32 @@ async def test_trend_coarsens_the_bucket_for_a_longer_window(db_logger):
 
 
 @pytest.mark.asyncio
+async def test_hours_window_drops_older_rows_and_buckets_finer(db_logger):
+    """An hour's summary and trend count only that hour, in 5-minute buckets."""
+    now = datetime.now(UTC)
+    await _seed(
+        db_logger.pool,
+        [
+            _row("recent", ttft=300, latency=4300, completion=41, at=now - timedelta(minutes=20)),
+            _row("earlier", ttft=900, latency=4900, completion=41, at=now - timedelta(hours=3)),
+        ],
+    )
+    filters = {"user_id": None, "session_id": None, "model_id": None, "request_type": None}
+
+    hour = await _load_request_perf_breakdown(db_logger, days=1, hours=1, **filters)
+    six = await _load_request_perf_breakdown(db_logger, days=1, hours=6, **filters)
+    trend = await _load_request_perf_trend(db_logger, days=1, hours=1, **filters)
+
+    assert hour.hours == 1
+    assert [g.request_count for g in hour.groups] == [1]
+    assert hour.groups[0].ttft_ms.p50 == 300
+    assert [g.request_count for g in six.groups] == [2]
+    assert trend.bucket_minutes == 5
+    assert len(trend.series[0].buckets) == 13
+    assert sum(b.request_count for b in trend.series[0].buckets) == 1
+
+
+@pytest.mark.asyncio
 async def test_trend_totals_reconcile_with_the_flat_summary(db_logger):
     """The trend and the summary above it describe the same rows."""
     await _seed(db_logger.pool, _mixed_rows())

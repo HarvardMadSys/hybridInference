@@ -12,7 +12,9 @@ import hashlib
 import itertools
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -23,12 +25,13 @@ from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.batch import admission, config as batch_config_module, targets
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
-from serving.servers.deps import AppServices
+from serving.servers.deps import AppServices, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
-from serving.servers.routers import batches
+from serving.servers.routers import batches, files
 from serving.storage.batch_store import (
     TERMINAL_BATCH_STATUSES,
     BatchDeleteInProgress,
+    BatchLimitExceeded,
     BatchOwnerUnavailable,
 )
 
@@ -183,6 +186,14 @@ class FakeBatchStore:
             for row in self.batches.values()
             if row["user_id"] == user_id and row["status"] in ACTIVE
         )
+
+    async def precheck_creates_per_hour(self, user_id: str, max_per_hour: int) -> None:
+        # Every batch here was created within the hour; the oldest frees a slot in 30 minutes.
+        created = sum(1 for row in self.batches.values() if row["user_id"] == user_id)
+        if created >= max_per_hour:
+            raise BatchLimitExceeded(
+                "batches_per_hour", limit=max_per_hour, current=created, retry_after=1799.5
+            )
 
     async def find_idempotent(self, *, owner_id: str, api_surface: str, key: str) -> None:
         return None
@@ -348,9 +359,16 @@ def services(store, scheduler) -> AppServices:
 
 
 @pytest.fixture
-def app(services, users, settings) -> FastAPI:
+def audit_log() -> SimpleNamespace:
+    """The operational store an administrator's access to another owner's batch is audited in."""
+    return SimpleNamespace(log_admin_action=AsyncMock())
+
+
+@pytest.fixture
+def app(services, users, settings, audit_log) -> FastAPI:
     app = FastAPI(title="Batches Test App")
     app.state.services = services
+    app.dependency_overrides[get_operational_store] = lambda: audit_log
 
     async def fake_verify(authorization: str | None = Header(None)) -> dict[str, Any]:
         key = (authorization or "").removeprefix("Bearer ")
@@ -615,6 +633,58 @@ async def test_a_key_used_for_a_file_batch_conflicts_with_an_inline_batch(client
     assert store.created == []
 
 
+def _count_digests(monkeypatch) -> list[str]:
+    """Record the surface of every request digest the router computes."""
+    computed: list[str] = []
+    real = admission.request_digest
+
+    def counted(surface: str, **parts: Any) -> str:
+        computed.append(surface)
+        return real(surface, **parts)
+
+    monkeypatch.setattr(admission, "request_digest", counted)
+    return computed
+
+
+async def test_a_create_without_an_idempotency_key_computes_no_digest(client, store, monkeypatch):
+    computed = _count_digests(monkeypatch)
+
+    await _create(client, body=_body(count=3))
+
+    assert computed == []
+    assert store.options["idempotency"] is None
+
+
+async def test_a_create_with_an_idempotency_key_still_replays(client, store, monkeypatch):
+    computed = _count_digests(monkeypatch)
+    headers = {**_auth(), "Idempotency-Key": "k"}
+
+    first = await client.post("/v1/batches", json=_body(), headers=headers)
+    assert first.status_code == 200, first.text
+    recorded = store.options["idempotency"]
+    assert recorded["key"] == "k"
+
+    async def find_idempotent(*, owner_id: str, api_surface: str, key: str):
+        if (owner_id, api_surface, key) != ("alice", "openai_inline", "k"):
+            return None
+        return {
+            "batch_id": first.json()["id"],
+            "request_digest": recorded["digest"],
+            "deleted": False,
+        }
+
+    store.find_idempotent = find_idempotent
+
+    replay = await client.post("/v1/batches", json=_body(), headers=headers)
+    changed = await client.post("/v1/batches", json=_body(count=2), headers=headers)
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["id"] == first.json()["id"]
+    assert changed.status_code == 409, changed.text
+    assert len(store.created) == 1
+    assert computed == ["openai_inline"] * 3
+
+
 @pytest.mark.parametrize(
     ("method", "path"), [("POST", "/v1/batches"), ("GET", "/v1/batches")], ids=["create", "list"]
 )
@@ -734,6 +804,33 @@ async def test_an_unreadable_body_is_400(client, store, content, expected):
 
     assert response.status_code == 400
     assert expected in _message(response)
+    assert store.created == []
+
+
+def _nested_create(levels: int) -> bytes:
+    """A create body nesting arrays and objects exactly *levels* deep, written as text."""
+    lists = levels - 4  # the body, its requests, the request and the request's body
+    request = json.dumps(_request("req-0", _chat(metadata="DEEP")))
+    return ('{"requests": [' + request.replace('"DEEP"', "[" * lists + "]" * lists) + "]}").encode()
+
+
+async def test_a_body_nested_to_the_depth_limit_is_accepted(client, store):
+    response = await client.post(
+        "/v1/batches", content=_nested_create(admission.MAX_JSON_DEPTH), headers=_auth()
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(store.created) == 1
+
+
+@pytest.mark.parametrize(
+    "levels", [admission.MAX_JSON_DEPTH + 1, 100_000], ids=["past-the-limit", "past-json"]
+)
+async def test_a_body_nested_past_the_depth_limit_is_400(client, store, levels):
+    response = await client.post("/v1/batches", content=_nested_create(levels), headers=_auth())
+
+    assert response.status_code == 400
+    assert _message(response) == "Request body nests arrays and objects more than 128 levels deep"
     assert store.created == []
 
 
@@ -1113,6 +1210,25 @@ async def test_a_caller_at_the_active_batch_limit_gets_429(client, settings, sto
     assert "at most 2" in _message(refused)
     assert others.status_code == 200
     assert after_cancel.status_code == 200
+
+
+async def test_a_caller_over_the_hourly_limit_is_refused_before_the_body_is_read(
+    client, settings, store
+):
+    settings["BATCH_MAX_CREATES_PER_HOUR"] = "1"
+    await _create(client)
+
+    # Not JSON: read and parsed, it would be a 400.
+    refused = await client.post("/v1/batches", content=b"{not json", headers=_auth())
+    others = await client.post("/v1/batches", json=_body(), headers=_auth("key-bob"))
+
+    assert refused.status_code == 429
+    assert refused.headers["Retry-After"] == "1800"
+    assert _message(refused) == (
+        "Too many batches created: at most 1 may be created in an hour; try again in 1800 seconds"
+    )
+    assert others.status_code == 200
+    assert len(store.created) == 2
 
 
 async def test_the_limit_is_checked_again_before_the_insert(client, settings, store, monkeypatch):
@@ -1571,6 +1687,177 @@ async def test_an_admin_may_read_cancel_and_delete_any_batch(client, store):
     assert listed.json()["data"] == []
     assert deleted.status_code == 200
     assert batch["id"] not in store.batches
+
+
+@pytest.fixture
+def audits(monkeypatch) -> list[dict[str, Any]]:
+    """The audit rows the batch and file routes write, one dict of arguments each."""
+    rows: list[dict[str, Any]] = []
+
+    async def record(_op_store: Any, **kwargs: Any) -> None:
+        rows.append(kwargs)
+
+    monkeypatch.setattr(files, "log_admin_action", record)
+    return rows
+
+
+async def _one_result_line(**_kwargs: Any):
+    yield b'{"custom_id": "req-0"}\n'
+
+
+async def test_an_admin_reaching_another_owners_batch_is_audited_against_the_owner(
+    client, store, audits, monkeypatch
+):
+    monkeypatch.setattr(batches, "stream_lines", _one_result_line)
+    batch = await _create(client, "key-alice")
+    path = f"/v1/batches/{batch['id']}"
+    root = _auth("key-root")
+
+    assert (await client.get(path, headers=root)).status_code == 200
+    results = await client.get(f"{path}/results", headers=root)
+    assert (await client.post(f"{path}/cancel", headers=root)).status_code == 200
+    store.batches[batch["id"]]["phase"] = "sealed"
+    assert (await client.get(f"{path}/output.jsonl", headers=root)).status_code == 200
+    assert (await client.delete(path, headers=root)).status_code == 200
+
+    assert [row["action"] for row in audits] == [
+        "batch.jobs.read",
+        "batch.results.read",
+        "batch.jobs.cancel",
+        "batch.results.download",
+        "batch.jobs.delete",
+    ]
+    for row in audits:
+        assert (row["actor"].type, row["actor"].id) == ("admin", "root")
+        assert (row["target"].type, row["target"].id) == ("user", "alice")
+        assert row["details"]["batch_id"] == batch["id"]
+        assert row["success"] is True
+    # A cancel and a delete name the status they found the batch in.
+    assert audits[2]["details"]["status"] == "validating"
+    assert audits[4]["details"]["status"] == "cancelled"
+    # A page of results names what it returned.
+    (result,) = results.json()["data"]
+    assert audits[1]["details"] == {
+        "batch_id": batch["id"],
+        "after": None,
+        "first_id": result["id"],
+        "last_id": result["id"],
+        "results": 1,
+        "api_key_id": None,
+    }
+
+
+async def test_reaching_ones_own_batch_is_not_audited(client, store, audits, monkeypatch):
+    monkeypatch.setattr(batches, "stream_lines", _one_result_line)
+    for key in ("key-alice", "key-root"):
+        batch = await _create(client, key)
+        path = f"/v1/batches/{batch['id']}"
+        await client.get(path, headers=_auth(key))
+        await client.get(f"{path}/results", headers=_auth(key))
+        await client.post(f"{path}/cancel", headers=_auth(key))
+        store.batches[batch["id"]]["phase"] = "sealed"
+        assert (await client.get(f"{path}/output.jsonl", headers=_auth(key))).status_code == 200
+        assert (await client.delete(path, headers=_auth(key))).status_code == 200
+
+    assert audits == []
+
+
+async def test_another_owners_results_are_not_returned_when_the_audit_fails(
+    app, store, monkeypatch
+):
+    batch = await _create_with(app, "key-alice")
+
+    async def unwritable(_op_store: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("the audit log is unavailable")
+
+    monkeypatch.setattr(files, "log_admin_action", unwritable)
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        response = await ac.get(f"/v1/batches/{batch['id']}/results", headers=_auth("key-root"))
+
+    assert response.status_code == 500
+    assert "req-0" not in response.text
+
+
+@pytest.mark.parametrize("change", ["cancel", "delete"])
+async def test_another_owners_batch_is_not_changed_when_the_audit_fails(
+    app, store, monkeypatch, change
+):
+    batch = await _create_with(app, "key-alice")
+    before = (dict(store.batches[batch["id"]]), [dict(item) for item in store.items[batch["id"]]])
+
+    async def unwritable(_op_store: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("the audit log is unavailable")
+
+    monkeypatch.setattr(files, "log_admin_action", unwritable)
+    path = f"/v1/batches/{batch['id']}"
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        if change == "cancel":
+            response = await ac.post(f"{path}/cancel", headers=_auth("key-root"))
+        else:
+            response = await ac.delete(path, headers=_auth("key-root"))
+
+    # Audited before it is made: a change whose row cannot be written is not made.
+    assert response.status_code == 500
+    assert (store.batches[batch["id"]], store.items[batch["id"]]) == before
+
+
+async def test_a_delete_refused_after_its_audit_is_recorded_as_not_made(
+    client, store, audits, monkeypatch
+):
+    batch = await _create(client, "key-alice")
+
+    async def still_running(batch_id: str, *, user_id: str | None = None) -> bool:
+        raise BatchDeleteInProgress(batch_id)
+
+    monkeypatch.setattr(store, "delete_batch", still_running)
+    response = await client.delete(f"/v1/batches/{batch['id']}", headers=_auth("key-root"))
+
+    assert response.status_code == 409
+    assert batch["id"] in store.batches
+    assert [(row["action"], row["success"]) for row in audits] == [
+        ("batch.jobs.delete", True),
+        ("batch.jobs.delete", False),
+    ]
+    assert audits[1]["details"] == {
+        "batch_id": batch["id"],
+        "status": "validating",
+        "error": "not made (HTTP 409)",
+        "api_key_id": None,
+    }
+
+
+async def test_a_cancel_of_a_finished_batch_records_the_status_it_found(client, store, audits):
+    batch = await _create(client, "key-alice")
+    store.batches[batch["id"]]["status"] = "completed"
+
+    response = await client.post(f"/v1/batches/{batch['id']}/cancel", headers=_auth("key-root"))
+
+    # Returned unchanged; the row says the cancel found it already finished.
+    assert response.json()["status"] == "completed"
+    (row,) = audits
+    assert (row["action"], row["details"]["status"]) == ("batch.jobs.cancel", "completed")
+
+
+async def test_another_owners_batch_is_not_reached_without_an_audit_log(app, client, store):
+    app.dependency_overrides[get_operational_store] = lambda: None
+    batch = await _create(client, "key-alice")
+    path = f"/v1/batches/{batch['id']}"
+
+    read = await client.get(path, headers=_auth("key-root"))
+    deleted = await client.delete(path, headers=_auth("key-root"))
+    own = await client.get(path, headers=_auth("key-alice"))
+
+    # Nowhere to write its row: neither answered nor deleted. One's own needs none.
+    assert (read.status_code, deleted.status_code) == (500, 500)
+    assert batch["id"] in store.batches
+    assert own.status_code == 200
+
+
+async def _create_with(app, key: str) -> dict[str, Any]:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        return await _create(ac, key)
 
 
 async def test_the_anonymous_caller_of_an_auth_disabled_gateway_reaches_only_its_own(

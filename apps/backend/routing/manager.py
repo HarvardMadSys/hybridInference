@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .config import RoutingConfig, load_routing_config
+from .config import RoutingConfig, RoutingParameter, load_routing_config
 from .health import HealthMonitor
 from .strategies import FixedRatioStrategy
 
@@ -100,13 +100,10 @@ class RoutingManager:
         if self.conf.default_router != "fixed":
             # For now only fixed supported; ignore otherwise
             return 0
-        # local_fraction comes from the legacy routing_parameter block when
-        # present; otherwise fall back to the default (0.5).
-        if self.conf.routing_parameter is not None:
-            local_fraction = self.conf.routing_parameter.local_fraction
-        else:
-            local_fraction = 0.5
-        strat = FixedRatioStrategy(local_fraction=local_fraction)
+        # The policy's routing_parameter block is the one source of the
+        # local/remote split; a model's router_params do not feed it.
+        parameter = self.conf.routing_parameter or RoutingParameter()
+        strat = FixedRatioStrategy(local_fraction=parameter.local_fraction)
         groups = self._group_adapters()
         updated = 0
         for model_id, route_cfg in list(self.router.routes.items()):
