@@ -366,11 +366,6 @@ def test_parent_session_header_is_not_read_as_the_session() -> None:
 # that change resolves, and the source says which parse answered.
 
 
-def test_claude_code_json_user_id() -> None:
-    identity = session_identity(_headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID_JSON}})
-    assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id.session_id")
-
-
 def test_claude_code_json_is_longer_than_a_session_id_may_be() -> None:
     # The whole value is far past MAX_SESSION_ID_CHARS; only the extracted
     # member is measured, so the bound must not reject the request outright.

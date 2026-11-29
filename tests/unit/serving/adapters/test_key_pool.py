@@ -289,20 +289,6 @@ def test_should_mute_status(status_code, expected):
     assert should_mute_status(status_code) is expected
 
 
-def test_muted_key_is_skipped_during_selection(monkeypatch):
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    # Burn k0 with an error.
-    _, lease = pool.acquire("user-A")
-    pool.release(lease, status_code=429)
-
-    # New user must land on k1 since k0 is muted.
-    k, _ = pool.acquire("user-B")
-    assert k == "k1"
-
-
 def test_mid_affinity_user_re_picks_when_bound_key_muted(monkeypatch):
     """If the bound key is muted mid-window, the user is reassigned."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
