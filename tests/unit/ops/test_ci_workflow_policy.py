@@ -11,6 +11,18 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
+#: The one ``runs-on`` that may name a self-hosted runner: a ``pull_request`` job
+#: runs on a fresh GitHub-hosted machine, any other event on the self-hosted
+#: ``hybridInference`` runner (an X64 one, so the amd64 builds stay native).
+SELF_HOSTED_X64 = (
+    "${{ github.event_name == 'pull_request' && 'ubuntu-latest' || "
+    'fromJSON(\'["self-hosted", "Linux", "X64", "hybridInference"]\') }}'
+)
+#: The triggers a workflow with a self-hosted job may have. Of these a fork can
+#: start only ``pull_request``, which ``SELF_HOSTED_X64`` keeps on a hosted
+#: runner; a push, a schedule or a dispatch needs write access to the repository.
+SELF_HOSTED_TRIGGERS = frozenset({"pull_request", "push", "schedule", "workflow_dispatch"})
+
 
 def _workflow(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
@@ -273,7 +285,8 @@ def test_publish_builds_are_native_never_emulated() -> None:
     qemu-user cannot run uv's static binary: the emulated amd64 half of a
     combined multi-platform build segfaulted `uv sync` instantly (observed
     on dev@2e4edfa4, exit code 139). The dispatch-only Build Candidate Images
-    tool picks the hosted runner native to its platform input.
+    tool picks the hosted runner native to its platform input. The amd64 half
+    runs on an X64 runner: hosted, or the self-hosted ``hybridInference`` one.
     """
     for workflow, name, job, _ in _jobs():
         for step in job.get("steps") or []:
@@ -283,7 +296,7 @@ def test_publish_builds_are_native_never_emulated() -> None:
     jobs = _workflow("ci.yml")["jobs"]
     for image in ("backend", "console"):
         assert jobs[f"publish-{image}-arm64"]["runs-on"] == "ubuntu-24.04-arm"
-        assert jobs[f"publish-{image}-amd64"]["runs-on"] == "ubuntu-latest"
+        assert jobs[f"publish-{image}-amd64"]["runs-on"] in ("ubuntu-latest", SELF_HOSTED_X64)
     diagnostic = _workflow("build-candidates.yml")["jobs"]["build"]["runs-on"]
     assert diagnostic == (
         "${{ inputs.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}"
@@ -693,17 +706,27 @@ def test_no_job_caches_a_venv_that_uv_venv_replaces() -> None:
     assert syncing >= 3
 
 
-def test_no_workflow_names_a_self_hosted_runner() -> None:
-    """The self-hosted runners were retired after the 2026-11-22 incident.
+def test_only_trusted_events_reach_the_self_hosted_runner() -> None:
+    """A pull request never runs on the self-hosted runner; other CI events may.
 
-    A job that named one queued until GitHub cancelled it a day later, which
-    is how every dev push run since 2026-11-20 ended, publishing included.
+    The self-hosted runners were retired after the 2026-11-22 incident. On
+    2026-11-29 the owner brought one back for the events only people with
+    write access can start (692104e6): a push, a schedule, a dispatch. A pull
+    request, a fork's included, still gets a fresh GitHub-hosted machine. So a
+    job names the self-hosted runner only through ``SELF_HOSTED_X64``, and only
+    in a workflow whose every trigger is in ``SELF_HOSTED_TRIGGERS``: none of
+    ``pull_request_target``, ``workflow_run`` or ``issue_comment``, which run
+    for a fork in the repository's own context.
     """
     jobs = _jobs()
-    for workflow, name, job, _ in jobs:
+    for workflow, name, job, spec in jobs:
         runs_on = str(job.get("runs-on", ""))
-        assert "self-hosted" not in runs_on, (workflow, name, runs_on)
-        assert "ubuntu-" in runs_on, (workflow, name, runs_on)
+        if "self-hosted" in runs_on:
+            assert runs_on == SELF_HOSTED_X64, (workflow, name, runs_on)
+            untrusted = set(_triggers(spec)) - SELF_HOSTED_TRIGGERS
+            assert not untrusted, (workflow, name, sorted(untrusted))
+        else:
+            assert "ubuntu-" in runs_on, (workflow, name, runs_on)
     assert not (ROOT / ".github" / "actionlint.yaml").exists()
     # CI, the publish jobs, the diagnostic build and the release.
     assert len(jobs) >= 20

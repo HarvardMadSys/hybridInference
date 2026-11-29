@@ -1148,6 +1148,15 @@ async def initialize() -> AppServices:
 
                             register_monitor_job(sched, db_logger.pool)
 
+                            # The daily alert report, with the alerts held
+                            # for it (concurrency limits, rejected
+                            # credentials), from alert history.
+                            from serving.admin.daily_alert_report import (
+                                register_report_job,
+                            )
+
+                            register_report_job(sched, db_logger.pool)
+
                             # The OpenInfra rollups, weekly archives and
                             # retention, every five minutes.
                             from serving.openinfra.maintenance import (
@@ -1530,6 +1539,16 @@ async def initialize() -> AppServices:
         apply_state_change_policy(_rules_in_force.state_changes)
     except Exception:
         logger.debug("state-change alert policy unavailable; keeping defaults", exc_info=True)
+    # Which alerts the daily report takes over from paging. Applied with the
+    # defaults when the rules are unreadable, like the state-change policy; the
+    # report itself is registered with the scheduler jobs, and nothing is held
+    # unless alert history is captured.
+    from serving.observability.report_only import apply_report_only_policy
+
+    apply_report_only_policy(
+        enabled=_rules_in_force.daily_report.enabled,
+        categories=_rules_in_force.daily_report.report_only,
+    )
     # Alert history stamps every record with the hash of the rules in force
     # (thresholds and switches only; the file holds no credentials).
     _history_runtime = alert_history_runtime.get_runtime()
