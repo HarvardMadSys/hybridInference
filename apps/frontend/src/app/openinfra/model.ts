@@ -365,14 +365,14 @@ export interface DeploySummary {
 }
 
 /**
- * A deployment's request rate and time to the first token over the history's
- * range, from its engines' rows (an engine that moved leaves rows under each
+ * The request rate and time to the first token of the engines in *ids* over the
+ * history's range, from their rows (an engine that moved leaves rows under each
  * id); null without rows. A snapshot covers only the engine's last second, so
  * its rate is a multiple of 60 and its TTFT is blank in any second no request
  * began answering. The rates of rows at one time add up; the TTFT is the
  * points' mean, as the tiles and the TTFT chart take it.
  */
-function rangeRates(
+export function rangeRates(
   rows: readonly OpenInfraHistoryRow[],
   ids: ReadonlySet<string>,
 ): { reqPerMin: number | null; ttftS: number | null } | null {

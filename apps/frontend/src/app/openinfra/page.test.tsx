@@ -296,6 +296,49 @@ describe('OpenInfraPage', () => {
     expect(screen.getByText('node-b · 空闲')).toBeInTheDocument();
   });
 
+  it("averages the engine card's request rate and TTFT over the range", async () => {
+    const data = dashboard();
+    // The snapshot covers one second: one request finished, none began answering.
+    data.sglang = data.sglang.map((s) =>
+      s.id === 'node-a-chat' ? { ...s, req_per_min: 60, ttft_avg_s: null } : s,
+    );
+    api.getOpenInfraDashboard.mockResolvedValue(ok(data));
+    window.history.replaceState(null, '', '/openinfra#chat-model');
+    render(<OpenInfraContent />);
+    await loaded();
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and request shape',
+      }),
+    );
+    // The history's points over the 2 hours: 30 a minute, 0.5s to the first token.
+    const figure = (label: string) => screen.getByText(label).nextElementSibling?.textContent;
+    expect(figure('req/min, 2h avg')).toBe('30');
+    expect(figure('TTFT, 2h avg')).toBe('0.50s');
+  });
+
+  it("keeps the engine card's last reading where the history has none of it", async () => {
+    const data = dashboard();
+    data.sglang = data.sglang.map((s) =>
+      s.id === 'node-a-chat' ? { ...s, req_per_min: 60, ttft_avg_s: 0.25 } : s,
+    );
+    api.getOpenInfraDashboard.mockResolvedValue(ok(data));
+    const hist = history();
+    hist.sglang = hist.sglang.filter((r) => r.server_id !== 'node-a-chat');
+    api.getOpenInfraHistory.mockResolvedValue(ok(hist));
+    window.history.replaceState(null, '', '/openinfra#chat-model');
+    render(<OpenInfraContent />);
+    await loaded();
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'More engine charts, every figure and request shape',
+      }),
+    );
+    const figure = (label: string) => screen.getByText(label).nextElementSibling?.textContent;
+    expect(figure('req/min, live')).toBe('60');
+    expect(figure('TTFT, live')).toBe('0.25s');
+  });
+
   it('opens on the deployment and range the address names', async () => {
     window.history.replaceState(null, '', '/openinfra?hours=168#embed-model');
     render(<OpenInfraContent />);

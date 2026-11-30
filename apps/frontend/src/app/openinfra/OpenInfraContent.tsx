@@ -687,7 +687,13 @@ export function OpenInfraContent(): JSX.Element {
               hideLabel={showLess}
             >
               <ChartGrid charts={engineCharts.more} deploy={deploy} f={f} columns="three" />
-              <EngineCards view={view} f={f} />
+              <EngineCards
+                view={view}
+                hist={histView}
+                range={hours === null ? '' : rangeNote(true, hours, f)}
+                live={rangeNote(false, 0, f)}
+                f={f}
+              />
               <RequestShape view={view} f={f} />
             </Disclosure>
           </section>
