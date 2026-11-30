@@ -136,6 +136,35 @@ class CreateServiceAccountResponse(MoneyResponse):  # type: ignore[no-any-unimpo
     )
 
 
+class RotateServiceAccountKeyRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request payload for rotating a service account's API key (admin only)."""
+
+    key_prefix: str | None = Field(
+        None,
+        max_length=64,
+        description="Prefix of the active key to rotate; omitted means the account's only "
+        "active key (409 when it holds several)",
+    )
+    password: str | None = Field(
+        None,
+        description="The signed-in administrator's password: issuing a new credential "
+        "always needs it (403 for the admin token)",
+    )
+
+
+class RotateServiceAccountKeyResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """Response payload for a rotated service-account key."""
+
+    user_id: str
+    api_key: str = Field(..., description="New plaintext API key (shown only once)")
+    key_prefix: str = Field(..., description="First 12 characters of the new key")
+    old_key_prefix: str = Field(..., description="Prefix of the secret that stopped working")
+    warning: str = Field(
+        default="⚠️ Save this API key now. It cannot be retrieved later.",
+        description="Security warning",
+    )
+
+
 class CreateAPIKeyResponse(MoneyResponse):  # type: ignore[no-any-unimported]
     """Response payload for successful API key creation."""
 

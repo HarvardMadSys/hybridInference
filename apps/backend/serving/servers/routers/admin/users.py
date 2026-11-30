@@ -21,7 +21,7 @@ from serving.auth import sso_accounts
 from serving.auth.two_factor import admin_two_factor_required, has_authenticator
 from serving.config.provider_labels import resolve_display_names
 from serving.config.settings import ROLE_RANK, get_settings
-from serving.exceptions import HardDeleteStateChanged, LoginNameTakenError
+from serving.exceptions import AmbiguousAPIKeyError, HardDeleteStateChanged, LoginNameTakenError
 from serving.model_access import (
     DISABLED_MODELS_PREFERENCE_KEY,
     get_disabled_models_from_preferences,
@@ -59,6 +59,8 @@ from serving.schemas_admin import (
     ResumeUserRequest,
     ResumeUserResponse,
     RoleCounts,
+    RotateServiceAccountKeyRequest,
+    RotateServiceAccountKeyResponse,
     StatusCounts,
     SummaryCard,
     SummaryUserItem,
@@ -763,6 +765,100 @@ async def create_service_account(
         role=payload.role,
         api_key=plaintext_key,
         key_prefix=plaintext_key[:12],
+    )
+
+
+@router.post(
+    "/service-accounts/{user_id}/rotate-key", response_model=RotateServiceAccountKeyResponse
+)
+async def rotate_service_account_key(
+    request: Request,
+    user_id: str,
+    payload: RotateServiceAccountKeyRequest,
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    op_store=Depends(get_operational_store),
+) -> RotateServiceAccountKeyResponse:
+    """Give one of a service account's active API keys a new secret.
+
+    A service account cannot sign in, so nobody but an administrator can
+    rotate its key. It stays the same key (``rotate_key``): its name, limits,
+    quota, expiry, spend and request history carry on, and the old secret
+    stops authenticating at once. Like creation, minting the new credential
+    needs the signed-in administrator to confirm it
+    (:func:`confirm_administrator`: 400 when missing or wrong, 403 for the
+    admin token).
+
+    ``key_prefix`` names the key; without it the account's only active key is
+    rotated. 404 when there is no such account, or no such active key; 409
+    when the account is not a service account (a person rotates their own
+    keys), is not active, or holds several active keys and none was named.
+
+    Returns the plaintext API key ONLY ONCE. Save it immediately.
+
+    Requires: Admin authentication (JWT)
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+
+    # Settled before the administrator is asked to confirm, so a wrong target
+    # does not spend a password attempt or a single sign-on confirmation.
+    user_row = await op_store.get_user_by_id(user_id)
+    if not user_row:
+        raise HTTPException(404, "User not found")
+    label = _user_label(user_row)
+    if not user_row.get("is_service_account"):
+        raise HTTPException(
+            409,
+            f"{label} is not a service account; its owner regenerates its keys in the console.",
+        )
+    if user_row.get("status") != "active":
+        raise HTTPException(
+            409,
+            f"Service account {label} is {user_row.get('status')}; its keys are revoked.",
+        )
+
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password,
+        action=f"Rotating the API key of service account {label}",
+    )
+
+    plaintext_key = generate_api_key()
+    new_key_prefix = plaintext_key[:12]
+    try:
+        # Service accounts keep no ciphertext of their key, as at creation:
+        # nobody signs in to reveal it.
+        rotated = await op_store.rotate_key(
+            user_id,
+            payload.key_prefix,
+            new_key_hash=hash_api_key(plaintext_key),
+            new_key_prefix=new_key_prefix,
+            api_key_encrypted=None,
+        )
+    except AmbiguousAPIKeyError as exc:
+        raise HTTPException(
+            409, f"Service account {label} has several active API keys; name one by its prefix."
+        ) from exc
+    if not rotated:
+        raise HTTPException(404, "No such active API key")
+
+    await log_admin_action(
+        op_store,
+        action="rotate_service_account_key",
+        details={
+            "login_name": user_row.get("login_name"),
+            "old_key_prefix": rotated["old_key_prefix"],
+            "new_key_prefix": new_key_prefix,
+        },
+        actor=actor,
+        target=AuditTarget.user(user_id),
+    )
+    return RotateServiceAccountKeyResponse(
+        user_id=user_id,
+        api_key=plaintext_key,
+        key_prefix=new_key_prefix,
+        old_key_prefix=rotated["old_key_prefix"],
     )
 
 
