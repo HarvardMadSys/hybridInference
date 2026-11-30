@@ -353,14 +353,50 @@ export interface DeploySummary {
   gpuName: string | null;
   /** Tokens served in the last 24 hours by every engine under its name. */
   tokensDay: number;
-  /** Requests a minute, as its live engines report them now; null when none does. */
+  /**
+   * Requests a minute, averaged over the range shown; the live engines' last
+   * reading when the history has none of its engines. Null when neither has one.
+   */
   reqPerMin: number | null;
-  /** Mean seconds to the first token, as its live engines report them now. */
+  /** Mean seconds to the first token, over the range shown like `reqPerMin`. */
   ttftS: number | null;
+  /** True when both are averages over the range, false when they are the last reading. */
+  averaged: boolean;
 }
 
-/** Every deployment in tab order, with what its card in the overview shows. */
-export function deploySummaries(data: OpenInfraDashboard): DeploySummary[] {
+/**
+ * A deployment's request rate and time to the first token over the history's
+ * range, from its engines' rows (an engine that moved leaves rows under each
+ * id); null without rows. A snapshot covers only the engine's last second, so
+ * its rate is a multiple of 60 and its TTFT is blank in any second no request
+ * began answering. The rates of rows at one time add up; the TTFT is the
+ * points' mean, as the tiles and the TTFT chart take it.
+ */
+function rangeRates(
+  rows: readonly OpenInfraHistoryRow[],
+  ids: ReadonlySet<string>,
+): { reqPerMin: number | null; ttftS: number | null } | null {
+  const own = rows.filter((row) => ids.has(String(row.server_id)));
+  if (!own.length) return null;
+  const perTime = new Map<number, number>();
+  for (const row of own) {
+    const rate = toNum(row.req_per_min);
+    if (rate !== null) perTime.set(row.ts, (perTime.get(row.ts) ?? 0) + rate);
+  }
+  return {
+    reqPerMin: mean([...perTime.values()]),
+    ttftS: mean(own.map((row) => toNum(row.ttft_avg_s))),
+  };
+}
+
+/**
+ * Every deployment in tab order, with what its card in the overview shows: its
+ * rates averaged over the range of *hist*, like the tiles below.
+ */
+export function deploySummaries(
+  data: OpenInfraDashboard,
+  hist: HistoryRows = NO_HISTORY,
+): DeploySummary[] {
   const tokens = new Map(data.served.servers.map((row) => [row.id, bucketTokens(row.day)]));
   return preferLive(data.sglang).map((shown) => {
     const key = deployKey(shown);
@@ -374,6 +410,7 @@ export function deploySummaries(data: OpenInfraDashboard): DeploySummary[] {
       (g) => g.node_id === shown.node_id && indexes.includes(Number(g.gpu_index)),
     );
     const rates = live.map((server) => toNum(server.req_per_min));
+    const ranged = rangeRates(hist.sglang, new Set(members.map((server) => server.id)));
     const model = shortModel(shown.model_name);
     const gpuName = gpus.find((g) => g.name)?.name ?? null;
     return {
@@ -385,8 +422,13 @@ export function deploySummaries(data: OpenInfraDashboard): DeploySummary[] {
       gpus: gpus.length || indexes.length,
       gpuName: gpuName ? gpuName.replace(/^NVIDIA\s+/, '') : null,
       tokensDay: sum(members.map((server) => tokens.get(server.id))),
-      reqPerMin: rates.some((rate) => rate !== null) ? sum(rates) : null,
-      ttftS: mean(live.map((server) => toNum(server.ttft_avg_s))),
+      reqPerMin: ranged
+        ? ranged.reqPerMin
+        : rates.some((rate) => rate !== null)
+          ? sum(rates)
+          : null,
+      ttftS: ranged ? ranged.ttftS : mean(live.map((server) => toNum(server.ttft_avg_s))),
+      averaged: ranged !== null,
     };
   });
 }

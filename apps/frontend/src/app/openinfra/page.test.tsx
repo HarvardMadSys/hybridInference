@@ -173,10 +173,13 @@ describe('OpenInfraPage', () => {
     expect(chat).toHaveAccessibleDescription(
       /^chat-model-instruct · 2× Example 80GB · node-a · sglang/,
     );
-    // Tokens in the last day, requests a minute and time to first token now.
+    // Tokens in the last day, then requests a minute and time to first token
+    // averaged over the range shown.
     expect(within(chat).getByText('336K')).toBeInTheDocument();
     expect(within(chat).getByText('30')).toBeInTheDocument();
+    expect(within(chat).getByText('requests / min, 2h avg')).toBeInTheDocument();
     expect(within(chat).getByText('0.50s')).toBeInTheDocument();
+    expect(within(chat).getByText('to first token, 2h avg')).toBeInTheDocument();
     expect(within(chat).getByText('Online')).toBeInTheDocument();
 
     // A degraded engine is one with a long queue or busy SMs: very busy.

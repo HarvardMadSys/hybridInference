@@ -149,10 +149,10 @@ function rangeButtonLabel(hours: number, f: InfraFormat): { label: string; title
   };
 }
 
-/** What a tile's figure is: an average over the range shown, or the live snapshot. */
-function rangeNote(k: RangeKpis, hours: number, f: InfraFormat): string {
+/** What a figure is: an average over the range shown, or the live snapshot. */
+function rangeNote(averaged: boolean, hours: number, f: InfraFormat): string {
   const { t } = f;
-  if (!k.averaged) return t('openinfra.range.live', 'live');
+  if (!averaged) return t('openinfra.range.live', 'live');
   if (hours > 48) {
     return fill(t('openinfra.range.avg_days', '{days}d avg'), { days: f.n(hours / 24, 1) });
   }
@@ -200,7 +200,7 @@ function ChartGrid({
 
 function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
   const { t } = f;
-  const range = rangeNote(k, hours, f);
+  const range = rangeNote(k.averaged, hours, f);
   const memPct = k.memory_total_mb ? (100 * (k.memory_used_mb || 0)) / k.memory_total_mb : null;
   const ramPct = k.ram_total_mb ? (100 * (k.ram_used_mb || 0)) / k.ram_total_mb : null;
   const total = prefillDecodeTps(k);
@@ -480,7 +480,10 @@ export function OpenInfraContent(): JSX.Element {
   const gpuCharts = useMemo(() => splitCharts(charts.gpu, KEY_CHARTS.gpu), [charts]);
   const engineCharts = useMemo(() => splitCharts(charts.engine, KEY_CHARTS.engine), [charts]);
   const kpis = useMemo(() => (view ? kpisFromHist(view, histView) : null), [view, histView]);
-  const models = useMemo(() => (dash ? deploySummaries(dash) : []), [dash]);
+  const models = useMemo(
+    () => (dash ? deploySummaries(dash, historyRows(hist)) : []),
+    [dash, hist],
+  );
   const shown = dash ? findDeploy(dash, deploy) : null;
   const fleet = view ? viewFleet(view) : null;
   const kpiTiles = kpis && hours !== null ? tiles(kpis, hours, f) : null;
@@ -597,6 +600,8 @@ export function OpenInfraContent(): JSX.Element {
             />
             <ModelCards
               models={models}
+              range={hours === null ? '' : rangeNote(true, hours, f)}
+              live={rangeNote(false, 0, f)}
               selected={shown ? deployKey(shown) : ''}
               onSelect={chooseDeploy}
               f={f}
