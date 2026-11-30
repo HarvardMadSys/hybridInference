@@ -411,6 +411,28 @@ def _wrapper_client_from_first_sentence(text: str) -> str | None:
     return None
 
 
+# Text Hermes Agent writes into every system prompt it builds, whatever the
+# opening says. Hermes opens its prompt with the user's ``SOUL.md``, which
+# starts with "You are Hermes Agent" only until the user replaces it with a
+# persona of their own (``"You are Lily, ..."``, ``"# Identity"``, ...); after
+# that the opening sentence no longer names Hermes, and its requests were
+# labelled by the persona or, with no usable opener, by the User-Agent (often a
+# bare ``node``). The help paragraph that follows the identity (Hermes since
+# mid-2026) and the end marker of its runtime-environment block (since
+# 2026-09) are emitted by Hermes itself, so either one identifies the client.
+# They are matched exactly, case-sensitively: they are generated text, not
+# prose a user would type.
+_HERMES_PROMPT_SIGNATURES = (
+    "For help with Hermes Agent itself",
+    "<!-- End Hermes runtime environment -->",
+)
+
+
+def _is_hermes_prompt(text: str) -> bool:
+    """Return True when ``text`` carries text only Hermes Agent's prompt builder emits."""
+    return any(signature in text for signature in _HERMES_PROMPT_SIGNATURES)
+
+
 # Clients that announce themselves with a descriptive opener rather than a
 # ``"You are <Name>"`` opener, so ``_name_from_opener`` yields a generic filler.
 # Each marker maps to the canonical client label used by the frontend
@@ -482,9 +504,11 @@ def _agent_name_from_text(text: str | None) -> str | None:
     A wrapper client named in the opening sentence (see
     ``_wrapper_client_from_first_sentence``) takes precedence, since those
     clients wrap another agent and would otherwise be mislabeled by the generic
-    opener. Otherwise the name declared by a ``"You are <Name>"`` opener is used
-    (see ``_name_from_opener``). When the opener yields no usable name, a known
-    phrase marker in the opening sentence (see
+    opener. Next, a prompt carrying Hermes Agent's own generated text anywhere
+    (see ``_HERMES_PROMPT_SIGNATURES``) is Hermes, whatever persona its
+    ``SOUL.md`` opens with. Otherwise the name declared by a ``"You are <Name>"``
+    opener is used (see ``_name_from_opener``). When the opener yields no usable
+    name, a known phrase marker in the opening sentence (see
     ``_phrase_client_from_first_sentence``) is used as a fallback — covering
     clients such as Codex that announce themselves descriptively
     (``"You are a coding agent running in the Codex CLI"``) rather than by a
@@ -495,6 +519,8 @@ def _agent_name_from_text(text: str | None) -> str | None:
     wrapper_name = _wrapper_client_from_first_sentence(text)
     if wrapper_name is not None:
         return wrapper_name
+    if _is_hermes_prompt(text):
+        return "Hermes"
     name = _name_from_opener(text)
     if name is not None:
         return name
@@ -518,7 +544,10 @@ def agent_name_from_prompt(
     Wrapper clients (e.g. ``openClaw``/``Hermes``/``pi``) carry the opener of
     the agent they wrap, so a distinctive wrapper marker in the opening sentence
     (see ``_wrapper_client_from_first_sentence``) is matched first and reported
-    as the wrapper rather than the wrapped agent. All other agents are taken
+    as the wrapper rather than the wrapped agent. Hermes is also recognised by
+    text its prompt builder emits anywhere in the prompt (see
+    ``_HERMES_PROMPT_SIGNATURES``), so a user persona replacing its default
+    opener does not hide it. All other agents are taken
     from the ``"You are <Name>"`` opener, so an incidental mention of an agent
     does not override a genuinely declared identity. Clients that announce
     themselves descriptively instead of by a ``"You are <Name>"`` opener — e.g.
