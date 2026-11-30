@@ -120,3 +120,35 @@ async def test_two_concurrent_creates_of_one_name_admit_exactly_one(store):
     winner = await store.get_user_by_login_name(f"{LOGIN_PREFIX}race")
     assert winner is not None
     assert len(await store.list_account_keys(winner["id"])) == 1
+
+
+async def test_an_administrator_rotation_finds_the_service_account_key(store):
+    """The admin rotation addresses the key by the account's id: the key must carry it.
+
+    A service account's first key is written with no ``account_id`` of its
+    own, so it must default to the user id, or ``rotate_key`` (which the admin
+    route calls with the service account's id) would find nothing.
+    """
+    await _create(store, "rot", login=f"{LOGIN_PREFIX}rot", key_hash="svcacct-hash-rot")
+    before = await store.list_account_keys(f"{PREFIX}rot")
+    assert len(before) == 1
+
+    rotated = await store.rotate_key(
+        f"{PREFIX}rot",
+        None,
+        new_key_hash="svcacct-hash-rot-new",
+        new_key_prefix="hyi-svc-new0",
+        api_key_encrypted=None,
+    )
+    assert rotated is not None
+    assert rotated["old_key_prefix"] == before[0]["key_prefix"]
+    assert rotated["id"] == before[0]["id"]
+
+    # The old secret stops authenticating; the new one works, with the same quota.
+    assert await store.get_auth_context_by_key_hash("svcacct-hash-rot") is None
+    context = await store.get_auth_context_by_key_hash("svcacct-hash-rot-new")
+    assert context is not None
+    assert context["user_id"] == f"{PREFIX}rot"
+    after = await store.list_account_keys(f"{PREFIX}rot")
+    assert [key["id"] for key in after] == [before[0]["id"]]
+    assert after[0]["key_prefix"] == "hyi-svc-new0"

@@ -103,6 +103,7 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "two_factor.recovery_codes": "made new recovery codes",
     "link_sso_identity": "connected a single sign-on identity",
     "create_service_account": "created a service account",
+    "rotate_service_account_key": "rotated a service account's API key",
     "reveal_key": "revealed an API key",
     "export_requests": "exported request logs",
     "batch.requests.read": "read a batch's prompts and answers",

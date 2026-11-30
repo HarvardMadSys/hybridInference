@@ -128,7 +128,10 @@ a migration would block request logging. The design record is
   `users.login_name` (unique regardless of case). Accounts created by phone
   signup have `users.phone` and no email. Service accounts, which an
   administrator creates for API-key use, have no email and cannot sign in from
-  a browser (`users.is_service_account`).
+  a browser (`users.is_service_account`). Only an administrator can rotate
+  their key (Admin → Users, or `POST /admin/service-accounts/{id}/rotate-key`):
+  the key keeps its row, limits and history, and the old secret stops working
+  at once.
 
 ## Request logging and privacy
 

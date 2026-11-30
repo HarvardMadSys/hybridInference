@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
-from serving.exceptions import LoginNameTakenError
+from serving.exceptions import AmbiguousAPIKeyError, LoginNameTakenError
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin.users import derive_service_login_name
@@ -224,3 +224,153 @@ async def test_create_service_account_concurrent_duplicate_is_409(client):
 )
 def test_derive_service_login_name(name, expected):
     assert derive_service_login_name(name) == expected
+
+
+# -- rotating a service account's key ---------------------------------------
+
+SERVICE_ACCOUNT_ID = "u-bot"
+ROTATE_PATH = f"/admin/service-accounts/{SERVICE_ACCOUNT_ID}/rotate-key"
+
+
+@pytest.fixture
+def rotating_client(client):
+    """The client, with a service account beside the administrator."""
+    http, op_store, log_action = client
+    admin_row = op_store.get_user_by_id.return_value
+    accounts = {
+        "u-admin": admin_row,
+        SERVICE_ACCOUNT_ID: {
+            "id": SERVICE_ACCOUNT_ID,
+            "email": None,
+            "login_name": "nightly-bot",
+            "status": "active",
+            "is_service_account": True,
+        },
+    }
+    op_store.get_user_by_id = AsyncMock(side_effect=lambda user_id: accounts.get(user_id))
+    op_store.rotate_key = AsyncMock(
+        return_value={"id": 7, "created_at": None, "old_key_prefix": "hyi-oldprefi"}
+    )
+    return http, op_store, log_action, accounts
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_issues_a_new_secret(rotating_client):
+    http, op_store, log_action, _accounts = rotating_client
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"key_prefix": "hyi-oldprefi", "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["user_id"] == SERVICE_ACCOUNT_ID
+    assert body["api_key"].startswith("hyi-")
+    assert body["key_prefix"] == body["api_key"][:12]
+    assert body["old_key_prefix"] == "hyi-oldprefi"
+
+    op_store.rotate_key.assert_awaited_once()
+    args, kwargs = op_store.rotate_key.await_args
+    assert args == (SERVICE_ACCOUNT_ID, "hyi-oldprefi")
+    assert kwargs["new_key_prefix"] == body["key_prefix"]
+    assert kwargs["new_key_hash"] != body["api_key"]
+    # Nobody signs in to a service account to reveal its key.
+    assert kwargs["api_key_encrypted"] is None
+
+    log_action.assert_awaited_once()
+    audit = log_action.await_args.kwargs
+    assert audit["action"] == "rotate_service_account_key"
+    assert audit["details"]["old_key_prefix"] == "hyi-oldprefi"
+    assert audit["details"]["new_key_prefix"] == body["key_prefix"]
+    assert body["api_key"] not in str(audit["details"])
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_without_prefix_rotates_the_only_key(rotating_client):
+    http, op_store, _log_action, _accounts = rotating_client
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    assert op_store.rotate_key.await_args.args == (SERVICE_ACCOUNT_ID, None)
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_with_several_keys_needs_a_prefix(rotating_client):
+    http, op_store, log_action, _accounts = rotating_client
+    op_store.rotate_key.side_effect = AmbiguousAPIKeyError()
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 409
+    assert "several active API keys" in response.json()["detail"]
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_unknown_key_is_404(rotating_client):
+    http, op_store, log_action, _accounts = rotating_client
+    op_store.rotate_key.return_value = None
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"key_prefix": "hyi-nosuchke", "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 404
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_wrong_password_rotates_nothing(rotating_client):
+    http, op_store, log_action, _accounts = rotating_client
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": "wrong"},
+    )
+    assert response.status_code in (400, 401, 403)
+    op_store.rotate_key.assert_not_awaited()
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_key_of_unknown_account_is_404(rotating_client):
+    http, op_store, _log_action, _accounts = rotating_client
+    response = await http.post(
+        "/admin/service-accounts/u-nobody/rotate-key",
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 404
+    op_store.rotate_key.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("changes", "fragment"),
+    [
+        ({"is_service_account": False, "email": "person@example.com"}, "not a service account"),
+        ({"status": "suspended"}, "is suspended"),
+        ({"status": "deleted"}, "is deleted"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rotate_key_is_refused_before_confirmation(rotating_client, changes, fragment):
+    """A person's account, or an inactive service account, is refused before any password check."""
+    http, op_store, _log_action, accounts = rotating_client
+    accounts[SERVICE_ACCOUNT_ID].update(changes)
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": "wrong"},
+    )
+    assert response.status_code == 409
+    assert fragment in response.json()["detail"]
+    op_store.rotate_key.assert_not_awaited()
+    # Only the target was read: the administrator was never asked to confirm.
+    assert [call.args for call in op_store.get_user_by_id.await_args_list] == [
+        (SERVICE_ACCOUNT_ID,)
+    ]

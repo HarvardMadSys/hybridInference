@@ -63,6 +63,7 @@ vi.mock('@/lib/api/admin', () => ({
   getUserProjects: vi.fn(() => new Promise(() => {})),
   listModelVisibility: vi.fn(),
   resetUserTwoFactor: vi.fn(),
+  rotateServiceAccountKey: vi.fn(),
   updateUser: vi.fn(),
 }));
 
@@ -70,6 +71,7 @@ import {
   getUserDetail,
   listModelVisibility,
   resetUserTwoFactor,
+  rotateServiceAccountKey,
   updateUser as apiUpdateUser,
 } from '@/lib/api/admin';
 import type { UpdateUserData, UserDetail } from '@/lib/api/admin';
@@ -769,6 +771,77 @@ describe('UserDetailPanel two-factor authentication', () => {
       ).not.toBeInTheDocument(),
     );
     expect(resetUserTwoFactor).toHaveBeenCalledExactlyOnceWith('user-1', 'Hunter2hunter2');
+  });
+});
+
+describe('UserDetailPanel service account key', () => {
+  const serviceAccount: UserRow = {
+    ...baseUser,
+    id: 'bot-1',
+    email: null,
+    login_name: 'nightly-bot',
+    is_service_account: true,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('offers no rotation for a person’s account', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
+    renderTable(baseUser);
+    await expand();
+    expect(screen.queryByRole('button', { name: 'Rotate key' })).not.toBeInTheDocument();
+  });
+
+  it('rotates the key once the administrator confirms, and shows the new one once', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(
+      detailFixture({
+        id: 'bot-1',
+        email: null,
+        login_name: 'nightly-bot',
+        has_key: true,
+        key_prefix: 'hyi-oldprefi',
+      }),
+    );
+    vi.mocked(rotateServiceAccountKey).mockResolvedValue({
+      user_id: 'bot-1',
+      api_key: 'hyi-newsecretvalue',
+      key_prefix: 'hyi-newsecre',
+      old_key_prefix: 'hyi-oldprefi',
+      warning: 'Save it',
+    });
+
+    renderTable(serviceAccount);
+    await expand('nightly-bot');
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate key' }));
+
+    expect(dialog()).toHaveTextContent('Rotate the API key of nightly-bot?');
+    clickInDialog('Rotate key');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to rotate this key.',
+    );
+    expect(rotateServiceAccountKey).not.toHaveBeenCalled();
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+      target: { value: 'Hunter2hunter2' },
+    });
+    clickInDialog('Rotate key');
+
+    expect(await screen.findByLabelText('New API key')).toHaveTextContent('hyi-newsecretvalue');
+    expect(rotateServiceAccountKey).toHaveBeenCalledExactlyOnceWith('bot-1', {
+      keyPrefix: 'hyi-oldprefi',
+      password: 'Hunter2hunter2',
+    });
+    // The detail is read again, so the panel names the new prefix.
+    await waitFor(() => expect(getUserDetail).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(screen.queryByLabelText('New API key')).not.toBeInTheDocument();
   });
 });
 

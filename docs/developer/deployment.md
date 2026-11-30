@@ -499,8 +499,9 @@ and sends up to two cards, each an alert type you can mute on its own:
   cookie looks like that.
 - **Dangerous administrator actions** (`admin_dangerous_action`): deleting an
   account, removing an account's authenticator or disconnecting its single
-  sign-on identity, creating a service account, revealing an API key,
-  exporting request logs or reading a batch's prompts, downloading or restoring
+  sign-on identity, creating a service account or rotating its API key,
+  revealing an API key, exporting request logs or reading a batch's prompts,
+  downloading or restoring
   a configuration backup, adding, removing or changing provider keys and
   definitions, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, and giving an account the admin
