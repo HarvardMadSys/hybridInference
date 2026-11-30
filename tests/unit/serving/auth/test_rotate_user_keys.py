@@ -36,6 +36,9 @@ ROWS = [
 def _key_secret(monkeypatch):
     from serving.config import settings as settings_module
 
+    # The stored settings are the database's; these tests have the environment only.
+    monkeypatch.setattr(cli, "load_stored_settings", lambda: False)
+
     monkeypatch.setenv("API_KEY_SECRET", "unit-test-api-key-secret")
     settings_module.get_settings.cache_clear()
     yield
@@ -184,6 +187,14 @@ def database(monkeypatch):
 
 
 class TestMain:
+    def test_loads_the_stored_settings_before_checking_the_secret(self, database, monkeypatch):
+        order: list[str] = []
+        monkeypatch.setattr(cli, "load_stored_settings", lambda: order.append("load") or True)
+        real_check = cli.check_key_secret
+        monkeypatch.setattr(cli, "check_key_secret", lambda: (order.append("check"), real_check()))
+        assert cli.main([]) == 0
+        assert order == ["load", "check"]
+
     def test_dry_run_changes_nothing(self, database, capsys):
         assert cli.main([]) == 0
         database.rotate_key.assert_not_awaited()

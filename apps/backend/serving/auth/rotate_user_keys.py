@@ -26,8 +26,10 @@ or hold the ``internal`` or ``admin`` role are skipped, because the deployment's
 own monitors and workers authenticate with those keys and would stop until
 their configuration is updated. ``--include-internal`` rotates them too.
 
-It reads the ``DB_*`` settings and ``API_KEY_SECRET``, the secret the keys are
-hashed and encrypted with, and checks the secret before it changes anything.
+It reads the ``DB_*`` settings from the environment and the stored settings
+from the database, as the gateway does, for ``API_KEY_SECRET``: the secret the
+keys are hashed and encrypted with, generated on first boot and kept in Admin →
+Settings. It checks the secret before it changes anything.
 """
 
 from __future__ import annotations
@@ -114,6 +116,17 @@ def describe_plan(candidates: Sequence[Candidate]) -> list[str]:
         for reason, count in sorted(skipped.items()):
             lines.append(f"  {reason}: {count}")
     return lines
+
+
+def load_stored_settings() -> bool:
+    """Load the gateway's stored settings, where ``API_KEY_SECRET`` lives.
+
+    Returns:
+        Whether they were loaded; without them only the environment is read.
+    """
+    from serving.config.manage import load_stored_configuration
+
+    return load_stored_configuration()
 
 
 def check_key_secret() -> None:
@@ -295,6 +308,7 @@ def main(argv: Sequence[str] | None = None, confirm: Callable[[int], bool] | Non
     )
     args = parser.parse_args(argv)
     try:
+        load_stored_settings()
         check_key_secret()
         return asyncio.run(_run(args, confirm or _confirm_interactively))
     except RotateKeysError as exc:
