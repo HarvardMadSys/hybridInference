@@ -3428,8 +3428,8 @@
     "text": "撤回"
   },
   "openinfra.engine_card.rpm": {
-    "source": "req/min",
-    "text": "请求/分钟"
+    "source": "req/min, {range}",
+    "text": "请求/分钟，{range}"
   },
   "openinfra.engine_card.running": {
     "source": "running",
@@ -3448,8 +3448,8 @@
     "text": "总 token/分钟"
   },
   "openinfra.engine_card.ttft": {
-    "source": "TTFT",
-    "text": "TTFT"
+    "source": "TTFT, {range}",
+    "text": "TTFT，{range}"
   },
   "openinfra.engine_card.uncached_prompt": {
     "source": "uncached prompt",
@@ -4064,12 +4064,12 @@
     "text": "24 小时 token"
   },
   "openinfra.models.rpm": {
-    "source": "requests / min",
-    "text": "每分钟请求"
+    "source": "requests / min, {range}",
+    "text": "每分钟请求，{range}"
   },
   "openinfra.models.ttft": {
-    "source": "to first token",
-    "text": "首 token 延迟"
+    "source": "to first token, {range}",
+    "text": "首 token 延迟，{range}"
   },
   "openinfra.models.status.online": {
     "source": "Online",
