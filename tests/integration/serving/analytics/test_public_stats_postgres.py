@@ -107,9 +107,10 @@ async def test_a_week_the_country_rollup_dropped_keeps_its_weekly_counts(conn):
         {"any": 1, "min_requests": 0},
         {"any": 0, "min_requests": 0},
     ]
-    # The totals count what the rollup still holds, and say from when.
+    # W1 never had a checkpoint: the rollup did not hold all of it. W2's was
+    # written whole while the rollup held it, so the counts reach back to W2.
     assert countries["total"] == 1
-    assert countries["since"] == (W2 + timedelta(days=2, hours=5)).date().isoformat()
+    assert countries["since"] == W2.date().isoformat()
 
 
 async def test_the_all_time_country_count_outlives_the_rollup(conn):
@@ -131,8 +132,9 @@ async def test_the_all_time_country_count_outlives_the_rollup(conn):
     await conn.execute("DELETE FROM geo_hourly_demand WHERE hour_bucket < $1", W2)
 
     second = await _run(conn)
-    # The window's totals lose W1; the all-time count keeps it from the checkpoint.
-    assert second["countries"]["total"] == 1
+    # Both the window's totals and the all-time count keep W1 from its checkpoint.
+    assert second["countries"]["total"] == 3
+    assert second["countries"]["since"] == W1.date().isoformat()
     assert second["all_time"]["countries"]["total"] == 3
     assert second["all_time"]["since"] == W1.date().isoformat()
 

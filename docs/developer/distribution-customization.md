@@ -68,8 +68,9 @@ with the deployment's identity, public site and feature policy.
   `python -m serving.analytics.public_stats` with the backend's environment,
   `DB_*` and `BACKEND_EXTENSIONS` included (for example through
   `docker compose exec backend`); without a stored model catalog, its snapshot
-  has no per-model section. The charts cover the last 13 weeks, and the
-  headline numbers count everything the retained tables hold. To count rows
+  has no per-model section. The charts and the headline numbers start at the
+  oldest log the retained tables hold (`--weeks N` limits the charts to the
+  last N weeks). To count rows
   pruned before those tables existed, stream their `api_logs` archives through
   `python -m serving.analytics.public_stats_backfill`, which refuses any range
   it would count twice.
