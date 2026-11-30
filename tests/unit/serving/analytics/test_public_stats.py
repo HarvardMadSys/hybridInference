@@ -1076,3 +1076,61 @@ async def test_store_snapshot_refreshes_country_checkpoint():
     calls = [call.args for call in conn.execute.await_args_list]
     assert calls[0] == (ps.DELETE_RETAINED_COUNTRY_WEEKS_SQL, [W2])
     assert calls[1] == (ps.INSERT_RETAINED_COUNTRY_SQL, [W2], ["FRA"], ["EU"], [3])
+
+
+@pytest.mark.asyncio
+async def test_the_window_starts_at_the_oldest_log_unless_bounded():
+    now = datetime(2026, 8, 12, 14, 27, tzinfo=UTC)
+    # The retained days reach back to a Thursday months before the last weeks.
+    payload = await ps.compute_snapshot(_fake_conn(first_retained=date(2026, 3, 5)), now=now)
+    assert payload["window"]["start"] == "2026-03-05T00:00:00+00:00"
+    assert payload["weeks"][0] == "2026-03-02"
+    assert payload["first_week_partial"] is True
+    # --weeks bounds the charts to the last weeks.
+    bounded = await ps.compute_snapshot(
+        _fake_conn(first_retained=date(2026, 3, 5)), now=now, lookback_weeks=2
+    )
+    assert bounded["weeks"] == ["2026-08-03", "2026-08-10"]
+
+
+@pytest.mark.asyncio
+async def test_all_time_since_is_the_oldest_logs_day_not_its_weeks_monday():
+    # The oldest retained day is a Thursday. Its week's checkpoints are keyed
+    # by that Monday, which holds nothing from before the Thursday.
+    monday = date(2026, 7, 6)
+    conn = _fake_conn(
+        first_retained=date(2026, 7, 9),
+        retained_clients=[
+            {
+                "week": monday,
+                "account_key": ps.account_key("u-old"),
+                "agent": "",
+                "user_agent": "claude-cli/2.0",
+                "requests": 50,
+                "tokens": 900,
+            }
+        ],
+        retained_countries=[_country(monday, "DEU", "EU", 500)],
+    )
+    payload = await ps.compute_snapshot(conn, now=datetime(2026, 8, 12, 14, 27, tzinfo=UTC))
+    assert payload["window"]["start"] == "2026-07-09T00:00:00+00:00"
+    assert payload["all_time"]["since"] == "2026-07-09"
+    assert payload["countries"]["since"] == "2026-07-09"
+
+
+@pytest.mark.asyncio
+async def test_window_countries_reach_back_through_the_checkpoint():
+    # The rollup holds from W2 on; W1 is only in its checkpoint.
+    conn = _fake_conn(
+        first_retained=W1,
+        geo_from=datetime(2026, 8, 3, tzinfo=UTC),
+        retained_countries=[_country(W1, "DEU", "EU", 500)],
+        live_countries=[_country(W2, "FRA", "EU", 200)],
+    )
+    payload = await ps.compute_snapshot(conn, now=datetime(2026, 8, 12, 14, 27, tzinfo=UTC))
+    countries = payload["countries"]
+    assert payload["weeks"][:2] == [W1.isoformat(), W2.isoformat()]
+    assert countries["since"] == W1.isoformat()
+    # DEU from the checkpoint, FRA from the rollup.
+    assert countries["total"] == 2
+    assert countries["weekly"][0]["any"] == 1

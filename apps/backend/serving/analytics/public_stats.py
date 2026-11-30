@@ -27,17 +27,18 @@ run wrote its checkpoint from the whole week, so this one reads the checkpoint
 instead of scanning ``api_logs`` for it again. Only the open week, and weeks
 that closed since or have no checkpoint, are read from the logs.
 
-The hourly country rollup keeps 90 days, about the span of the window. A
-week the rollup no longer fully covers takes its weekly country counts from
-the previous snapshot, which counted it while it was covered, so the weekly
-line does not fall to zero for the window's older weeks. The window's country
-totals (the top shares and the map) cover only the days the rollup still
-holds, and ``countries.since`` says from which day. Each closed week the
-rollup fully holds is also checkpointed into ``api_log_retained_country``.
+The hourly country rollup keeps 90 days. Each closed week the rollup fully
+holds is checkpointed into ``api_log_retained_country``, and a week it no
+longer fully holds is read from that checkpoint, so the window's country
+counts (the weekly line, the top shares and the map) reach back as far as
+the rollup or a checkpoint does; ``countries.since`` says from which day. A
+week with neither also takes its weekly counts from the previous snapshot,
+which counted it while the rollup still held it.
 
-The charts cover the window (``LOOKBACK_WEEKS``). The headline numbers in
-``all_time`` do not: they add every checkpointed week and retained day from
-before the window, so they keep growing after the window moves on.
+The window starts at the oldest log, so the charts cover everything recorded,
+unless ``--weeks`` bounds them to the last weeks. The headline numbers in
+``all_time`` add every checkpointed week and retained day from before a bounded
+window too, and ``all_time.since`` is the oldest log's day.
 ``serving.analytics.public_stats_backfill`` fills the checkpoints of weeks
 from before they existed out of the ``api_logs`` archives.
 """
@@ -75,8 +76,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 SCHEMA_VERSION = 1
-# The charts cover about three months. The all-time totals are not bound by it.
-LOOKBACK_WEEKS = 13
+# Weeks of history the charts cover; None, the default, charts everything
+# since the oldest log. The all-time totals are never bound by it.
+LOOKBACK_WEEKS: int | None = None
 # A client name or product counts once it has this many successful requests
 # (in the window for totals, in the week for weekly counts).
 MIN_CLIENT_REQUESTS = 10
@@ -1311,26 +1313,26 @@ async def compute_snapshot(
     conn: Any,
     *,
     now: datetime | None = None,
-    lookback_weeks: int = LOOKBACK_WEEKS,
+    lookback_weeks: int | None = LOOKBACK_WEEKS,
     models_config: Mapping[str, Any] | None = None,
     retention_out: list[RetentionWrite] | None = None,
 ) -> dict[str, Any]:
     """Read the logs, the country rollup and account statuses and build the snapshot.
 
-    ``models_config`` is the parsed ``models.yaml``; without it the snapshot
-    has no per-model section. Request and token totals include
-    ``api_log_retained_daily``. Language, agent and account totals include the
-    checkpoint of weeks no longer in ``api_logs``. When ``retention_out`` is
-    given, the checkpoint to refresh is appended to it.
+    The window starts at the oldest log, or, with ``lookback_weeks``, at most
+    that many weeks back. ``models_config`` is the parsed ``models.yaml``;
+    without it the snapshot has no per-model section. Request and token totals
+    include ``api_log_retained_daily``. Language, agent and account totals
+    include the checkpoint of weeks no longer in ``api_logs``. When
+    ``retention_out`` is given, the checkpoint to refresh is appended to it.
     """
     now = now or datetime.now(UTC)
     end = now.replace(minute=0, second=0, microsecond=0)
     first_log = await conn.fetchval(FIRST_LOG_SQL)
     first_retained = await conn.fetchval(RETAINED_FIRST_DAY_SQL)
-    earliest = datetime.combine(
-        week_start(end.date()) - timedelta(weeks=lookback_weeks - 1),
-        datetime.min.time(),
-        UTC,
+    this_week = datetime.combine(week_start(end.date()), datetime.min.time(), UTC)
+    earliest = (
+        this_week - timedelta(weeks=lookback_weeks - 1) if lookback_weeks is not None else None
     )
     candidates: list[datetime] = []
     if first_log is not None:
@@ -1339,7 +1341,12 @@ async def compute_snapshot(
         if isinstance(first_retained, datetime):
             first_retained = first_retained.date()
         candidates.append(datetime.combine(first_retained, datetime.min.time(), UTC))
-    start = max(earliest, min(candidates)) if candidates else earliest
+    if not candidates:
+        start = earliest or this_week
+    elif earliest is None:
+        start = min(candidates)
+    else:
+        start = max(earliest, min(candidates))
 
     retained_from, retained_until = retained_day_bounds(start, end)
     retained_rows = []
@@ -1356,8 +1363,18 @@ async def compute_snapshot(
             item["model"] = None
         retained_rows.append(item)
     daily_rows = [*await conn.fetch(DAILY_SQL, start, end), *retained_rows]
-    country_rows = await conn.fetch(COUNTRIES_SQL, start, end)
     geo_from = await conn.fetchval(GEO_COVERED_FROM_SQL)
+    # Every week the rollup or its checkpoint holds: the window's country
+    # counts take the weeks from its first one on, the all-time count all of them.
+    retained_countries = await conn.fetch(RETAINED_COUNTRY_SQL)
+    all_countries, country_weeks, country_write = merge_country_checkpoint(
+        await conn.fetch(COUNTRIES_SQL, ALL_TIME_START, end),
+        retained_countries,
+        covered_from=_first_full_day(geo_from),
+        end=end,
+    )
+    first_week = week_start(start.date())
+    country_rows = [row for row in all_countries if row["week"] >= first_week]
     previous = previous_snapshot(await conn.fetchrow(PREVIOUS_SNAPSHOT_SQL))
     registrations_row = await conn.fetchrow(REGISTRATIONS_SQL)
     model_names = (
@@ -1419,13 +1436,6 @@ async def compute_snapshot(
             language_weeks,
             client_checkpoint_weeks,
         )
-    # Every week the rollup or its checkpoint holds, for the all-time country count.
-    all_countries, country_weeks, country_write = merge_country_checkpoint(
-        await conn.fetch(COUNTRIES_SQL, ALL_TIME_START, end),
-        await conn.fetch(RETAINED_COUNTRY_SQL),
-        covered_from=_first_full_day(geo_from),
-        end=end,
-    )
     if retention_out is not None:
         client_write = [
             _client_write_row(row) for row in client_rows if row.week in set(client_weeks)
@@ -1460,9 +1470,14 @@ async def compute_snapshot(
         covered_from=_first_full_day(geo_from),
         carried=previous.country_weekly if previous is not None else {},
     )
-    if geo_from is not None:
-        # The totals are what the rollup still holds: from this day on.
-        countries["since"] = max(start.date(), geo_from.astimezone(UTC).date()).isoformat()
+    # The counts reach back as far as the rollup holds, or a checkpoint of a
+    # week in the window does.
+    held_from = [geo_from.astimezone(UTC).date()] if geo_from is not None else []
+    held_from += [
+        week for week in {_as_date(row["week"]) for row in retained_countries} if week >= first_week
+    ]
+    if held_from:
+        countries["since"] = max(start.date(), min(held_from)).isoformat()
     if filled:
         logger.info(
             "public_stats: kept %s week(s) of country counts from the previous snapshot",
@@ -1486,15 +1501,17 @@ async def compute_snapshot(
     all_languages: dict[date, dict[str, set[str]]] | None = None
     if languages is not None or earlier_languages:
         all_languages = {**earlier_languages, **(languages or {})}
-    first_days = [
-        start.date(),
-        *(_as_date(day) for day in (first_log, first_retained) if day is not None),
+    # The oldest log's day. A checkpoint is kept by week, and its Monday can come
+    # before any log; a week moves the day back only when it ended before it.
+    oldest = min(_as_date(day) for day in (start, first_log, first_retained) if day is not None)
+    weekly = [
         *(row.week for row in earlier_clients),
         *earlier_languages,
-        *(row["week"] for row in all_countries),
+        *(_as_date(row["week"]) for row in all_countries),
     ]
+    since = min([oldest, *(week for week in weekly if week + timedelta(weeks=1) <= oldest)])
     payload["all_time"] = build_all_time(
-        since=min(first_days),
+        since=since,
         totals=payload["totals"],
         before=[
             await conn.fetchrow(RETAINED_TOTALS_BEFORE_SQL, retained_from),
@@ -1607,10 +1624,13 @@ def cli(argv: list[str] | None = None) -> int:
         "--dry-run", action="store_true", help="print the snapshot instead of storing it"
     )
     parser.add_argument(
-        "--weeks", type=int, default=LOOKBACK_WEEKS, help="weeks of history to include"
+        "--weeks",
+        type=int,
+        default=LOOKBACK_WEEKS,
+        help="chart only the last WEEKS weeks (default: everything since the oldest log)",
     )
     args = parser.parse_args(argv)
-    if args.weeks < 1:
+    if args.weeks is not None and args.weeks < 1:
         parser.error("--weeks must be at least 1")
     return asyncio.run(_main(args))
 
