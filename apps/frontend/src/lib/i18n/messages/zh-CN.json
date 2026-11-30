@@ -3463,6 +3463,10 @@
     "source": "OpenInfra could not be loaded. Try again in a few minutes.",
     "text": "OpenInfra 加载失败，请过几分钟再试。"
   },
+  "openinfra.export.auto": {
+    "source": "Auto (1h)",
+    "text": "自动（1 小时）"
+  },
   "openinfra.export.cancel": {
     "source": "Cancel",
     "text": "取消"
@@ -3472,8 +3476,8 @@
     "text": "天数"
   },
   "openinfra.export.desc": {
-    "source": "Download up to 30 days of hourly rollups, the current snapshot and the served totals as JSON. Administrators only.",
-    "text": "以 JSON 下载最多 30 天的小时汇总、当前快照和服务量合计。仅限管理员。"
+    "source": "Download up to 30 days of history at the granularity chosen, with the identities and the served totals, as JSON. At most 86,400 points a line (one-second points over a day). Administrators only.",
+    "text": "以 JSON 下载最多 30 天、按所选粒度的历史数据，以及各项标识和服务量合计。每条曲线最多 86,400 个点（例如一天的逐秒数据）。仅限管理员。"
   },
   "openinfra.export.download": {
     "source": "Download JSON",
@@ -3570,6 +3574,58 @@
   "openinfra.gpu_card.vram": {
     "source": "VRAM",
     "text": "显存"
+  },
+  "openinfra.grain.auto": {
+    "source": "Auto",
+    "text": "自动"
+  },
+  "openinfra.grain.cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "openinfra.grain.hours": {
+    "source": "{count}h",
+    "text": "{count} 小时"
+  },
+  "openinfra.grain.label": {
+    "source": "Granularity",
+    "text": "粒度"
+  },
+  "openinfra.grain.locked": {
+    "source": "This site serves no history that fine, so the charts keep the range’s own granularity.",
+    "text": "本站不提供这么细的历史数据，图表仍按该时间范围的默认粒度显示。"
+  },
+  "openinfra.grain.minutes": {
+    "source": "{count}m",
+    "text": "{count} 分钟"
+  },
+  "openinfra.grain.needs_password": {
+    "source": "{grain} · password",
+    "text": "{grain} · 需密码"
+  },
+  "openinfra.grain.password": {
+    "source": "Password",
+    "text": "密码"
+  },
+  "openinfra.grain.password_desc": {
+    "source": "This much detail, more than 7,200 points a line (one-second points over more than 2 hours, for example), needs the password.",
+    "text": "这么细的数据（每条线超过 7,200 个点，例如超过 2 小时的每秒数据）需要密码。"
+  },
+  "openinfra.grain.password_submit": {
+    "source": "Show",
+    "text": "显示"
+  },
+  "openinfra.grain.password_title": {
+    "source": "Password needed",
+    "text": "需要密码"
+  },
+  "openinfra.grain.password_wrong": {
+    "source": "That password is not right.",
+    "text": "密码不正确。"
+  },
+  "openinfra.grain.seconds": {
+    "source": "{count}s",
+    "text": "{count} 秒"
   },
   "openinfra.history_error": {
     "source": "The charts could not be refreshed; they show the last history loaded.",
@@ -3719,6 +3775,10 @@
     "source": "Refreshing…",
     "text": "正在刷新…"
   },
+  "openinfra.requests.all": {
+    "source": "Show every request kept",
+    "text": "显示保留的全部请求"
+  },
   "openinfra.requests.anonymized": {
     "source": "anonymized · no prompts",
     "text": "已匿名 · 不含提示词"
@@ -3784,12 +3844,28 @@
     "text": "{count} 条，已匿名 · 不含提示词"
   },
   "openinfra.requests.empty": {
-    "source": "No per-request metadata yet for this deployment. Rows appear after the next reporter flush from engine logs.",
-    "text": "这个部署还没有单个请求的数据。下次上报程序从引擎日志上报后，这里就会出现。"
+    "source": "No requests yet for this deployment. They appear within a minute of the next one it answers.",
+    "text": "这个部署还没有请求记录。它回答下一个请求后，一分钟内就会出现在这里。"
+  },
+  "openinfra.requests.failed": {
+    "source": "The full list could not be loaded; the newest requests are shown.",
+    "text": "无法加载完整列表；这里显示的是最新的请求。"
+  },
+  "openinfra.requests.fewer": {
+    "source": "Show the newest {count}",
+    "text": "只显示最新的 {count} 条"
   },
   "openinfra.requests.help": {
-    "source": "Per-request shape and latency from engine logs. No prompts, completions, IP addresses or request ids. Out is generated tokens until the request leaves the decode batch (from generation throughput × time / running).",
-    "text": "来自引擎日志的单个请求形态和延迟。不含提示词、生成内容、IP 地址或请求 ID。输出是请求离开解码批次前生成的 token 数（按生成吞吐量 × 时间 / 运行中请求数估算）。"
+    "source": "Each request’s size and speed, from the engine’s logs (SGLang) or its metrics (vLLM, which lists a request that finished alone in its second). No prompts, completions, IP addresses or request ids. Only each model’s newest requests are kept. Where SGLang logs no finish line, out is estimated from generation throughput × time / running.",
+    "text": "每个请求的大小和速度，来自引擎日志（SGLang）或引擎指标（vLLM：只列出在那一秒内单独完成的请求）。不含提示词、生成内容、IP 地址或请求 ID。每个模型只保留最新的请求。SGLang 日志中没有完成记录时，输出 token 数按生成吞吐量 × 时间 / 运行中请求数估算。"
+  },
+  "openinfra.requests.loading": {
+    "source": "Loading…",
+    "text": "正在加载…"
+  },
+  "openinfra.requests.subtitle": {
+    "source": "The latest requests this model answered: how big and how fast, never what they said",
+    "text": "这个模型最近回答的请求：有多大、有多快，但从不记录内容"
   },
   "openinfra.requests.title": {
     "source": "Recent requests",
@@ -4020,8 +4096,8 @@
     "text": "当前查看"
   },
   "openinfra.more.engine": {
-    "source": "More engine charts, every figure and recent requests",
-    "text": "更多引擎图表、全部指标和最近请求"
+    "source": "More engine charts, every figure and request shape",
+    "text": "更多引擎图表、全部指标和请求形态"
   },
   "openinfra.more.gpu": {
     "source": "More GPU charts ({count})",
@@ -7260,5 +7336,69 @@
   "two_factor.verifying": {
     "source": "Verifying…",
     "text": "验证中…"
+  },
+  "openinfra.shape.title": {
+    "source": "Request shape distribution",
+    "text": "请求形态分布"
+  },
+  "openinfra.shape.window": {
+    "source": "tokens per request · last {minutes} min",
+    "text": "每个请求的 token 数 · 最近 {minutes} 分钟"
+  },
+  "openinfra.shape.help": {
+    "source": "How large requests are: the tokens one reads (input), the part of those reused from cache, and the tokens it writes (output). P10 and P90 are the sizes a tenth of requests fall below and above. From the requests the engine reported, a sample of all it served; only its newest 200 are kept, so a busy engine’s span is shorter.",
+    "text": "请求有多大：一个请求读入的 token 数（输入）、其中从缓存复用的部分，以及它生成的 token 数（输出）。P10 和 P90 分别是十分之一的请求低于和高于的大小。数据来自引擎上报的请求，是全部请求的一个样本；每个引擎只保留最新的 200 条，所以繁忙引擎覆盖的时间更短。"
+  },
+  "openinfra.shape.empty": {
+    "source": "No request was logged in this window.",
+    "text": "这段时间内没有记录到请求。"
+  },
+  "openinfra.shape.col_engine": {
+    "source": "engine",
+    "text": "引擎"
+  },
+  "openinfra.shape.col_requests": {
+    "source": "requests",
+    "text": "请求数"
+  },
+  "openinfra.shape.input": {
+    "source": "input",
+    "text": "输入"
+  },
+  "openinfra.shape.input_title": {
+    "source": "Prompt tokens per request, cached ones included",
+    "text": "每个请求的提示词 token 数，含缓存命中的部分"
+  },
+  "openinfra.shape.cache": {
+    "source": "cache",
+    "text": "缓存"
+  },
+  "openinfra.shape.cache_title": {
+    "source": "Prompt tokens per request reused from cache",
+    "text": "每个请求从缓存复用的提示词 token 数"
+  },
+  "openinfra.shape.output": {
+    "source": "output",
+    "text": "输出"
+  },
+  "openinfra.shape.output_title": {
+    "source": "Generated tokens per request, until it leaves the decode batch",
+    "text": "每个请求在离开解码批次前生成的 token 数"
+  },
+  "openinfra.shape.mean": {
+    "source": "mean",
+    "text": "平均"
+  },
+  "openinfra.shape.median": {
+    "source": "median",
+    "text": "中位数"
+  },
+  "openinfra.shape.p10": {
+    "source": "P10",
+    "text": "P10"
+  },
+  "openinfra.shape.p90": {
+    "source": "P90",
+    "text": "P90"
   }
 }

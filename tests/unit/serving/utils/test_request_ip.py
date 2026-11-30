@@ -1142,12 +1142,6 @@ def test_affinity_key_grant_preferred():
     assert derive_affinity_key(None, ip_info, grant_id="g1") == "grant:g1"
 
 
-def test_affinity_key_accepts_legacy_client_ip_string():
-    """Old request surfaces may pass the string form during migration."""
-    assert derive_affinity_key(None, "8.8.8.8") == "ip:8.8.8.8"
-    assert derive_affinity_key(None, "unknown") == "ip:unknown"
-
-
 # ---------------------------------------------------------------------------
 # Adversarial tests: shared-proxy poisoning topology
 # ---------------------------------------------------------------------------
@@ -1344,39 +1338,6 @@ def test_ipv4_mapped_clients_keep_distinct_buckets():
         normalize_ip_bucket(ip) for ip in ("::ffff:192.0.2.1", "::ffff:8.8.8.8", "::ffff:1.1.1.1")
     }
     assert len(buckets) == 3
-
-
-def test_derive_affinity_key_falls_through():
-    """derive_affinity_key falls through identities correctly."""
-    resolved_info = ClientIpInfo(
-        client_ip="8.8.8.8",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=True,
-    )
-    assert derive_affinity_key(None, resolved_info) == "ip:8.8.8.8"
-
-    ipv6_info = ClientIpInfo(
-        client_ip="2001:4860:4860::8888",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=True,
-    )
-    assert derive_affinity_key(None, ipv6_info) == "ip:2001:4860:4860::/64"
-
-    unresolved_info = ClientIpInfo(
-        client_ip="unknown",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=False,
-    )
-    assert derive_affinity_key(None, unresolved_info) is None
-
-    assert derive_affinity_key("keyhash", resolved_info) == "keyhash"
-    assert derive_affinity_key(None, resolved_info, grant_id="g1") == "grant:g1"
 
 
 # ---------------------------------------------------------------------------

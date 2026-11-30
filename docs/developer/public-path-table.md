@@ -203,6 +203,7 @@ Each destination is `${BACKEND_INTERNAL_URL}` plus the same path.
 | `/public-stats` | the daily usage snapshot behind the public `/stats` page |
 | `/public-openinfra` | the live GPU, host and engine snapshot behind the public `/openinfra` page |
 | `/public-openinfra/history` | that page's charts, for the range it asks for |
+| `/public-openinfra/requests` | every request kept for one engine, for that page's request list |
 
 ## Why `/pgadmin` is a route handler and not a rewrite
 

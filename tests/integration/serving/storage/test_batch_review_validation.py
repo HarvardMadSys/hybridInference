@@ -22,7 +22,7 @@ from serving.servers.auth import StoredKeyOrganizationSuspended
 from serving.storage import batch_store
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
-from tests.fixtures import postgres
+from tests.fixtures import batch_results, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -212,7 +212,7 @@ async def test_unpaired_surrogate_custom_id_fails_batch_validation(monkeypatch):
         assert result == "failed"
         row = await store.get_batch(batch["id"])
         assert row["validation_error"]["data"][0]["line"] == 1
-        assert await store.list_results(batch["id"]) == []
+        assert await batch_results.read_all(store, batch["id"]) == []
     finally:
         await store.delete_user_batches(owner)
         await pool.close()
@@ -360,7 +360,7 @@ async def test_an_embeddings_file_is_admitted_through_the_apps_gate_and_override
         assert (row["status"], row["request_count"]) == ("in_progress", 2)
         # The alias line is staged, and the batch keyed, under the canonical id.
         assert row["model_ids"] == [model]
-        items = await store.list_results(batch_id)
+        items = await batch_results.read_all(store, batch_id)
         assert [(item["custom_id"], item["model_id"]) for item in items] == [
             ("req-0", model),
             ("req-1", model),
@@ -408,7 +408,7 @@ async def test_an_embeddings_file_the_owner_may_not_use_fails_with_nothing_stage
         assert (error["code"], error["line"], error["param"]) == ("model_not_found", 1, "model")
         assert error["message"] == f"Line 1: Embedding model '{alias}' not found"
         assert (row["request_count"], row["model_ids"]) == (0, [])
-        assert await store.list_results(batch_id) == []
+        assert await batch_results.read_all(store, batch_id) == []
     finally:
         await store.delete_user_batches(owner)
         await pool.close()

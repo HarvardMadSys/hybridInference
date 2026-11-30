@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from serving.config.settings import has_role
-from serving.reserved_models import is_model_reserved_from
+from serving.reserved_models import is_model_reserved_for, is_model_reserved_from
 from serving.user_tags import TAG_ALLOWED_MODELS_KEY
 
 DISABLED_MODELS_PREFERENCE_KEY = "disabled_models"
@@ -360,7 +360,8 @@ async def model_access_denial(
     The check every surface applies before it serves or lists a model: the
     route is published, the model is not reserved for an application whose key
     the caller does not present (:mod:`serving.reserved_models`), the caller's
-    role meets the role the model requires
+    role meets the role the model requires (unless the request comes from an
+    application the model is reserved for)
     (after the runtime visibility override), the caller has not disabled the
     model, the caller's API key and project allow it, the caller's user tags
     allow it, and, with ``grant_scope``, an inference grant names it. Overrides,
@@ -389,11 +390,15 @@ async def model_access_denial(
     canonical = route_canonical_model_id(route, model_id)
     if is_model_reserved_from(canonical, user_ctx):
         return ModelAccessDenial.RESERVED
-    required = baseline_required_role(route)
-    if visibility_resolver is not None:
-        required = await visibility_resolver.get_effective_required_role(canonical, required)
-    if not has_role((user_ctx or {}).get("role") or "free", required):
-        return ModelAccessDenial.ROLE
+    # A request from an application the model is reserved for is not held to
+    # the model's role: the deployment offers it through that application to
+    # every user (serving.reserved_models). Everyone else is.
+    if not is_model_reserved_for(canonical, user_ctx):
+        required = baseline_required_role(route)
+        if visibility_resolver is not None:
+            required = await visibility_resolver.get_effective_required_role(canonical, required)
+        if not has_role((user_ctx or {}).get("role") or "free", required):
+            return ModelAccessDenial.ROLE
     if is_model_disabled_for_user(canonical, user_ctx):
         return ModelAccessDenial.DISABLED
     if is_model_outside_key_scope(canonical, user_ctx):

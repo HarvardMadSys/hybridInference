@@ -17,11 +17,9 @@ import pytest
 from serving.config import app_config, instances, live
 from serving.observability import alert_runtime, alerts
 from serving.observability.alert_runtime import AlertRuntimeConfig
-from tests.fixtures.app_config_store import FakeAppConfigStore, row
-from tests.unit.serving.config.test_live import KEYS, Component, snapshot
 
 # A fixture the tests below request by name; imported for pytest, not called.
-from tests.unit.serving.observability.test_alert_runtime import (
+from tests.fixtures.alert_runtime import (
     SLACK_A,
     SLACK_B,
     boot,
@@ -29,6 +27,8 @@ from tests.unit.serving.observability.test_alert_runtime import (
     publish,
     settle,
 )
+from tests.fixtures.app_config_store import FakeAppConfigStore, row
+from tests.fixtures.live_config import KEYS, Component, snapshot
 
 
 @pytest.mark.usefixtures("config_env")
@@ -424,8 +424,8 @@ async def test_a_failed_first_activation_is_owned_live_and_a_corrected_save_reco
     monkeypatch, caplog
 ):
     from serving.config.app_config_registry import ALERTS_RUNTIME_GROUP
+    from tests.fixtures.alert_runtime import entry, settle
     from tests.fixtures.app_config_store import row
-    from tests.unit.serving.observability.test_alert_runtime import entry, settle
 
     fixed = SLACK_A.replace("fake-slack-a", "fake-slack-fixed")
     store = FakeAppConfigStore([row("SLACK_WEBHOOK_URL", SLACK_A, secret=True)])
@@ -467,8 +467,8 @@ async def test_a_failed_first_activation_is_owned_live_and_a_corrected_save_reco
 @pytest.mark.usefixtures("config_env")
 async def test_deactivation_freezes_and_returns_owned_keys_to_restart():
     from serving.config.app_config_registry import ALERTS_RUNTIME_GROUP
+    from tests.fixtures.alert_runtime import entry, settle
     from tests.fixtures.app_config_store import row
-    from tests.unit.serving.observability.test_alert_runtime import entry, settle
 
     store = FakeAppConfigStore([row("SLACK_WEBHOOK_URL", SLACK_A, secret=True)])
     await boot(store)

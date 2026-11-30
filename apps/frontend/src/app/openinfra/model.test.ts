@@ -7,6 +7,8 @@ import {
   filterDash,
   filterHist,
   historyRows,
+  grainAccess,
+  grainFromSearch,
   hoursFromSearch,
   kpisFromHist,
   parseIndexes,
@@ -21,6 +23,22 @@ import { dashboard, engine, history } from './testFixtures';
 
 describe('the address', () => {
   it('reads one of the ranges, or any span from 15 minutes to 7 days, else 2 hours', () => {
+    expect(grainFromSearch('')).toBeNull();
+    expect(grainFromSearch('?grain=1')).toBe(1);
+    expect(grainFromSearch('?hours=24&grain=300')).toBe(300);
+    for (const bad of ['?grain=auto', '?grain=2', '?grain=0', '?grain=abc', '?grain=']) {
+      expect(grainFromSearch(bad), bad).toBeNull();
+    }
+    // More than 7,200 points a line need the password; more than 86,400 are refused.
+    expect(grainAccess(2, 1)).toBe('open');
+    expect(grainAccess(2.5, 1)).toBe('password');
+    expect(grainAccess(24, 1)).toBe('password');
+    expect(grainAccess(168, 1)).toBe('refused');
+    expect(grainAccess(6, 5)).toBe('open');
+    expect(grainAccess(24, 5)).toBe('password');
+    expect(grainAccess(168, 5)).toBe('refused');
+    expect(grainAccess(168, 60)).toBe('password');
+    expect(grainAccess(168, 300)).toBe('open');
     expect(hoursFromSearch('')).toBe(2);
     expect(hoursFromSearch('?hours=24')).toBe(24);
     expect(hoursFromSearch('?hours=168')).toBe(168);
@@ -82,6 +100,8 @@ describe('a deployment’s view', () => {
     expect(view.gpus.map((g) => g.id)).toEqual(['node-a:2', 'node-a:3']);
     expect(view.sglang.map((s) => s.id)).toEqual(['node-a-code']);
     expect(view.requests.map((r) => r.server_id)).toEqual(['node-a-code']);
+    expect(view.request_shape?.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
+    expect(view.request_shape?.window_ms).toBe(3_600_000);
     expect(view.kpis.gpus).toBe(2);
     expect(view.kpis.queue_reqs).toBe(9);
     expect(view.kpis.avg_utilization_pct).toBe(52.5);
@@ -93,6 +113,13 @@ describe('a deployment’s view', () => {
     const view = filterDash(data, '');
     expect(view.gpus).toHaveLength(6);
     expect(view.kpis).toBe(data.kpis);
+    expect(view.request_shape?.servers).toHaveLength(2);
+  });
+
+  it('has no request shape when the gateway sends none', () => {
+    const { request_shape: _shape, ...older } = dashboard();
+    expect(filterDash(older, 'code-model').request_shape).toBeUndefined();
+    expect(filterDash(older, '').request_shape).toBeUndefined();
   });
 
   it('takes the history rows of the same node, GPUs and engine', () => {

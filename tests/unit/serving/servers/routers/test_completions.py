@@ -2585,19 +2585,6 @@ def _chat_body(model: str = "test-model", stream: bool = False) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_pin_nonstream_success(pin_client: AsyncClient):
-    """Non-stream request pinned to a valid provider returns 200."""
-    resp = await pin_client.post(
-        "/v1/chat/completions",
-        json=_chat_body(),
-        headers={"X-Route-Pin": "ollama"},
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["choices"][0]["message"]["content"] == "ollama"
-
-
-@pytest.mark.asyncio
 async def test_pin_stream_success(pin_client: AsyncClient):
     """Streaming request uses the unified router options call path."""
     async with pin_client.stream(

@@ -336,7 +336,7 @@ class TestRouteWiseRouterScaffold:
 
         # Warm predictor so predicted output is ~100 (small output).
         for _ in range(25):
-            router.predictor.update("test-model", 100)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=100)
 
         # Large prompt (10000), small output (~100).
         # A: 0.5/1M * 10000 + 20.0/1M * 100 = 0.005 + 0.002 = 0.007
@@ -794,7 +794,7 @@ class TestRouteWiseQuotaDecision:
         _warm_envelope(router, lower=0.0000001, upper=0.001)
         # Warm the predictor so v_t is meaningful.
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         initial_remaining = _quota_pool(router).remaining
         selected = _bound_adapter(
@@ -812,7 +812,7 @@ class TestRouteWiseQuotaDecision:
         )
         _warm_envelope(router, lower=1000.0, upper=10000.0)
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         initial_remaining = _quota_pool(router).remaining
         selected = _bound_adapter(
@@ -840,7 +840,7 @@ class TestRouteWiseQuotaDecision:
         router, _quota_adapter, api_adapter = _make_router_with_quota_and_api(quota_limit=100)
         _warm_envelope(router, lower=0.0000001, upper=0.001)
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Exhaust the quota (100 requests).
         for _ in range(100):
@@ -858,7 +858,7 @@ class TestRouteWiseQuotaDecision:
         _warm_envelope(router, lower=0.0000001, upper=0.001)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         v_small = router._select_decision("test-model", {"prompt_tokens": 100}).metadata["v_t"]
         v_large = router._select_decision("test-model", {"prompt_tokens": 10000}).metadata["v_t"]
@@ -869,7 +869,7 @@ class TestRouteWiseQuotaDecision:
         router, quota_adapter, _api_adapter = _make_router_with_quota_and_api()
         _warm_envelope(router, lower=0.0000001, upper=0.001)
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Build messages with ~4000 chars (~1000 tokens).
         long_msg = "x" * 4000
@@ -891,7 +891,7 @@ class TestRouteWiseQuotaDecision:
         router, quota_adapter, _api_adapter = _make_router_with_quota_and_api()
         _warm_envelope(router, lower=0.0000001, upper=0.001)
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         before = _quota_pool(router).remaining
         selected = _bound_adapter(
@@ -1011,7 +1011,7 @@ class TestRouteWiseLayer2:
 
         # Warm predictor.
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Populate latency profiles for both endpoints.
         now = time.time()
@@ -1035,7 +1035,7 @@ class TestRouteWiseLayer2:
 
         # Warm predictor.
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # No latency data -> cold start -> cheapest API.
         selected = _bound_adapter(
@@ -1116,7 +1116,7 @@ class TestRouteWiseLayer2:
 
         # Warm predictor.
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         selected = _bound_adapter(
             router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
@@ -1526,8 +1526,8 @@ class TestRouteWiseLayer2:
 
         # Warm predictors for both models.
         for _ in range(25):
-            router.predictor.update("model-a", 500)
-            router.predictor.update("model-b", 500)
+            router.predictor.update("model-a", prompt_tokens=0, output_tokens=500)
+            router.predictor.update("model-b", prompt_tokens=0, output_tokens=500)
 
         # Populate latency profiles for all endpoints.
         now = time.time()
@@ -2143,36 +2143,12 @@ def _make_router_three_tier(
 
 @pytest.mark.unit
 class TestRouteWiseSCDecision:
-    """Decision tests for S_C concurrency providers."""
+    """Decision tests for S_C concurrency providers.
 
-    def test_sc_routes_to_concurrency_when_available(self):
-        """S_C selected when slots are available."""
-        router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
-
-        # Warm predictor so v_t is meaningful.
-        for _ in range(25):
-            router.predictor.update("test-model", 500)
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is conc_adapter
-        assert _conc_pool(router).active == 1
-
-    def test_sc_routes_to_api_when_full(self):
-        """Falls to S_A when S_C slots are exhausted."""
-        router, _conc_adapter, api_adapter = _make_router_with_conc_and_api(concurrency_limit=1)
-
-        for _ in range(25):
-            router.predictor.update("test-model", 500)
-
-        # Fill the single slot.
-        _conc_pool(router).try_acquire()
-
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is api_adapter
+    That S_C is chosen while it has a free slot, and S_A once it has none, is
+    asserted where the slot's lifecycle is: TestRouteWiseSCLifecycle's
+    test_slot_acquired_and_released_on_success and test_no_slot_for_api_request.
+    """
 
     def test_sc_preferred_over_sq_when_both_available(self):
         """S_C beats S_Q because gain_C = v_t > v_t - theta_Q = gain_Q."""
@@ -2180,7 +2156,7 @@ class TestRouteWiseSCDecision:
         _warm_envelope(router, lower=0.001, upper=0.500)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         selected = _bound_adapter(
             router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
@@ -2243,7 +2219,7 @@ class TestRouteWiseSCDecision:
         assert pool_b.available == 1
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
         selected = _bound_adapter(
             router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
         )
@@ -2290,7 +2266,7 @@ class TestRouteWiseSCDecision:
         assert router.concurrency_pools["shared-subscription"].try_acquire() is True
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
         assert decision is None
 
@@ -2302,7 +2278,7 @@ class TestRouteWiseSCDecision:
         _warm_envelope(router, lower=0.0000001, upper=0.001)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Fill S_C.
         _conc_pool(router).try_acquire()
@@ -2320,7 +2296,7 @@ class TestRouteWiseSCDecision:
         _warm_envelope(router, lower=0.0000001, upper=0.001)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Fill S_C.
         _conc_pool(router).try_acquire()
@@ -2341,7 +2317,7 @@ class TestRouteWiseSCDecision:
         _warm_envelope(router, lower=0.0000001, upper=0.001)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # First request: S_C (slot available).
         sel1 = _bound_adapter(
@@ -2367,7 +2343,7 @@ class TestRouteWiseSCDecision:
         _warm_envelope(router, lower=0.001, upper=0.500)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         sampled_attempts: list[list[str]] = []
         commit_attempts: list[str] = []
@@ -2420,7 +2396,7 @@ class TestRouteWiseSCLifecycle:
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Select -> acquires slot.
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
@@ -2444,7 +2420,7 @@ class TestRouteWiseSCLifecycle:
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
         assert _bound_adapter(decision.adapter) is conc_adapter
@@ -2467,7 +2443,7 @@ class TestRouteWiseSCLifecycle:
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
         assert _bound_adapter(decision.adapter) is conc_adapter
@@ -2494,7 +2470,7 @@ class TestRouteWiseSCLifecycle:
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
         assert _bound_adapter(decision.adapter) is conc_adapter
@@ -2516,7 +2492,7 @@ class TestRouteWiseSCLifecycle:
         router, conc_adapter, _api_adapter = _make_router_with_conc_and_api()
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
         assert _bound_adapter(decision.adapter) is conc_adapter
@@ -2544,7 +2520,7 @@ class TestRouteWiseSCLifecycle:
         router, _conc_adapter, api_adapter = _make_router_with_conc_and_api(concurrency_limit=1)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Fill S_C so next request goes to S_A.
         _conc_pool(router).try_acquire()
@@ -2572,7 +2548,7 @@ class TestRouteWiseSCLifecycle:
         _warm_envelope(router, lower=0.0000001, upper=0.001)
 
         for _ in range(25):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
 
         # Fill S_C so next request falls to S_Q.
         for _ in range(4):
@@ -3692,7 +3668,7 @@ class TestRouteWiseEnvelopeOnTheDecisionPath:
         router, _api_a, _api_b = _make_router_with_two_api()
         assert router._quota_bearing_models == set()
         for _ in range(5):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
         router.envelope.snapshot = MagicMock(side_effect=AssertionError("snapshot taken"))
 
         decision = router._select_decision("test-model", {"prompt_tokens": 1000})
@@ -3704,7 +3680,7 @@ class TestRouteWiseEnvelopeOnTheDecisionPath:
         router, _quota, _api = _make_router_with_quota_and_api()
         assert router._quota_bearing_models == {"test-model"}
         for _ in range(5):
-            router.predictor.update("test-model", 500)
+            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
         spy = MagicMock(wraps=router.envelope.snapshot)
         router.envelope.snapshot = spy
 

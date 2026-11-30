@@ -437,10 +437,6 @@ _BATCH_COLUMNS = (
     "display_name, description, "
     "created_via, console_spec, paused_reason"
 )
-_RESULT_COLUMNS = (
-    "id, custom_id, status, status_code, response, error, prompt_tokens, completion_tokens, "
-    "cost_usd, request_id, completed_at, usage, cost_status, attempts, model_id"
-)
 
 # Pages of results, and of stored requests, bounded by size as well as count:
 # a result may be megabytes (an embeddings list), and a page of them must
@@ -1978,32 +1974,6 @@ class BatchStore:
             )
         return {row["id"]: {"user_name": row["user_name"], "email": row["email"]} for row in rows}
 
-    async def list_results(
-        self, batch_id: str, *, after: int | None = None, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        """Page through a batch's items in submission order, whatever their status.
-
-        Args:
-            batch_id: The batch.
-            after: Return items with an id above this one (the last item id of
-                the previous page); None starts at the first.
-            limit: Page size.
-
-        Returns:
-            Result rows: ``id, custom_id, status, status_code, response, error,
-            prompt_tokens, completion_tokens, cost_usd, request_id,
-            completed_at, usage, cost_status, attempts, model_id``.
-        """
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                f"SELECT {_RESULT_COLUMNS} FROM batch_items "
-                "WHERE batch_id = $1 AND id > $2 ORDER BY id LIMIT $3",
-                batch_id,
-                after if after is not None else 0,
-                limit,
-            )
-        return [_result_row(row) for row in rows]
-
     async def retryable_failed_items(
         self, batch_id: str, codes: frozenset[str]
     ) -> tuple[list[dict[str, Any]], int]:
@@ -2052,12 +2022,14 @@ class BatchStore:
         Up to *limit* items after *after* (only those in *statuses*, when
         given), and no more of them than fit in *max_bytes* of their stored
         JSON text -- always one at least, however large. A result can be
-        megabytes (an embeddings list), so :meth:`list_results` by count alone
-        could fetch gigabytes at once; here the database measures and cuts
-        the page before it is sent (see :data:`_RESULT_SIZES_SQL`).
+        megabytes (an embeddings list), so a page by count alone could fetch
+        gigabytes at once; here the database measures and cuts the page
+        before it is sent (see :data:`_RESULT_SIZES_SQL`).
 
-        The rows are :meth:`list_results` rows, except that each response is
-        left as its stored JSON text under ``response_text``, for the caller to
+        A row is ``id, custom_id, status, status_code, response_text, error,
+        prompt_tokens, completion_tokens, cost_usd, request_id, completed_at,
+        usage, cost_status, attempts, model_id, bytes``. The response is left
+        as its stored JSON text under ``response_text``, for the caller to
         decode one item at a time (:func:`load_response`), and ``bytes`` is
         the size of the item's stored text.
 
@@ -4031,29 +4003,8 @@ def _batch_row(row: Any) -> dict[str, Any]:
     }
 
 
-def _result_row(row: Any) -> dict[str, Any]:
-    """A ``batch_items`` row as a result, JSON decoded and cost a float."""
-    return {
-        "id": row["id"],
-        "custom_id": row["custom_id"],
-        "status": row["status"],
-        "status_code": row["status_code"],
-        "response": _load_json(row["response"]),
-        "error": _load_json(row["error"]),
-        "prompt_tokens": row["prompt_tokens"],
-        "completion_tokens": row["completion_tokens"],
-        "cost_usd": float(row["cost_usd"]) if row["cost_usd"] is not None else None,
-        "request_id": row["request_id"],
-        "completed_at": row["completed_at"],
-        "usage": _load_json(row["usage"]),
-        "cost_status": row["cost_status"],
-        "attempts": row["attempts"],
-        "model_id": row["model_id"],
-    }
-
-
 def _raw_result_row(row: Any) -> dict[str, Any]:
-    """A :meth:`BatchStore.result_page` row: :func:`_result_row` with the response undecoded."""
+    """A :meth:`BatchStore.result_page` row: JSON decoded except the response, cost a float."""
     return {
         "id": row["id"],
         "custom_id": row["custom_id"],
@@ -4077,8 +4028,8 @@ def _raw_result_row(row: Any) -> dict[str, Any]:
 def load_response(row: dict[str, Any]) -> dict[str, Any]:
     """Decode the response of a :meth:`BatchStore.result_page` row, in place; return the row.
 
-    The row then reads as a :meth:`BatchStore.list_results` row. Decoding a
-    large response takes a while, so callers decode one item at a time and
+    The row then carries ``response`` in place of ``response_text``. Decoding
+    a large response takes a while, so callers decode one item at a time and
     yield to the event loop in between.
     """
     if "response_text" in row:

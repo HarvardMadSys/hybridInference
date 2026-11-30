@@ -9,51 +9,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from serving.config import app_config, live
-from serving.config.app_config_registry import ALERTS_RUNTIME_GROUP, static_entries
+from serving.config.app_config_registry import ALERTS_RUNTIME_GROUP
 from serving.config.settings import get_settings
 from serving.observability import alert_runtime, alerts
-from serving.observability.alert_runtime import AlertRuntimeConfig, AlertRuntimeTarget
+from serving.observability.alert_runtime import AlertRuntimeConfig
+from tests.fixtures import alert_runtime as fixtures
+from tests.fixtures.alert_runtime import (
+    SLACK_A,
+    SLACK_B,
+    boot,
+    entry,
+    publish,
+    settle,
+)
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
-SLACK_A = "https://hooks.slack.test/services/T0/B0/fake-slack-a"
-SLACK_B = "https://hooks.slack.test/services/T0/B0/fake-slack-b"
+# The shared fixtures, under the names pytest finds them by.
+config_env = fixtures.config_env
+
+
 WECOM = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=fake-wecom"
-
-
-@pytest.fixture
-def config_env(tmp_path, monkeypatch):
-    for entry in static_entries():
-        monkeypatch.delenv(entry.key, raising=False)
-    monkeypatch.delenv("ENVIRONMENT", raising=False)
-    models = tmp_path / "models.yaml"
-    models.write_text("models: []\n")
-    get_settings.cache_clear()
-    alerts.reset_dedupe_state()
-    alerts.reset_transition_state()
-    yield tmp_path
-    alerts.reset_dedupe_state()
-    alerts.reset_transition_state()
-    alert_runtime.set_detector_state("unavailable")
-
-
-async def boot(store: FakeAppConfigStore) -> None:
-    """Boot as the gateway does: load, attach, publish the baseline."""
-    await app_config.load(store)
-    app_config.attach(store)
-    live.COORDINATOR.install_baselines()
-
-
-async def settle() -> None:
-    """Run the group's applier on whatever ``app_config`` last handed it."""
-    await alert_runtime.GROUP.run_once()
-
-
-def entry(key: str) -> dict:
-    return next(item for item in app_config.describe()["entries"] if item["key"] == key)
-
-
-def publish(config: AlertRuntimeConfig) -> None:
-    alert_runtime.GROUP.publish(config, AlertRuntimeTarget(config), None)
 
 
 # --- the configuration value ----------------------------------------------------

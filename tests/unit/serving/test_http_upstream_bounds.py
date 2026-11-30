@@ -338,7 +338,7 @@ async def test_only_the_start_of_an_error_body_is_read(upstream):
 
 @pytest.mark.asyncio
 async def test_a_stream_error_body_is_capped_too(monkeypatch):
-    from tests.unit.serving.test_http import _ErrorResp
+    from tests.fixtures.upstream_errors import _ErrorResp
 
     resp = _ErrorResp(502, "bad gateway " + "#" * (1024 * 1024), reason="Bad Gateway")
 

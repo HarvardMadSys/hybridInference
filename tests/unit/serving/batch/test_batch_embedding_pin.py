@@ -21,7 +21,7 @@ from routing.routers import FixedRouter
 from serving.batch.dispatch import dispatch_item
 from serving.batch.scheduler import BatchScheduler
 from serving.servers.registry import register_from_models_yaml
-from tests.unit.serving.batch.test_batch_targets_dispatch import (
+from tests.fixtures.batch_targets import (
     EMBED,
     EMBED_ALIAS,
     _admit_embedding,

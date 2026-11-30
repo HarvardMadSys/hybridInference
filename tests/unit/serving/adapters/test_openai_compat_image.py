@@ -201,7 +201,7 @@ def test_prepare_messages_moves_a_responses_tool_image_to_a_user_message():
     A tool message holds text only; an image route used to forward the image
     part inside it, which OpenAI refuses and other upstreams refuse or drop.
     """
-    from serving.responses_translator import responses_input_to_messages
+    from serving.protocols.responses_translator import responses_input_to_messages
 
     messages = responses_input_to_messages(
         [

@@ -30,7 +30,7 @@ from serving.servers.concurrency import UserConcurrencyLimiter, static_limits_pr
 from serving.servers.deps import AppServices
 from serving.storage.batch_store import BatchStore
 from serving.storage.postgres_operational import PostgresOperationalStore
-from tests.fixtures import postgres
+from tests.fixtures import batch_results, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -267,7 +267,7 @@ async def test_two_workers_drain_a_batch_within_the_deployment_wide_cap(
     row = await store.get_batch(batch_id)
     assert (row["completed_count"], row["failed_count"]) == (18, 0)
     assert row["cost_usd"] == pytest.approx(18 * _ITEM_COST)
-    results = await store.list_results(batch_id, limit=100)
+    results = await batch_results.read_all(store, batch_id)
     assert {r["custom_id"]: r["response"]["choices"][0]["message"]["content"] for r in results} == {
         custom_id: f"echo {custom_id}" for custom_id, _ in items
     }
@@ -323,7 +323,8 @@ async def test_a_revoked_key_fails_the_batch_without_calling_upstream(gateway, o
     row = await store.get_batch(batch_id)
     assert row["status"] == "failed"
     assert row["error"]["code"] == "owner_unauthorized"
-    assert {r["error"]["code"] for r in await store.list_results(batch_id)} == {"batch_failed"}
+    results = await batch_results.read_all(store, batch_id)
+    assert {r["error"]["code"] for r in results} == {"batch_failed"}
     assert not a.calls
 
 
@@ -379,7 +380,7 @@ async def test_cancelling_lets_running_requests_finish_and_drops_the_rest(gatewa
     await _until(lambda: _status_is(store, batch_id, "cancelled"), what="the batch to cancel")
     row = await store.get_batch(batch_id)
     assert row["completed_count"] == 2
-    statuses = Counter(r["status"] for r in await store.list_results(batch_id))
+    statuses = Counter(r["status"] for r in await batch_results.read_all(store, batch_id))
     assert statuses == {"completed": 2, "cancelled": 4}
     assert len(a.calls) == 2
 
@@ -460,7 +461,7 @@ async def test_a_lost_lease_reruns_the_item_and_settles_it_once_with_the_lost_co
         await _until(lambda: _status_is(store, batch_id, "completed"), what="the re-claim")
 
         settled = await store.get_batch(batch_id)
-        (result,) = await store.list_results(batch_id)
+        (result,) = await batch_results.read_all(store, batch_id)
         assert result["response"]["choices"][0]["message"]["content"].endswith("#2")
         assert (settled["completed_count"], settled["failed_count"]) == (1, 0)
 
@@ -473,7 +474,7 @@ async def test_a_lost_lease_reruns_the_item_and_settles_it_once_with_the_lost_co
 
     # The stale answer changed nothing: one settlement, the re-claim's.
     after = await store.get_batch(batch_id)
-    (result,) = await store.list_results(batch_id)
+    (result,) = await batch_results.read_all(store, batch_id)
     assert result["response"]["choices"][0]["message"]["content"].endswith("#2")
     assert (after["completed_count"], after["failed_count"]) == (1, 0)
     assert float(after["cost_usd"]) == pytest.approx(_ITEM_COST)
@@ -581,7 +582,7 @@ async def test_a_worker_never_reclaims_an_item_it_is_still_running(
         await worker.stop()
 
     settled = await store.get_batch(batch_id)
-    (result,) = await store.list_results(batch_id)
+    (result,) = await batch_results.read_all(store, batch_id)
     assert result["response"]["choices"][0]["message"]["content"].endswith("#1")
     assert (settled["completed_count"], settled["failed_count"]) == (1, 0)
     assert float(settled["cost_usd"]) == pytest.approx(_ITEM_COST)

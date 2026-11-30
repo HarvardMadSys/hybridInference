@@ -13,6 +13,11 @@ from pathlib import Path
 
 import pytest
 
+# pytest rewrites ``assert`` only in test modules, conftest files and plugins, so a
+# failing assert in a shared helper said only ``AssertionError``. Registered before
+# any of them is imported, ``tests/fixtures`` reports the values as a test does.
+pytest.register_assert_rewrite("tests.fixtures")
+
 # --- Never inherit whoever's .env is on this machine -------------------------
 #
 # ``bootstrap.initialize()`` calls ``load_dotenv()``, which searches upward from
@@ -45,12 +50,9 @@ def _no_dotenv(*args, **kwargs):
 
 
 if not _ALLOW_DOTENV:
-    try:
-        import dotenv
+    import dotenv
 
-        dotenv.load_dotenv = _no_dotenv
-    except ImportError:  # pragma: no cover - dotenv is a hard dependency in dev
-        pass
+    dotenv.load_dotenv = _no_dotenv
 
     # Belt and braces: any module that already bound the name keeps its own
     # reference, so replace it there too.
@@ -214,6 +216,21 @@ def _reset_setup_state():
 
 
 @pytest.fixture(autouse=True)
+def _reset_report_only_policy():
+    """Hold no alert for the daily report unless a test asks to.
+
+    ``bootstrap.initialize()`` installs the policy in module state; left in
+    place, a later test that captures alert history would see its circuit and
+    credential pages held instead of sent.
+    """
+    from serving.observability.report_only import reset_report_only_policy
+
+    reset_report_only_policy()
+    yield
+    reset_report_only_policy()
+
+
+@pytest.fixture(autouse=True)
 def _reset_app_config():
     """Forget database-backed configuration a previous test loaded.
 
@@ -244,11 +261,7 @@ def _reset_dynamic_keys_registry():
     Tests that call ``bootstrap.initialize()`` or otherwise build
     adapters would otherwise leak entries between cases.
     """
-    try:
-        from serving.adapters import dynamic_keys
-    except ImportError:
-        yield
-        return
+    from serving.adapters import dynamic_keys
 
     dynamic_keys.reset()
     yield

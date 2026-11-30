@@ -174,11 +174,16 @@ const nextConfig = {
         // Daily aggregate usage snapshot rendered by the public /stats page.
         { source: '/public-stats', destination: `${BACKEND_INTERNAL_URL}/public-stats` },
         // Live GPU, host and engine metrics rendered by the public /openinfra
-        // page: the current snapshot, and its history for the chosen range.
+        // page: the current snapshot, its history for the chosen range, and
+        // every request kept for one engine.
         { source: '/public-openinfra', destination: `${BACKEND_INTERNAL_URL}/public-openinfra` },
         {
           source: '/public-openinfra/history',
           destination: `${BACKEND_INTERNAL_URL}/public-openinfra/history`,
+        },
+        {
+          source: '/public-openinfra/requests',
+          destination: `${BACKEND_INTERNAL_URL}/public-openinfra/requests`,
         },
       ],
     };

@@ -270,7 +270,7 @@ def test_a_claude_tool_call_accumulates_in_linear_time():
 
 
 def test_a_responses_stream_accumulates_in_linear_time():
-    from serving.responses_translator import ResponsesStreamTranslator
+    from serving.protocols.responses_translator import ResponsesStreamTranslator
 
     translator = ResponsesStreamTranslator(
         response_id="resp_1", created_at=1, model="m", request_body={}
@@ -363,7 +363,7 @@ def test_the_messages_accumulator_holds_about_a_byte_per_character():
 
 
 def test_the_responses_translator_holds_about_a_byte_per_character():
-    from serving.responses_translator import ResponsesStreamTranslator
+    from serving.protocols.responses_translator import ResponsesStreamTranslator
 
     def build():
         translator = ResponsesStreamTranslator(

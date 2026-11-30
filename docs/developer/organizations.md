@@ -653,3 +653,42 @@ Take the administrator role back from each of its administrators and clear its
 monthly limit. The members keep their accounts and sign in through single
 sign-on as before. They stay members: their accounts have no password. To
 stop the members too, suspend the organization or delete it.
+
+## Turn organizations off
+
+Organizations are on unless you turn them off. A deployment that does not use
+them can drop them from the console: set `features.organizations` to `false`
+in the `SITE_CONFIGURATION` setting (**Admin → Settings**), as
+[the distribution manifest](distribution-customization.md#the-distribution-manifest)
+describes.
+
+```json
+{
+  "schema_version": 1,
+  "distribution": {"id": "team"},
+  "features": {"organizations": false}
+}
+```
+
+While they are off:
+
+- **Admin** has no **Organizations** tab, and **Admin → Users** has no
+  **Organization** column or filter.
+- No account is offered the organization console. `GET /user/me` answers
+  `organization: null`.
+- The routes below `/admin/organizations` and `/user/organization` answer 404
+  with `Organizations are turned off on this deployment.`
+- `GET /site-config` has `features.organizations: false`. While organizations
+  are on, it leaves the key out, so a console that predates the setting keeps
+  working.
+
+Admin refuses to turn organizations off while one exists, with a 409 that
+names it, and so does a restore of a configuration backup. Delete each
+organization first, as [Delete](#delete) describes. Off closes only the pages
+and routes that manage organizations: it changes no rule of an account, so an
+organization that stayed would keep its members without a password, under its
+limit and its suspension, with no page to change them.
+
+To turn organizations on again, set `features.organizations` to `true`, or
+remove the key. Single sign-on works the same either way; see
+[Single Sign-On](sso.md).

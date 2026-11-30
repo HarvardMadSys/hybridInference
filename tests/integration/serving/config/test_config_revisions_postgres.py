@@ -22,7 +22,7 @@ from serving.observability import alert_runtime
 from tests.fixtures import postgres
 
 # A fixture the tests below request by name; imported for pytest, not called.
-from tests.unit.serving.observability.test_alert_runtime import (
+from tests.fixtures.alert_runtime import (
     boot,
     config_env,  # noqa: F401
     settle,

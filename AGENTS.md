@@ -157,7 +157,7 @@ picking example models or a provider.
 
 | Configuration | Owner |
 |---|---|
-| Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers, Playground MCP server store | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, `MCP_SERVERS`, as validated JSON |
+| Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, as validated JSON |
 | Provider keys, live routes, weights and model overrides | Admin Providers/Routing and the operational store |
 | Database connection and infrastructure wiring | `.env` and Docker Compose; persistent lifecycle choices in `.ops.env` |
 
@@ -174,8 +174,9 @@ and [configuration.md](docs/developer/configuration.md).
 ### 6.4 Tests: markers and tiers
 
 Tests mirror `apps/backend`: put one in the directory of the package it
-exercises, such as `tests/unit/serving/storage/` for `serving/storage/`
-([contributing.md](docs/developer/contributing.md#tests) has the rule).
+exercises, such as `tests/unit/serving/storage/` for `serving/storage/`. A test
+module never imports another; what several share goes in `tests/fixtures/`
+([contributing.md](docs/developer/contributing.md#tests) has both rules).
 
 `make test` skips tests marked `dbtest` (need PostgreSQL; mostly
 `tests/integration/`) and `external` (call live servers; `tests/external/`); opt

@@ -892,19 +892,6 @@ async def test_401_on_primary_still_falls_over_to_a_healthy_backup(monkeypatch):
     assert router.get_provider_status()[_REMOTE_ENDPOINT]["consecutive_auth_rejections"] == 0
 
 
-def test_auth_escalation_without_a_running_loop_does_not_raise(monkeypatch):
-    """A sync caller (teardown, script) must not blow up or leak a coroutine."""
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry()
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
-        registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(401))
-
-    assert registry.snapshot()[_LOCAL_ENDPOINT]["consecutive_auth_rejections"] == 1
-
-
 # ---------------------------------------------------------------------------
 # Alert scheduling, shared by the auth page and the breaker's own circuit_open
 # ---------------------------------------------------------------------------

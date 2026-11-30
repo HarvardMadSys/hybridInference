@@ -13,7 +13,7 @@ import pytest
 
 from serving.batch import dispatch
 from serving.servers.routers import anthropic_messages, responses
-from tests.unit.serving.batch.test_batch_dispatch import _body, _owner, _setup, _Upstream
+from tests.fixtures.batch_dispatch import _body, _owner, _setup, _Upstream
 
 
 @pytest.mark.parametrize("status,retryable", [(400, False), (429, True), (503, True)])

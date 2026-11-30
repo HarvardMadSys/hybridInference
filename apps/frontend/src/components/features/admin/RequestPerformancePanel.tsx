@@ -15,7 +15,7 @@ import { getErrorMessage } from '@/lib/utils/errors';
 import { formatLatency } from '@/components/features/console-shared/format';
 import { EndpointTrendCharts } from './EndpointTrendCharts';
 
-type MetricKind = 'ms' | 'tps';
+type MetricKind = 'ms' | 'tps' | 'tokens';
 
 function formatThroughput(tps?: number | null): string {
   if (tps == null) return '—';
@@ -29,22 +29,91 @@ function formatThroughput(tps?: number | null): string {
   return tps.toFixed(1);
 }
 
-function formatMetric(value: number | null | undefined, kind: MetricKind): string {
-  return kind === 'ms' ? formatLatency(value) : formatThroughput(value);
+/** Tokens per request: whole below a thousand, then "1.2k", "34k", "1.2M". */
+function formatTokens(tokens?: number | null): string {
+  if (tokens == null) return '—';
+  // The unit is chosen on the rounded figure, so 999.6 reads "1.0k" and
+  // 999,950 "1.0M" rather than "1000" and "1000k".
+  if (tokens < 999.5) return `${Math.round(tokens)}`;
+  if (tokens < 999_950) {
+    const k = tokens / 1000;
+    return `${k < 99.95 ? k.toFixed(1) : Math.round(k)}k`;
+  }
+  return `${(tokens / 1_000_000).toFixed(1)}M`;
 }
 
+function formatMetric(value: number | null | undefined, kind: MetricKind): string {
+  if (kind === 'ms') return formatLatency(value);
+  return kind === 'tps' ? formatThroughput(value) : formatTokens(value);
+}
+
+/**
+ * The column groups after Reqs, in order: the two timings, then the shape of
+ * the requests they were measured on. `title` explains a group whose samples
+ * are not simply "every request".
+ */
+const METRIC_COLUMNS: ReadonlyArray<{
+  key: keyof Pick<
+    AdminRequestPerfGroup,
+    | 'ttft_ms'
+    | 'decode_throughput_tps'
+    | 'prompt_tokens'
+    | 'cache_read_tokens'
+    | 'completion_tokens'
+  >;
+  label: string;
+  kind: MetricKind;
+  title?: string;
+}> = [
+  { key: 'ttft_ms', label: 'TTFT', kind: 'ms' },
+  { key: 'decode_throughput_tps', label: 'Decode (tok/s)', kind: 'tps' },
+  {
+    key: 'prompt_tokens',
+    label: 'Input (tok)',
+    kind: 'tokens',
+    title: 'Input tokens per request, cached tokens included',
+  },
+  {
+    key: 'cache_read_tokens',
+    label: 'Cached (tok)',
+    kind: 'tokens',
+    title: 'Input tokens read from cache per request, over the requests whose provider reported it',
+  },
+  {
+    key: 'completion_tokens',
+    label: 'Output (tok)',
+    kind: 'tokens',
+    title: 'Output tokens per request',
+  },
+];
+const STAT_LABELS = ['Mean', 'Median', 'P10', 'P90'] as const;
+// Model, Endpoint and Reqs, then four statistics per metric.
+const COLUMN_COUNT = 3 + METRIC_COLUMNS.length * STAT_LABELS.length;
+
 /** Mean / median / P10 / P90 cells for one metric of one served route. */
-function MetricCells({ dist, kind }: { dist: AdminRequestPerfDistribution; kind: MetricKind }) {
+function MetricCells({
+  dist,
+  kind,
+}: {
+  // Undefined when the gateway predates the metric.
+  dist: AdminRequestPerfDistribution | undefined;
+  kind: MetricKind;
+}) {
   // A group can have traffic but no measurable samples (e.g. every response
   // decoded in under the throughput floor), so render the whole metric as
   // undefined rather than four zeros.
   const values: Array<number | null> =
-    dist.count > 0 ? [dist.mean, dist.p50, dist.p10, dist.p90] : [null, null, null, null];
+    dist && dist.count > 0 ? [dist.mean, dist.p50, dist.p10, dist.p90] : [null, null, null, null];
   return (
     <>
       {values.map((value, index) => (
         <td
           key={index}
+          title={
+            dist && index === 0
+              ? `Measured on ${dist.count.toLocaleString()} request(s)`
+              : undefined
+          }
           className={`whitespace-nowrap px-2 py-2 text-right text-[11px] tabular-nums text-gray-700 ${
             index === 0 ? 'border-l border-gray-100' : ''
           }`}
@@ -70,11 +139,18 @@ export function routeKeyOf(route: { model_id: string; endpoint_id: string }): st
 }
 
 function sampleSummary(group: AdminRequestPerfGroup): string {
-  return (
-    `${group.request_count.toLocaleString()} successful streaming request(s); ` +
-    `TTFT measured on ${group.ttft_ms.count.toLocaleString()}, ` +
-    `decode throughput on ${group.decode_throughput_tps.count.toLocaleString()}`
-  );
+  const parts = [
+    `TTFT measured on ${group.ttft_ms.count.toLocaleString()}`,
+    `decode throughput on ${group.decode_throughput_tps.count.toLocaleString()}`,
+  ];
+  // A gateway older than the request shape sends neither figure.
+  if (group.prompt_tokens) {
+    parts.push(
+      `token usage on ${group.prompt_tokens.count.toLocaleString()}`,
+      `cached tokens on ${(group.cache_read_tokens?.count ?? 0).toLocaleString()}`,
+    );
+  }
+  return `${group.request_count.toLocaleString()} successful streaming request(s); ${parts.join(', ')}`;
 }
 
 /**
@@ -107,8 +183,10 @@ function windowParams(perfWindow: PerfWindow): { days?: number; hours?: number }
 }
 
 /**
- * Per-(model, endpoint) TTFT and decode-throughput summary for the Recent
- * Requests tab.
+ * Per-(model, endpoint) TTFT, decode-throughput and request-shape summary for
+ * the Recent Requests tab. The shape (input, cached and output tokens per
+ * request) sits beside the timings because it is what explains them: a route
+ * is slow to its first token when its prompts are long and uncached.
  *
  * Follows the tab's user / model / type filters so the summary describes the
  * rows below it, but not its lookback: this panel measures over its own window
@@ -299,11 +377,12 @@ export function RequestPerformancePanel({
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 px-4 py-3">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">
-            Per-endpoint TTFT &amp; decode throughput
+            Per-endpoint TTFT, decode throughput &amp; request shape
           </h2>
           <p className="text-[11px] text-gray-400">
             Successful streaming requests over the last {perfWindow.label}, split by the model and
-            endpoint that served them. Select a route to see it over time
+            endpoint that served them, with the tokens each request read and wrote. Select a route
+            to see its timings over time
             {outcome !== 'all' ? ' (not narrowed by the outcome filter)' : ''}.
           </p>
         </div>
@@ -365,24 +444,22 @@ export function RequestPerformancePanel({
                   >
                     Reqs
                   </th>
-                  <th
-                    colSpan={4}
-                    className="border-l border-gray-200 px-2 pt-2 text-center text-[11px] font-medium uppercase tracking-wider text-gray-500"
-                  >
-                    TTFT
-                  </th>
-                  <th
-                    colSpan={4}
-                    className="border-l border-gray-200 px-2 pt-2 text-center text-[11px] font-medium uppercase tracking-wider text-gray-500"
-                  >
-                    Decode (tok/s)
-                  </th>
+                  {METRIC_COLUMNS.map((metric) => (
+                    <th
+                      key={metric.key}
+                      colSpan={STAT_LABELS.length}
+                      title={metric.title}
+                      className="whitespace-nowrap border-l border-gray-200 px-2 pt-2 text-center text-[11px] font-medium uppercase tracking-wider text-gray-500"
+                    >
+                      {metric.label}
+                    </th>
+                  ))}
                 </tr>
                 <tr className="border-b border-gray-200">
-                  {(['ttft', 'decode'] as const).map((metric) =>
-                    ['Mean', 'Median', 'P10', 'P90'].map((label, index) => (
+                  {METRIC_COLUMNS.map((metric) =>
+                    STAT_LABELS.map((label, index) => (
                       <th
-                        key={`${metric}-${label}`}
+                        key={`${metric.key}-${label}`}
                         className={`px-2 pb-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-400 ${
                           index === 0 ? 'border-l border-gray-200' : ''
                         }`}
@@ -433,12 +510,17 @@ export function RequestPerformancePanel({
                         >
                           {group.request_count.toLocaleString()}
                         </td>
-                        <MetricCells dist={group.ttft_ms} kind="ms" />
-                        <MetricCells dist={group.decode_throughput_tps} kind="tps" />
+                        {METRIC_COLUMNS.map((metric) => (
+                          <MetricCells
+                            key={metric.key}
+                            dist={group[metric.key]}
+                            kind={metric.kind}
+                          />
+                        ))}
                       </tr>
                       {isExpanded && (
                         <tr className="border-b border-gray-100 bg-gray-50/40">
-                          <td colSpan={11} className="px-4 py-3">
+                          <td colSpan={COLUMN_COUNT} className="px-4 py-3">
                             {trendLoading.has(routeKey) && !routeTrend ? (
                               <p className="py-6 text-center text-[12px] text-gray-400">
                                 Loading trend…

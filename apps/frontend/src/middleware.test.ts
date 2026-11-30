@@ -95,6 +95,7 @@ describe('which requests reach the middleware', () => {
       '/public-stats',
       '/public-openinfra',
       '/public-openinfra/history',
+      '/public-openinfra/requests',
       '/internal/openinfra/ingest',
       '/site-assets/logo.svg',
       '/pgadmin',

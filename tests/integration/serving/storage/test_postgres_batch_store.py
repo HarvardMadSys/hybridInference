@@ -30,7 +30,7 @@ from serving.storage.batch_store import (
     BatchOwnerUnavailable,
     BatchStore,
 )
-from tests.fixtures import postgres
+from tests.fixtures import batch_results, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -395,36 +395,6 @@ async def test_a_users_batches_list_newest_first_in_pages(store):
     assert [b["id"] for b in await store.list_batches(user_id="bob", limit=10)] == [theirs]
 
 
-async def test_results_page_through_items_in_submission_order(store):
-    created = await _create(store, _items(_model(), 5))
-
-    first = await store.list_results(created["id"], limit=2)
-    rest = await store.list_results(created["id"], after=first[-1]["id"], limit=10)
-
-    assert [r["custom_id"] for r in first + rest] == [f"req-{i}" for i in range(5)]
-    ids = [r["id"] for r in first + rest]
-    assert ids == sorted(ids)
-    assert first[0] == {
-        "id": ids[0],
-        "custom_id": "req-0",
-        "status": "queued",
-        "status_code": None,
-        "response": None,
-        "error": None,
-        "prompt_tokens": None,
-        "completion_tokens": None,
-        "cost_usd": None,
-        "request_id": None,
-        "completed_at": None,
-        "usage": None,
-        "cost_status": None,
-        "attempts": 0,
-        "model_id": created["model_ids"][0],
-    }
-    assert await store.list_results(created["id"], after=ids[-1]) == []
-    assert await store.list_results("batch_unknown") == []
-
-
 async def test_a_result_page_is_cut_by_the_size_of_its_items(store):
     """Pages by bytes as well as by count, the first item always, the rest as they fit."""
     model = _model()
@@ -443,7 +413,6 @@ async def test_a_result_page_is_cut_by_the_size_of_its_items(store):
             status_code=200,
         )
     batch_id = created["id"]
-    (one,) = await store.list_results(batch_id, limit=1)
     size = len(json.dumps(big))
 
     # Two of these fit in a budget of two and a half; the page says more follow.
@@ -451,9 +420,9 @@ async def test_a_result_page_is_cut_by_the_size_of_its_items(store):
     assert [r["custom_id"] for r in page] == ["req-0", "req-1"]
     assert more is True
     assert all(r["bytes"] > size * 0.5 for r in page)
-    # The response is left as text, and decodes to what list_results reads.
+    # The response is left as text, and decodes to what was stored.
     assert "response" not in page[0]
-    assert batch_store.load_response(page[0])["response"] == one["response"] == big
+    assert batch_store.load_response(page[0])["response"] == big
     # One larger than the whole budget still comes, alone.
     page, more = await store.result_page(batch_id, max_bytes=10, after=page[-1]["id"])
     assert [r["custom_id"] for r in page] == ["req-2"]
@@ -603,7 +572,9 @@ async def test_nul_characters_round_trip_through_every_payload_column(pool, stor
     )
     assert await _complete(store, failed, error=error)
 
-    results = {item["custom_id"]: item for item in await store.list_results(created["id"])}
+    results = {
+        item["custom_id"]: item for item in await batch_results.read_all(store, created["id"])
+    }
     assert results["nul-ok"]["response"] == response
     assert results["nul-ok"]["error"] is None
     assert results["nul-error"]["response"] is None
@@ -1160,7 +1131,7 @@ async def test_completions_count_cost_and_complete_the_batch(store):
     assert (done["completed_count"], done["failed_count"]) == (2, 1)
     assert done["cost_usd"] == pytest.approx(0.75)
 
-    results = {r["custom_id"]: r for r in await store.list_results(created["id"])}
+    results = {r["custom_id"]: r for r in await batch_results.read_all(store, created["id"])}
     ok = results["req-0"]
     assert ok["status"] == "completed"
     assert ok["status_code"] == 200
@@ -1201,7 +1172,7 @@ async def test_a_non_finite_cost_is_not_added_to_the_batch(store):
 
     batch = await store.get_batch(created["id"])
     assert batch["cost_usd"] == pytest.approx(0.5)
-    assert (await store.list_results(created["id"]))[0]["cost_usd"] is None
+    assert (await batch_results.read_all(store, created["id"]))[0]["cost_usd"] is None
 
 
 async def test_a_retry_keeps_the_attempt_and_a_release_hands_it_back(pool, store):
@@ -1402,7 +1373,7 @@ async def test_fail_batch_fails_the_queued_items_and_lets_running_ones_finish(po
     assert failed["failed_at"] is not None
     assert failed["error"] == unauthorized
     assert failed["failed_count"] == 1
-    third = (await store.list_results(created["id"]))[2]
+    third = (await batch_results.read_all(store, created["id"]))[2]
     assert third["status"] == "failed"
     assert third["error"]["code"] == "batch_failed"
     assert third["completed_at"] is not None
@@ -1522,7 +1493,8 @@ async def test_sweep_expires_overdue_batches(pool, store):
     assert expired["expired_at"] is not None
     assert expired["failed_count"] == 2
     assert await _statuses(pool, overdue["id"]) == ["running", "expired", "expired"]
-    assert (await store.list_results(overdue["id"]))[1]["error"]["code"] == "batch_expired"
+    second = (await batch_results.read_all(store, overdue["id"]))[1]
+    assert second["error"]["code"] == "batch_expired"
     assert (await store.get_batch(on_time["id"]))["status"] == "validating"
 
     # The item already running finishes normally; the batch stays expired.
@@ -2172,7 +2144,7 @@ async def test_a_batch_stores_responses_up_to_its_budget_then_none(pool, store):
     assert store.result_budget_spent(created["id"], budget)
     assert await complete(claimed[3], {"small": True})
 
-    results = {r["id"]: r for r in await store.list_results(created["id"])}
+    results = {r["id"]: r for r in await batch_results.read_all(store, created["id"])}
     assert [results[i["id"]]["status"] for i in claimed] == [
         "completed",
         "completed",
@@ -2250,7 +2222,7 @@ async def test_an_overflow_rolled_back_leaves_the_batch_budget_unspent(pool, sto
     # and a later response that fits is stored.
     assert not store.result_budget_spent(created["id"], budget)
     assert await complete(later, small)
-    results = {r["id"]: r for r in await store.list_results(created["id"])}
+    results = {r["id"]: r for r in await batch_results.read_all(store, created["id"])}
     assert results[later["id"]]["status"] == "completed"
     assert results[later["id"]]["response"] == small
     assert results[overflow["id"]]["status"] == "running"
@@ -2275,7 +2247,7 @@ async def test_an_overflow_from_a_stale_claim_leaves_the_batch_budget_unspent(po
 
     # The current claim's response, which fits, is stored.
     assert await complete(reclaimed, small, attempt=reclaimed["attempt_seq"] + 1)
-    results = {r["id"]: r for r in await store.list_results(created["id"])}
+    results = {r["id"]: r for r in await batch_results.read_all(store, created["id"])}
     assert results[reclaimed["id"]]["status"] == "completed"
     assert results[reclaimed["id"]]["response"] == small
 
@@ -2326,7 +2298,7 @@ async def test_a_rolled_back_response_is_not_counted_by_the_completion_waiting_o
     # The first rolled back and counted nothing: the second finds the whole
     # budget free and stores its response.
     assert await second
-    results = {r["id"]: r for r in await store.list_results(created["id"])}
+    results = {r["id"]: r for r in await batch_results.read_all(store, created["id"])}
     assert results[waiting["id"]]["status"] == "completed"
     assert results[waiting["id"]]["response"] == response
     assert results[failing["id"]]["status"] == "running"
@@ -2429,7 +2401,7 @@ async def test_a_committed_overflow_spends_the_budget_before_the_next_completion
             assert await following
     assert not judged_early, "the next completion was judged before the overflow published"
 
-    results = {r["id"]: r for r in await store.list_results(created["id"])}
+    results = {r["id"]: r for r in await batch_results.read_all(store, created["id"])}
     assert results[later["id"]]["status"] == "failed"
     assert results[later["id"]]["error"]["code"] == "result_too_large"
     assert results[later["id"]]["response"] is None
@@ -2450,7 +2422,7 @@ def _spendable_budget() -> int:
 async def _assert_refused_small(store: BatchStore, complete, batch_id: str, item) -> None:
     small = {"text": "s" * 100}
     assert await complete(item, small)
-    results = {r["id"]: r for r in await store.list_results(batch_id)}
+    results = {r["id"]: r for r in await batch_results.read_all(store, batch_id)}
     assert results[item["id"]]["status"] == "failed"
     assert results[item["id"]]["error"]["code"] == "result_too_large"
     assert results[item["id"]]["response"] is None
@@ -2544,7 +2516,7 @@ async def test_concurrent_completions_of_a_batch_share_its_budget(pool, store):
 
     assert all(await asyncio.gather(complete(one, response), complete(two, response)))
 
-    results = await store.list_results(created["id"])
+    results = await batch_results.read_all(store, created["id"])
     assert sorted(r["status"] for r in results) == ["completed", "failed"]
     (refused,) = [r for r in results if r["status"] == "failed"]
     assert refused["error"]["code"] == "result_too_large"
@@ -2576,7 +2548,7 @@ async def test_a_new_process_counts_the_responses_a_batch_already_stored(pool, s
         # Room for exactly this one response, and none for the one stored.
         max_batch_result_bytes=len(json.dumps(response)),
     )
-    (_, result) = await fresh.list_results(created["id"])
+    (_, result) = await batch_results.read_all(fresh, created["id"])
     assert result["error"]["code"] == "result_too_large"
 
 

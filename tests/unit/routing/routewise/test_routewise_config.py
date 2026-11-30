@@ -155,7 +155,7 @@ def _router_for_alpha(alpha: float) -> tuple[RouteWiseRouter, str, str]:
         config=RouteWiseConfig(budget_alpha=alpha),
     )
     for _ in range(25):
-        router.predictor.update("routewise-demo", 500)
+        router.predictor.update("routewise-demo", prompt_tokens=0, output_tokens=500)
     endpoints = sorted(router._latency_profiles)
     assert len(endpoints) == 2, endpoints
     premium, budget = endpoints  # local-18351 sorts before local-18352

@@ -17,7 +17,7 @@ from serving.servers.deps import get_db_logger
 from serving.servers.routers import openinfra
 from tests.fixtures import postgres
 from tests.fixtures.application_documents import seed_site
-from tests.integration.serving.openinfra.test_openinfra_store_postgres import TABLES
+from tests.fixtures.openinfra_store import TABLES
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -153,3 +153,39 @@ async def test_dropped_request_events_are_counted_in_the_answer(client, caplog):
     )
     assert stored.json() == {"ok": True, "gpus": 0, "sglang": 1, "requests_dropped": 1}
     assert "dropped 1 request events" in caplog.text
+
+
+async def test_an_engines_kept_requests_are_served_by_its_id(client):
+    taken = int(time.time() * 1000)
+    snapshot = {
+        "ts": taken,
+        "sglang": [
+            {
+                "server": {"id": "node-a-glm", "node_id": "node-a", "engine": "vllm"},
+                "metrics": {"num_running_reqs": 1},
+                "requests": [
+                    {"ts": taken - i * 1_000, "input_len": 100 + i, "e2e_s": 1.0} for i in range(3)
+                ],
+            }
+        ],
+    }
+    stored = await client.post(
+        "/internal/openinfra/ingest", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    assert stored.status_code == 200
+
+    listed = await client.get("/public-openinfra/requests", params={"engine": "node-a-glm"})
+    assert listed.status_code == 200
+    assert listed.headers["cache-control"] == "public, max-age=5"
+    doc = listed.json()
+    assert doc["engine"] == "node-a-glm"
+    assert doc["kept"] == 200
+    assert [r["input_len"] for r in doc["requests"]] == [100, 101, 102]
+    assert {r["server_id"] for r in doc["requests"]} == {"node-a-glm"}
+
+    for params, code in (
+        ({"engine": "no-such-engine"}, 404),
+        ({"engine": "x" * 201}, 400),
+        ({}, 422),
+    ):
+        assert (await client.get("/public-openinfra/requests", params=params)).status_code == code

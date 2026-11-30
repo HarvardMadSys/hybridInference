@@ -88,7 +88,7 @@ export function ConsoleNav() {
   // who may read it; this only offers the way in.
   const organization = state.user?.organization;
   const organizationPages: NavItem[] =
-    organization?.role === 'admin'
+    features.organizations && organization?.role === 'admin'
       ? [{ href: '/dashboard/organization/overview', label: organization.name, named: true }]
       : [];
   const adminPages: NavItem[] = isAdmin

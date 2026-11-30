@@ -87,13 +87,6 @@ async function manifestRoutes(): Promise<string[]> {
     .sort();
 }
 
-/** The manifest entry a route file serves: `v1/[[...path]]` is the prefix `/v1`. */
-function manifestEntryOf(file: string): string {
-  const prefix = `/${file}`.replace(/\/\[\[\.\.\.[^\]]+\]\]$/, '');
-  const path = prefix.replace(/\[([^\]]+)\]/g, ':$1');
-  return `${prefix === `/${file}` ? 'exact' : 'prefix'} ${path}`;
-}
-
 function routeFilesUnder(dir: string): string[] {
   const app = join(__dirname, '../../app');
   return readdirSync(join(app, dir), { withFileTypes: true }).flatMap((entry) => {
@@ -130,10 +123,10 @@ it('lists every route file under the gateway’s prefixes', () => {
 });
 
 // deploy/public-paths.json is the list of public paths; these files are how
-// the console implements the part of its gateway paths that are not rewrites.
-it('lists exactly the gateway paths the public path manifest gives a route handler', async () => {
+// the console implements the part of its gateway paths that are not rewrites,
+// and next.config.public-paths.test.ts holds the files to it.
+it('looks under exactly the prefixes the public path manifest gives a route handler', async () => {
   const expected = await manifestRoutes();
-  expect(ROUTES.map(([file]) => manifestEntryOf(file)).sort()).toEqual(expected);
   expect([...GATEWAY_PREFIXES].sort()).toEqual(
     [...new Set(expected.map((entry) => topSegment(entry.split(' ')[1])))].sort(),
   );

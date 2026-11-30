@@ -32,6 +32,7 @@ const initialConfig: RuntimeSiteConfig = {
     agents: true,
     publicStats: false,
     openinfra: false,
+    organizations: true,
   },
 };
 
@@ -56,16 +57,5 @@ describe('SiteConfigProvider', () => {
     expect(screen.getByText('rag-off')).toBeInTheDocument();
     expect(screen.getByText('agents-on')).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('keeps the transition build fallback for isolated legacy consumers', () => {
-    render(
-      <SiteConfigProvider>
-        <Probe />
-      </SiteConfigProvider>,
-    );
-
-    expect(screen.getByText(buildTimeSiteConfig.branding.appName)).toBeInTheDocument();
-    expect(screen.getByText('agents-off')).toBeInTheDocument();
   });
 });

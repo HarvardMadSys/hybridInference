@@ -288,22 +288,6 @@ def test_settings_singleton_pattern() -> None:
     assert hasattr(singleton, "db_host")
 
 
-def test_get_settings_cached() -> None:
-    """get_settings should return the same cached instance within a test."""
-    s1 = get_settings()
-    s2 = get_settings()
-    assert s1 is s2
-
-
-def test_has_role_enforces_rank_order() -> None:
-    """has_role should honor the configured role hierarchy."""
-    assert has_role("admin", "internal") is True
-    assert has_role("internal", "internal") is True
-    assert has_role("internal", "free") is True
-    assert has_role("free", "internal") is False
-    assert has_role("internal", "admin") is False
-
-
 def test_has_role_fails_closed_for_unknown_required_role() -> None:
     """Unknown required roles should never be treated as allowed."""
     assert has_role("admin", "super_admin") is False

@@ -11,7 +11,7 @@ import pytest_asyncio
 
 from serving.openinfra import archive, import_d1
 from tests.fixtures import postgres
-from tests.integration.serving.openinfra.test_openinfra_store_postgres import TABLES
+from tests.fixtures.openinfra_store import TABLES
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 

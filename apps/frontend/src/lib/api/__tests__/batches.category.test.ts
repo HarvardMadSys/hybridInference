@@ -60,11 +60,9 @@ describe('a category-filtered list', () => {
   });
 });
 
-describe('an unfiltered list, or one by exact status', () => {
+describe('an unfiltered list', () => {
   it('works against an older gateway as before', async () => {
-    vi.mocked(fetchWithAuth).mockResolvedValueOnce(OLD()).mockResolvedValueOnce(OLD());
+    vi.mocked(fetchWithAuth).mockResolvedValueOnce(OLD());
     expect((await listMyBatches(null, 20, {})).data).toHaveLength(1);
-    expect((await listMyBatches(null, 20, { status: 'completed' })).data).toHaveLength(1);
-    expect(vi.mocked(fetchWithAuth).mock.calls[1][1]).toContain('status=completed');
   });
 });

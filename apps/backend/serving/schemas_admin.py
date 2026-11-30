@@ -1106,6 +1106,22 @@ class AdminRequestPerfGroup(BaseModel):
     request_count: int
     ttft_ms: AdminRequestPerfDistribution
     decode_throughput_tps: AdminRequestPerfDistribution
+    # The shape of the same requests, in tokens per request: what each asked the
+    # route to read and write, which is what its TTFT and decode rate answer to.
+    # ``prompt_tokens`` is the whole input, cached tokens included, and
+    # ``cache_read_tokens`` the part of it read from cache. Input and output are
+    # defined on requests whose usage was reported (a positive prompt count);
+    # the cached part only where the provider also said how much it reused, so
+    # an endpoint that never reports caching shows no figure instead of zeros.
+    prompt_tokens: AdminRequestPerfDistribution = Field(
+        default_factory=lambda: AdminRequestPerfDistribution(count=0)
+    )
+    cache_read_tokens: AdminRequestPerfDistribution = Field(
+        default_factory=lambda: AdminRequestPerfDistribution(count=0)
+    )
+    completion_tokens: AdminRequestPerfDistribution = Field(
+        default_factory=lambda: AdminRequestPerfDistribution(count=0)
+    )
 
 
 class AdminRequestPerfBreakdownResponse(BaseModel):
@@ -1947,12 +1963,37 @@ class ModelVisibilityItem(BaseModel):
     baseline_required_role: str
     override_required_role: str | None = None
     effective_required_role: str
+    #: The applications the model is reserved for (``API_KEY_AUTHORIZATION_RESERVED_MODELS``):
+    #: only their requests reach it. Empty when it is not reserved.
+    reserved_for: list[str] = Field(default_factory=list)
+
+
+class ReservationApplication(BaseModel):
+    """An application a model can be reserved for, as Admin lists it."""
+
+    #: Its callback's host, as the consent page names it.
+    application: str
+    #: Whether it has a secret. Without one it reaches no reserved model.
+    secret_configured: bool
+    #: Whether API key authorization still lists it. One taken off the list can
+    #: be removed from a reservation but not added to one.
+    listed: bool = True
 
 
 class ListModelVisibilityResponse(BaseModel):
     """Response payload for listing model visibility."""
 
     models: list[ModelVisibilityItem]
+    #: Every application a reservation names or may name.
+    applications: list[ReservationApplication] = Field(default_factory=list)
+
+
+class UpdateModelReservationRequest(BaseModel):
+    """Which applications a model is reserved for; empty removes the reservation."""
+
+    applications: list[str] = Field(default_factory=list, max_length=32)
+    #: The signed-in administrator's password: the reservation is a security setting.
+    password: str | None = Field(None, max_length=1024)
 
 
 class UpdateModelVisibilityRequest(BaseModel):

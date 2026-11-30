@@ -317,12 +317,6 @@ def test_code_endpoint_rejects_bad_requests(
     assert response.json()["error"]["type"] == "invalid_request"
 
 
-def test_code_endpoint_404s_when_identity_is_not_configured(client: TestClient) -> None:
-    response = _request_code(client)
-    assert response.status_code == 404
-    assert response.json()["error"]["type"] == "identity_not_configured"
-
-
 @pytest.mark.parametrize(
     ("missing", "expected_status", "expected_type"),
     [

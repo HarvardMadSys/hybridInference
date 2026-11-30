@@ -1249,7 +1249,7 @@ async def _load_request_perf_breakdown(
     batch_id: str | None = None,
     hours: int | None = None,
 ) -> AdminRequestPerfBreakdownResponse:
-    """Aggregate TTFT and decode throughput per served (model, endpoint) pair.
+    """Aggregate TTFT, decode throughput and request shape per served (model, endpoint).
 
     One grouped scan over the filtered window. Callers go through
     :func:`_get_cached_request_perf_breakdown` so a burst of filter changes does
@@ -1265,6 +1265,11 @@ async def _load_request_perf_breakdown(
     (see :func:`_decode_throughput_tps`), so a row's value and this summary
     can be reconciled. Embedding traffic never streams, so it drops out here
     regardless of ``request_type``.
+
+    The request shape (input, cached and output tokens per request) is
+    summarized over the same rows, so it describes the requests the timings
+    were measured on: a route whose TTFT is high because its prompts are long
+    shows both.
     """
     where_clauses, params, needs_user_join = _build_recent_requests_filters(
         days=days,
@@ -1301,7 +1306,20 @@ async def _load_request_perf_breakdown(
                         WHEN l.ttft_ms IS NOT NULL AND l.ttft_ms > 0
                             THEN l.ttft_ms::float
                     END AS ttft_ms,
-                    {_DECODE_THROUGHPUT_SQL} AS throughput_tps
+                    {_DECODE_THROUGHPUT_SQL} AS throughput_tps,
+                    -- Request shape. A positive prompt count is what says the
+                    -- usage was reported at all (as the provider cache figures
+                    -- read it), so a row without one adds nothing to any of
+                    -- the three; a NULL cache read is "not reported", not zero.
+                    CASE WHEN l.prompt_tokens > 0
+                        THEN l.prompt_tokens::float
+                    END AS input_tokens,
+                    CASE WHEN l.prompt_tokens > 0
+                        THEN l.cache_read_tokens::float
+                    END AS cached_tokens,
+                    CASE WHEN l.prompt_tokens > 0
+                        THEN l.completion_tokens::float
+                    END AS output_tokens
                 FROM api_logs l
                 {join_sql}{where_sql}
             )
@@ -1320,7 +1338,25 @@ async def _load_request_perf_breakdown(
                 AVG(throughput_tps) AS tp_mean,
                 percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])
                     WITHIN GROUP (ORDER BY throughput_tps)
-                    FILTER (WHERE throughput_tps IS NOT NULL) AS tp_percentiles
+                    FILTER (WHERE throughput_tps IS NOT NULL) AS tp_percentiles,
+
+                COUNT(input_tokens) AS in_count,
+                AVG(input_tokens) AS in_mean,
+                percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])
+                    WITHIN GROUP (ORDER BY input_tokens)
+                    FILTER (WHERE input_tokens IS NOT NULL) AS in_percentiles,
+
+                COUNT(cached_tokens) AS ca_count,
+                AVG(cached_tokens) AS ca_mean,
+                percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])
+                    WITHIN GROUP (ORDER BY cached_tokens)
+                    FILTER (WHERE cached_tokens IS NOT NULL) AS ca_percentiles,
+
+                COUNT(output_tokens) AS out_count,
+                AVG(output_tokens) AS out_mean,
+                percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[])
+                    WITHIN GROUP (ORDER BY output_tokens)
+                    FILTER (WHERE output_tokens IS NOT NULL) AS out_percentiles
             FROM base
             GROUP BY served_model, served_endpoint
             ORDER BY request_count DESC, served_model ASC, served_endpoint ASC
@@ -1337,6 +1373,9 @@ async def _load_request_perf_breakdown(
             request_count=int(row["request_count"] or 0),
             ttft_ms=_perf_distribution_from_row(row, "tt"),
             decode_throughput_tps=_perf_distribution_from_row(row, "tp"),
+            prompt_tokens=_perf_distribution_from_row(row, "in"),
+            cache_read_tokens=_perf_distribution_from_row(row, "ca"),
+            completion_tokens=_perf_distribution_from_row(row, "out"),
         )
         for row in rows[:_PERF_BREAKDOWN_MAX_GROUPS]
     ]

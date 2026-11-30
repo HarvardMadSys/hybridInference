@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import BaseModel, Field
 
 from serving.config.app_config import config_value
 from serving.config.app_config_registry import static_entry
@@ -308,11 +308,7 @@ class Rules(BaseModel):
     # itself, not on the failures leading to it. See AuthIpBlockedConfig.
     auth_ip_blocked: AuthIpBlockedConfig = Field(default_factory=AuthIpBlockedConfig)
     prefix_cache_pending_leak: PendingPrefixCacheLeakConfig = Field(
-        default_factory=PendingPrefixCacheLeakConfig,
-        validation_alias=AliasChoices(
-            "prefix_cache_pending_leak",
-            "pending_decisions_leak",
-        ),
+        default_factory=PendingPrefixCacheLeakConfig
     )
     tracked_task_failure_rate: TrackedTaskFailureRateConfig = Field(
         default_factory=TrackedTaskFailureRateConfig
@@ -433,6 +429,41 @@ class AdminActivity(BaseModel):
     lookback_days: int = Field(default=30, ge=1, le=365)
 
 
+#: The alert categories the daily report can take over from paging.
+ReportOnlyCategory = Literal["concurrency", "credential"]
+
+
+class DailyReport(BaseModel):
+    """The daily alert report (``serving.admin.daily_alert_report``).
+
+    **On by default.** Once a day, at ``hour_utc``, one card summarizes the
+    alerts since the last report from alert history: the ones held back for it
+    (``report_only``) and every other alert type, paged or not.
+
+    ``report_only`` names the categories that are no longer paged one by one
+    and appear only in the report (see
+    :mod:`serving.observability.report_only`):
+
+    * ``concurrency``: a provider circuit that opened because the upstream
+      refused the gateway for too many concurrent requests.
+    * ``credential``: an upstream refused the gateway's own credential
+      (``upstream_auth``), a provider circuit opened because the credential
+      was rejected or the account ran out of balance, and key-pool exhaustion
+      bursts, which only those refusals cause.
+
+    A held alert has to be counted somewhere, so nothing is held while the
+    report is off or alert history is not captured: those alerts then page as
+    before. An empty ``report_only`` keeps every alert paging and the report
+    still goes out.
+    """
+
+    enabled: bool = True
+    hour_utc: int = Field(default=13, ge=0, le=23)
+    report_only: list[ReportOnlyCategory] = Field(
+        default_factory=lambda: ["concurrency", "credential"]
+    )
+
+
 class AlertConfig(BaseModel):
     """Top-level alert config."""
 
@@ -440,6 +471,7 @@ class AlertConfig(BaseModel):
     state_changes: StateChanges = Field(default_factory=StateChanges)
     cost: CostSection = Field(default_factory=CostSection)
     admin_activity: AdminActivity = Field(default_factory=AdminActivity)
+    daily_report: DailyReport = Field(default_factory=DailyReport)
 
 
 def alert_config_from_data(raw: dict[str, Any]) -> AlertConfig:

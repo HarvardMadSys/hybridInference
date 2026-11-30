@@ -75,7 +75,7 @@ from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
-from serving.request_limits import messages_limit_problem
+from serving.protocols.request_limits import messages_limit_problem
 from serving.servers.auth import (
     _next_utc_midnight,
     verify_api_key,
@@ -2160,7 +2160,7 @@ async def execute_messages(
         return _messages_error(400, "Missing required field: messages")
     if body.get("max_tokens") is None:
         return _messages_error(400, "Missing required field: max_tokens")
-    # Element counts before anything walks the messages (serving/request_limits.py).
+    # Element counts before anything walks the messages (serving/protocols/request_limits.py).
     limit_problem = messages_limit_problem(body)
     if limit_problem is not None:
         return _messages_error(400, limit_problem)

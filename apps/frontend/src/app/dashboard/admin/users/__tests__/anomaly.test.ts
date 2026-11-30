@@ -7,9 +7,9 @@ describe('isAnomalous', () => {
     expect(isAnomalous(5.01, history)).toBe(true);
   });
 
-  it('does not flag exactly 5x today (strict >)', () => {
+  it('flags exactly 5x today: the threshold is inclusive', () => {
     const history = [1, 1, 1, 1, 1, 1, 1];
-    expect(isAnomalous(5.0, history)).toBe(true); // spec uses >=
+    expect(isAnomalous(5.0, history)).toBe(true);
   });
 
   it('does not flag below $1 floor', () => {
@@ -25,10 +25,5 @@ describe('isAnomalous', () => {
 
   it('does not flag when prior average is zero', () => {
     expect(isAnomalous(10, [0, 0, 0, 0])).toBe(false);
-  });
-
-  it('returns multiplier when anomalous', () => {
-    const history = [1, 1, 1, 1, 1, 1, 1];
-    expect(isAnomalous(10, history, { returnMultiplier: true })).toBe(10);
   });
 });

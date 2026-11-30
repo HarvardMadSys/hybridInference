@@ -40,8 +40,7 @@ from serving.shared_spend.ledger import SharedSpendLedger
 from serving.shared_spend.store import RECEIPT_RETENTION_SECONDS, OwnerHeardFrom
 from serving.storage.postgres_log import PostgresLogStore
 from serving.utils import context as req_ctx
-from tests.fixtures import postgres
-from tests.integration.serving.storage import test_shared_spend_postgres as _base
+from tests.fixtures import postgres, shared_spend_postgres as _base
 
 db = _base.db
 check = _base.check

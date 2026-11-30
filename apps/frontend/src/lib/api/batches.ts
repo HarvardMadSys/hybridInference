@@ -201,10 +201,9 @@ export async function getMyBatchCapabilities(): Promise<BatchCapabilities> {
   return jsonOrThrow<BatchCapabilities>(resp);
 }
 
-/** Filters of the batch list: a category (or exact status), and a name or exact id. */
+/** Filters of the batch list: a category, and a name or exact id. */
 interface MyBatchFilters {
   category?: BatchCategory | '';
-  status?: BatchStatus | '';
   q?: string;
 }
 
@@ -217,7 +216,6 @@ export async function listMyBatches(
   const params = new URLSearchParams({ limit: String(limit) });
   if (after) params.set('after', after);
   if (filters.category) params.set('category', filters.category);
-  if (filters.status) params.set('status', filters.status);
   if (filters.q?.trim()) params.set('q', filters.q.trim());
   const resp = await fetchWithAuth(API_BASE, `/user/batches?${params.toString()}`);
   const page = await jsonOrThrow<ConsoleBatchPage>(resp);
@@ -439,8 +437,11 @@ export interface PreflightReport {
   };
   params: Partial<Record<'temperature' | 'max_tokens', ParamDistribution>>;
   other_params: Record<string, number>;
-  /** Lines carrying a parameter past the first 50 that `other_params` lists. */
-  other_params_other_rows: number;
+  /**
+   * Lines carrying a parameter past the first 50 that `other_params` lists.
+   * Absent from a gateway older than that cap, which lists every parameter.
+   */
+  other_params_other_rows?: number;
   model_resolution: { requested: string; canonical: string } | null;
   valid: boolean;
   request_count: number;

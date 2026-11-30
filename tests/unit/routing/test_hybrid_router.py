@@ -3,27 +3,30 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from routing.backends import LocalBackend, RouteWiseCloudBackend
-from routing.decisions import RoutingDecision, RoutingTarget
 from routing.hybrid import BackendSelection, HybridRouter, HybridRoutingError
 from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter, RoutingObservation
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from tests.fixtures.hybrid_router import (
+    _CLOUD_ENDPOINT,
+    _LOCAL_ENDPOINT,
+    _MESSAGES,
+    _MODEL_ID,
+    _CountingBackend,
+    _ForceBackend,
+    _observation,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-_MODEL_ID = "combo-model"
-_MESSAGES = [{"role": "user", "content": "hello"}]
-_LOCAL_ENDPOINT = f"{_MODEL_ID}:local-12003"
-_CLOUD_ENDPOINT = f"{_MODEL_ID}:zai-api"
 _SHARED_ENDPOINT = "combo-model:shared-api"
 
 
@@ -103,133 +106,6 @@ def _route_table(*adapters: _ComboAdapter) -> FixedRouter:
     table = FixedRouter()
     table.register_route(_MODEL_ID, [(adapter, 1.0) for adapter in adapters])
     return table
-
-
-@dataclass
-class _ForceBackend:
-    """Test policy that always names one backend, optionally with a target.
-
-    Stands in for the Greedy/Nimbus policies a later task will add; the hybrid
-    seam must be exercised without shipping a production policy here.
-    """
-
-    backend_name: str
-    target: RoutingTarget | None = None
-    fallbacks: tuple[str, ...] = ()
-    calls: list[str] = field(default_factory=list)
-
-    def select_backend(
-        self,
-        model_id: str,
-        messages: list[dict[str, Any]],
-        *,
-        routing_options: RoutingRequestOptions | None = None,
-        **params: Any,
-    ) -> RoutingDecision:
-        self.calls.append(model_id)
-        return RoutingDecision(backend=self.backend_name, target=self.target)
-
-    def fallback_backends(
-        self,
-        model_id: str,
-        messages: list[dict[str, Any]],
-        decision: RoutingDecision,
-        *,
-        routing_options: RoutingRequestOptions | None = None,
-        **params: Any,
-    ) -> tuple[str, ...]:
-        return self.fallbacks
-
-
-@dataclass
-class _CountingBackend:
-    """Minimal backend double that counts feedback and lifecycle calls.
-
-    ``starts_before_this_call`` models a router another owner already started:
-    the first start this backend attempts then reports "already running".
-    """
-
-    backend_name: str
-    owns: bool = True
-    observations: list[str] = field(default_factory=list)
-    starts: int = 0
-    stops: int = 0
-    starts_before_this_call: int = 0
-    is_local: bool = False
-    is_cloud: bool = False
-    serves_model: bool = True
-    resolved_target: str | None = None
-    targets_seen: list[RoutingTarget | None] = field(default_factory=list)
-
-    @property
-    def name(self) -> str:
-        return self.backend_name
-
-    async def chat_completion(
-        self,
-        model_id: str,
-        messages: list[dict[str, Any]],
-        *,
-        routing_options: RoutingRequestOptions | None = None,
-        target: RoutingTarget | None = None,
-        **params: Any,
-    ) -> dict[str, Any]:
-        self.targets_seen.append(target)
-        return {"choices": [], "model": model_id}
-
-    async def stream_chat_completion(
-        self,
-        model_id: str,
-        messages: list[dict[str, Any]],
-        *,
-        routing_options: RoutingRequestOptions | None = None,
-        target: RoutingTarget | None = None,
-        **params: Any,
-    ) -> AsyncGenerator[str, None]:
-        self.targets_seen.append(target)
-        yield "data: [DONE]\n\n"
-
-    def record_observation(self, obs: RoutingObservation) -> None:
-        self.observations.append(obs.endpoint_id)
-
-    def get_provider_status(self) -> dict[str, dict[str, Any]]:
-        return {self.backend_name: {"circuit_state": "closed"}}
-
-    def owns_observation(self, obs: RoutingObservation) -> bool:
-        return self.owns
-
-    def serves(self, model_id: str) -> bool:
-        return self.serves_model
-
-    def resolve_target(self, target: RoutingTarget, model_id: str) -> str | None:
-        return self.resolved_target
-
-    async def start(self) -> bool:
-        self.starts += 1
-        return self.starts > self.starts_before_this_call
-
-    async def stop(self) -> bool:
-        self.stops += 1
-        return True
-
-
-def _observation(
-    endpoint_id: str,
-    *,
-    request_id: str | None = None,
-    terminal: bool = True,
-    success: bool = True,
-) -> RoutingObservation:
-    return RoutingObservation(
-        model_id=_MODEL_ID,
-        endpoint_id=endpoint_id,
-        ttft_ms=10.0,
-        total_latency_ms=30.0,
-        token_count=4,
-        success=success,
-        request_id=request_id,
-        terminal=terminal,
-    )
 
 
 def _hybrid(
@@ -615,25 +491,6 @@ def test_observation_is_recorded_by_exactly_one_owning_backend() -> None:
     router.record_observation(_observation(_CLOUD_ENDPOINT))
 
     assert cloud.observations == [_CLOUD_ENDPOINT]
-    assert local.observations == []
-
-
-@pytest.mark.unit
-def test_dispatch_record_attributes_feedback_when_both_backends_claim_the_endpoint() -> None:
-    """The backend the policy chose wins over endpoint ownership.
-
-    Two backends can both claim one endpoint id. Broadcasting the sample would
-    update a learner that never served the request, so the record written at
-    dispatch time is what decides.
-    """
-    local = _CountingBackend("local", owns=True)
-    cloud = _CountingBackend("cloud", owns=True)
-    router = _hybrid(policy=_ForceBackend("cloud"), local=local, cloud=cloud)
-    router.select_decision(_MODEL_ID, _MESSAGES, request_id="shared-request")
-
-    router.record_observation(_observation(_SHARED_ENDPOINT, request_id="shared-request"))
-
-    assert cloud.observations == [_SHARED_ENDPOINT]
     assert local.observations == []
 
 

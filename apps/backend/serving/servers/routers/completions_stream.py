@@ -37,7 +37,7 @@ from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
-from serving.openai_chat_serializer import resolve_mode, sanitize_chunk
+from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
 from serving.servers.routers.routing_info import (
     RoutingInfo,
     _provider_for_error,

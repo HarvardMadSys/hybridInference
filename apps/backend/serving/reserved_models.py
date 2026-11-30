@@ -34,13 +34,15 @@ the request is attributed to the presented key. The access check
 (:func:`serving.model_access.model_access_denial`) reads that name and never
 sees the secret.
 
-**A reservation only narrows.** A reserved model is refused to every other
-caller: another API key of the same account, the console's own session, an
-inference grant, an anonymous caller. Every other rule still applies to the
-application's requests: the role the model requires, the account's and the
-organization's disabled models, the key's, the project's and the user tags'
-allowlists. So a reservation can never open a model to anyone who could not
-already reach it.
+**A reservation offers the model through its applications, and nowhere else.**
+A reserved model is refused to every other caller: another API key of the same
+account, the console's own session, an inference grant, an anonymous caller.
+The application's requests are not held to the role the model requires, so a
+model kept for internal accounts everywhere else is offered to every user of
+the application; removing the reservation returns it to its role. Every other
+rule still applies to them: the account's and the organization's disabled
+models, the key's, the project's and the user tags' allowlists, and the
+account's quota.
 
 **What it does not do.** The application decides which program its server
 sends requests for. One that relays whatever its users run reaches the model
@@ -250,6 +252,61 @@ def _secret_matches(application: str, presented: Any) -> bool:
     return matched
 
 
+def reserved_for(canonical_model_id: str) -> list[str]:
+    """The applications a model is reserved for, sorted; empty when it is not reserved."""
+    return sorted(reserved_models().get(canonical_model_id, frozenset()))
+
+
+def known_applications() -> list[str]:
+    """The applications a model can be reserved for: those listed for API key authorization.
+
+    Named by their callbacks' hosts, sorted. An application whose callback was
+    taken off the list can still be removed from a reservation, but no longer
+    added to one: it can no longer obtain a key.
+    """
+    from serving.utils.key_authorization import callback_hosts
+
+    return sorted(callback_hosts())
+
+
+def application_has_secret(application: str) -> bool:
+    """Whether *application* has a usable secret, without which it reaches no reserved model."""
+    return bool(
+        _parse_secrets(config_value(ENV_APPLICATION_SECRETS) or "").get(application.lower())
+    )
+
+
+def same_entries(a: str, b: str) -> bool:
+    """Whether two values of the setting list the same entries in the same order.
+
+    Spacing and blank items aside, which the setting ignores.
+    """
+    return _entries(a) == _entries(b)
+
+
+def with_reservation(raw: str, canonical_model_id: str, applications: list[str]) -> str:
+    """The setting's value with *canonical_model_id* reserved for exactly *applications*.
+
+    Every other model's entries stay as written and in their order, unreadable
+    ones included: this edits one model, not the rest. The model's own entries
+    are all replaced, an entry that names no application among them (which
+    reserves it for nobody), so the result says exactly what was chosen. An
+    empty *applications* removes the reservation.
+    """
+    kept: list[str] = []
+    position: int | None = None
+    for entry in _entries(raw):
+        if _split(entry)[1] == canonical_model_id:
+            if position is None:
+                position = len(kept)
+            continue
+        kept.append(entry)
+    mine = [f"{application}{_SEPARATOR}{canonical_model_id}" for application in applications]
+    if position is None:
+        position = len(kept)
+    return ",".join(kept[:position] + mine + kept[position:])
+
+
 def key_application_of(row: Mapping[str, Any] | None) -> str | None:
     """Return the application that created the key an auth lookup describes, if any."""
     if not row:
@@ -278,6 +335,19 @@ def requesting_application(row: Mapping[str, Any] | None, headers: Any) -> str |
     except AttributeError:
         return None
     return application if _secret_matches(application, presented) else None
+
+
+def is_model_reserved_for(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:
+    """Return True if the request comes from an application the model is reserved for.
+
+    Such a request is not held to the role the model requires: the deployment
+    offers the model through that application to all of its users.
+    """
+    applications = reserved_models().get(canonical_model_id)
+    if not applications:
+        return False
+    application = (user_ctx or {}).get(KEY_APPLICATION_KEY)
+    return isinstance(application, str) and application.lower() in applications
 
 
 def is_model_reserved_from(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:

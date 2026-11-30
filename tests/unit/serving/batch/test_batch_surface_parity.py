@@ -20,7 +20,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.batch.dispatch import dispatch_item
 from serving.servers.auth import verify_api_key
 from serving.servers.routers import anthropic_messages, completions, embeddings, responses
-from tests.unit.serving.batch.test_batch_targets_dispatch import _BODIES, _owner, _setup
+from tests.fixtures.batch_targets import _BODIES, _owner, _setup
 
 _PATHS = {
     "chat": "/v1/chat/completions",

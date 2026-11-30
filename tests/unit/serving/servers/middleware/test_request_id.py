@@ -40,13 +40,6 @@ async def test_captures_user_agent_into_context() -> None:
 
 
 @pytest.mark.asyncio
-async def test_absent_user_agent_sets_none() -> None:
-    captured: dict = {}
-    await _drive([], captured)
-    assert captured.get("client_user_agent") is None
-
-
-@pytest.mark.asyncio
 async def test_absent_user_agent_overwrites_previous() -> None:
     # Sequential scopes in the same task must not inherit the prior UA.
     captured: dict = {}

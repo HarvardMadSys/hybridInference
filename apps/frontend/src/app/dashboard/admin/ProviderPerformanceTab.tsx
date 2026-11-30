@@ -670,7 +670,7 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
   );
 }
 
-export function ProviderPerformanceTab({ refreshKey = 0 }: { refreshKey?: number } = {}) {
+export function ProviderPerformanceTab() {
   const [allProviders, setAllProviders] = useState<string[]>([]);
   const [providerDisplayNames, setProviderDisplayNames] = useState<Record<string, string>>({});
   const [allPairs, setAllPairs] = useState<{ provider: string; model_id: string }[]>([]);
@@ -681,10 +681,7 @@ export function ProviderPerformanceTab({ refreshKey = 0 }: { refreshKey?: number
   const [error, setError] = useState<string | null>(null);
   const [initializing, setInitializing] = useState(true);
   // Only the selected provider's series: all of them together run to megabytes.
-  const fetchTtftScatter = useCallback(
-    (opts: { refresh?: boolean }) => getTtftScatter({ ...opts, provider }),
-    [provider],
-  );
+  const fetchTtftScatter = useCallback(() => getTtftScatter({ provider }), [provider]);
   const {
     data: ttftScatterView,
     busy: ttftScatterLoading,
@@ -694,16 +691,12 @@ export function ProviderPerformanceTab({ refreshKey = 0 }: { refreshKey?: number
   const [modelRows, setModelRows] = useState<Record<string, ProviderStatsRow[]>>({});
   const [observability, setObservability] = useState<ProviderObservabilityResponse | null>(null);
 
-  // The server keeps the scatter for a few minutes; an explicit refresh of the
-  // page (a new refreshKey) asks it to recompute, and the new one replaces it
-  // once computed. Switching provider only reads what the server keeps.
-  const scatterRefreshKey = useRef(0);
+  // The server keeps the scatter for a few minutes; switching provider reads
+  // what it keeps.
   useEffect(() => {
     if (!provider) return;
-    const refresh = refreshKey !== scatterRefreshKey.current;
-    scatterRefreshKey.current = refreshKey;
-    void loadTtftScatter(refresh);
-  }, [loadTtftScatter, provider, refreshKey]);
+    void loadTtftScatter();
+  }, [loadTtftScatter, provider]);
 
   const providerModels = useMemo(
     () =>
@@ -809,13 +802,13 @@ export function ProviderPerformanceTab({ refreshKey = 0 }: { refreshKey?: number
     if (initializing) return;
     if (!provider) return;
     void loadData(provider, range);
-  }, [provider, range, loadData, initializing, refreshKey]);
+  }, [provider, range, loadData, initializing]);
 
   useEffect(() => {
     if (initializing) return;
     if (!provider) return;
     void loadObservability(provider, range, model);
-  }, [provider, range, model, loadObservability, initializing, refreshKey]);
+  }, [provider, range, model, loadObservability, initializing]);
 
   // Until the switched-to provider's answer arrives, the view still holds the
   // previous provider's series.

@@ -74,6 +74,7 @@ describe('the rewrites', () => {
       '/public-stats',
       '/public-openinfra',
       '/public-openinfra/history',
+      '/public-openinfra/requests',
     ]);
   });
 

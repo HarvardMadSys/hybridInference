@@ -173,32 +173,12 @@ describe('ProviderPerformanceTab', () => {
     onTestFinished(() => {
       vi.mocked(getProviderStats).mockImplementation(stats);
     });
-    // Opened by a refresh of the page, which asks the server to recompute.
-    render(<ProviderPerformanceTab refreshKey={1} />);
+    render(<ProviderPerformanceTab />);
 
-    await waitFor(() =>
-      expect(getTtftScatter).toHaveBeenCalledWith({ refresh: true, provider: 'openai' }),
-    );
+    await waitFor(() => expect(getTtftScatter).toHaveBeenCalledWith({ provider: 'openai' }));
     chooseOption('Provider', /zai/);
 
-    // A switch only reads what the server keeps; it does not recompute again.
-    await waitFor(() =>
-      expect(getTtftScatter).toHaveBeenLastCalledWith({ refresh: false, provider: 'zai' }),
-    );
-    expect(getTtftScatter).toHaveBeenCalledTimes(2);
-  });
-
-  it('asks the server to recompute the scatter on a refresh of the page', async () => {
-    const { rerender } = render(<ProviderPerformanceTab />);
-    await waitFor(() =>
-      expect(getTtftScatter).toHaveBeenCalledWith({ refresh: false, provider: 'openai' }),
-    );
-
-    rerender(<ProviderPerformanceTab refreshKey={1} />);
-
-    await waitFor(() =>
-      expect(getTtftScatter).toHaveBeenLastCalledWith({ refresh: true, provider: 'openai' }),
-    );
+    await waitFor(() => expect(getTtftScatter).toHaveBeenLastCalledWith({ provider: 'zai' }));
     expect(getTtftScatter).toHaveBeenCalledTimes(2);
   });
 });

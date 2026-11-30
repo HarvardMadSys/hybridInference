@@ -17,7 +17,7 @@ import pytest
 from serving import accounting, quota
 from serving.accounting import AccountingPolicy
 from serving.spend_ledger import ledger_for
-from tests.unit.serving.servers.routers.test_playground_access import (
+from tests.fixtures.playground import (
     INTERNAL,
     _chat,
     _client,

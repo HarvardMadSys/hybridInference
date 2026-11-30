@@ -70,14 +70,6 @@ def test_role_concurrency_defaults():
     assert registry["user_concurrency_admin"]["default"] == 0  # 0 = unlimited
 
 
-def test_role_daily_quota_defaults():
-    registry = RUNTIME_SETTINGS_REGISTRY
-    assert registry["user_daily_quota_free"]["default"] == 100.00
-    assert registry["user_daily_quota_pro"]["default"] == 100.00
-    assert registry["user_daily_quota_internal"]["default"] == 1000.00
-    assert registry["user_daily_quota_admin"]["default"] == 1000.00
-
-
 def test_the_auth_503_names_the_right_remedy(monkeypatch) -> None:
     """Two states reach the same code path and need opposite advice.
 

@@ -53,7 +53,8 @@ from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/admin")
+# Each route 404s while the deployment has organizations off.
+router = APIRouter(prefix="/admin", dependencies=[Depends(organizations.require_enabled)])
 
 #: What the list can be ordered by: the keys of ``organizations.ORGANIZATION_ORDER``.
 OrganizationOrder = Literal["name", "members", "requests", "spend", "month_spend"]

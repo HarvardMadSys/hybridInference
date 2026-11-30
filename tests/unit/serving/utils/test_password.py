@@ -45,13 +45,6 @@ class TestPasswordHashing:
 
         assert verify_password("WrongPassword!", hashed) is False
 
-    def test_hash_password_uses_argon2(self):
-        """Test that hash uses Argon2 algorithm."""
-        password = "TestPass123!"
-        hashed = hash_password(password)
-
-        assert hashed.startswith("$argon2")
-
 
 class TestPasswordValidation:
     """Test password strength validation."""

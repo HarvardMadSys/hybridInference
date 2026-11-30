@@ -1566,10 +1566,8 @@ def register_from_models_document(
             # boot, from a change whose whole purpose is to hand the cloud
             # agent a translation table.
             #
-            # So: warn here, fail in CI against the shipped configuration
-            # (`test_shipped_config_has_no_ambiguous_alias`), and make it
-            # fail-closed at startup only once the live configs are known
-            # clean. Routing is untouched either way.
+            # So: warn here, and make it fail-closed at startup only once the
+            # live configs are known clean. Routing is untouched either way.
             for alias in aliases:
                 previous = alias_owner.get(str(alias))
                 if previous is not None and previous != model_id:

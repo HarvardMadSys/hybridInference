@@ -8,7 +8,11 @@ console's ``/openinfra`` page replaces, so a reader of either knows the other:
   host, GPU and engine (``sglang``, which holds vLLM engines too), the requests
   and tokens served in the last hour and day, and recent requests;
 - the history (:func:`build_history`): time series for GPUs, engines and
-  hosts, one point per ``grain_ms``;
+  hosts, one point per ``grain_ms``, the window's own spacing or the one
+  asked for;
+- an engine's requests (:func:`build_requests`): every request event the
+  database keeps for one engine, newest first, of which the dashboard lists
+  only the newest;
 - the export (:func:`build_export`): identities, served totals and the
   history of the last days, for an administrator to download.
 
@@ -245,14 +249,19 @@ async def build_dashboard(
     order: Sequence[str] = (),
     now: int | None = None,
 ) -> dict[str, Any]:
-    """The current state of every host, GPU and engine, with served totals and recent requests."""
+    """The current state of every host, GPU and engine, with served totals and recent requests.
+
+    ``request_shape`` summarizes those requests per engine over the last
+    :data:`~serving.openinfra.store.REQUEST_SHAPE_MS`: how many tokens one reads,
+    reuses from cache and writes.
+    """
     now = now_ms() if now is None else now
     nodes, gpus, engines = await store.load_snapshot(conn, retired=retired, now=now)
     served = await store.load_served(conn, retired=retired, now=now)
     engines = order_engines(engines, order, served_tokens(served))
-    requests = await store.load_recent_requests(
-        conn, [(engine["id"], engine.get("server_id") or engine["id"]) for engine in engines]
-    )
+    engine_ids = [(engine["id"], engine.get("server_id") or engine["id"]) for engine in engines]
+    requests = await store.load_recent_requests(conn, engine_ids)
+    shapes = await store.load_request_shapes(conn, engine_ids, now - store.REQUEST_SHAPE_MS)
     node_by_id = {node["id"]: node for node in nodes}
 
     online_gpus = [gpu for gpu in gpus if gpu["status"] != "offline"]
@@ -300,6 +309,38 @@ async def build_dashboard(
         "sglang": [_engine(engine, node_by_id.get(engine["node_id"])) for engine in engines],
         "served": served,
         "requests": requests,
+        "request_shape": {"window_ms": store.REQUEST_SHAPE_MS, "servers": shapes},
+    }
+
+
+async def build_requests(
+    conn: Any,
+    engine_id: str,
+    *,
+    retired: Sequence[str] = (),
+    now: int | None = None,
+) -> dict[str, Any] | None:
+    """Every request event kept for *engine_id*, newest first; ``None`` for no such engine.
+
+    A retired engine is no such engine. Its events are those the dashboard
+    lists under it, up to :data:`~serving.openinfra.store.REQUESTS_KEPT`.
+    """
+    now = now_ms() if now is None else now
+    if engine_id in retired:
+        return None
+    row = await conn.fetchrow(
+        "SELECT id, server_id FROM openinfra_engines WHERE id = $1", engine_id
+    )
+    if row is None:
+        return None
+    requests = await store.load_recent_requests(
+        conn, [(row["id"], row["server_id"] or row["id"])], limit=store.REQUESTS_KEPT
+    )
+    return {
+        "generated_at": now,
+        "engine": row["id"],
+        "kept": store.REQUESTS_KEPT,
+        "requests": requests,
     }
 
 
@@ -314,34 +355,51 @@ async def build_history(
     conn: Any,
     hours: float,
     *,
+    grain: int | None = None,
     node: str = "",
     retired: Sequence[str] = (),
     now: int | None = None,
 ) -> dict[str, Any]:
-    """The time series of the last *hours* (clamped), for every host or only *node*."""
+    """The time series of the last *hours* (clamped), for every host or only *node*.
+
+    One point per *grain* milliseconds when given, else at the window's own spacing.
+    """
     now = now_ms() if now is None else now
     history = await store.load_history(
-        conn, clamp_hours(hours), node=node, retired=retired, now=now
+        conn, clamp_hours(hours), grain=grain, node=node, retired=retired, now=now
     )
     return {"generated_at": now, **history}
+
+
+def export_days(days: float) -> int:
+    """The whole days an export of *days* covers: rounded, within 1 to :data:`MAX_EXPORT_DAYS`."""
+    if not math.isfinite(days):
+        return MAX_EXPORT_DAYS
+    return min(MAX_EXPORT_DAYS, max(1, math.floor(days + 0.5)))
 
 
 async def build_export(
     conn: Any,
     days: float,
     *,
+    grain: int | None = None,
     retired: Sequence[str] = (),
     order: Sequence[str] = (),
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Identities, served totals and the history of the last *days* (1 to 30)."""
+    """Identities, served totals and the history of the last *days* (1 to 30).
+
+    The history has one point per *grain* milliseconds when given (one of
+    :data:`~serving.openinfra.store.HISTORY_GRAIN_CHOICES`), else the window's
+    own spacing, as :func:`build_history` has it.
+    """
     now = now_ms() if now is None else now
-    whole_days = min(MAX_EXPORT_DAYS, max(1, math.floor(days + 0.5) if math.isfinite(days) else 30))
+    whole_days = export_days(days)
     hours = whole_days * 24
     nodes, gpus, engines = await store.load_snapshot(conn, retired=retired, now=now)
     served = await store.load_served(conn, retired=retired, now=now)
     engines = order_engines(engines, order, served_tokens(served))
-    history = await store.load_history(conn, hours, retired=retired, now=now)
+    history = await store.load_history(conn, hours, grain=grain, retired=retired, now=now)
     return {
         "exported_at": now,
         "days": whole_days,

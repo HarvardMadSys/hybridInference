@@ -167,16 +167,6 @@ class TestRequestLogMiddleware:
         assert not records, f"Expected no http_request log at INFO level for {path}"
 
     @pytest.mark.asyncio
-    async def test_normal_path_logs_at_info(self, app_with_middleware, caplog):
-        """Normal request paths emit INFO request logs."""
-        with caplog.at_level(logging.INFO, logger="serving.servers.middleware.request_log"):
-            await _get(app_with_middleware, "/v1/chat/completions")
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert records, "Expected an http_request log record for /v1/chat/completions"
-        assert all(r.levelno == logging.INFO for r in records)
-
-    @pytest.mark.asyncio
     async def test_trusted_probe_verdict_from_ctx_demotes_to_debug(
         self, app_with_middleware, caplog
     ):

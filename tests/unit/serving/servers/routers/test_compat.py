@@ -8,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.request_limits import MAX_MESSAGES, MAX_PARTS_PER_MESSAGE
+from serving.protocols.request_limits import MAX_MESSAGES, MAX_PARTS_PER_MESSAGE
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers

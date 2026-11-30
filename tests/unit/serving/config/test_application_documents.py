@@ -10,7 +10,7 @@ import pytest
 from routing.routers import FixedRouter
 from serving.config import app_config
 from serving.config.distribution import get_active_distribution_config
-from serving.config.documents import DocumentError, get, separate_secrets, validate
+from serving.config.documents import DocumentError, separate_secrets, validate
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
 
@@ -35,19 +35,6 @@ async def load(rows=()):
     await app_config.load(store, bootstrap=False)
     app_config.attach(store)
     return store
-
-
-async def test_no_application_file_is_a_startup_fallback(configuration, monkeypatch, tmp_path):
-    manifest = tmp_path / "distribution.yaml"
-    manifest.write_text("schema_version: 1\ndistribution: {id: unexpected}\n")
-    models = tmp_path / "models.yaml"
-    models.write_text("models: [{id: unexpected}]\n")
-    await load()
-    assert get("models") == {}
-    assert get_active_distribution_config() is None
-    response = await site_config._deployment_state(FixedRouter())
-    assert response["configuration"]["incomplete"] is True
-    assert (await site_config.get_site_config())["distribution"]["id"] == "neutral"
 
 
 async def test_document_validation_refuses_inline_secrets_without_writing(configuration):
@@ -237,54 +224,3 @@ async def test_migrated_nested_credentials_reach_the_adapter_without_changing_me
     register_from_models_document(router, document)
     body = router.routes["nested"].adapters[0][0].config.extra_body
     assert body == {"custom_token": "legacy-private-token", "literal": "${LITERAL}"}
-
-
-async def test_mcp_servers_document_validates_store_entries(configuration):
-    document = {
-        "servers": [
-            {
-                "id": "docs",
-                "name": "Docs",
-                "url": "https://docs.example/mcp",
-                "headers": {"Authorization": "${MCP_DOCS_TOKEN}"},
-            }
-        ]
-    }
-    validate("MCP_SERVERS", json.dumps(document))
-    with pytest.raises(DocumentError):
-        validate(
-            "MCP_SERVERS",
-            json.dumps({**document, "servers": [{**document["servers"][0], "id": "Bad Id"}]}),
-        )
-    with pytest.raises(DocumentError):
-        validate(
-            "MCP_SERVERS",
-            json.dumps(
-                {
-                    "servers": [
-                        {
-                            "id": "docs",
-                            "name": "Docs",
-                            "url": "https://docs.example/mcp",
-                            "headers": {"Authorization": "inline-secret"},
-                        }
-                    ]
-                }
-            ),
-        )
-    with pytest.raises(DocumentError):
-        validate(
-            "MCP_SERVERS",
-            json.dumps(
-                {
-                    "servers": [
-                        {
-                            "id": "docs",
-                            "name": "Docs",
-                            "url": "https://docs.example/mcp",
-                            "headers": {"Authorization": "${MCP_}"},
-                        }
-                    ]
-                }
-            ),
-        )

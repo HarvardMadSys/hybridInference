@@ -26,7 +26,7 @@ describe('the request volume card', () => {
     expect(container).toHaveTextContent('850ms avg');
   });
 
-  it("takes the page's own lines, its own number format and what it draws below", () => {
+  it("takes the page's own lines and what it draws below", () => {
     const { container } = render(
       <RequestVolumeCard
         label="Last day"
@@ -36,15 +36,13 @@ describe('the request volume card', () => {
         averageLatencyMs={null}
         afterFailed={<div>3 disc</div>}
         afterAverage={<div>7 batch</div>}
-        formatNumber={(value) => `n${value}`}
       >
         <div data-testid="bars" />
       </RequestVolumeCard>,
     );
 
-    expect(screen.getByText('n2000')).toBeInTheDocument();
     // In the order of the column: failed, the page's line, the latency, the page's line.
-    expect(container).toHaveTextContent(/n10 err3 disc— avg7 batch/);
+    expect(container).toHaveTextContent(/ok10 err3 disc— avg7 batch/);
     expect(screen.getByTestId('bars')).toBeInTheDocument();
   });
 });

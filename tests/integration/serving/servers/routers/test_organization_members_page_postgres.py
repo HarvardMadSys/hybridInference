@@ -11,11 +11,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from tests.integration.serving.servers.routers import test_organizations_postgres as shared
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
+from tests.fixtures import organizations_app as shared
+from tests.fixtures.organizations_app import (
     _carol,
     _organization_with_an_administrator,
 )
+from tests.fixtures.sso_app import existing_user, new_browser
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -194,7 +195,7 @@ async def test_the_cards_are_the_organization_administrators_alone(
     bob, bob_headers, _ = state["bob"]
 
     refused = await bob.get(f"{MEMBERS}/summary", headers=bob_headers)
-    signed_out = await shared.new_browser(app).get(f"{MEMBERS}/summary")
+    signed_out = await new_browser(app).get(f"{MEMBERS}/summary")
 
     assert refused.status_code == 403
     assert signed_out.status_code == 401
@@ -211,7 +212,7 @@ async def test_admin_users_shows_the_organization_of_an_account_and_filters_by_i
     _alice, _alice_headers, alice_id = state["alice"]
     _bob, _bob_headers, bob_id = state["bob"]
     organization_id = state["organization_id"]
-    outsider_id = await shared.existing_user(store, "someone@elsewhere.org")
+    outsider_id = await existing_user(store, "someone@elsewhere.org")
 
     async def users(query: str = "") -> dict[str, dict | None]:
         listed = await root.get(f"/admin/users?{query}", headers=root_headers)

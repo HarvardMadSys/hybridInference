@@ -106,7 +106,7 @@ class CachedOperationalStore(OperationalStore):
         - health_check                  ( 5 s)
 
     Write-through invalidation:
-        - revoke_key / regenerate_key / update_key  → invalidate key caches
+        - revoke_key / rotate_key / update_key      → invalidate key caches
         - delete_user / update_user_fields          → invalidate user cache
         - approve_user / reject_user                → invalidate user + auth caches
         - every write that revokes or deletes sessions → invalidate session liveness
@@ -525,20 +525,6 @@ class CachedOperationalStore(OperationalStore):
         await self._store.revoke_key(user_id, hard_delete=hard_delete)
         await self.invalidate_user_auth_caches(user_id)
 
-    async def regenerate_key(
-        self,
-        user_id: str,
-        *,
-        new_key_hash: str,
-        new_key_prefix: str,
-    ) -> str:
-        """Delegate then invalidate auth caches."""
-        old_prefix = await self._store.regenerate_key(
-            user_id, new_key_hash=new_key_hash, new_key_prefix=new_key_prefix
-        )
-        await self.invalidate_user_auth_caches(user_id)
-        return old_prefix
-
     async def rotate_key(
         self,
         account_id: str,
@@ -913,10 +899,6 @@ class CachedOperationalStore(OperationalStore):
     async def get_key_detail(self, user_id: str) -> Row | None:
         """Delegate to wrapped store."""
         return await self._store.get_key_detail(user_id)
-
-    async def get_key_by_account_or_user(self, account_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_key_by_account_or_user(account_id)
 
     async def get_active_key_by_account(self, account_id: str) -> Row | None:
         """Delegate to wrapped store."""

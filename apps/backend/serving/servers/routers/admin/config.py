@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
 
+from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config, live, live_control
 from serving.config.revisions import SourceVersion
@@ -140,10 +141,14 @@ async def update_config(
     changed since that version was read. A value for a security-relevant
     setting needs the signed-in administrator's ``password``: 400 when it is
     missing or wrong, 403 for the admin token, which can change only the other
-    settings.
+    settings. A ``SITE_CONFIGURATION`` that turns organizations off is refused
+    (409) while an organization exists.
     """
     await _confirm_security_change(
         request, op_store, list(payload.values), payload.password, verb="Changing"
+    )
+    await organizations.refuse_turning_off(
+        op_store, payload.values.get(organizations.SITE_CONFIGURATION_KEY)
     )
     try:
         changes = await app_config.update(

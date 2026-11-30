@@ -7,10 +7,10 @@ const SiteConfigContext = createContext<RuntimeSiteConfig>(buildTimeSiteConfig);
 
 export function SiteConfigProvider({
   children,
-  initialConfig = buildTimeSiteConfig,
+  initialConfig,
 }: {
   children: React.ReactNode;
-  initialConfig?: RuntimeSiteConfig;
+  initialConfig: RuntimeSiteConfig;
 }) {
   return <SiteConfigContext.Provider value={initialConfig}>{children}</SiteConfigContext.Provider>;
 }

@@ -59,6 +59,42 @@ export function hoursFromSearch(search: string): number {
   return DEFAULT_HOURS;
 }
 
+/**
+ * The spacings a reader may choose for the charts' points, in seconds, instead
+ * of the range's own.
+ */
+export const GRAINS = [1, 5, 10, 20, 60, 300, 1200, 3600] as const;
+
+/** The points a line may have without the password: one-second points over 2 hours. */
+export const FREE_POINTS = 7200;
+/** The points a line may have at all: one-second points over a day. */
+export const MAX_POINTS = 86_400;
+
+/** The windows the gateway serves, in hours; a range is rounded up to one. */
+const WINDOWS = [0.25, 0.5, 1, 2, 3, 6, 12, 24, 48, 72, 168];
+
+/**
+ * Whether the last `hours` may be drawn a point per `grain` seconds: by
+ * anyone (`open`), with the password (`password`), or not at all (`refused`).
+ */
+export function grainAccess(hours: number, grain: number): 'open' | 'password' | 'refused' {
+  const window = WINDOWS.find((w) => w >= hours) ?? 168;
+  const points = (window * 3600) / grain;
+  if (points > MAX_POINTS) return 'refused';
+  return points > FREE_POINTS ? 'password' : 'open';
+}
+
+/** Whether `days` of history may be exported a point per `grain` seconds (null: the window's own). */
+export function exportAllows(days: number, grain: number | null): boolean {
+  return grain === null || (days * 86_400) / grain <= MAX_POINTS;
+}
+
+/** The `?grain=` the address asks for, in seconds; null for the range's own spacing. */
+export function grainFromSearch(search: string): number | null {
+  const n = Number(new URLSearchParams(search).get('grain') ?? '');
+  return (GRAINS as readonly number[]).includes(n) ? n : null;
+}
+
 /** The deployment the address names after `#`; '' for none or the old `#fleet`. */
 export function deployFromHash(hash: string): string {
   let h = hash.replace(/^#/, '');
@@ -127,6 +163,7 @@ export interface DashboardView {
   kpis: ViewKpis;
   served: OpenInfraDashboard['served'];
   requests: OpenInfraDashboard['requests'];
+  request_shape?: OpenInfraDashboard['request_shape'];
 }
 
 /** The snapshot's figures, plus the rates a deployment's tiles add. */
@@ -183,6 +220,10 @@ export function filterDash(data: OpenInfraDashboard, deployId: string): Dashboar
       ram_total_mb: sum(nodes.map((item) => item.mem_total_mb)),
     },
     requests: data.requests.filter((r) => r.server_id === server.id),
+    request_shape: data.request_shape && {
+      ...data.request_shape,
+      servers: data.request_shape.servers.filter((s) => s.server_id === server.id),
+    },
   };
 }
 

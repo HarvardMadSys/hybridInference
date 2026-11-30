@@ -16,17 +16,14 @@ import pytest
 
 from serving.servers.routers.admin import organization_pages
 from serving.storage import user_usage_rollup
-from tests.fixtures.sso_app import existing_user, new_browser
-from tests.integration.serving.servers.routers import (
-    test_organization_member_access_postgres as access,
-    test_organizations_postgres as shared,
-)
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
+from tests.fixtures import organizations_app as shared
+from tests.fixtures.organizations_app import (
     PLATFORM,
     _make_organization,
     _organization_with_an_administrator,
     _platform_admin,
 )
+from tests.fixtures.sso_app import existing_user, new_browser
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -34,7 +31,7 @@ pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 organization_routes = shared.organization_routes
 clean_organizations = shared.clean_organizations
 members_sign_straight_in = shared.members_sign_straight_in
-deployment_models = access.deployment_models
+deployment_models = shared.deployment_models
 
 CONSOLE = "/user/organization"
 FIGURES = ("cost_usd", "requests", "member_count", "spent_month_usd")

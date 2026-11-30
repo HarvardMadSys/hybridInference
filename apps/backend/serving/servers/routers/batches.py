@@ -620,7 +620,7 @@ async def create_batch(
     file_mode = payload.input_file_id is not None
     surface = SURFACE_OPENAI_FILE if file_mode else SURFACE_OPENAI_INLINE
     version = _anthropic_version(request, payload)
-    digest = None
+    digest: str | None = None
     if key is not None:
         # Only a create with a key is compared with an earlier one, so only then
         # is the digest -- a canonical copy of the whole body -- computed.

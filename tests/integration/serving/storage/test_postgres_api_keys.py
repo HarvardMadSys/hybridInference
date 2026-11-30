@@ -177,7 +177,7 @@ async def test_list_without_a_filter_counts_every_status(keys):
     assert all("key_hash" not in row for row in rows)
 
 
-# --- update_key / revoke_key / regenerate_key: never resurrect a revoked key --
+# --- update_key / revoke_key: never resurrect a revoked key ------------------
 
 
 async def test_update_leaves_revoked_rows_alone(keys):
@@ -219,46 +219,6 @@ async def test_revoke_soft_keeps_the_rows_and_hard_deletes_them(keys):
     assert {row["status"] for row in (await _rows(pool, "u-admkey-soft")).values()} == {"revoked"}
     assert await _rows(pool, "u-admkey-hard") == {}
     assert await store.get_key_detail("u-admkey-hard") is None
-
-
-async def test_regenerate_rewrites_only_the_active_key(keys):
-    store, pool = keys
-    await _user(store, "u-admkey-regen")
-    await _key(pool, "u-admkey-regen", "regen-old", "revoked")
-    await _key(pool, "u-admkey-regen", "regen-live", "active")
-
-    old_prefix = await store.regenerate_key(
-        "u-admkey-regen", new_key_hash="hash-regen-new", new_key_prefix=f"{_PREFIX}-regen-new"
-    )
-
-    assert old_prefix == f"{_PREFIX}-regen-live"
-    rows = await _rows(pool, "u-admkey-regen")
-    assert rows[f"{_PREFIX}-regen-new"]["key_hash"] == "hash-regen-new"
-    assert rows[f"{_PREFIX}-regen-new"]["status"] == "active"
-    assert rows[f"{_PREFIX}-regen-old"] == {
-        "key_prefix": f"{_PREFIX}-regen-old",
-        "key_hash": "hash-regen-old",
-        "status": "revoked",
-        "notes": None,
-        "metadata": None,
-    }
-
-
-@pytest.mark.parametrize("history", [[], ["revoked"], ["suspended"]])
-async def test_regenerate_without_an_active_key_changes_nothing(keys, history):
-    """A suspended or revoked key must not be handed a fresh credential."""
-    store, pool = keys
-    await _user(store, "u-admkey-noact")
-    for index, status in enumerate(history):
-        await _key(pool, "u-admkey-noact", f"noact{index}", status)
-    before = await _rows(pool, "u-admkey-noact")
-
-    with pytest.raises(ValueError, match="No active key"):
-        await store.regenerate_key(
-            "u-admkey-noact", new_key_hash="hash-noact-new", new_key_prefix=f"{_PREFIX}-noact-new"
-        )
-
-    assert await _rows(pool, "u-admkey-noact") == before
 
 
 # --- the account quota: one value on every unrevoked key of an account ------

@@ -165,6 +165,25 @@ export interface OpenInfraRequestEvent {
   batch_size: number | null;
 }
 
+/** Where one token count of an engine's requests falls. `count` is how many requests gave it. */
+export interface OpenInfraTokenSummary {
+  count: number;
+  mean: number | null;
+  p10: number | null;
+  p50: number | null;
+  p90: number | null;
+}
+
+/** One engine's request shape over the window: the tokens a request reads, reuses and writes. */
+export interface OpenInfraRequestShape {
+  server_id: string;
+  /** The request events summarized: the reporter's sample, not every request served. */
+  requests: number;
+  input_len: OpenInfraTokenSummary;
+  cache_len: OpenInfraTokenSummary;
+  output_len: OpenInfraTokenSummary;
+}
+
 /** Fleet-wide figures the gateway computes; the page recomputes them per deployment. */
 export interface OpenInfraKpis {
   nodes: number;
@@ -208,6 +227,20 @@ export interface OpenInfraDashboard {
   sglang: OpenInfraEngine[];
   served: { hour: ServedBucket; day: ServedBucket; servers: ServedServer[] };
   requests: OpenInfraRequestEvent[];
+  /** Each engine's request shape over the last `window_ms`. Absent from an older gateway. */
+  request_shape?: { window_ms: number; servers: OpenInfraRequestShape[] };
+}
+
+/**
+ * `GET /public-openinfra/requests`: every request event the gateway keeps for
+ * one engine, newest first. The snapshot lists only the newest of them.
+ */
+export interface OpenInfraRequests {
+  generated_at: number;
+  engine: string;
+  /** Events kept per engine; older ones are deleted. */
+  kept: number;
+  requests: OpenInfraRequestEvent[];
 }
 
 /** One point of one GPU, engine or node. Its fields depend on which. */
@@ -248,6 +281,15 @@ function isDashboard(value: unknown): value is OpenInfraDashboard {
   );
 }
 
+function isRequests(value: unknown): value is OpenInfraRequests {
+  return (
+    isObject(value) &&
+    typeof value.engine === 'string' &&
+    typeof value.kept === 'number' &&
+    Array.isArray(value.requests)
+  );
+}
+
 function isHistory(value: unknown): value is OpenInfraHistory {
   return (
     isObject(value) &&
@@ -284,25 +326,80 @@ export function getOpenInfraDashboard(): Promise<OpenInfraResult<OpenInfraDashbo
   return getDocument('/public-openinfra', isDashboard);
 }
 
-/** Fetch the history of the last `hours` hours, with the same three outcomes. */
-export function getOpenInfraHistory(hours: number): Promise<OpenInfraResult<OpenInfraHistory>> {
+/**
+ * Fetch every request event kept for the engine `engine` (its id). `unavailable`
+ * when the deployment does not publish OpenInfra, or no such engine reported.
+ */
+export function getOpenInfraRequests(engine: string): Promise<OpenInfraResult<OpenInfraRequests>> {
+  const query = new URLSearchParams({ engine });
+  return getDocument(`/public-openinfra/requests?${query.toString()}`, isRequests);
+}
+
+/**
+ * A history's outcomes: the snapshot's three, and two refusals of a fine one
+ * (more points a line than anyone may read). `password`: the password is
+ * missing or wrong. `locked`: the deployment has set none, so serves none.
+ */
+export type OpenInfraHistoryResult =
+  | OpenInfraResult<OpenInfraHistory>
+  | { status: 'password' }
+  | { status: 'locked' };
+
+/** The spacing of a history's points, when the reader chose one. */
+export interface HistoryGrain {
+  /** Seconds between points. */
+  grain: number;
+  /** The password for a fine history, when the reader gave one. */
+  password?: string;
+}
+
+/**
+ * Fetch the history of the last `hours` hours, one point per `grain` seconds
+ * or, without one, at the range's own spacing.
+ */
+export async function getOpenInfraHistory(
+  hours: number,
+  chosen?: HistoryGrain,
+): Promise<OpenInfraHistoryResult> {
   const query = new URLSearchParams({ hours: String(hours) });
-  return getDocument(`/public-openinfra/history?${query.toString()}`, isHistory);
+  if (!chosen) return getDocument(`/public-openinfra/history?${query.toString()}`, isHistory);
+  query.set('grain', String(chosen.grain));
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (chosen.password) headers['X-OpenInfra-Password'] = chosen.password;
+  try {
+    const resp = await fetch(`${API_BASE}/public-openinfra/history?${query.toString()}`, {
+      headers,
+    });
+    if (resp.status === 401) return { status: 'password' };
+    if (resp.status === 403) return { status: 'locked' };
+    if (resp.status === 404) return { status: 'unavailable' };
+    if (!resp.ok) return { status: 'error' };
+    const body: unknown = await resp.json();
+    return isHistory(body) ? { status: 'ok', data: body } : { status: 'error' };
+  } catch {
+    return { status: 'error' };
+  }
 }
 
 /** How many days of history an administrator may export. */
-export const EXPORT_DAYS = [7, 14, 30] as const;
+export const EXPORT_DAYS = [1, 7, 14, 30] as const;
 export type ExportDays = (typeof EXPORT_DAYS)[number];
 
 /**
- * Download the last `days` days of hourly rollups, the snapshot and the served
- * totals as one JSON file. Administrators only: the request goes as this tab's
- * session, and a refusal is thrown as the gateway's error.
+ * Download the last `days` days of history, the identities and the served
+ * totals as one JSON file: one point per `grain` seconds or, without one, at
+ * the window's own spacing (an hour). Administrators only: the request goes
+ * as this tab's session, and a refusal is thrown as the gateway's error.
  *
  * Returns the file name and contents; the caller hands them to the browser.
  */
-export async function exportOpenInfra(days: ExportDays): Promise<{ filename: string; blob: Blob }> {
-  const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/export?days=${days}`, {
+export async function exportOpenInfra(
+  days: ExportDays,
+  grain: number | null = null,
+): Promise<{ filename: string; blob: Blob }> {
+  const query = new URLSearchParams({ days: String(days) });
+  if (grain !== null) query.set('grain', String(grain));
+  const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/export?${query.toString()}`, {
     cache: 'no-store',
   });
   if (!resp.ok) await jsonOrThrow(resp);
@@ -310,5 +407,6 @@ export async function exportOpenInfra(days: ExportDays): Promise<{ filename: str
   // Hidden from a script when the gateway is on another origin; then the
   // default name stands.
   const match = /filename="([^"]+)"/.exec(resp.headers.get('Content-Disposition') ?? '');
-  return { filename: match ? match[1] : `openinfra-export-${days}d.json`, blob };
+  const spacing = grain === null ? '' : `-${grain}s`;
+  return { filename: match ? match[1] : `openinfra-export-${days}d${spacing}.json`, blob };
 }

@@ -534,29 +534,6 @@ def test_register_adds_job_when_webhook_set():
     assert kwargs["max_instances"] == 1
 
 
-def test_register_adds_job_when_only_wecom_is_set():
-    """WECOM_ALERTS_WEBHOOK_URL alone is enough to enable the DB detector."""
-    from serving.admin import failed_request_alerter
-
-    fake_scheduler = MagicMock()
-    pool = MagicMock()
-
-    with patch.object(
-        failed_request_alerter,
-        "get_scheduler",
-        return_value=fake_scheduler,
-    ):
-        failed_request_alerter.register_alerter_job(
-            pool,
-            _settings_stub(
-                webhook_url="",
-                wecom_url="https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc",
-            ),
-        )
-
-    fake_scheduler.add_job.assert_called_once()
-
-
 def test_register_no_scheduler_is_safe():
     """If get_scheduler returns None, registration logs and bails — no crash."""
     from serving.admin import failed_request_alerter

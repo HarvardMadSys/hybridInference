@@ -1858,6 +1858,74 @@ msgid ""
 "it."
 msgstr "收回它每一位管理员的管理员角色，并清除它的每月上限。成员保留各自的账号，照常通过单点登录来登录。它们仍然是成员：账号没有密码。如果还要让成员停下来，就停用这个机构，或者删除它。"
 
+#: ../developer/organizations.md:657
+msgid "Turn organizations off"
+msgstr "关闭机构功能"
+
+#: ../developer/organizations.md:659
+msgid ""
+"Organizations are on unless you turn them off. A deployment that does not"
+" use them can drop them from the console: set `features.organizations` to"
+" `false` in the `SITE_CONFIGURATION` setting (**Admin → Settings**), as "
+"[the distribution manifest](distribution-customization.md#the-"
+"distribution-manifest) describes."
+msgstr ""
+"除非你把它关掉，机构功能默认开启。不使用机构的部署可以把它从控制台中去掉：按照[发行版 manifest](distribution-"
+"customization.md#the-distribution-manifest)的说明，在 `SITE_CONFIGURATION` 设置项（**Admin → "
+"Settings**）中把 `features.organizations` 设为 `false`。"
+
+#: ../developer/organizations.md:673
+msgid "While they are off:"
+msgstr "关闭期间："
+
+#: ../developer/organizations.md:675
+msgid ""
+"**Admin** has no **Organizations** tab, and **Admin → Users** has no "
+"**Organization** column or filter."
+msgstr "**Admin** 中没有 **Organizations** 标签页，**Admin → Users** 中也没有 **Organization** 列和筛选条件。"
+
+#: ../developer/organizations.md:677
+msgid ""
+"No account is offered the organization console. `GET /user/me` answers "
+"`organization: null`."
+msgstr "不会向任何账号提供机构控制台。`GET /user/me` 返回 `organization: null`。"
+
+#: ../developer/organizations.md:679
+msgid ""
+"The routes below `/admin/organizations` and `/user/organization` answer "
+"404 with `Organizations are turned off on this deployment.`"
+msgstr ""
+"`/admin/organizations` 和 `/user/organization` 之下的路由返回 404，内容为 `Organizations are "
+"turned off on this deployment.`"
+
+#: ../developer/organizations.md:681
+msgid ""
+"`GET /site-config` has `features.organizations: false`. While "
+"organizations are on, it leaves the key out, so a console that predates "
+"the setting keeps working."
+msgstr ""
+"`GET /site-config` 中带有 `features.organizations: false`。机构功能开启时，它不带这个键，因此早于该设置的控制台仍能正常工作。"
+
+#: ../developer/organizations.md:685
+msgid ""
+"Admin refuses to turn organizations off while one exists, with a 409 that"
+" names it, and so does a restore of a configuration backup. Delete each "
+"organization first, as [Delete](#delete) describes. Off closes only the "
+"pages and routes that manage organizations: it changes no rule of an "
+"account, so an organization that stayed would keep its members without a "
+"password, under its limit and its suspension, with no page to change "
+"them."
+msgstr ""
+"只要还有机构存在，Admin 就拒绝关闭机构功能，返回的 409 会写明是哪个机构；恢复配置备份时也一样。请先按照[删除](#delete)一节删除每个机构。关闭只会关掉管理机构的页面和路由，不会改变任何账号的规则：留下来的机构会让它的成员继续没有密码、继续受它的上限和停用约束，却没有任何页面可以修改。"
+
+#: ../developer/organizations.md:692
+msgid ""
+"To turn organizations on again, set `features.organizations` to `true`, "
+"or remove the key. Single sign-on works the same either way; see [Single "
+"Sign-On](sso.md)."
+msgstr ""
+"要重新开启机构功能，把 `features.organizations` 设为 `true`，或者删掉这个键。两种情况下单点登录的行为都一样；见[单点登录](sso.md)。"
+
 #~ msgid ""
 #~ "**Requests that run at the same "
 #~ "time** can take an organization a "

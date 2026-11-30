@@ -50,7 +50,6 @@ def inner_store() -> MagicMock:
     store.reject_user = AsyncMock()
     store.update_key = AsyncMock()
     store.revoke_key = AsyncMock()
-    store.regenerate_key = AsyncMock(return_value="old-pfx")
     store.mark_user_email_verified = AsyncMock()
     return store
 
@@ -464,13 +463,6 @@ class TestWriteInvalidation:
     async def test_revoke_key_invalidates_auth(self, cached, inner_store):
         await cached.get_auth_context_by_key_hash("h1")
         await cached.revoke_key("u1")
-        await cached.get_auth_context_by_key_hash("h1")
-        assert inner_store.get_auth_context_by_key_hash.await_count == 2
-
-    async def test_regenerate_key_invalidates_auth(self, cached, inner_store):
-        await cached.get_auth_context_by_key_hash("h1")
-        old = await cached.regenerate_key("u1", new_key_hash="h2", new_key_prefix="p2")
-        assert old == "old-pfx"
         await cached.get_auth_context_by_key_hash("h1")
         assert inner_store.get_auth_context_by_key_hash.await_count == 2
 

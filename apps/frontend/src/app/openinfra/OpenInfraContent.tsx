@@ -14,6 +14,7 @@ import { fill } from '@/lib/utils/interpolate';
 import { buildCharts, type ChartSpec } from './charts';
 import { ExportControl } from './ExportControl';
 import { NONE, useInfraFormat, type InfraFormat } from './format';
+import { GrainControl, GrainPasswordDialog, savePassword, savedPassword } from './GrainControl';
 import { smallButton } from './InfraDialog';
 import {
   DEFAULT_HOURS,
@@ -25,6 +26,8 @@ import {
   filterDash,
   filterHist,
   findDeploy,
+  grainAccess,
+  grainFromSearch,
   historyRows,
   hoursFromSearch,
   kpisFromHist,
@@ -40,6 +43,7 @@ import {
   GpuFleet,
   KpiTiles,
   RecentRequests,
+  RequestShape,
   SectionHeading,
   ServedSection,
   type Tile,
@@ -72,9 +76,28 @@ export const REFRESH_MS = 30_000;
 /** How often over the last 15 minutes, whose points are 5 seconds apart. */
 export const FAST_REFRESH_MS = 5_000;
 
-/** How often the page refreshes while it shows the last `hours`. */
-export function refreshMs(hours: number): number {
+/** How often while it draws a fine history, the one that needs the password: it is large. */
+export const FINE_REFRESH_MS = 300_000;
+
+/** How often the page refreshes while it shows the last `hours`, a point per `grain` seconds. */
+export function refreshMs(hours: number, grain: number | null = null): number {
+  if (grain !== null && grainAccess(hours, grain) === 'password') return FINE_REFRESH_MS;
   return hours <= 0.25 ? FAST_REFRESH_MS : REFRESH_MS;
+}
+
+/** Record the range and the spacing in the address, so it can be shared as is. */
+function writeAddress(hours: number, grain: number | null, mode: 'push' | 'replace'): void {
+  const url = new URL(window.location.href);
+  if (hours === DEFAULT_HOURS) url.searchParams.delete('hours');
+  else url.searchParams.set('hours', String(hours));
+  if (grain === null) url.searchParams.delete('grain');
+  else url.searchParams.set('grain', String(grain));
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  if (next === `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+    return;
+  }
+  if (mode === 'push') window.history.pushState(null, '', next);
+  else window.history.replaceState(null, '', next);
 }
 
 type Phase = 'loading' | 'ready' | 'unavailable' | 'error';
@@ -268,7 +291,9 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
  * The public OpenInfra page: live metrics of the deployment's own servers,
  * one deployment at a time (named after `#` in the address) over the range in
  * `?hours=`, refreshed while the page is visible: every 5 seconds over the last
- * 15 minutes, every 30 seconds otherwise.
+ * 15 minutes, every 30 seconds otherwise. The charts' points are spaced as the
+ * range has them, or as the reader chooses (`?grain=`, in seconds); a spacing
+ * too fine for anyone to read asks for the password first.
  */
 export function OpenInfraContent(): JSX.Element {
   const f = useInfraFormat();
@@ -279,6 +304,12 @@ export function OpenInfraContent(): JSX.Element {
   // Read from the address once mounted, so the server and the first client
   // render agree.
   const [hours, setHours] = useState<number | null>(null);
+  // Seconds between the charts' points; null for the range's own spacing.
+  const [grain, setGrain] = useState<number | null>(null);
+  const [password, setPassword] = useState('');
+  // The range and spacing the password is being asked for.
+  const [ask, setAsk] = useState<{ hours: number; grain: number; wrong: boolean } | null>(null);
+  const [locked, setLocked] = useState(false);
   const [selected, setSelected] = useState('');
   const [dash, setDash] = useState<OpenInfraDashboard | null>(null);
   const [hist, setHist] = useState<OpenInfraHistory | null>(null);
@@ -291,7 +322,11 @@ export function OpenInfraContent(): JSX.Element {
 
   useEffect(() => {
     const fromAddress = () => {
-      setHours(hoursFromSearch(window.location.search));
+      const h = hoursFromSearch(window.location.search);
+      const g = grainFromSearch(window.location.search);
+      setHours(h);
+      setGrain(g !== null && grainAccess(h, g) === 'refused' ? null : g);
+      setPassword(savedPassword());
       setSelected(deployFromHash(window.location.hash));
     };
     fromAddress();
@@ -306,12 +341,14 @@ export function OpenInfraContent(): JSX.Element {
 
   // Only the newest load's answer is used: a range picked meanwhile, or the
   // page closing, makes an older one moot.
-  const load = useCallback(async (h: number) => {
+  const load = useCallback(async (h: number, g: number | null, pw: string) => {
     const id = ++loadSeq.current;
     setLoading(true);
     const [dashboard, history] = await Promise.all([
       getOpenInfraDashboard(),
-      getOpenInfraHistory(h),
+      g === null
+        ? getOpenInfraHistory(h)
+        : getOpenInfraHistory(h, pw ? { grain: g, password: pw } : { grain: g }),
     ]);
     if (id !== loadSeq.current) return;
     setLoading(false);
@@ -332,6 +369,18 @@ export function OpenInfraContent(): JSX.Element {
     if (history.status === 'ok') {
       setHist(history.data);
       setProblem(null);
+    } else if (g !== null && (history.status === 'password' || history.status === 'locked')) {
+      // Refused at this spacing: the charts go back to the range's own, and
+      // the reader is asked for the password, or told there is none to give.
+      setGrain(null);
+      writeAddress(h, null, 'replace');
+      if (history.status === 'password') {
+        savePassword('');
+        setPassword('');
+        setAsk({ hours: h, grain: g, wrong: Boolean(pw) });
+      } else {
+        setLocked(true);
+      }
     } else {
       setProblem('history');
     }
@@ -346,14 +395,14 @@ export function OpenInfraContent(): JSX.Element {
 
   useEffect(() => {
     if (hours === null) return;
-    void load(hours);
-    const every = refreshMs(hours);
+    void load(hours, grain, password);
+    const every = refreshMs(hours, grain);
     const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void load(hours);
+      if (document.visibilityState !== 'hidden') void load(hours, grain, password);
     }, every);
     const onVisible = () => {
       if (document.visibilityState === 'visible' && Date.now() - loadedAt.current >= every) {
-        void load(hours);
+        void load(hours, grain, password);
       }
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -361,7 +410,7 @@ export function OpenInfraContent(): JSX.Element {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [hours, load]);
+  }, [hours, grain, password, load]);
 
   const deploy = dash ? resolveDeploy(dash, selected) : '';
 
@@ -388,16 +437,41 @@ export function OpenInfraContent(): JSX.Element {
     setSelected(id);
   };
 
+  /** Show the last `h` hours a point per `g` seconds, with `pw` when it needs one. */
+  const show = (h: number, g: number | null, pw: string) => {
+    writeAddress(h, g, 'push');
+    if (h === hours && g === grain && pw === password) void load(h, g, pw);
+    setHours(h);
+    setGrain(g);
+    setPassword(pw);
+  };
+
   const chooseHours = (h: number) => {
-    const url = new URL(window.location.href);
-    if (h === DEFAULT_HOURS) url.searchParams.delete('hours');
-    else url.searchParams.set('hours', String(h));
-    const next = `${url.pathname}${url.search}${url.hash}`;
-    if (next !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
-      window.history.pushState(null, '', next);
+    setLocked(false);
+    // The spacing chosen is kept where the new range may have it: one too fine
+    // for it is dropped, and one that now needs the password is asked for.
+    const access = grain === null ? 'open' : grainAccess(h, grain);
+    if (grain !== null && access === 'password' && !password) {
+      setAsk({ hours: h, grain, wrong: false });
     }
-    if (h === hours) void load(h);
-    else setHours(h);
+    show(h, access === 'open' || (access === 'password' && password) ? grain : null, password);
+  };
+
+  const chooseGrain = (g: number | null) => {
+    if (hours === null) return;
+    setLocked(false);
+    if (g !== null && grainAccess(hours, g) === 'password' && !password) {
+      setAsk({ hours, grain: g, wrong: false });
+      return;
+    }
+    show(hours, g, password);
+  };
+
+  const submitPassword = (pw: string) => {
+    if (!ask) return;
+    savePassword(pw);
+    setAsk(null);
+    show(ask.hours, ask.grain, pw);
   };
 
   const view = useMemo(() => (dash ? filterDash(dash, deploy) : null), [dash, deploy]);
@@ -441,17 +515,37 @@ export function OpenInfraContent(): JSX.Element {
               className={smallButton}
               disabled={loading}
               onClick={() => {
-                if (hours !== null) void load(hours);
+                if (hours !== null) void load(hours, grain, password);
               }}
             >
               {loading
                 ? t('openinfra.refreshing', 'Refreshing…')
                 : t('openinfra.refresh', 'Refresh')}
             </button>
-            {isAdmin ? <ExportControl f={f} /> : null}
+            {isAdmin ? <ExportControl f={f} grain={grain} /> : null}
           </div>
         ) : null}
       </header>
+
+      {ask ? (
+        <GrainPasswordDialog
+          wrong={ask.wrong}
+          f={f}
+          onSubmit={submitPassword}
+          onClose={() => setAsk(null)}
+        />
+      ) : null}
+      {phase === 'ready' && locked ? (
+        <p
+          role="status"
+          className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800"
+        >
+          {t(
+            'openinfra.grain.locked',
+            'This site serves no history that fine, so the charts keep the range’s own granularity.',
+          )}
+        </p>
+      ) : null}
 
       {phase === 'loading' ? (
         <p className="text-sm text-gray-500">{t('openinfra.loading', 'Loading OpenInfra…')}</p>
@@ -530,31 +624,37 @@ export function OpenInfraContent(): JSX.Element {
                 </p>
               ) : null}
             </div>
-            <div
-              role="group"
-              aria-label={t('openinfra.tabs.range', 'Time range')}
-              className="flex gap-1"
-            >
-              {RANGES.map((range) => {
-                const { label, title } = rangeButtonLabel(range.hours, f);
-                const on = range.hours === hours;
-                return (
-                  <button
-                    key={range.hours}
-                    type="button"
-                    title={title}
-                    aria-pressed={on}
-                    onClick={() => chooseHours(range.hours)}
-                    className={`rounded-md border px-2.5 py-1 text-sm font-medium tabular-nums ${
-                      on
-                        ? 'border-gray-900 bg-gray-900 text-white'
-                        : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center gap-3">
+              {hours !== null ? (
+                <GrainControl hours={hours} grain={grain} f={f} onChoose={chooseGrain} />
+              ) : null}
+              <div
+                role="group"
+                aria-label={t('openinfra.tabs.range', 'Time range')}
+                className="flex gap-1"
+              >
+                {RANGES.map((range) => {
+                  const { label, title } = rangeButtonLabel(range.hours, f);
+                  const on = range.hours === hours;
+                  return (
+                    <button
+                      key={range.hours}
+                      type="button"
+                      // The range's own spacing, which a chosen one replaces.
+                      title={grain === null ? title : undefined}
+                      aria-pressed={on}
+                      onClick={() => chooseHours(range.hours)}
+                      className={`rounded-md border px-2.5 py-1 text-sm font-medium tabular-nums ${
+                        on
+                          ? 'border-gray-900 bg-gray-900 text-white'
+                          : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -577,14 +677,30 @@ export function OpenInfraContent(): JSX.Element {
             <Disclosure
               label={t(
                 'openinfra.more.engine',
-                'More engine charts, every figure and recent requests',
+                'More engine charts, every figure and request shape',
               )}
               hideLabel={showLess}
             >
               <ChartGrid charts={engineCharts.more} deploy={deploy} f={f} columns="three" />
               <EngineCards view={view} f={f} />
-              <RecentRequests view={view} f={f} />
+              <RequestShape view={view} f={f} />
             </Disclosure>
+          </section>
+
+          <section className="space-y-3" aria-labelledby="openinfra-requests">
+            <SectionHeading
+              id="openinfra-requests"
+              title={t('openinfra.requests.title', 'Recent requests')}
+              subtitle={t(
+                'openinfra.requests.subtitle',
+                'The latest requests this model answered: how big and how fast, never what they said',
+              )}
+            />
+            <RecentRequests
+              view={view}
+              f={f}
+              engineId={view.sglang.length === 1 ? view.sglang[0].id : ''}
+            />
           </section>
 
           <section className="space-y-3" aria-labelledby="openinfra-gpu">
@@ -630,7 +746,7 @@ export function OpenInfraContent(): JSX.Element {
                 'openinfra.footer',
                 'Refreshed every {seconds} seconds · hover a chart for values · Ctrl or ⌘ + scroll to zoom · drag to pan · double-click to reset · Zoom opens a chart larger',
               ),
-              { seconds: String(refreshMs(hours ?? DEFAULT_HOURS) / 1000) },
+              { seconds: String(refreshMs(hours ?? DEFAULT_HOURS, grain) / 1000) },
             )}
           </p>
         </>

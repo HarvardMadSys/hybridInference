@@ -969,6 +969,15 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
     _put_hist(out, samples, "vllm:inter_token_latency_seconds", "itl", "tpot_avg_s")
     if "itl_sum" not in out:
         _put_hist(out, samples, "vllm:request_time_per_output_token_seconds", "itl", "tpot_avg_s")
+    # Each request's own mean time per output token, observed as it finishes,
+    # which vllm_finished_request() needs: the inter-token histogram above is
+    # observed token by token, for whichever requests are running. Not under
+    # _put_hist(): its average is not a published metric.
+    req_tpot_sum, req_tpot_count, _ = prom_hist_parts(
+        samples, "vllm:request_time_per_output_token_seconds"
+    )
+    out["req_tpot_sum"] = req_tpot_sum
+    out["req_tpot_count"] = req_tpot_count
     _put_hist(out, samples, "vllm:request_prompt_tokens", "prompt_hist", "prompt_tokens_avg")
     _put_hist(out, samples, "vllm:request_generation_tokens", "gen_hist", "generation_tokens_avg")
     # Prompt tokens the engine actually had to compute, straight from vLLM
@@ -1854,6 +1863,64 @@ def _shared_rate(
     return None, None
 
 
+def vllm_finished_request(
+    first: dict[str, Any], last: dict[str, Any], taken: float
+) -> dict[str, Any] | None:
+    """The request a vLLM engine finished between two scrapes, when it finished only one.
+
+    vLLM writes no log line with a request's tokens or timing; it observes
+    them in histograms as each request finishes. When the end-to-end
+    histogram counted exactly one request between *first* and *last* (the
+    engine's metrics at two scrapes, a second apart), each histogram that
+    counted one too grew by that request's own figure: its prompt, output and
+    computed prompt tokens, its time queued and in prefill, and its mean time
+    per output token. The time to the first token is queue plus prefill, from
+    scheduling rather than arrival; the TTFT histogram itself is observed as
+    the first token comes out, for whichever request that was. A window in
+    which several finished gives only their means and lists none of them, so
+    a busy engine lists the requests that finished alone in their second.
+    A counter that went back (a restart) lists nothing. *taken* is the time
+    of *last* (epoch seconds), when the request had finished.
+    """
+
+    def grew(prefix: str) -> float | None:
+        c0, c1 = first.get(f"{prefix}_count"), last.get(f"{prefix}_count")
+        s0, s1 = first.get(f"{prefix}_sum"), last.get(f"{prefix}_sum")
+        if not all(_number(v) for v in (c0, c1, s0, s1)) or c1 - c0 != 1:
+            return None
+        return s1 - s0 if s1 >= s0 else None
+
+    e2e = grew("e2e")
+    if e2e is None:
+        return None
+    prompt, output, uncached = grew("prompt_hist"), grew("gen_hist"), grew("uncached_hist")
+    queue, prefill, tpot = grew("queue"), grew("prefill"), grew("req_tpot")
+
+    def count(value: float | None) -> int | None:
+        return round(value) if value is not None else None
+
+    cached = None
+    if prompt is not None and uncached is not None and prompt >= uncached:
+        cached = prompt - uncached
+    return {
+        "ts": int(taken * 1000),
+        "input_len": count(prompt),
+        "output_len": count(output),
+        "cache_len": count(cached),
+        "uncached_len": count(uncached),
+        "ttft_s": _round(queue + prefill if queue is not None and prefill is not None else None),
+        "queue_s": _round(queue),
+        "prefill_s": _round(prefill),
+        "tpot_s": _round(tpot),
+        "e2e_s": _round(e2e),
+        "decode_tps": _round(1.0 / tpot if tpot else None, 1),
+        "spec_accept_len": None,
+        "spec_accept_rate": None,
+        # Not the decode batch: no histogram says what it ran beside.
+        "batch_size": None,
+    }
+
+
 def snapshot_sglang(
     last: dict[str, Any], prev: dict[str, Any] | None, elapsed: float
 ) -> dict[str, Any]:
@@ -2166,6 +2233,8 @@ _DROP_COUNTERS = (
     "iter_hist_count",
     "gen_hist_sum",
     "gen_hist_count",
+    "req_tpot_sum",
+    "req_tpot_count",
     "device_cached_tokens_total",
     "host_cached_tokens_total",
     "loadback_tokens_total",
@@ -2446,6 +2515,17 @@ def flush(
         requests = []
         if include_requests and log_stats and isinstance(log_stats.get("requests"), list):
             requests = log_stats["requests"][:MAX_REQUEST_EVENTS]
+        # vLLM's logs carry no request's figures, so its events come from its
+        # histograms, every flush: at most the one request a second gives.
+        before = prev_sglang.get(sid)
+        if engine == "vllm" and before is not None and elapsed >= 0.5:
+            finished = vllm_finished_request(
+                before.get("metrics") or {},
+                scraped,
+                taken if taken is not None else time.time(),
+            )
+            if finished is not None:
+                requests = [*requests, finished][-MAX_REQUEST_EVENTS:]
         engine_body: dict[str, Any] = {"server": server, "metrics": metrics}
         if requests:
             engine_body["requests"] = requests

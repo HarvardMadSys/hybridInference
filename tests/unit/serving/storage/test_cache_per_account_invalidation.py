@@ -48,7 +48,6 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
     ("reject_user", ("u1",), {"admin_id": "admin", "reason": "spam"}),
     ("update_key", ("u1",), {"quota_daily_cost_usd": 1.0}),
     ("revoke_key", ("u1",), {}),
-    ("regenerate_key", ("u1",), {"new_key_hash": "n", "new_key_prefix": "p"}),
     (
         "rotate_key",
         ("u1", "pfx"),

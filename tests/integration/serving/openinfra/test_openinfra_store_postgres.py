@@ -10,26 +10,17 @@ import pytest_asyncio
 from serving.openinfra import dashboard, store
 from serving.openinfra.wire import IngestError, parse_snapshot
 from tests.fixtures import postgres
+from tests.fixtures.openinfra_store import (
+    TABLES,
+    body,
+    engine,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 #: A time on a 20-minute and an hour boundary, so buckets line up with it.
 T0 = 1_800_000_000_000
 MINUTE = 60_000
-
-TABLES = (
-    "openinfra_nodes",
-    "openinfra_gpus",
-    "openinfra_engines",
-    "openinfra_cpu_samples",
-    "openinfra_gpu_samples",
-    "openinfra_engine_samples",
-    "openinfra_request_events",
-    "openinfra_gpu_rollups",
-    "openinfra_engine_rollups",
-    "openinfra_cpu_rollups",
-    "openinfra_archives",
-)
 
 
 @pytest_asyncio.fixture
@@ -43,44 +34,6 @@ async def pool():
         async with pool.acquire() as conn:
             await conn.execute(f"TRUNCATE {', '.join(TABLES)}")
         await pool.close()
-
-
-def body(
-    *,
-    node: str = "node-a",
-    gpus: list[dict] | None = None,
-    engines: list[dict] | None = None,
-    cpu: dict | None = None,
-    **node_fields,
-) -> dict:
-    return {
-        "node": {"id": node, "cpu": cpu or {"cpu_util_pct": 10}, **node_fields},
-        "gpus": gpus if gpus is not None else [{"index": 0, "utilization_pct": 50}],
-        "sglang": engines or [],
-    }
-
-
-def engine(
-    engine_id: str = "chat-a",
-    *,
-    name: str = "chat-model",
-    node: str = "node-a",
-    requests: list[dict] | None = None,
-    **metrics,
-) -> dict:
-    out = {
-        "server": {
-            "id": engine_id,
-            "node_id": node,
-            "name": name,
-            "engine": "sglang",
-            "gpu_indexes": "0",
-        },
-        "metrics": {"num_running_reqs": 1, **metrics},
-    }
-    if requests is not None:
-        out["requests"] = requests
-    return out
 
 
 async def ingest(pool, payload: dict, now: int) -> None:
@@ -348,6 +301,29 @@ async def test_a_history_point_is_the_mean_of_its_samples(pool):
     assert history["gpu"][0]["gpu_index"] == 0
 
 
+async def test_a_history_at_a_chosen_grain(pool):
+    for second in range(3):
+        await ingest(
+            pool,
+            body(gpus=[{"index": 0, "utilization_pct": second}], engines=[engine()]),
+            T0 + second * 1_000,
+        )
+    async with pool.acquire() as conn:
+        seconds = await store.load_history(conn, 2, grain=1_000, now=T0 + 3_000)
+        # No rollups yet: an hour's point is computed from the samples, an hour apart.
+        hours = await store.load_history(conn, 2, grain=store.GRAIN_1H, now=T0 + 3_000)
+    assert seconds["grain_ms"] == 1_000
+    assert [(r["ts"], r["utilization_pct"]) for r in seconds["gpu"]] == [
+        (T0, 0.0),
+        (T0 + 1_000, 1.0),
+        (T0 + 2_000, 2.0),
+    ]
+    assert hours["grain_ms"] == store.GRAIN_1H
+    assert [(r["ts"], r["utilization_pct"]) for r in hours["gpu"]] == [
+        (store.bucket_start(T0, store.GRAIN_1H), 1.0)
+    ]
+
+
 async def test_fifteen_minutes_are_drawn_five_seconds_apart(pool):
     for second in range(12):
         await ingest(
@@ -500,6 +476,160 @@ async def test_request_events_list_each_engines_newest_first(pool):
     assert rows[0]["server_id"] == "chat-a"
 
 
+async def test_each_engine_keeps_only_its_newest_request_events(pool, monkeypatch):
+    monkeypatch.setattr(store, "REQUESTS_KEPT", 5)
+    chat = [{"ts": T0 - i * 1_000, "input_len": i} for i in range(20)]
+    code = [{"ts": T0 - i * 1_000, "input_len": 100 + i} for i in range(3)]
+    await ingest(
+        pool,
+        body(engines=[engine(requests=chat), engine("code-a", name="code", requests=code)]),
+        T0,
+    )
+    # The next snapshot's events push the oldest of what is kept out.
+    later = [{"ts": T0 + 1_000, "input_len": 99}]
+    await ingest(pool, body(engines=[engine(requests=later)]), T0 + 1_000)
+
+    rows = await fetch(
+        pool,
+        "SELECT engine_id, input_len FROM openinfra_request_events ORDER BY engine_id, ts DESC",
+    )
+    assert [(r["engine_id"], r["input_len"]) for r in rows] == [
+        ("chat-a", 99),
+        ("chat-a", 0),
+        ("chat-a", 1),
+        ("chat-a", 2),
+        ("chat-a", 3),
+        # The engine with fewer keeps them all.
+        ("code-a", 100),
+        ("code-a", 101),
+        ("code-a", 102),
+    ]
+
+
+async def test_the_scheduled_trim_works_through_a_backlog(pool, monkeypatch):
+    monkeypatch.setattr(store, "REQUESTS_KEPT", 3)
+    monkeypatch.setattr(store, "TRIM_BATCH", 4)
+    async with pool.acquire() as conn:
+        # Written before the cap, as a release without it did, or the D1 import does.
+        await conn.executemany(
+            "INSERT INTO openinfra_request_events (engine_id, ts, input_len) VALUES ($1, $2, $3)",
+            [("chat-a", T0 + i, i) for i in range(12)] + [("code-a", T0 + i, i) for i in range(2)],
+        )
+        assert await store.trim_request_events(conn) == 9
+        assert await store.trim_request_events(conn) == 0
+    rows = await fetch(
+        pool, "SELECT engine_id, input_len FROM openinfra_request_events ORDER BY engine_id, ts"
+    )
+    assert [(r["engine_id"], r["input_len"]) for r in rows] == [
+        ("chat-a", 9),
+        ("chat-a", 10),
+        ("chat-a", 11),
+        ("code-a", 0),
+        ("code-a", 1),
+    ]
+
+
+async def test_an_engines_requests_are_every_one_kept(pool):
+    events = [{"ts": T0 - i * 1_000, "input_len": i} for i in range(20)]
+    await ingest(pool, body(engines=[engine(requests=events)]), T0)
+    await ingest(pool, body(engines=[engine(requests=events[:1])]), T0 + 1_000)
+    async with pool.acquire() as conn:
+        doc = await dashboard.build_requests(conn, "chat-a", now=T0)
+        assert await dashboard.build_requests(conn, "missing", now=T0) is None
+        assert await dashboard.build_requests(conn, "chat-a", retired=("chat-a",)) is None
+    assert doc is not None
+    assert doc["engine"] == "chat-a"
+    assert doc["kept"] == store.REQUESTS_KEPT
+    # Past the dashboard's own list, newest first, each event once.
+    assert len(doc["requests"]) == 20
+    assert [r["input_len"] for r in doc["requests"][:3]] == [0, 1, 2]
+
+
+async def test_request_shapes_summarize_each_engines_last_hour(pool):
+    # Ten events with inputs 100..1000, a fifth of each read from cache, and
+    # outputs 10..100; an eleventh gives only its input.
+    events = [
+        {"ts": T0 - i * 1_000, "input_len": 100 * i, "cache_len": 20 * i, "output_len": 10 * i}
+        for i in range(1, 11)
+    ]
+    await ingest(
+        pool, body(engines=[engine(requests=[*events, {"ts": T0, "input_len": 1_100}])]), T0
+    )
+    # A second engine, and one that logged nothing.
+    await ingest(
+        pool,
+        body(
+            node="node-b",
+            engines=[
+                engine("chat-b", node="node-b", requests=[{"ts": T0 + 1_000, "output_len": 7}]),
+                engine("quiet", node="node-b"),
+            ],
+        ),
+        T0 + 1_000,
+    )
+    engines = [("quiet", "quiet"), ("chat-b", "chat-b"), ("chat-a", "chat-a")]
+    async with pool.acquire() as conn:
+        shapes = await store.load_request_shapes(conn, engines, T0 - store.REQUEST_SHAPE_MS)
+        # Past the window's start, only the newest events are left.
+        late = await store.load_request_shapes(conn, engines, T0 - 2_500)
+        nothing = await store.load_request_shapes(conn, [], 0)
+
+    # In the order asked for, without the engine that logged nothing.
+    assert [s["server_id"] for s in shapes] == ["chat-b", "chat-a"]
+    chat_b, chat_a = shapes
+    assert chat_a["requests"] == 11
+    # percentile_cont interpolates at (n - 1) * q: over 100..1100 that is 200,
+    # 600 and 1000; over 20..200, 38, 110 and 182.
+    assert chat_a["input_len"] == {
+        "count": 11,
+        "mean": 600.0,
+        "p10": 200.0,
+        "p50": 600.0,
+        "p90": 1000.0,
+    }
+    assert chat_a["cache_len"] == {
+        "count": 10,
+        "mean": 110.0,
+        "p10": 38.0,
+        "p50": 110.0,
+        "p90": 182.0,
+    }
+    assert chat_a["output_len"] == {
+        "count": 10,
+        "mean": 55.0,
+        "p10": 19.0,
+        "p50": 55.0,
+        "p90": 91.0,
+    }
+    # A count no event gave has no summary, not a zero.
+    assert chat_b["requests"] == 1
+    assert chat_b["input_len"] == {"count": 0, "mean": None, "p10": None, "p50": None, "p90": None}
+    assert chat_b["output_len"]["p50"] == 7.0
+
+    # T0 - 2000, T0 - 1000 and the input-only event at T0.
+    assert [(s["server_id"], s["requests"]) for s in late] == [("chat-b", 1), ("chat-a", 3)]
+    assert late[1]["input_len"]["p50"] == 200.0
+    assert nothing == []
+
+
+async def test_the_dashboard_document_carries_the_request_shape(pool):
+    old = {"ts": T0 - 10 * MINUTE, "input_len": 9_000, "output_len": 900}
+    await ingest(pool, body(engines=[engine(requests=[old])]), T0)
+    fresh = {"ts": T0 + 61 * MINUTE, "input_len": 400, "cache_len": 100, "output_len": 40}
+    await ingest(pool, body(engines=[engine(requests=[fresh])]), T0 + 61 * MINUTE)
+    async with pool.acquire() as conn:
+        doc = await dashboard.build_dashboard(conn, now=T0 + 62 * MINUTE)
+    # Both are listed as recent requests; only the one in the last hour is in the shape.
+    assert len(doc["requests"]) == 2
+    assert doc["request_shape"]["window_ms"] == 3_600_000
+    (shape,) = doc["request_shape"]["servers"]
+    assert shape["server_id"] == "chat-a"
+    assert shape["requests"] == 1
+    assert shape["input_len"]["p50"] == 400.0
+    assert shape["cache_len"]["mean"] == 100.0
+    json.dumps(doc)
+
+
 async def test_the_dashboard_document(pool):
     await ingest(
         pool,
@@ -560,6 +690,21 @@ async def test_the_export_document(pool):
     assert export["servers"][0]["id"] == "chat-a"
     assert export["history"]["sglang"][0]["server_id"] == "chat-a"
     json.dumps(export)
+
+
+async def test_the_export_follows_the_chosen_grain(pool):
+    for i in range(3):
+        await ingest(pool, body(engines=[engine()]), T0 + i * MINUTE)
+    async with pool.acquire() as conn:
+        await store.refresh_rollups(conn, T0 + 3 * MINUTE)
+        export = await dashboard.build_export(conn, 1, grain=store.GRAIN_1M, now=T0 + 3 * MINUTE)
+    assert export["grain_ms"] == store.GRAIN_1M
+    assert export["history"]["grain_ms"] == store.GRAIN_1M
+    assert [row["ts"] for row in export["history"]["sglang"]] == [
+        T0,
+        T0 + MINUTE,
+        T0 + 2 * MINUTE,
+    ]
 
 
 async def test_the_day_counts_only_the_time_a_reporter_was_reporting(pool):

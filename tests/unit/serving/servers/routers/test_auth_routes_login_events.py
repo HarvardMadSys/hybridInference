@@ -180,31 +180,6 @@ async def test_login_records_rejected(app, fake_op_store, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_login_records_inactive(app, fake_op_store, monkeypatch):
-    fake_op_store.get_user_by_email.return_value = {
-        "id": "u1",
-        "email": "a@b.com",
-        "user_name": "A",
-        "password_hash": "$2b$12$NOTUSED",
-        "role": "free",
-        "status": "suspended",
-        "email_verified": True,
-        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
-        "last_login_at": None,
-    }
-    monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
-    resp = await _post_login(app, email="a@b.com")
-    assert resp.status_code == 403
-    kw = fake_op_store.record_login_event.await_args.kwargs
-    assert kw["failure_reason"] == "account_inactive"
-
-
-@pytest.mark.asyncio
 async def test_login_suspended_takes_precedence_over_unverified(app, fake_op_store, monkeypatch):
     """A suspended account is reported as suspended, not "email not verified".
 

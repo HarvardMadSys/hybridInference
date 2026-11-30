@@ -973,10 +973,15 @@ async def test_the_run_credential_is_the_confirmed_active_key(gateway):
     report = (await preflight(gw, alice, source["id"])).json()
     confirmed = await submission(gw, alice, source, report)
 
-    # Regenerated in place since: same row, same id, a new hash.
-    new_hash = f"{alice['key_hash']}-regenerated"
-    await gw.users["op_store"].regenerate_key(
-        alice["user_id"], new_key_hash=new_hash, new_key_prefix=ctx["credential"]["key_prefix"]
+    # Rotated in place since, as regenerating a key does: same row, same id, a new hash.
+    new_hash = f"{alice['key_hash']}-rotated"
+    prefix = ctx["credential"]["key_prefix"]
+    assert await gw.users["op_store"].rotate_key(
+        alice["user_id"],
+        prefix,
+        new_key_hash=new_hash,
+        new_key_prefix=prefix,
+        api_key_encrypted=None,
     )
     assert (await context(gw, alice))["credential"]["key_id"] == ctx["credential"]["key_id"]
     refused = await submit(gw, alice, confirmed)

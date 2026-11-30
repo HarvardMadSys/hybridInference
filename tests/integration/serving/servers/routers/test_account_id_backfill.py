@@ -144,26 +144,24 @@ class TestAccountIdBackfill:
 
 
 class TestKeyLookupAndCreate:
-    """get_key_by_account_or_user / create_key behavior on legacy rows."""
+    """get_active_key_by_account / create_key behavior on legacy rows."""
 
     @pytest.mark.asyncio
-    async def test_get_key_by_account_or_user_finds_null_account_id(
+    async def test_the_account_lookup_misses_a_null_account_id_key(
         self, backfill_db: DatabaseLogger
     ):
-        """The lookup matches on user_id, so it finds a NULL-account_id key."""
+        """The lookup matches on account_id only, so it misses a NULL-account_id key.
+
+        This was the original bug, which the backfill fixes.
+        """
         pool = backfill_db.pool
         assert pool is not None
         store = PostgresOperationalStore(pool)
 
         async with pool.acquire() as conn:
             user_id = await _insert_user(conn)
-            await _insert_key(conn, user_id=user_id, account_id=None, key_prefix="findme12")
+            await _insert_key(conn, user_id=user_id, account_id=None, key_prefix="legacy12")
 
-        row = await store.get_key_by_account_or_user(user_id)
-        assert row is not None
-        assert row["key_prefix"] == "findme12"
-
-        # The account-only lookup misses it — this was the original bug.
         assert await store.get_active_key_by_account(user_id) is None
 
     @pytest.mark.asyncio

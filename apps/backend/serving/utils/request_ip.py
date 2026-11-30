@@ -351,7 +351,7 @@ def normalize_ip_bucket(ip: str) -> str:
 
 def derive_affinity_key(
     auth_key_hash: str | None,
-    client_ip_info: ClientIpInfo | str,
+    client_ip_info: ClientIpInfo,
     *,
     grant_id: str | None = None,
 ) -> str | None:
@@ -370,10 +370,7 @@ def derive_affinity_key(
     When client provenance is unresolved (``resolved=False``), there is no
     information to distinguish clients behind a shared proxy. Returns ``None``
     so the caller can use non-sticky routing rather than collapsing all
-    unrelated clients onto a single backend. A string is accepted for
-    compatibility with request surfaces that have not yet migrated to the
-    provenance-aware contract; those callers retain the previous string-based
-    behavior until the consumer migration is complete.
+    unrelated clients onto a single backend.
 
     Anonymous IPv6 clients key on their ``/64`` so rotating privacy addresses
     within the delegated prefix keeps landing on the same backend.
@@ -386,13 +383,9 @@ def derive_affinity_key(
         return auth_key_hash
     if grant_id:
         return f"grant:{grant_id}"
-    if isinstance(client_ip_info, ClientIpInfo):
-        if not client_ip_info.resolved:
-            return None
-        client_ip = client_ip_info.client_ip
-    else:
-        client_ip = client_ip_info
-    return f"ip:{normalize_ip_bucket(client_ip)}"
+    if not client_ip_info.resolved:
+        return None
+    return f"ip:{normalize_ip_bucket(client_ip_info.client_ip)}"
 
 
 def _trusted_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:

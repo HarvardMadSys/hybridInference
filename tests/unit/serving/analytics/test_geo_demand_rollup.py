@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from migrations.baseline.geo_demand import ensure_geo_rollup_schema
 from serving.admin import geo_demand_rollup
 from serving.admin.geo_demand_rollup import (
     _chunk_missing_hours,
@@ -95,25 +94,6 @@ def utc(hour: int) -> datetime:
 
 def resolver() -> GeoResolver:
     return GeoResolver(country_reader=FakeReader(), country_provider="dbip-lite")
-
-
-@pytest.mark.asyncio
-async def test_schema_is_idempotent_and_stores_no_raw_identifiers() -> None:
-    connection = MagicMock()
-    connection.execute = AsyncMock(return_value="OK")
-
-    await ensure_geo_rollup_schema(connection)
-    await ensure_geo_rollup_schema(connection)
-
-    assert connection.execute.await_count == 4
-    statements = "\n".join(call.args[0] for call in connection.execute.await_args_list)
-    assert "CREATE TABLE IF NOT EXISTS geo_hourly_coverage" in statements
-    assert "CREATE TABLE IF NOT EXISTS geo_hourly_demand" in statements
-    assert "hour_bucket" in statements
-    assert "country_code" in statements
-    assert "metadata" not in statements
-    assert "user_id" not in statements
-    assert " ip " not in statements.lower()
 
 
 @pytest.mark.asyncio

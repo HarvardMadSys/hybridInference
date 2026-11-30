@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:56+0000\n"
+"POT-Creation-Date: 2026-11-29 18:57+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -17,7 +17,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/openinfra.md:1
 msgid "OpenInfra"
@@ -107,7 +107,9 @@ msgstr ""
 "`/openinfra`，页面的数据接口也会正常响应。没有这个标志时，这些接口返回 `404`，页面显示“这个站点没有公开 OpenInfra”。"
 
 #: ../developer/openinfra.md:49
-msgid "The OpenInfra settings are in **Admin → Settings → Integrations** and apply within seconds:"
+msgid ""
+"The OpenInfra settings are in **Admin → Settings → Integrations** and "
+"apply within seconds:"
 msgstr "OpenInfra 的设置项位于 **Admin → Settings → Integrations**，修改后几秒内生效："
 
 #: ../developer/openinfra.md
@@ -160,6 +162,21 @@ msgid ""
 msgstr "引擎 id，逗号分隔，这些引擎不出现在页面、服务总量、历史数据和导出中。它们的数据仍然保存；删除该 id 即可恢复显示"
 
 #: ../developer/openinfra.md
+msgid "`OPENINFRA_HISTORY_PASSWORD`"
+msgstr "`OPENINFRA_HISTORY_PASSWORD`"
+
+#: ../developer/openinfra.md
+msgid "empty (no fine history)"
+msgstr "空（不提供细粒度历史）"
+
+#: ../developer/openinfra.md
+msgid ""
+"The password for a history of more than 7,200 points a series, such as "
+"one-second points over more than 2 hours. See [What the page reads"
+"](#what-the-page-reads)"
+msgstr "读取每条序列超过 7,200 个点的历史（例如超过 2 小时的每秒数据）所需的密码。见 [页面读取什么](#what-the-page-reads)"
+
+#: ../developer/openinfra.md
 msgid "`OPENINFRA_RETENTION_DAYS`"
 msgstr "`OPENINFRA_RETENTION_DAYS`"
 
@@ -188,17 +205,17 @@ msgstr "关闭"
 msgid "Delete rows past the retention even without an archive directory"
 msgstr "即使没有归档目录，也删除超过保留期的行"
 
-#: ../developer/openinfra.md:60
+#: ../developer/openinfra.md:61
 msgid ""
 "An engine that stops reporting stays on the page as offline until you "
 "retire its id."
 msgstr "停止上报的引擎会以离线状态留在页面上，直到你停用它的 id。"
 
-#: ../developer/openinfra.md:63
+#: ../developer/openinfra.md:64
 msgid "Pointing another deployment at this page"
 msgstr "让另一个部署指向本页面"
 
-#: ../developer/openinfra.md:65
+#: ../developer/openinfra.md:66
 msgid ""
 "A fleet reports to one gateway. Another deployment of the same fleet, "
 "such as a staging site, can link to that gateway's page instead of "
@@ -217,11 +234,11 @@ msgstr ""
 " `/openinfra` 也会重定向过去。它既不需要 `features.openinfra` 标志，也不需要采集令牌。不是 "
 "HTTPS、或包含凭据的 URL 会被忽略，并记录一条警告。"
 
-#: ../developer/openinfra.md:74
+#: ../developer/openinfra.md:75
 msgid "Running a reporter on a GPU host"
 msgstr "在 GPU 主机上运行 reporter"
 
-#: ../developer/openinfra.md:76
+#: ../developer/openinfra.md:77
 msgid ""
 "The reporter, `ops/openinfra/reporter.py`, uses only the Python standard "
 "library, so the host's system Python runs it. It needs `nvidia-smi`. Copy"
@@ -334,29 +351,29 @@ msgstr "`sglang[].gpu_indexes`"
 msgid "The GPUs it runs on; its tab shows only those"
 msgstr "它运行所在的 GPU；它的标签页只显示这些 GPU"
 
-#: ../developer/openinfra.md:0
+#: ../developer/openinfra.md
 msgid "`sglang[].on_demand_url`"
 msgstr "`sglang[].on_demand_url`"
 
-#: ../developer/openinfra.md:0
+#: ../developer/openinfra.md
 msgid ""
 "For an engine a proxy starts on demand: that proxy's model list, `GET "
 "/v1/models`. See \"On-demand engines\" below"
 msgstr "适用于由代理按需启动的引擎：该代理的模型列表，即 `GET /v1/models`。见下文“按需引擎”"
 
-#: ../developer/openinfra.md:0
+#: ../developer/openinfra.md
 msgid "`sglang[].on_demand_model`"
 msgstr "`sglang[].on_demand_model`"
 
-#: ../developer/openinfra.md:0
+#: ../developer/openinfra.md
 msgid "The engine's model id in that list, such as `BAAI/bge-m3`"
 msgstr "该引擎在这个列表中的模型 id，例如 `BAAI/bge-m3`"
 
-#: ../developer/openinfra.md:95
+#: ../developer/openinfra.md:98
 msgid "Try one snapshot before installing the service:"
 msgstr "安装服务之前，先试发一次快照："
 
-#: ../developer/openinfra.md:102
+#: ../developer/openinfra.md:105
 msgid ""
 "`ops/openinfra/openinfra-reporter.service` runs the reporter under "
 "systemd, and its header lists the install commands. The unit reads "
@@ -371,11 +388,11 @@ msgstr ""
 "`OPENINFRA_URL`、`OPENINFRA_TOKEN` 和 `OPENINFRA_NODE_CONFIG`。这个文件保存着令牌，只能让"
 " root 和 reporter 所在的组读取。"
 
-#: ../developer/openinfra.md:108
+#: ../developer/openinfra.md:111
 msgid "What each source needs:"
 msgstr "各数据源的要求："
 
-#: ../developer/openinfra.md:110
+#: ../developer/openinfra.md:113
 msgid ""
 "**SGLang.** Start it with `--enable-metrics`. Without it, requests per "
 "minute, time to first token and time per output token come only from the "
@@ -386,28 +403,48 @@ msgstr ""
 "时间只能从容器日志中读取，每分钟一次。如果引擎的 `/v1/loads` 需要它的 API key，就把 `url` 指向 "
 "`/metrics`：reporter 不发送任何 key。"
 
-#: ../developer/openinfra.md:114
+#: ../developer/openinfra.md:117
 msgid ""
 "**vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set "
 "`\"engine\": \"vllm\"`."
 msgstr "**vLLM**。它没有 `/v1/loads`：把 `url` 指向 `/metrics`，并设置 `\"engine\": \"vllm\"`。"
 
-#: ../developer/openinfra.md:116
-msgid ""
-"**Recent requests** come only from the engine's container logs, read once"
-" a minute, whatever counters the engine has. This needs `docker` (the "
-"docker group, or `sudo -n docker`); the unit's install commands add "
-"`openinfra` to the docker group. Without it, everything else is still "
-"reported, the page's recent requests stay empty, and the reporter says "
-"why once in its log (`journalctl -u openinfra-reporter | grep 'engine "
-"logs'`)."
-msgstr ""
-"**最近请求**只来自引擎的容器日志，每分钟读取一次，无论引擎有哪些计数器。这需要 `docker`（docker 组，或 "
-"`sudo -n docker`）；unit 的安装命令会把 `openinfra` 加入 docker 组。没有它时，其余数据照常上报，"
-"页面上的最近请求保持为空，reporter 会在日志中说明一次原因（`journalctl -u openinfra-reporter | "
-"grep 'engine logs'`）。"
-
 #: ../developer/openinfra.md:119
+msgid ""
+"**Recent requests** from SGLang come only from the engine's container "
+"logs, read once a minute, whatever counters the engine has. This needs "
+"`docker` (the docker group, or `sudo -n docker`); the unit's install "
+"commands add `openinfra` to the docker group. Without it, everything else"
+" is still reported, the page's recent requests stay empty, and the "
+"reporter says why once in its log (`journalctl -u openinfra-reporter | "
+"grep 'engine logs'`)."
+msgstr ""
+"SGLang 的**最近请求**只来自引擎的容器日志，每分钟读取一次，无论引擎有哪些计数器。这需要 `docker`（docker 组，或 "
+"`sudo -n docker`）；unit 的安装命令会把 `openinfra` 加入 docker "
+"组。没有它时，其余数据照常上报，页面上的最近请求保持为空，reporter 会在日志中说明一次原因（`journalctl -u "
+"openinfra-reporter | grep 'engine logs'`）。"
+
+#: ../developer/openinfra.md:125
+msgid ""
+"**Recent requests** from vLLM come from its `/metrics`, every flush: vLLM"
+" logs no request's tokens or timing, but observes them in histograms as "
+"each request finishes. When exactly one request finished since the "
+"previous scrape, each histogram grew by that request's own figure, so the"
+" reporter sends it: its prompt, output and computed prompt tokens, its "
+"time queued and in prefill, its time per output token and end-to-end "
+"time. Its time to first token is queue plus prefill, from scheduling "
+"rather than arrival. A second in which several requests finished gives "
+"only their means and lists none of them, so a busy engine lists the "
+"requests that finished alone in their second. Neither engine needs any "
+"flag for this."
+msgstr ""
+"vLLM 的**最近请求**来自它的 `/metrics`，每次上报都读取：vLLM 的日志不记录任何请求的 token "
+"数或耗时，但会在每个请求完成时把它们记入直方图。如果自上次抓取以来恰好只完成了一个请求，每个直方图的增量就是这个请求自己的数值，reporter "
+"便上报它：提示词 token、输出 token 和实际计算的提示词 token，排队和预填充用时，每个输出 token "
+"的用时以及端到端用时。它的首 token "
+"时间是排队加预填充，从调度开始算，而不是从到达开始算。一秒内完成了多个请求时，只能得到它们的平均值，这些请求都不列出，所以繁忙的引擎只列出那些在自己那一秒内单独完成的请求。两种引擎都不需要为此加任何启动参数。"
+
+#: ../developer/openinfra.md:135
 msgid ""
 "**DCGM (optional).** Tensor-core, DRAM and NVLink charts need NVIDIA's "
 "dcgm-exporter, installed with the field list and override in "
@@ -420,33 +457,43 @@ msgstr ""
 "`http://127.0.0.1:9400/metrics`。PCIe 吞吐量也来自 DCGM；没有 DCGM 时则来自 `nvidia-smi"
 " dmon`。"
 
-#: ../developer/openinfra.md:129
+#: ../developer/openinfra.md:140
 msgid ""
-"**On-demand engines**, which a proxy stops after a spell without requests "
-"and starts again on the next one, read as offline while stopped unless "
-"their entry names the proxy in `on_demand_url` and `on_demand_model`. They "
-"then show as idle, with no figures, while their port refuses connections "
-"and the proxy lists the model with `\"idle\": true`, which FreeInference's "
-"idle proxies say only of a model they stopped for want of requests or have "
-"not started yet. Those proxies answer `GET /v1/models` on their own port "
-"without a key. A model that failed to start, died or still holds its port "
-"reads as offline, as does one whose proxy does not answer."
-msgstr "**按需引擎**由代理在一段时间没有请求后停止，并在下一个请求到来时重新启动。停止期间它们显示为离线，除非其配置条目在 `on_demand_url` 和 `on_demand_model` 中指明了该代理。指明之后，只要其端口拒绝连接、且代理的列表对该模型给出 `\"idle\": true`，它们就显示为空闲，且没有数据；FreeInference 的空闲代理只对因无人请求而停止、或尚未启动的模型这样标记。这些代理在其自身端口上无需密钥即可响应 `GET /v1/models`。启动失败、已经崩溃或仍占用其端口的模型显示为离线，代理本身不响应的模型也是如此。"
+"**On-demand engines**, which a proxy stops after a spell without requests"
+" and starts again on the next one, read as offline while stopped unless "
+"their entry names the proxy in `on_demand_url` and `on_demand_model`. "
+"They then show as idle, with no figures, while their port refuses "
+"connections and the proxy lists the model with `\"idle\": true`, which "
+"FreeInference's idle proxies say only of a model they stopped for want of"
+" requests or have not started yet. Those proxies answer `GET /v1/models` "
+"on their own port without a key. A model that failed to start, died or "
+"still holds its port reads as offline, as does one whose proxy does not "
+"answer."
+msgstr ""
+"**按需引擎**由代理在一段时间没有请求后停止，并在下一个请求到来时重新启动。停止期间它们显示为离线，除非其配置条目在 "
+"`on_demand_url` 和 `on_demand_model` 中指明了该代理。指明之后，只要其端口拒绝连接、且代理的列表对该模型给出 "
+"`\"idle\": true`，它们就显示为空闲，且没有数据；FreeInference "
+"的空闲代理只对因无人请求而停止、或尚未启动的模型这样标记。这些代理在其自身端口上无需密钥即可响应 `GET "
+"/v1/models`。启动失败、已经崩溃或仍占用其端口的模型显示为离线，代理本身不响应的模型也是如此。"
 
-#: ../developer/openinfra.md:128
+#: ../developer/openinfra.md:150
 msgid ""
-"The reporter gives each engine figure the same meaning on SGLang and vLLM. "
-"Token rates come from counters that move as each step runs: vLLM's own, "
-"and SGLang's `realtime_tokens_total` and (from 0.5.20) "
+"The reporter gives each engine figure the same meaning on SGLang and "
+"vLLM. Token rates come from counters that move as each step runs: vLLM's "
+"own, and SGLang's `realtime_tokens_total` and (from 0.5.20) "
 "`prefill_effective_tokens_total`, because SGLang's per-request counters "
 "move only when a request ends. Latencies, request shapes, the cache hit "
 "rate and retractions (vLLM's preemptions) cover each second alone; a "
-"second without any is blank, not the average since the engine started. The "
-"speculative accept length counts the bonus token on both."
+"second without any is blank, not the average since the engine started. "
+"The speculative accept length counts the bonus token on both."
 msgstr ""
-"reporter 让每项引擎指标在 SGLang 和 vLLM 上含义相同。token 速率来自随每个 step 推进的计数器：vLLM 自身的计数器，以及 SGLang 的 `realtime_tokens_total` 和（0.5.20 起）`prefill_effective_tokens_total`，因为 SGLang 的按请求计数器只在请求结束时才增加。延迟、请求形态、缓存命中率和撤回（vLLM 称为抢占）都只统计各自那一秒；没有数据的一秒留空，而不是填入引擎启动以来的平均值。两种引擎的投机解码接受长度都计入 bonus token。"
+"reporter 让每项引擎指标在 SGLang 和 vLLM 上含义相同。token 速率来自随每个 step 推进的计数器：vLLM "
+"自身的计数器，以及 SGLang 的 `realtime_tokens_total` 和（0.5.20 "
+"起）`prefill_effective_tokens_total`，因为 SGLang "
+"的按请求计数器只在请求结束时才增加。延迟、请求形态、缓存命中率和撤回（vLLM "
+"称为抢占）都只统计各自那一秒；没有数据的一秒留空，而不是填入引擎启动以来的平均值。两种引擎的投机解码接受长度都计入 bonus token。"
 
-#: ../developer/openinfra.md:125
+#: ../developer/openinfra.md:159
 msgid ""
 "The reporter sends a `curl` User-Agent, because some edges refuse "
 "Python's default; `OPENINFRA_USER_AGENT` overrides it. Command-line flags"
@@ -458,11 +505,11 @@ msgstr ""
 "可以覆盖它。命令行参数可以代替配置文件：`--dashboard`（网关地址）、`--token`、`--node-id`，以及 `--help`"
 " 列出的其他参数。"
 
-#: ../developer/openinfra.md:130
+#: ../developer/openinfra.md:164
 msgid "The ingest API"
 msgstr "采集 API"
 
-#: ../developer/openinfra.md:132
+#: ../developer/openinfra.md:166
 msgid ""
 "`POST /internal/openinfra/ingest` takes one host's snapshot. The token "
 "goes in `Authorization: Bearer <token>` or `x-ingest-token: <token>`:"
@@ -470,7 +517,7 @@ msgstr ""
 "`POST /internal/openinfra/ingest` 接收一台主机的快照。令牌放在 `Authorization: Bearer "
 "<token>` 或 `x-ingest-token: <token>` 中："
 
-#: ../developer/openinfra.md:160
+#: ../developer/openinfra.md:194
 msgid ""
 "`ts`, optional, is the snapshot time in milliseconds by the reporter's "
 "clock. The gateway stores the snapshot at that time while it is within a "
@@ -479,7 +526,7 @@ msgstr ""
 "`ts` 可选，是 reporter "
 "按自己的时钟记录的快照时间，单位为毫秒。它与网关时钟相差不超过一分钟时，网关按这个时间存储快照，否则按网关自己的时间存储。"
 
-#: ../developer/openinfra.md:163
+#: ../developer/openinfra.md:197
 msgid ""
 "`sglang` lists every engine on the host, vLLM included (`engine` says "
 "which). An engine sends parsed `metrics`, raw `prometheus` text, or both."
@@ -490,20 +537,22 @@ msgstr ""
 "`prometheus` 文本，或两者都发。暴露多个模型的 Prometheus 文本会让每个模型成为单独的引擎，即 "
 "`<id>:<model>`。"
 
-#: ../developer/openinfra.md:188
+#: ../developer/openinfra.md:201
 msgid ""
 "An engine whose proxy has stopped it sends `\"state\": \"idle\"` in "
-"`server` and needs no figures. It is stored as idle, with none, and keeps "
-"no sample."
-msgstr "被其代理停止的引擎在 `server` 中发送 `\"state\": \"idle\"`，无需附带任何数据。它以空闲状态存储，没有数据，也不保留样本。"
+"`server` and needs no figures. It is stored as idle, with none, and keeps"
+" no sample."
+msgstr ""
+"被其代理停止的引擎在 `server` 中发送 `\"state\": "
+"\"idle\"`，无需附带任何数据。它以空闲状态存储，没有数据，也不保留样本。"
 
-#: ../developer/openinfra.md:167
+#: ../developer/openinfra.md:203
 msgid ""
 "Unknown fields and values of the wrong type are ignored, so older "
 "reporters keep working. A body of the wrong shape is refused whole."
 msgstr "未知字段和类型错误的值会被忽略，因此旧版 reporter 仍可使用。结构不对的请求体会被整体拒绝。"
 
-#: ../developer/openinfra.md:169
+#: ../developer/openinfra.md:205
 msgid ""
 "A body may carry up to 64 GPUs and 16 engines, and up to 2 MiB. Only the "
 "first 20 request events per engine are kept. A request event more than 15"
@@ -572,33 +621,46 @@ msgid ""
 " usual"
 msgstr "没有数据库，或写入失败。reporter 照常发送下一份快照"
 
-#: ../developer/openinfra.md:183
+#: ../developer/openinfra.md:219
 msgid "What the page reads"
 msgstr "页面读取什么"
 
-#: ../developer/openinfra.md:185
+#: ../developer/openinfra.md:221
 msgid ""
-"Both reads need no authentication, return only what the page shows, and "
+"The reads need no authentication, return only what the page shows, and "
 "answer `404` unless the deployment publishes OpenInfra. However many "
 "people ask, the gateway computes the dashboard at most once every 5 "
 "seconds and a history window at most once per point spacing (up to 30 "
 "seconds), and sends a matching `Cache-Control`."
 msgstr ""
-"这两个读取接口无需认证，只返回页面显示的内容，并且除非部署发布了 OpenInfra，否则都返回 `404`。无论有多少人访问，网关每 5 "
+"这些读取接口无需认证，只返回页面显示的内容，并且除非部署发布了 OpenInfra，否则都返回 `404`。无论有多少人访问，网关每 5 "
 "秒最多计算一次仪表盘，每个历史窗口最多每个点间隔计算一次（最长 30 秒），并发送相应的 `Cache-Control`。"
 
-#: ../developer/openinfra.md:191
+#: ../developer/openinfra.md:227
 msgid ""
 "`GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded`"
 " or `offline`), fleet-wide figures, every host, GPU and engine (engines "
 "under `sglang`, in tab order), the requests and tokens served in the last"
-" hour and day, and each engine's 40 most recent requests."
-msgstr ""
-"`GET /public-openinfra`：机群状态（`healthy`、`busy`、`degraded` 或 "
-"`offline`）、机群整体指标，每台主机、每块 GPU 和每个引擎（引擎位于 `sglang` "
-"下，按标签页顺序排列），最近一小时和一天处理的请求与 token，以及每个引擎最近的 40 个请求。"
+" hour and day, each engine's 40 most recent requests, and under "
+"`request_shape` each engine's request shape over the last hour: the mean "
+"and the 10th, 50th and 90th percentile of the input, cached and output "
+"tokens of a request (`input_len`, `cache_len`, `output_len`), each with "
+"the `count` of request events that gave it. The events are the reporter's"
+" sample, not every request, and only an engine's newest 200 are kept, so "
+"a busy engine's shape covers those, a shorter span than the hour."
+msgstr "`GET /public-openinfra`：机群状态（`healthy`、`busy`、`degraded` 或 `offline`）、机群整体指标，每台主机、每块 GPU 和每个引擎（引擎位于 `sglang` 下，按标签页顺序排列），最近一小时和一天处理的请求与 token，每个引擎最近的 40 个请求，以及 `request_shape` 下每个引擎最近一小时的请求形态：单个请求的输入、缓存和输出 token 数（`input_len`、`cache_len`、`output_len`）的平均值及第 10、50、90 百分位数，各自附带提供该数值的请求事件数 `count`。这些事件是上报程序的抽样，并非全部请求；而且每个引擎只保留最新的 200 条，所以繁忙引擎的请求形态只覆盖这些事件，时间跨度短于一小时。"
 
-#: ../developer/openinfra.md:195
+#: ../developer/openinfra.md:237
+msgid ""
+"`GET /public-openinfra/requests?engine=`: every request event the gateway"
+" keeps for one engine (its newest 200), newest first, for the page's "
+"**Show every request kept**. An engine that has never reported, or a "
+"retired one, answers `404`. Reused for 5 seconds, as the dashboard is."
+msgstr ""
+"`GET /public-openinfra/requests?engine=`：网关为一个引擎保留的全部请求事件（最新的 200 "
+"条），从新到旧，供页面上的**显示保留的全部请求**使用。从未上报过的引擎或已退役的引擎返回 `404`。和仪表盘一样缓存 5 秒。"
+
+#: ../developer/openinfra.md:241
 msgid ""
 "`GET /public-openinfra/history?hours=2&node=`: time series for every "
 "host, or for one, over the last `hours`, rounded up to one of 0.25, 0.5, "
@@ -612,25 +674,65 @@ msgstr ""
 "之一。每个点是其中每秒样本的平均值；`grain_ms` 给出点间隔，从 15 分钟窗口的 5 秒到 2 天及以上窗口的 1 小时。从未上报过的 "
 "`node` 返回 `404`。"
 
-#: ../developer/openinfra.md:201
+#: ../developer/openinfra.md:247
+msgid ""
+"`grain` chooses the spacing instead, in seconds: 1, 5, 10, 20, 60, 300, "
+"1200 or 3600 (`auto` or nothing keeps the window's own; anything else "
+"answers `400`). The page offers it as **Granularity** and records it as "
+"`?grain=`. A window and spacing of up to 7,200 points a series is "
+"anyone's to read: one-second points over 2 hours, five-second ones over "
+"6. More than that is a fine history, served only with the password below,"
+" and more than 86,400 points a series (one-second points over a day) is "
+"never served (`400`)."
+msgstr ""
+"`grain` 用来指定点间隔，单位为秒：1、5、10、20、60、300、1200 或 3600（`auto` "
+"或不填则使用该窗口自身的间隔；其他值返回 `400`）。页面上对应的选项是 **Granularity**（粒度），并记录在地址的 "
+"`?grain=` 中。窗口与间隔的组合在每条序列不超过 7,200 个点时任何人都可读取：2 小时内的每秒数据，6 小时内的每 5 "
+"秒数据。超过这个数量即为细粒度历史，只有提供下文的密码才会返回；每条序列超过 86,400 个点（一天的每秒数据）则一律不提供（`400`）。"
+
+#: ../developer/openinfra.md:255
+msgid ""
+"A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the `X-OpenInfra-"
+"Password` header: `401` without it or with another, `403` while the "
+"deployment has set none. The page asks for it once and keeps it for the "
+"browser tab. It is one shared password that anyone given it can pass on, "
+"there to keep the costly reads to people you told, not to protect data: "
+"the same samples are public at coarser spacings. A fine history is "
+"computed at most once every 30 seconds and sent as `Cache-Control: "
+"private`."
+msgstr ""
+"细粒度历史需要在 `X-OpenInfra-Password` 请求头中提供 "
+"`OPENINFRA_HISTORY_PASSWORD`：未提供或密码不对返回 `401`，部署尚未设置密码时返回 "
+"`403`。页面只询问一次，并在当前浏览器标签页内记住它。这是一个共享密码，知道的人可以转告他人；它的用途是把开销大的读取限制在你告知过的人之内，而不是保护数据：同样的样本在较粗的间隔下是公开的。细粒度历史至多每"
+" 30 秒计算一次，并以 `Cache-Control: private` 返回。"
+
+#: ../developer/openinfra.md:263
 msgid ""
 "Administrators can download the data with the **Export** button on the "
-"page, or with `GET /admin/openinfra/export?days=30` (1 to 30 days): one "
-"JSON file with the identities, the served totals and the history. The API"
-" answers whether or not the page is published."
+"page, or with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 "
+"days): one JSON file with the identities, the served totals and the "
+"history. `grain` takes the history's spacings in seconds; without it (or "
+"with `auto`) the points are an hour apart. The button starts from the "
+"granularity the charts are drawn at. An export has at most 86,400 points "
+"a series (400 past that) and needs no password. Points finer than 20 "
+"minutes come from the per-second samples, so they reach back only "
+"`OPENINFRA_RETENTION_DAYS`. The API answers whether or not the page is "
+"published."
 msgstr ""
-"管理员可以用页面上的 **导出** 按钮下载数据，也可以调用 `GET /admin/openinfra/export?days=30`（1 到 "
-"30 天）：得到一个 JSON 文件，包含各项标识、服务总量和历史数据。无论页面是否发布，这个 API 都会响应。"
+"管理员可以用页面上的 **导出** 按钮下载数据，也可以调用 `GET /admin/openinfra/export?days=30&grain=60`（1 到 "
+"30 天）：得到一个 JSON 文件，包含各项标识、服务总量和历史数据。`grain` 取历史数据可选的点间隔（秒）；不提供（或为 `auto`）时，"
+"点与点相隔一小时。导出按钮默认使用图表当前的粒度。一次导出每条序列最多 86,400 个点（超出返回 400），不需要密码。"
+"细于 20 分钟的点来自逐秒样本，因此只能回溯 `OPENINFRA_RETENTION_DAYS` 天。无论页面是否发布，这个 API 都会响应。"
 
-#: ../developer/openinfra.md:206
+#: ../developer/openinfra.md:268
 msgid "Storage"
 msgstr "存储"
 
-#: ../developer/openinfra.md:208
+#: ../developer/openinfra.md:270
 msgid "The snapshots go to the `openinfra_*` tables:"
 msgstr "快照存入 `openinfra_*` 表："
 
-#: ../developer/openinfra.md:210
+#: ../developer/openinfra.md:272
 msgid ""
 "**Live rows**, one per host, GPU and engine, overwritten by each "
 "snapshot. A GPU is degraded at 85 °C or with ECC errors. An engine is "
@@ -641,23 +743,30 @@ msgstr ""
 "**实时行**：每台主机、每块 GPU、每个引擎各一行，每份快照都会覆盖。GPU 达到 85 °C 或出现 ECC 错误时为降级。引擎排队请求超过"
 " 2000 个，或它的某块 GPU 利用率达到 95% 时为降级。静默 90 秒的对象显示为离线。"
 
-#: ../developer/openinfra.md:214
+#: ../developer/openinfra.md:276
 msgid ""
 "**Samples**, at most one per host, GPU and engine each second. The first "
 "snapshot in each second is kept."
 msgstr "**样本**：每台主机、每块 GPU、每个引擎每秒最多一个。每秒保留第一份快照。"
 
-#: ../developer/openinfra.md:216
+#: ../developer/openinfra.md:278
 msgid ""
 "**Rollups**: the means of the samples in 20-minute and hourly buckets, "
 "refreshed one minute past every fifth minute."
 msgstr "**汇总**：20 分钟和每小时时间桶内样本的平均值，每 5 分钟刷新一次（每小时的第 1、6、11……分钟）。"
 
-#: ../developer/openinfra.md:218
-msgid "**Request events** from the engine logs, each stored once."
-msgstr "**请求事件**：来自引擎日志，每个只存储一次。"
+#: ../developer/openinfra.md:280
+msgid ""
+"**Request events**, from SGLang's logs or vLLM's histograms, each stored "
+"once. Each engine keeps only its newest 200: a snapshot deletes what its "
+"events push past that, and the five-minute job trims any engine still "
+"over it. They are the page's recent requests, not a history, so a weekly "
+"archive holds only those still kept when it is written."
+msgstr ""
+"**请求事件**，来自 SGLang 的日志或 vLLM 的直方图，每条只存储一次。每个引擎只保留最新的 200 "
+"条：一次快照会删除它的事件挤出上限的部分，每五分钟的任务会修剪仍超过上限的引擎。它们是页面上的最近请求，不是历史记录，所以每周归档只包含写入时仍保留的那些。"
 
-#: ../developer/openinfra.md:220
+#: ../developer/openinfra.md:286
 msgid ""
 "A sample row takes about 200 bytes for a GPU and 400 for an engine, index"
 " included, so a host with eight GPUs and two engines adds about 200 MB a "
@@ -667,11 +776,11 @@ msgstr ""
 "一行样本约占 200 字节（GPU）或 400 字节（引擎），含索引，因此一台有八块 GPU 和两个引擎的主机每天约增加 200 MB，在默认 7"
 " 天保留期内约 1.5 GB。汇总每台主机每年只增加几 MB，并且一直保留。"
 
-#: ../developer/openinfra.md:225
+#: ../developer/openinfra.md:291
 msgid "Retention and weekly archives"
 msgstr "保留期与每周归档"
 
-#: ../developer/openinfra.md:227
+#: ../developer/openinfra.md:293
 msgid ""
 "The job that refreshes the rollups also deletes samples and request "
 "events older than `OPENINFRA_RETENTION_DAYS`, but only once their week is"
@@ -681,7 +790,7 @@ msgstr ""
 "刷新汇总的作业也会删除早于 `OPENINFRA_RETENTION_DAYS` "
 "的样本和请求事件，但只在它们所在的那一周归档之后才删除。实时行和汇总会保留，因此 24 小时和 7 天视图可以追溯到保留期之前。"
 
-#: ../developer/openinfra.md:232
+#: ../developer/openinfra.md:298
 msgid ""
 "The archives go to `OPENINFRA_ARCHIVE_DIR`, an environment variable "
 "rather than an Admin setting because it is a path on the gateway's own "
@@ -697,7 +806,7 @@ msgstr ""
 "/openinfra-archive`。在 overlay 中把它设为空值即可关闭归档；此时除非开启 "
 "`OPENINFRA_DELETE_UNARCHIVED`，否则不会删除任何数据。有多个副本时，请把它指向所有副本共享的存储，或者只运行一个网关：作业在持有锁的那个副本上运行。"
 
-#: ../developer/openinfra.md:241
+#: ../developer/openinfra.md:307
 msgid ""
 "At seven minutes past every hour, the archive job writes each week that "
 "ended (Monday 00:00 UTC) more than an hour ago to a directory named for "
@@ -715,7 +824,7 @@ msgstr ""
 "`openinfra_archives` 中。一台有八块 GPU 和两个引擎的主机，一周的数据压缩后约 200 "
 "MB；请像对待其他备份一样把旧的周数据移到别处。"
 
-#: ../developer/openinfra.md:250
+#: ../developer/openinfra.md:316
 msgid ""
 "`python -m serving.openinfra.archive` lists the weeks archived so far. "
 "With `--run`, it refreshes the rollups, archives and deletes once, as the"
@@ -726,7 +835,7 @@ msgstr ""
 "时，它会像定时作业一样刷新汇总、归档并删除一次。请在网关运行的地方执行它，并带上网关的 `DB_*` 设置和 "
 "`OPENINFRA_ARCHIVE_DIR`。"
 
-#: ../developer/openinfra.md:255
+#: ../developer/openinfra.md:321
 msgid ""
 "The files are plain CSV. Times are milliseconds since the Unix epoch, and"
 " a sample's `bucket` is its `ts` divided by 1000. Read the files "
@@ -735,18 +844,18 @@ msgstr ""
 "这些文件是普通 CSV。时间是 Unix 纪元以来的毫秒数，样本的 `bucket` 是它的 `ts` 除以 "
 "1000。可以直接读取文件，也可以把文件加载到结构相同的表中："
 
-#: ../developer/openinfra.md:263
+#: ../developer/openinfra.md:329
 msgid "Moving from the Cloudflare Worker"
 msgstr "从 Cloudflare Worker 迁移"
 
-#: ../developer/openinfra.md:265
+#: ../developer/openinfra.md:331
 msgid ""
 "These steps move OpenInfra from a Cloudflare Worker with a D1 database "
 "into the gateway. The snapshot format is the same; only the address "
 "changes."
 msgstr "以下步骤把 OpenInfra 从使用 D1 数据库的 Cloudflare Worker 迁移到网关。快照格式不变，只是地址变了。"
 
-#: ../developer/openinfra.md:268
+#: ../developer/openinfra.md:334
 msgid ""
 "Deploy a gateway release that has OpenInfra and set "
 "`OPENINFRA_INGEST_TOKEN`. If you reuse the Worker's `INGEST_TOKEN`, the "
@@ -755,7 +864,7 @@ msgstr ""
 "部署一个包含 OpenInfra 的网关版本，并设置 `OPENINFRA_INGEST_TOKEN`。如果沿用 Worker 的 "
 "`INGEST_TOKEN`，主机只需要改用新地址。"
 
-#: ../developer/openinfra.md:271
+#: ../developer/openinfra.md:337
 msgid ""
 "On each host, replace the reporter with `ops/openinfra/reporter.py` (it "
 "posts to `/internal/openinfra/ingest`, not `/api/ingest`) and point "
@@ -766,46 +875,46 @@ msgstr ""
 "`/internal/openinfra/ingest`，而不是 `/api/ingest`），并把 `OPENINFRA_URL` "
 "指向网关。发布之前，用 `GET /admin/openinfra/export?days=1` 确认快照已经到达。"
 
-#: ../developer/openinfra.md:275
+#: ../developer/openinfra.md:341
 msgid ""
 "Export the D1 database and import it from an environment with the "
 "gateway's `DB_*` settings, such as the backend container:"
 msgstr "导出 D1 数据库，并在带有网关 `DB_*` 设置的环境中导入，例如 backend 容器："
 
-#: ../developer/openinfra.md:284
+#: ../developer/openinfra.md:350
 msgid ""
 "The import never overwrites what the gateway already holds and never "
 "writes into an archived week, so you can run it after the switch, and "
 "again."
 msgstr "导入从不覆盖网关已有的数据，也从不写入已归档的周，因此可以在切换之后运行，也可以重复运行。"
 
-#: ../developer/openinfra.md:286
+#: ../developer/openinfra.md:352
 msgid "List the engines the Worker had retired in `OPENINFRA_RETIRED_ENGINES`."
 msgstr "把 Worker 中已停用的引擎列入 `OPENINFRA_RETIRED_ENGINES`。"
 
-#: ../developer/openinfra.md:287
+#: ../developer/openinfra.md:353
 msgid ""
 "Turn on `features.openinfra`, redirect the old dashboard's address to "
 "`/openinfra`, and retire the Worker."
 msgstr "开启 `features.openinfra`，把旧仪表盘的地址重定向到 `/openinfra`，然后停用 Worker。"
 
-#: ../developer/openinfra.md:290
+#: ../developer/openinfra.md:356
 msgid "Limitations"
 msgstr "限制"
 
-#: ../developer/openinfra.md:292
+#: ../developer/openinfra.md:358
 msgid ""
 "A reporter keeps nothing while the gateway is unreachable: the snapshots "
 "from that time are lost."
 msgstr "网关不可达时，reporter 不保留任何数据：这段时间的快照会丢失。"
 
-#: ../developer/openinfra.md:294
+#: ../developer/openinfra.md:360
 msgid ""
 "The ingest endpoint has no rate limit of its own. The token is the only "
 "gate, so make it long and random."
 msgstr "采集端点没有自己的速率限制。令牌是唯一的门槛，所以请使用足够长的随机令牌。"
 
-#: ../developer/openinfra.md:296
+#: ../developer/openinfra.md:362
 msgid ""
 "The served totals are estimates. They add up sampled rates rather than "
 "count requests, and the last day is summed from 20-minute rollups. A "
@@ -815,8 +924,9 @@ msgstr ""
 "服务总量是估算值。它们累加的是采样得到的速率，而不是统计请求数，最近一天的总量由 20 分钟汇总相加得出。reporter "
 "在某个时间桶内启动或停止时，该时间桶仍按全程上报计算。"
 
-#: ../developer/openinfra.md:299
+#: ../developer/openinfra.md:365
 msgid ""
 "The page's finest points are 5-second means. The per-second samples stay "
 "in the database for the retention period, and in the weekly archives."
 msgstr "页面上最细的数据点是 5 秒平均值。每秒样本在保留期内留在数据库中，也保存在每周归档里。"
+

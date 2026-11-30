@@ -13,6 +13,7 @@ import { ADMIN_ROUTING_PATH, ADMIN_SETTINGS_PATH } from '@/components/features/c
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 
 import { ModelConcurrencySection } from './ModelConcurrencySection';
+import { ModelReservationSection } from './ModelReservationSection';
 import { ModelVisibilitySection } from './ModelVisibilitySection';
 import { MODEL_CATALOG_CATEGORY } from './settingsLayout';
 import { useLeaveGuard } from './useLeaveGuard';
@@ -22,7 +23,8 @@ const LINK = 'font-medium text-gray-700 underline hover:text-gray-900';
 /**
  * Admin → Routing → Models: the model catalog, and the runtime overrides
  * that apply on top of it without changing it -- the role each model requires,
- * and which models the per-user concurrency limit leaves out. A model's routes
+ * which applications a model is reserved for, and which models the per-user
+ * concurrency limit leaves out. A model's routes
  * and weights are on Routing → Routes; the other application documents under
  * the tabs of Settings they configure.
  *
@@ -41,11 +43,16 @@ export function ModelsTab() {
   // What each override section holds unsaved; the catalog's is the editor's.
   const [visibilityUnsaved, setVisibilityUnsaved] = useState(0);
   const [concurrencyUnsaved, setConcurrencyUnsaved] = useState(0);
+  const [reservationUnsaved, setReservationUnsaved] = useState(0);
   const reportVisibility = useCallback((count: number) => setVisibilityUnsaved(count), []);
   const reportConcurrency = useCallback((count: number) => setConcurrencyUnsaved(count), []);
+  const reportReservation = useCallback((count: number) => setReservationUnsaved(count), []);
   const catalog = editor.groups.find((group) => group.id === MODEL_CATALOG_CATEGORY);
   useLeaveGuard(
-    (catalog ? editor.dirtyCount(catalog) : 0) + visibilityUnsaved + concurrencyUnsaved,
+    (catalog ? editor.dirtyCount(catalog) : 0) +
+      visibilityUnsaved +
+      reservationUnsaved +
+      concurrencyUnsaved,
   );
 
   // A backend older than the catalog's category of its own lists it with the
@@ -82,6 +89,7 @@ export function ModelsTab() {
       <div className="flex flex-col gap-8 pt-2">
         <ConfigCategorySection editor={editor} categoryId={MODEL_CATALOG_CATEGORY} />
         <ModelVisibilitySection onToast={onToast} onUnsavedChange={reportVisibility} />
+        <ModelReservationSection onToast={onToast} onUnsavedChange={reportReservation} />
         <ModelConcurrencySection onToast={onToast} onUnsavedChange={reportConcurrency} />
       </div>
       {/* The password confirmation a catalog save asks for. */}

@@ -1,4 +1,4 @@
-"""OpenInfra's HTTP surface: the reporters' ingest and the public page's two reads.
+"""OpenInfra's HTTP surface: the reporters' ingest and the public page's three reads.
 
 - ``POST /internal/openinfra/ingest``: one host's snapshot from its reporter
   (:mod:`serving.openinfra.wire`), with ``Authorization: Bearer <token>`` (or
@@ -8,9 +8,16 @@
   else sends its next snapshot as usual.
 - ``GET /public-openinfra``: the dashboard document
   (:func:`serving.openinfra.dashboard.build_dashboard`).
-- ``GET /public-openinfra/history?hours=2&node=``: the time series of the last
-  ``hours``, rounded up to one of :data:`HISTORY_WINDOWS`, for every host or
-  one that has reported (any other ``node`` answers 404).
+- ``GET /public-openinfra/history?hours=2&grain=&node=``: the time series of
+  the last ``hours``, rounded up to one of :data:`HISTORY_WINDOWS`, for every
+  host or one that has reported (any other ``node`` answers 404). ``grain`` is
+  the spacing of the points in seconds, one of
+  :data:`serving.openinfra.store.HISTORY_GRAIN_CHOICES`; without it (or with
+  ``auto``) the window has its own.
+- ``GET /public-openinfra/requests?engine=``: every request event kept for
+  one engine (:func:`serving.openinfra.dashboard.build_requests`), of which
+  the dashboard lists only the newest; 404 for an engine that has not
+  reported, or a retired one.
 
 The reads are unauthenticated and serve only what the page shows, but answer
 404 unless the distribution publishes OpenInfra (``features.openinfra``).
@@ -19,7 +26,17 @@ history window the spacing of its points up to :data:`HISTORY_TTL_SEC`
 (:func:`history_ttl`), per distinct request, whoever asks and however often,
 and callers arriving meanwhile share the read; browsers and the edge may reuse
 it as long. The distinct requests are few by construction: a fixed set of
-windows times the hosts that exist, so no caller can make every request miss.
+windows and spacings times the hosts that exist, and the engines that exist for
+the request lists, so no caller can make every request miss.
+
+**Fine histories.** A window and spacing of more than
+:data:`FREE_HISTORY_POINTS` points a series (one-second points over more than
+two hours, five-second ones over more than ten) is served only to a reader who
+presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
+without it or with another, 403 while the deployment has set none. It is
+reused for :data:`HISTORY_TTL_SEC` and marked ``private``, so no shared cache
+hands it to a reader without the password. More than
+:data:`MAX_HISTORY_POINTS` points a series are never served (400).
 """
 
 from __future__ import annotations
@@ -34,7 +51,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import JSONResponse
 
 from serving.openinfra import config, dashboard
-from serving.openinfra.store import SnapshotWrite, history_grain
+from serving.openinfra.store import (
+    HISTORY_GRAIN_CHOICES,
+    SnapshotWrite,
+    history_grain,
+    history_points,
+)
 from serving.openinfra.wire import IngestError, parse_snapshot
 from serving.servers.deps import get_db_logger
 from serving.servers.routers.internal_auth import error
@@ -55,23 +77,62 @@ DASHBOARD_TTL_SEC = 5.0
 #: The longest a history document is reused; one whose points are closer
 #: together is reused for the spacing of its points.
 HISTORY_TTL_SEC = 30.0
-#: The longest ``node`` a history request may name.
+#: The longest ``node`` a history request may name, and ``engine`` a requests one.
 MAX_NODE_ID_LENGTH = 200
+#: How long an engine's request list is reused: as long as the dashboard,
+#: which lists the newest of the same events.
+REQUESTS_TTL_SEC = DASHBOARD_TTL_SEC
 #: The windows history is served at, in hours. A request for any other gets
 #: the next longer one, so the page's 2 h, 24 h and 7 d are served as asked.
 HISTORY_WINDOWS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 24.0, 48.0, 72.0, 168.0)
 
 
-def history_ttl(window: float) -> float:
-    """How long the history of a *window* (hours) is reused: its points' spacing, up to 30 s."""
-    return min(HISTORY_TTL_SEC, history_grain(window) / 1000)
+#: The points a series may have in a history anyone may read: one-second
+#: points over two hours. A finer history needs the password.
+FREE_HISTORY_POINTS = 7_200
+#: The points a series may have at all: one-second points over a day.
+MAX_HISTORY_POINTS = 86_400
+#: The header a reader presents ``OPENINFRA_HISTORY_PASSWORD`` in.
+PASSWORD_HEADER = "X-OpenInfra-Password"
+#: Fine histories kept in memory per window and spacing: each is large.
+_FINE_HISTORY_ENTRIES = 2
+
+
+def needs_password(window: float, grain: int | None) -> bool:
+    """Whether the history of a *window* (hours) at *grain* ms is a fine one."""
+    return grain is not None and history_points(window, grain) > FREE_HISTORY_POINTS
+
+
+def history_ttl(window: float, grain: int | None = None) -> float:
+    """How long the history of a *window* (hours) is reused: its points' spacing, up to 30 s.
+
+    The spacing is *grain* (ms) when one was asked for, else the window's own.
+    A fine history is reused for the whole 30 s: it is the costly one.
+    """
+    if needs_password(window, grain):
+        return HISTORY_TTL_SEC
+    return min(HISTORY_TTL_SEC, (grain or history_grain(window)) / 1000)
 
 
 _DASHBOARDS: SingleFlightCache[bytes] = SingleFlightCache(DASHBOARD_TTL_SEC, max_entries=4)
-#: One cache per window, as each is reused for its own time.
-_HISTORIES: dict[float, SingleFlightCache[bytes]] = {
-    window: SingleFlightCache(history_ttl(window), max_entries=64) for window in HISTORY_WINDOWS
+#: One cache per window and spacing (``None``: the window's own), as each is
+#: reused for its own time.
+_HISTORIES: dict[tuple[float, int | None], SingleFlightCache[bytes]] = {
+    (window, grain): SingleFlightCache(
+        history_ttl(window, grain),
+        max_entries=_FINE_HISTORY_ENTRIES if needs_password(window, grain) else 64,
+    )
+    for window in HISTORY_WINDOWS
+    for grain in (None, *HISTORY_GRAIN_CHOICES)
+    if grain is None or history_points(window, grain) <= MAX_HISTORY_POINTS
 }
+#: One engine's request list, by engine id. Only engines that reported get
+#: here (:data:`_KNOWN_ENGINES`), so no caller can make every request miss.
+_REQUESTS: SingleFlightCache[bytes | None] = SingleFlightCache(REQUESTS_TTL_SEC, max_entries=64)
+#: The ids of the engines that have reported, for checking a requests ``engine``.
+_KNOWN_ENGINES: SingleFlightCache[frozenset[str]] = SingleFlightCache(
+    REQUESTS_TTL_SEC, max_entries=4
+)
 #: The ids of the hosts that have reported, for checking a history ``node``.
 _KNOWN_NODES: SingleFlightCache[frozenset[str]] = SingleFlightCache(HISTORY_TTL_SEC, max_entries=4)
 
@@ -84,6 +145,8 @@ def clear_caches() -> None:
     for cache in _HISTORIES.values():
         cache.clear()
     _KNOWN_NODES.clear()
+    _REQUESTS.clear()
+    _KNOWN_ENGINES.clear()
 
 
 def _published_pool(db: Any) -> Any:
@@ -104,11 +167,11 @@ def _render(document: dict[str, Any]) -> bytes:
     return JSONResponse(document).body
 
 
-def _json_response(body: bytes, ttl: float) -> Response:
+def _json_response(body: bytes, ttl: float, *, shared: bool = True) -> Response:
     return Response(
         content=body,
         media_type="application/json",
-        headers={"Cache-Control": f"public, max-age={int(ttl)}"},
+        headers={"Cache-Control": f"{'public' if shared else 'private'}, max-age={int(ttl)}"},
     )
 
 
@@ -153,6 +216,62 @@ def history_hours(raw: str | None) -> float:
     return next(window for window in HISTORY_WINDOWS if window >= hours)
 
 
+def history_grain_ms(raw: str | None) -> int | None:
+    """The spacing a ``grain`` parameter (seconds) asks for, in ms; ``None`` for the window's own.
+
+    Raises:
+        HTTPException: 400 for anything but ``auto`` or one of
+            :data:`serving.openinfra.store.HISTORY_GRAIN_CHOICES`.
+    """
+    if raw is None or raw.strip().lower() in ("", "auto"):
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = math.nan
+    grain = int(seconds * 1000) if math.isfinite(seconds) else 0
+    if grain not in HISTORY_GRAIN_CHOICES or grain != seconds * 1000:
+        offered = ", ".join(str(choice // 1000) for choice in HISTORY_GRAIN_CHOICES)
+        raise HTTPException(status_code=400, detail=f"grain is auto or one of {offered} (seconds).")
+    return grain
+
+
+def require_history_access(window: float, grain: int | None, presented: str | None) -> None:
+    """Admit a history of *window* hours at *grain* ms, by the password when it is a fine one.
+
+    Raises:
+        HTTPException: 400 past :data:`MAX_HISTORY_POINTS`; for a fine history,
+            403 while no password is configured and 401 when the one presented
+            is absent or wrong.
+    """
+    if grain is None:
+        return
+    if history_points(window, grain) > MAX_HISTORY_POINTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"At most {MAX_HISTORY_POINTS} points a series are served; "
+                "ask for a shorter window or a coarser grain."
+            ),
+        )
+    if not needs_password(window, grain):
+        return
+    expected = config.history_password()
+    if not expected:
+        raise error(
+            status.HTTP_403_FORBIDDEN,
+            "openinfra_fine_history_off",
+            "This deployment does not serve a history this fine.",
+        )
+    # As bytes: compare_digest refuses two str with non-ASCII characters.
+    if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        raise error(
+            status.HTTP_401_UNAUTHORIZED,
+            "openinfra_password_required",
+            "A history this fine needs the OpenInfra password.",
+        )
+
+
 async def _load_known_nodes(pool: Any) -> frozenset[str]:
     async with pool.acquire() as conn:
         rows = await conn.fetch("SELECT id FROM openinfra_nodes")
@@ -162,13 +281,21 @@ async def _load_known_nodes(pool: Any) -> frozenset[str]:
 @router.get("/public-openinfra/history")
 async def get_history(
     hours: str | None = Query(None),
+    grain: str | None = Query(None),
     node: str = Query(""),
+    password: str | None = Header(None, alias=PASSWORD_HEADER),
     db=Depends(get_db_logger),
 ) -> Response:
-    """Time series for every host, GPU and engine (or one host's) over the last *hours*."""
+    """Time series for every host, GPU and engine (or one host's) over the last *hours*.
+
+    One point per *grain* seconds, or at the window's own spacing without it.
+    """
     pool = _published_pool(db)
     if len(node) > MAX_NODE_ID_LENGTH:
         raise HTTPException(status_code=400, detail="node is too long")
+    window = history_hours(hours)
+    grain_ms = history_grain_ms(grain)
+    require_history_access(window, grain_ms, password)
     if node:
         try:
             known = await _KNOWN_NODES.get(pool, lambda: _load_known_nodes(pool))
@@ -177,22 +304,64 @@ async def get_history(
             raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
         if node not in known:
             raise HTTPException(status_code=404, detail="No such node has reported.")
-    window = history_hours(hours)
     retired = config.retired_engines()
 
     async def compute() -> bytes:
         async with pool.acquire() as conn:
             return await _read(
                 conn,
-                lambda c: dashboard.build_history(c, window, node=node, retired=retired),
+                lambda c: dashboard.build_history(
+                    c, window, grain=grain_ms, node=node, retired=retired
+                ),
             )
 
     try:
-        body = await _HISTORIES[window].get((pool, node, retired), compute)
+        body = await _HISTORIES[window, grain_ms].get((pool, node, retired), compute)
     except Exception:
         logger.warning("openinfra history read failed", exc_info=True)
         raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
-    return _json_response(body, history_ttl(window))
+    return _json_response(
+        body, history_ttl(window, grain_ms), shared=not needs_password(window, grain_ms)
+    )
+
+
+async def _load_known_engines(pool: Any) -> frozenset[str]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT id FROM openinfra_engines")
+    return frozenset(row["id"] for row in rows)
+
+
+@router.get("/public-openinfra/requests")
+async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> Response:
+    """Every request event kept for one *engine*, newest first: shape and latency, no content."""
+    pool = _published_pool(db)
+    if len(engine) > MAX_NODE_ID_LENGTH:
+        raise HTTPException(status_code=400, detail="engine is too long")
+    retired = config.retired_engines()
+    try:
+        known = await _KNOWN_ENGINES.get(pool, lambda: _load_known_engines(pool))
+    except Exception:
+        logger.warning("openinfra engine list read failed", exc_info=True)
+        raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
+    if engine not in known or engine in retired:
+        raise HTTPException(status_code=404, detail="No such engine has reported.")
+
+    async def compute() -> bytes | None:
+        async with (
+            pool.acquire() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            document = await dashboard.build_requests(conn, engine, retired=retired)
+        return None if document is None else _render(document)
+
+    try:
+        body = await _REQUESTS.get((pool, engine, retired), compute)
+    except Exception:
+        logger.warning("openinfra requests read failed", exc_info=True)
+        raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
+    if body is None:
+        raise HTTPException(status_code=404, detail="No such engine has reported.")
+    return _json_response(body, REQUESTS_TTL_SEC)
 
 
 def require_ingest_token(

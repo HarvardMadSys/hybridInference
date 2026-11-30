@@ -879,11 +879,9 @@ interface AdminTtftScatterResponse {
  * provider's together run to megabytes).
  */
 export async function getTtftScatter({
-  refresh = false,
   provider,
-}: { refresh?: boolean; provider?: string } = {}): Promise<AdminTtftScatterResponse> {
+}: { provider?: string } = {}): Promise<AdminTtftScatterResponse> {
   const params = new URLSearchParams();
-  if (refresh) params.set('refresh', 'true');
   if (provider !== undefined) params.set('provider', provider);
   const query = params.toString();
   const resp = await fetchWithAuth(
@@ -1117,6 +1115,12 @@ export interface AdminRequestPerfGroup {
   request_count: number;
   ttft_ms: AdminRequestPerfDistribution;
   decode_throughput_tps: AdminRequestPerfDistribution;
+  // The shape of the same requests, in tokens per request. The input counts its
+  // cached tokens; the cached part is defined only where the provider reported
+  // it. Absent from a gateway older than this panel.
+  prompt_tokens?: AdminRequestPerfDistribution;
+  cache_read_tokens?: AdminRequestPerfDistribution;
+  completion_tokens?: AdminRequestPerfDistribution;
 }
 
 interface AdminRequestPerfBreakdownResponse {
@@ -2606,10 +2610,26 @@ export interface AdminModelVisibilityItem {
   baseline_required_role: Role;
   override_required_role: Role | null;
   effective_required_role: Role;
+  /**
+   * The applications the model is reserved for: only their requests (a key the
+   * application created, with its secret) reach it. Absent on an older backend.
+   */
+  reserved_for?: string[];
 }
 
-interface ListAdminModelVisibilityResponse {
+/** An application a model can be reserved for, named by its callback's host. */
+export interface ReservationApplication {
+  application: string;
+  /** Without a secret it reaches no reserved model. */
+  secret_configured: boolean;
+  /** Taken off API key authorization's list: it can be removed from a reservation, not added. */
+  listed: boolean;
+}
+
+export interface ListAdminModelVisibilityResponse {
   models: AdminModelVisibilityItem[];
+  /** Absent on a backend without model reservations. */
+  applications?: ReservationApplication[];
 }
 
 export interface RoleQuotaPreview {
@@ -2665,6 +2685,28 @@ export async function updateModelVisibility(
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ required_role: requiredRole }),
+    },
+  );
+  return jsonOrThrow<AdminModelVisibilityItem>(resp);
+}
+
+/**
+ * Reserve a model for exactly these applications; an empty list removes the
+ * reservation. A security setting: the administrator confirms it with their
+ * password, a code or a fresh sign-on, as the gateway asks.
+ */
+export async function updateModelReservation(
+  modelId: string,
+  applications: string[],
+  password?: string,
+): Promise<AdminModelVisibilityItem> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/models/${encodeURIComponent(modelId)}/reservation`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ applications, ...(password ? { password } : {}) }),
     },
   );
   return jsonOrThrow<AdminModelVisibilityItem>(resp);
@@ -2751,7 +2793,6 @@ export interface RouteWeight {
 }
 
 interface ListRouteWeightsResponse {
-  model_id?: string;
   routes: RouteWeight[];
 }
 
@@ -2813,11 +2854,8 @@ export interface RunRoutewiseProbeResponse {
   results: RoutewiseProbeRunResult[];
 }
 
-export async function listRouteWeights(modelId?: string): Promise<RouteWeight[]> {
-  const path = modelId
-    ? `/admin/routing/weights/${encodeURIComponent(modelId)}`
-    : '/admin/routing/weights';
-  const resp = await fetchWithAuth(API_BASE, path);
+export async function listRouteWeights(): Promise<RouteWeight[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/routing/weights');
   const data = await jsonOrThrow<ListRouteWeightsResponse>(resp);
   return data.routes;
 }
@@ -3275,11 +3313,8 @@ interface VerifyProviderRouteResponse {
   ok: boolean;
 }
 
-export async function listProviderRoutes(modelId?: string): Promise<ListProviderRoutesResponse> {
-  const path = modelId
-    ? `/admin/routing/provider-routes/${encodeURIComponent(modelId)}`
-    : '/admin/routing/provider-routes';
-  const resp = await fetchWithAuth(API_BASE, path);
+export async function listProviderRoutes(): Promise<ListProviderRoutesResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/routing/provider-routes');
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 

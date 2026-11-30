@@ -120,20 +120,6 @@ async def test_site_identity_env_overrides_manifest_site_fields(client, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_retired_mode_does_not_hide_database_identity(client, monkeypatch, tmp_path):
-    manifest = tmp_path / "distribution.yaml"
-    manifest.write_text(MANIFEST)
-    seed_site(monkeypatch, manifest)
-    get_settings.cache_clear()
-    get_distribution_config.cache_clear()
-
-    body = (await client.get("/site-config")).json()
-    assert body["distribution"]["id"] == "example-site"
-    assert body["site"]["public_base_url"] == "https://gateway.example.com"
-    assert body["branding"] is None
-
-
-@pytest.mark.asyncio
 async def test_serves_validated_public_branding_with_docs_override(client, monkeypatch, tmp_path):
     branding = tmp_path / "branding" / "site.yaml"
     branding.parent.mkdir()
@@ -363,3 +349,26 @@ async def test_single_sign_on_is_announced_at_the_top_level_and_names_no_provide
     # Only that it is offered: not by whom, nor for which email domains.
     assert body["sso"] == {"enabled": True}
     assert set(body["features"]) == features
+
+
+@pytest.mark.asyncio
+async def test_organizations_flag_is_sent_only_while_they_are_off(client, monkeypatch, tmp_path):
+    # On by default, and consoles from before the switch parse `features`
+    # strictly: the key appears only on a deployment that turned them off.
+    body = (await client.get("/site-config")).json()
+    assert "organizations" not in body["features"]
+
+    for value in ("true", "null"):
+        manifest = tmp_path / "distribution.yaml"
+        manifest.write_text(MANIFEST + f"  organizations: {value}\n")
+        seed_site(monkeypatch, manifest)
+        get_distribution_config.cache_clear()
+        body = (await client.get("/site-config")).json()
+        assert "organizations" not in body["features"], value
+
+    manifest = tmp_path / "distribution.yaml"
+    manifest.write_text(MANIFEST + "  organizations: false\n")
+    seed_site(monkeypatch, manifest)
+    get_distribution_config.cache_clear()
+    body = (await client.get("/site-config")).json()
+    assert body["features"]["organizations"] is False

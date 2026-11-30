@@ -11,7 +11,11 @@ own, so a long archive never holds up the rollups:
      that recomputes the bucket once more for a flush that came later still.
      Before that, a sample the previous release wrote with a 6-second bucket
      gets its second's (:func:`serving.openinfra.store.convert_six_second_buckets`).
-  2. Deletes samples and request events past the retention
+  2. Deletes request events past each engine's newest
+     :data:`~serving.openinfra.store.REQUESTS_KEPT`
+     (:func:`serving.openinfra.store.trim_request_events`); a snapshot trims
+     only what it brought, so this is what clears an older backlog.
+  3. Deletes samples and request events past the retention
      (:func:`serving.openinfra.archive.prune`): with an archive directory only
      those of weeks already archived; without one, only while
      ``OPENINFRA_DELETE_UNARCHIVED`` says so. A failed refresh skips this, so
@@ -64,6 +68,13 @@ async def run_maintenance(pool: Any, now: int | None = None) -> bool:
                     "openinfra: %d samples with 6-second buckets moved to their second, or "
                     "dropped where it already had one",
                     converted,
+                )
+            trimmed = await store.trim_request_events(conn)
+            if trimmed:
+                logger.info(
+                    "openinfra: deleted %d request events past each engine's newest %d",
+                    trimmed,
+                    store.REQUESTS_KEPT,
                 )
             if config.archive_dir() is not None:
                 deleted = await archive.prune(

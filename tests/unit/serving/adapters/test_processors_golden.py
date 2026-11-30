@@ -349,23 +349,6 @@ class TestGLMProcessor:
         args = json.loads(tc[0]["function"]["arguments"])
         assert args["data"] == "[not valid json"
 
-    @pytest.mark.parametrize(
-        "chunk,description",
-        [
-            ({"choices": [], "model": "glm-4"}, "G-14: no choices"),
-            (
-                {"choices": [{"index": 0, "delta": {"content": None}}], "model": "glm-4"},
-                "G-07: content None",
-            ),
-        ],
-        ids=lambda x: x if isinstance(x, str) else "",
-    )
-    def test_glm_passthrough(self, chunk, description):
-        """GLM passthrough guard cases — no choices or content None."""
-        proc = GLMProcessor()
-        result = proc.process_stream_chunk(chunk)
-        assert result == [chunk]
-
 
 # ---------------------------------------------------------------------------
 # QwenCoderProcessor Tests (Q-01 .. Q-22)

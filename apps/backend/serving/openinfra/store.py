@@ -31,6 +31,12 @@ sums of the request, cached-prefill, uncached-prefill and decode rates. A
 bucket whose samples have been deleted (:func:`serving.openinfra.archive.prune`)
 is never recomputed, so its rollup stays as it was.
 
+**Request events.** Each engine keeps only its newest :data:`REQUESTS_KEPT`
+request events: a snapshot that brings some deletes those of its engines past
+that, in the same transaction (:func:`trim_request_events`), and the
+scheduled maintenance trims every engine, for events written before the cap
+or by the D1 import. They are the page's recent requests, not a history.
+
 **Retired engines** (:func:`serving.openinfra.config.retired_engines`) stay
 out of every read: live rows, served totals, history and request events.
 Their rows, samples and rollups are kept.
@@ -54,7 +60,7 @@ from serving.openinfra.fields import (
     REQUEST_FIELDS,
 )
 from serving.openinfra.prometheus import engine_metrics
-from serving.openinfra.wire import IngestError
+from serving.openinfra.wire import MAX_REQUESTS, IngestError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -78,8 +84,21 @@ STALE_MS = 90_000
 #: How far back a grain with no rollups, or one that fell behind, is computed.
 ROLLUP_20M_BACKFILL_HOURS = 36
 ROLLUP_1H_BACKFILL_HOURS = 30 * 24
-#: Request events listed per engine.
+#: Request events the dashboard lists per engine.
 REQUESTS_PER_ENGINE = 40
+#: Request events kept per engine; older ones are deleted. The page lists them
+#: all on request (``GET /public-openinfra/requests``).
+REQUESTS_KEPT = 200
+#: Request events one trim statement deletes.
+TRIM_BATCH = 20_000
+#: How far back the request-shape summary reads. An hour is enough events to
+#: place a percentile on a busy engine and few enough to sort on every build of
+#: the dashboard document. Only :data:`REQUESTS_KEPT` events an engine are
+#: kept, so a busy engine's summary covers its newest of them, a shorter span.
+REQUEST_SHAPE_MS = 3_600_000
+#: The token counts of a request event the shape summary describes: the whole
+#: input, the part of it read from cache, and the output.
+REQUEST_SHAPE_FIELDS: tuple[str, ...] = ("input_len", "cache_len", "output_len")
 
 #: A GPU this hot is degraded.
 _HOT_C = 85
@@ -462,6 +481,14 @@ class SnapshotWrite:
                 await conn.executemany(_INSERT_ENGINE_SAMPLE, self.engine_samples)
             if self.requests:
                 await conn.executemany(_INSERT_REQUEST, self.requests)
+                # A snapshot brings at most MAX_REQUESTS an engine, so one batch
+                # as large deletes all it pushed past the cap.
+                await trim_request_events(
+                    conn,
+                    {row[0] for row in self.requests},
+                    batch=max(REQUESTS_KEPT, MAX_REQUESTS),
+                    once=True,
+                )
 
 
 # --- reads -------------------------------------------------------------------
@@ -492,10 +519,52 @@ async def load_snapshot(
     return _live(nodes, now), _live(gpus, now), _live(engines, now)
 
 
+#: An engine's request events past its newest :data:`REQUESTS_KEPT`, a batch at a
+#: time. Newest by time, then by insertion, so ties are broken the same way
+#: every time; the identity index serves the per-engine order.
+_TRIM_REQUESTS = (
+    "DELETE FROM openinfra_request_events WHERE id IN ("
+    "SELECT id FROM openinfra_request_events WHERE engine_id = $1 "
+    "ORDER BY ts DESC, id DESC OFFSET $2 LIMIT $3)"
+)
+
+
+async def trim_request_events(
+    conn: Any,
+    engine_ids: Iterable[str] | None = None,
+    *,
+    batch: int = TRIM_BATCH,
+    once: bool = False,
+) -> int:
+    """Delete request events past each engine's newest :data:`REQUESTS_KEPT`; the rows deleted.
+
+    Only *engine_ids*' events, or every engine's when it is ``None``, *batch*
+    rows a statement until none is left, or one statement an engine with
+    *once*: a snapshot trims what it brought, never a backlog, which the
+    scheduled maintenance works through.
+    """
+    if engine_ids is None:
+        rows = await conn.fetch(
+            "SELECT engine_id FROM openinfra_request_events GROUP BY engine_id "
+            "HAVING COUNT(*) > $1",
+            REQUESTS_KEPT,
+        )
+        engine_ids = [row["engine_id"] for row in rows]
+    deleted = 0
+    for engine_id in sorted(engine_ids):
+        while True:
+            status = await conn.execute(_TRIM_REQUESTS, engine_id, REQUESTS_KEPT, batch)
+            count = int(status.split()[-1])
+            deleted += count
+            if once or count < batch:
+                break
+    return deleted
+
+
 async def load_recent_requests(
-    conn: Any, engines: Sequence[tuple[str, str]]
+    conn: Any, engines: Sequence[tuple[str, str]], limit: int = REQUESTS_PER_ENGINE
 ) -> list[dict[str, Any]]:
-    """Each engine's newest :data:`REQUESTS_PER_ENGINE` request events, engine by engine.
+    """Each engine's newest *limit* request events, engine by engine.
 
     *engines* are (row id, server id) pairs. An event carries no model, so a
     server split into a row per model has its events, stored under the server
@@ -513,9 +582,68 @@ async def load_recent_requests(
         ") r ORDER BY ids.position, r.ts DESC",
         [row_id for row_id, _ in engines],
         [base_id for _, base_id in engines],
-        REQUESTS_PER_ENGINE,
+        limit,
     )
     return [dict(row) for row in rows]
+
+
+def _shape(row: Any, name: str) -> dict[str, float | int | None]:
+    """One token count's summary from a shape row: how many events gave it, and where they fall."""
+    p10, p50, p90 = (*(row[f"{name}_pcts"] or ()), None, None, None)[:3]
+
+    def tidy(value: Any) -> float | None:
+        return None if value is None else round(float(value), 1)
+
+    return {
+        "count": int(row[f"{name}_count"] or 0),
+        "mean": tidy(row[f"{name}_mean"]),
+        "p10": tidy(p10),
+        "p50": tidy(p50),
+        "p90": tidy(p90),
+    }
+
+
+async def load_request_shapes(
+    conn: Any, engines: Sequence[tuple[str, str]], since: int
+) -> list[dict[str, Any]]:
+    """Each engine's request shape since *since*: its input, cached and output tokens per request.
+
+    One row per engine that logged a request event in the window, in the order
+    of *engines*, with the mean, 10th, 50th and 90th percentile of each of
+    :data:`REQUEST_SHAPE_FIELDS`. An event that lacks a count (an engine whose
+    log has no cache figure, say) is left out of that count's summary, whose
+    ``count`` says how many events it rests on; ``requests`` counts them all.
+
+    *engines* are (row id, server id) pairs, read as
+    :func:`load_recent_requests` reads them. The events are the sample the
+    reporter sends, at most 20 a flush, not every request the engine served.
+    """
+    if not engines:
+        return []
+    summaries = ", ".join(
+        f"COUNT(r.{name}) AS {name}_count, AVG(r.{name})::float8 AS {name}_mean, "
+        f"percentile_cont(ARRAY[0.1, 0.5, 0.9]::float8[]) "
+        f"WITHIN GROUP (ORDER BY r.{name}) AS {name}_pcts"
+        for name in REQUEST_SHAPE_FIELDS
+    )
+    rows = await conn.fetch(
+        f"SELECT ids.row_id AS server_id, COUNT(*) AS requests, {summaries} "
+        "FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS ids(row_id, base_id, position) "
+        "JOIN openinfra_request_events r "
+        "ON (r.engine_id = ids.row_id OR r.engine_id = ids.base_id) AND r.ts >= $3 "
+        "GROUP BY ids.row_id, ids.position ORDER BY ids.position",
+        [row_id for row_id, _ in engines],
+        [base_id for _, base_id in engines],
+        since,
+    )
+    return [
+        {
+            "server_id": row["server_id"],
+            "requests": int(row["requests"]),
+            **{name: _shape(row, name) for name in REQUEST_SHAPE_FIELDS},
+        }
+        for row in rows
+    ]
 
 
 def _round_half_up(value: float) -> int:
@@ -826,23 +954,52 @@ def history_grain(hours: float) -> int:
     return GRAIN_1H
 
 
+#: The spacings a reader may ask a history at instead of its window's own,
+#: down to the samples' one second.
+HISTORY_GRAIN_CHOICES: tuple[int, ...] = (
+    SAMPLE_MS,
+    5_000,
+    10_000,
+    20_000,
+    GRAIN_1M,
+    5 * GRAIN_1M,
+    GRAIN_20M,
+    GRAIN_1H,
+)
+
+
+def history_points(hours: float, grain: int) -> float:
+    """The points one series has over *hours* at one per *grain* milliseconds."""
+    return hours * 3_600_000 / grain
+
+
 async def load_history(
-    conn: Any, hours: float, *, node: str = "", retired: Sequence[str] = (), now: int
+    conn: Any,
+    hours: float,
+    *,
+    grain: int | None = None,
+    node: str = "",
+    retired: Sequence[str] = (),
+    now: int,
 ) -> dict[str, Any]:
     """The time series of the last *hours*, with ``grain_ms``, the spacing of their points.
 
-    Each point is the mean of the samples in it. A window drawn 20 minutes
-    apart or more comes from the rollups, or while they hold nothing for it,
-    from the samples a minute apart.
+    Each point is the mean of the samples in it. The spacing is *grain* (one
+    of :data:`HISTORY_GRAIN_CHOICES`) when given, else the window's own
+    (:func:`history_grain`). Points 20 minutes or an hour apart come from the
+    rollups; while those hold nothing for the window, they are computed from
+    the samples: a minute apart for the window's own spacing, at *grain* when
+    one was asked for.
     """
     since = now - int(hours * 3_600_000)
-    grain = history_grain(hours)
-    if grain < GRAIN_20M:
+    asked = grain is not None
+    grain = history_grain(hours) if grain is None else grain
+    if grain not in (GRAIN_20M, GRAIN_1H):
         rows = await _history_from_samples(conn, bucket_start(since, grain), node, retired, grain)
     else:
         rows = await _history_from_rollups(conn, grain, since, node, retired)
         if not any(rows.values()):
-            grain = GRAIN_1M
+            grain = grain if asked else GRAIN_1M
             rows = await _history_from_samples(
                 conn, bucket_start(since, grain), node, retired, grain
             )

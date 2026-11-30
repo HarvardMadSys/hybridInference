@@ -219,15 +219,6 @@ class FakeBatchStore:
             rows = rows[ids.index(after) + 1 :]
         return [dict(row) for row in rows[:limit]]
 
-    async def list_results(
-        self, batch_id: str, *, after: int | None = None, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        items = [i for i in self.items.get(batch_id, []) if after is None or i["id"] > after]
-        return [
-            {key: value for key, value in item.items() if key not in ("model_id", "request")}
-            for item in items[:limit]
-        ]
-
     async def retryable_failed_items(
         self, batch_id: str, codes: frozenset[str]
     ) -> tuple[list[dict[str, Any]], int]:
@@ -2147,7 +2138,7 @@ async def test_invalid_responses_parameters_refuse_entire_batch(client, store, e
 
 @pytest.mark.parametrize("target", ["chat", "messages", "responses"])
 async def test_admission_checks_online_element_limits(client, store, monkeypatch, target):
-    from serving import request_limits
+    from serving.protocols import request_limits
 
     monkeypatch.setattr(request_limits, "MAX_MESSAGES", 1)
     if target == "responses":
@@ -2170,7 +2161,7 @@ async def test_admission_checks_online_element_limits(client, store, monkeypatch
 
 @pytest.mark.parametrize("case", ["instructions", "stop"])
 async def test_responses_admission_checks_translated_chat_limits(client, store, monkeypatch, case):
-    from serving import request_limits
+    from serving.protocols import request_limits
 
     body = {"model": MODEL, "input": "hello"}
     if case == "instructions":

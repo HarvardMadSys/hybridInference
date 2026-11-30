@@ -54,6 +54,7 @@ within seconds:
 | `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
+| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as one-second points over more than 2 hours. See [What the page reads](#what-the-page-reads) |
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
@@ -123,12 +124,22 @@ What each source needs:
   exports no fill, so the page shows the tokens backed up since the engine
   started, up to the pool's size; the pool frees a block only to make room, so
   that is what it holds. vLLM counts no evictions, so that series stays blank.
-- **Recent requests** come only from the engine's container logs, read once a
-  minute, whatever counters the engine has. This needs `docker` (the docker
-  group, or `sudo -n docker`); the unit's install commands add `openinfra` to
-  the docker group. Without it, everything else is still reported, the page's
-  recent requests stay empty, and the reporter says why once in its log
-  (`journalctl -u openinfra-reporter | grep 'engine logs'`).
+- **Recent requests** from SGLang come only from the engine's container logs,
+  read once a minute, whatever counters the engine has. This needs `docker`
+  (the docker group, or `sudo -n docker`); the unit's install commands add
+  `openinfra` to the docker group. Without it, everything else is still
+  reported, the page's recent requests stay empty, and the reporter says why
+  once in its log (`journalctl -u openinfra-reporter | grep 'engine logs'`).
+- **Recent requests** from vLLM come from its `/metrics`, every flush: vLLM
+  logs no request's tokens or timing, but observes them in histograms as each
+  request finishes. When exactly one request finished since the previous
+  scrape, each histogram grew by that request's own figure, so the reporter
+  sends it: its prompt, output and computed prompt tokens, its time queued and
+  in prefill, its time per output token and end-to-end time. Its time to first
+  token is queue plus prefill, from scheduling rather than arrival. A second
+  in which several requests finished gives only their means and lists none of
+  them, so a busy engine lists the requests that finished alone in their
+  second. Neither engine needs any flag for this.
 - **DCGM (optional).** Tensor-core, DRAM and NVLink charts need NVIDIA's
   dcgm-exporter, installed with the field list and override in
   `ops/openinfra/dcgm/`. The reporter reads `http://127.0.0.1:9400/metrics`
@@ -215,7 +226,7 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 
 ## What the page reads
 
-Both reads need no authentication, return only what the page shows, and answer
+The reads need no authentication, return only what the page shows, and answer
 `404` unless the deployment publishes OpenInfra. However many people ask, the
 gateway computes the dashboard at most once every 5 seconds and a history
 window at most once per point spacing (up to 30 seconds), and sends a matching
@@ -224,17 +235,48 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
   `sglang`, in tab order), the requests and tokens served in the last hour and
-  day, and each engine's 40 most recent requests.
+  day, each engine's 40 most recent requests, and under `request_shape` each
+  engine's request shape over the last hour: the mean and the 10th, 50th and
+  90th percentile of the input, cached and output tokens of a request
+  (`input_len`, `cache_len`, `output_len`), each with the `count` of request
+  events that gave it. The events are the reporter's sample, not every request,
+  and only an engine's newest 200 are kept, so a busy engine's shape covers
+  those, a shorter span than the hour.
+- `GET /public-openinfra/requests?engine=`: every request event the gateway
+  keeps for one engine (its newest 200), newest first, for the page's **Show
+  every request kept**. An engine that has never reported, or a retired one,
+  answers `404`. Reused for 5 seconds, as the dashboard is.
 - `GET /public-openinfra/history?hours=2&node=`: time series for every host, or
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
   it; `grain_ms` gives the spacing, from 5 seconds over 15 minutes to an hour
   over 2 days or more. A `node` that has never reported answers `404`.
 
+  `grain` chooses the spacing instead, in seconds: 1, 5, 10, 20, 60, 300, 1200
+  or 3600 (`auto` or nothing keeps the window's own; anything else answers
+  `400`). The page offers it as **Granularity** and records it as `?grain=`.
+  A window and spacing of up to 7,200 points a series is anyone's to read:
+  one-second points over 2 hours, five-second ones over 6. More than that is a
+  fine history, served only with the password below, and more than 86,400
+  points a series (one-second points over a day) is never served (`400`).
+
+  A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
+  `X-OpenInfra-Password` header: `401` without it or with another, `403`
+  while the deployment has set none. The page asks for it once and keeps it
+  for the browser tab. It is one shared password that anyone given it can pass
+  on, there to keep the costly reads to people you told, not to protect data:
+  the same samples are public at coarser spacings. A fine history is computed
+  at most once every 30 seconds and sent as `Cache-Control: private`.
+
 Administrators can download the data with the **Export** button on the page, or
-with `GET /admin/openinfra/export?days=30` (1 to 30 days): one JSON file with
-the identities, the served totals and the history. The API answers whether or
-not the page is published.
+with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file
+with the identities, the served totals and the history. `grain` takes the
+history's spacings in seconds; without it (or with `auto`) the points are an
+hour apart. The button starts from the granularity the charts are drawn at.
+An export has at most 86,400 points a series (400 past that) and needs no
+password. Points finer than 20 minutes come from the per-second samples, so
+they reach back only `OPENINFRA_RETENTION_DAYS`. The API answers whether or not
+the page is published.
 
 ## Storage
 
@@ -248,7 +290,11 @@ The snapshots go to the `openinfra_*` tables:
   snapshot in each second is kept.
 - **Rollups**: the means of the samples in 20-minute and hourly buckets,
   refreshed one minute past every fifth minute.
-- **Request events** from the engine logs, each stored once.
+- **Request events**, from SGLang's logs or vLLM's histograms, each stored
+  once. Each engine keeps only its newest 200: a snapshot deletes what its
+  events push past that, and the five-minute job trims any engine still over
+  it. They are the page's recent requests, not a history, so a weekly archive
+  holds only those still kept when it is written.
 
 A sample row takes about 200 bytes for a GPU and 400 for an engine, index
 included, so a host with eight GPUs and two engines adds about 200 MB a day, or

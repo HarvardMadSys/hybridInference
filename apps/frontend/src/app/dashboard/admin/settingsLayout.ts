@@ -660,15 +660,6 @@ export function tabOfSection(sectionId: string, category: string = sectionId): S
   return SECTION_TABS.get(sectionId) ?? SECTION_TABS.get(category) ?? UNNAMED_CATEGORIES_TAB;
 }
 
-/** The tab a runtime group is listed on. */
-export function tabOfRuntimeGroup(group: RuntimeGroupKey): SettingsTabKey {
-  return (
-    SETTINGS_TABS.find((tab) =>
-      blocksOf(tab).some((block) => block.kind === 'runtime' && block.group === group),
-    )?.key ?? DEFAULT_SETTINGS_TAB
-  );
-}
-
 export const RUNTIME_GROUPS: Readonly<
   Record<RuntimeGroupKey, { title: string; description: string }>
 > = {

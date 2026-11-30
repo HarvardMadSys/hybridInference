@@ -88,6 +88,29 @@ describe('getOpenInfraHistory', () => {
     fetchMock.mockResolvedValueOnce(json({ grain_ms: 60_000 }));
     expect(await getOpenInfraHistory(2)).toEqual({ status: 'error' });
   });
+
+  it('asks for a chosen granularity in seconds, with the password when it has one', async () => {
+    fetchMock.mockResolvedValueOnce(json(HISTORY));
+    expect(await getOpenInfraHistory(2, { grain: 5 })).toEqual({ status: 'ok', data: HISTORY });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(new URL(String(url), 'http://console.test').searchParams.get('grain')).toBe('5');
+    expect(init.headers['X-OpenInfra-Password']).toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce(json(HISTORY));
+    await getOpenInfraHistory(24, { grain: 1, password: 'secret' });
+    expect(fetchMock.mock.calls[1][1].headers['X-OpenInfra-Password']).toBe('secret');
+  });
+
+  it('tells a missing or wrong password from a deployment that has set none', async () => {
+    fetchMock.mockResolvedValueOnce(json({ detail: {} }, 401));
+    expect(await getOpenInfraHistory(24, { grain: 1 })).toEqual({ status: 'password' });
+
+    fetchMock.mockResolvedValueOnce(json({ detail: {} }, 403));
+    expect(await getOpenInfraHistory(24, { grain: 1 })).toEqual({ status: 'locked' });
+
+    fetchMock.mockResolvedValueOnce(json({ detail: 'grain' }, 400));
+    expect(await getOpenInfraHistory(48, { grain: 1 })).toEqual({ status: 'error' });
+  });
 });
 
 describe('exportOpenInfra', () => {
@@ -116,6 +139,16 @@ describe('exportOpenInfra', () => {
     fetchMock.mockResolvedValueOnce(json({ days: 30 }));
 
     expect((await exportOpenInfra(30)).filename).toBe('openinfra-export-30d.json');
+  });
+
+  it('asks for the chosen granularity', async () => {
+    setAccessToken(makeFakeToken());
+    fetchMock.mockResolvedValueOnce(json({ days: 7 }));
+
+    expect((await exportOpenInfra(7, 60)).filename).toBe('openinfra-export-7d-60s.json');
+    const requested = new URL(String(fetchMock.mock.calls[0][0]), 'http://console.test');
+    expect(requested.searchParams.get('days')).toBe('7');
+    expect(requested.searchParams.get('grain')).toBe('60');
   });
 
   it('throws the gateway’s refusal', async () => {

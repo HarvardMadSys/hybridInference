@@ -21,6 +21,7 @@
     { "path": "/public-stats", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/public-openinfra", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/public-openinfra/history", "match": "exact", "owner": "gateway", "entry_split": false },
+    { "path": "/public-openinfra/requests", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/agents", "match": "prefix", "owner": "cloud-agent", "entry_split": false },
     { "path": "/pgadmin", "match": "prefix", "owner": "pgadmin", "entry_split": false },
     { "path": "/site-assets", "match": "prefix", "owner": "console", "entry_split": false },

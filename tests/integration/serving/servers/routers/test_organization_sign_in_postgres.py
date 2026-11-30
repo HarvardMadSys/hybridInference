@@ -18,6 +18,13 @@ from serving.auth import reset_password as reset_tool
 from serving.config.settings import get_settings
 from serving.servers.routers import auth_routes
 from serving.utils import email as email_utils
+from tests.fixtures import organizations_app as shared
+from tests.fixtures.organizations_app import (
+    _make_organization,
+    _member,
+    _password_session,
+    _platform_admin,
+)
 from tests.fixtures.sso_app import (
     EMAIL,
     PASSWORD,
@@ -26,13 +33,6 @@ from tests.fixtures.sso_app import (
     location,
     new_browser,
     start,
-)
-from tests.integration.serving.servers.routers import test_organizations_postgres as shared
-from tests.integration.serving.servers.routers.test_organizations_postgres import (
-    _make_organization,
-    _member,
-    _password_session,
-    _platform_admin,
 )
 
 pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
