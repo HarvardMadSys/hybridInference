@@ -224,7 +224,7 @@ describe('HomePage', () => {
       expect(
         screen.getByRole('heading', { name: 'Get started in three steps' }),
       ).toBeInTheDocument();
-      expect(screen.getByText('Quickstart')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'One curl away' })).toBeInTheDocument();
       expect(screen.getByRole('link', { name: 'Sign up free' })).toHaveAttribute('href', '/signup');
       expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
       [/updates banner/i, /^updates$/i, /sponsors/i].forEach((pattern) => {

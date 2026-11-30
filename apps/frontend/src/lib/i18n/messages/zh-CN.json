@@ -4813,10 +4813,6 @@
     "source": "Drop-in OpenAI replacement",
     "text": "直接替换 OpenAI"
   },
-  "landing.features.eyebrow": {
-    "source": "Features",
-    "text": "特性"
-  },
   "landing.features.free_body": {
     "source": "No credit card required. Generous quota for research and prototyping.",
     "text": "无需信用卡，额度充足，做研究、搭原型都够用。"
@@ -5025,10 +5021,6 @@
     "source": "Copy",
     "text": "复制"
   },
-  "landing.quickstart.eyebrow": {
-    "source": "Quickstart",
-    "text": "快速开始"
-  },
   "landing.quickstart.subtitle": {
     "source": "Use the same OpenAI client libraries you already know.",
     "text": "用你熟悉的 OpenAI 客户端库就行。"
@@ -5048,10 +5040,6 @@
   "landing.resources.docs_title": {
     "source": "Documentation",
     "text": "文档"
-  },
-  "landing.resources.eyebrow": {
-    "source": "Community",
-    "text": "社区"
   },
   "landing.resources.github_body": {
     "source": "Source, issues and releases",
@@ -5101,10 +5089,6 @@
     "source": "Call the API",
     "text": "调用 API"
   },
-  "landing.steps.eyebrow": {
-    "source": "Getting started",
-    "text": "快速上手"
-  },
   "landing.steps.key_body": {
     "source": "Generate a key from your dashboard in one click.",
     "text": "在控制台点一下就能生成。"
@@ -5125,21 +5109,9 @@
     "source": "Get started in three steps",
     "text": "三步就能用起来"
   },
-  "landing.updates.eyebrow": {
-    "source": "News",
-    "text": "新闻"
-  },
   "landing.updates.title": {
     "source": "Latest updates",
     "text": "最新动态"
-  },
-  "landing.usage.accounts": {
-    "source": "accounts",
-    "text": "个账户"
-  },
-  "landing.usage.countries": {
-    "source": "countries & territories",
-    "text": "个国家和地区"
   },
   "landing.usage.label": {
     "source": "usage",
@@ -5149,17 +5121,9 @@
     "source": "See the usage stats",
     "text": "查看使用统计"
   },
-  "landing.usage.requests": {
-    "source": "requests routed",
-    "text": "次请求"
-  },
   "landing.usage.since": {
     "source": "Live from the gateway since {date}.",
     "text": "自 {date} 起的网关实时数据。"
-  },
-  "landing.usage.tokens": {
-    "source": "tokens served",
-    "text": "个 Token"
   },
   "landing.usage.window": {
     "source": "Live from the gateway over the last {days} days.",
@@ -5180,10 +5144,6 @@
   "landing.use_cases.coding_title": {
     "source": "Coding agents",
     "text": "编程 Agent"
-  },
-  "landing.use_cases.eyebrow": {
-    "source": "Use cases",
-    "text": "使用场景"
   },
   "landing.use_cases.subtitle": {
     "source": "Drop us in wherever you need an OpenAI- or Anthropic-compatible endpoint.",

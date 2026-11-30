@@ -31,13 +31,13 @@ export function Hero(): JSX.Element {
               href={branding.orgUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-xs font-medium uppercase tracking-[0.14em] text-crimson transition-colors duration-200 hover:text-crimson-dark sm:text-[0.8125rem]"
+              className="text-sm font-semibold uppercase tracking-widest text-crimson transition-colors duration-200 hover:text-crimson-dark"
             >
               {branding.orgTagline}
             </a>
           )}
 
-          <h1 className="mt-4 font-serif text-[2.625rem] font-normal leading-[1.08] tracking-tight text-gray-900 sm:text-6xl lg:text-[3.375rem]">
+          <h1 className="mt-3 font-serif text-4xl font-bold leading-tight tracking-tight text-gray-900 sm:text-5xl">
             {/* The name on its own line, so the tagline under it wraps at its
                 spaces and never inside "open-source". */}
             <span className="block">{branding.appName}</span>{' '}

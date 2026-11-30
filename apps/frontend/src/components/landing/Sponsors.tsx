@@ -12,10 +12,10 @@ export function Sponsors(): JSX.Element | null {
   }
   return (
     <section className={LANDING_SECTION} aria-label={t('landing.sponsors.label', 'sponsors')}>
-      <p className="text-xs font-medium uppercase tracking-[0.14em] text-gray-500">
+      <h2 className="font-serif text-2xl font-semibold text-gray-900">
         {t('landing.sponsors.title', 'Sponsors')}
-      </p>
-      <div className="mt-6 flex flex-wrap items-center gap-x-10 gap-y-6 sm:gap-x-14">
+      </h2>
+      <div className="mt-4 flex flex-wrap items-center gap-x-10 gap-y-6 sm:gap-x-14">
         {sponsors.map((sponsor) => (
           // Runtime assets cannot use next/image because the neutral image
           // has no build-time knowledge of their origin.

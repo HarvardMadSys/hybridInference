@@ -70,7 +70,6 @@ export function UseCases(): JSX.Element {
     <section className={LANDING_SECTION} aria-labelledby="landing-use-cases">
       <SectionHeading
         id="landing-use-cases"
-        eyebrow={t('landing.use_cases.eyebrow', 'Use cases')}
         title={t('landing.use_cases.title', 'Supported use cases')}
         subtitle={t(
           'landing.use_cases.subtitle',

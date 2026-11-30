@@ -118,11 +118,7 @@ export function Resources(): JSX.Element | null {
 
   return (
     <section className={LANDING_SECTION} aria-labelledby="landing-resources">
-      <SectionHeading
-        id="landing-resources"
-        eyebrow={t('landing.resources.eyebrow', 'Community')}
-        title={t('landing.resources.title', 'Get involved')}
-      />
+      <SectionHeading id="landing-resources" title={t('landing.resources.title', 'Get involved')} />
       <ul className={`${LANDING_SECTION_BODY} grid gap-4 sm:grid-cols-2 lg:grid-cols-3`}>
         {resources.map((r) => (
           <li key={r.key}>

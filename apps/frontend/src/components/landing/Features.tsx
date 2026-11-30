@@ -76,7 +76,6 @@ export function Features(): JSX.Element {
     <section className={LANDING_SECTION} aria-labelledby="landing-features">
       <SectionHeading
         id="landing-features"
-        eyebrow={t('landing.features.eyebrow', 'Features')}
         title={
           <>
             {t('landing.features.why', 'Why')}{' '}

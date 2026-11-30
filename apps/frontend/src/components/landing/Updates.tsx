@@ -38,11 +38,7 @@ export function Updates(): JSX.Element | null {
 
   return (
     <section className={LANDING_SECTION} aria-labelledby="landing-updates">
-      <SectionHeading
-        id="landing-updates"
-        eyebrow={t('landing.updates.eyebrow', 'News')}
-        title={t('landing.updates.title', 'Latest updates')}
-      />
+      <SectionHeading id="landing-updates" title={t('landing.updates.title', 'Latest updates')} />
       <ul className={`${LANDING_SECTION_BODY} grid gap-4 md:grid-cols-2`}>
         {updates.map((u) => (
           <li key={u.id} className={`${LANDING_CARD} flex flex-col`}>

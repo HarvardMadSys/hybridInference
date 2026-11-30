@@ -44,7 +44,6 @@ export function HowItWorks(): JSX.Element {
     <section className={LANDING_SECTION} aria-labelledby="landing-steps">
       <SectionHeading
         id="landing-steps"
-        eyebrow={t('landing.steps.eyebrow', 'Getting started')}
         title={t('landing.steps.title', 'Get started in three steps')}
       />
 
