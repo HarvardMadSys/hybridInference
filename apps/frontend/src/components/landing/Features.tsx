@@ -2,6 +2,16 @@
 
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT, type Translate } from '@/components/providers/useT';
+import {
+  LANDING_CARD,
+  LANDING_CARD_BODY,
+  LANDING_CARD_TITLE,
+  LANDING_ICON_TILE,
+  LANDING_SECTION,
+  LANDING_SECTION_BODY,
+} from './landingStyles';
+import { SectionHeading } from './SectionHeading';
+
 interface Feature {
   title: string;
   body: string;
@@ -16,14 +26,7 @@ const featureList = (t: Translate): Feature[] => [
       'No credit card required. Generous quota for research and prototyping.',
     ),
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -39,14 +42,7 @@ const featureList = (t: Translate): Feature[] => [
       'Point your existing OpenAI client at our base_url. No code changes required.',
     ),
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -62,14 +58,7 @@ const featureList = (t: Translate): Feature[] => [
       'Reach every model your deployment routes to behind a single unified API.',
     ),
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -84,34 +73,27 @@ export function Features(): JSX.Element {
   const branding = useBranding();
   const t = useT();
   return (
-    <section className="w-full py-16">
-      <div className="mx-auto max-w-3xl text-center">
-        <p className="text-sm font-semibold uppercase tracking-wider text-crimson">
-          {t('landing.features.eyebrow', 'Features')}
-        </p>
-        <h2 className="mt-2 font-serif text-3xl font-bold tracking-tight text-gray-900 sm:text-4xl">
-          {t('landing.features.why', 'Why')}{' '}
-          <span className="text-crimson">{branding.siteHost}</span>
-        </h2>
-        <p className="mt-3 text-base text-gray-600">
-          {t(
-            'landing.features.subtitle',
-            'Everything you need to build and ship LLM-powered applications.',
-          )}
-        </p>
-      </div>
+    <section className={LANDING_SECTION} aria-labelledby="landing-features">
+      <SectionHeading
+        id="landing-features"
+        title={
+          <>
+            {t('landing.features.why', 'Why')}{' '}
+            <span className="text-crimson">{branding.siteHost}</span>
+          </>
+        }
+        subtitle={t(
+          'landing.features.subtitle',
+          'Everything you need to build and ship LLM-powered applications.',
+        )}
+      />
 
-      <div className="mt-12 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+      <div className={`${LANDING_SECTION_BODY} grid gap-4 sm:grid-cols-2 lg:grid-cols-3`}>
         {featureList(t).map((feature) => (
-          <div
-            key={feature.title}
-            className="group relative overflow-hidden rounded-2xl border border-gray-200 bg-white p-6 shadow-subtle transition-all duration-200 hover:-translate-y-1 hover:border-crimson/30 hover:shadow-card"
-          >
-            <span className="inline-flex h-12 w-12 items-center justify-center rounded-xl bg-crimson/10 text-crimson transition-colors duration-200 group-hover:bg-crimson group-hover:text-white">
-              {feature.icon}
-            </span>
-            <h3 className="mt-5 font-serif text-lg font-semibold text-gray-900">{feature.title}</h3>
-            <p className="mt-2 text-sm leading-relaxed text-gray-600">{feature.body}</p>
+          <div key={feature.title} className={LANDING_CARD}>
+            <span className={LANDING_ICON_TILE}>{feature.icon}</span>
+            <h3 className={`mt-4 ${LANDING_CARD_TITLE}`}>{feature.title}</h3>
+            <p className={`mt-1.5 ${LANDING_CARD_BODY}`}>{feature.body}</p>
           </div>
         ))}
       </div>

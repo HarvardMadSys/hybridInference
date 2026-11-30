@@ -5,6 +5,8 @@ import { useState } from 'react';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { buildCurlExample } from './curlExample';
 import { useT } from '@/components/providers/useT';
+import { LANDING_SECTION, LANDING_SECTION_BODY } from './landingStyles';
+import { SectionHeading } from './SectionHeading';
 
 export function CodeExample(): JSX.Element | null {
   const [copied, setCopied] = useState(false);
@@ -28,38 +30,38 @@ export function CodeExample(): JSX.Element | null {
   }
 
   return (
-    <section className="w-full py-16">
-      <div className="mx-auto max-w-3xl text-center">
-        <p className="text-sm font-semibold uppercase tracking-wider text-crimson">
-          {t('landing.quickstart.eyebrow', 'Quickstart')}
-        </p>
-        <h2 className="mt-2 font-serif text-3xl font-bold tracking-tight text-gray-900 sm:text-4xl">
-          {t('landing.quickstart.title_lead', 'One')}{' '}
-          <code className="font-mono text-crimson">curl</code>{' '}
-          {t('landing.quickstart.title_tail', 'away')}
-        </h2>
-        <p className="mt-3 text-base text-gray-600">
-          {t(
-            'landing.quickstart.subtitle',
-            'Use the same OpenAI client libraries you already know.',
-          )}
-        </p>
-      </div>
+    <section className={LANDING_SECTION} aria-labelledby="landing-quickstart">
+      <SectionHeading
+        id="landing-quickstart"
+        title={
+          <>
+            {t('landing.quickstart.title_lead', 'One')}{' '}
+            <code className="font-mono text-[0.92em] text-crimson">curl</code>{' '}
+            {t('landing.quickstart.title_tail', 'away')}
+          </>
+        }
+        subtitle={t(
+          'landing.quickstart.subtitle',
+          'Use the same OpenAI client libraries you already know.',
+        )}
+      />
 
-      <div className="relative mx-auto mt-10 max-w-3xl overflow-hidden rounded-2xl border border-gray-800 bg-gray-900 shadow-card ring-1 ring-white/5">
-        <div className="flex items-center justify-between border-b border-gray-800 px-4 py-3">
+      <div
+        className={`relative ${LANDING_SECTION_BODY} overflow-hidden rounded-2xl border border-gray-800 bg-gray-900 shadow-sm`}
+      >
+        <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
           <div className="flex items-center gap-3">
             <span className="flex items-center gap-1.5" aria-hidden>
-              <span className="h-3 w-3 rounded-full bg-red-400/80" />
-              <span className="h-3 w-3 rounded-full bg-yellow-400/80" />
-              <span className="h-3 w-3 rounded-full bg-green-400/80" />
+              <span className="h-2.5 w-2.5 rounded-full bg-white/20" />
+              <span className="h-2.5 w-2.5 rounded-full bg-white/20" />
+              <span className="h-2.5 w-2.5 rounded-full bg-white/20" />
             </span>
             <span className="font-mono text-xs uppercase tracking-wider text-gray-400">bash</span>
           </div>
           <button
             type="button"
             onClick={handleCopy}
-            className="rounded-md border border-gray-700 px-3 py-1 text-xs font-medium text-gray-300 transition-colors duration-150 hover:bg-gray-800"
+            className="rounded-md border border-white/15 px-3 py-1 text-xs font-medium text-gray-300 transition-colors duration-150 hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
             aria-live="polite"
           >
             {copied
@@ -67,7 +69,7 @@ export function CodeExample(): JSX.Element | null {
               : t('landing.quickstart.copy', 'Copy')}
           </button>
         </div>
-        <pre className="overflow-x-auto px-4 py-4 text-sm leading-relaxed text-gray-100">
+        <pre className="overflow-x-auto px-5 py-5 text-sm leading-relaxed text-gray-100">
           <code>{curlExample}</code>
         </pre>
       </div>
