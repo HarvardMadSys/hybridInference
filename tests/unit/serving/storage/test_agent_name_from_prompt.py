@@ -305,3 +305,54 @@ def test_pi_wrapper_requires_unambiguous_phrase(content: str, expected: str | No
 )
 def test_wrapper_marker_respects_agent_name_characters(content: str, expected: str) -> None:
     assert agent_name_from_prompt([{"role": "system", "content": content}]) == expected
+
+
+# Text Hermes Agent's prompt builder emits after the identity block (the help
+# paragraph) and at the end of the prompt (the runtime-environment block).
+_HERMES_HELP = (
+    "For help with Hermes Agent itself — configuring, setting up, using, extending, or "
+    "troubleshooting it — or to understand your own features, tools, or capabilities, the "
+    "documentation at https://hermes-agent.nousresearch.com/docs is the authoritative reference."
+)
+_HERMES_RUNTIME = (
+    "# Hermes runtime environment\n\nHost: Linux. Shell: bash.\n\n"
+    "<!-- End Hermes runtime environment -->"
+)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # A SOUL.md persona replaces Hermes's default "You are Hermes Agent" line.
+        f"You are Lily, my research assistant. Be warm.\n\n{_HERMES_HELP}\n\n{_HERMES_RUNTIME}",
+        # A SOUL.md with no "You are" opener at all used to yield no name.
+        f"# Identity\nYour name is Ada.\n\n{_HERMES_HELP}",
+        # Only the runtime-environment block (e.g. a custom help slot).
+        f"Respond tersely.\n\n{_HERMES_RUNTIME}",
+        # Hermes's own default identities, old and new.
+        "You are Hermes Agent, an intelligent AI assistant created by Nous Research.",
+        f"You are Hermes Agent, built by Nous Research. Be direct.\n\n{_HERMES_HELP}",
+    ],
+)
+def test_recognizes_hermes_whatever_its_persona(content: str) -> None:
+    assert agent_name_from_prompt([{"role": "system", "content": content}]) == "Hermes"
+
+
+def test_recognizes_hermes_in_anthropic_system_blocks() -> None:
+    system = [
+        {"type": "text", "text": "You are Lily, my research assistant."},
+        {"type": "text", "text": _HERMES_HELP, "cache_control": {"type": "ephemeral"}},
+    ]
+    assert agent_name_from_prompt([{"role": "user", "content": "hi"}], system=system) == "Hermes"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        # Mentioning Hermes later in the prompt is not Hermes's generated text.
+        ("You are Lily. You can explain how Hermes Agent works.", "Lily"),
+        ("You are Cline. For help with hermes agent itself, read its docs.", "Cline"),
+    ],
+)
+def test_hermes_signature_requires_generated_text(content: str, expected: str) -> None:
+    assert agent_name_from_prompt([{"role": "system", "content": content}]) == expected
