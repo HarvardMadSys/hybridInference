@@ -51,7 +51,7 @@ function ClassicLanding(): JSX.Element {
       )}
       <Sponsors />
       <footer
-        className={`${isExample ? 'mt-10' : 'mt-6'} border-t border-gray-200 px-4 py-8 text-center text-xs text-gray-500 sm:px-6 lg:px-8`}
+        className={`${isExample ? 'mt-10 py-8' : 'mt-4 pt-8'} border-t border-gray-200 px-4 text-center text-xs text-gray-500 sm:px-6 lg:px-8`}
       >
         <p>{t('chrome.footer.no_warranty', 'Service is provided without guarantee.')}</p>
         <p className="mt-1">

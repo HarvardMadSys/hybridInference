@@ -7,6 +7,7 @@ import { useT } from '@/components/providers/useT';
 import { getPublicStats, type PublicStats } from '@/lib/api/publicStats';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
+import { LANDING_CARD_COMPACT, LANDING_TEXT_LINK } from './landingStyles';
 
 /**
  * A strip of headline usage numbers under the hero, from the same public
@@ -62,14 +63,11 @@ export function UsageStats(): JSX.Element | null {
 
   return (
     <section className="w-full pb-6" aria-label={t('landing.usage.label', 'usage')}>
-      <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <dl className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         {items.map((item) => (
           // The term comes first in a <dl>; the column is reversed so the
           // figure still reads above its label.
-          <div
-            key={item.label}
-            className="flex flex-col-reverse gap-1 rounded-xl border border-gray-200 bg-white px-5 py-4"
-          >
+          <div key={item.label} className={`flex flex-col-reverse gap-1 ${LANDING_CARD_COMPACT}`}>
             <dt className="text-sm text-gray-500">{item.label}</dt>
             <dd className="font-serif text-[1.75rem] leading-tight text-gray-900">{item.value}</dd>
           </div>
@@ -77,8 +75,9 @@ export function UsageStats(): JSX.Element | null {
       </dl>
       <p className="mt-3 text-sm text-gray-500">
         {caption}{' '}
-        <Link href="/stats" prefetch={false} className="font-medium text-crimson hover:underline">
-          {t('landing.usage.more', 'See the usage stats')} →
+        <Link href="/stats" prefetch={false} className={LANDING_TEXT_LINK}>
+          {t('landing.usage.more', 'See the usage stats')}
+          <span aria-hidden> →</span>
         </Link>
       </p>
     </section>

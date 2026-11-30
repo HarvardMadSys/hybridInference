@@ -3,7 +3,15 @@
 import Link from 'next/link';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
-import { LANDING_ICON_TILE, SectionHeading } from './SectionHeading';
+import {
+  LANDING_CARD_BODY,
+  LANDING_CARD_TITLE,
+  LANDING_ICON_TILE,
+  LANDING_LINK_CARD,
+  LANDING_SECTION,
+  LANDING_SECTION_BODY,
+} from './landingStyles';
+import { SectionHeading } from './SectionHeading';
 
 interface Resource {
   key: string;
@@ -18,7 +26,6 @@ interface Resource {
 function Icon({ d }: { d: string }): JSX.Element {
   return (
     <svg
-      className="h-5 w-5"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -99,39 +106,40 @@ export function Resources(): JSX.Element | null {
 
   if (resources.length === 0) return null;
 
-  const cardClass =
-    'group flex items-center gap-4 rounded-xl border border-gray-200 bg-white px-5 py-4 transition-colors duration-200 hover:border-crimson/30';
   const content = (r: Resource) => (
     <>
-      <span className={`${LANDING_ICON_TILE} shrink-0`}>{r.icon}</span>
+      <span className={LANDING_ICON_TILE}>{r.icon}</span>
       <span className="min-w-0">
-        <span className="block text-sm font-semibold text-gray-900 group-hover:text-crimson">
-          {r.title}
-        </span>
-        <span className="mt-0.5 block text-sm text-gray-500">{r.body}</span>
+        <span className={`block ${LANDING_CARD_TITLE} group-hover:text-crimson`}>{r.title}</span>
+        <span className={`mt-0.5 block ${LANDING_CARD_BODY}`}>{r.body}</span>
       </span>
     </>
   );
 
   return (
-    <section className="w-full py-12 sm:py-16" aria-labelledby="landing-resources">
+    <section className={LANDING_SECTION} aria-labelledby="landing-resources">
       <SectionHeading
         id="landing-resources"
         eyebrow={t('landing.resources.eyebrow', 'Community')}
         title={t('landing.resources.title', 'Get involved')}
       />
-      <ul className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <ul className={`${LANDING_SECTION_BODY} grid gap-4 sm:grid-cols-2 lg:grid-cols-3`}>
         {resources.map((r) => (
           <li key={r.key}>
             {r.external ? (
-              <a href={r.href} target="_blank" rel="noopener noreferrer" className={cardClass}>
+              <a
+                href={r.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={LANDING_LINK_CARD}
+              >
                 {content(r)}
                 <span className="sr-only">
                   {t('common.opens_new_tab', ' (opens in a new tab)')}
                 </span>
               </a>
             ) : (
-              <Link href={r.href} prefetch={false} className={cardClass}>
+              <Link href={r.href} prefetch={false} className={LANDING_LINK_CARD}>
                 {content(r)}
               </Link>
             )}

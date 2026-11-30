@@ -1,5 +1,16 @@
 import { useT, type Translate } from '@/components/providers/useT';
-import { LANDING_CARD, LANDING_ICON_TILE, SectionHeading } from './SectionHeading';
+import {
+  LANDING_CARD,
+  LANDING_CARD_BODY,
+  LANDING_CARD_TITLE,
+  LANDING_CHIP,
+  LANDING_ICON_TILE,
+  LANDING_SECTION,
+  LANDING_SECTION_BODY,
+} from './landingStyles';
+import { SectionHeading } from './SectionHeading';
+
+const APP_CHIP = `${LANDING_CHIP} bg-gray-100 text-gray-700`;
 
 interface UseCaseApp {
   name: string;
@@ -25,14 +36,7 @@ const useCaseList = (t: Translate): UseCase[] => [
       { name: 'Kilo', href: 'https://kilocode.ai' },
     ],
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -49,14 +53,7 @@ const useCaseList = (t: Translate): UseCase[] => [
     ),
     apps: [{ name: 'Hermes' }, { name: 'OpenClaw' }],
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -70,10 +67,7 @@ const useCaseList = (t: Translate): UseCase[] => [
 export function UseCases(): JSX.Element {
   const t = useT();
   return (
-    <section
-      className="w-full py-12 sm:py-16"
-      aria-label={t('landing.use_cases.label', 'use cases')}
-    >
+    <section className={LANDING_SECTION} aria-labelledby="landing-use-cases">
       <SectionHeading
         id="landing-use-cases"
         eyebrow={t('landing.use_cases.eyebrow', 'Use cases')}
@@ -84,12 +78,12 @@ export function UseCases(): JSX.Element {
         )}
       />
 
-      <div className="mt-10 grid gap-4 sm:grid-cols-2">
+      <div className={`${LANDING_SECTION_BODY} grid gap-4 sm:grid-cols-2`}>
         {useCaseList(t).map((useCase) => (
           <div key={useCase.title} className={LANDING_CARD}>
             <span className={LANDING_ICON_TILE}>{useCase.icon}</span>
-            <h3 className="mt-4 text-base font-semibold text-gray-900">{useCase.title}</h3>
-            <p className="mt-1.5 text-sm leading-relaxed text-gray-600">{useCase.body}</p>
+            <h3 className={`mt-4 ${LANDING_CARD_TITLE}`}>{useCase.title}</h3>
+            <p className={`mt-1.5 ${LANDING_CARD_BODY}`}>{useCase.body}</p>
             <ul className="mt-4 flex flex-wrap gap-2">
               {useCase.apps.map((app) => (
                 <li key={app.name}>
@@ -98,7 +92,7 @@ export function UseCases(): JSX.Element {
                       href={app.href}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center rounded-md bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700 transition-colors duration-200 hover:bg-crimson/10 hover:text-crimson"
+                      className={`${APP_CHIP} transition-colors duration-200 hover:bg-crimson/10 hover:text-crimson focus:outline-none focus-visible:ring-2 focus-visible:ring-crimson`}
                     >
                       {app.name}
                       <span className="sr-only">
@@ -106,9 +100,7 @@ export function UseCases(): JSX.Element {
                       </span>
                     </a>
                   ) : (
-                    <span className="inline-flex items-center rounded-md bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
-                      {app.name}
-                    </span>
+                    <span className={APP_CHIP}>{app.name}</span>
                   )}
                 </li>
               ))}

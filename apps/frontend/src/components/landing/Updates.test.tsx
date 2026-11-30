@@ -38,7 +38,7 @@ describe('Updates', () => {
     render(<Updates />);
 
     expect(await screen.findByText('Llama 4 is live')).toBeInTheDocument();
-    expect(screen.getByText('Latest Updates')).toBeInTheDocument();
+    expect(screen.getByText('Latest updates')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Docs' })).toHaveAttribute(
       'href',
       'https://example.com',

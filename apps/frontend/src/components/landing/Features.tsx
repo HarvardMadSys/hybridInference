@@ -2,7 +2,15 @@
 
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT, type Translate } from '@/components/providers/useT';
-import { LANDING_CARD, LANDING_ICON_TILE, SectionHeading } from './SectionHeading';
+import {
+  LANDING_CARD,
+  LANDING_CARD_BODY,
+  LANDING_CARD_TITLE,
+  LANDING_ICON_TILE,
+  LANDING_SECTION,
+  LANDING_SECTION_BODY,
+} from './landingStyles';
+import { SectionHeading } from './SectionHeading';
 
 interface Feature {
   title: string;
@@ -18,14 +26,7 @@ const featureList = (t: Translate): Feature[] => [
       'No credit card required. Generous quota for research and prototyping.',
     ),
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -41,14 +42,7 @@ const featureList = (t: Translate): Feature[] => [
       'Point your existing OpenAI client at our base_url. No code changes required.',
     ),
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -64,14 +58,7 @@ const featureList = (t: Translate): Feature[] => [
       'Reach every model your deployment routes to behind a single unified API.',
     ),
     icon: (
-      <svg
-        className="h-6 w-6"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={1.8}
-        aria-hidden
-      >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden>
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -86,7 +73,7 @@ export function Features(): JSX.Element {
   const branding = useBranding();
   const t = useT();
   return (
-    <section className="w-full py-12 sm:py-16" aria-labelledby="landing-features">
+    <section className={LANDING_SECTION} aria-labelledby="landing-features">
       <SectionHeading
         id="landing-features"
         eyebrow={t('landing.features.eyebrow', 'Features')}
@@ -102,12 +89,12 @@ export function Features(): JSX.Element {
         )}
       />
 
-      <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className={`${LANDING_SECTION_BODY} grid gap-4 sm:grid-cols-2 lg:grid-cols-3`}>
         {featureList(t).map((feature) => (
           <div key={feature.title} className={LANDING_CARD}>
             <span className={LANDING_ICON_TILE}>{feature.icon}</span>
-            <h3 className="mt-4 text-base font-semibold text-gray-900">{feature.title}</h3>
-            <p className="mt-1.5 text-sm leading-relaxed text-gray-600">{feature.body}</p>
+            <h3 className={`mt-4 ${LANDING_CARD_TITLE}`}>{feature.title}</h3>
+            <p className={`mt-1.5 ${LANDING_CARD_BODY}`}>{feature.body}</p>
           </div>
         ))}
       </div>

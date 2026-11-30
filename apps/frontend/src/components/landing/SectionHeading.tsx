@@ -27,11 +27,3 @@ export function SectionHeading({ id, eyebrow, title, subtitle }: SectionHeadingP
     </div>
   );
 }
-
-/** The card every landing grid uses: a hairline border on the page's surface. */
-export const LANDING_CARD =
-  'rounded-xl border border-gray-200 bg-white p-6 transition-colors duration-200 hover:border-crimson/30';
-
-/** The tinted square an icon sits in, at the top of a card. */
-export const LANDING_ICON_TILE =
-  'inline-flex h-9 w-9 items-center justify-center rounded-lg bg-crimson/10 text-crimson';

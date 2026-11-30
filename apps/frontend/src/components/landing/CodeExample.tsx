@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { buildCurlExample } from './curlExample';
 import { useT } from '@/components/providers/useT';
+import { LANDING_SECTION, LANDING_SECTION_BODY } from './landingStyles';
 import { SectionHeading } from './SectionHeading';
 
 export function CodeExample(): JSX.Element | null {
@@ -29,7 +30,7 @@ export function CodeExample(): JSX.Element | null {
   }
 
   return (
-    <section className="w-full py-12 sm:py-16" aria-labelledby="landing-quickstart">
+    <section className={LANDING_SECTION} aria-labelledby="landing-quickstart">
       <SectionHeading
         id="landing-quickstart"
         eyebrow={t('landing.quickstart.eyebrow', 'Quickstart')}
@@ -46,7 +47,9 @@ export function CodeExample(): JSX.Element | null {
         )}
       />
 
-      <div className="relative mt-10 overflow-hidden rounded-xl border border-gray-800 bg-gray-900 shadow-card">
+      <div
+        className={`relative ${LANDING_SECTION_BODY} overflow-hidden rounded-xl border border-gray-800 bg-gray-900`}
+      >
         <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
           <div className="flex items-center gap-3">
             <span className="flex items-center gap-1.5" aria-hidden>
@@ -59,7 +62,7 @@ export function CodeExample(): JSX.Element | null {
           <button
             type="button"
             onClick={handleCopy}
-            className="rounded-md border border-white/15 px-3 py-1 text-xs font-medium text-gray-300 transition-colors duration-150 hover:bg-white/10"
+            className="rounded-md border border-white/15 px-3 py-1 text-xs font-medium text-gray-300 transition-colors duration-150 hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
             aria-live="polite"
           >
             {copied

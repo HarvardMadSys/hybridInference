@@ -5129,12 +5129,8 @@
     "source": "News",
     "text": "新闻"
   },
-  "landing.updates.label": {
-    "source": "updates",
-    "text": "最新动态"
-  },
   "landing.updates.title": {
-    "source": "Latest Updates",
+    "source": "Latest updates",
     "text": "最新动态"
   },
   "landing.usage.accounts": {
@@ -5187,10 +5183,6 @@
   },
   "landing.use_cases.eyebrow": {
     "source": "Use cases",
-    "text": "使用场景"
-  },
-  "landing.use_cases.label": {
-    "source": "use cases",
     "text": "使用场景"
   },
   "landing.use_cases.subtitle": {
