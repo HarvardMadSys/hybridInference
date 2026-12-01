@@ -115,7 +115,15 @@ What each source needs:
   container logs, once a minute. If an engine's `/v1/loads` requires its API
   key, point `url` at `/metrics`: the reporter sends no key.
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
-  `"engine": "vllm"`.
+  `"engine": "vllm"`. An engine started with KV offloading to host memory
+  (`--kv-offloading-size`) fills the HiCache card and charts as SGLang's
+  hierarchical cache does, in tokens: the pool's size from
+  `vllm:kv_offload_config_info`, backups and load-backs from
+  `vllm:kv_offload_total_bytes_total` divided by the pool's bytes per token,
+  and host-cache hits from `vllm:prompt_tokens_cached_by_source_total`. vLLM
+  exports no fill, so the page shows the tokens backed up since the engine
+  started, up to the pool's size; the pool frees a block only to make room, so
+  that is what it holds. vLLM counts no evictions, so that series stays blank.
 - **Recent requests** from SGLang come only from the engine's container logs,
   read once a minute, whatever counters the engine has. This needs `docker`
   (the docker group, or `sudo -n docker`); the unit's install commands add

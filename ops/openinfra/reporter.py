@@ -936,16 +936,28 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
         # Summed over 4xx and 5xx because the label is bucketed, not numeric.
         "http_error_total": _sum_http_status(samples, ("4xx", "5xx")),
         # Cache SOURCE, which vLLM breaks out and the dashboard has columns for.
-        # local_cache_hit is the on-GPU prefix cache; external_kv_transfer is a
-        # KV connector pulling blocks from outside this engine, which is the
-        # nearest thing vLLM has to sglang's host tier. It reads 0 here rather
-        # than absent, so the column will be an honest zero, not a gap.
-        "device_cached_tokens_total": prom_sum_label(
-            samples, "vllm:prompt_tokens_by_source_total", "source", "local_cache_hit"
+        # prompt_tokens_cached_by_source_total names the tier a cached prompt
+        # token came from: "device" is the on-GPU prefix cache and "host" is
+        # the CPU tier of KV offloading, sglang's device and host caches. An
+        # older vLLM has only prompt_tokens_by_source_total, where
+        # local_cache_hit is the GPU cache and external_kv_transfer whatever a
+        # KV connector supplied. Both read 0 rather than absent, so the column
+        # is an honest zero, not a gap.
+        "device_cached_tokens_total": _first_present(
+            prom_sum_label(
+                samples, "vllm:prompt_tokens_cached_by_source_total", "source", "device"
+            ),
+            prom_sum_label(
+                samples, "vllm:prompt_tokens_by_source_total", "source", "local_cache_hit"
+            ),
         ),
-        "host_cached_tokens_total": prom_sum_label(
-            samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
+        "host_cached_tokens_total": _first_present(
+            prom_sum_label(samples, "vllm:prompt_tokens_cached_by_source_total", "source", "host"),
+            prom_sum_label(
+                samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
+            ),
         ),
+        **_vllm_kv_offload(samples),
         **_latency_fields(
             samples,
             ttft="vllm:time_to_first_token_seconds",
@@ -990,6 +1002,63 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
     # silently.
     _put_hist(out, samples, "vllm:iteration_tokens_total", "iter_hist", "num_active_tokens")
     return {k: v for k, v in out.items() if v is not None}
+
+
+def _first_present(*values: float | None) -> float | None:
+    """The first of *values* that is not None, or None."""
+    return next((v for v in values if v is not None), None)
+
+
+def _vllm_kv_offload(samples: list[tuple[str, dict[str, str], float]]) -> dict[str, Any]:
+    """vLLM's CPU tier of KV offloading, in the fields sglang's HiCache fills.
+
+    With ``--kv-offloading-size`` (the native OffloadingConnector), vLLM keeps
+    evicted KV blocks in host DRAM and loads them back on a prefix hit, which
+    is what sglang's hierarchical cache does. It reports the tier differently:
+
+    - The pool's size is a label on ``vllm:kv_offload_config_info``, in tokens
+      (``cpu_kv_cache_size_tokens``) and bytes.
+    - Traffic is counted in bytes per direction,
+      ``vllm:kv_offload_total_bytes_total{transfer_type}``. Divided by the
+      pool's bytes per token it becomes sglang's token counters: GPU_to_CPU is
+      a backup (``hicache_backup_tokens_total``), CPU_to_GPU a load-back
+      (``load_back_tokens_total``).
+
+    - vLLM exports no fill. ``vllm:kv_offload_cpu_cache_usage_perc`` is not
+      one: it counts the chunks pinned by transfers in flight and leaves out
+      the evictable ones, which are the cached KV itself, so it reads 0 on an
+      idle engine whose pool is full. The fill is derived instead: the pool
+      stores a block once and frees it only to make room (LRU), so what it
+      holds is every token backed up since the engine started, up to the
+      pool's size. That is exact until the pool fills, and the pool stays
+      full from then on. sglang's ``hicache_host_used_tokens`` counts the
+      same thing, the tokens held in host memory.
+
+    vLLM has no eviction counter, so evict_tokens_total stays absent and its
+    series blank rather than zero. An engine without KV offloading has none of
+    these series, and gets none of the fields.
+    """
+    out: dict[str, Any] = {}
+    host_tokens = prom_info_label(
+        samples, "vllm:kv_offload_config_info", "cpu_kv_cache_size_tokens"
+    )
+    host_bytes = prom_info_label(samples, "vllm:kv_offload_config_info", "cpu_kv_cache_size_bytes")
+    if host_tokens:
+        out["hicache_host_total"] = host_tokens
+    if host_tokens and host_bytes:
+        bytes_per_token = host_bytes / host_tokens
+        for direction, key in (
+            ("CPU_to_GPU", "loadback_tokens_total"),
+            ("GPU_to_CPU", "backup_tokens_total"),
+        ):
+            moved = prom_sum_label(
+                samples, "vllm:kv_offload_total_bytes_total", "transfer_type", direction
+            )
+            if moved is not None:
+                out[key] = moved / bytes_per_token
+        if "backup_tokens_total" in out:
+            out["hicache_host_used"] = round(min(out["backup_tokens_total"], host_tokens))
+    return out
 
 
 def _put_hist(
