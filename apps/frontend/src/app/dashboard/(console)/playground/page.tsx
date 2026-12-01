@@ -1142,16 +1142,22 @@ export default function PlaygroundPage() {
   const codeHistory = input.trim()
     ? [...requestHistory(msgs), { role: 'user' as const, content: input.trim() }]
     : requestHistory(msgs);
-  const codeText = buildCode(codeLang, sessionApi, codeBase, {
-    model: modelId || 'your-model-id',
-    history: codeHistory,
-    systemPrompt: sysPrompt,
-    temperature: temp,
-    maxTokens: maxTok,
-    reasoningEffort,
-    provider: selectedProvider,
-    tools: toolDefs,
-  });
+  const codeText = buildCode(
+    codeLang,
+    sessionApi,
+    codeBase,
+    {
+      model: modelId || 'your-model-id',
+      history: codeHistory,
+      systemPrompt: sysPrompt,
+      temperature: temp,
+      maxTokens: maxTok,
+      reasoningEffort,
+      provider: selectedProvider,
+      tools: toolDefs,
+    },
+    branding.exampleApiKeyEnvVar,
+  );
   const copyCode = async () => {
     setCodeCopied(await copyToClipboard(codeText));
   };
@@ -2325,8 +2331,9 @@ export default function PlaygroundPage() {
               </div>
               <div className="flex items-center justify-between gap-3 border-t border-gray-100 px-5 py-3">
                 <span className="min-w-0 text-[11px] leading-4 text-gray-500">
-                  Start with <code className="font-mono">export HYBRID_API_KEY=...</code> from API
-                  Keys.
+                  Start with{' '}
+                  <code className="font-mono">export {branding.exampleApiKeyEnvVar}=...</code> from
+                  API Keys.
                 </span>
                 <button
                   type="button"

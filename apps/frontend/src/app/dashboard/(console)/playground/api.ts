@@ -1,5 +1,7 @@
 /** Pure request, stream and code helpers for the Playground's API selector. */
 
+import { branding as neutralBranding } from '@/config/branding';
+
 import type { HistoryMessage, RoutingInfo } from './turns';
 import {
   chatTools,
@@ -328,13 +330,20 @@ function pyTools(api: 'chat' | 'responses' | 'messages', tools: SelectedTool[]):
   return pyBlock('tools', messagesTools(tools));
 }
 
-/** A runnable Python call with the official SDK, for the selected API format. */
+/**
+ * A runnable Python call with the official SDK, for the selected API format.
+ * The key is read from `apiKeyEnvVar`: the deployment's own variable name
+ * (branding `example.api_key_env_var`), the one its home page tells people to
+ * export, so both examples work in the same shell.
+ */
 export function buildPythonCode(
   api: PlaygroundApi,
   baseUrl: string,
   options: RequestOptions,
+  apiKeyEnvVar: string = neutralBranding.exampleApiKeyEnvVar,
 ): string {
   const base = baseUrl.replace(/\/+$/, '');
+  const apiKey = `    api_key=os.environ[${JSON.stringify(apiKeyEnvVar)}],`;
   const pin = routePin(api, options);
   if (api === 'messages') {
     const system = options.systemPrompt.trim()
@@ -346,7 +355,7 @@ export function buildPythonCode(
       'from anthropic import Anthropic',
       '',
       'client = Anthropic(',
-      '    api_key=os.environ["HYBRID_API_KEY"],',
+      apiKey,
       `    base_url=${JSON.stringify(base)},`,
       ')',
       '',
@@ -415,7 +424,7 @@ export function buildPythonCode(
     'from openai import OpenAI',
     '',
     'client = OpenAI(',
-    '    api_key=os.environ["HYBRID_API_KEY"],',
+    apiKey,
     `    base_url=${JSON.stringify(`${base}/v1`)},`,
     ')',
     '',
@@ -461,8 +470,9 @@ export function buildCode(
   api: PlaygroundApi,
   baseUrl: string,
   options: RequestOptions,
+  apiKeyEnvVar: string = neutralBranding.exampleApiKeyEnvVar,
 ): string {
-  if (language === 'python') return buildPythonCode(api, baseUrl, options);
+  if (language === 'python') return buildPythonCode(api, baseUrl, options, apiKeyEnvVar);
   const base = baseUrl.replace(/\/+$/, '');
   const body = api === 'chat' ? publicChatBody(options) : buildRequest(api, options);
   const json = JSON.stringify(body, null, 2);
@@ -470,7 +480,7 @@ export function buildCode(
   if (api === 'messages') {
     return [
       `curl ${base}/v1/messages \\`,
-      `  -H "x-api-key: $HYBRID_API_KEY" \\`,
+      `  -H "x-api-key: $${apiKeyEnvVar}" \\`,
       `  -H "anthropic-version: 2023-06-01" \\`,
       `  -H "Content-Type: application/json" \\`,
       `  -d ${singleQuote(json)}`,
@@ -479,7 +489,7 @@ export function buildCode(
   const path = api === 'responses' ? '/v1/responses' : '/v1/chat/completions';
   return [
     `curl ${base}${path} \\`,
-    `  -H "Authorization: Bearer $HYBRID_API_KEY" \\`,
+    `  -H "Authorization: Bearer $${apiKeyEnvVar}" \\`,
     `  -H "Content-Type: application/json" \\`,
     ...(pin ? [`  -H ${singleQuote(`X-Route-Pin: ${pin}`)} \\`] : []),
     `  -d ${singleQuote(json)}`,

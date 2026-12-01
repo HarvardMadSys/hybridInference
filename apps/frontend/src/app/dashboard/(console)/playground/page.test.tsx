@@ -17,7 +17,7 @@ vi.mock('@/components/providers', () => ({
 vi.mock('@/components/providers/AuthProvider', () => ({ hasRole: () => true }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
-  useBranding: () => ({ appName: 'FreeInference' }),
+  useBranding: () => ({ appName: 'FreeInference', exampleApiKeyEnvVar: 'FREEINFERENCE_API_KEY' }),
 }));
 
 vi.mock('@/lib/api/client', () => ({
@@ -1429,7 +1429,9 @@ describe('PlaygroundPage', () => {
     fireEvent.click(curl);
     expect(curl).toHaveAttribute('aria-selected', 'true');
     expect(dialog).toHaveTextContent('/v1/messages');
-    expect(dialog).toHaveTextContent('x-api-key: $HYBRID_API_KEY');
+    // The deployment's own key variable, the one its home page tells people to export.
+    expect(dialog).toHaveTextContent('x-api-key: $FREEINFERENCE_API_KEY');
+    expect(dialog).toHaveTextContent('Start with export FREEINFERENCE_API_KEY=... from API Keys.');
     expect(dialog).toHaveTextContent('anthropic-version: 2023-06-01');
     expect(within(dialog).getByRole('button', { name: 'Copy' })).toBeInTheDocument();
 
