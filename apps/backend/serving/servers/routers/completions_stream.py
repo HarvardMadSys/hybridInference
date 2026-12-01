@@ -386,6 +386,11 @@ class StreamSession:
         self._request_payload = request_payload
         self._timeout_fired_probe = timeout_fired_probe
         self._spend_check = spend_check
+        # spent_now of the gate's reading, taken at the first usage chunk and
+        # kept: nothing of this stream is charged before it ends, and a usage
+        # block repeated on every chunk must not walk the ledger every time.
+        self._spend_before_charge: SpendCheck | None = None
+        self._spend_taken = False
 
         # Every frame of this response carries one id, including the ones
         # adapters mint with their own; the router relabels those on the way
@@ -680,12 +685,10 @@ class StreamSession:
                                 # captured usage billing reads keeps "not reported".
                                 # It also states what the stream is charged for
                                 # this usage, and the caller's quota after it.
-                                # Nothing is charged before the stream ends,
-                                # so the spend read now is the spend before it.
                                 out_json["usage"] = with_billing(
                                     sanitize_usage(out_json["usage"], complete=True),
                                     cost=self._quoted_charge(),
-                                    check=spent_now(self._spend_check),
+                                    check=self._spend_before_this_charge(),
                                 )
                             sanitized_chunk = f"data: {json.dumps(out_json)}\n\n"
                             logger.debug(
@@ -987,6 +990,20 @@ class StreamSession:
                 extra={"event": "usage_billing_failed"},
             )
             return None
+
+    def _spend_before_this_charge(self) -> SpendCheck | None:
+        """The caller's spend before this stream's charge, read once per stream.
+
+        Nothing of the stream is charged before it ends, so the spend read at
+        its first usage chunk is the spend before its charge; it is kept for
+        the chunks after, so a usage block repeated on every chunk does not
+        walk the spend ledger every time (:func:`spent_now`, which never
+        raises).
+        """
+        if not self._spend_taken:
+            self._spend_before_charge = spent_now(self._spend_check)
+            self._spend_taken = True
+        return self._spend_before_charge
 
     def _usage_for_db(self) -> dict[str, Any] | None:
         """The usage reported so far as the api_logs row and the charge read it, or None."""

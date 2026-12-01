@@ -90,14 +90,16 @@ def _assert_quota(quota: dict[str, Any], cost: float) -> None:
 class _BilledUpstream(BaseAdapter):
     """Answers with fixed usage, adding *extra* to its usage block."""
 
-    def __init__(self, extra: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, extra: dict[str, Any] | None = None, pricing: dict[str, str] | None = None
+    ) -> None:
         super().__init__(
             ModelConfig(
                 id=MODEL,
                 name=MODEL,
                 provider="upstream",
                 base_url="https://upstream.test",
-                pricing=PRICING,
+                pricing=pricing or PRICING,
             )
         )
         self.extra = extra or {}
@@ -414,3 +416,30 @@ async def test_back_to_back_requests_count_the_charge_not_yet_written(chat_app, 
     # Each gate read $2.50, but each request counts the ones before it.
     assert [quota["spent_usd"] for quota in quotas] == [2.502, 2.504, 2.506]
     assert [quota["remaining_usd"] for quota in quotas] == [7.498, 7.496, 7.494]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_cost_beyond_the_per_request_ceiling_is_stated_as_the_ceiling_charged(
+    chat_app, monkeypatch, stream
+):
+    """A malformed price or usage report: the ledger records the ceiling, and so does usage."""
+    from serving import spend_ledger
+
+    alerts: list[str] = []
+    monkeypatch.setattr(spend_ledger, "_send_alert", lambda send: alerts.append("sent"))
+    op_store = _op_store()
+    # 1,000 prompt tokens at $2,000,000 per million: $2,000, twice the ceiling.
+    upstream = _BilledUpstream(pricing={"prompt": "2000000", "completion": "0"})
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+
+    async with await _client(chat_app(upstream, op_store)) as client:
+        response = await client.post("/v1/chat/completions", json=body)
+
+    if stream:
+        usage = next(c["usage"] for c in _sse_payloads(response.text) if "usage" in c)
+    else:
+        usage = response.json()["usage"]
+    assert usage["cost_usd"] == spend_ledger.MAX_REQUEST_COST_USD
+    assert await _recorded_charge(op_store) == spend_ledger.MAX_REQUEST_COST_USD
+    assert usage["quota"]["remaining_usd"] == 0.0
+    assert alerts == ["sent"]

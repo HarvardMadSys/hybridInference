@@ -1644,3 +1644,55 @@ async def test_a_stream_without_its_routing_yet_quotes_nothing():
     usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
     assert "cost_usd" not in usage
     session._cost_tracker.quote.assert_not_called()
+
+
+async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_the_charge():
+    """Some upstreams attach a running usage to every chunk (vLLM's continuous stats)."""
+    from serving.spend_ledger import SpendCheck, SpendLedger
+
+    class _CountingLedger(SpendLedger):
+        reads = 0
+
+        def recorded_costs(self, check):
+            type(self).reads += 1
+            return super().recorded_costs(check)
+
+    session = _make_session()
+    session._spend_check = SpendCheck(
+        ledger=_CountingLedger(object()),
+        user_id="user-1",
+        key_id=None,
+        read_at=time.monotonic(),
+        account_quota_usd=10.0,
+        account_spent_usd=1.0,
+    )
+    session._cost_tracker.quote = MagicMock(
+        side_effect=lambda *, routing, usage: usage["prompt_tokens"] / 1000
+    )
+    chunks = [_routing_chunk("openai")]
+    for completion in (1, 2, 3):
+        chunks.append(_content_chunk("gpt-4", "x"))
+        chunks.append(
+            _usage_chunk(
+                "gpt-4",
+                {
+                    "prompt_tokens": 7,
+                    "completion_tokens": completion,
+                    "total_tokens": 7 + completion,
+                },
+            )
+        )
+    chunks.append("data: [DONE]\n\n")
+
+    out = await _consume(session.stream(_aiter(chunks)))
+
+    usages = [json.loads(c[6:])["usage"] for c in out if '"usage"' in c]
+    assert [u["completion_tokens"] for u in usages] == [1, 2, 3]
+    assert all(u["cost_usd"] == 0.007 for u in usages)
+    assert [u["quota"]["spent_usd"] for u in usages] == [1.007, 1.007, 1.007]
+    assert _CountingLedger.reads == 1
+    # The last usage chunk's is the one the stream is charged for.
+    last_quote = session._cost_tracker.quote.call_args.kwargs["usage"]
+    charged = session._cost_tracker.schedule_increment.await_args.kwargs
+    assert (charged["prompt_tokens"], charged["completion_tokens"]) == (7, 3)
+    assert (last_quote["prompt_tokens"], last_quote["completion_tokens"]) == (7, 3)

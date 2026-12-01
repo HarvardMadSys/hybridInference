@@ -8,7 +8,10 @@ embeddings body:
 
 ``cost_usd``
     What the request is charged: its usage at its route's prices, as the spend
-    ledger counts it against the caller's limits. A free model's is 0. Absent
+    ledger counts it against the caller's limits. That is the cost its request
+    log shows, up to the per-request ceiling, which only a malformed usage
+    report or price exceeds and which the ledger records instead
+    (:func:`serving.spend_ledger.capped_cost`). A free model's is 0. Absent
     when the route's price is unknown. It covers every upstream call the
     request made, such as a structured-output re-ask, even where the token
     counts beside it describe only the reply returned.
@@ -47,12 +50,13 @@ whether or not it has anything to add.
 from __future__ import annotations
 
 import dataclasses
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from serving import quota
 from serving.accounting import Money, get_accounting_policy
-from serving.spend_ledger import SpendLedger, max_request_cost
+from serving.spend_ledger import SpendLedger, max_request_cost, utc_day
 from serving.utils.logging import get_logger
 from serving.utils.token_utils import BILLING_USAGE_FIELDS
 
@@ -69,7 +73,9 @@ logger = get_logger(__name__)
 _UPSTREAM_BILLING_FIELDS = frozenset({*BILLING_USAGE_FIELDS, "cost_details", "is_byok"})
 
 #: Decimal places of a reported USD charge: the request log's ``cost_usd``
-#: (``DECIMAL(12, 8)``), so a response and its log row state the same amount.
+#: (``DECIMAL(12, 8)``), so a response and its log row state the same amount --
+#: below the per-request ceiling, where the charge reported is the ledger's
+#: (:func:`counted_charge`).
 _COST_PLACES = 8
 
 #: Decimal places of a reported USD limit and spend: the counters'
@@ -112,7 +118,7 @@ def with_billing(
     return result
 
 
-def spent_now(check: SpendCheck | None) -> SpendCheck | None:
+def spent_now(check: SpendCheck | None, *, now: datetime | None = None) -> SpendCheck | None:
     """Return *check* with the costs its read may not show added to its spends.
 
     The spend ledger writes a request's cost to the counters in the background
@@ -122,27 +128,48 @@ def spent_now(check: SpendCheck | None) -> SpendCheck | None:
     does this (:meth:`~serving.spend_ledger.SpendLedger.recorded_costs`), less
     the estimates of requests in flight. Take it before the request's own
     charge is recorded, or that charge is counted twice. Without a per-process
-    ledger (no store, or the shared spend mode), *check* as it is.
+    ledger (no store, or the shared spend mode) there is nothing to add.
+
+    A spend read on an earlier UTC day is not today's. A request admitted
+    before midnight that reports after it keeps, for its daily limits, only
+    the costs recorded since, which the ledger counts on the current day; the
+    same holds for its monthly limits across the start of a month.
 
     Never raises: it runs before a request is charged and in the middle of a
     stream, which a report must not cost their charge or their answer. On a
     failure, *check* as it is.
     """
-    if check is None or not isinstance(check.ledger, SpendLedger):
-        return check
+    if check is None:
+        return None
     try:
-        day, month, key_day, key_month, project_day, project_month = check.ledger.recorded_costs(
-            check
-        )
-        number = get_accounting_policy().number
+        current = now or datetime.now(UTC)
+        read = current - timedelta(seconds=max(time.monotonic() - check.read_at, 0.0))
+        today, read_day = utc_day(current), utc_day(read)
+        new_day, new_month = read_day != today, read_day[:7] != today[:7]
+        policy = get_accounting_policy()
+        if isinstance(check.ledger, SpendLedger):
+            costs = check.ledger.recorded_costs(check)
+        elif new_day:
+            costs = (policy.zero,) * 6
+        else:
+            return check
+        day, month, key_day, key_month, project_day, project_month = costs
+
+        def read_spend(spent: Money, earlier: bool) -> Money:
+            return policy.zero if earlier else policy.number(spent)
+
         return dataclasses.replace(
             check,
-            account_spent_usd=number(check.account_spent_usd) + day,
-            account_spent_month_usd=number(check.account_spent_month_usd) + month,
-            key_spent_today_usd=number(check.key_spent_today_usd) + key_day,
-            key_spent_month_usd=number(check.key_spent_month_usd) + key_month,
-            project_spent_today_usd=number(check.project_spent_today_usd) + project_day,
-            project_spent_month_usd=number(check.project_spent_month_usd) + project_month,
+            account_spent_usd=read_spend(check.account_spent_usd, new_day) + day,
+            account_spent_month_usd=read_spend(check.account_spent_month_usd, new_month) + month,
+            key_spent_today_usd=read_spend(check.key_spent_today_usd, new_day) + key_day,
+            key_spent_month_usd=read_spend(check.key_spent_month_usd, new_month) + key_month,
+            project_spent_today_usd=(
+                read_spend(check.project_spent_today_usd, new_day) + project_day
+            ),
+            project_spent_month_usd=(
+                read_spend(check.project_spent_month_usd, new_month) + project_month
+            ),
         )
     except Exception:
         logger.warning(

@@ -62,7 +62,7 @@ A response from `/v1/chat/completions`, `/v1/responses` or `/v1/embeddings` stat
 }
 ```
 
-- `cost_usd` is what the request was charged, the same amount its request log shows, including any structured-output retry the gateway made for it. A free model's is `0`. A request whose price is unknown has no `cost_usd`.
+- `cost_usd` is what the request was charged against the caller's limits, including any structured-output retry the gateway made for it. It is the cost its request log shows, except that a cost above the per-request ceiling is counted, and reported, as the ceiling. A free model's is `0`. A request whose price is unknown has no `cost_usd`.
 - `quota` is the caller's tightest limit after this charge: of the key's, the project's and the account's daily and monthly limits, the one with the least left, with the fields of the 429 for that limit. Its spend is counted as admission counts it, without the estimates of requests still running, so it errs towards counting a cost twice rather than missing it: when requests follow each other closely, a cost written to the counters while this request was admitted can be counted twice. In shared mode it is the counters as read. An organization's limit is never reported. Without user authentication there is no `quota`.
 - On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds `quota`, `spent`, `remaining` and `currency`, as exact native amounts.
 

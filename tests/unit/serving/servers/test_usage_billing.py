@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from serving import accounting
+from serving import accounting, spend_ledger
 from serving.accounting import AccountingPolicy
 from serving.servers.usage_billing import (
     billing_fields,
@@ -353,3 +353,70 @@ def test_spent_now_reports_the_counters_as_read_when_the_ledger_fails(caplog):
         assert spent_now(check) is check
 
     assert any(record.__dict__.get("event") == "usage_billing_failed" for record in caplog.records)
+
+
+# -- a spend read on an earlier UTC day ---------------------------------------------
+
+
+def _read_an_hour_ago(**overrides: Any) -> SpendCheck:
+    return _check(read_at=time.monotonic() - 3600, **overrides)
+
+
+def test_a_spend_read_before_midnight_is_not_counted_for_the_new_day():
+    # Admitted at 23:30 UTC, reporting at 00:30: the day counters it read were
+    # yesterday's. The month is the same.
+    check = _read_an_hour_ago(
+        account_spent_usd=9.0, account_quota_monthly_usd=100.0, account_spent_month_usd=50.0
+    )
+
+    now = spent_now(check, now=datetime(2026, 12, 2, 0, 30, tzinfo=UTC))
+
+    assert (now.account_spent_usd, now.account_spent_month_usd) == (0.0, 50.0)
+    quota = with_billing(TOKENS, cost=0.1, check=now, now=datetime(2026, 12, 2, 0, 30, tzinfo=UTC))
+    assert (quota["quota"]["window"], quota["quota"]["spent_usd"]) == ("day", 0.1)
+    assert quota["quota"]["reset_at"] == "2026-12-03T00:00:00+00:00"
+
+
+def test_a_spend_read_in_the_last_month_is_not_counted_for_the_new_one():
+    check = _read_an_hour_ago(
+        account_spent_usd=9.0,
+        account_quota_monthly_usd=100.0,
+        account_spent_month_usd=50.0,
+        key_id=7,
+        key_budget_monthly_usd=20.0,
+        key_spent_month_usd=19.0,
+    )
+
+    now = spent_now(check, now=datetime(2026, 12, 1, 0, 30, tzinfo=UTC))
+
+    assert (now.account_spent_usd, now.account_spent_month_usd, now.key_spent_month_usd) == (
+        0.0,
+        0.0,
+        0.0,
+    )
+
+
+def test_a_spend_read_the_same_day_is_kept_as_read():
+    check = _check(account_spent_usd=9.0)
+
+    assert spent_now(check, now=datetime.now(UTC)) is check
+
+
+async def test_after_midnight_the_day_counts_the_costs_recorded_since(monkeypatch):
+    # The ledger counts a cost on the day it is recorded.
+    monkeypatch.setattr(
+        spend_ledger,
+        "utc_day",
+        lambda now=None: "2026-12-02" if now is None else now.strftime("%Y-%m-%d"),
+    )
+    store = _BlockedStore()
+    ledger = SpendLedger(store)
+    ledger.record("u1", 0.5)
+    await asyncio.sleep(0)
+    check = _read_an_hour_ago(ledger=ledger, account_spent_usd=9.0)
+
+    now = spent_now(check, now=datetime(2026, 12, 2, 0, 30, tzinfo=UTC))
+
+    assert now.account_spent_usd == 0.5
+    store.gate.set()
+    assert await ledger.flush()
