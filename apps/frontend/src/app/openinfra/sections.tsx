@@ -14,7 +14,15 @@ import { fill } from '@/lib/utils/interpolate';
 import { ROLE } from './charts';
 import { NONE, type InfraFormat } from './format';
 import { smallButton } from './InfraDialog';
-import { perMin, prefillDecodeTps, servedTotals, shortModel, type DashboardView } from './model';
+import {
+  perMin,
+  prefillDecodeTps,
+  rangeRates,
+  servedTotals,
+  shortModel,
+  type DashboardView,
+  type HistoryRows,
+} from './model';
 
 /** Green under 40%, amber under 75%, red from there: a utilization bar's color. */
 export function heat(util: number | null | undefined): string {
@@ -330,8 +338,24 @@ export function GpuFleet({ view, f }: { view: DashboardView; f: InfraFormat }) {
   );
 }
 
-function engineRows(s: OpenInfraEngine, f: InfraFormat): Array<[string, string]> {
+/**
+ * An engine's request rate and TTFT: averages over the range shown where the
+ * history has its rows, else its last reading, which covers one second.
+ */
+interface EngineRates {
+  reqPerMin: number | null;
+  ttftS: number | null;
+  /** What they cover, such as "2h avg" or "live". */
+  note: string;
+}
+
+function engineRows(
+  s: OpenInfraEngine,
+  rates: EngineRates,
+  f: InfraFormat,
+): Array<[string, string]> {
   const { t } = f;
+  const over = { range: rates.note };
   const opt = (value: number | null, write: (v: number) => string) =>
     value === null || value === undefined ? NONE : write(value);
   const perMinute = (value: number | null) => opt(value, (v) => f.compact(perMin(v)));
@@ -341,7 +365,10 @@ function engineRows(s: OpenInfraEngine, f: InfraFormat): Array<[string, string]>
   const rows: Array<[string, string]> = [
     [t('openinfra.engine_card.running', 'running'), f.n(s.num_running_reqs || 0)],
     [t('openinfra.engine_card.queued', 'queued'), f.n(s.num_queue_reqs || 0)],
-    [t('openinfra.engine_card.rpm', 'req/min'), opt(s.req_per_min, (v) => f.n(v, 1))],
+    [
+      fill(t('openinfra.engine_card.rpm', 'req/min, {range}'), over),
+      opt(rates.reqPerMin, (v) => f.n(v, 1)),
+    ],
     [t('openinfra.engine_card.kv_fill', 'KV fill'), opt(kvFill, (v) => f.pct(v))],
     [
       t('openinfra.engine_card.cache_hit', 'cache hit'),
@@ -358,7 +385,7 @@ function engineRows(s: OpenInfraEngine, f: InfraFormat): Array<[string, string]>
       perMinute(s.cached_prefill_tps),
     ],
     [t('openinfra.engine_card.total_min', 'total tok/min'), perMinute(prefillDecodeTps(s))],
-    [t('openinfra.engine_card.ttft', 'TTFT'), opt(s.ttft_avg_s, f.sec)],
+    [fill(t('openinfra.engine_card.ttft', 'TTFT, {range}'), over), opt(rates.ttftS, f.sec)],
     [t('openinfra.engine_card.queue', 'queue'), opt(s.queue_avg_s, f.sec)],
     [t('openinfra.engine_card.prefill', 'prefill'), opt(s.prefill_avg_s, f.sec)],
     [t('openinfra.engine_card.chunked', 'chunked prefill'), opt(s.chunked_prefill_avg_s, f.sec)],
@@ -408,7 +435,17 @@ function engineRows(s: OpenInfraEngine, f: InfraFormat): Array<[string, string]>
   return rows.filter(([, value]) => value !== NONE);
 }
 
-function EngineCard({ s, f, wide }: { s: OpenInfraEngine; f: InfraFormat; wide: boolean }) {
+function EngineCard({
+  s,
+  rates,
+  f,
+  wide,
+}: {
+  s: OpenInfraEngine;
+  rates: EngineRates;
+  f: InfraFormat;
+  wide: boolean;
+}) {
   const { t } = f;
   const run = s.num_running_reqs || 0;
   const wait = s.num_queue_reqs || 0;
@@ -452,7 +489,7 @@ function EngineCard({ s, f, wide }: { s: OpenInfraEngine; f: InfraFormat; wide: 
           wide ? 'lg:grid-cols-4 lg:gap-x-8 2xl:grid-cols-5' : ''
         }`}
       >
-        {engineRows(s, f).map(([label, value]) => (
+        {engineRows(s, rates, f).map(([label, value]) => (
           <div key={label} className="flex justify-between gap-2">
             <dt className="text-gray-500">{label}</dt>
             <dd className="font-medium tabular-nums text-gray-900">{value}</dd>
@@ -463,9 +500,31 @@ function EngineCard({ s, f, wide }: { s: OpenInfraEngine; f: InfraFormat; wide: 
   );
 }
 
-/** The engine(s) of the view, each with every figure it reports. */
-export function EngineCards({ view, f }: { view: DashboardView; f: InfraFormat }) {
+/**
+ * The engine(s) of the view, each with every figure it reports: its request
+ * rate and TTFT averaged over *hist*'s range (`range`, such as "2h avg"), the
+ * rest as it last reported them.
+ */
+export function EngineCards({
+  view,
+  hist,
+  range,
+  live,
+  f,
+}: {
+  view: DashboardView;
+  hist: HistoryRows;
+  range: string;
+  live: string;
+  f: InfraFormat;
+}) {
   const { t } = f;
+  const ratesOf = (s: OpenInfraEngine): EngineRates => {
+    const ranged = rangeRates(hist.sglang, new Set([s.id]));
+    return ranged
+      ? { ...ranged, note: range }
+      : { reqPerMin: s.req_per_min, ttftS: s.ttft_avg_s, note: live };
+  };
   return (
     <Card>
       <div className="flex items-baseline justify-between gap-2">
@@ -483,7 +542,7 @@ export function EngineCards({ view, f }: { view: DashboardView; f: InfraFormat }
       ) : (
         <div className={`mt-3 grid gap-3 ${view.sglang.length > 1 ? 'xl:grid-cols-2' : ''}`}>
           {view.sglang.map((s) => (
-            <EngineCard key={s.id} s={s} f={f} wide={view.sglang.length === 1} />
+            <EngineCard key={s.id} s={s} rates={ratesOf(s)} f={f} wide={view.sglang.length === 1} />
           ))}
         </div>
       )}

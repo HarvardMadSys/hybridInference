@@ -3428,8 +3428,8 @@
     "text": "撤回"
   },
   "openinfra.engine_card.rpm": {
-    "source": "req/min",
-    "text": "请求/分钟"
+    "source": "req/min, {range}",
+    "text": "请求/分钟，{range}"
   },
   "openinfra.engine_card.running": {
     "source": "running",
@@ -3448,8 +3448,8 @@
     "text": "总 token/分钟"
   },
   "openinfra.engine_card.ttft": {
-    "source": "TTFT",
-    "text": "TTFT"
+    "source": "TTFT, {range}",
+    "text": "TTFT，{range}"
   },
   "openinfra.engine_card.uncached_prompt": {
     "source": "uncached prompt",
@@ -4064,12 +4064,12 @@
     "text": "24 小时 token"
   },
   "openinfra.models.rpm": {
-    "source": "requests / min",
-    "text": "每分钟请求"
+    "source": "requests / min, {range}",
+    "text": "每分钟请求，{range}"
   },
   "openinfra.models.ttft": {
-    "source": "to first token",
-    "text": "首 token 延迟"
+    "source": "to first token, {range}",
+    "text": "首 token 延迟，{range}"
   },
   "openinfra.models.status.online": {
     "source": "Online",
@@ -4813,10 +4813,6 @@
     "source": "Drop-in OpenAI replacement",
     "text": "直接替换 OpenAI"
   },
-  "landing.features.eyebrow": {
-    "source": "Features",
-    "text": "特性"
-  },
   "landing.features.free_body": {
     "source": "No credit card required. Generous quota for research and prototyping.",
     "text": "无需信用卡，额度充足，做研究、搭原型都够用。"
@@ -5025,10 +5021,6 @@
     "source": "Copy",
     "text": "复制"
   },
-  "landing.quickstart.eyebrow": {
-    "source": "Quickstart",
-    "text": "快速开始"
-  },
   "landing.quickstart.subtitle": {
     "source": "Use the same OpenAI client libraries you already know.",
     "text": "用你熟悉的 OpenAI 客户端库就行。"
@@ -5040,6 +5032,46 @@
   "landing.quickstart.title_tail": {
     "source": "away",
     "text": "命令"
+  },
+  "landing.resources.docs_body": {
+    "source": "Guides, models and API reference",
+    "text": "使用指南、模型与 API 参考"
+  },
+  "landing.resources.docs_title": {
+    "source": "Documentation",
+    "text": "文档"
+  },
+  "landing.resources.github_body": {
+    "source": "Source, issues and releases",
+    "text": "源代码、问题反馈与版本发布"
+  },
+  "landing.resources.openinfra_body": {
+    "source": "Live view of the serving infrastructure",
+    "text": "推理基础设施的实时视图"
+  },
+  "landing.resources.openinfra_title": {
+    "source": "OpenInfra",
+    "text": "OpenInfra"
+  },
+  "landing.resources.stats_body": {
+    "source": "Tokens, countries and clients, updated daily",
+    "text": "Token、国家和地区与客户端，每日更新"
+  },
+  "landing.resources.stats_title": {
+    "source": "Usage stats",
+    "text": "使用统计"
+  },
+  "landing.resources.status_body": {
+    "source": "Uptime and incidents",
+    "text": "可用性与故障"
+  },
+  "landing.resources.status_title": {
+    "source": "Status",
+    "text": "服务状态"
+  },
+  "landing.resources.title": {
+    "source": "Get involved",
+    "text": "参与其中"
   },
   "landing.sponsors.label": {
     "source": "sponsors",
@@ -5056,10 +5088,6 @@
   "landing.steps.call_title": {
     "source": "Call the API",
     "text": "调用 API"
-  },
-  "landing.steps.eyebrow": {
-    "source": "Getting started",
-    "text": "快速上手"
   },
   "landing.steps.key_body": {
     "source": "Generate a key from your dashboard in one click.",
@@ -5081,13 +5109,25 @@
     "source": "Get started in three steps",
     "text": "三步就能用起来"
   },
-  "landing.updates.label": {
-    "source": "updates",
+  "landing.updates.title": {
+    "source": "Latest updates",
     "text": "最新动态"
   },
-  "landing.updates.title": {
-    "source": "Latest Updates",
-    "text": "最新动态"
+  "landing.usage.label": {
+    "source": "usage",
+    "text": "使用量"
+  },
+  "landing.usage.more": {
+    "source": "See the usage stats",
+    "text": "查看使用统计"
+  },
+  "landing.usage.since": {
+    "source": "Live from the gateway since {date}.",
+    "text": "自 {date} 起的网关实时数据。"
+  },
+  "landing.usage.window": {
+    "source": "Live from the gateway over the last {days} days.",
+    "text": "最近 {days} 天的网关实时数据。"
   },
   "landing.use_cases.assistants_body": {
     "source": "Build conversational assistants and agents that plan, reason, and act on your behalf.",
@@ -5104,14 +5144,6 @@
   "landing.use_cases.coding_title": {
     "source": "Coding agents",
     "text": "编程 Agent"
-  },
-  "landing.use_cases.eyebrow": {
-    "source": "Use cases",
-    "text": "使用场景"
-  },
-  "landing.use_cases.label": {
-    "source": "use cases",
-    "text": "使用场景"
   },
   "landing.use_cases.subtitle": {
     "source": "Drop us in wherever you need an OpenAI- or Anthropic-compatible endpoint.",

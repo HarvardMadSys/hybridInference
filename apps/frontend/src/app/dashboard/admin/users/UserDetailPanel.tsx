@@ -14,7 +14,7 @@ import { useMoney } from '@/lib/hooks/useMoney';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { hasRole } from '@/components/providers/AuthProvider';
 import { Select } from '@/components/ui/Select';
-import { getUserDetail, resetUserTwoFactor } from '@/lib/api/admin';
+import { getUserDetail, resetUserTwoFactor, rotateServiceAccountKey } from '@/lib/api/admin';
 import type {
   AdminModelVisibilityItem,
   AdminUser,
@@ -709,6 +709,8 @@ interface UserDetailPanelProps {
   onRequestHardDelete: (user: AdminUser) => void;
   /** Re-read this user after its user tags changed. */
   onTagsChanged?: () => Promise<void>;
+  /** Re-read this user after its API key was rotated. */
+  onKeyRotated?: () => Promise<void>;
 }
 
 /**
@@ -778,6 +780,124 @@ function TwoFactorReset({
   );
 }
 
+/**
+ * A service account's API key. Nobody signs in to a service account, so an
+ * administrator is the only one who can rotate its key: the key keeps its
+ * limits and history, the old secret stops working at once, and the new one
+ * is shown here once.
+ */
+function ServiceAccountKey({
+  detail,
+  confirmation,
+  onRotated,
+}: {
+  detail: UserDetail;
+  confirmation: ConfirmAction;
+  onRotated?: () => Promise<void>;
+}) {
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
+  const [issued, setIssued] = useState<{ apiKey: string; oldPrefix: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const account = detail.login_name || detail.email || detail.id;
+
+  const request = () => {
+    password.current = '';
+    confirmation.request({
+      title: `Rotate the API key of ${account}?`,
+      confirmLabel: 'Rotate key',
+      busyLabel: 'Rotating…',
+      tone: 'danger',
+      body: (
+        <div className="space-y-2">
+          <p>
+            The current key{detail.key_prefix ? ` (${detail.key_prefix}…)` : ''} stops working at
+            once, and whatever uses it gets 401 until it has the new one. The key keeps its limits
+            and history. The new key is shown once.
+            {withoutPassword ? null : ' Confirm with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
+      ),
+      run: async () => {
+        const given = password.current;
+        if (!given && !withoutPassword) throw new Error('Enter your password to rotate this key.');
+        const result = await spendSso(() =>
+          rotateServiceAccountKey(detail.id, {
+            keyPrefix: detail.key_prefix,
+            password: given || undefined,
+          }),
+        );
+        password.current = '';
+        setCopied(false);
+        setIssued({ apiKey: result.api_key, oldPrefix: result.old_key_prefix });
+        await onRotated?.();
+      },
+    });
+  };
+
+  return (
+    <section aria-label="Service account key" className={`${SECTION} space-y-3`}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className={FIELD_LABEL}>Service account key</div>
+          <p className="text-[12px] text-gray-400">
+            {detail.has_key
+              ? `Active key ${detail.key_prefix ? `${detail.key_prefix}…` : ''}. Rotate it if it leaked or on schedule.`
+              : 'This account has no active key.'}
+          </p>
+        </div>
+        {detail.has_key && (
+          <button
+            type="button"
+            onClick={request}
+            disabled={confirmation.busy}
+            className={`${BUTTON_DANGER} shrink-0`}
+          >
+            Rotate key
+          </button>
+        )}
+      </div>
+      {issued && (
+        <div
+          role="status"
+          className="space-y-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-[12px] text-amber-900"
+        >
+          <p>
+            New key issued; {issued.oldPrefix}… no longer works. Save it now: it is not shown again.
+          </p>
+          <div className="flex items-center gap-2">
+            <code
+              aria-label="New API key"
+              className="min-w-0 flex-1 truncate rounded bg-white px-2 py-1.5 font-mono text-[12px] text-gray-900"
+            >
+              {issued.apiKey}
+            </code>
+            <button
+              type="button"
+              className={`${BUTTON_SECONDARY} shrink-0`}
+              onClick={() => {
+                void navigator.clipboard.writeText(issued.apiKey);
+                setCopied(true);
+              }}
+            >
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+            <button
+              type="button"
+              className={`${BUTTON_SECONDARY} shrink-0`}
+              onClick={() => setIssued(null)}
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function UserDetailPanel(props: UserDetailPanelProps) {
   const money = useMoney();
   const {
@@ -793,6 +913,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
     onRequestDelete,
     onRequestHardDelete,
     onTagsChanged,
+    onKeyRotated,
   } = props;
   const busy = confirmation.busy;
 
@@ -968,6 +1089,15 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             confirmation={confirmation}
             onUnlink={onUnlinkSsoIdentity}
           />
+
+          {u.is_service_account && u.status === 'active' && (
+            <ServiceAccountKey
+              key={`service-key-${u.id}`}
+              detail={detail}
+              confirmation={confirmation}
+              onRotated={onKeyRotated}
+            />
+          )}
 
           {detail.two_factor_enabled && (
             <TwoFactorReset key={detail.id} detail={detail} confirmation={confirmation} />

@@ -62,11 +62,16 @@ function Figure({ value, label }: { value: string; label: string }) {
  */
 export function ModelCards({
   models,
+  range,
+  live,
   selected,
   onSelect,
   f,
 }: {
   models: DeploySummary[];
+  /** What an averaged rate covers, such as "2h avg"; `live` names the last reading. */
+  range: string;
+  live: string;
   selected: string;
   onSelect: (key: string) => void;
   f: InfraFormat;
@@ -89,6 +94,7 @@ export function ModelCards({
         const on = model.key === selected;
         const status = modelStatus(model.status, f);
         const describedBy = `${base}-${i}`;
+        const over = { range: model.averaged ? range : live };
         const hardware = model.gpus
           ? fill(t('openinfra.models.hardware', '{count}× {gpu}'), {
               count: String(model.gpus),
@@ -126,11 +132,11 @@ export function ModelCards({
                 />
                 <Figure
                   value={model.reqPerMin === null ? NONE : f.n(model.reqPerMin, 1)}
-                  label={t('openinfra.models.rpm', 'requests / min')}
+                  label={fill(t('openinfra.models.rpm', 'requests / min, {range}'), over)}
                 />
                 <Figure
                   value={model.ttftS === null ? NONE : f.sec(model.ttftS)}
-                  label={t('openinfra.models.ttft', 'to first token')}
+                  label={fill(t('openinfra.models.ttft', 'to first token, {range}'), over)}
                 />
               </span>
             </span>

@@ -385,3 +385,15 @@
   :is(.token.number, .token.boolean, .token.variable) {
   color: #f78c6c;
 }
+
+/* The landing page's hero grid and illustration (globals.css). */
+:root[data-console-theme='dark'] .console-theme .landing-grid {
+  --landing-grid-line: rgb(238 242 247 / 0.06);
+  --landing-glow: rgb(var(--brand-accent) / 0.16);
+}
+
+:root[data-console-theme='dark'] .console-theme .landing-art {
+  --art-surface: var(--console-surface);
+  --art-line: var(--console-border);
+  --art-muted: var(--console-hover);
+}

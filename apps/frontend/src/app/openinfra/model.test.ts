@@ -217,12 +217,59 @@ describe('the overview', () => {
       gpuName: 'Example 80GB',
       // Every engine under the name counts: 336K + 4K.
       tokensDay: 340_000,
-      // The live engines' rates, not the offline row's.
+      // Without history, the live engines' last readings, not the offline row's.
       reqPerMin: 40,
       ttftS: 0.5,
+      averaged: false,
     });
     expect(code).toMatchObject({ key: 'code-model', engine: 'vllm', model: 'code-model-32b' });
     expect(embed).toMatchObject({ key: 'embed-model', gpus: 1, host: 'node-b' });
+  });
+
+  it("averages each card's rates over the history's range, not the engines' last second", () => {
+    const data = dashboard();
+    // The snapshot holds one second: one request finished in it, so 60 a minute.
+    data.sglang = data.sglang.map((s) =>
+      s.id === 'node-a-chat' ? { ...s, req_per_min: 60, ttft_avg_s: null } : s,
+    );
+    // The same deployment on a second engine, reporting at the same times.
+    data.sglang.push(engine('node-b-chat-2', 'chat-model', 'node-b', '1'));
+    const hist = historyRows(history());
+    const row = (id: string, ts: number, rpm: number | null, ttft: number | null) => ({
+      ...hist.sglang[0],
+      server_id: id,
+      ts,
+      req_per_min: rpm,
+      ttft_avg_s: ttft,
+    });
+    const [t0, t1, t2] = [...new Set(hist.sglang.map((r) => r.ts))];
+    hist.sglang = [
+      row('node-a-chat', t0, 30, 0.4),
+      row('node-a-chat', t1, 0, null),
+      row('node-a-chat', t2, 12, 0.8),
+      row('node-b-chat-2', t1, 6, 0.6),
+      row('node-b-chat-2', t2, 6, null),
+      // Nothing asked of it over the range: no requests, no TTFT.
+      row('node-a-code', t0, 0, null),
+      row('node-a-code', t2, 0, null),
+    ];
+    const cards = deploySummaries(data, hist);
+    const chat = cards.find((s) => s.key === 'chat-model');
+    // The engines' rates at each time add up, (30 + 6 + 18) / 3; the TTFT is
+    // the mean of the points that have one.
+    expect(chat).toMatchObject({ reqPerMin: 18, averaged: true });
+    expect(chat?.ttftS).toBeCloseTo(0.6);
+    expect(cards.find((s) => s.key === 'code-model')).toMatchObject({
+      reqPerMin: 0,
+      ttftS: null,
+      averaged: true,
+    });
+    // A deployment the history has no rows for keeps its last reading.
+    expect(cards.find((s) => s.key === 'embed-model')).toMatchObject({
+      reqPerMin: 30,
+      ttftS: 0.5,
+      averaged: false,
+    });
   });
 
   it('reports no rates for a deployment with no live engine', () => {

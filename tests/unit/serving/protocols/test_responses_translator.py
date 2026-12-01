@@ -369,6 +369,63 @@ def test_stream_accumulates_thinking_into_assistant_message():
     assert "think" not in joined
 
 
+_BILLING = {
+    "cost_usd": 0.0012,
+    "quota": {
+        "scope": "account",
+        "window": "day",
+        "quota_usd": 10.0,
+        "spent_usd": 1.5,
+        "remaining_usd": 8.5,
+        "reset_at": "2026-12-01T00:00:00+00:00",
+    },
+}
+
+
+def test_chat_response_carries_the_charge_and_quota_into_the_responses_usage():
+    chat = {
+        "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}
+        ],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28, **_BILLING},
+    }
+
+    r = chat_response_to_responses(chat, response_id="r", created_at=1, model="m", request_body={})
+
+    assert r["usage"]["cost_usd"] == _BILLING["cost_usd"]
+    assert r["usage"]["quota"] == _BILLING["quota"]
+    assert (r["usage"]["input_tokens"], r["usage"]["output_tokens"]) == (20, 8)
+
+
+def test_stream_translator_carries_the_charge_and_quota_into_the_final_usage():
+    usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25, **_BILLING}
+    chunks = [
+        "data: "
+        + json.dumps(
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": usage}
+        )
+        + "\n\n"
+    ]
+
+    translator, _joined = _collect(chunks)
+
+    assert translator.final_response["usage"]["cost_usd"] == _BILLING["cost_usd"]
+    assert translator.final_response["usage"]["quota"] == _BILLING["quota"]
+
+
+def test_a_chat_usage_without_billing_fields_maps_without_them():
+    chat = {
+        "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}
+        ],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+    }
+
+    r = chat_response_to_responses(chat, response_id="r", created_at=1, model="m", request_body={})
+
+    assert not {"cost_usd", "cost", "currency", "quota"} & set(r["usage"])
+
+
 def test_chat_response_nested_usage_details_preserved():
     chat = {
         "choices": [

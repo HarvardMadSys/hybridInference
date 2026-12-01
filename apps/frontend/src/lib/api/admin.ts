@@ -28,6 +28,8 @@ export interface AdminUser {
   role: string;
   status: string;
   email_verified: boolean;
+  /** A key-only account an administrator created; absent from an older gateway. */
+  is_service_account?: boolean;
   approval_note: string | null;
   reviewed_at: string | null;
   reviewed_by: string | null;
@@ -222,6 +224,40 @@ export async function createServiceAccount(
     body: JSON.stringify(data),
   });
   return jsonOrThrow<CreateServiceAccountResponse>(resp);
+}
+
+export interface RotateServiceAccountKeyResponse {
+  user_id: string;
+  /** The new plaintext API key, returned only by this call. */
+  api_key: string;
+  key_prefix: string;
+  /** The prefix of the secret that stopped working. */
+  old_key_prefix: string;
+  warning: string;
+}
+
+/**
+ * Give a service account's active key a new secret. The key keeps its limits
+ * and history; the old secret stops working at once. Without `keyPrefix` the
+ * account's only active key is rotated.
+ */
+export async function rotateServiceAccountKey(
+  userId: string,
+  { keyPrefix, password }: { keyPrefix?: string | null; password?: string } = {},
+): Promise<RotateServiceAccountKeyResponse> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/service-accounts/${encodeURIComponent(userId)}/rotate-key`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(keyPrefix ? { key_prefix: keyPrefix } : {}),
+        ...(password ? { password } : {}),
+      }),
+    },
+  );
+  return jsonOrThrow<RotateServiceAccountKeyResponse>(resp);
 }
 
 export async function approveUser(userId: string, note?: string): Promise<ApproveRejectResponse> {

@@ -92,10 +92,61 @@
   }
 }
 
+/* The landing page's hero: a faint grid that fades out from behind the
+   illustration, lit by a wash of the accent. The colours are variables so the
+   console's dark theme (console-theme.css) can re-point them. */
+.landing-grid {
+  --landing-grid-line: rgb(17 24 39 / 0.06);
+  --landing-glow: rgb(var(--brand-accent) / 0.09);
+  background-image:
+    radial-gradient(circle at 74% 38%, var(--landing-glow), transparent 42%),
+    linear-gradient(to right, var(--landing-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--landing-grid-line) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    44px 44px,
+    44px 44px;
+  -webkit-mask-image: radial-gradient(ellipse 75% 70% at 60% 40%, #000 35%, transparent 80%);
+  mask-image: radial-gradient(ellipse 75% 70% at 60% 40%, #000 35%, transparent 80%);
+}
+
+/* The hero illustration: requests flowing from clients through the gateway
+   to local GPUs and cloud providers. */
+.landing-art {
+  --art-surface: #ffffff;
+  --art-line: #d6d9df;
+  --art-muted: #e5e7eb;
+}
+
+.landing-art .art-surface {
+  fill: var(--art-surface);
+  stroke: var(--art-line);
+}
+
+.landing-art .art-line {
+  stroke: var(--art-line);
+}
+
+.landing-art .art-muted {
+  fill: var(--art-muted);
+}
+
+.landing-art .art-flow {
+  stroke-dasharray: 3 9;
+  animation: landing-flow 1.4s linear infinite;
+}
+
+@keyframes landing-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in-up,
   .animate-float-slow,
-  .animate-admin-reveal {
+  .animate-admin-reveal,
+  .landing-art .art-flow {
     animation: none;
   }
 }

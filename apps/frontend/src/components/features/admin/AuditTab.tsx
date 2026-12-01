@@ -66,7 +66,7 @@ type AuditCategory = 'create' | 'approve' | 'reject' | 'update' | 'delete' | 'ot
 function actionCategory(stored: string): AuditCategory {
   // `settings.update` has the same verb as `key_update`.
   const action = stored.replace(/\./g, '_');
-  if (action === 'regenerate_key') return 'create';
+  if (action === 'regenerate_key' || action === 'rotate_service_account_key') return 'create';
   if (
     action.startsWith('hard_delete') ||
     action.startsWith('revoke_') ||

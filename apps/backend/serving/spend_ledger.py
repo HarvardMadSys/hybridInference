@@ -474,6 +474,29 @@ class SpendLedger:
             self._organization_extra(check),
         )
 
+    def recorded_costs(self, check: SpendCheck) -> tuple[Money, Money, Money, Money, Money, Money]:
+        """Costs recorded here that what *check* read may not show; no reservation.
+
+        The account's day and month, the key's, then the project's: what
+        :meth:`refusal` adds to what the gate read, less what requests in flight
+        reserve, which is an estimate and not spent. For a report of what the
+        caller has spent (:mod:`serving.servers.usage_billing`), not to admit.
+        """
+        zero = get_accounting_policy().zero
+        account = self._extra(check.user_id, check.key_id, check.read_at, reservations=False)
+        project = (
+            self._extra(
+                check.user_id,
+                check.key_id,
+                check.read_at,
+                project_id=check.project_id,
+                reservations=False,
+            )[:2]
+            if check.project_id is not None
+            else (zero, zero)
+        )
+        return (*account, *project)
+
     def admit(
         self, check: SpendCheck, amount: Money | None = None
     ) -> tuple[Reservation | None, quota.BudgetRefusal | None]:
@@ -528,9 +551,18 @@ class SpendLedger:
             _remove_reserved(self._reserved_keys, reservation.key_id, reservation.amount)
 
     def _extra(
-        self, user_id: str, key_id: int | None, read_at: float, *, project_id: str | None = None
+        self,
+        user_id: str,
+        key_id: int | None,
+        read_at: float,
+        *,
+        project_id: str | None = None,
+        reservations: bool = True,
     ) -> tuple[Money, Money, Money, Money]:
-        """What to add to the account's day and month, and the key's, for this gate."""
+        """What to add to the account's day and month, and the key's, for this gate.
+
+        Without *reservations*, only the costs: not what requests in flight reserve.
+        """
         today = utc_day()
         month = today[:7]
         zero = get_accounting_policy().zero
@@ -558,6 +590,8 @@ class SpendLedger:
                 break
             for cost_key, day, cost, cost_project in by_user.get(user_id, ()):
                 count(cost_key, day, cost, cost_project)
+        if not reservations:
+            return totals[0], totals[1], totals[2], totals[3]
 
         reserved = (
             self._reserved_projects.get(project_id)

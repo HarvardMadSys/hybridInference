@@ -20,7 +20,7 @@ describe('CodeExample', () => {
       </SiteConfigProvider>,
     );
 
-    expect(screen.queryByText('Quickstart')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Copy' })).not.toBeInTheDocument();
   });
 

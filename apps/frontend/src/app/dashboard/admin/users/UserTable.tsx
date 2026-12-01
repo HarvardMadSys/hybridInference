@@ -776,6 +776,7 @@ export function UserTable(props: UserTableProps) {
                 role: u.role,
                 status: u.status,
                 email_verified: u.email_verified,
+                is_service_account: u.is_service_account,
                 approval_note: u.approval_note,
                 reviewed_at: u.reviewed_at,
                 reviewed_by: u.reviewed_by,
@@ -838,6 +839,7 @@ export function UserTable(props: UserTableProps) {
                               onRequestDelete={requestDelete}
                               onRequestHardDelete={requestHardDelete}
                               onTagsChanged={refreshDetail}
+                              onKeyRotated={refreshDetail}
                             />
                           ) : null}
                         </div>

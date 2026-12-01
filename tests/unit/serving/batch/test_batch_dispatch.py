@@ -80,10 +80,14 @@ async def test_item_runs_through_the_handler_and_reports_its_response():
     )
     assert result.response["choices"][0]["message"]["content"] == "batch answer"
     assert "_routing" not in result.response
+    # What the item was charged, as a live request's usage states it: 100
+    # prompt tokens at $1/M plus 50 completion tokens at $2/M. The owner's
+    # context here carries no gate reading, so there is no quota.
     assert result.response["usage"] == {
         "prompt_tokens": 100,
         "completion_tokens": 50,
         "total_tokens": 150,
+        "cost_usd": 0.0002,
     }
     assert (result.prompt_tokens, result.completion_tokens) == (100, 50)
 
