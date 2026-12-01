@@ -20,10 +20,13 @@ depend on byte-for-byte.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.utils import context as req_ctx
+
+if TYPE_CHECKING:
+    from serving.accounting import Money
 
 
 def merge_strategy_metadata(
@@ -72,6 +75,12 @@ class RoutingInfo:
     flows through unchanged into ``extra["pricing"]`` so downstream
     components — notably ``LogStore.log_request`` which consumes the dict
     directly — keep working byte-for-byte.
+
+    ``charged`` is what :meth:`CostTracker.charge
+    <serving.servers.routers.completions_cost.CostTracker.charge>` computed for
+    the request, in the ledger currency: None until the request is charged, and
+    when its price is unknown. ``upstream_cost_usd`` is not a substitute: before
+    the charge, and for an unpriced request, it holds what the upstream reported.
     """
 
     request_id: str
@@ -83,6 +92,7 @@ class RoutingInfo:
     strategy_metadata: dict[str, Any] | None = None
     upstream_cost_usd: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    charged: Money | None = None
 
 
 def build_initial_routing_info(

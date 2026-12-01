@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from serving.stream import StreamText
 from serving.utils.messages import merge_leading_system_messages
-from serving.utils.token_utils import normalize_usage
+from serving.utils.token_utils import BILLING_USAGE_FIELDS, normalize_usage
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -385,6 +385,9 @@ def _map_usage(chat_usage: dict[str, Any] | None) -> dict[str, Any] | None:
     every request: the upstream chat surface there omits cache fields
     entirely, so the previous code emitted ``cached_tokens: 0`` and every
     reader of the Responses usage saw a measured miss.
+
+    What the chat usage says about money -- the request's charge and the
+    caller's quota (``BILLING_USAGE_FIELDS``) -- is carried over as it is.
     """
     if not chat_usage:
         return None
@@ -421,6 +424,7 @@ def _map_usage(chat_usage: dict[str, Any] | None) -> dict[str, Any] | None:
         "output_tokens": output_tokens,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": total,
+        **{key: chat_usage[key] for key in BILLING_USAGE_FIELDS if key in chat_usage},
     }
 
 

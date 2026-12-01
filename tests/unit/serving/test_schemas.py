@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from serving.schemas import ChatCompletionRequest, ModelList
+from serving.schemas import ChatCompletionRequest, ChatCompletionResponse, ModelList
 from serving.schemas_admin import UpdateUserRequest
 
 
@@ -200,3 +200,62 @@ def test_update_user_request_rejects_invalid_role():
     """UpdateUserRequest must reject unknown role strings."""
     with pytest.raises(ValidationError):
         UpdateUserRequest(role="superuser")
+
+
+_QUOTA = {
+    "scope": "key",
+    "window": "month",
+    "quota_usd": 20.0,
+    "spent_usd": 5.0,
+    "remaining_usd": 15.0,
+    "reset_at": "2026-12-01T00:00:00+00:00",
+}
+
+
+def _completion(usage: dict) -> dict:
+    return {
+        "id": "c",
+        "created": 1,
+        "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}}],
+        "usage": usage,
+    }
+
+
+@pytest.mark.unit
+def test_usage_keeps_the_charge_and_quota_after_the_token_counts():
+    tokens = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    response = ChatCompletionResponse.model_validate(
+        _completion({"cost_usd": 0.001, "quota": _QUOTA, **tokens})
+    )
+
+    usage = response.model_dump(mode="json", exclude_none=True)["usage"]
+
+    assert usage == {**tokens, "cost_usd": 0.001, "quota": _QUOTA}
+    assert list(usage) == [*tokens, "cost_usd", "quota"]
+
+
+@pytest.mark.unit
+def test_usage_without_a_charge_or_quota_serializes_without_nulls():
+    tokens = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+
+    # Not even without exclude_none: a USD ledger's usage states no native amount.
+    usage = ChatCompletionResponse.model_validate(_completion(tokens)).model_dump(mode="json")
+
+    assert not {"cost_usd", "cost", "currency", "quota"} & set(usage["usage"])
+
+
+@pytest.mark.unit
+def test_a_native_ledgers_quota_keeps_its_exact_amounts_and_currency():
+    native = {**_QUOTA, "quota": 144.0, "spent": 36.0, "remaining": 108.0, "currency": "CNY"}
+    tokens = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    response = ChatCompletionResponse.model_validate(
+        _completion(
+            {**tokens, "cost_usd": 0.001, "cost": 0.0072, "currency": "CNY", "quota": native}
+        )
+    )
+
+    usage = response.model_dump(mode="json")["usage"]
+
+    assert usage["quota"] == native
+    assert (usage["cost"], usage["currency"]) == (0.0072, "CNY")

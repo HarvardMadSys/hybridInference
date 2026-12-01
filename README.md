@@ -19,8 +19,9 @@ APIs, or both:
 - One OpenAI-compatible endpoint covers vLLM, SGLang, Ollama and remote
   providers, with several routes per model, weighted traffic splits and
   health-aware fallback.
-- Users manage API keys and see their usage in a dashboard; admins run the
-  gateway from an [admin console](#admin-console).
+- Users manage API keys and see their usage in a dashboard, and each
+  OpenAI-compatible response states what the request cost and how much of their
+  quota is left; admins run the gateway from an [admin console](#admin-console).
 
 ## Admin Console
 

@@ -38,11 +38,13 @@ from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
+from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.routing_info import (
     RoutingInfo,
     _provider_for_error,
     merge_adapter_routing,
 )
+from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
     StreamQueue,
@@ -69,8 +71,10 @@ from serving.utils.tokens import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
+    from serving.accounting import Money
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
     from serving.servers.routers.completions_logging import CompletionsLogger
+    from serving.spend_ledger import SpendCheck
 
 logger = get_logger(__name__)
 
@@ -306,6 +310,7 @@ class StreamSession:
         request_payload: Any | None = None,
         timeout_fired_probe: Callable[[], bool] | None = None,
         response_model: str | None = None,
+        spend_check: SpendCheck | None = None,
     ) -> None:
         """Capture per-request state and dependencies.
 
@@ -355,6 +360,10 @@ class StreamSession:
                 carries, when it must not be the one serving the request: the
                 auto model the client asked for (``serving/auto_mode.py``).
                 ``None`` leaves the chunks as the adapter made them.
+            spend_check: The gate's reading the request was admitted on
+                (:func:`serving.spend_ledger.spend_check_of`), for the quota a
+                usage chunk reports (:mod:`serving.servers.usage_billing`).
+                ``None`` when the request passed no quota gate.
         """
         self._routing: RoutingInfo = routing
         self._model = model
@@ -376,6 +385,12 @@ class StreamSession:
         self._get_adapter_config_for_provider = get_adapter_config_for_provider
         self._request_payload = request_payload
         self._timeout_fired_probe = timeout_fired_probe
+        self._spend_check = spend_check
+        # spent_now of the gate's reading, taken at the first usage chunk and
+        # kept: nothing of this stream is charged before it ends, and a usage
+        # block repeated on every chunk must not walk the ledger every time.
+        self._spend_before_charge: SpendCheck | None = None
+        self._spend_taken = False
 
         # Every frame of this response carries one id, including the ones
         # adapters mint with their own; the router relabels those on the way
@@ -668,7 +683,13 @@ class StreamSession:
                                 # (token_utils.usage_count), with the totals a
                                 # client's usage model requires. A new dict: the
                                 # captured usage billing reads keeps "not reported".
-                                out_json["usage"] = sanitize_usage(out_json["usage"], complete=True)
+                                # It also states what the stream is charged for
+                                # this usage, and the caller's quota after it.
+                                out_json["usage"] = with_billing(
+                                    sanitize_usage(out_json["usage"], complete=True),
+                                    cost=self._quoted_charge(),
+                                    check=self._spend_before_this_charge(),
+                                )
                             sanitized_chunk = f"data: {json.dumps(out_json)}\n\n"
                             logger.debug(
                                 f"Yielding sanitized chunk {self._chunk_count} "
@@ -943,6 +964,57 @@ class StreamSession:
 
     # -- internal: finalization ---------------------------------------------
 
+    def _quoted_charge(self) -> Money | None:
+        """Return what the stream is charged for the usage reported so far.
+
+        A usage chunk reaches the client before the stream is charged at its
+        end (:meth:`_finalize_success`, or :meth:`_bill_cancelled` for a
+        stream cut off after it), which charges the last usage reported, on
+        the routing then, in the usage block :meth:`_build_response_for_db`
+        builds. So this quotes exactly that, now: the same amount, unless the
+        upstream reports usage again later. None when nothing would be charged
+        yet (no attempt has surfaced its routing) or the price is unknown.
+
+        Never raises: a quote that fails is left out of the chunk, which must
+        not turn the stream into a failure.
+        """
+        try:
+            usage = self._usage_for_db()
+            if not self._adapter_routing or usage is None:
+                return None
+            return self._cost_tracker.quote(routing=self._routing, usage=usage)
+        except Exception:
+            logger.warning(
+                "The stream's charge could not be quoted for its usage chunk; left out",
+                exc_info=True,
+                extra={"event": "usage_billing_failed"},
+            )
+            return None
+
+    def _spend_before_this_charge(self) -> SpendCheck | None:
+        """The caller's spend before this stream's charge, read once per stream.
+
+        Nothing of the stream is charged before it ends, so the spend read at
+        its first usage chunk is the spend before its charge; it is kept for
+        the chunks after, so a usage block repeated on every chunk does not
+        walk the spend ledger every time (:func:`spent_now`, which never
+        raises).
+        """
+        if not self._spend_taken:
+            self._spend_before_charge = spent_now(self._spend_check)
+            self._spend_taken = True
+        return self._spend_before_charge
+
+    def _usage_for_db(self) -> dict[str, Any] | None:
+        """The usage reported so far as the api_logs row and the charge read it, or None."""
+        if not self._usage_data:
+            return None
+        # An explicit None check, not a truthiness fallback: normalize_usage can
+        # return {} when every direct count was invalid, and restoring the raw
+        # mapping would put the invalid counts back into persistence.
+        normalized_usage = normalize_usage(self._usage_data)
+        return normalized_usage if normalized_usage is not None else self._usage_data
+
     def _build_response_for_db(self) -> dict[str, Any]:
         """Assemble the synthetic ``chat.completion`` for the api_logs row."""
         message_for_db: dict[str, Any] = {
@@ -968,14 +1040,9 @@ class StreamSession:
         }
         if self._tool_calls:
             response_for_db["choices"][0]["message"]["tool_calls"] = self._tool_calls.to_list()
-        if self._usage_data:
-            # An explicit None check, not a truthiness fallback: normalize_usage can
-            # return {} when every direct count was invalid, and restoring the raw
-            # mapping would put the invalid counts back into persistence.
-            normalized_usage = normalize_usage(self._usage_data)
-            response_for_db["usage"] = (
-                normalized_usage if normalized_usage is not None else self._usage_data
-            )
+        usage = self._usage_for_db()
+        if usage is not None:
+            response_for_db["usage"] = usage
         return response_for_db
 
     async def _finalize_success(self) -> None:
@@ -1015,20 +1082,14 @@ class StreamSession:
         # subsequent log-payload assembly sees the new value).
         # Unconditional w.r.t. the probe flag: the ``x-probe`` header may
         # affect log noise but never cost/quota (mirrors embeddings.py).
+        # The usage chunk already told the client this charge
+        # (``_quoted_charge``): the same usage, on the same routing.
         if self._adapter_routing:
-            _usage = response_for_db.get("usage") or {}
             self._routing = await self._cost_tracker.schedule_increment(
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
                 routing=self._routing,
-                prompt_tokens=int(_usage.get("prompt_tokens", 0) or 0),
-                completion_tokens=int(_usage.get("completion_tokens", 0) or 0),
-                total_tokens=(
-                    int(_usage["total_tokens"]) if _usage.get("total_tokens") is not None else None
-                ),
-                cache_read_tokens=_usage.get("cache_read_tokens"),
-                cache_write_tokens=_usage.get("cache_write_tokens"),
-                reasoning_tokens=int(_usage.get("reasoning_tokens", 0) or 0),
+                **charge_kwargs(response_for_db.get("usage") or {}),
             )
 
         if self._log_store and not self._suppress_synthetic_logging:
@@ -1223,14 +1284,7 @@ class StreamSession:
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
                 routing=self._routing,
-                prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
-                completion_tokens=int(usage.get("completion_tokens", 0) or 0),
-                total_tokens=(
-                    int(usage["total_tokens"]) if usage.get("total_tokens") is not None else None
-                ),
-                cache_read_tokens=usage.get("cache_read_tokens"),
-                cache_write_tokens=usage.get("cache_write_tokens"),
-                reasoning_tokens=int(usage.get("reasoning_tokens", 0) or 0),
+                **charge_kwargs(usage),
             )
         except Exception:
             logger.exception(

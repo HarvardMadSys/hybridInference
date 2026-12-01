@@ -30,6 +30,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     import asyncio
+    from collections.abc import Mapping
 
 logger = get_logger(__name__)
 
@@ -191,6 +192,24 @@ class PricingLookup:
         return None
 
 
+def charge_kwargs(usage: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the token counts :meth:`CostTracker.charge` takes, read from a normalized *usage*.
+
+    A missing count is 0, and a missing total None ("not reported"), which
+    billing reads as evidence of whether the completion count includes
+    reasoning (``serving.storage.utils.billable_output_tokens``).
+    """
+    total = usage.get("total_tokens")
+    return {
+        "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+        "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+        "total_tokens": int(total) if total is not None else None,
+        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "cache_write_tokens": usage.get("cache_write_tokens"),
+        "reasoning_tokens": int(usage.get("reasoning_tokens", 0) or 0),
+    }
+
+
 def _pricing_from_dict(raw: dict[str, Any]) -> Pricing | None:
     """Convert an adapter pricing dict to typed :class:`Pricing`.
 
@@ -344,7 +363,9 @@ class CostTracker:
         import dataclasses as _dc
 
         charged_usd = None if cost is None else get_accounting_policy().usd_value(cost)
-        enriched = _dc.replace(routing, pricing=pricing, upstream_cost_usd=charged_usd)
+        enriched = _dc.replace(
+            routing, pricing=pricing, upstream_cost_usd=charged_usd, charged=cost
+        )
         # What this request is charged, reported to a batch attempt watching it
         # (serving/batch/attempts.py); nothing outside a batch attempt listens.
         observe_billing(cost_usd=charged_usd, usage=usage)
@@ -360,6 +381,25 @@ class CostTracker:
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
         return enriched
+
+    def quote(self, *, routing: RoutingInfo, usage: Mapping[str, Any]) -> Money | None:
+        """Return what :meth:`charge` would compute for *usage* on *routing*, recording nothing.
+
+        For a stream, whose usage chunk reaches the client before the stream
+        is charged at its end: the chunk states this, and the charge, made from
+        the same usage on the same routing, is the same amount. *usage* is a
+        normalized usage block, read as the callers of :meth:`charge` read it
+        (:func:`charge_kwargs`). None when the price is unknown, as
+        :meth:`charge` leaves ``RoutingInfo.charged`` then.
+        """
+        pricing = routing.pricing or self._pricing.for_routing(routing)
+        if pricing is None:
+            return None
+        try:
+            counts = charge_kwargs(usage)
+        except (TypeError, ValueError):
+            return None
+        return self._compute_cost(pricing=pricing, **counts)
 
     @staticmethod
     def _compute_cost(

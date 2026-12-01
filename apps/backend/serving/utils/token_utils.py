@@ -25,6 +25,13 @@ USAGE_COUNT_FIELDS = (
     "cache_creation_input_tokens",
 )
 
+#: What a usage block the gateway returns says about money rather than tokens:
+#: the request's charge (``cost_usd``; also ``cost`` and its ``currency`` on a
+#: non-USD ledger) and the caller's ``quota``
+#: (:mod:`serving.servers.usage_billing`). A translation to another protocol's
+#: usage keeps them. Nothing is billed or logged from them.
+BILLING_USAGE_FIELDS = ("cost_usd", "cost", "currency", "quota")
+
 
 def _read_count(value: Any) -> int | None:
     """``value`` as a non-negative int, or None when it is not a readable count."""
