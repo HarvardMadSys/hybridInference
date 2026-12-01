@@ -1581,3 +1581,66 @@ async def test_stream_warmup_notice_classifies_transient_through_finalizer():
         success=captured["success"], response_body=body, usage={"completion_tokens": 20}
     )
     assert outcome is CompletionOutcome.TRANSIENT_NO_PROGRESS
+
+
+# -- the charge a usage chunk states (serving.servers.usage_billing) --------------------
+
+
+async def test_a_usage_chunk_states_the_charge_its_stream_is_then_charged():
+    session = _make_session()
+    session._cost_tracker.quote = MagicMock(return_value=0.0042)
+    chunks = [
+        _routing_chunk("openai"),
+        _content_chunk("gpt-4", "hi"),
+        _usage_chunk("gpt-4", {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
+        "data: [DONE]\n\n",
+    ]
+
+    out = await _consume(session.stream(_aiter(chunks)))
+
+    usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
+    assert usage["cost_usd"] == 0.0042
+    # Quoted from the usage the stream is charged for, on its routing.
+    quoted = session._cost_tracker.quote.call_args.kwargs
+    assert quoted["usage"]["prompt_tokens"] == 7
+    assert quoted["routing"].provider == "openai"
+    charged = session._cost_tracker.schedule_increment.await_args.kwargs
+    assert (charged["prompt_tokens"], charged["completion_tokens"]) == (7, 3)
+
+
+async def test_a_quote_that_fails_leaves_the_stream_and_its_charge_alone(caplog):
+    session = _make_session()
+    session._cost_tracker.quote = MagicMock(side_effect=RuntimeError("pricing broke"))
+    chunks = [
+        _routing_chunk("openai"),
+        _content_chunk("gpt-4", "hi"),
+        _usage_chunk("gpt-4", {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
+        "data: [DONE]\n\n",
+    ]
+
+    with caplog.at_level(logging.WARNING):
+        out = await _consume(session.stream(_aiter(chunks)))
+
+    assert not any('"error"' in c for c in out)
+    assert out[-1] == "data: [DONE]\n\n"
+    usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
+    assert "cost_usd" not in usage
+    session._cost_tracker.schedule_increment.assert_awaited_once()
+    assert any(record.__dict__.get("event") == "usage_billing_failed" for record in caplog.records)
+
+
+async def test_a_stream_without_its_routing_yet_quotes_nothing():
+    # Nothing would be charged without the attempt's routing (_finalize_success).
+    session = _make_session()
+    session._cost_tracker.quote = MagicMock(return_value=0.5)
+    chunks = [
+        _content_chunk("gpt-4", "hi"),
+        _usage_chunk("gpt-4", {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}),
+        "data: [DONE]\n\n",
+    ]
+
+    out = await _consume(session.stream(_aiter(chunks)))
+
+    usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
+    assert "cost_usd" not in usage
+    session._cost_tracker.quote.assert_not_called()

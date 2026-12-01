@@ -35,7 +35,8 @@ from serving.servers.deps import (
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import json_body_after, json_body_schema
 from serving.servers.surface_http import client_origin, timeout_probe
-from serving.spend_ledger import ledger_for
+from serving.servers.usage_billing import spent_now, with_billing, without_billing
+from serving.spend_ledger import ledger_for, spend_check_of
 from serving.storage.utils import calculate_cost
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
@@ -464,6 +465,12 @@ async def execute_embeddings(
 
     try:
         response = await adapter.embeddings(request.input, **params)
+        # An upstream's own accounting is not the caller's (an upstream
+        # gateway's quota, OpenRouter's cost), and need not fit the schema
+        # validated below: dropped before it. The gateway's own is added once
+        # the request is charged.
+        if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+            response = {**response, "usage": without_billing(response["usage"])}
         # Attribute the log row and cost increment to whichever backend actually
         # served. For a fallback chain (FallbackEmbeddingAdapter) this may be the
         # staging canary rather than the primary when the primary is down; plain
@@ -514,6 +521,10 @@ async def execute_embeddings(
         # header is caller-controlled, so exempting it from billing would let
         # any authenticated client bypass quota by setting it. The probe flag
         # affects log suppression only — never cost/quota.
+        # What the caller had spent before this charge, for the usage the
+        # client is told: taken first, since the charge goes into the spend
+        # ledger this reads.
+        billing_check = spent_now(spend_check_of(user_ctx))
         charged = _schedule_cost_increment(
             op_store, user_ctx.get("user_id"), usage, pricing, api_key_id=user_ctx.get("api_key_id")
         )
@@ -526,7 +537,12 @@ async def execute_embeddings(
             usage=usage,
             request_id=request_id,
         )
-        return response
+        # The client's usage states what the request was charged and the
+        # caller's quota after it (serving.servers.usage_billing).
+        return {
+            **response,
+            "usage": with_billing(response["usage"], cost=charged, check=billing_check),
+        }
     except HTTPException:
         raise
     except UpstreamModelQueued as exc:

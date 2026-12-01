@@ -720,3 +720,111 @@ def test_calculate_cost_explicit_none_for_all_token_fields_is_unreported():
     }
 
     assert calculate_cost(usage, pricing) == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# What a response states: the charge, and a stream's quote of it
+# ---------------------------------------------------------------------------
+
+
+_QUOTED_USAGES = [
+    {"prompt_tokens": 1000, "completion_tokens": 500},
+    {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500},
+    # A reported total says whether completion_tokens includes reasoning.
+    {"prompt_tokens": 1000, "completion_tokens": 100, "reasoning_tokens": 400},
+    {
+        "prompt_tokens": 1000,
+        "completion_tokens": 100,
+        "reasoning_tokens": 400,
+        "total_tokens": 1100,
+    },
+    {"prompt_tokens": 10000, "completion_tokens": 200, "cache_read_tokens": 5000},
+    {"prompt_tokens": 9, "completion_tokens": 3, "cache_read_tokens": None},
+    {},
+]
+
+
+@pytest.mark.parametrize("usage", _QUOTED_USAGES)
+def test_quote_is_what_charge_charges_for_the_same_usage(op_store, empty_lookup, usage):
+    """A stream's usage chunk states the quote; the charge at its end must agree."""
+    from serving.servers.routers.completions_cost import charge_kwargs
+
+    tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
+    pricing = Pricing(
+        prompt_price=3.0, completion_price=15.0, cache_read_price=0.3, cache_write_price=3.75
+    )
+    routing = RoutingInfo(request_id="rid", model="gpt-4", pricing=pricing)
+
+    quoted = tracker.quote(routing=routing, usage=usage)
+    charged = tracker.charge(user_id="u1", routing=routing, **charge_kwargs(usage)).charged
+
+    assert quoted == charged
+    assert charged is not None
+
+
+def test_charge_keeps_what_it_computed_on_the_routing(op_store, empty_lookup):
+    tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
+    routing = RoutingInfo(
+        request_id="rid", model="gpt-4", pricing=Pricing(prompt_price=0.5, completion_price=1.5)
+    )
+
+    enriched = tracker.charge(
+        user_id="u1", routing=routing, prompt_tokens=1000, completion_tokens=500
+    )
+
+    assert routing.charged is None
+    assert enriched.charged == pytest.approx(0.00125)
+    assert enriched.charged == enriched.upstream_cost_usd
+
+
+def test_an_unpriced_request_has_no_charge_or_quote(op_store, empty_lookup):
+    # upstream_cost_usd may hold what the upstream reported; charged never does.
+    tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
+    routing = RoutingInfo(request_id="rid", model="gpt-4", upstream_cost_usd=0.02)
+
+    enriched = tracker.charge(
+        user_id="u1", routing=routing, prompt_tokens=1000, completion_tokens=500
+    )
+
+    assert enriched.charged is None
+    assert tracker.quote(routing=routing, usage={"prompt_tokens": 1000}) is None
+
+
+def test_a_quote_charges_nothing(op_store, empty_lookup):
+    tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
+    routing = RoutingInfo(
+        request_id="rid", model="gpt-4", pricing=Pricing(prompt_price=0.5, completion_price=1.5)
+    )
+
+    assert tracker.quote(routing=routing, usage={"prompt_tokens": 1000}) == pytest.approx(0.0005)
+    op_store.increment_user_cost.assert_not_called()
+
+
+def test_charge_kwargs_reads_usage_as_every_caller_of_charge_did():
+    from serving.servers.routers.completions_cost import charge_kwargs
+
+    assert charge_kwargs({}) == {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
+        "reasoning_tokens": 0,
+    }
+    assert charge_kwargs(
+        {
+            "prompt_tokens": 7,
+            "completion_tokens": None,
+            "total_tokens": 9,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 2,
+            "reasoning_tokens": 1,
+        }
+    ) == {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 2,
+        "reasoning_tokens": 1,
+    }

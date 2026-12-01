@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_valid
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import Currency, accounting_currency
 from serving.utils.messages import merge_leading_system_messages
+from serving.utils.token_utils import BILLING_USAGE_FIELDS
 
 # Maps a multimodal content block "type" to the input modality it requires.
 # Used by the router pre-flight to reject media a model can't accept before
@@ -175,10 +176,66 @@ class ChatCompletionChoice(BaseModel):  # type: ignore[no-any-unimported]
     logprobs: dict[str, Any] | None = None
 
 
-class Usage(BaseModel):  # type: ignore[no-any-unimported]
+class UsageQuota(BaseModel):  # type: ignore[no-any-unimported]
+    """The caller's tightest cost limit once the request's charge is counted.
+
+    The fields a 429 for that limit carries (``serving.quota.refusal_payload``),
+    as :mod:`serving.servers.usage_billing` builds them. A non-USD ledger adds
+    the exact native ``quota``, ``spent`` and ``remaining`` with their
+    ``currency``; a USD ledger's quota has neither.
+    """
+
+    scope: Literal["key", "project", "account"]
+    window: Literal["day", "month"]
+    quota_usd: float
+    spent_usd: float
+    remaining_usd: float
+    reset_at: str
+    quota: float | None = None
+    spent: float | None = None
+    remaining: float | None = None
+    currency: Currency | None = None
+
+    @model_serializer(mode="wrap")
+    def _ledger_shape(self, handler: Any) -> Any:
+        """Leave out the native amounts and their currency where there are none."""
+        result = handler(self)
+        if isinstance(result, dict):
+            for name in ("quota", "spent", "remaining", "currency"):
+                if result.get(name) is None:
+                    result.pop(name, None)
+        return result
+
+
+class BillingUsage(BaseModel):  # type: ignore[no-any-unimported]
+    """What a usage block says about money: the request's charge and the caller's quota.
+
+    As :mod:`serving.servers.usage_billing` states them: ``cost_usd``, with
+    the exact native ``cost`` and its ``currency`` on a non-USD ledger, and
+    ``quota``. Each is left out when the response has none.
+    """
+
+    cost_usd: float | None = None
+    cost: float | None = None
+    currency: Currency | None = None
+    quota: UsageQuota | None = None
+
+    @model_serializer(mode="wrap")
+    def _billing_shape(self, handler: Any) -> Any:
+        """Put the money fields after the token counts, leaving out those without a value."""
+        result = handler(self)
+        if isinstance(result, dict):
+            money = {name: result.pop(name) for name in BILLING_USAGE_FIELDS if name in result}
+            result.update({name: value for name, value in money.items() if value is not None})
+        return result
+
+
+class Usage(BillingUsage):  # type: ignore[no-any-unimported]
     """Token usage accounting for the request/response.
 
-    Extended to include cache and reasoning tokens for accurate cost tracking.
+    Extended to include cache and reasoning tokens for accurate cost tracking,
+    and what the request was charged with the caller's quota after it
+    (:class:`BillingUsage`).
     """
 
     prompt_tokens: int
@@ -302,8 +359,8 @@ class EmbeddingData(BaseModel):  # type: ignore[no-any-unimported]
     embedding: list[Annotated[float, Field(allow_inf_nan=False)]] | str
 
 
-class EmbeddingUsage(BaseModel):  # type: ignore[no-any-unimported]
-    """Token usage for an embedding request."""
+class EmbeddingUsage(BillingUsage):  # type: ignore[no-any-unimported]
+    """Token usage for an embedding request, its charge and the caller's quota."""
 
     # Bound to [0, INT4_MAX]: api_logs.prompt_tokens/total_tokens are Postgres
     # INTEGER columns. Negatives would be logged/billed as a successful request

@@ -55,6 +55,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.completions_stream import StreamSession, ToolCallAccumulator
 from serving.servers.routers.routing_info import (
     RoutingInfo,
@@ -71,6 +72,8 @@ from serving.servers.surface_http import (
     client_origin,
     timeout_probe,
 )
+from serving.servers.usage_billing import spent_now, with_billing
+from serving.spend_ledger import spend_check_of
 from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -1534,6 +1537,7 @@ async def execute_chat(
             request_payload=body,
             timeout_fired_probe=ctx.timeout_probe,
             response_model=response_model,
+            spend_check=spend_check_of(user_ctx),
         )
 
         logger.debug(f"Creating StreamingResponse for model: {model}")
@@ -1625,21 +1629,16 @@ async def execute_chat(
                 [billed_usage, *(_reply_usage(reply) for reply in set_aside)]
             )
         _ns_usage = billed_usage or {}
+        # What the caller had spent before this charge, for the usage the
+        # client is told (serving.servers.usage_billing): taken first, since
+        # the charge goes into the spend ledger this reads.
+        billing_check = spent_now(spend_check_of(user_ctx))
         if _ns_usage:
             routing = await cost_tracker.schedule_increment(
                 user_id=user_id,
                 api_key_id=metadata.get("api_key_id"),
                 routing=routing,
-                prompt_tokens=int(_ns_usage.get("prompt_tokens", 0) or 0),
-                completion_tokens=int(_ns_usage.get("completion_tokens", 0) or 0),
-                total_tokens=(
-                    int(_ns_usage["total_tokens"])
-                    if _ns_usage.get("total_tokens") is not None
-                    else None
-                ),
-                cache_read_tokens=_ns_usage.get("cache_read_tokens"),
-                cache_write_tokens=_ns_usage.get("cache_write_tokens"),
-                reasoning_tokens=int(_ns_usage.get("reasoning_tokens", 0) or 0),
+                **charge_kwargs(_ns_usage),
             )
         calls.settled = True
 
@@ -1738,11 +1737,15 @@ async def execute_chat(
 
         provider_header = provider if is_synthetic_probe and provider != "router" else None
         if isinstance(response, dict) and isinstance(response.get("usage"), dict):
-            # The client's copy only: the response model requires all three totals.
-            return ChatResponse(
-                {**response, "usage": sanitize_usage(response["usage"], complete=True)},
-                provider_header,
+            # The client's copy only: the response model requires all three
+            # totals. It also states what the request was charged -- the
+            # set-aside replies included -- and the caller's quota after it.
+            client_usage = with_billing(
+                sanitize_usage(response["usage"], complete=True),
+                cost=routing.charged,
+                check=billing_check,
             )
+            return ChatResponse({**response, "usage": client_usage}, provider_header)
         return ChatResponse(response, provider_header)
 
     except asyncio.CancelledError:

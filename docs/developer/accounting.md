@@ -41,6 +41,33 @@ Every request is charged at one billing point, in the ledger currency, through o
 
 Projects, multiple API keys and per-key budgets are described in the design record {download}`2026-11-01-projects-and-api-keys-design.md <../agents/specs/2026-11-01-projects-and-api-keys-design.md>`. [User tags](user-tags.md) can lower an account's quotas further.
 
+## Cost and quota in each response
+
+A response from `/v1/chat/completions`, `/v1/responses` or `/v1/embeddings` states in its `usage` what the request was charged and how much the caller may still spend, so a client does not need to poll a balance endpoint after each call. A chat stream states them in its usage chunk, and a Responses stream in its `response.completed` event.
+
+```json
+"usage": {
+  "prompt_tokens": 1000,
+  "completion_tokens": 500,
+  "total_tokens": 1500,
+  "cost_usd": 0.002,
+  "quota": {
+    "scope": "account",
+    "window": "day",
+    "quota_usd": 10.0,
+    "spent_usd": 2.502,
+    "remaining_usd": 7.498,
+    "reset_at": "2026-12-01T00:00:00+00:00"
+  }
+}
+```
+
+- `cost_usd` is what the request was charged, the same amount its request log shows, including any structured-output retry the gateway made for it. A free model's is `0`. A request whose price is unknown has no `cost_usd`.
+- `quota` is the caller's tightest limit after this charge: of the key's, the project's and the account's daily and monthly limits, the one with the least left, with the fields of the 429 for that limit. Its spend is counted as admission counts it, without the estimates of requests still running, so it errs towards counting a cost twice rather than missing it: when requests follow each other closely, a cost written to the counters while this request was admitted can be counted twice. In shared mode it is the counters as read. An organization's limit is never reported. Without user authentication there is no `quota`.
+- On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds `quota`, `spent`, `remaining` and `currency`, as exact native amounts.
+
+Cost fields that an upstream put in its own `usage`, such as OpenRouter's `cost` or another gateway's `cost_usd` and `quota`, are removed. Anthropic `/v1/messages` responses do not carry these fields.
+
 ## Shared accounting
 
 In shared mode, reservations and reconciliations are kept in `spend_reservations.amount` and `spend_reconciliations.amount`, in the ledger currency, with USD equivalents. A settlement's digest includes the currency and the rate, and a crash reconciliation refuses log rows charged in another currency (`metadata.spend_currency`).

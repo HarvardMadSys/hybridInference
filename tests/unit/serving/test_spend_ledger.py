@@ -709,3 +709,53 @@ async def test_a_handoff_sees_a_refused_cost_as_unconfirmed(alerts):
     report = ledger.handoff_report()
     assert (report["finished"], report["confirmed"]) == (True, False)
     assert (report["refused_requests"], report["unconfirmed_usd"]) == (1, 0.25)
+
+
+# -- what a report of the spend counts (serving.servers.usage_billing) -------------
+
+
+async def test_recorded_costs_are_the_costs_the_counters_may_not_show_yet():
+    from serving.utils import context as req_ctx
+
+    store = _AtomicStore()
+    store.gate = asyncio.Event()
+    ledger = SpendLedger(store)
+    req_ctx.update({req_ctx.PROJECT_ID: "proj_a"})
+    ledger.record("u1", 0.5, api_key_id=7)
+    req_ctx.reset_request_scope()
+    ledger.record("u1", 0.25)
+    ledger.record("someone-else", 9.0)
+    await asyncio.sleep(0)  # the write is in flight, blocked
+
+    check = _check(ledger, key_id=7, project_id="proj_a")
+
+    # The account's day and month, the key's, the project's.
+    assert ledger.recorded_costs(check) == (0.75, 0.75, 0.5, 0.5, 0.5, 0.5)
+    store.gate.set()
+    assert await ledger.flush()
+
+
+async def test_recorded_costs_leave_out_what_requests_in_flight_reserve():
+    ledger = SpendLedger(object())
+    reservation, refusal = _check(ledger, key_id=7, account_quota_usd=100.0).admit(2.0)
+    assert reservation is not None and refusal is None
+
+    assert ledger.recorded_costs(_check(ledger, key_id=7)) == (0.0,) * 6
+    # The gate counts the estimate; a report of the spend does not.
+    assert _check(ledger, account_quota_usd=2.005, key_id=7).refusal() is not None
+    reservation.release()
+
+
+async def test_recorded_costs_count_a_write_confirmed_after_the_read(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    read_before = _check(ledger, read_at=clock.now)
+
+    clock.now += 1
+    ledger.record("u1", 0.5)
+    assert await ledger.flush()
+
+    assert ledger.recorded_costs(read_before)[:2] == (0.5, 0.5)
+    clock.now += 1
+    # A read taken after the write landed has the cost in the counters already.
+    assert ledger.recorded_costs(_check(ledger, read_at=clock.now)) == (0.0,) * 6

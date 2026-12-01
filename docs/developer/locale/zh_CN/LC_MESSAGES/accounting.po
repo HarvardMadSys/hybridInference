@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:30+0000\n"
+"POT-Creation-Date: 2026-12-01 00:06+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -17,7 +17,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/accounting.md:1
 msgid "Accounting Currency"
@@ -279,10 +279,66 @@ msgstr ""
 "design.md>`。[用户标签](user-tags.md)可以进一步降低账户的额度。"
 
 #: ../developer/accounting.md:44
+msgid "Cost and quota in each response"
+msgstr "每个响应中的费用与额度"
+
+#: ../developer/accounting.md:46
+msgid ""
+"A response from `/v1/chat/completions`, `/v1/responses` or "
+"`/v1/embeddings` states in its `usage` what the request was charged and "
+"how much the caller may still spend, so a client does not need to poll a "
+"balance endpoint after each call. A chat stream states them in its usage "
+"chunk, and a Responses stream in its `response.completed` event."
+msgstr ""
+"`/v1/chat/completions`、`/v1/responses` 和 `/v1/embeddings` 的响应会在其 `usage` "
+"中说明该请求被计了多少费用、调用方还能花多少，因此客户端无需在每次调用后轮询余额端点。聊天流式响应在携带 usage "
+"的数据块中给出这些信息，Responses 流式响应则在其 `response.completed` 事件中给出。"
+
+#: ../developer/accounting.md:65
+msgid ""
+"`cost_usd` is what the request was charged, the same amount its request "
+"log shows, including any structured-output retry the gateway made for it."
+" A free model's is `0`. A request whose price is unknown has no "
+"`cost_usd`."
+msgstr ""
+"`cost_usd` 是该请求被计的费用，与其请求日志显示的金额相同，包括网关为它进行的结构化输出重试。免费模型的为 `0`。价格未知的请求没有 "
+"`cost_usd`。"
+
+#: ../developer/accounting.md:66
+msgid ""
+"`quota` is the caller's tightest limit after this charge: of the key's, "
+"the project's and the account's daily and monthly limits, the one with "
+"the least left, with the fields of the 429 for that limit. Its spend is "
+"counted as admission counts it, without the estimates of requests still "
+"running, so it errs towards counting a cost twice rather than missing it:"
+" when requests follow each other closely, a cost written to the counters "
+"while this request was admitted can be counted twice. In shared mode it "
+"is the counters as read. An organization's limit is never reported. "
+"Without user authentication there is no `quota`."
+msgstr "`quota` 是计入本次费用后调用方最紧的限额：在密钥、项目和账户的每日与每月限额中剩余最少的那一个，字段与该限额的 429 响应相同。其中的已用金额按准入的方式计算，但不计仍在进行的请求的预估费用，因此宁可把一笔费用计两次也不会漏计：请求紧接着发出时，在本请求准入期间写入计数器的费用可能被计两次。在共享模式下，它就是读取到的计数器。组织的限额从不报告。未启用用户认证时没有 `quota`。"
+
+#: ../developer/accounting.md:67
+msgid ""
+"On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds "
+"`quota`, `spent`, `remaining` and `currency`, as exact native amounts."
+msgstr ""
+"在 CNY 账本上，`usage` 增加 `cost` 和 `currency`，`quota` 增加 "
+"`quota`、`spent`、`remaining` 和 `currency`，均为精确的原生金额。"
+
+#: ../developer/accounting.md:69
+msgid ""
+"Cost fields that an upstream put in its own `usage`, such as OpenRouter's"
+" `cost` or another gateway's `cost_usd` and `quota`, are removed. "
+"Anthropic `/v1/messages` responses do not carry these fields."
+msgstr ""
+"上游在其自身 `usage` 中放入的费用字段，例如 OpenRouter 的 `cost` 或另一个网关的 `cost_usd` 和 "
+"`quota`，会被移除。Anthropic `/v1/messages` 的响应不携带这些字段。"
+
+#: ../developer/accounting.md:71
 msgid "Shared accounting"
 msgstr "共享记账"
 
-#: ../developer/accounting.md:46
+#: ../developer/accounting.md:73
 msgid ""
 "In shared mode, reservations and reconciliations are kept in "
 "`spend_reservations.amount` and `spend_reconciliations.amount`, in the "
@@ -294,7 +350,7 @@ msgstr ""
 "`spend_reconciliations.amount` 中，使用账本币种，并附有 USD "
 "等值。结算摘要包含币种和汇率；崩溃后的对账会拒绝以其他币种计费的日志行（`metadata.spend_currency`）。"
 
-#: ../developer/accounting.md:48
+#: ../developer/accounting.md:75
 msgid ""
 "Each process reports protocol `2`, its mode, currency and rate in its "
 "`config_instances` capabilities. `python -m serving.shared_spend status` "
@@ -307,11 +363,11 @@ msgstr ""
 "serving.shared_spend status` 会把协议较旧、或币种或汇率不同的进程列为 `unsupported`（同时列在 "
 "`other_policy` 下）；这样的进程不得加入该账本。仍持有一笔未确认已写入的费用的进程，不能为交接而封存。"
 
-#: ../developer/accounting.md:50
+#: ../developer/accounting.md:77
 msgid "Migrating to CNY"
 msgstr "迁移到 CNY"
 
-#: ../developer/accounting.md:52
+#: ../developer/accounting.md:79
 msgid ""
 "`python -m migrations upgrade` applies `0022_ledger_currency`. It adds "
 "the native columns, their triggers, the dashboard rollup's native sum and"
@@ -323,7 +379,7 @@ msgstr ""
 "`0022_ledger_currency`。它添加原生金额列及其触发器、仪表盘汇总的原生金额合计和审计表，不做任何换算。上一个版本可以继续在它上面运行，数据库仍是"
 " USD 账本。新的 CNY 部署要在承接流量之前完成以下步骤。"
 
-#: ../developer/accounting.md:54
+#: ../developer/accounting.md:81
 msgid ""
 "`ops/accounting_currency.py` converts the ledger. It issues no DDL, and "
 "it refuses `--apply` unless the schema is at this release's head, no "
@@ -337,14 +393,14 @@ msgstr ""
 "模式且没有共享预留、结算或对账记录。它需要正数的 `--usd-to-currency-rate`、ISO 格式的 `--rate-date` "
 "和非空的 `--rate-source`；它不会自行获取汇率。"
 
-#: ../developer/accounting.md:56
+#: ../developer/accounting.md:83
 msgid ""
 "Before the maintenance window, choose and record the rate, take a "
 "database backup and test the restore, and keep the previous "
 "configuration."
 msgstr "在维护窗口之前：选定并记录汇率，备份数据库并测试恢复，保留之前的配置。"
 
-#: ../developer/accounting.md:57
+#: ../developer/accounting.md:84
 msgid ""
 "Stop incoming traffic and drain in-flight requests. Stop every gateway "
 "worker, rollup, scheduled job, maintenance process, database console and "
@@ -354,11 +410,11 @@ msgstr ""
 "停止接入流量并排空进行中的请求。停止所有网关 "
 "worker、汇总任务、定时任务、维护进程、数据库控制台和备份连接，并关闭自动重启。该命令不会终止任何连接，也无法阻止调度器之后打开新连接。"
 
-#: ../developer/accounting.md:58
+#: ../developer/accounting.md:85
 msgid "Preview, from the repository root:"
 msgstr "在仓库根目录预览："
 
-#: ../developer/accounting.md:68
+#: ../developer/accounting.md:95
 msgid ""
 "The preview is read-only. It shows both policies and, per monetary "
 "column, the row counts, the USD total and the proposed native total. Logs"
@@ -366,7 +422,7 @@ msgid ""
 " its own."
 msgstr "预览是只读的。它显示新旧两个策略，并针对每个金额列显示行数、USD 合计和拟转换的原生合计。日志与其汇总表描述的用量相互重叠，因此要逐表核对。"
 
-#: ../developer/accounting.md:69
+#: ../developer/accounting.md:96
 msgid ""
 "Run the same command with `--apply`. In one serializable transaction it "
 "fills every native amount at the rate, records `accounting:policy` and "
@@ -384,7 +440,7 @@ msgstr ""
 "true。`*_usd` 值不会被修改。以同一策略再次运行会返回 `already_applied` "
 "且不做任何改动；任何其他策略（包括不同的汇率）都会被拒绝。"
 
-#: ../developer/accounting.md:70
+#: ../developer/accounting.md:97
 msgid ""
 "Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, "
 "for example with `python -m serving.config.manage set SITE_CONFIGURATION "
@@ -393,7 +449,7 @@ msgstr ""
 "在网关启动之前，在 `SITE_CONFIGURATION` 中声明币种，例如在后端镜像中运行 `python -m "
 "serving.config.manage set SITE_CONFIGURATION '<json>'`："
 
-#: ../developer/accounting.md:76
+#: ../developer/accounting.md:103
 msgid ""
 "Startup refuses a declaration that differs from the ledger (an absent one"
 " means USD), an invalid policy, a CNY policy without its completion "
@@ -404,7 +460,7 @@ msgstr ""
 "以下情况启动会被拒绝：声明与账本不一致（未声明即视为 USD）、策略无效、CNY "
 "策略缺少对应的完成标记，以及数据库缺少原生金额列、触发器或审计表。网关运行后，Admin 会拒绝更改币种。仅修改声明从不会迁移数据库。"
 
-#: ../developer/accounting.md:77
+#: ../developer/accounting.md:104
 msgid ""
 "Before reopening traffic, check that `/site-config`, the catalog `prices`"
 " and the usage and quota fields carry CNY, and check one controlled "
@@ -413,7 +469,7 @@ msgstr ""
 "重新开放流量之前，确认 `/site-config`、目录中的 `prices` 以及用量和额度字段都是 "
 "CNY，并用一个受控请求和一次额度修改对照账本核对。"
 
-#: ../developer/accounting.md:79
+#: ../developer/accounting.md:106
 msgid "Compatibility and rollback"
 msgstr "兼容性与回滚"
 
@@ -443,7 +499,7 @@ msgid ""
 "compatibility floor is `0022_ledger_currency`"
 msgstr "本版本及之后的版本；更早的镜像会拒绝启动，因为兼容下限为 `0022_ledger_currency`"
 
-#: ../developer/accounting.md:86
+#: ../developer/accounting.md:113
 msgid ""
 "Older images know only USD and would charge a CNY tariff as dollars, "
 "which the floor prevents. A failed `--apply` rolls back its transaction: "
@@ -453,7 +509,7 @@ msgstr ""
 "旧镜像只认识 USD，会把 CNY 价格当作美元计费，兼容下限阻止了这种情况。失败的 `--apply` "
 "会回滚其事务：保持服务停止，修正原因后用相同的输入再次运行。"
 
-#: ../developer/accounting.md:88
+#: ../developer/accounting.md:115
 msgid ""
 "An applied CNY policy cannot be reversed or given another rate in place. "
 "To go back, stop every client, restore the pre-migration backup and the "
@@ -466,23 +522,23 @@ msgstr ""
 "策略不能原地撤销，也不能改用其他汇率。要退回，需停止所有客户端，恢复迁移前的备份和之前的配置，并处理备份之后接受的写入。切勿通过编辑声明或策略行、或应用反向汇率来模拟回滚。回滚不涉及"
 " schema 降级：`0022_ledger_currency` 的降级会保留所有列。"
 
-#: ../developer/accounting.md:90
+#: ../developer/accounting.md:117
 msgid "Databases built by a distribution"
 msgstr "由发行版构建的数据库"
 
-#: ../developer/accounting.md:92
+#: ../developer/accounting.md:119
 msgid ""
 "If a distribution's own revisions already created these objects, with the"
 " same `accounting_sync_amounts` function, columns and triggers:"
 msgstr "如果某个发行版自己的修订已经创建了这些对象，且 `accounting_sync_amounts` 函数、列和触发器都相同："
 
-#: ../developer/accounting.md:94
+#: ../developer/accounting.md:121
 msgid ""
 "Keep its released revisions (files, ids and parents), so a database that "
 "ran them never runs them again."
 msgstr "保留它已发布的修订（文件、id 和父修订），使运行过它们的数据库不会再次运行。"
 
-#: ../developer/accounting.md:95
+#: ../developer/accounting.md:122
 msgid ""
 "Add one empty merge revision: `down_revision = (\"<distribution head>\", "
 "\"0022_ledger_currency\")`."
@@ -490,21 +546,21 @@ msgstr ""
 "添加一个空的合并修订：`down_revision = (\"<distribution head>\", "
 "\"0022_ledger_currency\")`。"
 
-#: ../developer/accounting.md:96
+#: ../developer/accounting.md:123
 msgid ""
 "Upgrade. `0022_ledger_currency` checks the function digest "
 "(`SYNC_FUNCTION_SHA256`), adds only what is missing, converts no amount, "
 "and replaces only the `account_quotas` and `organizations` bridge "
 "functions, which `0030_legacy_orgs_unused` drops later. It refuses a CNY "
 "database whose shared reservations or reconciliations lack native "
-"amounts. It does not raise the compatibility floor, so the distribution's "
-"previous image keeps starting."
+"amounts. It does not raise the compatibility floor, so the distribution's"
+" previous image keeps starting."
 msgstr ""
 "升级。`0022_ledger_currency` "
 "会校验函数摘要（`SYNC_FUNCTION_SHA256`），只添加缺失的部分，不换算任何金额，并且只替换 `account_quotas` 和"
 " `organizations` 两个桥接函数，这两个函数之后由 `0030_legacy_orgs_unused` 删除。如果 CNY "
 "数据库的共享预留或对账记录缺少原生金额，它会拒绝运行。它不会提升兼容下限，因此该发行版的上一个镜像仍可启动。"
 
-#: ../developer/accounting.md:97
+#: ../developer/accounting.md:124
 msgid "Keep `accounting.currency` declared in `SITE_CONFIGURATION`."
 msgstr "在 `SITE_CONFIGURATION` 中保留 `accounting.currency` 声明。"
