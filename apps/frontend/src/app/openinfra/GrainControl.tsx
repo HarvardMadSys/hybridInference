@@ -42,17 +42,21 @@ export function grainLabel(seconds: number, f: InfraFormat): string {
 
 /**
  * The spacing of the charts' points over the last `hours`: the range's own
- * (Auto) or one the reader picks, down to a second. A spacing that needs the
- * password says so, and one too fine for the range to be served is disabled.
+ * (Auto) or one the reader picks, down to five seconds, or to a second for an
+ * administrator (`admin`). A spacing that needs the password says so, one too
+ * fine for the range to be served is disabled, and one only an administrator
+ * may read is not offered to anyone else.
  */
 export function GrainControl({
   hours,
   grain,
+  admin,
   f,
   onChoose,
 }: {
   hours: number;
   grain: number | null;
+  admin: boolean;
   f: InfraFormat;
   onChoose: (grain: number | null) => void;
 }) {
@@ -73,7 +77,8 @@ export function GrainControl({
       >
         <option value="auto">{t('openinfra.grain.auto', 'Auto')}</option>
         {GRAINS.map((seconds) => {
-          const access = grainAccess(hours, seconds);
+          const access = grainAccess(hours, seconds, admin);
+          if (access === 'admin') return null;
           const label = grainLabel(seconds, f);
           return (
             <option key={seconds} value={seconds} disabled={access === 'refused'}>
@@ -116,7 +121,7 @@ export function GrainPasswordDialog({
         <p>
           {t(
             'openinfra.grain.password_desc',
-            'This much detail, more than 7,200 points a line (one-second points over more than 2 hours, for example), needs the password.',
+            'This much detail, more than 7,200 points a line (five-second points over more than 10 hours, for example), needs the password.',
           )}
         </p>
       }

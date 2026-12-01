@@ -55,7 +55,7 @@ within seconds:
 | `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
-| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as one-second points over more than 2 hours. See [What the page reads](#what-the-page-reads) |
+| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours. See [What the page reads](#what-the-page-reads) |
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
@@ -256,10 +256,13 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   `grain` chooses the spacing instead, in seconds: 1, 5, 10, 20, 60, 300, 1200
   or 3600 (`auto` or nothing keeps the window's own; anything else answers
   `400`). The page offers it as **Granularity** and records it as `?grain=`.
-  A window and spacing of up to 7,200 points a series is anyone's to read:
-  one-second points over 2 hours, five-second ones over 6. More than that is a
-  fine history, served only with the password below, and more than 86,400
-  points a series (one-second points over a day) is never served (`400`).
+  One-second points are for administrators only: this read answers `403` for
+  them over any window, password or not, and the page offers them only to an
+  administrator, who reads them through the admin API below. Otherwise a window
+  and spacing of up to 7,200 points a series is anyone's to read: five-second
+  points over 6 hours, one-minute ones over 3 days. More than that is a fine
+  history, served only with the password below, and more than 86,400 points a
+  series (one-second points over a day) is never served (`400`).
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
   `X-OpenInfra-Password` header: `401` without it or with another, `403`
@@ -278,6 +281,13 @@ An export has at most 86,400 points a series (400 past that) and needs no
 password. Points finer than 20 minutes come from the per-second samples, so
 they reach back only `OPENINFRA_RETENTION_DAYS`. The API answers whether or not
 the page is published.
+
+Administrators read the history at any of those spacings, one-second points
+included, with `GET /admin/openinfra/history?hours=24&grain=1&node=` as their
+session and without the password. The windows, `node` and the limit of 86,400
+points a series are the public read's. The page reads every granularity an
+administrator chooses there, and the API too answers whether or not the page is
+published.
 
 ## Storage
 

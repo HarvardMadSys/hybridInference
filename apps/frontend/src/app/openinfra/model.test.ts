@@ -30,10 +30,15 @@ describe('the address', () => {
       expect(grainFromSearch(bad), bad).toBeNull();
     }
     // More than 7,200 points a line need the password; more than 86,400 are refused.
-    expect(grainAccess(2, 1)).toBe('open');
-    expect(grainAccess(2.5, 1)).toBe('password');
-    expect(grainAccess(24, 1)).toBe('password');
+    // One-second points are an administrator's, who needs no password.
+    expect(grainAccess(2, 1)).toBe('admin');
+    expect(grainAccess(24, 1)).toBe('admin');
     expect(grainAccess(168, 1)).toBe('refused');
+    expect(grainAccess(2, 1, true)).toBe('open');
+    expect(grainAccess(24, 1, true)).toBe('open');
+    expect(grainAccess(168, 1, true)).toBe('refused');
+    expect(grainAccess(24, 5, true)).toBe('open');
+    expect(grainAccess(168, 5, true)).toBe('refused');
     expect(grainAccess(6, 5)).toBe('open');
     expect(grainAccess(24, 5)).toBe('password');
     expect(grainAccess(168, 5)).toBe('refused');

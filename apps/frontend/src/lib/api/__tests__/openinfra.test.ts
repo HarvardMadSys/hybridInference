@@ -97,8 +97,28 @@ describe('getOpenInfraHistory', () => {
     expect(init.headers['X-OpenInfra-Password']).toBeUndefined();
 
     fetchMock.mockResolvedValueOnce(json(HISTORY));
-    await getOpenInfraHistory(24, { grain: 1, password: 'secret' });
+    await getOpenInfraHistory(24, { grain: 5, password: 'secret' });
     expect(fetchMock.mock.calls[1][1].headers['X-OpenInfra-Password']).toBe('secret');
+  });
+
+  it('reads an administrator’s granularity through the admin API, as the session', async () => {
+    setAccessToken(makeFakeToken());
+    fetchMock.mockResolvedValueOnce(json(HISTORY));
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({
+      status: 'ok',
+      data: HISTORY,
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    const requested = new URL(String(url), 'http://console.test');
+    expect(requested.pathname).toBe('/admin/openinfra/history');
+    expect(requested.searchParams.get('hours')).toBe('24');
+    expect(requested.searchParams.get('grain')).toBe('1');
+    const headers = new Headers(init.headers);
+    expect(headers.get('Authorization')).toMatch(/^Bearer /);
+    expect(headers.get('X-OpenInfra-Password')).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(json({ detail: 'Admin access required.' }, 403));
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({ status: 'error' });
   });
 
   it('tells a missing or wrong password from a deployment that has set none', async () => {

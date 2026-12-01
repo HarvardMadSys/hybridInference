@@ -1735,7 +1735,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "OPENINFRA_HISTORY_PASSWORD",
         "integrations",
         "Password a reader of the /openinfra page gives to draw more than 7,200 points a "
-        "line, such as one-second points over more than two hours. Empty, the page serves "
+        "line, such as five-second points over more than ten hours. Empty, the page serves "
         "no history that fine.",
         secret=True,
     ),

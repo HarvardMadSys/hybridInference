@@ -12,8 +12,8 @@
   the same localhost endpoint repeats across hosts.
 - ``OPENINFRA_HISTORY_PASSWORD``: the password a reader gives for a history
   finer than the public read serves freely (more than 7,200 points a series,
-  such as one-second points over more than two hours). Empty, no such history
-  is served.
+  such as five-second points over more than ten hours). Empty, no such history
+  is served. One-second points are an administrator's only, password or not.
 - ``OPENINFRA_RETENTION_DAYS``: how many days samples and request events stay
   in the database once their week is archived (7 by default; 0 keeps them
   all).

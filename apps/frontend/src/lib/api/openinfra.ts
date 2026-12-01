@@ -351,6 +351,11 @@ export interface HistoryGrain {
   grain: number;
   /** The password for a fine history, when the reader gave one. */
   password?: string;
+  /**
+   * Read as this tab's administrator session, through the admin API: every
+   * spacing, one-second points included, without the password.
+   */
+  admin?: boolean;
 }
 
 /**
@@ -364,6 +369,18 @@ export async function getOpenInfraHistory(
   const query = new URLSearchParams({ hours: String(hours) });
   if (!chosen) return getDocument(`/public-openinfra/history?${query.toString()}`, isHistory);
   query.set('grain', String(chosen.grain));
+  if (chosen.admin) {
+    try {
+      const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/history?${query.toString()}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!resp.ok) return { status: 'error' };
+      const body: unknown = await resp.json();
+      return isHistory(body) ? { status: 'ok', data: body } : { status: 'error' };
+    } catch {
+      return { status: 'error' };
+    }
+  }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (chosen.password) headers['X-OpenInfra-Password'] = chosen.password;
   try {

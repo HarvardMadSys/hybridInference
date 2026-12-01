@@ -23,7 +23,11 @@ vi.mock('@/lib/api/openinfra', async (importOriginal) => ({
 }));
 
 const auth = vi.hoisted(() => ({
-  state: { isAuthenticated: false, user: null as null | { is_admin: boolean } },
+  state: { isAuthenticated: false, user: null, loading: false } as {
+    isAuthenticated: boolean;
+    user: null | { is_admin: boolean };
+    loading?: boolean;
+  },
 }));
 vi.mock('@/components/providers', () => ({ useAuth: () => ({ state: auth.state }) }));
 
@@ -67,7 +71,7 @@ beforeEach(() => {
   api.getOpenInfraHistory.mockReset().mockResolvedValue(ok(history()));
   api.getOpenInfraRequests.mockReset();
   api.exportOpenInfra.mockReset();
-  auth.state = { isAuthenticated: false, user: null };
+  auth.state = { isAuthenticated: false, user: null, loading: false };
   saved.length = 0;
   // jsdom has no canvas; the charts draw nothing and keep their labels.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
@@ -370,12 +374,12 @@ describe('OpenInfraPage', () => {
     await loaded();
     const picker = screen.getByLabelText('Granularity');
     expect(picker).toHaveValue('auto');
-    // Over 2 hours every spacing is anyone's, down to a second.
-    expect(within(picker).getByRole('option', { name: '1s' })).toBeEnabled();
+    // Over 2 hours every spacing offered is anyone's, down to five seconds.
+    expect(within(picker).getByRole('option', { name: '5s' })).toBeEnabled();
 
-    fireEvent.change(picker, { target: { value: '1' } });
-    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 1 }));
-    expect(window.location.search).toBe('?grain=1');
+    fireEvent.change(picker, { target: { value: '5' } });
+    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 5 }));
+    expect(window.location.search).toBe('?grain=5');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     fireEvent.change(picker, { target: { value: 'auto' } });
@@ -383,15 +387,15 @@ describe('OpenInfraPage', () => {
     expect(window.location.search).toBe('');
   });
 
-  it('asks for the password before one-second points over more than 2 hours', async () => {
+  it('asks for the password before five-second points over more than 10 hours', async () => {
     window.history.replaceState(null, '', '/openinfra?hours=24');
     render(<OpenInfraContent />);
     await loaded();
     const picker = screen.getByLabelText('Granularity');
-    expect(within(picker).getByRole('option', { name: '1s · password' })).toBeEnabled();
+    expect(within(picker).getByRole('option', { name: '5s · password' })).toBeEnabled();
     expect(within(picker).getByRole('option', { name: '5m' })).toBeEnabled();
 
-    fireEvent.change(picker, { target: { value: '1' } });
+    fireEvent.change(picker, { target: { value: '5' } });
     const dialog = await screen.findByRole('dialog', { name: 'Password needed' });
     // Nothing is asked of the gateway until a password is given.
     expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24);
@@ -403,34 +407,81 @@ describe('OpenInfraPage', () => {
     fireEvent.change(within(dialog).getByLabelText('Password'), { target: { value: 'wrong' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Show' }));
     expect(await screen.findByText('That password is not right.')).toBeInTheDocument();
-    expect(api.getOpenInfraHistory).toHaveBeenCalledWith(24, { grain: 1, password: 'wrong' });
+    expect(api.getOpenInfraHistory).toHaveBeenCalledWith(24, { grain: 5, password: 'wrong' });
     expect(window.location.search).toBe('?hours=24');
 
     const again = screen.getByRole('dialog', { name: 'Password needed' });
     fireEvent.change(within(again).getByLabelText('Password'), { target: { value: 'right' } });
     fireEvent.click(within(again).getByRole('button', { name: 'Show' }));
     await waitFor(() =>
-      expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24, { grain: 1, password: 'right' }),
+      expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24, { grain: 5, password: 'right' }),
     );
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(window.location.search).toBe('?hours=24&grain=1');
-    expect(picker).toHaveValue('1');
+    expect(window.location.search).toBe('?hours=24&grain=5');
+    expect(picker).toHaveValue('5');
     // A history that large is refreshed every five minutes.
     expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
   });
 
   it('drops a granularity too fine for the range picked', async () => {
-    window.history.replaceState(null, '', '/openinfra?grain=1');
+    window.history.replaceState(null, '', '/openinfra?grain=5');
     render(<OpenInfraContent />);
     await loaded();
-    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 1 });
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 5 });
 
     fireEvent.click(screen.getByRole('button', { name: '7d' }));
     await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(168));
     expect(window.location.search).toBe('?hours=168');
     const picker = screen.getByLabelText('Granularity');
     expect(picker).toHaveValue('auto');
-    expect(within(picker).getByRole('option', { name: '1s' })).toBeDisabled();
+    expect(within(picker).getByRole('option', { name: '5s' })).toBeDisabled();
+  });
+
+  it('offers one-second points to administrators only', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=1');
+    render(<OpenInfraContent />);
+    await loaded();
+    // Anyone else is not offered them, and an address asking for them draws the range's own.
+    expect(within(screen.getByLabelText('Granularity')).queryByRole('option', { name: '1s' })).toBe(
+      null,
+    );
+    await waitFor(() => expect(window.location.search).toBe(''));
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2);
+    expect(api.getOpenInfraHistory).not.toHaveBeenCalledWith(2, expect.anything());
+    cleanup();
+
+    window.history.replaceState(null, '', '/openinfra?hours=24');
+    auth.state = { isAuthenticated: true, user: { is_admin: true }, loading: false };
+    render(<OpenInfraContent />);
+    await loaded();
+    const picker = screen.getByLabelText('Granularity');
+    // An administrator reads every spacing served, without the password.
+    expect(within(picker).getByRole('option', { name: '1s' })).toBeEnabled();
+    expect(within(picker).getByRole('option', { name: '5s' })).toBeEnabled();
+
+    fireEvent.change(picker, { target: { value: '1' } });
+    await waitFor(() =>
+      expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24, { grain: 1, admin: true }),
+    );
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(window.location.search).toBe('?hours=24&grain=1');
+    expect(picker).toHaveValue('1');
+    expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
+  });
+
+  it('reads a chosen granularity once it knows whether the reader is an administrator', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=1');
+    auth.state = { isAuthenticated: false, user: null, loading: true };
+    const { rerender } = render(<OpenInfraContent />);
+    await act(async () => {});
+    expect(api.getOpenInfraHistory).not.toHaveBeenCalled();
+
+    auth.state = { isAuthenticated: true, user: { is_admin: true }, loading: false };
+    rerender(<OpenInfraContent />);
+    await loaded();
+    expect(api.getOpenInfraHistory).toHaveBeenCalledTimes(1);
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 1, admin: true });
+    expect(window.location.search).toBe('?grain=1');
   });
 
   it('says so when the deployment serves no history that fine', async () => {

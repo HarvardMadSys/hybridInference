@@ -28,6 +28,7 @@ import {
   findDeploy,
   grainAccess,
   grainFromSearch,
+  isFine,
   historyRows,
   hoursFromSearch,
   kpisFromHist,
@@ -76,12 +77,12 @@ export const REFRESH_MS = 30_000;
 /** How often over the last 15 minutes, whose points are 5 seconds apart. */
 export const FAST_REFRESH_MS = 5_000;
 
-/** How often while it draws a fine history, the one that needs the password: it is large. */
+/** How often while it draws a fine history, more than 7,200 points a line: it is large. */
 export const FINE_REFRESH_MS = 300_000;
 
 /** How often the page refreshes while it shows the last `hours`, a point per `grain` seconds. */
 export function refreshMs(hours: number, grain: number | null = null): number {
-  if (grain !== null && grainAccess(hours, grain) === 'password') return FINE_REFRESH_MS;
+  if (grain !== null && isFine(hours, grain)) return FINE_REFRESH_MS;
   return hours <= 0.25 ? FAST_REFRESH_MS : REFRESH_MS;
 }
 
@@ -293,13 +294,17 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
  * `?hours=`, refreshed while the page is visible: every 5 seconds over the last
  * 15 minutes, every 30 seconds otherwise. The charts' points are spaced as the
  * range has them, or as the reader chooses (`?grain=`, in seconds); a spacing
- * too fine for anyone to read asks for the password first.
+ * too fine for anyone to read asks for the password first. One-second points
+ * are an administrator's: read through the admin API, as are every spacing an
+ * administrator chooses, without the password; anyone else is not offered them.
  */
 export function OpenInfraContent(): JSX.Element {
   const f = useInfraFormat();
   const { t } = f;
   const { state } = useAuth();
   const isAdmin = Boolean(state.user?.is_admin);
+  // Who reads is not known until the session is: until then a chosen spacing waits.
+  const authLoading = state.loading;
 
   // Read from the address once mounted, so the server and the first client
   // render agree.
@@ -341,14 +346,16 @@ export function OpenInfraContent(): JSX.Element {
 
   // Only the newest load's answer is used: a range picked meanwhile, or the
   // page closing, makes an older one moot.
-  const load = useCallback(async (h: number, g: number | null, pw: string) => {
+  const load = useCallback(async (h: number, g: number | null, pw: string, admin: boolean) => {
     const id = ++loadSeq.current;
     setLoading(true);
     const [dashboard, history] = await Promise.all([
       getOpenInfraDashboard(),
       g === null
         ? getOpenInfraHistory(h)
-        : getOpenInfraHistory(h, pw ? { grain: g, password: pw } : { grain: g }),
+        : admin
+          ? getOpenInfraHistory(h, { grain: g, admin: true })
+          : getOpenInfraHistory(h, pw ? { grain: g, password: pw } : { grain: g }),
     ]);
     if (id !== loadSeq.current) return;
     setLoading(false);
@@ -393,16 +400,25 @@ export function OpenInfraContent(): JSX.Element {
     [],
   );
 
+  // A chosen spacing waits for the session, so an administrator's is read as theirs.
+  const waitForAuth = grain !== null && authLoading;
+  const adminRead = grain !== null && isAdmin;
   useEffect(() => {
-    if (hours === null) return;
-    void load(hours, grain, password);
+    if (hours === null || waitForAuth) return;
+    if (grain !== null && grainAccess(hours, grain, adminRead) === 'admin') {
+      // An administrator's spacing in the address of someone else: the range's own.
+      setGrain(null);
+      writeAddress(hours, null, 'replace');
+      return;
+    }
+    void load(hours, grain, password, adminRead);
     const every = refreshMs(hours, grain);
     const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void load(hours, grain, password);
+      if (document.visibilityState !== 'hidden') void load(hours, grain, password, adminRead);
     }, every);
     const onVisible = () => {
       if (document.visibilityState === 'visible' && Date.now() - loadedAt.current >= every) {
-        void load(hours, grain, password);
+        void load(hours, grain, password, adminRead);
       }
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -410,7 +426,7 @@ export function OpenInfraContent(): JSX.Element {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [hours, grain, password, load]);
+  }, [hours, grain, password, adminRead, waitForAuth, load]);
 
   const deploy = dash ? resolveDeploy(dash, selected) : '';
 
@@ -440,7 +456,7 @@ export function OpenInfraContent(): JSX.Element {
   /** Show the last `h` hours a point per `g` seconds, with `pw` when it needs one. */
   const show = (h: number, g: number | null, pw: string) => {
     writeAddress(h, g, 'push');
-    if (h === hours && g === grain && pw === password) void load(h, g, pw);
+    if (h === hours && g === grain && pw === password) void load(h, g, pw, g !== null && isAdmin);
     setHours(h);
     setGrain(g);
     setPassword(pw);
@@ -450,7 +466,7 @@ export function OpenInfraContent(): JSX.Element {
     setLocked(false);
     // The spacing chosen is kept where the new range may have it: one too fine
     // for it is dropped, and one that now needs the password is asked for.
-    const access = grain === null ? 'open' : grainAccess(h, grain);
+    const access = grain === null ? 'open' : grainAccess(h, grain, isAdmin);
     if (grain !== null && access === 'password' && !password) {
       setAsk({ hours: h, grain, wrong: false });
     }
@@ -460,7 +476,7 @@ export function OpenInfraContent(): JSX.Element {
   const chooseGrain = (g: number | null) => {
     if (hours === null) return;
     setLocked(false);
-    if (g !== null && grainAccess(hours, g) === 'password' && !password) {
+    if (g !== null && grainAccess(hours, g, isAdmin) === 'password' && !password) {
       setAsk({ hours, grain: g, wrong: false });
       return;
     }
@@ -518,7 +534,7 @@ export function OpenInfraContent(): JSX.Element {
               className={smallButton}
               disabled={loading}
               onClick={() => {
-                if (hours !== null) void load(hours, grain, password);
+                if (hours !== null) void load(hours, grain, password, adminRead);
               }}
             >
               {loading
@@ -631,7 +647,13 @@ export function OpenInfraContent(): JSX.Element {
             </div>
             <div className="flex flex-wrap items-center gap-3">
               {hours !== null ? (
-                <GrainControl hours={hours} grain={grain} f={f} onChoose={chooseGrain} />
+                <GrainControl
+                  hours={hours}
+                  grain={grain}
+                  admin={isAdmin}
+                  f={f}
+                  onChoose={chooseGrain}
+                />
               ) : null}
               <div
                 role="group"

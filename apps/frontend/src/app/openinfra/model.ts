@@ -65,7 +65,10 @@ export function hoursFromSearch(search: string): number {
  */
 export const GRAINS = [1, 5, 10, 20, 60, 300, 1200, 3600] as const;
 
-/** The points a line may have without the password: one-second points over 2 hours. */
+/** The spacings only an administrator may choose, in seconds: the gateway serves them to no one else. */
+export const ADMIN_GRAINS: readonly number[] = [1];
+
+/** The points a line may have without the password: five-second points over 10 hours. */
 export const FREE_POINTS = 7200;
 /** The points a line may have at all: one-second points over a day. */
 export const MAX_POINTS = 86_400;
@@ -73,15 +76,33 @@ export const MAX_POINTS = 86_400;
 /** The windows the gateway serves, in hours; a range is rounded up to one. */
 const WINDOWS = [0.25, 0.5, 1, 2, 3, 6, 12, 24, 48, 72, 168];
 
-/**
- * Whether the last `hours` may be drawn a point per `grain` seconds: by
- * anyone (`open`), with the password (`password`), or not at all (`refused`).
- */
-export function grainAccess(hours: number, grain: number): 'open' | 'password' | 'refused' {
+/** The points a line has over the last `hours`, a point per `grain` seconds, as the gateway rounds the range. */
+function linePoints(hours: number, grain: number): number {
   const window = WINDOWS.find((w) => w >= hours) ?? 168;
-  const points = (window * 3600) / grain;
+  return (window * 3600) / grain;
+}
+
+/**
+ * Whether the last `hours` may be drawn a point per `grain` seconds by this
+ * reader: freely (`open`), with the password (`password`), by an
+ * administrator only (`admin`), or not at all (`refused`). An administrator
+ * (`admin`) reads every spacing served without the password.
+ */
+export function grainAccess(
+  hours: number,
+  grain: number,
+  admin = false,
+): 'open' | 'password' | 'admin' | 'refused' {
+  const points = linePoints(hours, grain);
   if (points > MAX_POINTS) return 'refused';
+  if (admin) return 'open';
+  if (ADMIN_GRAINS.includes(grain)) return 'admin';
   return points > FREE_POINTS ? 'password' : 'open';
+}
+
+/** Whether the last `hours` a point per `grain` seconds is a fine history: large, so costly. */
+export function isFine(hours: number, grain: number): boolean {
+  return linePoints(hours, grain) > FREE_POINTS;
 }
 
 /** Whether `days` of history may be exported a point per `grain` seconds (null: the window's own). */
