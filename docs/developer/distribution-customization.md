@@ -42,7 +42,9 @@ defaults.
 ### The distribution manifest
 
 The distribution manifest is the `SITE_CONFIGURATION` setting: a JSON document
-with the deployment's identity, public site and feature policy.
+with the deployment's identity, public site and feature policy. **Admin →
+Settings → General → Site & features** edits it as a form, with a switch for
+each feature below; its **JSON** view shows the whole document.
 
 ```json
 {
@@ -86,7 +88,7 @@ selection belongs to each model in the catalog.
 
 ### Activating a manifest
 
-Save the document in Admin Settings. It applies when backend settings refresh,
+Save the form or the document in Admin Settings. It applies when backend settings refresh,
 normally within ten seconds. An old YAML manifest is not imported: store its
 settings as this document, as
 [the upgrade notes](configuration.md#model-and-routing-documents-in-the-database)

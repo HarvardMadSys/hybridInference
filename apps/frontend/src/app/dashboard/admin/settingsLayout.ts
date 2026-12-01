@@ -18,7 +18,8 @@
  *                Logging & privacy    what is recorded about requests, and the
  *                                     gateway's own log
  *                Analytics            what Admin → Analytics shows, Usage Insights
- *   Deployment   General              the gateway's name, addresses and branding
+ *   Deployment   General              the features the deployment offers, the
+ *                                     gateway's name, addresses and branding
  *                Email                outgoing mail
  *                Network              browser origins and trusted proxies
  *                Integrations         the cloud agent, the documentation
@@ -347,8 +348,9 @@ export const TOPIC_SECTIONS: readonly TopicSection[] = [
     category: 'application',
     part: 'site-configuration',
     keys: ['SITE_CONFIGURATION'],
-    label: 'Site configuration',
-    description: 'The public site identity and feature policy, as a document.',
+    label: 'Site & features',
+    description:
+      'Which features the deployment offers, such as public sign-up and organizations, and its public identity.',
   },
   {
     category: 'application',
@@ -548,17 +550,16 @@ export const SETTINGS_TABS: readonly SettingsTabDefinition[] = [
     label: 'General',
     group: 'deployment',
     description:
-      'The gateway’s name, its public addresses and its support address: usually set once, when it is deployed.',
-    blocks: [config('general')],
+      'The features the deployment offers, the gateway’s name, its public addresses and its support address.',
+    blocks: [topicConfig('application', 'site-configuration'), config('general')],
     advanced: [
       advancedConfig('general'),
-      topicConfig('application', 'site-configuration'),
       topicConfig('application', 'branding'),
       // The documents this layout does not place: none, until a backend adds one.
       config('application'),
     ],
     advancedDescription:
-      'Overrides of the site addresses in backend-produced content, the site configuration and the branding.',
+      'Overrides of the site addresses in backend-produced content, and the branding.',
   },
   {
     key: 'email',
