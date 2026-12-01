@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pydantic import ValidationError
 
 _CATEGORIES: dict[str, tuple[str, ...]] = {
     "timeout": ("TimeoutError", "ReadTimeout", "WriteTimeout", "timed out"),
@@ -71,4 +75,23 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     return value
 
 
-__all__ = ["categorize_exception", "format_exception_for_db"]
+def summarize_validation_error(exc: ValidationError) -> str:
+    """Name a Pydantic error's first problem and where it is, never the input it rejected.
+
+    ``messages.0.role: Input should be 'system', 'developer', 'user', 'assistant'
+    or 'tool'``, with ``(and 2 more)`` when there are others: enough for a client
+    to find what to fix, and the wording batch items are refused with.
+    """
+    errors = exc.errors(include_url=False, include_input=False, include_context=False)
+    if not errors:
+        return "invalid value"
+    first = errors[0]
+    where = ".".join(str(part) for part in first.get("loc", ()))
+    message = str(first.get("msg") or "invalid value").removeprefix("Value error, ")
+    text = f"{where}: {message}" if where else message
+    if len(errors) > 1:
+        text += f" (and {len(errors) - 1} more)"
+    return text
+
+
+__all__ = ["categorize_exception", "format_exception_for_db", "summarize_validation_error"]

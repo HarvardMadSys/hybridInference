@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from serving.utils.errors import categorize_exception, format_exception_for_db
+from serving.utils.errors import (
+    categorize_exception,
+    format_exception_for_db,
+    summarize_validation_error,
+)
 
 
 @pytest.mark.unit
@@ -71,3 +76,44 @@ def test_categorization_reads_the_type_as_before():
     """categorize_exception already prefixed the type itself; unchanged here."""
     assert categorize_exception(TimeoutError("nope")) == "timeout"
     assert categorize_exception(IndexError("list index out of range")) == "unknown"
+
+
+class _Body(BaseModel):
+    name: str
+    size: int = Field(ge=1)
+    color: str = "red"
+
+    @field_validator("color")
+    @classmethod
+    def _known(cls, value: str) -> str:
+        if value not in {"red", "blue"}:
+            raise ValueError("must be red or blue")
+        return value
+
+
+def _error(data: object) -> ValidationError:
+    with pytest.raises(ValidationError) as caught:
+        _Body.model_validate(data)
+    return caught.value
+
+
+@pytest.mark.unit
+def test_validation_summary_names_the_field_and_the_problem():
+    assert summarize_validation_error(_error({"size": 2})) == "name: Field required"
+
+
+@pytest.mark.unit
+def test_validation_summary_counts_the_problems_it_does_not_name():
+    assert summarize_validation_error(_error({})) == "name: Field required (and 1 more)"
+
+
+@pytest.mark.unit
+def test_validation_summary_drops_the_value_error_prefix_and_the_input():
+    text = summarize_validation_error(_error({"name": "n", "size": 1, "color": "secret-green"}))
+    assert text == "color: must be red or blue"
+    assert "secret-green" not in text
+
+
+@pytest.mark.unit
+def test_validation_summary_of_a_whole_body_has_no_location():
+    assert summarize_validation_error(_error([1, 2])).startswith("Input should be a valid")
