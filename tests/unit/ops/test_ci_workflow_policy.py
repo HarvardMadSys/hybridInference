@@ -689,6 +689,29 @@ def test_no_checkout_leaves_a_package_token_in_the_workspace() -> None:
     assert checkouts >= 6
 
 
+def test_every_buildx_use_sets_buildx_up_first() -> None:
+    """A job that runs buildx installs it first: not every runner has the plugin.
+
+    On a self-hosted runner without it, ``docker buildx build -f`` fails at
+    once with "unknown shorthand flag: 'f'" (Site UI Containers on a ``dev``
+    push); ``docker/setup-buildx-action`` installs buildx when it is missing.
+    """
+    uses_buildx = 0
+    for workflow, name, job, _ in _jobs():
+        steps = job.get("steps") or []
+        for index, step in enumerate(steps):
+            run = str(step.get("run", ""))
+            if re.search(r"\bdocker buildx\b", run) or "docker/build-push-action@" in str(
+                step.get("uses", "")
+            ):
+                uses_buildx += 1
+                assert any(
+                    "docker/setup-buildx-action@" in str(earlier.get("uses", ""))
+                    for earlier in steps[:index]
+                ), (workflow, name, step.get("name"))
+    assert uses_buildx >= 10
+
+
 def test_no_job_caches_a_venv_that_uv_venv_replaces() -> None:
     """`uv venv` replaces .venv, so a restored one was downloaded and thrown away.
 
