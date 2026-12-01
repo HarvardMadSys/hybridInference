@@ -2655,6 +2655,14 @@
     "source": " (opens in a new tab)",
     "text": "（在新标签页打开）"
   },
+  "common.pager.go": {
+    "source": "Go",
+    "text": "前往"
+  },
+  "common.pager.jump_label": {
+    "source": "Go to page",
+    "text": "前往页码"
+  },
   "console.audit.changed": {
     "source": "Changed ",
     "text": "改了 "
