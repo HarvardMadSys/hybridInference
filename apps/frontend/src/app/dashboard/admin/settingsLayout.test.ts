@@ -144,10 +144,9 @@ describe('settingsLayout', () => {
       },
       analytics: { top: ['runtime:analytics', 'panel:usage-insights'], advanced: [] },
       general: {
-        top: ['config:general'],
+        top: ['config:application:site-configuration', 'config:general'],
         advanced: [
           'config:general:advanced',
-          'config:application:site-configuration',
           'config:application:branding',
           // The documents the layout does not place.
           'config:application',

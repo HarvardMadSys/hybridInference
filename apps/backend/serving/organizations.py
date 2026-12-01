@@ -44,6 +44,13 @@ logger = get_logger(__name__)
 #: What a route of organizations answers while the deployment has them off.
 DISABLED_DETAIL = "Organizations are turned off on this deployment."
 
+#: How a refusal to turn organizations off while one exists begins. The
+#: console's site configuration form matches it to mark its Organizations
+#: switch (``ORGANIZATIONS_REFUSAL`` in
+#: ``apps/frontend/src/components/features/configuration/siteConfiguration.ts``),
+#: so change the two together.
+TURN_OFF_REFUSED = "Organizations cannot be turned off while one exists."
+
 
 def enabled() -> bool:
     """Whether the deployment offers organizations (``features.organizations``).
@@ -119,7 +126,7 @@ async def refuse_turning_off(op_store: Any, site_configuration: Any) -> None:
         raise HTTPException(
             status_code=409,
             detail=(
-                "Organizations cannot be turned off while one exists. Delete each "
+                f"{TURN_OFF_REFUSED} Delete each "
                 f"organization first ({names}{more}), in Admin, Organizations."
             ),
         )

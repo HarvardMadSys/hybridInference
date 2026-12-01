@@ -11,16 +11,21 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-#: The one ``runs-on`` that may name a self-hosted runner: a ``pull_request`` job
-#: runs on a fresh GitHub-hosted machine, any other event on the self-hosted
-#: ``hybridInference`` runner (an X64 one, so the amd64 builds stay native).
+#: The one ``runs-on`` that may name a self-hosted runner, ci.yml's verbatim: a
+#: ``pull_request`` from a fork or from Dependabot runs on a fresh GitHub-hosted
+#: machine, any other event (a pull request from one of this repository's own
+#: branches included) on the self-hosted ``hybridInference`` runners (X64 ones,
+#: so the amd64 builds stay native).
 SELF_HOSTED_X64 = (
-    "${{ github.event_name == 'pull_request' && 'ubuntu-latest' || "
+    "${{ (github.event_name == 'pull_request' && "
+    "(github.event.pull_request.head.repo.full_name != github.repository || "
+    "github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || "
     'fromJSON(\'["self-hosted", "Linux", "X64", "hybridInference"]\') }}'
 )
 #: The triggers a workflow with a self-hosted job may have. Of these a fork can
 #: start only ``pull_request``, which ``SELF_HOSTED_X64`` keeps on a hosted
-#: runner; a push, a schedule or a dispatch needs write access to the repository.
+#: runner; a push, a schedule, a dispatch or a pull request from one of the
+#: repository's own branches needs write access to it.
 SELF_HOSTED_TRIGGERS = frozenset({"pull_request", "push", "schedule", "workflow_dispatch"})
 
 
@@ -684,6 +689,29 @@ def test_no_checkout_leaves_a_package_token_in_the_workspace() -> None:
     assert checkouts >= 6
 
 
+def test_every_buildx_use_sets_buildx_up_first() -> None:
+    """A job that runs buildx installs it first: not every runner has the plugin.
+
+    On a self-hosted runner without it, ``docker buildx build -f`` fails at
+    once with "unknown shorthand flag: 'f'" (Site UI Containers on a ``dev``
+    push); ``docker/setup-buildx-action`` installs buildx when it is missing.
+    """
+    uses_buildx = 0
+    for workflow, name, job, _ in _jobs():
+        steps = job.get("steps") or []
+        for index, step in enumerate(steps):
+            run = str(step.get("run", ""))
+            if re.search(r"\bdocker buildx\b", run) or "docker/build-push-action@" in str(
+                step.get("uses", "")
+            ):
+                uses_buildx += 1
+                assert any(
+                    "docker/setup-buildx-action@" in str(earlier.get("uses", ""))
+                    for earlier in steps[:index]
+                ), (workflow, name, step.get("name"))
+    assert uses_buildx >= 10
+
+
 def test_no_job_caches_a_venv_that_uv_venv_replaces() -> None:
     """`uv venv` replaces .venv, so a restored one was downloaded and thrown away.
 
@@ -707,12 +735,15 @@ def test_no_job_caches_a_venv_that_uv_venv_replaces() -> None:
 
 
 def test_only_trusted_events_reach_the_self_hosted_runner() -> None:
-    """A pull request never runs on the self-hosted runner; other CI events may.
+    """Only code from people with write access reaches the self-hosted runners.
 
     The self-hosted runners were retired after the 2026-11-22 incident. On
     2026-11-29 the owner brought one back for the events only people with
-    write access can start (692104e6): a push, a schedule, a dispatch. A pull
-    request, a fork's included, still gets a fresh GitHub-hosted machine. So a
+    write access can start (692104e6): a push, a schedule, a dispatch. On
+    2026-11-30 the owner added pull requests from the repository's own
+    branches, which only people with write access can push. A pull request
+    from a fork, or from Dependabot (third-party package code on one of those
+    branches), still gets a fresh GitHub-hosted machine. So a
     job names the self-hosted runner only through ``SELF_HOSTED_X64``, and only
     in a workflow whose every trigger is in ``SELF_HOSTED_TRIGGERS``: none of
     ``pull_request_target``, ``workflow_run`` or ``issue_comment``, which run

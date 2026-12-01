@@ -657,10 +657,11 @@ stop the members too, suspend the organization or delete it.
 ## Turn organizations off
 
 Organizations are on unless you turn them off. A deployment that does not use
-them can drop them from the console: set `features.organizations` to `false`
-in the `SITE_CONFIGURATION` setting (**Admin → Settings**), as
+them can drop them from the console: in **Admin → Settings → General → Site &
+features**, switch **Organizations** off and select **Save**. The switch sets
+`features.organizations` to `false` in the `SITE_CONFIGURATION` setting, as
 [the distribution manifest](distribution-customization.md#the-distribution-manifest)
-describes.
+describes; as JSON, the document is:
 
 ```json
 {
@@ -689,6 +690,6 @@ and routes that manage organizations: it changes no rule of an account, so an
 organization that stayed would keep its members without a password, under its
 limit and its suspension, with no page to change them.
 
-To turn organizations on again, set `features.organizations` to `true`, or
-remove the key. Single sign-on works the same either way; see
+To turn organizations on again, switch **Organizations** on, which removes the
+key, or set `features.organizations` to `true`. Single sign-on works the same either way; see
 [Single Sign-On](sso.md).

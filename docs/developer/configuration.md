@@ -37,8 +37,11 @@ audit, security confirmation and backup as every other setting:
 **Admin → Routing → Models** edits `MODEL_CATALOG`; **Admin → Settings** edits
 each of the rest under the **Advanced settings** of the tab it configures:
 `ROUTING_POLICY` on **Routing**, `ALERT_RULES` on **Alerts**, `SSO_PROVIDERS` on
-**Sign-in & security**, and `SITE_CONFIGURATION` and `SITE_BRANDING` on
-**General**. Admin shows a document as one plain-string field
+**Sign-in & security**, and `SITE_BRANDING` on **General**. `SITE_CONFIGURATION`
+is at the top of **General**, as **Site & features**: a form with a switch for
+each feature, the site's identity and the ledger currency, which keeps every
+key it does not show. `ROUTING_POLICY` has a form of its own too. Admin shows
+any other document as one plain-string field
 per value, named by its path, such as `models[0].route[0].base_url`. Numbers
 and `true`/`false` keep their type, and a list of strings is one
 comma-separated field. To add or remove a key or a list item, switch to
