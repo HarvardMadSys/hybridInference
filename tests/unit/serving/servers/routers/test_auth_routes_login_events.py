@@ -302,11 +302,16 @@ async def test_a_source_that_keeps_trying_is_recorded_once_a_minute(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("reason", "retry_after"),
-    [("ip", "3600"), ("email", "900"), ("account", "900"), ("device", "900")],
+    ("reason", "retry_after", "wait"),
+    [
+        ("ip", "3600", "an hour"),
+        ("email", "900", "15 minutes"),
+        ("account", "900", "15 minutes"),
+        ("device", "900", "15 minutes"),
+    ],
 )
 async def test_login_rate_limited_retry_after_is_the_tripped_window(
-    app, fake_op_store, monkeypatch, reason, retry_after
+    app, fake_op_store, monkeypatch, reason, retry_after, wait
 ):
     async def _deny(email, ip, *, device=None):
         return False, reason
@@ -318,6 +323,8 @@ async def test_login_rate_limited_retry_after_is_the_tripped_window(
     resp = await _post_login(app, email="x@y.com")
     assert resp.status_code == 429
     assert resp.headers["Retry-After"] == retry_after
+    # The person refused is told how long to wait, not just "later".
+    assert resp.json()["detail"] == f"Too many login attempts. Try again in {wait}."
     assert fake_op_store.record_login_event.await_args.kwargs["failure_reason"] == "rate_limited"
     fake_op_store.get_user_by_email.assert_not_awaited()
 
