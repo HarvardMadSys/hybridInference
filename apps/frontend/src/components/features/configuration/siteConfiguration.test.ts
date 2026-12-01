@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import { parseDocument } from './documentFields';
-import { siteForm, siteFromForm, siteSummary, type SiteForm } from './siteConfiguration';
+import {
+  ORGANIZATIONS_REFUSAL,
+  flaggedBy,
+  siteForm,
+  siteFromForm,
+  siteSummary,
+  type SiteForm,
+} from './siteConfiguration';
 
 function formOf(text: string): SiteForm {
   const form = siteForm(text);
@@ -159,9 +166,35 @@ describe('siteFromForm', () => {
       supportEmail: 'nobody',
     }));
     expect(errors).toEqual({
-      'site/public_base_url': 'Start with http:// or https://.',
+      'site/public_base_url': 'Enter an address that starts with http:// or https://.',
       'site/support_email': 'Enter an email address.',
     });
+  });
+});
+
+describe('the public address check', () => {
+  it.each(['https://gateway.example', 'http://localhost:13001', 'https://gateway.example/console'])(
+    'accepts %s',
+    (url) => {
+      expect(apply('', (form) => ({ ...form, publicBaseUrl: url })).errors).toEqual({});
+    },
+  );
+
+  it.each(['https://a b', 'https://exa mple.com', 'ftp://gateway.example', 'https://', 'gateway'])(
+    'refuses %s',
+    (url) => {
+      expect(apply('', (form) => ({ ...form, publicBaseUrl: url })).errors).toHaveProperty(
+        'site/public_base_url',
+      );
+    },
+  );
+});
+
+describe('flaggedBy', () => {
+  it('flags only the Organizations switch for the refusal that is about it', () => {
+    const reason = `${ORGANIZATIONS_REFUSAL} Delete each organization first (A), in Admin, Organizations.`;
+    expect(flaggedBy(reason, 'features/organizations')).toBe(true);
+    expect(flaggedBy(reason, 'features/rag')).toBe(false);
   });
 });
 

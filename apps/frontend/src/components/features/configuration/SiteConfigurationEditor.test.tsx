@@ -126,12 +126,27 @@ describe('SiteConfigurationEditor', () => {
     });
   });
 
-  it('marks the switch a refused save names', () => {
+  it('marks the Organizations switch when an organization keeps it on', () => {
+    // The gateway's own words (refuse_turning_off), which name no JSON Pointer.
     const card = renderSite(
       '{"schema_version": 1, "distribution": {"id": "t"}}',
-      'SITE_CONFIGURATION /features/organizations refused: an organization exists',
+      'Organizations cannot be turned off while one exists. Delete each organization first (Example University), in Admin, Organizations.',
     );
     expect(card.getByRole('switch', { name: /Organizations/ })).toHaveAttribute(
+      'aria-invalid',
+      'true',
+    );
+    expect(card.getByRole('switch', { name: /Public sign-up/ })).not.toHaveAttribute(
+      'aria-invalid',
+    );
+  });
+
+  it('marks the field a refusal names by its pointer', () => {
+    const card = renderSite(
+      '{"schema_version": 1, "distribution": {"id": "t"}}',
+      'SITE_CONFIGURATION: /accounting/currency must be USD until the ledger is migrated',
+    );
+    expect(card.getByRole('combobox', { name: /Ledger currency/ })).toHaveAttribute(
       'aria-invalid',
       'true',
     );

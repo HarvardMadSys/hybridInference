@@ -171,6 +171,17 @@ function withSectionKey(
   return withKey(document, section, Object.keys(next).length > 0 ? next : undefined);
 }
 
+/** Whether `text` is a whole http(s) address: `https://a b` is not. */
+function isWebAddress(text: string): boolean {
+  if (/\s/.test(text)) return false;
+  try {
+    const url = new URL(text);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
 /** A text field's value: trimmed, and left out when blank. */
 const text = (value: string) => value.trim() || undefined;
 
@@ -214,8 +225,8 @@ export function siteFromForm(base: JsonObject, form: SiteForm): SiteResult {
   );
 
   const url = form.publicBaseUrl.trim();
-  if (url && !/^https?:\/\/[^\s/]+/.test(url)) {
-    errors[FIELD_IDS.publicBaseUrl] = 'Start with http:// or https://.';
+  if (url && !isWebAddress(url)) {
+    errors[FIELD_IDS.publicBaseUrl] = 'Enter an address that starts with http:// or https://.';
   }
   const email = form.supportEmail.trim();
   if (email && !/^[^\s@]+@[^\s@]+$/.test(email)) {
@@ -257,8 +268,22 @@ export function siteSummary(form: SiteForm): string[] {
   return lines;
 }
 
-/** Whether the reason a save was refused names the field with this id, or a value in it. */
+/**
+ * How the gateway's refusal to turn organizations off while one exists
+ * begins (`TURN_OFF_REFUSED` in `apps/backend/serving/organizations.py`). It
+ * names no JSON Pointer, so it is matched by its text.
+ */
+export const ORGANIZATIONS_REFUSAL = 'Organizations cannot be turned off while one exists.';
+
+/**
+ * Whether the reason a save was refused names the field with this id, or a
+ * value in it: by its JSON Pointer, or, for the Organizations switch, by the
+ * refusal that is about it.
+ */
 export function flaggedBy(reason: string | undefined, fieldId: string): boolean {
   if (!reason) return false;
+  if (fieldId === featureFieldId('organizations') && reason.includes(ORGANIZATIONS_REFUSAL)) {
+    return true;
+  }
   return reason.includes(`/${fieldId} `) || reason.includes(`/${fieldId}/`);
 }
