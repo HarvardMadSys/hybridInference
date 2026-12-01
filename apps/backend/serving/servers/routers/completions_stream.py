@@ -289,10 +289,12 @@ class _TTFTTracker:
         return self._from_entry_ms
 
     def annotate(self, metadata: dict[str, Any]) -> None:
-        """Add ``ttft_from_entry_ms`` to a log row's metadata when it differs
-        from ``ttft_ms``, so a row that changed upstream before its first
-        token keeps what its client waited beside the serving attempt's own
-        time; every other row is left as it was."""
+        """Add ``ttft_from_entry_ms`` to a log row's metadata when it differs from ``ttft_ms``.
+
+        A row that changed upstream before its first token then keeps what its
+        client waited beside the serving attempt's own time; every other row
+        is left as it was.
+        """
         if self._from_entry_ms is not None and self._from_entry_ms != self._ttft_ms:
             metadata["ttft_from_entry_ms"] = self._from_entry_ms
 
