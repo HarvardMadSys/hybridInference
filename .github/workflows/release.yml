@@ -34,8 +34,9 @@ concurrency:
 jobs:
   release:
     name: Release main
-    # GitHub-hosted: the self-hosted runners were retired after the
-    # 2026-11-22 incident. This job only tags a commit; it deploys nothing.
+    # GitHub-hosted (owner decision 2026-11-30): this job only tags a commit
+    # and deploys nothing, so a shared self-hosted runner would save no time
+    # and would hold its contents: write token.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
