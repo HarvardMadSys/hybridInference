@@ -1,6 +1,7 @@
-"""``GET /admin/openinfra/export``: an administrator's download of the OpenInfra data.
+"""OpenInfra for administrators: the export, and the history at any spacing.
 
-The identities of every host, GPU and engine, the served totals, and the
+``GET /admin/openinfra/export``: an administrator's download of the OpenInfra
+data. The identities of every host, GPU and engine, the served totals, and the
 history of the last ``days`` (1 to 30), as one JSON attachment. ``grain`` is
 the spacing of the history's points in seconds, as the page's history takes
 it; without it (or with ``auto``) they are the window's own, an hour apart.
@@ -8,6 +9,14 @@ More than :data:`~serving.servers.routers.openinfra.MAX_HISTORY_POINTS` points
 a series are refused (400); no password is asked, the caller is an
 administrator. It answers whether or not the distribution publishes the
 ``/openinfra`` page, so an administrator can look at what is collected first.
+
+``GET /admin/openinfra/history?hours=&grain=&node=``: the history the public
+``GET /public-openinfra/history`` serves, at any spacing it offers, one-second
+points included (which the public read refuses), without the password. The same
+window, spacing and ``node`` rules apply, and so does the limit of
+:data:`~serving.servers.routers.openinfra.MAX_HISTORY_POINTS` points a series
+(400). The ``/openinfra`` page reads its chosen spacings here for an
+administrator. Sent as ``Cache-Control: private``.
 """
 
 from __future__ import annotations
@@ -20,7 +29,15 @@ from fastapi.responses import JSONResponse
 from serving.openinfra import config, dashboard
 from serving.openinfra.store import history_points
 from serving.servers.deps import get_db_logger, verify_admin_access
-from serving.servers.routers.openinfra import MAX_HISTORY_POINTS, history_grain_ms
+from serving.servers.routers.openinfra import (
+    MAX_HISTORY_POINTS,
+    MAX_NODE_ID_LENGTH,
+    history_document,
+    history_grain_ms,
+    history_hours,
+    history_ttl,
+    require_servable,
+)
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -75,4 +92,28 @@ async def export_openinfra(
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
         },
+    )
+
+
+@router.get("/history")
+async def openinfra_history(
+    hours: str | None = Query(None),
+    grain: str | None = Query(None),
+    node: str = Query(""),
+    _admin: str = Depends(verify_admin_access),
+    db=Depends(get_db_logger),
+) -> Response:
+    """The public history, one point per *grain* seconds, for an administrator: no password."""
+    if len(node) > MAX_NODE_ID_LENGTH:
+        raise HTTPException(status_code=400, detail="node is too long")
+    window = history_hours(hours)
+    grain_ms = history_grain_ms(grain)
+    require_servable(window, grain_ms)
+    if not db or not db.pool:
+        raise HTTPException(status_code=503, detail="OpenInfra is temporarily unavailable.")
+    body = await history_document(db.pool, window, grain_ms, node)
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"Cache-Control": f"private, max-age={int(history_ttl(window, grain_ms))}"},
     )

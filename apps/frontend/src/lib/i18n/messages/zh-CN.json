@@ -3575,6 +3575,10 @@
     "source": "VRAM",
     "text": "显存"
   },
+  "openinfra.grain.admin_only": {
+    "source": "That granularity is shown to administrators only; sign in as one to see it. The charts keep the range’s own granularity.",
+    "text": "该粒度仅向管理员显示；请以管理员身份登录后查看。图表仍按该时间范围的默认粒度显示。"
+  },
   "openinfra.grain.auto": {
     "source": "Auto",
     "text": "自动"
@@ -3608,8 +3612,8 @@
     "text": "密码"
   },
   "openinfra.grain.password_desc": {
-    "source": "This much detail, more than 7,200 points a line (one-second points over more than 2 hours, for example), needs the password.",
-    "text": "这么细的数据（每条线超过 7,200 个点，例如超过 2 小时的每秒数据）需要密码。"
+    "source": "This much detail, more than 7,200 points a line (five-second points over more than 10 hours, for example), needs the password.",
+    "text": "这么细的数据（每条线超过 7,200 个点，例如超过 10 小时的每 5 秒数据）需要密码。"
   },
   "openinfra.grain.password_submit": {
     "source": "Show",

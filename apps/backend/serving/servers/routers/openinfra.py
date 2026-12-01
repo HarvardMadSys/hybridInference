@@ -13,7 +13,9 @@
   host or one that has reported (any other ``node`` answers 404). ``grain`` is
   the spacing of the points in seconds, one of
   :data:`serving.openinfra.store.HISTORY_GRAIN_CHOICES`; without it (or with
-  ``auto``) the window has its own.
+  ``auto``) the window has its own. One-second points
+  (:data:`ADMIN_HISTORY_GRAINS`) are an administrator's only: here they
+  answer 403, and ``GET /admin/openinfra/history`` serves them.
 - ``GET /public-openinfra/requests?engine=``: every request event kept for
   one engine (:func:`serving.openinfra.dashboard.build_requests`), of which
   the dashboard lists only the newest; 404 for an engine that has not
@@ -30,9 +32,9 @@ windows and spacings times the hosts that exist, and the engines that exist for
 the request lists, so no caller can make every request miss.
 
 **Fine histories.** A window and spacing of more than
-:data:`FREE_HISTORY_POINTS` points a series (one-second points over more than
-two hours, five-second ones over more than ten) is served only to a reader who
-presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
+:data:`FREE_HISTORY_POINTS` points a series (five-second points over more
+than ten hours, one-minute ones over more than five days) is served only to a
+reader who presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
 without it or with another, 403 while the deployment has set none. It is
 reused for :data:`HISTORY_TTL_SEC` and marked ``private``, so no shared cache
 hands it to a reader without the password. More than
@@ -87,9 +89,13 @@ REQUESTS_TTL_SEC = DASHBOARD_TTL_SEC
 HISTORY_WINDOWS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 3.0, 6.0, 12.0, 24.0, 48.0, 72.0, 168.0)
 
 
-#: The points a series may have in a history anyone may read: one-second
-#: points over two hours. A finer history needs the password.
+#: The points a series may have in a history anyone may read: five-second
+#: points over ten hours. A finer history needs the password.
 FREE_HISTORY_POINTS = 7_200
+#: The spacings (ms) the public history never serves, whatever the window or
+#: password: one-second points are an administrator's, through
+#: ``GET /admin/openinfra/history``.
+ADMIN_HISTORY_GRAINS: frozenset[int] = frozenset({1_000})
 #: The points a series may have at all: one-second points over a day.
 MAX_HISTORY_POINTS = 86_400
 #: The header a reader presents ``OPENINFRA_HISTORY_PASSWORD`` in.
@@ -236,23 +242,39 @@ def history_grain_ms(raw: str | None) -> int | None:
     return grain
 
 
-def require_history_access(window: float, grain: int | None, presented: str | None) -> None:
-    """Admit a history of *window* hours at *grain* ms, by the password when it is a fine one.
+def require_servable(window: float, grain: int | None) -> None:
+    """Refuse a history of more than :data:`MAX_HISTORY_POINTS` points a series, to anyone.
 
     Raises:
-        HTTPException: 400 past :data:`MAX_HISTORY_POINTS`; for a fine history,
-            403 while no password is configured and 401 when the one presented
-            is absent or wrong.
+        HTTPException: 400 past :data:`MAX_HISTORY_POINTS`.
     """
-    if grain is None:
-        return
-    if history_points(window, grain) > MAX_HISTORY_POINTS:
+    if grain is not None and history_points(window, grain) > MAX_HISTORY_POINTS:
         raise HTTPException(
             status_code=400,
             detail=(
                 f"At most {MAX_HISTORY_POINTS} points a series are served; "
                 "ask for a shorter window or a coarser grain."
             ),
+        )
+
+
+def require_history_access(window: float, grain: int | None, presented: str | None) -> None:
+    """Admit a public history of *window* hours at *grain* ms, by the password when it is a fine one.
+
+    Raises:
+        HTTPException: 400 past :data:`MAX_HISTORY_POINTS`; 403 for a spacing
+            only an administrator reads (:data:`ADMIN_HISTORY_GRAINS`); for a
+            fine history, 403 while no password is configured and 401 when the
+            one presented is absent or wrong.
+    """
+    if grain is None:
+        return
+    require_servable(window, grain)
+    if grain in ADMIN_HISTORY_GRAINS:
+        raise error(
+            status.HTTP_403_FORBIDDEN,
+            "openinfra_admin_only",
+            "One-second points are served to administrators only.",
         )
     if not needs_password(window, grain):
         return
@@ -296,6 +318,22 @@ async def get_history(
     window = history_hours(hours)
     grain_ms = history_grain_ms(grain)
     require_history_access(window, grain_ms, password)
+    body = await history_document(pool, window, grain_ms, node)
+    return _json_response(
+        body, history_ttl(window, grain_ms), shared=not needs_password(window, grain_ms)
+    )
+
+
+async def history_document(pool: Any, window: float, grain_ms: int | None, node: str) -> bytes:
+    """The rendered history of *window* hours at *grain_ms* for *node* ('' for every host).
+
+    Shared by the public read and the administrator's, once each has admitted
+    the caller: both are served from the same caches.
+
+    Raises:
+        HTTPException: 404 for a *node* that never reported, 503 when the
+            database cannot be read.
+    """
     if node:
         try:
             known = await _KNOWN_NODES.get(pool, lambda: _load_known_nodes(pool))
@@ -316,13 +354,10 @@ async def get_history(
             )
 
     try:
-        body = await _HISTORIES[window, grain_ms].get((pool, node, retired), compute)
+        return await _HISTORIES[window, grain_ms].get((pool, node, retired), compute)
     except Exception:
         logger.warning("openinfra history read failed", exc_info=True)
         raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None
-    return _json_response(
-        body, history_ttl(window, grain_ms), shared=not needs_password(window, grain_ms)
-    )
 
 
 async def _load_known_engines(pool: Any) -> frozenset[str]:
