@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
+import tracemalloc
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -25,7 +26,7 @@ from serving.storage.bounded_log import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 #: The failed-request alerter's exclusion for not-found rows
 #: (``error NOT ILIKE 'Model ''%'' not found'``), as a regex.
@@ -363,14 +364,16 @@ def test_a_body_with_countless_fields_keeps_the_first_ones(
 
 
 @pytest.mark.parametrize(
-    "value",
+    "make",
     [
-        _CountingList(["x"] * 5_000_000),
-        _CountingDict({f"k{i}": i for i in range(1_000_000)}),
+        lambda: _CountingList(["x"] * 5_000_000),
+        lambda: _CountingDict({f"k{i}": i for i in range(1_000_000)}),
     ],
     ids=["long-list", "wide-dict"],
 )
-def test_measuring_a_value_stops_at_the_budget(value: Any) -> None:
+def test_measuring_a_value_stops_at_the_budget(make: Callable[[], Any]) -> None:
+    # Built per run, so a repeated run counts from zero.
+    value = make()
     assert json_size_within(value, LOGGED_FIELDS_MAX_CHARS) is None
     # Every entry costs at least four characters, so the count passes the
     # budget within budget / 4 of them, out of millions.
@@ -382,7 +385,16 @@ def test_measuring_long_text_reads_only_its_length() -> None:
         def __iter__(self) -> Iterator[str]:  # pragma: no cover - must not be called
             raise AssertionError("iterated")
 
-    assert json_size_within(Text("s" * 50_000_000), LOGGED_FIELDS_MAX_CHARS) is None
+    text = Text("s" * 50_000_000)
+    tracemalloc.start()
+    try:
+        assert json_size_within(text, LOGGED_FIELDS_MAX_CHARS) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # __iter__ catches a walk in Python; the allocation peak catches a copy or
+    # an encoding made in C (json.dumps, .encode()), which would take 50 MB.
+    assert peak < 1_000_000
 
 
 def test_measuring_refuses_nesting_past_what_a_summary_follows() -> None:
