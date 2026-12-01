@@ -42,13 +42,16 @@ choose one. A model entry overrides it:
 }
 ```
 
-Two strategies are registered:
+Three strategies are registered:
 
 - **`fixed`** (the default): weighted random selection with fallback. Its only
   setting with an effect is `router_params.hybrid_composition` (default
   `false`), which turns on the experimental
   [hybrid composition](#hybrid-composition).
 - **`routewise`**: cost- and latency-aware selection; see [RouteWise](#routewise).
+- **`nimbus`**: an admission process beside the engine decides whether the
+  engine takes each request, and the cloud routes take the rest; see
+  [Nimbus admission](#nimbus-admission).
 
 `router_params:` holds the chosen strategy's settings. Admin refuses a catalog
 whose `router:` names no registered strategy or whose `router_params:` holds a
@@ -458,6 +461,71 @@ An alias reads and writes its canonical model's settings, and `DELETE` restores
 the inherited value. `GET`/`PATCH /admin/routewise/settings` set the fallback
 for models with neither an override nor a `router_params:` value.
 
+## Nimbus admission
+
+`router: nimbus` is for a model whose engine has a Nimbus admission process
+beside it. The gateway sends each request to that process, which either lets
+the engine serve it or declines it with a 409. A declined request goes to the
+model's cloud routes, once, and so does one that fails on the local route
+before any output. The process holds the engine's queue and counts each
+prompt's tokens itself, so the gateway keeps no queue for these routes.
+
+```json
+{
+  "models": [
+    {
+      "id": "<model-id>",
+      "provider": "sglang",
+      "router": "nimbus",
+      "router_params": {
+        "cloud_ttft": {"fixed_ms": 800, "per_input_token_ms": 0.04}
+      },
+      "route": [
+        {
+          "kind": "sglang",
+          "base_url": "http://127.0.0.1:8001/v1",
+          "deployment_type": "self_hosted",
+          "admission": "nimbus"
+        },
+        {
+          "kind": "openai_compat",
+          "base_url": "https://api.your-provider.example/v1",
+          "api_key": "${YOUR_PROVIDER_API_KEY}",
+          "deployment_type": "provider_api"
+        }
+      ]
+    }
+  ]
+}
+```
+
+The first route's `base_url` is the admission process, not the engine.
+
+| `router_params` | Default | Meaning |
+|---|---|---|
+| `cloud_ttft` | required | The cloud's first-token time for an uncached prompt, as a line over the prompt's length: `fixed_ms` plus `per_input_token_ms` for each prompt token. The gateway sends it with the request, and the process counts the request's cutoff from it |
+| `cloud_max_input_tokens` | no limit | A request whose estimated prompt is longer goes to no cloud route. The process is told so, and one it still declines gets a 503 |
+
+The first-token budget and the margin before the cutoff are the process's own
+settings, not the gateway's.
+
+The router refuses a model whose routes do not fit what the process relies on:
+
+- at least one route sets `admission: "nimbus"`, and at least one does not;
+- a route that sets it is self-hosted (`deployment_type: self_hosted`, or a
+  local hostname under `auto`) and declares text input only;
+- every other route is a cloud route, and none reaches the address of a route
+  that sets it.
+
+The gateway cannot see a route that reaches the engine itself, past the
+process. Keep the engine reachable from the process alone.
+
+A request the process's route cannot serve as asked goes to the cloud routes
+without being sent to it: a `response_format` other than text, a `tool_choice`
+that forces a call, `parallel_tool_calls: false`, and the legacy `functions`
+and `function_call` fields. The design is in the
+[Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
+
 ## Reserving upstream keys for a tier
 
 A provider key can be reserved for a role and above with its `min_role`
@@ -654,7 +722,7 @@ Four pieces, all under `apps/backend/routing/`:
 |---|---|---|
 | Deployment-wide weight strategy | `manager.py` + `strategies/weight.py` | Reads the routing file and rewrites each model's per-route weights from a local/remote split. Optional. |
 | Per-model router selection | `model_router_registry.py` + `strategies/__init__.py` | Maps each model id to a `RouterProtocol` implementation, chosen by that model's `router:` field. |
-| Routing | `routers.py` (`FixedRouter`), `routewise/`, `hybrid.py` (`HybridRouter`) | Chooses the endpoint for a request, admits it against capacity, walks the fallback order, and records endpoint health. |
+| Routing | `routers.py` (`FixedRouter`), `routewise/`, `hybrid.py` (`HybridRouter`), `nimbus.py` (`NimbusRouter`) | Chooses the endpoint for a request, admits it against capacity, walks the fallback order, and records endpoint health. |
 | Execution | `backends.py` (public re-exports), `backends_contract.py`, `backends_leaf.py`, `backends_tree.py`, `backends_domains.py`, `backends_routewise.py` + `dispatch.py` | Runs the one endpoint the router already chose, or delegates the request to a pool that chooses inside its own declared range. |
 
 ## Router types and execution boundaries
@@ -666,17 +734,20 @@ model's router at boot, so a bad strategy name or `router_params:` fails at
 startup. The current design is in the
 [composable routing design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md).
 
-![FixedRouter, RouteWiseRouter and HybridRouter implement RouterProtocol. Fixed and RouteWise execute a chosen endpoint through LeafBackend, which calls one Adapter. HybridRouter selects no endpoint of its own and delegates to the RoutingBackend pool contract, which TreeBackend implements by holding a scoped router. GreedyRouter and NimbusRouter are dashed because they do not exist yet.](images/routing-contracts.svg)
+![FixedRouter, RouteWiseRouter, HybridRouter and NimbusRouter implement RouterProtocol. Fixed and RouteWise execute a chosen endpoint through LeafBackend, which calls one Adapter. HybridRouter selects no endpoint of its own and delegates to the RoutingBackend pool contract, which TreeBackend implements by holding a scoped router. NimbusRouter delegates to the same contract. GreedyRouter is dashed because it does not exist yet.](images/routing-contracts.svg)
 
 *Router contracts. Dashed boxes and edges are not built yet.*
 
 `FixedRouter` and `RouteWiseRouter` are peer implementations of
-`RouterProtocol`, and future Greedy or Nimbus routers belong beside them. Each
+`RouterProtocol`, and a future Greedy router belongs beside them. Each
 owns its own selection, admission, retries and feedback. Once a router picks an
 endpoint, it executes it through a `LeafBackend`, which calls that one adapter
 with the adapter's own signature. `HybridRouter` selects nothing itself: it
 hands each attempt to a pool, a `TreeBackend` that holds a scoped router (which
-can be RouteWise).
+can be RouteWise). `NimbusRouter` ([Nimbus admission](#nimbus-admission)) works
+through pools too: one over the routes its admission process answers for and
+one over the model's cloud routes, both scoped views of the shared
+`FixedRouter`.
 
 ### Leaves, pools, and dispatch instructions
 
@@ -743,7 +814,8 @@ a cloud-scoped RouteWise under a `TreeBackend` choosing among cloud endpoints.
 The pool side exists (`backends_tree.py`, and the transitional
 `RouteWiseCloudBackend` in `backends_routewise.py`), and
 `HybridFixedRouterFactory` accepts a `cloud_backend` builder, but no
-configuration reaches it: `GreedyRouter` and `NimbusRouter` are not registered.
+configuration reaches it: `GreedyRouter` is not registered. `NimbusRouter` is
+registered, and builds its own two pools instead of using this composition.
 Separate scopes do not divide physical capacity; sharing quota or concurrency
 across router instances is not implemented (#1457).
 

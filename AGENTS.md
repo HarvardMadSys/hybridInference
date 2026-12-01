@@ -92,7 +92,10 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   one common router contract; do not create a duplicate interface just to name
   it `HybridRouter`. `FixedRouter` ([routers.py](apps/backend/routing/routers.py))
   and `RouteWiseRouter` are peer implementations that both select across local
-  and cloud candidates, and future Greedy or Nimbus routers belong beside them.
+  and cloud candidates. `NimbusRouter` ([nimbus.py](apps/backend/routing/nimbus.py))
+  sits beside them: an admission process next to the engine takes or declines
+  each request, and the model's cloud routes take what it declines. A future
+  Greedy router belongs there too.
   Each owns its routing, retry and feedback flow: do not force one shared
   execution loop on every strategy, and RouteWise needs no separate
   `RouteWisePolicy`.
