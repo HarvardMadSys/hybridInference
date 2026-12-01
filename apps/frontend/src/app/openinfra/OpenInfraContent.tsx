@@ -314,7 +314,9 @@ export function OpenInfraContent(): JSX.Element {
   const [password, setPassword] = useState('');
   // The range and spacing the password is being asked for.
   const [ask, setAsk] = useState<{ hours: number; grain: number; wrong: boolean } | null>(null);
-  const [locked, setLocked] = useState(false);
+  // Why the charts were sent back to the range's own spacing: the deployment
+  // serves none that fine (`unset`), or only an administrator's session reads it.
+  const [locked, setLocked] = useState<'unset' | 'admin' | null>(null);
   const [selected, setSelected] = useState('');
   const [dash, setDash] = useState<OpenInfraDashboard | null>(null);
   const [hist, setHist] = useState<OpenInfraHistory | null>(null);
@@ -376,9 +378,13 @@ export function OpenInfraContent(): JSX.Element {
     if (history.status === 'ok') {
       setHist(history.data);
       setProblem(null);
-    } else if (g !== null && (history.status === 'password' || history.status === 'locked')) {
+    } else if (
+      g !== null &&
+      (history.status === 'password' || history.status === 'locked' || history.status === 'admin')
+    ) {
       // Refused at this spacing: the charts go back to the range's own, and
-      // the reader is asked for the password, or told there is none to give.
+      // the reader is asked for the password, told there is none to give, or
+      // told it takes an administrator's session (theirs may have ended).
       setGrain(null);
       writeAddress(h, null, 'replace');
       if (history.status === 'password') {
@@ -386,7 +392,7 @@ export function OpenInfraContent(): JSX.Element {
         setPassword('');
         setAsk({ hours: h, grain: g, wrong: Boolean(pw) });
       } else {
-        setLocked(true);
+        setLocked(history.status === 'admin' ? 'admin' : 'unset');
       }
     } else {
       setProblem('history');
@@ -463,7 +469,7 @@ export function OpenInfraContent(): JSX.Element {
   };
 
   const chooseHours = (h: number) => {
-    setLocked(false);
+    setLocked(null);
     // The spacing chosen is kept where the new range may have it: one too fine
     // for it is dropped, and one that now needs the password is asked for.
     const access = grain === null ? 'open' : grainAccess(h, grain, isAdmin);
@@ -475,7 +481,7 @@ export function OpenInfraContent(): JSX.Element {
 
   const chooseGrain = (g: number | null) => {
     if (hours === null) return;
-    setLocked(false);
+    setLocked(null);
     if (g !== null && grainAccess(hours, g, isAdmin) === 'password' && !password) {
       setAsk({ hours, grain: g, wrong: false });
       return;
@@ -559,10 +565,15 @@ export function OpenInfraContent(): JSX.Element {
           role="status"
           className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800"
         >
-          {t(
-            'openinfra.grain.locked',
-            'This site serves no history that fine, so the charts keep the range’s own granularity.',
-          )}
+          {locked === 'admin'
+            ? t(
+                'openinfra.grain.admin_only',
+                'That granularity is shown to administrators only; sign in as one to see it. The charts keep the range’s own granularity.',
+              )
+            : t(
+                'openinfra.grain.locked',
+                'This site serves no history that fine, so the charts keep the range’s own granularity.',
+              )}
         </p>
       ) : null}
 

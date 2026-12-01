@@ -93,10 +93,10 @@ export function grainAccess(
   grain: number,
   admin = false,
 ): 'open' | 'password' | 'admin' | 'refused' {
+  if (!admin && ADMIN_GRAINS.includes(grain)) return 'admin';
   const points = linePoints(hours, grain);
   if (points > MAX_POINTS) return 'refused';
   if (admin) return 'open';
-  if (ADMIN_GRAINS.includes(grain)) return 'admin';
   return points > FREE_POINTS ? 'password' : 'open';
 }
 

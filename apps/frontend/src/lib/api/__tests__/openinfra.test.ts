@@ -117,8 +117,34 @@ describe('getOpenInfraHistory', () => {
     expect(headers.get('Authorization')).toMatch(/^Bearer /);
     expect(headers.get('X-OpenInfra-Password')).toBeNull();
 
+    // A session that ended, or an account no longer an administrator.
     fetchMock.mockResolvedValueOnce(json({ detail: 'Admin access required.' }, 403));
-    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({ status: 'error' });
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({ status: 'admin' });
+    // A 401 is retried after a refresh; one the refresh cannot mend is the same refusal.
+    fetchMock.mockResolvedValueOnce(json({ detail: 'Not authenticated' }, 401));
+    fetchMock.mockResolvedValueOnce(json({ detail: 'Session expired' }, 401));
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({ status: 'admin' });
+
+    // Signed in again.
+    setAccessToken(makeFakeToken());
+    fetchMock.mockResolvedValueOnce(json({ detail: 'No such node has reported.' }, 404));
+    expect(await getOpenInfraHistory(24, { grain: 5, admin: true })).toEqual({
+      status: 'unavailable',
+    });
+    fetchMock.mockResolvedValueOnce(json({ detail: 'grain' }, 400));
+    expect(await getOpenInfraHistory(48, { grain: 1, admin: true })).toEqual({ status: 'error' });
+  });
+
+  it('tells a spacing only an administrator reads from a deployment that has set no password', async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({ detail: { error: { type: 'openinfra_admin_only', message: 'x' } } }, 403),
+    );
+    expect(await getOpenInfraHistory(2, { grain: 1 })).toEqual({ status: 'admin' });
+
+    fetchMock.mockResolvedValueOnce(
+      json({ detail: { error: { type: 'openinfra_fine_history_off', message: 'x' } } }, 403),
+    );
+    expect(await getOpenInfraHistory(24, { grain: 5 })).toEqual({ status: 'locked' });
   });
 
   it('tells a missing or wrong password from a deployment that has set none', async () => {

@@ -3575,6 +3575,10 @@
     "source": "VRAM",
     "text": "显存"
   },
+  "openinfra.grain.admin_only": {
+    "source": "That granularity is shown to administrators only; sign in as one to see it. The charts keep the range’s own granularity.",
+    "text": "该粒度仅向管理员显示；请以管理员身份登录后查看。图表仍按该时间范围的默认粒度显示。"
+  },
   "openinfra.grain.auto": {
     "source": "Auto",
     "text": "自动"

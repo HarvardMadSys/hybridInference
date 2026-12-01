@@ -33,7 +33,7 @@ describe('the address', () => {
     // One-second points are an administrator's, who needs no password.
     expect(grainAccess(2, 1)).toBe('admin');
     expect(grainAccess(24, 1)).toBe('admin');
-    expect(grainAccess(168, 1)).toBe('refused');
+    expect(grainAccess(168, 1)).toBe('admin');
     expect(grainAccess(2, 1, true)).toBe('open');
     expect(grainAccess(24, 1, true)).toBe('open');
     expect(grainAccess(168, 1, true)).toBe('refused');

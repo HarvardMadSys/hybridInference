@@ -469,6 +469,39 @@ describe('OpenInfraPage', () => {
     expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
   });
 
+  it('drops one-second points once the session loads as anyone but an administrator', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=1');
+    auth.state = { isAuthenticated: false, user: null, loading: true };
+    const { rerender } = render(<OpenInfraContent />);
+    await act(async () => {});
+    expect(api.getOpenInfraHistory).not.toHaveBeenCalled();
+
+    auth.state = { isAuthenticated: true, user: { is_admin: false }, loading: false };
+    rerender(<OpenInfraContent />);
+    await loaded();
+    await waitFor(() => expect(window.location.search).toBe(''));
+    expect(api.getOpenInfraHistory).toHaveBeenCalledTimes(1);
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2);
+  });
+
+  it('says so when an administrator’s session no longer reads one-second points', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=1');
+    auth.state = { isAuthenticated: true, user: { is_admin: true }, loading: false };
+    api.getOpenInfraHistory.mockImplementation(async (_hours: number, chosen?: HistoryGrain) =>
+      chosen ? { status: 'admin' } : ok(history()),
+    );
+    render(<OpenInfraContent />);
+    await loaded();
+
+    expect(
+      await screen.findByText(/^That granularity is shown to administrators only/),
+    ).toBeInTheDocument();
+    expect(api.getOpenInfraHistory).toHaveBeenCalledWith(2, { grain: 1, admin: true });
+    // The charts go back to the range's own spacing, and the refreshes stop asking.
+    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2));
+    expect(window.location.search).toBe('');
+  });
+
   it('reads a chosen granularity once it knows whether the reader is an administrator', async () => {
     window.history.replaceState(null, '', '/openinfra?grain=1');
     auth.state = { isAuthenticated: false, user: null, loading: true };
