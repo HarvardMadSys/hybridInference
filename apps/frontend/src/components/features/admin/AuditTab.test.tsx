@@ -416,6 +416,21 @@ describe('AuditTab', () => {
     expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log', { scroll: false });
   });
 
+  it('goes straight to a typed page through the URL', async () => {
+    vi.mocked(listAuditLog).mockResolvedValue({
+      total: 500,
+      entries: [entry({ id: 1, action: 'update_user', target_user_id: USER_ID })],
+    });
+    render(<AuditTab />);
+    expect(await screen.findByText(/1–50 of/)).toBeInTheDocument();
+
+    const box = screen.getByRole('spinbutton', { name: 'Page number to go to' });
+    expect(box).toHaveAttribute('max', '10');
+    fireEvent.change(box, { target: { value: '7' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?offset=300', { scroll: false });
+  });
+
   it('reports a failed load in place and retries it', async () => {
     vi.mocked(listAuditLog).mockRejectedValueOnce(new Error('gateway down'));
     render(<AuditTab />);

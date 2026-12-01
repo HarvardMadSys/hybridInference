@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { Select } from '@/components/ui/Select';
+import { PageJump } from '@/components/ui/PageJump';
 import {
   AuditChangeSummary,
   AuditEntryDetails,
@@ -682,7 +683,7 @@ export function AuditTab() {
                 {shownOffset + 1}&ndash;{Math.min(shownOffset + AUDIT_PAGE_SIZE, auditTotal)} of{' '}
                 {auditTotal}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-[12px]">
                 <button
                   type="button"
                   onClick={() =>
@@ -703,6 +704,13 @@ export function AuditTab() {
                 >
                   Next
                 </button>
+                <PageJump
+                  pageCount={Math.ceil(auditTotal / AUDIT_PAGE_SIZE)}
+                  disabled={auditLoading}
+                  onPageChange={(page) =>
+                    setQueryParams({ offset: String(page * AUDIT_PAGE_SIZE) })
+                  }
+                />
               </div>
             </div>
           )}

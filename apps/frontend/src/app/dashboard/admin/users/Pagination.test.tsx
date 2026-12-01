@@ -71,6 +71,24 @@ describe('Pagination', () => {
     expect(onPageChange).toHaveBeenCalledWith(1);
   });
 
+  it('goes straight to a typed page number', () => {
+    const onPageChange = vi.fn();
+    render(
+      <Pagination
+        page={0}
+        pageSize={50}
+        total={1000}
+        count={50}
+        onPageChange={onPageChange}
+        onPageSizeChange={vi.fn()}
+      />,
+    );
+    const box = screen.getByRole('spinbutton', { name: 'Page number to go to' });
+    fireEvent.change(box, { target: { value: '15' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(onPageChange).toHaveBeenCalledWith(14);
+  });
+
   it('reports a new page size selection', () => {
     const onPageSizeChange = vi.fn();
     render(

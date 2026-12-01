@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useT } from '@/components/providers/useT';
+import { PageJump } from '@/components/ui/PageJump';
 import {
   BUTTON_SECONDARY,
   FIELD_LABEL,
@@ -407,7 +408,7 @@ export function useLastPage(
   }, [page, pageSize, setPage, total]);
 }
 
-/** "Showing 1–50 of 132", with Previous and Next. */
+/** "Showing 1–50 of 132", with Previous, Next and a jump to any page. */
 export function Pager({
   page,
   pageSize,
@@ -454,6 +455,7 @@ export function Pager({
         >
           {t('organization.pager.next', 'Next')}
         </button>
+        <PageJump pageCount={pages} onPageChange={onPageChange} />
       </div>
     </div>
   );
