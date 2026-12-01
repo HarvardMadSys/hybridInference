@@ -7,6 +7,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { buildCombinedUseCase, createAuthSchemas, SignupFormData } from '@/lib/schemas/auth';
 import { signup, type SignupResponse } from '@/lib/api/auth';
+import { gatewayValidationFields } from '@/lib/api/detail';
 import { loginHref, rememberAuthNext } from '@/lib/utils/authNext';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { internalPathOr } from '@/lib/utils/navigation';
@@ -73,6 +74,14 @@ function askedNext(searchParams: Pick<URLSearchParams, 'get'> | null): string {
   return internalPathOr('', searchParams?.get('next'));
 }
 
+/** The account form's field for each sign-up request field the gateway may refuse. */
+const REFUSABLE_FIELDS: Partial<Record<string, keyof SignupFormData>> = {
+  email: 'email',
+  user_name: 'userName',
+  password: 'password',
+  use_case: 'useCase',
+};
+
 function SignupContent() {
   const t = useT();
   const skin = useAuthAppearance();
@@ -104,6 +113,7 @@ function SignupContent() {
     register,
     handleSubmit,
     watch,
+    setError: setFieldError,
     formState: { errors },
   } = useForm<SignupFormData>({
     resolver: zodResolver(runtimeSignupSchema),
@@ -157,7 +167,28 @@ function SignupContent() {
       });
       finishSignup(result);
     } catch (err) {
-      setError(getErrorMessage(err));
+      // The gateway's 422 names the fields it refused and no reasons
+      // ("Invalid request: body.email"). Put each on its field, in words a
+      // visitor can act on, as first-run setup does; the server's own rules
+      // can be stricter than the form's, as for a reserved domain like .test.
+      const refused = (err instanceof Error && gatewayValidationFields(err.message)) || [];
+      const fields = refused.flatMap((name) => REFUSABLE_FIELDS[name] ?? []);
+      fields.forEach((field, index) =>
+        setFieldError(
+          field,
+          {
+            message:
+              field === 'email'
+                ? t(
+                    'auth.signup.email_refused',
+                    'This email address cannot be used. Enter one that can receive mail.',
+                  )
+                : t('auth.signup.field_refused', 'Check this field and try again.'),
+          },
+          { shouldFocus: index === 0 },
+        ),
+      );
+      if (fields.length === 0 || fields.length < refused.length) setError(getErrorMessage(err));
     } finally {
       turnstileTokenRef.current = null;
       setCaptchaReset((value) => value + 1);

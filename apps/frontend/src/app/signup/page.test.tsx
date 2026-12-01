@@ -16,6 +16,7 @@ vi.mock('@/lib/api/auth', () => ({
 import { signup, signupPhone, sendPhoneCode, type SignupResponse } from '@/lib/api/auth';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
+import { APIError } from '@/lib/utils/errors';
 import { NEUTRAL_AUTH_APPEARANCE } from '@/site-ui/appearance';
 import SignupPage from './page';
 
@@ -559,5 +560,45 @@ describe('SignupPage', () => {
         expect(mockedSignup).toHaveBeenCalledTimes(1);
       },
     );
+
+    async function submitRefused(error: Error): Promise<void> {
+      mockedSignup.mockRejectedValueOnce(error);
+      render(<SignupPage />);
+      completeConsentStep();
+      fillAccountForm();
+      fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
+      await waitFor(() => expect(mockedSignup).toHaveBeenCalledTimes(1));
+    }
+
+    it('puts an email the server refuses on the email field, not the raw request error', async () => {
+      // The gateway's 422 names the field and no reason: a reserved domain such
+      // as .test passes the form's check but not the server's.
+      await submitRefused(new APIError('VALIDATION_ERROR', 'Invalid request: body.email', 422));
+
+      expect(
+        await screen.findByText(
+          'This email address cannot be used. Enter one that can receive mail.',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByLabelText('Email')).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByText(/Invalid request/)).not.toBeInTheDocument();
+    });
+
+    it('marks every refused field it knows', async () => {
+      await submitRefused(
+        new APIError('VALIDATION_ERROR', 'Invalid request: body.email, body.user_name', 422),
+      );
+
+      expect(await screen.findByText('Check this field and try again.')).toBeInTheDocument();
+      expect(screen.getByLabelText(/^Nickname/)).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByLabelText('Email')).toHaveAttribute('aria-invalid', 'true');
+    });
+
+    it('keeps any other refusal as the form error', async () => {
+      await submitRefused(new APIError('UNKNOWN_ERROR', 'This email domain is not allowed', 400));
+
+      expect(await screen.findByText('This email domain is not allowed')).toBeInTheDocument();
+      expect(screen.getByLabelText('Email')).not.toHaveAttribute('aria-invalid', 'true');
+    });
   });
 });

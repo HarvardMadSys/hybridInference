@@ -811,9 +811,17 @@
     "source": "Email",
     "text": "邮箱"
   },
+  "auth.signup.email_refused": {
+    "source": "This email address cannot be used. Enter one that can receive mail.",
+    "text": "这个邮箱地址不能使用，请填写一个能正常收信的邮箱。"
+  },
   "auth.signup.fast_track": {
     "source": "Open to {org} students — sign up with your @{domain} email for instant access. Everyone else: please describe your use case below — we review and approve manually.",
     "text": "{org} 的学生用 @{domain} 邮箱注册，可以直接开通。其他人请在下面写写你的用途，我们会人工审核。"
+  },
+  "auth.signup.field_refused": {
+    "source": "Check this field and try again.",
+    "text": "请检查这一项后重试。"
   },
   "auth.signup.have_account": {
     "source": "Already have an account?",
