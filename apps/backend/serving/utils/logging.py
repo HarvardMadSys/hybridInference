@@ -231,6 +231,30 @@ _STRUCTURED_LOG_KEYS = (
     "handoff_state",
     "handoff_in_flight",
     "handoff_refused_after_seal",
+    # A model whose local route is kept by its router (routing/greedy.py) or by
+    # an admission process beside its engine (routing/nimbus.py, and the
+    # Messages surface for both). ``route_offload`` says which ``router`` and
+    # ``surface`` sent a request to the cloud; after a decline, the process's
+    # own id for it (``engine_request_id``) and the first-token budget it had
+    # left (``ttft_left_ms``); or what in the request the route could not serve
+    # as asked (``unsupported``). ``engine_admission_sent``
+    # (serving/adapters/engine_admission.py) is what the process was told with
+    # a dispatch: next to ``elapsed_ms``, the cloud's first-token time
+    # (``remote_ttft_ms``), the prompt estimate it was computed from
+    # (``estimated_prompt_tokens``) and the line it was computed with
+    # (``remote_ttft_fixed_ms``, ``remote_ttft_per_token_ms``), to set beside
+    # the process's own record of the request. ``problems`` are the reasons
+    # ``nimbus_routes_invalid`` gives.
+    "router",
+    "surface",
+    "unsupported",
+    "engine_request_id",
+    "ttft_left_ms",
+    "remote_ttft_ms",
+    "remote_ttft_fixed_ms",
+    "remote_ttft_per_token_ms",
+    "estimated_prompt_tokens",
+    "problems",
 )
 
 
