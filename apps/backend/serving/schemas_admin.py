@@ -3117,6 +3117,10 @@ class AddSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimporte
 # ---------------------------------------------------------------------------
 
 
+#: The longest name a provider can be given in the registry, built-in or custom.
+PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120
+
+
 class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
     """Provider registry row for the admin Providers overview."""
 
@@ -3161,7 +3165,7 @@ class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     """Request body for creating an admin-managed custom provider."""
 
     provider: str = Field(..., min_length=1, max_length=64)
-    display_name: str = Field(..., min_length=1, max_length=120)
+    display_name: str = Field(..., min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH)
     adapter_kind: Literal["openai_compat"] = "openai_compat"
     default_base_url: str = Field(..., min_length=1, max_length=2048)
     api_key: str = Field(..., min_length=1, max_length=4096)
@@ -3172,7 +3176,9 @@ class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
 class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
     """Request body for updating an admin-managed provider definition."""
 
-    display_name: str | None = Field(None, min_length=1, max_length=120)
+    display_name: str | None = Field(
+        None, min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH
+    )
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)

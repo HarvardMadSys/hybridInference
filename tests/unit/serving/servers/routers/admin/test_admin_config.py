@@ -841,6 +841,30 @@ def test_a_restored_boolean_is_stored_the_way_the_admin_api_writes_it(word, stor
     assert _validate_site_setting(item) == ("user_auth_enabled", stored, "bool")
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("provider_display_name:zai", "   "),
+        ("provider_display_name:zai", "x" * 121),
+        ("provider_display_name:", "Z.ai"),
+        ("provider_display_name:Not A Slug", "Z.ai"),
+    ],
+)
+def test_a_restored_provider_name_is_held_to_what_the_registry_accepts(key, value) -> None:
+    """A name given to a built-in provider is restored only as Admin would store it."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    accepted = ConfigBackupSiteSetting(key="provider_display_name:zai", value=" Z.ai ")
+    assert _validate_site_setting(accepted) == ("provider_display_name:zai", "Z.ai", "str")
+
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(key=key, value=value, value_type="str"))
+    assert exc_info.value.status_code == 400
+
+
 @pytest.mark.asyncio
 async def test_restore_replaces_the_signup_domain_allowlist_and_refreshes_resolvers(
     console_admin,

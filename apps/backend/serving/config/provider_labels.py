@@ -8,6 +8,11 @@ same kind — e.g. two local GPU boxes both served by vLLM — stay separate
 cohorts in the dashboard instead of collapsing into one row. See
 ``serving.servers.registry`` for the parsing side.
 
+An administrator can rename a built-in provider in Admin → Providers. That
+name is a ``site_settings`` row, read on every request so each backend process
+shows it as soon as it is saved, and it wins over every other name a built-in
+provider has. A custom provider keeps its name on its definition instead.
+
 This module is deliberately a leaf: it imports no admin router, so both the
 routing layer and the admin endpoints can use it without an import cycle.
 """
@@ -15,6 +20,10 @@ routing layer and the admin endpoints can use it without an import cycle.
 from __future__ import annotations
 
 from typing import Any
+
+from serving.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 # Display names for labels that ship with the gateway. A route-level
 # ``provider_display_name`` in models.yaml and admin-created custom provider
@@ -42,6 +51,22 @@ BUILT_IN_DISPLAY_NAMES: dict[str, str] = {
 # route_metadata key carrying the operator-supplied display name for a
 # relabelled route. Written by the registry, read here.
 DISPLAY_NAME_METADATA_KEY = "provider_display_name"
+
+#: ``site_settings`` key prefix of the name an administrator gave a built-in
+#: provider; the provider label follows it.
+DISPLAY_NAME_SETTING_PREFIX = "provider_display_name:"
+
+
+def display_name_setting_key(provider: str) -> str:
+    """Return the ``site_settings`` key holding the name given to *provider*."""
+    return f"{DISPLAY_NAME_SETTING_PREFIX}{provider}"
+
+
+def provider_from_display_name_setting_key(key: str) -> str | None:
+    """Return the provider a display-name setting key names; None for any other key."""
+    if not key.startswith(DISPLAY_NAME_SETTING_PREFIX):
+        return None
+    return key[len(DISPLAY_NAME_SETTING_PREFIX) :] or None
 
 
 def humanize_provider(provider: str) -> str:
@@ -89,9 +114,61 @@ def resolve_display_names(router_obj: Any) -> dict[str, str]:
     Precedence, highest first: a route-level ``provider_display_name`` in
     models.yaml, an admin-created custom provider definition, then the built-in
     table. Labels with no known name are absent from the result — callers fall
-    back to showing the raw label rather than a guessed one.
+    back to showing the raw label rather than a guessed one. A view that has
+    the operational store uses :func:`provider_display_names`, which adds the
+    names administrators gave built-in providers.
     """
     names = dict(BUILT_IN_DISPLAY_NAMES)
     names.update(_custom_display_names())
     names.update(display_names_from_router(router_obj))
+    return names
+
+
+async def display_name_overrides(op_store: Any) -> dict[str, str]:
+    """Map provider label → the name an administrator gave it in the registry.
+
+    Read from *op_store* on every call, with one scan of ``site_settings``:
+    every caller is an admin view. A hot or non-admin path would need a cached
+    read instead. The names are cosmetic, so a store that cannot be read leaves
+    every provider its other names instead of failing the view that asked.
+    """
+    if op_store is None:
+        return {}
+    try:
+        rows = await op_store.list_settings()
+    except Exception:
+        logger.warning("Provider names could not be read; showing the defaults", exc_info=True)
+        return {}
+    names: dict[str, str] = {}
+    for row in rows:
+        provider = provider_from_display_name_setting_key(str(row.get("key") or ""))
+        value = row.get("value")
+        if provider and isinstance(value, str) and value.strip():
+            names[provider] = value.strip()
+    return names
+
+
+async def built_in_display_name_overrides(op_store: Any) -> dict[str, str]:
+    """Return :func:`display_name_overrides` less the labels of custom providers.
+
+    A custom provider's definition holds its name, so a row left for one, from
+    before it was created or by a restored backup, does not rename it. That
+    includes a definition kept at boot although a route label claims its slug,
+    which the registry lists as built-in; the registry reads names by this same
+    rule, and refuses to store one for such a provider.
+    """
+    from serving.adapters import provider_registry
+
+    names = await display_name_overrides(op_store)
+    for definition in provider_registry.list_provider_definitions():
+        names.pop(definition.provider, None)
+    return names
+
+
+async def provider_display_names(services: Any) -> dict[str, str]:
+    """Return :func:`resolve_display_names` with administrator-given names on top."""
+    names = resolve_display_names(getattr(services, "router", None))
+    names.update(
+        await built_in_display_name_overrides(getattr(services, "operational_store", None))
+    )
     return names

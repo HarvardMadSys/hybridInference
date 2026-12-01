@@ -26,6 +26,10 @@ from serving.config.offload_routes import (
     OFFLOAD_ROUTE_VALUE_TYPE,
     decode_offload_policy,
 )
+from serving.config.provider_labels import (
+    DISPLAY_NAME_SETTING_PREFIX,
+    provider_from_display_name_setting_key,
+)
 from serving.config.route_states import RouteState
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
@@ -53,6 +57,7 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.settings import VALID_ROLES
 from serving.observability import alert_mutes
 from serving.observability.alert_snooze import SNOOZE_SETTING_KEY, init_alert_snooze
+from serving.schemas_admin import PROVIDER_DISPLAY_NAME_MAX_LENGTH
 from serving.schemas_config import (
     ConfigBackupAppConfigRow,
     ConfigBackupDisabledEnvKey,
@@ -86,6 +91,7 @@ from serving.servers.deps import (
 )
 from serving.servers.request_body import json_body_after, json_body_schema
 from serving.servers.routers.admin.provider_definitions import (
+    PROVIDER_SLUG_RE,
     _config_managed_provider_names,
     _configured_provider_specs,
     config_route_provider_labels,
@@ -316,6 +322,19 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
 
     if key in {USAGE_INSIGHTS_API_KEY, USAGE_INSIGHTS_MODEL}:
         return key, value, value_type
+
+    if key.startswith(DISPLAY_NAME_SETTING_PREFIX):
+        # Held to what Admin → Providers accepts when it stores the name.
+        provider = provider_from_display_name_setting_key(key)
+        name = value.strip()
+        if (
+            provider is None
+            or not PROVIDER_SLUG_RE.fullmatch(provider)
+            or not name
+            or len(name) > PROVIDER_DISPLAY_NAME_MAX_LENGTH
+        ):
+            raise HTTPException(status_code=400, detail=f"invalid provider name setting {key!r}")
+        return key, name, "str"
 
     return key, value, value_type
 

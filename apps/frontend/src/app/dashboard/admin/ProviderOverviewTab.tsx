@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import type {
@@ -21,6 +22,7 @@ import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
+import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
 
 function slugify(value: string): string {
   return value
@@ -449,11 +451,13 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     () => JSON.stringify([baseUrl.trim(), apiKey.trim(), probeModelId.trim()]),
     [baseUrl, apiKey, probeModelId],
   );
+  // A built-in provider's routes each set their own Base URL, edited in
+  // Routing, so only its name is edited here.
   const customProvider = provider?.source === 'custom';
-  const baseUrlChanged = provider != null && baseUrl.trim() !== provider.default_base_url;
-  const baseUrlNeedsProbe = baseUrlChanged && customProvider;
+  const baseUrlChanged =
+    customProvider && provider != null && baseUrl.trim() !== provider.default_base_url;
   const probeCurrent = probeResult != null && verifiedSignature === signature;
-  const canProbe = baseUrlNeedsProbe && baseUrl.trim() && apiKey.trim() && probeModelId.trim();
+  const canProbe = baseUrlChanged && baseUrl.trim() && apiKey.trim() && probeModelId.trim();
 
   if (!provider) return null;
 
@@ -461,7 +465,10 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
   // new Base URL and are not stored, so they are not changes of their own.
   const changes = diffFields(
     { display_name: provider.display_name, default_base_url: provider.default_base_url },
-    { display_name: displayName.trim(), default_base_url: baseUrl.trim() },
+    {
+      display_name: displayName.trim(),
+      default_base_url: customProvider ? baseUrl.trim() : provider.default_base_url,
+    },
     [
       { key: 'display_name', label: 'Display name' },
       { key: 'default_base_url', label: 'Base URL' },
@@ -498,11 +505,11 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       setSaveError('Display name is required.');
       return;
     }
-    if (!baseUrl.trim()) {
+    if (customProvider && !baseUrl.trim()) {
       setSaveError('Base URL is required.');
       return;
     }
-    if (baseUrlNeedsProbe && !probeCurrent) {
+    if (baseUrlChanged && !probeCurrent) {
       setSaveError('Probe the new Base URL with an API key and probe model before saving.');
       return;
     }
@@ -512,10 +519,8 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     };
     if (baseUrlChanged) {
       payload.default_base_url = baseUrl.trim();
-      if (baseUrlNeedsProbe) {
-        payload.api_key = apiKey.trim();
-        payload.probe_model_id = probeModelId.trim();
-      }
+      payload.api_key = apiKey.trim();
+      payload.probe_model_id = probeModelId.trim();
     }
     const failure = await writes.perform({
       run: async () => {
@@ -581,20 +586,48 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
               >
                 Base URL
               </label>
-              <input
-                id="edit-provider-base-url"
-                value={baseUrl}
-                onChange={(event) => {
-                  setBaseUrl(event.target.value);
-                  resetProbe();
-                }}
-                disabled={saving}
-                className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
-                required
-              />
+              {customProvider ? (
+                <input
+                  id="edit-provider-base-url"
+                  value={baseUrl}
+                  onChange={(event) => {
+                    setBaseUrl(event.target.value);
+                    resetProbe();
+                  }}
+                  disabled={saving}
+                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
+                  required
+                />
+              ) : (
+                <>
+                  <input
+                    id="edit-provider-base-url"
+                    value={provider.default_base_url}
+                    placeholder="Set by each route"
+                    disabled
+                    aria-describedby="edit-provider-base-url-help"
+                    className="mt-1 w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 font-mono text-[13px] text-gray-500"
+                  />
+                  <p
+                    id="edit-provider-base-url-help"
+                    className="mt-1 text-[11px] leading-5 text-gray-400"
+                  >
+                    A built-in provider&apos;s routes each set their own Base URL. Change one on its
+                    route in{' '}
+                    <Link
+                      href={ADMIN_ROUTING_PATH}
+                      prefetch={false}
+                      className="font-medium text-gray-600 underline hover:text-gray-900"
+                    >
+                      Routing
+                    </Link>
+                    .
+                  </p>
+                </>
+              )}
             </div>
 
-            {baseUrlNeedsProbe && (
+            {baseUrlChanged && (
               <div className="space-y-2">
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
@@ -933,16 +966,14 @@ export function ProviderOverviewTab({
                           >
                             Manage keys
                           </button>
-                          {custom && (
-                            <button
-                              type="button"
-                              onClick={() => setEditTarget(provider)}
-                              aria-label={`Edit ${provider.display_name}`}
-                              className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-gray-700 hover:bg-gray-100"
-                            >
-                              Edit
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setEditTarget(provider)}
+                            aria-label={`Edit ${provider.display_name}`}
+                            className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-gray-700 hover:bg-gray-100"
+                          >
+                            Edit
+                          </button>
                           <button
                             type="button"
                             disabled={custom && hasLinkedModels}

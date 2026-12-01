@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from routing.endpoints import endpoint_id_for_adapter
 from serving.admin.provider_quotas import gather_all
 from serving.audit import AuditActor, AuditTarget
-from serving.config.provider_labels import resolve_display_names
+from serving.config.provider_labels import built_in_display_name_overrides, provider_display_names
 from serving.schemas_admin import (
     AdminProviderQuotasResponse,
     ListRoutableProvidersResponse,
@@ -135,11 +135,22 @@ async def admin_provider_quotas(
     op_store=Depends(get_operational_store),
     services=Depends(get_services),
 ) -> AdminProviderQuotasResponse:
-    """Return current quota status for each upstream LLM provider."""
+    """Return current quota status for each upstream LLM provider.
+
+    A card is named as the registry above it names its provider: a name given
+    to the provider there replaces the one its quota fetcher reports, keeping
+    the key's number when the provider has several keys.
+    """
     providers = await gather_all(op_store, services)
     disabled = await _disabled_provider_set(op_store)
+    renamed = await built_in_display_name_overrides(op_store)
     for provider in providers:
         provider.disabled = provider.name in disabled
+        name = renamed.get(provider.name)
+        if name:
+            provider.display_name = (
+                name if provider.key_index is None else f"{name} #{provider.key_index}"
+            )
     return AdminProviderQuotasResponse(
         generated_at=datetime.now(UTC),
         providers=providers,
@@ -160,7 +171,7 @@ async def admin_list_routable_providers(
     for provider in disabled:
         by_provider.setdefault(provider, (set(), set()))
 
-    display_names = resolve_display_names(services.router)
+    display_names = await provider_display_names(services)
     providers = [
         RoutableProvider(
             provider=provider,
@@ -350,7 +361,7 @@ async def admin_provider_stats(
 
     # Only ship names for labels this response mentions; the dropdown spans the
     # retained table, which can include labels no longer in models.yaml.
-    all_names = resolve_display_names(services.router)
+    all_names = await provider_display_names(services)
     display_names = {p: all_names[p] for p in providers if p in all_names}
 
     return ProviderStatsResponse(
@@ -563,7 +574,7 @@ async def admin_provider_observability(
     total_errors = max(totals.error_count, 1)
     return ProviderObservabilityResponse(
         provider=provider,
-        provider_display_name=resolve_display_names(services.router).get(provider),
+        provider_display_name=(await provider_display_names(services)).get(provider),
         window=ProviderObservabilityWindow.model_validate({"from": start, "to": end}),
         bucket_minutes=bucket_minutes,
         totals=totals,
@@ -647,7 +658,7 @@ async def admin_provider_token_usage(
             end,
         )
 
-    display_names = resolve_display_names(services.router)
+    display_names = await provider_display_names(services)
     out_rows: list[ProviderTokenUsageRow] = []
     for row in rows:
         row_dict = dict(row)
