@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import copy
 import re
-import time
-from typing import Any
+import tracemalloc
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from serving.storage import bounded_log
 from serving.storage.bounded_log import (
     LOGGED_CONTENT_MAX_CHARS,
     LOGGED_ERROR_MAX_CHARS,
@@ -24,9 +25,51 @@ from serving.storage.bounded_log import (
     json_size_within,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
 #: The failed-request alerter's exclusion for not-found rows
 #: (``error NOT ILIKE 'Model ''%'' not found'``), as a regex.
 _NOT_FOUND = re.compile(r"Model '.*' not found", re.DOTALL | re.IGNORECASE)
+
+# The "bounded by the budget, not the input" tests count the work done instead
+# of timing it: a wall-clock bound fails on a loaded CI runner (0.59s against
+# 0.5s once, on a walk that takes 0.03s on an idle machine).
+
+
+class _CountingList(list[Any]):
+    """A list that counts the entries read from it."""
+
+    reads = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        for item in super().__iter__():
+            self.reads += 1
+            yield item
+
+
+class _CountingDict(dict[Any, Any]):
+    """A dict that counts the items read from it."""
+
+    reads = 0
+
+    def items(self) -> Any:  # type: ignore[override]
+        for item in super().items():
+            self.reads += 1
+            yield item
+
+
+def _count_summary_visits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count every node a :func:`bounded_json` summary visits, at any depth."""
+    visits = [0]
+    visit = bounded_log._Summary.copy
+
+    def counted(self: Any, node: Any, depth: int) -> Any:
+        visits[0] += 1
+        return visit(self, node, depth)
+
+    monkeypatch.setattr(bounded_log._Summary, "copy", counted)
+    return visits
 
 
 def _messages(count: int, size: int) -> list[dict[str, Any]]:
@@ -109,13 +152,15 @@ def test_values_that_are_not_json_are_never_stringified() -> None:
     ],
     ids=["many-dicts", "many-strings", "wide-dict", "nested"],
 )
-def test_the_work_is_bounded_by_the_budget_not_the_input(value: Any) -> None:
-    started = time.perf_counter()
+def test_the_work_is_bounded_by_the_budget_not_the_input(
+    value: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    visits = _count_summary_visits(monkeypatch)
     copied, cut = bounded_json(value)
-    elapsed = time.perf_counter() - started
     assert cut is True
-    # A full walk of these inputs takes seconds; the summary stops at its budget.
-    assert elapsed < 0.5
+    # These inputs hold 400 000 to 2 000 000 nodes. Every visit spends at least
+    # two characters of the budget, so the summary stops after budget / 2.
+    assert visits[0] <= REJECTED_LOG_MAX_CHARS // 2
     assert len(repr(copied)) < 4 * REJECTED_LOG_MAX_CHARS
 
 
@@ -297,28 +342,59 @@ def test_a_large_ignored_key_is_dropped_too() -> None:
     assert list(bound_log_payload(row)["request_payload"]) == ["model", "messages", "max_tokens"]
 
 
-def test_a_body_with_countless_fields_keeps_the_first_ones() -> None:
+def test_a_body_with_countless_fields_keeps_the_first_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     row = _served(**{f"f{i}": i for i in range(100_000)})
-    started = time.perf_counter()
+    measured = [0]
+    measure = bounded_log.json_size_within
+
+    def counted(value: Any, max_chars: int) -> int | None:
+        measured[0] += 1
+        return measure(value, max_chars)
+
+    monkeypatch.setattr(bounded_log, "json_size_within", counted)
     body = bound_log_payload(row)["request_payload"]
-    assert time.perf_counter() - started < 0.5
     assert body["model"] == "m"
     assert 0 < len(body) < 1000
+    # Sizing a field is the costly step: it stops after the first _MAX_FIELDS
+    # fields outside the conversation, plus one for the conversation and one for
+    # the prompt column, whatever the body holds.
+    assert measured[0] <= bounded_log._MAX_FIELDS + 2
 
 
 @pytest.mark.parametrize(
-    "value",
+    "make",
     [
-        ["x"] * 5_000_000,
-        {f"k{i}": i for i in range(1_000_000)},
-        "s" * 50_000_000,
+        lambda: _CountingList(["x"] * 5_000_000),
+        lambda: _CountingDict({f"k{i}": i for i in range(1_000_000)}),
     ],
-    ids=["long-list", "wide-dict", "long-text"],
+    ids=["long-list", "wide-dict"],
 )
-def test_measuring_a_value_stops_at_the_budget(value: Any) -> None:
-    started = time.perf_counter()
+def test_measuring_a_value_stops_at_the_budget(make: Callable[[], Any]) -> None:
+    # Built per run, so a repeated run counts from zero.
+    value = make()
     assert json_size_within(value, LOGGED_FIELDS_MAX_CHARS) is None
-    assert time.perf_counter() - started < 0.1
+    # Every entry costs at least four characters, so the count passes the
+    # budget within budget / 4 of them, out of millions.
+    assert 0 < value.reads <= LOGGED_FIELDS_MAX_CHARS // 4 + 1
+
+
+def test_measuring_long_text_reads_only_its_length() -> None:
+    class Text(str):
+        def __iter__(self) -> Iterator[str]:  # pragma: no cover - must not be called
+            raise AssertionError("iterated")
+
+    text = Text("s" * 50_000_000)
+    tracemalloc.start()
+    try:
+        assert json_size_within(text, LOGGED_FIELDS_MAX_CHARS) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # __iter__ catches a walk in Python; the allocation peak catches a copy or
+    # an encoding made in C (json.dumps, .encode()), which would take 50 MB.
+    assert peak < 1_000_000
 
 
 def test_measuring_refuses_nesting_past_what_a_summary_follows() -> None:
