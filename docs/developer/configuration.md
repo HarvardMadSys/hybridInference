@@ -180,6 +180,14 @@ errors, cache hits and throughput.
 Credentials are write-only. Built-in adapter kinds and catalog-owned provider
 names are reserved.
 
+Editing a built-in provider, one the catalog or the gateway declares or that
+only routes added in **Routing** use, renames it in every Admin view. Every
+backend process shows the new name at once, without a restart. The name is
+stored with the runtime settings, so a configuration backup carries it;
+setting the original name again removes the stored one. Each of a built-in
+provider's routes keeps its own Base URL, which you change on that route in
+**Routing**. A custom provider's name and Base URL are edited together.
+
 A provider's Base URL may name any host, private and loopback addresses
 included, so you can add a self-hosted engine (vLLM, SGLang, Ollama). Cloud
 instance metadata addresses are always refused, in every spelling. A failed

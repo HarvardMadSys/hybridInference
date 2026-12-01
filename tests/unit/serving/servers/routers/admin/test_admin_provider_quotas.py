@@ -559,6 +559,40 @@ class TestProviderQuotasRoute:
         assert body["providers"][0]["key_masked"] == _mask_key("alpha-key-0123456789")
         assert body["providers"][1]["error"] == "not_configured"
 
+    @pytest.mark.asyncio
+    async def test_route_names_cards_as_the_registry_names_their_provider(self, admin_app):
+        """A name given to a provider in the registry replaces its fetcher's,
+        and a provider with several keys keeps each card's number."""
+
+        async def _fake_admin() -> str:
+            return "admin@test"
+
+        admin_app.dependency_overrides[verify_admin_access] = _fake_admin
+        admin_app.state.services.operational_store.list_settings = AsyncMock(
+            return_value=[{"key": "provider_display_name:alpha", "value": "Alpha Pro"}]
+        )
+        keys = [(1, "alpha-key-1111111111111111"), (2, "alpha-key-2222222222222222")]
+        _register_fake(
+            "alpha",
+            "Alpha",
+            _process_multi_key_results(
+                "alpha", "Alpha", keys, [_result("alpha", "Alpha"), _result("alpha", "Alpha")]
+            ),
+        )
+        _register_fake("beta", "Beta", [_result("beta", "Beta", key="beta-key-0123456789")])
+
+        transport = ASGITransport(app=admin_app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/admin/provider-quotas")
+        admin_app.dependency_overrides.clear()
+
+        assert resp.status_code == 200
+        assert [p["display_name"] for p in resp.json()["providers"]] == [
+            "Alpha Pro #1",
+            "Alpha Pro #2",
+            "Beta",
+        ]
+
 
 class TestPerKeyRef:
     def test_key_ref_matches_env_key_id_hash(self):

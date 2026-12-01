@@ -19,7 +19,7 @@ from serving.analytics import duplicate_accounts
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import sso_accounts
 from serving.auth.two_factor import admin_two_factor_required, has_authenticator
-from serving.config.provider_labels import resolve_display_names
+from serving.config.provider_labels import provider_display_names
 from serving.config.settings import ROLE_RANK, get_settings
 from serving.exceptions import AmbiguousAPIKeyError, HardDeleteStateChanged, LoginNameTakenError
 from serving.model_access import (
@@ -341,7 +341,7 @@ async def list_user_filter_providers(
         raise HTTPException(500, "Database not configured")
     logged = set(await op_store.list_user_activity_providers(days=30))
     routable = set(_enumerate_routable_providers(services.router))
-    display_names = resolve_display_names(services.router)
+    display_names = await provider_display_names(services)
     return ListUserFilterProvidersResponse(
         providers=[
             UserFilterProvider(

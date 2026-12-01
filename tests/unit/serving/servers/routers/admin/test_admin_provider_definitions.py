@@ -14,11 +14,30 @@ from tests.fixtures.audit import ADMIN_ACTOR
 
 
 class FakeProviderDefinitionStore:
-    def __init__(self, rows: dict[str, ProviderDefinitionRow] | None = None):
+    def __init__(
+        self,
+        rows: dict[str, ProviderDefinitionRow] | None = None,
+        settings: dict[str, str] | None = None,
+    ):
         self.rows = rows or {}
         self.upserts: list[dict[str, object]] = []
         self.deleted_keys: list[str] = []
         self.disabled_providers: list[str] = []
+        self.settings: dict[str, str] = dict(settings or {})
+
+    async def get_setting(self, key: str):
+        if key not in self.settings:
+            return None
+        return {"key": key, "value": self.settings[key], "value_type": "str"}
+
+    async def set_setting(self, key: str, value: str, value_type: str, updated_by) -> None:
+        self.settings[key] = value
+
+    async def delete_setting(self, key: str) -> bool:
+        return self.settings.pop(key, None) is not None
+
+    async def list_settings(self):
+        return [{"key": key, "value": value} for key, value in self.settings.items()]
 
     async def get_provider_definition(self, provider: str):
         return self.rows.get(provider)
@@ -97,36 +116,178 @@ def _services_with_runtime_provider(provider: str, model_id: str = "runtime-mode
     return SimpleNamespace(router=SimpleNamespace(routes={model_id: route}))
 
 
-@pytest.mark.asyncio
-async def test_update_builtin_provider_is_rejected(monkeypatch):
-    store = FakeProviderDefinitionStore()
-    config_spec = provider_definitions.ConfigProviderSpec(
+_KIMI_NAME_KEY = "provider_display_name:kimi"
+
+
+@pytest.fixture
+def kimi_built_in(monkeypatch):
+    """Declare a catalog provider, kimi, and record the audit entries written."""
+    spec = provider_definitions.ConfigProviderSpec(
         provider="kimi",
         adapter_kind="kimi",
         default_base_url="https://api.moonshot.ai/v1",
         model_ids=frozenset(["kimi-test"]),
     )
+    audits: list[tuple[str, dict]] = []
+
+    async def audit(_store, *, action, details, actor, target):
+        assert target.type == "provider"
+        audits.append((action, details))
+
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {"kimi": spec})
+    monkeypatch.setattr(provider_definitions, "log_admin_action", audit)
+    monkeypatch.setattr(
+        provider_definitions.dynamic_keys, "get_registered_base_urls", lambda _provider: []
+    )
+    return audits
+
+
+async def _rename(store, provider: str, services=None, **fields):
+    return await provider_definitions.update_provider_definition(
+        provider,
+        UpdateProviderDefinitionRequest(**fields),
+        admin_id="admin",
+        actor=ADMIN_ACTOR,
+        op_store=store,
+        services=services or _empty_services(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_provider_is_renamed_in_the_registry(kimi_built_in):
+    """A built-in provider's new name is stored on its own: no definition row,
+    which would make it a custom provider, and no catalog edit, which would
+    wait for a restart. The registry shows it at once."""
+    store = FakeProviderDefinitionStore()
+
+    item = await _rename(store, "kimi", display_name="  Kimi Coding  ")
+
+    assert item.source == "built_in"
+    assert item.display_name == "Kimi Coding"
+    assert item.default_base_url == "https://api.moonshot.ai/v1"
+    assert item.models_count == 1
+    assert store.settings == {_KIMI_NAME_KEY: "Kimi Coding"}
+    assert store.upserts == []
+    assert kimi_built_in == [
+        (
+            "provider_definition.update",
+            {
+                "provider": "kimi",
+                "source": "built_in",
+                "display_name": "Kimi Coding",
+                "previous_display_name": "Kimi",
+            },
+        )
+    ]
+    listed = await provider_definitions.list_provider_definitions(
+        _admin_id="admin", op_store=store, services=_empty_services()
+    )
+    assert [(p.provider, p.display_name, p.source) for p in listed.providers] == [
+        ("kimi", "Kimi Coding", "built_in")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_provider_renamed_back_to_its_own_name_follows_its_catalog(
+    kimi_built_in,
+):
+    store = FakeProviderDefinitionStore(settings={_KIMI_NAME_KEY: "Kimi Coding"})
+
+    item = await _rename(store, "kimi", display_name="Kimi")
+
+    assert item.display_name == "Kimi"
+    assert store.settings == {}
+    assert [details["previous_display_name"] for _, details in kimi_built_in] == ["Kimi Coding"]
+
+
+@pytest.mark.asyncio
+async def test_the_same_name_is_not_a_change_for_a_built_in_provider(kimi_built_in):
+    store = FakeProviderDefinitionStore(settings={_KIMI_NAME_KEY: "Kimi Coding"})
+
+    item = await _rename(store, "kimi", display_name="Kimi Coding")
+
+    assert item.display_name == "Kimi Coding"
+    assert store.settings == {_KIMI_NAME_KEY: "Kimi Coding"}
+    assert kimi_built_in == []
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_providers_base_url_stays_with_its_routes(kimi_built_in):
+    """Each route of a built-in provider sets its own Base URL. A new one is
+    refused, where storing it would change only what the registry shows; the
+    Base URL it already has is no change."""
+    store = FakeProviderDefinitionStore()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _rename(
+            store, "kimi", display_name="Kimi Coding", default_base_url="https://kimi.test/v1"
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "Routing" in exc_info.value.detail
+    assert store.settings == {}
+    assert kimi_built_in == []
+
+    item = await _rename(
+        store, "kimi", display_name="Kimi Coding", default_base_url="https://api.moonshot.ai/v1"
+    )
+    assert item.display_name == "Kimi Coding"
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_provider_cannot_be_given_a_blank_name(kimi_built_in):
+    store = FakeProviderDefinitionStore(settings={_KIMI_NAME_KEY: "Kimi Coding"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _rename(store, "kimi", display_name="   ")
+
+    assert exc_info.value.status_code == 422
+    assert store.settings == {_KIMI_NAME_KEY: "Kimi Coding"}
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_definition_row_does_not_make_a_built_in_provider_custom(kimi_built_in):
+    """A row left under a built-in slug is ignored by the list, so the rename
+    must not take the custom path and write that row instead."""
+    legacy = ProviderDefinitionRow(
+        provider="kimi",
+        display_name="Legacy Kimi",
+        adapter_kind="openai_compat",
+        default_base_url="https://legacy-kimi.test/v1",
+        status="active",
+        created_at=None,  # type: ignore[arg-type]
+        updated_at=None,  # type: ignore[arg-type]
+    )
+    store = FakeProviderDefinitionStore({"kimi": legacy})
+
+    item = await _rename(store, "kimi", display_name="Kimi Coding")
+
+    assert item.source == "built_in"
+    assert item.display_name == "Kimi Coding"
+    assert store.upserts == []
+    assert store.settings == {_KIMI_NAME_KEY: "Kimi Coding"}
+
+
+@pytest.mark.asyncio
+async def test_a_provider_only_live_routes_name_can_be_renamed(monkeypatch):
+    """A provider served only by routes added in Routing has no catalog entry
+    and no definition, and is still listed, and renamed, as built-in."""
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
 
     async def noop_audit(*_args, **_kwargs):
         return None
 
-    monkeypatch.setattr(
-        provider_definitions, "_configured_provider_specs", lambda: {"kimi": config_spec}
-    )
     monkeypatch.setattr(provider_definitions, "log_admin_action", noop_audit)
+    store = FakeProviderDefinitionStore()
+    services = _services_with_runtime_provider("zai")
 
+    item = await _rename(store, "zai", services=services, display_name="Z.ai")
+
+    assert (item.provider, item.display_name, item.source) == ("zai", "Z.ai", "built_in")
+    assert store.settings == {"provider_display_name:zai": "Z.ai"}
     with pytest.raises(HTTPException) as exc_info:
-        await provider_definitions.update_provider_definition(
-            "kimi",
-            UpdateProviderDefinitionRequest(display_name="Kimi Coding"),
-            admin_id="admin",
-            actor=ADMIN_ACTOR,
-            op_store=store,
-            services=_empty_services(),
-        )
-
-    assert exc_info.value.status_code == 409
-    assert store.upserts == []
+        await _rename(store, "nobody", services=services, display_name="Nobody")
+    assert exc_info.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -142,7 +303,9 @@ async def test_delete_builtin_provider_removes_catalog_routes_keys_and_disables(
     from serving.config.documents import encode
     from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
-    store = FakeProviderDefinitionStore()
+    store = FakeProviderDefinitionStore(
+        settings={_KIMI_NAME_KEY: "Kimi Coding", "provider_display_name:ollama": "Ollama Cloud"}
+    )
     config_spec = provider_definitions.ConfigProviderSpec(
         provider="kimi",
         adapter_kind="kimi",
@@ -226,6 +389,8 @@ async def test_delete_builtin_provider_removes_catalog_routes_keys_and_disables(
     stored = json.loads(config_store.rows["MODEL_CATALOG"].value)
     assert [model["id"] for model in stored["models"]] == ["shared", "other"]
     assert [route["kind"] for route in stored["models"][0]["route"]] == ["ollama"]
+    # The name given to it goes with it; another provider's stays.
+    assert store.settings == {"provider_display_name:ollama": "Ollama Cloud"}
 
 
 def test_remove_provider_from_document_keeps_other_providers_and_keys():
@@ -1288,7 +1453,10 @@ def _create_request(**overrides) -> CreateProviderDefinitionRequest:
 
 @pytest.mark.asyncio
 async def test_create_probes_then_stores_registers_and_pools_the_key(wiring):
+    # A name once given to a built-in provider by this slug: the new custom
+    # provider's definition holds its name from now on.
     store = _KeyStore()
+    store.settings["provider_display_name:acme"] = "Acme (built-in)"
 
     item = await provider_definitions.create_provider_definition(
         _create_request(),
@@ -1302,6 +1470,7 @@ async def test_create_probes_then_stores_registers_and_pools_the_key(wiring):
     [probe] = wiring["probes"]
     assert probe["default_base_url"] == "https://api.acme.test/v1"
     assert store.rows["acme"].display_name == "Acme"
+    assert store.settings == {}
     assert store.keys == [{"provider": "acme", "api_key": _KEY, "label": "Initial key"}]
     assert [row.provider for row in wiring["registered"]] == ["acme"]
     assert wiring["pooled"] == [("acme", _KEY)]

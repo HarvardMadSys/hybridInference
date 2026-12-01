@@ -108,6 +108,23 @@ async def test_list_routable_providers_aggregates_models_and_endpoints(admin_cli
 
 
 @pytest.mark.asyncio
+async def test_routable_providers_are_named_as_the_registry_names_them(admin_client):
+    client, op_store, _, _ = admin_client
+    op_store.list_settings = AsyncMock(
+        return_value=[{"key": "provider_display_name:zai", "value": "Z.ai Coding Plan"}]
+    )
+
+    response = await client.get(
+        "/admin/providers/routable",
+        headers={"Authorization": "Bearer test-admin"},
+    )
+
+    assert response.status_code == 200
+    names = {p["provider"]: p["display_name"] for p in response.json()["providers"]}
+    assert names == {"openrouter": "OpenRouter", "zai": "Z.ai Coding Plan"}
+
+
+@pytest.mark.asyncio
 async def test_disable_provider_persists_and_updates_resolver(admin_client):
     client, op_store, resolver, _ = admin_client
 
