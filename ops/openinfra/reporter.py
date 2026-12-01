@@ -882,6 +882,7 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
     )
     kv_bytes = prom_info_label(samples, "vllm:cache_config_info", "kv_cache_memory_bytes")
     kv_cache_gb = round(kv_bytes / 1024**3, 2) if kv_bytes else None
+    offload = _vllm_kv_offload(samples)
 
     out: dict[str, Any] = {
         "engine": "vllm",
@@ -937,27 +938,21 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
         "http_error_total": _sum_http_status(samples, ("4xx", "5xx")),
         # Cache SOURCE, which vLLM breaks out and the dashboard has columns for.
         # prompt_tokens_cached_by_source_total names the tier a cached prompt
-        # token came from: "device" is the on-GPU prefix cache and "host" is
-        # the CPU tier of KV offloading, sglang's device and host caches. An
-        # older vLLM has only prompt_tokens_by_source_total, where
-        # local_cache_hit is the GPU cache and external_kv_transfer whatever a
-        # KV connector supplied. Both read 0 rather than absent, so the column
-        # is an honest zero, not a gap.
+        # token came from: "device" is the on-GPU prefix cache, sglang's device
+        # cache. An older vLLM has only prompt_tokens_by_source_total, where
+        # local_cache_hit is the GPU cache. The host column is
+        # _vllm_host_cached_tokens(). Both read 0 rather than absent, so the
+        # column is an honest zero, not a gap.
         "device_cached_tokens_total": _first_present(
-            prom_sum_label(
-                samples, "vllm:prompt_tokens_cached_by_source_total", "source", "device"
-            ),
+            prom_sum_label(samples, _VLLM_CACHED_BY_SOURCE, "source", "device"),
             prom_sum_label(
                 samples, "vllm:prompt_tokens_by_source_total", "source", "local_cache_hit"
             ),
         ),
-        "host_cached_tokens_total": _first_present(
-            prom_sum_label(samples, "vllm:prompt_tokens_cached_by_source_total", "source", "host"),
-            prom_sum_label(
-                samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
-            ),
+        "host_cached_tokens_total": _vllm_host_cached_tokens(
+            samples, host_tier="hicache_host_total" in offload
         ),
-        **_vllm_kv_offload(samples),
+        **offload,
         **_latency_fields(
             samples,
             ttft="vllm:time_to_first_token_seconds",
@@ -1009,20 +1004,110 @@ def _first_present(*values: float | None) -> float | None:
     return next((v for v in values if v is not None), None)
 
 
+_VLLM_CACHED_BY_SOURCE = "vllm:prompt_tokens_cached_by_source_total"
+
+
+def _vllm_host_cached_tokens(
+    samples: list[tuple[str, dict[str, str], float]], host_tier: bool
+) -> float | None:
+    """Prompt tokens whose KV came from outside the GPU, for the host column.
+
+    With the CPU tier of KV offloading (*host_tier*) these are that tier's
+    hits, the "host" source of ``prompt_tokens_cached_by_source_total``, which
+    is sglang's host cache. Without it they are whatever a KV connector
+    supplied, ``prompt_tokens_by_source_total``'s ``external_kv_transfer``, as
+    before vLLM named tiers: a connector that reports no tier, LMCache or NIXL
+    for instance, counts its hits as ``external_unspecified``, never "host".
+    Each falls back to the other when its counter is absent.
+    """
+    tier = prom_sum_label(samples, _VLLM_CACHED_BY_SOURCE, "source", "host")
+    connector = prom_sum_label(
+        samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
+    )
+    return _first_present(tier, connector) if host_tier else _first_present(connector, tier)
+
+
+def _label_number(labels: dict[str, str], key: str) -> float | None:
+    """A numeric label, or None when it is absent, empty, "None" or not a number."""
+    raw = labels.get(key)
+    if raw in (None, "", "None"):
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _vllm_offload_pools(
+    samples: list[tuple[str, dict[str, str], float]],
+) -> dict[str, tuple[float, float | None]]:
+    """Each engine's CPU tier, as its (tokens, bytes), keyed by the ``engine`` label.
+
+    Every engine of a data-parallel server reports its own pool on
+    ``vllm:kv_offload_config_info``, so the server's tier is their sum, not
+    the first engine's.
+    """
+    pools: dict[str, tuple[float, float | None]] = {}
+    for name, labels, _v in samples:
+        if name != "vllm:kv_offload_config_info":
+            continue
+        tokens = _label_number(labels, "cpu_kv_cache_size_tokens")
+        if not tokens:
+            continue
+        size = _label_number(labels, "cpu_kv_cache_size_bytes")
+        engine = labels.get("engine", "")
+        held_tokens, held_bytes = pools.get(engine, (0.0, 0.0))
+        pools[engine] = (
+            held_tokens + tokens,
+            None if size is None or held_bytes is None else held_bytes + size,
+        )
+    return pools
+
+
+def _vllm_offload_stored_bytes(
+    samples: list[tuple[str, dict[str, str], float]], engine: str
+) -> float | None:
+    """The bytes *engine* has backed up to its CPU tier, or None without a counter.
+
+    ``vllm:kv_offload_store_bytes_total`` appears with the engine's first
+    store; ``vllm:kv_offload_total_bytes_total{transfer_type="GPU_to_CPU"}``,
+    which vLLM deprecated for it and still mirrors, exists from the start.
+    """
+    for name, extra in (
+        ("vllm:kv_offload_store_bytes_total", {}),
+        ("vllm:kv_offload_total_bytes_total", {"transfer_type": "GPU_to_CPU"}),
+    ):
+        vals = [
+            v
+            for n, labels, v in samples
+            if n == name
+            and labels.get("engine", "") == engine
+            and all(labels.get(k) == val for k, val in extra.items())
+        ]
+        if vals:
+            return sum(vals)
+    return None
+
+
 def _vllm_kv_offload(samples: list[tuple[str, dict[str, str], float]]) -> dict[str, Any]:
     """vLLM's CPU tier of KV offloading, in the fields sglang's HiCache fills.
 
     With ``--kv-offloading-size`` (the native OffloadingConnector), vLLM keeps
     evicted KV blocks in host DRAM and loads them back on a prefix hit, which
-    is what sglang's hierarchical cache does. It reports the tier differently:
+    is what sglang's hierarchical cache does. It reports the tier differently,
+    and per engine, so a data-parallel server's figures are its engines' sums:
 
     - The pool's size is a label on ``vllm:kv_offload_config_info``, in tokens
       (``cpu_kv_cache_size_tokens``) and bytes.
-    - Traffic is counted in bytes per direction,
-      ``vllm:kv_offload_total_bytes_total{transfer_type}``. Divided by the
-      pool's bytes per token it becomes sglang's token counters: GPU_to_CPU is
-      a backup (``hicache_backup_tokens_total``), CPU_to_GPU a load-back
-      (``load_back_tokens_total``).
+    - Backups are counted in bytes, by ``vllm:kv_offload_store_bytes_total``
+      (see :func:`_vllm_offload_stored_bytes`). Divided by the pool's bytes
+      per token they become sglang's ``hicache_backup_tokens_total``.
+    - Load-backs are the tier's hits, the "host" source of
+      ``prompt_tokens_cached_by_source_total``: each is a token loaded back
+      to the GPU, which is sglang's ``load_back_tokens_total``. vLLM's load
+      bytes cannot stand in for them. On an MLA model with tensor parallelism
+      the pool holds one copy of each block, written by one GPU and read by
+      every GPU, so the load bytes count each load once per GPU.
 
     - vLLM exports no fill. ``vllm:kv_offload_cpu_cache_usage_perc`` is not
       one: it counts the chunks pinned by transfers in flight and leaves out
@@ -1030,34 +1115,31 @@ def _vllm_kv_offload(samples: list[tuple[str, dict[str, str], float]]) -> dict[s
       idle engine whose pool is full. The fill is derived instead: the pool
       stores a block once and frees it only to make room (LRU), so what it
       holds is every token backed up since the engine started, up to the
-      pool's size. That is exact until the pool fills, and the pool stays
-      full from then on. sglang's ``hicache_host_used_tokens`` counts the
-      same thing, the tokens held in host memory.
+      pool's size, taken per engine. sglang's ``hicache_host_used_tokens``
+      counts the same thing, the tokens held in host memory. It is
+      approximate on hybrid and sliding-window models, whose pool vLLM sizes
+      in tokens for requests of the maximum length, and it stays high after
+      the prefix cache is reset, until the engine restarts.
 
     vLLM has no eviction counter, so evict_tokens_total stays absent and its
     series blank rather than zero. An engine without KV offloading has none of
     these series, and gets none of the fields.
     """
-    out: dict[str, Any] = {}
-    host_tokens = prom_info_label(
-        samples, "vllm:kv_offload_config_info", "cpu_kv_cache_size_tokens"
-    )
-    host_bytes = prom_info_label(samples, "vllm:kv_offload_config_info", "cpu_kv_cache_size_bytes")
-    if host_tokens:
-        out["hicache_host_total"] = host_tokens
-    if host_tokens and host_bytes:
-        bytes_per_token = host_bytes / host_tokens
-        for direction, key in (
-            ("CPU_to_GPU", "loadback_tokens_total"),
-            ("GPU_to_CPU", "backup_tokens_total"),
-        ):
-            moved = prom_sum_label(
-                samples, "vllm:kv_offload_total_bytes_total", "transfer_type", direction
-            )
-            if moved is not None:
-                out[key] = moved / bytes_per_token
-        if "backup_tokens_total" in out:
-            out["hicache_host_used"] = round(min(out["backup_tokens_total"], host_tokens))
+    pools = _vllm_offload_pools(samples)
+    if not pools:
+        return {}
+    out: dict[str, Any] = {"hicache_host_total": sum(tokens for tokens, _ in pools.values())}
+    backed_up: list[tuple[float, float]] = []
+    for engine, (tokens, size) in pools.items():
+        stored = _vllm_offload_stored_bytes(samples, engine)
+        if stored is not None and size:
+            backed_up.append((stored * tokens / size, tokens))
+    if backed_up:
+        out["backup_tokens_total"] = sum(tokens for tokens, _ in backed_up)
+        out["hicache_host_used"] = round(sum(min(tokens, pool) for tokens, pool in backed_up))
+    loaded = prom_sum_label(samples, _VLLM_CACHED_BY_SOURCE, "source", "host")
+    if loaded is not None:
+        out["loadback_tokens_total"] = loaded
     return out
 
 

@@ -118,13 +118,21 @@ What each source needs:
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
   `"engine": "vllm"`. An engine started with KV offloading to host memory
   (`--kv-offloading-size`) fills the HiCache card and charts as SGLang's
-  hierarchical cache does, in tokens: the pool's size from
-  `vllm:kv_offload_config_info`, backups and load-backs from
-  `vllm:kv_offload_total_bytes_total` divided by the pool's bytes per token,
-  and host-cache hits from `vllm:prompt_tokens_cached_by_source_total`. vLLM
-  exports no fill, so the page shows the tokens backed up since the engine
-  started, up to the pool's size; the pool frees a block only to make room, so
-  that is what it holds. vLLM counts no evictions, so that series stays blank.
+  hierarchical cache does, in tokens, summed over a data-parallel server's
+  engines: the pool's size from `vllm:kv_offload_config_info`, backups from
+  `vllm:kv_offload_store_bytes_total` (or its deprecated twin,
+  `vllm:kv_offload_total_bytes_total`) divided by the pool's bytes per token,
+  and load-backs and host-cache hits from the `host` tier of
+  `vllm:prompt_tokens_cached_by_source_total`. vLLM's load bytes are not used:
+  on an MLA model with tensor parallelism on one node, every GPU loads the
+  pool's single copy, so they count each load once per GPU. vLLM exports no
+  fill, so the page shows the tokens each engine has backed up since it
+  started, up to its pool's size; the pool frees a block only to make room, so
+  that is about what it holds. It reads high after the prefix cache is reset,
+  until the engine restarts, and is approximate on hybrid and sliding-window
+  models, whose pool vLLM sizes for requests of the maximum length. vLLM counts
+  no evictions, so that series stays blank. Without KV offloading, the
+  host-cache hits are what a KV connector such as LMCache supplied.
 - **Recent requests** from SGLang come only from the engine's container logs,
   read once a minute, whatever counters the engine has. This needs `docker`
   (the docker group, or `sudo -n docker`); the unit's install commands add
