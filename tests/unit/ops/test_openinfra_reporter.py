@@ -983,9 +983,9 @@ def test_a_stopped_on_demand_engine_is_posted_and_stored_idle(monkeypatch):
 
 # One engine of vLLM v0.34 with a CPU tier, as /metrics shows it: the flat byte
 # counters beside the transfer_type ones vLLM deprecated for them and still
-# mirrors, and the cache-source counters. external_kv_transfer also counts the
-# tokens a hit covers but no tier holds (omitted sliding-window history), so it
-# can exceed the host tier's hits.
+# mirrors, and the cache-source counters. external_unspecified holds the hits of
+# any other KV connector, and the tokens a hit covers but no tier holds (omitted
+# sliding-window history); external_kv_transfer counts both sources' tokens.
 VLLM_KV_OFFLOAD_METRICS = """\
 vllm:num_requests_running{{model_name="org/chat",engine="0"}} 1
 vllm:kv_offload_config_info{{model_name="org/chat",engine="0",cpu_kv_cache_size_bytes="{pool_bytes}",cpu_kv_cache_size_tokens="{pool_tokens}"}} 1.0
@@ -996,13 +996,19 @@ vllm:kv_offload_total_bytes_total{{model_name="org/chat",engine="0",transfer_typ
 vllm:kv_offload_total_bytes_total{{model_name="org/chat",engine="0",transfer_type="CPU_to_GPU"}} {loaded}
 vllm:prompt_tokens_cached_by_source_total{{model_name="org/chat",engine="0",source="device"}} 70
 vllm:prompt_tokens_cached_by_source_total{{model_name="org/chat",engine="0",source="host"}} {host_hits}
+vllm:prompt_tokens_cached_by_source_total{{model_name="org/chat",engine="0",source="external_unspecified"}} {other}
 vllm:prompt_tokens_by_source_total{{model_name="org/chat",engine="0",source="local_cache_hit"}} 70
 vllm:prompt_tokens_by_source_total{{model_name="org/chat",engine="0",source="external_kv_transfer"}} {connector}
 """
 
 
 def _offload_text(
-    pool_tokens=1000, bytes_per_token=4, stored_tokens=300, loaded_tokens=50, host_hits=50
+    pool_tokens=1000,
+    bytes_per_token=4,
+    stored_tokens=300,
+    loaded_tokens=50,
+    host_hits=50,
+    other_hits=0,
 ):
     return VLLM_KV_OFFLOAD_METRICS.format(
         pool_tokens=pool_tokens,
@@ -1010,7 +1016,8 @@ def _offload_text(
         stored=stored_tokens * bytes_per_token,
         loaded=loaded_tokens * bytes_per_token,
         host_hits=host_hits,
-        connector=host_hits + 5,
+        other=other_hits,
+        connector=host_hits + other_hits,
     )
 
 
@@ -1094,11 +1101,35 @@ def test_vllm_without_kv_offload_has_no_hicache_fields():
     )
 
 
-def test_vllm_host_hits_with_a_cpu_tier_are_that_tiers_hits():
-    """device and host come from prompt_tokens_cached_by_source_total."""
-    m = _offload(host_hits=30)
-    # external_kv_transfer (35) also counts tokens no tier holds.
-    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 30)
+def test_vllm_host_column_has_every_cached_token_from_outside_the_gpu():
+    """A CPU tier beside another connector (MultiConnector): both feed the host column."""
+    m = _offload(host_hits=30, other_hits=20)
+    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 50)
+    assert m["loadback_tokens_total"] == 30  # only the CPU tier's hits are loaded back from it
+
+
+def test_vllm_lone_pool_takes_every_store_counter_whatever_its_engine_label():
+    """The backups need not carry the pool's engine label when there is one pool."""
+    text = _offload_text(stored_tokens=300).replace(
+        'kv_offload_config_info{model_name="org/chat",engine="0",',
+        'kv_offload_config_info{model_name="org/chat",',
+    )
+    m = reporter.parse_vllm_prom(text)
+    assert (m["backup_tokens_total"], m["hicache_host_used"]) == (300, 300)
+
+
+def test_vllm_pool_without_a_byte_size_gives_no_partial_fill():
+    """A pool of unknown bytes per token can't count its backups, so the server shows none."""
+    lines = [
+        'vllm:kv_offload_config_info{model_name="m",engine="0",'
+        'cpu_kv_cache_size_bytes="4000",cpu_kv_cache_size_tokens="1000"} 1.0',
+        'vllm:kv_offload_config_info{model_name="m",engine="1",cpu_kv_cache_size_tokens="1000"} 1.0',
+        'vllm:kv_offload_store_bytes_total{model_name="m",engine="0"} 2400',
+        'vllm:kv_offload_store_bytes_total{model_name="m",engine="1"} 2400',
+    ]
+    m = reporter.parse_vllm_prom("\n".join(lines))
+    assert m["hicache_host_total"] == 2000
+    assert not {"backup_tokens_total", "hicache_host_used"} & m.keys()
 
 
 def test_vllm_host_hits_without_a_cpu_tier_are_what_a_kv_connector_supplied():

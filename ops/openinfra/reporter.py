@@ -949,9 +949,7 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
                 samples, "vllm:prompt_tokens_by_source_total", "source", "local_cache_hit"
             ),
         ),
-        "host_cached_tokens_total": _vllm_host_cached_tokens(
-            samples, host_tier="hicache_host_total" in offload
-        ),
+        "host_cached_tokens_total": _vllm_host_cached_tokens(samples),
         **offload,
         **_latency_fields(
             samples,
@@ -1007,24 +1005,27 @@ def _first_present(*values: float | None) -> float | None:
 _VLLM_CACHED_BY_SOURCE = "vllm:prompt_tokens_cached_by_source_total"
 
 
-def _vllm_host_cached_tokens(
-    samples: list[tuple[str, dict[str, str], float]], host_tier: bool
-) -> float | None:
-    """Prompt tokens whose KV came from outside the GPU, for the host column.
+def _vllm_host_cached_tokens(samples: list[tuple[str, dict[str, str], float]]) -> float | None:
+    """Cached prompt tokens whose KV came from outside the GPU, for the host column.
 
-    With the CPU tier of KV offloading (*host_tier*) these are that tier's
-    hits, the "host" source of ``prompt_tokens_cached_by_source_total``, which
-    is sglang's host cache. Without it they are whatever a KV connector
-    supplied, ``prompt_tokens_by_source_total``'s ``external_kv_transfer``, as
-    before vLLM named tiers: a connector that reports no tier, LMCache or NIXL
-    for instance, counts its hits as ``external_unspecified``, never "host".
-    Each falls back to the other when its counter is absent.
+    The page splits cached prompt tokens into the GPU cache and the host cache,
+    so this is every source of ``prompt_tokens_cached_by_source_total`` but
+    "device": the CPU tier's "host" hits, and those of any other KV
+    connector. A connector that names no tier, LMCache or NIXL for instance,
+    counts its hits as "external_unspecified". An older vLLM has only
+    ``prompt_tokens_by_source_total``, whose external_kv_transfer is the same
+    tokens. Load-backs are the CPU tier's hits alone (see _vllm_kv_offload()).
     """
-    tier = prom_sum_label(samples, _VLLM_CACHED_BY_SOURCE, "source", "host")
-    connector = prom_sum_label(
+    vals = [
+        v
+        for n, labels, v in samples
+        if n == _VLLM_CACHED_BY_SOURCE and labels.get("source") not in (None, "device")
+    ]
+    if vals:
+        return sum(vals)
+    return prom_sum_label(
         samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
     )
-    return _first_present(tier, connector) if host_tier else _first_present(connector, tier)
 
 
 def _label_number(labels: dict[str, str], key: str) -> float | None:
@@ -1065,13 +1066,14 @@ def _vllm_offload_pools(
 
 
 def _vllm_offload_stored_bytes(
-    samples: list[tuple[str, dict[str, str], float]], engine: str
+    samples: list[tuple[str, dict[str, str], float]], engine: str | None
 ) -> float | None:
     """The bytes *engine* has backed up to its CPU tier, or None without a counter.
 
     ``vllm:kv_offload_store_bytes_total`` appears with the engine's first
     store; ``vllm:kv_offload_total_bytes_total{transfer_type="GPU_to_CPU"}``,
     which vLLM deprecated for it and still mirrors, exists from the start.
+    *engine* None takes every engine's series.
     """
     for name, extra in (
         ("vllm:kv_offload_store_bytes_total", {}),
@@ -1081,7 +1083,7 @@ def _vllm_offload_stored_bytes(
             v
             for n, labels, v in samples
             if n == name
-            and labels.get("engine", "") == engine
+            and (engine is None or labels.get("engine", "") == engine)
             and all(labels.get(k) == val for k, val in extra.items())
         ]
         if vals:
@@ -1129,10 +1131,18 @@ def _vllm_kv_offload(samples: list[tuple[str, dict[str, str], float]]) -> dict[s
     if not pools:
         return {}
     out: dict[str, Any] = {"hicache_host_total": sum(tokens for tokens, _ in pools.values())}
+    sized = [(engine, tokens, size) for engine, (tokens, size) in pools.items() if size]
+    if len(sized) < len(pools):
+        # A pool without a byte size has no bytes per token, so its backups
+        # can't be counted, and a server total without them would read low.
+        sized = []
     backed_up: list[tuple[float, float]] = []
-    for engine, (tokens, size) in pools.items():
+    for engine, tokens, size in sized:
         stored = _vllm_offload_stored_bytes(samples, engine)
-        if stored is not None and size:
+        if stored is None and len(pools) == 1:
+            # A lone pool owns every store counter, whatever their engine label says.
+            stored = _vllm_offload_stored_bytes(samples, None)
+        if stored is not None:
             backed_up.append((stored * tokens / size, tokens))
     if backed_up:
         out["backup_tokens_total"] = sum(tokens for tokens, _ in backed_up)

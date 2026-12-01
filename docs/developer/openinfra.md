@@ -122,7 +122,7 @@ What each source needs:
   engines: the pool's size from `vllm:kv_offload_config_info`, backups from
   `vllm:kv_offload_store_bytes_total` (or its deprecated twin,
   `vllm:kv_offload_total_bytes_total`) divided by the pool's bytes per token,
-  and load-backs and host-cache hits from the `host` tier of
+  and load-backs from the `host` tier of
   `vllm:prompt_tokens_cached_by_source_total`. vLLM's load bytes are not used:
   on an MLA model with tensor parallelism on one node, every GPU loads the
   pool's single copy, so they count each load once per GPU. vLLM exports no
@@ -131,8 +131,9 @@ What each source needs:
   that is about what it holds. It reads high after the prefix cache is reset,
   until the engine restarts, and is approximate on hybrid and sliding-window
   models, whose pool vLLM sizes for requests of the maximum length. vLLM counts
-  no evictions, so that series stays blank. Without KV offloading, the
-  host-cache hits are what a KV connector such as LMCache supplied.
+  no evictions, so that series stays blank. Host-cache hits are every cached
+  prompt token that came from outside the GPU, with or without offloading: the
+  CPU tier's, and those of any other KV connector, such as LMCache.
 - **Recent requests** from SGLang come only from the engine's container logs,
   read once a minute, whatever counters the engine has. This needs `docker`
   (the docker group, or `sudo -n docker`); the unit's install commands add
