@@ -17,7 +17,7 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
 from serving.config.provider_labels import (
     BUILT_IN_DISPLAY_NAMES,
-    display_name_overrides,
+    built_in_display_name_overrides,
     display_name_setting_key,
     humanize_provider,
 )
@@ -881,8 +881,9 @@ async def list_provider_definitions(
         runtime_models_by_provider,
         config_specs,
     )
-    # Whatever this list shows as built-in shows the name given to it here.
-    renamed = await display_name_overrides(op_store)
+    # Read by the analytics views' rule, so a name shows here only where it
+    # shows everywhere.
+    renamed = await built_in_display_name_overrides(op_store)
     rows = [
         await _build_provider_item(
             provider=provider,
@@ -1113,6 +1114,18 @@ async def update_provider_definition(
     # Classified as the list classifies it: a definition row is a custom
     # provider unless code or the catalog owns the slug.
     if row is None or _is_config_managed_provider(provider_slug, config_specs):
+        if row is not None and provider_slug in config_route_provider_labels(config_specs):
+            # Boot keeps such a definition (see apply_provider_definitions_at_boot),
+            # and the analytics views name a custom provider by its definition, so
+            # a name stored here would show in this registry and nowhere else.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{provider_slug} is both a custom provider and a route provider label "
+                    "in the model catalog, so a new name would not show everywhere. "
+                    "Rename the route label in the catalog first."
+                ),
+            )
         return await _update_built_in_provider(
             provider_slug,
             payload,

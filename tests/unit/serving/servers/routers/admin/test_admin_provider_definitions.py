@@ -268,6 +268,63 @@ async def test_a_legacy_definition_row_does_not_make_a_built_in_provider_custom(
     assert store.settings == {_KIMI_NAME_KEY: "Kimi Coding"}
 
 
+def _acme_route_label_spec(**fields) -> provider_definitions.ConfigProviderSpec:
+    """A catalog route label that claims the slug of the custom provider acme."""
+    return provider_definitions.ConfigProviderSpec(
+        provider="acme",
+        adapter_kind="openai_compat",
+        default_base_url="https://api.acme.test/v1",
+        model_ids=frozenset(["acme-chat"]),
+        from_route_label=True,
+        **fields,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_custom_provider_a_route_label_claims_is_not_renamed_as_built_in(monkeypatch):
+    """Boot keeps a custom definition whose slug a route label claims, and the
+    analytics views name it by that definition, so a name stored for it as a
+    built-in provider would show in the registry alone. The rename is refused,
+    as every edit of it was before."""
+    spec = _acme_route_label_spec()
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {"acme": spec})
+    store = FakeProviderDefinitionStore({"acme": _acme_row()})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _rename(store, "acme", display_name="Acme Labs")
+
+    assert exc_info.value.status_code == 409
+    assert "route provider label" in exc_info.value.detail
+    assert store.settings == {}
+    assert store.upserts == []
+
+
+@pytest.mark.asyncio
+async def test_the_registry_reads_given_names_by_the_analytics_rule(monkeypatch):
+    """A name row left for such a provider, by a restored backup, names it
+    nowhere: the registry ignores it as the analytics views do."""
+    spec = _acme_route_label_spec(display_name="Acme (catalog)")
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {"acme": spec})
+    monkeypatch.setattr(
+        provider_definitions.dynamic_keys, "get_registered_base_urls", lambda _provider: []
+    )
+    store = FakeProviderDefinitionStore(
+        {"acme": _acme_row()}, settings={"provider_display_name:acme": "Restored name"}
+    )
+    # As apply_provider_definitions_at_boot keeps it despite the route label.
+    provider_registry.register_provider_definition(_acme_row())
+    try:
+        listed = await provider_definitions.list_provider_definitions(
+            _admin_id="admin", op_store=store, services=_empty_services()
+        )
+    finally:
+        provider_registry.unregister_provider_definition("acme")
+
+    assert [(p.provider, p.source, p.display_name) for p in listed.providers] == [
+        ("acme", "built_in", "Acme (catalog)")
+    ]
+
+
 @pytest.mark.asyncio
 async def test_a_provider_only_live_routes_name_can_be_renamed(monkeypatch):
     """A provider served only by routes added in Routing has no catalog entry

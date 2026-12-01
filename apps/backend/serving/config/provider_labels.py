@@ -127,9 +127,10 @@ def resolve_display_names(router_obj: Any) -> dict[str, str]:
 async def display_name_overrides(op_store: Any) -> dict[str, str]:
     """Map provider label → the name an administrator gave it in the registry.
 
-    Read from *op_store* on every call. The names are cosmetic, so a store that
-    cannot be read leaves every provider its other names instead of failing the
-    view that asked.
+    Read from *op_store* on every call, with one scan of ``site_settings``:
+    every caller is an admin view. A hot or non-admin path would need a cached
+    read instead. The names are cosmetic, so a store that cannot be read leaves
+    every provider its other names instead of failing the view that asked.
     """
     if op_store is None:
         return {}
@@ -151,7 +152,10 @@ async def built_in_display_name_overrides(op_store: Any) -> dict[str, str]:
     """Return :func:`display_name_overrides` less the labels of custom providers.
 
     A custom provider's definition holds its name, so a row left for one, from
-    before it was created or by a restored backup, does not rename it.
+    before it was created or by a restored backup, does not rename it. That
+    includes a definition kept at boot although a route label claims its slug,
+    which the registry lists as built-in; the registry reads names by this same
+    rule, and refuses to store one for such a provider.
     """
     from serving.adapters import provider_registry
 

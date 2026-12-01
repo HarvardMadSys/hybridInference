@@ -454,6 +454,18 @@ msgid ""
 "provider names are reserved."
 msgstr "凭据只能写入，不能读出。内置的 adapter kind 和目录占用的 provider 名称是保留的。"
 
+#: ../developer/configuration.md:183
+msgid ""
+"Editing a built-in provider, one the catalog or the gateway declares or "
+"that only routes added in **Routing** use, renames it in every Admin "
+"view. Every backend process shows the new name at once, without a "
+"restart. The name is stored with the runtime settings, so a configuration"
+" backup carries it; setting the original name again removes the stored "
+"one. Each of a built-in provider's routes keeps its own Base URL, which "
+"you change on that route in **Routing**. A custom provider's name and "
+"Base URL are edited together."
+msgstr "编辑内置 provider（目录或网关声明的 provider，或只被在 **Routing** 中添加的路由使用的 provider），会在 Admin 的每个视图中为它改名。每个后端进程都会立即显示新名称，无需重启。名称与运行时设置项保存在一起，因此配置备份会包含它；重新设为原来的名称会删除保存的名称。内置 provider 的每条路由都保留各自的 Base URL，要修改它，请在 **Routing** 中修改对应的路由。自定义 provider 的名称和 Base URL 一起编辑。"
+
 #: ../developer/configuration.md:204
 msgid ""
 "A provider's Base URL may name any host, private and loopback addresses "
