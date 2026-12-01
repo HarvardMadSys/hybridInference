@@ -3,6 +3,7 @@
 import { useMoney } from '@/lib/hooks/useMoney';
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import Link from 'next/link';
 import clsx from 'clsx';
 import { useUsageStats } from '@/lib/hooks';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
@@ -241,9 +242,22 @@ export function UsageStats(): JSX.Element {
 
       {!isLoading && stats && (
         <div className="space-y-4">
+          {/* Every new account starts without a key: say what to do next
+              rather than show it as an error. */}
           {stats.quota && !stats.quota.has_key && (
-            <div className="rounded-md bg-red-50 px-4 py-3 text-red-700 ring-1 ring-inset ring-red-200">
-              {t('dashboard.usage.no_key', 'API key not found')}
+            <div className="flex flex-col gap-2 rounded-md bg-blue-50 px-4 py-3 text-sm text-blue-900 ring-1 ring-inset ring-blue-200 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <p>
+                {t(
+                  'dashboard.usage.no_key',
+                  'You have no active API key. Create one to start using the API.',
+                )}
+              </p>
+              <Link
+                href="/dashboard/keys"
+                className="shrink-0 font-medium underline underline-offset-2"
+              >
+                {t('dashboard.usage.create_key', 'Create an API key')}
+              </Link>
             </div>
           )}
 
@@ -430,10 +444,14 @@ export function UsageStats(): JSX.Element {
             </Detail>
           </div>
 
+          {/* What happens to prompts is the deployment's own policy, stated in
+              its branding (as in the home page footer), not the console's:
+              a gateway may not store request content at all. */}
           <p className="text-xs leading-relaxed text-gray-500">
+            {branding.dataPolicyNotice ? `${branding.dataPolicyNotice} ` : null}
             {t(
               'dashboard.usage.footnote',
-              'All prompts and responses are logged and may be open-sourced after anonymization. Free within plan limits; amounts are attribution from logs, not invoices.',
+              'Amounts are estimates attributed from logged usage, not invoices.',
             )}
           </p>
         </div>
