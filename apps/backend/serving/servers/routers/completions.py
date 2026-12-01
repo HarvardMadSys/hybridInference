@@ -20,6 +20,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, ProviderPinError, TargetUnavailableError
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import (
     AutoModelUnavailable,
     apply_to_chat_request,
@@ -199,6 +200,37 @@ async def _should_force_chat_completions_streaming(
         return await runtime_settings.get_bool("force_chat_completions_streaming")
     except KeyError:
         return False
+
+
+def _answered_by_admission(route: Any) -> bool:
+    """Return whether a route of the model is answered by an engine's admission process.
+
+    The process serves streams only, and it is a closed connection that tells
+    it a waiting request's client has gone (``ModelConfig.admission``). Sent
+    upstream as a stream and buffered, a non-streaming request reaches it as
+    every other request does, and its client is kept alive while it waits.
+    """
+    return any(
+        getattr(adapter.config, "admission", None) is not None
+        for adapter, _weight in getattr(route, "adapters", None) or ()
+    )
+
+
+def _buffers_for_admission(options: ChatOptions, params: dict[str, Any], route: Any) -> bool:
+    """Return whether a non-streaming request goes upstream as a buffered stream.
+
+    For a model an engine's admission process answers for
+    (``_answered_by_admission``), on the routes that may buffer
+    (``ChatOptions.buffers_for_admission``). Not for a request whose
+    ``response_format`` asks for JSON: only the non-streaming path checks the
+    reply against it and asks again (``conform_reply``), so buffering it would
+    change the answer.
+    """
+    return (
+        options.buffers_for_admission
+        and requested_format(params) is None
+        and _answered_by_admission(route)
+    )
 
 
 _FORCE_STREAMING_KEEPALIVE_S = 15
@@ -640,15 +672,19 @@ class ChatOptions:
     ``runtime_settings`` decides two things only: whether a non-streaming
     request is streamed upstream and buffered (``force_chat_completions_streaming``),
     and whether a trusted probe is logged (``log_synthetic_probes``). Without
-    settings neither applies. Nothing here touches access, billing or routing.
+    settings neither applies. ``buffers_for_admission`` buffers a
+    non-streaming request the same way, whatever the settings say, when an
+    engine's admission process answers for its model (``_answered_by_admission``).
+    Nothing here touches access, billing or routing.
     """
 
     runtime_settings: RuntimeSettings | None
+    buffers_for_admission: bool = False
 
     @classmethod
     def online(cls, runtime_settings: RuntimeSettings | None) -> ChatOptions:
         """``/v1/chat/completions`` and the compatibility routes."""
-        return cls(runtime_settings=runtime_settings)
+        return cls(runtime_settings=runtime_settings, buffers_for_admission=True)
 
     @classmethod
     def delegated(cls) -> ChatOptions:
@@ -1497,6 +1533,10 @@ async def execute_chat(
     active_router = router_exec
     if model_router_registry is not None and pin_provider is None:
         active_router = model_router_registry.get_router(model)
+    if not effective_stream and _buffers_for_admission(options, params, route):
+        force_streaming = True
+        effective_stream = True
+        params["stream"] = True
 
     # Thread the external request id into params so the router correlates its
     # routing metadata, prefix-cache stash, and observation under one id instead
@@ -1780,7 +1820,11 @@ async def execute_chat(
             detail=scrub_error_for_user(exc, request_id, 400),
         ) from exc
 
-    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+    except (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined) as exc:
+        # An engine's admission process declined a request nothing else could
+        # take -- one pinned to its route, say, which no router carries to the
+        # cloud. The decline has no status of its own, and is no internal fault.
+        #
         # Full provider outage: every circuit breaker for this model is open.
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic
