@@ -27,7 +27,7 @@ describe('parseJumpTarget', () => {
 });
 
 describe('PageJump', () => {
-  const box = () => screen.getByRole('spinbutton', { name: 'Page number to go to' });
+  const box = () => screen.getByRole('spinbutton', { name: 'Go to page' });
 
   it('renders nothing for a single page', () => {
     const { container } = render(<PageJump pageCount={1} onPageChange={vi.fn()} />);
@@ -50,6 +50,17 @@ describe('PageJump', () => {
     fireEvent.change(box(), { target: { value: '40' } });
     fireEvent.keyDown(box(), { key: 'Enter' });
     expect(onPageChange).toHaveBeenCalledWith(3);
+  });
+
+  it('offers Go only for a whole number', () => {
+    const onPageChange = vi.fn();
+    render(<PageJump pageCount={4} onPageChange={onPageChange} />);
+    for (const value of ['-3', '2.5', '1e2']) {
+      fireEvent.change(box(), { target: { value } });
+      expect(screen.getByRole('button', { name: 'Go' })).toBeDisabled();
+      fireEvent.keyDown(box(), { key: 'Enter' });
+    }
+    expect(onPageChange).not.toHaveBeenCalled();
   });
 
   it('cannot be used while disabled', () => {

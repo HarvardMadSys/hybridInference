@@ -83,7 +83,7 @@ describe('Pagination', () => {
         onPageSizeChange={vi.fn()}
       />,
     );
-    const box = screen.getByRole('spinbutton', { name: 'Page number to go to' });
+    const box = screen.getByRole('spinbutton', { name: 'Go to page' });
     fireEvent.change(box, { target: { value: '15' } });
     fireEvent.keyDown(box, { key: 'Enter' });
     expect(onPageChange).toHaveBeenCalledWith(14);

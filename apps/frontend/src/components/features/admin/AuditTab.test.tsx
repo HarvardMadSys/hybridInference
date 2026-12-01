@@ -424,7 +424,7 @@ describe('AuditTab', () => {
     render(<AuditTab />);
     expect(await screen.findByText(/1–50 of/)).toBeInTheDocument();
 
-    const box = screen.getByRole('spinbutton', { name: 'Page number to go to' });
+    const box = screen.getByRole('spinbutton', { name: 'Go to page' });
     expect(box).toHaveAttribute('max', '10');
     fireEvent.change(box, { target: { value: '7' } });
     fireEvent.click(screen.getByRole('button', { name: 'Go' }));

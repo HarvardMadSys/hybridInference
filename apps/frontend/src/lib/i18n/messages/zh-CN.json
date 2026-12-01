@@ -2659,10 +2659,6 @@
     "source": "Go",
     "text": "前往"
   },
-  "common.pager.jump_input": {
-    "source": "Page number to go to",
-    "text": "要前往的页码"
-  },
   "common.pager.jump_label": {
     "source": "Go to page",
     "text": "前往页码"

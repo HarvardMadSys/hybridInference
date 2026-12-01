@@ -36,8 +36,8 @@ export function PageJump({
   const [value, setValue] = useState('');
   if (pageCount < 2) return null;
 
+  const target = parseJumpTarget(value, pageCount);
   const jump = (): void => {
-    const target = parseJumpTarget(value, pageCount);
     if (target === null) return;
     onPageChange(target);
     setValue('');
@@ -65,12 +65,11 @@ export function PageJump({
           }
         }}
         className="w-16 rounded-md border border-gray-200 px-2 py-1 text-center text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none disabled:opacity-40"
-        aria-label={t('common.pager.jump_input', 'Page number to go to')}
       />
       <button
         type="button"
         onClick={jump}
-        disabled={disabled || value.trim() === ''}
+        disabled={disabled || target === null}
         className="rounded-md border border-gray-200 px-2.5 py-1 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
       >
         {t('common.pager.go', 'Go')}
