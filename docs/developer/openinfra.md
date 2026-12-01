@@ -39,8 +39,9 @@ engine does not read these metrics.
    `POST /internal/openinfra/ingest` answers `404` and nothing is collected.
 2. **Install a reporter** on each GPU host, as described in
    [Running a reporter on a GPU host](#running-a-reporter-on-a-gpu-host).
-3. **Publish.** Add `"openinfra": true` to `features` in the
-   `SITE_CONFIGURATION` document (see
+3. **Publish.** Switch **OpenInfra fleet page** on in **Admin → Settings →
+   General → Site & features**, which adds `"openinfra": true` to `features`
+   in the `SITE_CONFIGURATION` document (see
    [Application documents](configuration.md#application-documents)). The
    header and footer then link to `/openinfra`, and the page's data endpoints
    answer. Without the flag they answer `404` and the page says "OpenInfra is

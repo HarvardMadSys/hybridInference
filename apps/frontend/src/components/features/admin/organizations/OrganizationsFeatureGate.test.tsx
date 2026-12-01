@@ -39,5 +39,9 @@ describe('OrganizationsFeatureGate', () => {
     expect(screen.getByRole('status')).toHaveTextContent(
       'Organizations are turned off on this deployment.',
     );
+    expect(screen.getByRole('link', { name: /Site & features/ })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/settings?tab=general#SITE_CONFIGURATION',
+    );
   });
 });
