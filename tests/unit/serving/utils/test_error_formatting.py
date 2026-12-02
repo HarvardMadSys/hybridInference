@@ -78,10 +78,17 @@ def test_categorization_reads_the_type_as_before():
     assert categorize_exception(IndexError("list index out of range")) == "unknown"
 
 
+class _Item(BaseModel):
+    label: str
+    count: int
+
+
 class _Body(BaseModel):
     name: str
     size: int = Field(ge=1)
     color: str = "red"
+    stop: str | list[str] | None = None
+    items: list[_Item] = []
 
     @field_validator("color")
     @classmethod
@@ -91,29 +98,51 @@ class _Body(BaseModel):
         return value
 
 
-def _error(data: object) -> ValidationError:
+def _summary(data: object) -> str:
     with pytest.raises(ValidationError) as caught:
         _Body.model_validate(data)
-    return caught.value
+    return summarize_validation_error(caught.value, data)
 
 
 @pytest.mark.unit
 def test_validation_summary_names_the_field_and_the_problem():
-    assert summarize_validation_error(_error({"size": 2})) == "name: Field required"
+    assert _summary({"size": 2}) == "name: Field required"
 
 
 @pytest.mark.unit
 def test_validation_summary_counts_the_problems_it_does_not_name():
-    assert summarize_validation_error(_error({})) == "name: Field required (and 1 more)"
+    assert _summary({}) == "name: Field required (and 1 more)"
 
 
 @pytest.mark.unit
 def test_validation_summary_drops_the_value_error_prefix_and_the_input():
-    text = summarize_validation_error(_error({"name": "n", "size": 1, "color": "secret-green"}))
+    text = _summary({"name": "n", "size": 1, "color": "secret-green"})
     assert text == "color: must be red or blue"
     assert "secret-green" not in text
 
 
 @pytest.mark.unit
 def test_validation_summary_of_a_whole_body_has_no_location():
-    assert summarize_validation_error(_error([1, 2])).startswith("Input should be a valid")
+    assert _summary([1, 2]).startswith("Input should be a valid")
+
+
+@pytest.mark.unit
+def test_validation_summary_names_a_union_field_once_with_its_alternatives():
+    """Pydantic's union members (``stop.str``, ``stop.list[str]``) are not fields."""
+    assert _summary({"name": "n", "size": 1, "stop": 5}) == (
+        "stop: Input should be a valid string or list"
+    )
+
+
+@pytest.mark.unit
+def test_validation_summary_keeps_list_positions_and_nested_fields():
+    data = {"name": "n", "size": 1, "items": [{"label": "a", "count": 1}, {"count": "x"}]}
+    assert _summary(data) == "items.1.label: Field required (and 1 more)"
+
+
+@pytest.mark.unit
+def test_validation_summary_does_not_merge_sibling_fields():
+    """Two problems under one parent stay two, unlike a union's alternatives."""
+    assert _summary({"name": "n", "size": 1, "items": [{}]}) == (
+        "items.0.label: Field required (and 1 more)"
+    )

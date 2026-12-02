@@ -229,8 +229,26 @@ _HI = [{"role": "user", "content": "hi"}]
             {"model": "trk", "messages": _HI, "temperature": "hot"},
             "temperature: Input should be a valid number, unable to parse string as a number",
         ),
+        # Union fields: one problem at the field, not Pydantic's `stop.str`.
+        (
+            {"model": "trk", "messages": _HI, "stop": 5},
+            "stop: Input should be a valid string or list",
+        ),
+        (
+            {"model": "trk", "messages": _HI, "tool_choice": 5},
+            "tool_choice: Input should be a valid string or dictionary",
+        ),
     ],
-    ids=["no-messages", "no-model", "empty", "messages-string", "bad-role", "bad-temperature"],
+    ids=[
+        "no-messages",
+        "no-model",
+        "empty",
+        "messages-string",
+        "bad-role",
+        "bad-temperature",
+        "union-stop",
+        "union-tool-choice",
+    ],
 )
 async def test_an_invalid_chat_body_names_the_field_at_fault(
     compat_app: FastAPI, compat_client: AsyncClient, body: dict[str, Any], message: str

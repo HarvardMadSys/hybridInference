@@ -120,7 +120,7 @@ def invalid_body_detail(body: Any, exc: Exception) -> str:
     if not isinstance(body, dict):
         return "Request body must be a JSON object"
     if isinstance(exc, ValidationError):
-        return f"Invalid request body: {summarize_validation_error(exc)}"
+        return f"Invalid request body: {summarize_validation_error(exc, body)}"
     return "Invalid request body"
 
 
