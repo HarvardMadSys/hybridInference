@@ -339,7 +339,9 @@ export function UserRow({
               ? `≈ ${(cacheRead ?? 0).toLocaleString()} of ${(input ?? 0).toLocaleString()} input tokens read from a prompt cache (all-time)`
               : input === 0
                 ? 'No input tokens yet'
-                : 'Cache hit ratio not available'
+                : input != null && cacheRead != null && cacheRead > input
+                  ? `${cacheRead.toLocaleString()} cache reads exceed the ${input.toLocaleString()} input tokens recorded, so no ratio is shown`
+                  : 'Cache hit ratio not available'
           }
         >
           {hitRatio == null ? (

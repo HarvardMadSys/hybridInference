@@ -4,12 +4,17 @@
 // Approximate because a request whose provider reports no cache count adds its
 // input tokens and no cache reads, so the ratio can only read low.
 
-/** Cache reads over input tokens; null with no input tokens to divide by. */
+/**
+ * Cache reads over input tokens. Null with no input tokens to divide by, and
+ * with more cache reads than input tokens: the gateway records the input with
+ * its cache reads, so such counts can only come from an upstream that reported
+ * them otherwise.
+ */
 export function cacheHitRatio(
   cacheRead: number | null | undefined,
   input: number | null | undefined,
 ): number | null {
-  if (cacheRead == null || input == null || input <= 0) return null;
+  if (cacheRead == null || input == null || input <= 0 || cacheRead > input) return null;
   return cacheRead / input;
 }
 

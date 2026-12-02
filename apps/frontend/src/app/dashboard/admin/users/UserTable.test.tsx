@@ -730,6 +730,20 @@ describe('UserTable input, output and cache hit columns', () => {
     expect(screen.getByTitle('No input tokens yet')).toHaveTextContent('—');
   });
 
+  it('shows no ratio, and says why, when the cache reads exceed the input', () => {
+    renderTable({
+      ...baseUser,
+      usage_alltime_prompt_tokens: 1000,
+      usage_alltime_completion_tokens: 10,
+      usage_alltime_cache_read_tokens: 4500,
+    });
+    expect(
+      screen.getByTitle(
+        '4,500 cache reads exceed the 1,000 input tokens recorded, so no ratio is shown',
+      ),
+    ).toHaveTextContent('—');
+  });
+
   it('can be hidden from the Columns menu like any metric column', () => {
     renderTable(baseUser, { hiddenColumns: ['input', 'output', 'cacheHit'] });
 

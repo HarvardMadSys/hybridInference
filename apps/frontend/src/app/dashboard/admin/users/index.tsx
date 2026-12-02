@@ -201,16 +201,17 @@ export default function UsersTab() {
   }, [filters]);
   const missingOpenUserId = missingOpenUser?.filters === filters ? missingOpenUser.id : null;
   // The list leaves out every all-time total its sort does not need; they are
-  // read for the page in bulk.
+  // read for the page in bulk. A token sum is asked for only when the list left
+  // it out (null): an older gateway has none at all (undefined).
   const usageTotalsQuery = useBulkUsageTotals(
     users
       .filter(
         (u) =>
           u.usage_alltime_requests == null ||
           u.usage_alltime_tokens == null ||
-          u.usage_alltime_prompt_tokens == null ||
-          u.usage_alltime_completion_tokens == null ||
-          u.usage_alltime_cache_read_tokens == null,
+          u.usage_alltime_prompt_tokens === null ||
+          u.usage_alltime_completion_tokens === null ||
+          u.usage_alltime_cache_read_tokens === null,
       )
       .map((u) => u.id),
   );

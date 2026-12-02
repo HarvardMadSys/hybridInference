@@ -266,8 +266,16 @@ def _listed(row) -> dict:
     return {name: row[field] for name, field in _LISTED.items()}
 
 
-async def _assert_matches_oracle(pool, op_store) -> None:
+async def _assert_matches_oracle(pool, op_store, *, token_sums: bool = True) -> None:
+    """Every read of the totals matches the full scans.
+
+    Without *token_sums*, more days wait to be stored again than the token sums
+    count live: they read None, and the request and token totals are unaffected.
+    """
     oracle = await _oracle_totals(pool)
+    if not token_sums:
+        unread = dict.fromkeys(user_usage_rollup.TOKEN_SUMS)
+        oracle = {uid: {**totals, **unread} for uid, totals in oracle.items()}
     assert await op_store.get_bulk_user_usage_totals(_USERS) == oracle
     await _assert_behaviour_matches_oracle(pool)
 
@@ -295,9 +303,10 @@ async def test_totals_match_the_full_scan_before_and_after_the_backfill(db):
     pool, op_store, _, settled = db
     await _seed(pool, settled)
 
-    # Nothing stored yet: every day is a gap and counted live.
+    # Nothing stored yet: every day is a gap and counted live, except for the
+    # token sums, which wait for the stored days rather than scan 40 of them.
     assert await _covered(pool) == []
-    await _assert_matches_oracle(pool, op_store)
+    await _assert_matches_oracle(pool, op_store, token_sums=False)
 
     written = await user_usage_rollup.backfill_missing(pool)
     covered = await _covered(pool)
@@ -429,6 +438,39 @@ async def test_token_sums_are_read_under_both_fingerprints(db):
     await _assert_matches_oracle(pool, op_store)
 
 
+async def test_token_sums_wait_for_the_fill_rather_than_count_many_days_live(db):
+    """A change to the dashboard's sums retires every stored day for the token sums.
+
+    Counting all of them live for a page of users is the scan the rollup
+    replaced. Up to TOKEN_SUMS_MAX_LIVE_DAYS such days are counted live; past
+    that the sums read None until the fill has stored the days again, and the
+    request and token totals, under their own fingerprint, never wait.
+    """
+    pool, op_store, _, settled = db
+    await _seed(pool, settled)
+    await user_usage_rollup.backfill_missing(pool)
+    cap = user_usage_rollup.TOKEN_SUMS_MAX_LIVE_DAYS
+
+    async def retire_newest(count: int) -> None:
+        # What a new USAGE_DEFINITION does to the days stored before it.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE user_usage_daily_coverage SET usage_definition = 'retired' "
+                "WHERE day IN (SELECT day FROM user_usage_daily_coverage "
+                "              ORDER BY day DESC LIMIT $1)",
+                count,
+            )
+
+    await retire_newest(cap)
+    await _assert_matches_oracle(pool, op_store)
+
+    await retire_newest(cap + 1)
+    await _assert_matches_oracle(pool, op_store, token_sums=False)
+
+    assert await user_usage_rollup.backfill_missing(pool) == cap + 1
+    await _assert_matches_oracle(pool, op_store)
+
+
 async def _create_first_release_tables(conn, settled) -> None:
     """The rollup tables as the first release created and filled them, 40 days stored."""
     await conn.execute("DROP TABLE user_usage_daily, user_usage_daily_coverage")
@@ -478,7 +520,8 @@ async def test_upgrading_tables_from_before_the_turn_and_ask_columns(db):
         assert await conn.fetchval("SELECT count(*) FROM user_usage_daily_coverage") == 40
 
     # So none of them reads as stored: they are all counted live, then filled.
-    await _assert_matches_oracle(pool, op_store)
+    # The token sums wait for the fill instead.
+    await _assert_matches_oracle(pool, op_store, token_sums=False)
     assert await user_usage_rollup.backfill_missing(pool) == 40
     await _assert_matches_oracle(pool, op_store)
 

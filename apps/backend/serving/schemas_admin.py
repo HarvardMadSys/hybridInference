@@ -408,13 +408,15 @@ class UserUsageTotals(BaseModel):
     ``cache_read_tokens`` is the part of ``prompt_tokens`` read from a prompt
     cache, so their ratio approximates the user's cache hit ratio. A request
     whose upstream reports no cache count adds no reads, so it can read low.
+    The three token sums are None while the rollup is storing too many days
+    again to read them (``serving.storage.user_usage_rollup.fetch_token_sums``).
     """
 
     requests: int = 0
     tokens: int = 0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cache_read_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cache_read_tokens: int | None = None
 
 
 class BulkUserUsageTotalsResponse(BaseModel):

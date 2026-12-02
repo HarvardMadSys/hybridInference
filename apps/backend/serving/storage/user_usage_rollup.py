@@ -46,7 +46,10 @@ dashboard reads a day from the table only when both fingerprints are current
 sums could be added without retiring the days already stored for them. A fill
 always writes every column and both fingerprints. The Users table's input,
 output and cache-read token sums, :data:`TOKEN_SUMS`, are three of these, read
-like the dashboard's (:func:`token_sums_sql`).
+like the dashboard's (:func:`token_sums_sql`) in a statement of their own: its
+request and token totals never depend on the usage fingerprint, and while many
+days wait to be stored again the sums read as not available rather than being
+counted live for a whole page (:func:`fetch_token_sums`).
 
 Days reach the table through :func:`fill_days`, called by the hourly job and a
 backfill at startup. Every fill, invalidation and purge holds one
@@ -194,7 +197,10 @@ USAGE_METRICS: tuple[tuple[str, str], ...] = (
 
 # Fingerprint of :data:`USAGE_METRICS`, recorded with each counted day in the
 # coverage row's ``usage_definition``. Its own, so adding a sum retires only the
-# dashboard's reading of the stored days, not the admin columns'.
+# dashboard's reading of the stored days, not the admin columns'. The Users
+# table's token sums (:data:`TOKEN_SUMS`) are dashboard sums: after a change
+# here they read as not available until the fill has stored the days again
+# (:func:`fetch_token_sums`), while its request and token totals are unaffected.
 USAGE_DEFINITION = hashlib.sha256(repr(USAGE_METRICS).encode()).hexdigest()[:16]
 _CURRENT_USAGE = f"'{USAGE_DEFINITION}'"
 
@@ -647,8 +653,19 @@ async def fetch_usage_windows(
 #: reports no cache count adds its input and no reads, so it reads low.
 TOKEN_SUMS: tuple[str, ...] = ("prompt_tokens", "completion_tokens", "cache_read_tokens")
 
+#: The most completed days the token sums count live for want of a stored day.
+#: Normally none is missing, or only a day a delete invalidated within the hour.
+#: A change to :data:`USAGE_METRICS` retires every stored day for them at once,
+#: and counting a page of users' whole history live is the scan the rollup
+#: replaced, so past this many :func:`fetch_token_sums` reads nothing until the
+#: fill has caught up.
+TOKEN_SUMS_MAX_LIVE_DAYS = 7
+
 # The first logged day, where the days not stored under both fingerprints start.
 _FIRST_LOGGED_DAY = "SELECT (MIN(timestamp) AT TIME ZONE 'UTC')::date FROM api_logs"
+
+# How many completed days the token sums would count live: those a backfill fills.
+_TOKEN_SUMS_LIVE_DAYS_SQL = f"SELECT count(*) FROM ({_FILL_GAP_DAYS_SQL}) gap_days"
 
 
 def token_sums_sql(user_match: str) -> str:
@@ -669,45 +686,48 @@ def token_sums_sql(user_match: str) -> str:
 
 _TOKEN_SUMS_FOR_IDS_SQL = token_sums_sql("= ANY($1::text[])")
 
-# Requests, tokens and the token sums in one statement, so from one snapshot.
-_TOTALS_FOR_IDS_SQL = f"""
-SELECT COALESCE(m.user_id, t.user_id) AS user_id, m.request_count, m.total_tokens,
-       {", ".join(f"t.{column}" for column in TOKEN_SUMS)}
-FROM ({_METRICS_FOR_IDS_SQL}) m
-FULL JOIN ({_TOKEN_SUMS_FOR_IDS_SQL}) t ON t.user_id = m.user_id
-"""
 
-
-async def fetch_totals(conn: asyncpg.Connection, user_ids: list[str]) -> dict[str, dict[str, int]]:
+async def fetch_totals(
+    conn: asyncpg.Connection, user_ids: list[str]
+) -> dict[str, dict[str, int | None]]:
     """All-time totals for each of *user_ids*, zeros included.
 
-    ``requests`` and ``tokens``, every logged row's, and each of
-    :data:`TOKEN_SUMS`.
+    ``requests`` and ``tokens``, every logged row's, read under the admin
+    fingerprint alone as they always were, and each of :data:`TOKEN_SUMS` from
+    :func:`fetch_token_sums`, in a statement of its own: a sum can be None.
+    """
+    metrics = await fetch_metrics(conn, user_ids)
+    sums = await fetch_token_sums(conn, user_ids)
+    return {
+        uid: {
+            "requests": metrics.get(uid, {}).get("request_count", 0),
+            "tokens": metrics.get(uid, {}).get("total_tokens", 0),
+            **sums[uid],
+        }
+        for uid in user_ids
+    }
+
+
+async def fetch_token_sums(
+    conn: asyncpg.Connection, user_ids: list[str]
+) -> dict[str, dict[str, int | None]]:
+    """All-time :data:`TOKEN_SUMS` for each of *user_ids*, zeros included.
+
+    Each is None, not available, while more than
+    :data:`TOKEN_SUMS_MAX_LIVE_DAYS` completed days are not stored under both
+    fingerprints, rather than counting them all live.
     """
     if not user_ids:
         return {}
     async with conn.transaction():
         await conn.execute(NO_JIT_SQL)
-        rows = {row["user_id"]: row for row in await conn.fetch(_TOTALS_FOR_IDS_SQL, user_ids)}
-    named = {"requests": "request_count", "tokens": "total_tokens"} | {c: c for c in TOKEN_SUMS}
-    return {uid: _counts(rows.get(uid), named) for uid in user_ids}
-
-
-async def fetch_token_sums(
-    conn: asyncpg.Connection, user_ids: list[str]
-) -> dict[str, dict[str, int]]:
-    """All-time :data:`TOKEN_SUMS` for each of *user_ids*, zeros included."""
-    if not user_ids:
-        return {}
-    async with conn.transaction():
-        await conn.execute(NO_JIT_SQL)
+        if await conn.fetchval(_TOKEN_SUMS_LIVE_DAYS_SQL) > TOKEN_SUMS_MAX_LIVE_DAYS:
+            return {uid: dict.fromkeys(TOKEN_SUMS) for uid in user_ids}
         rows = {row["user_id"]: row for row in await conn.fetch(_TOKEN_SUMS_FOR_IDS_SQL, user_ids)}
-    return {uid: _counts(rows.get(uid), {c: c for c in TOKEN_SUMS}) for uid in user_ids}
-
-
-def _counts(row: Any, named: dict[str, str]) -> dict[str, int]:
-    """``{name: row[column]}`` for each of *named*, 0 for a NULL or a missing row."""
-    return {name: int(row[column] or 0) if row is not None else 0 for name, column in named.items()}
+    return {
+        uid: {column: int(rows[uid][column]) if uid in rows else 0 for column in TOKEN_SUMS}
+        for uid in user_ids
+    }
 
 
 async def fill_days(conn: asyncpg.Connection, days: Iterable[date]) -> int:

@@ -2314,6 +2314,19 @@ async def test_bulk_usage_totals_requires_admin_and_bounds_request(admin_client)
     op_store.get_bulk_user_usage_totals.assert_awaited_once_with(["u1"])
 
 
+@pytest.mark.asyncio
+async def test_bulk_usage_totals_say_when_the_token_sums_are_not_available(admin_client):
+    """While the rollup stores many days again, the token sums are null, not 0."""
+    client, op_store, _, _ = admin_client
+    unavailable = {"prompt_tokens": None, "completion_tokens": None, "cache_read_tokens": None}
+    op_store.get_bulk_user_usage_totals = AsyncMock(
+        return_value={"u1": {"requests": 3, "tokens": 5, **unavailable}}
+    )
+    response = await client.get("/admin/users/usage-totals?user_ids=u1", headers=AUTH)
+    assert response.status_code == 200
+    assert response.json()["totals"]["u1"] == {"requests": 3, "tokens": 5, **unavailable}
+
+
 # ========================================================================
 # Pending signups, account status and quota: the routes' own decisions
 # (end to end against PostgreSQL: test_admin_user_lifecycle_postgres.py)

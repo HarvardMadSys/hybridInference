@@ -12,6 +12,11 @@ describe('cacheHitRatio', () => {
     expect(cacheHitRatio(null, 1000)).toBeNull();
     expect(cacheHitRatio(5, undefined)).toBeNull();
   });
+
+  it('is null rather than above 100% when the reads exceed the input', () => {
+    expect(cacheHitRatio(1000, 1000)).toBe(1);
+    expect(cacheHitRatio(4500, 1000)).toBeNull();
+  });
 });
 
 describe('formatHitRatio', () => {
