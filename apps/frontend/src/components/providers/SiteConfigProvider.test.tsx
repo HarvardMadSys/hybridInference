@@ -33,6 +33,7 @@ const initialConfig: RuntimeSiteConfig = {
     publicStats: false,
     openinfra: false,
     organizations: true,
+    researchConsent: false,
   },
 };
 

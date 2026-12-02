@@ -130,7 +130,9 @@ all five account routes.
 
 **Export the legal set together or not at all.** A module that publishes its own
 terms exports `TermsFrame`, `TermsContent` and `consentItems`; one that exports
-none of them keeps the console's terms and its four confirmations. The host
+none of them keeps the console's terms and confirmations: age and the terms,
+and on a deployment with `signup_research_consent` on, the research version of
+the terms with research participation and data sharing as well. The host
 renders `TermsContent` wherever a visitor meets the terms: at `/terms`, as the
 `children` of `TermsFrame` (`headingLevel` 2, `compact` false), and in the
 sign-up consent step's scrolling box (`headingLevel` 3, `compact` true), where

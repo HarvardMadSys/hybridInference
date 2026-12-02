@@ -93,6 +93,18 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
             "Disable to stop sending new-user approval notification emails."
         ),
     },
+    "signup_research_consent": {
+        "type": "bool",
+        "security_relevant": True,
+        "default": False,
+        "description": (
+            "Ask new users to consent to research use of their requests. On: sign-up "
+            "shows the research version of the Terms of Service and asks four "
+            "confirmations (age, terms, research participation, research data "
+            "sharing), and the dashboard says de-identified data may be published. "
+            "Off: neutral terms and two confirmations (age, terms)."
+        ),
+    },
     "log_full_payload": {
         "type": "bool",
         "security_relevant": True,

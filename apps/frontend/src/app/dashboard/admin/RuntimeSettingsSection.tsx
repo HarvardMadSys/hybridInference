@@ -35,6 +35,7 @@ const SETTING_LABELS: Readonly<Record<string, string>> = {
   signup_enabled: 'Allow new sign-ups',
   signup_require_email_verification: 'Require email verification for sign-ups',
   signup_admin_notify_enabled: 'Email admins about new sign-ups',
+  signup_research_consent: 'Ask for research consent at sign-up',
   log_full_payload: 'Log full request payloads',
   log_rejected_requests: 'Log rejected requests',
   log_synthetic_probes: 'Log synthetic probes',

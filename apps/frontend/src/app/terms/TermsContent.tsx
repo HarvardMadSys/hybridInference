@@ -4,7 +4,7 @@ import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { fill } from '@/lib/utils/interpolate';
 import { TERMS_SECTION_ANCHOR } from '@/site-ui/contract';
-import { TermsSections } from '@/site-ui/terms-sections';
+import { TermsSections, useResearchTerms } from '@/site-ui/terms-sections';
 
 /**
  * The console's own terms page body: a card inside the console container.
@@ -18,6 +18,7 @@ import { TermsSections } from '@/site-ui/terms-sections';
  */
 export function TermsContent(): JSX.Element {
   const branding = useBranding();
+  const research = useResearchTerms();
   const t = useT();
 
   return (
@@ -30,7 +31,10 @@ export function TermsContent(): JSX.Element {
           {fill(
             t(
               'terms.header.intro',
-              'Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.',
+              // Each version carries the date its own wording last changed.
+              research
+                ? 'Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.'
+                : 'Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.',
             ),
             { app_name: branding.appName },
           )}

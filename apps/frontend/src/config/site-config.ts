@@ -153,6 +153,8 @@ const featuresSchema = z
     public_stats: z.boolean().nullable().optional(),
     // Likewise for the public OpenInfra page (/openinfra).
     openinfra: z.boolean().nullable().optional(),
+    // Likewise for research consent at sign-up (`signup_research_consent`).
+    research_consent: z.boolean().nullable().optional(),
     // The other way round: organizations are on, and the gateway sends this
     // key only when the deployment turns them off.
     organizations: z.boolean().nullable().optional(),
@@ -234,6 +236,13 @@ export interface RuntimeSiteConfig {
      * On unless the deployment turns them off.
      */
     organizations: boolean;
+    /**
+     * The deployment asks new users to consent to research use of their
+     * requests (`signup_research_consent`): the research version of the
+     * console's terms and its four sign-up confirmations. Off: neutral terms
+     * and two confirmations.
+     */
+    researchConsent: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */
   setup: {
@@ -270,6 +279,7 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     publicStats: false,
     openinfra: false,
     organizations: true,
+    researchConsent: false,
   },
   setup: { required: false },
   configuration: { incomplete: false },
@@ -365,6 +375,8 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       openinfra: document.features.openinfra === true,
       // Opt-out: only an explicit false turns organizations off.
       organizations: document.features.organizations !== false,
+      // Opt-in: research terms need an explicit true.
+      researchConsent: document.features.research_consent === true,
     },
     setup: { required: document.setup?.required === true },
     configuration: { incomplete: document.configuration?.incomplete === true },

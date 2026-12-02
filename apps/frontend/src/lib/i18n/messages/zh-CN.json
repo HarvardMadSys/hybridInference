@@ -4809,6 +4809,10 @@
     "source": "Number of API requests (including errors). Retries count as separate requests.",
     "text": "API 请求的次数，出错的也算在内。每次重试都单独计一次。"
   },
+  "dashboard.usage.research_notice": {
+    "source": "All prompts and responses are logged and may be open-sourced after anonymization.",
+    "text": "所有提示词和回复都会被记录，匿名化处理后可能会开源。"
+  },
   "dashboard.usage.resets_at": {
     "source": "Resets at {time}.",
     "text": "将在 {time} 重置。"
@@ -6933,18 +6937,30 @@
     "source": "The people behind",
     "text": "幕后团队 ·"
   },
-  "terms.header.intro": {
-    "source": "Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-    "text": "最近更新：2026 年 6 月 20 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
-  },
+  "terms.header.intro": [
+    {
+      "source": "Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+      "text": "最近更新：2026 年 6 月 20 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+    },
+    {
+      "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+      "text": "最近更新：2026 年 12 月 2 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+    }
+  ],
   "terms.header.title": {
     "source": "Terms of Service",
     "text": "服务条款"
   },
-  "terms.s1.body_1": {
-    "source": "{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.",
-    "text": "{app_name} 是一项实验性研究服务，为实验和相关开发工作提供托管和路由的大语言模型推理能力。"
-  },
+  "terms.s1.body_1": [
+    {
+      "source": "{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.",
+      "text": "{app_name} 是一项实验性研究服务，为实验和相关开发工作提供托管和路由的大语言模型推理能力。"
+    },
+    {
+      "source": "{app_name} provides access to hosted and routed large language model inference.",
+      "text": "{app_name} 提供托管和路由的大语言模型推理能力。"
+    }
+  ],
   "terms.s1.body_2": {
     "source": "The service may route requests across local inference servers and remote model providers. Available models, providers, limits, features, latency, throughput, output quality, and routing behavior may change without notice, and there is no performance guarantee.",
     "text": "本服务可能会把请求路由到本地推理服务器或远程模型提供方。可用的模型、提供方、限额、功能、延迟、吞吐量、输出质量和路由方式都可能随时调整，恕不另行通知，也不对性能作任何保证。"
@@ -7005,10 +7021,16 @@
     "source": "4. Quotas and Limits",
     "text": "4. 额度与限制"
   },
-  "terms.s5.body_1": {
-    "source": "All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
-    "text": "出于研究目的，所有提示词和回复都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
-  },
+  "terms.s5.body_1": [
+    {
+      "source": "All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
+      "text": "出于研究目的，所有提示词和回复都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
+    },
+    {
+      "source": "Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
+      "text": "提示词、回复和请求元数据都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
+    }
+  ],
   "terms.s5.body_2": {
     "source": "We sanitize all text before analysis where feasible to reduce sensitive or identifying content in analysis workflows. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.",
     "text": "在条件允许时，我们会在分析之前对所有文本进行清洗，以减少分析流程中的敏感或可识别信息。但清洗并不能保证日志、衍生数据或第三方提供方系统中的所有敏感信息都被清除。"

@@ -218,13 +218,14 @@ describe('UsageStats without an active key', () => {
 });
 
 describe('UsageStats data policy', () => {
-  function renderWithNotice(notice: string) {
+  function renderWithNotice(notice: string, researchConsent = false) {
     mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
     render(
       <SiteConfigProvider
         initialConfig={{
           ...buildTimeSiteConfig,
           branding: { ...buildTimeSiteConfig.branding, dataPolicyNotice: notice },
+          features: { ...buildTimeSiteConfig.features, researchConsent },
         }}
       >
         <UsageStats />
@@ -248,5 +249,21 @@ describe('UsageStats data policy', () => {
     expect(
       screen.getByText(/^Prompts are kept for 30 days\. Amounts are estimates/),
     ).toBeInTheDocument();
+  });
+
+  it('reminds users of a research deployment that their data may be published', () => {
+    // Matches the research terms they consented to at sign-up.
+    renderWithNotice('', true);
+    expect(
+      screen.getByText(
+        /^All prompts and responses are logged and may be open-sourced after anonymization\. Amounts are estimates/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("prefers the deployment's own notice on a research deployment too", () => {
+    renderWithNotice('Prompts are kept for 30 days.', true);
+    expect(screen.getByText(/^Prompts are kept for 30 days\./)).toBeInTheDocument();
+    expect(screen.queryByText(/open-sourced/)).not.toBeInTheDocument();
   });
 });

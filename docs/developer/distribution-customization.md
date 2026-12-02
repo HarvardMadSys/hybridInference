@@ -17,6 +17,7 @@ console. Choose the smallest interface that covers your needs; the
 |---|---|---|
 | Site name, public URL, support email, and feature restrictions such as public registration and RAG | `SITE_CONFIGURATION` in Admin | Applies on settings refresh |
 | Logo, favicon, links, API example, team and sponsors, data-policy notice | `SITE_BRANDING` in Admin; optional images mounted through `SITE_ASSETS_DIR` | Applies on settings refresh |
+| Research consent at sign-up: the research version of the default terms, with confirmations for research participation and data sharing | `signup_research_consent` in Admin, on the Sign-up tab; the `SIGNUP_RESEARCH_CONSENT` environment variable seeds it | Applies on settings refresh |
 | Models, endpoints, aliases, weights and router settings | Admin Routing, `MODEL_CATALOG` and `ROUTING_POLICY` (see [Configuration](configuration.md)) | Catalog and policy changes need a backend restart; route edits apply online |
 | Cloud Agent link and `/agents` proxy | Frontend environment: `AGENT_PUBLIC_URL`, `AGENT_WEB_INTERNAL_URL`, `AGENT_CONTROL_PLANE_INTERNAL_URL` | Recreate the frontend container |
 | Link to another deployment's OpenInfra page | Frontend environment: `OPENINFRA_PUBLIC_URL` | Recreate the frontend container |
