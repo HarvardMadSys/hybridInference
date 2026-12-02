@@ -815,7 +815,13 @@ def prom_grouped_sum(
     name: str,
     extra: dict[str, str] | None = None,
 ) -> float | None:
-    """The sum over the label sets of *name*, each the mean of its parallel ranks' replicas."""
+    """The sum over the label sets of *name*, each the mean of its parallel ranks' replicas.
+
+    A rank that reports 0 where another reports a value does not count that
+    series and is no replica: SGLang exports ``prefill_effective_tokens_total``
+    from every TP rank, but only rank 0 counts it, so averaging the ranks
+    halved a TP=2 engine's prompt-token rates. Such zeros are left out.
+    """
     groups: dict[tuple[tuple[str, str], ...], list[float]] = defaultdict(list)
     for n, labels, v in samples:
         if n != name:
@@ -830,7 +836,12 @@ def prom_grouped_sum(
         groups[key].append(v)
     if not groups:
         return None
-    return sum(sum(vals) / len(vals) for vals in groups.values())
+
+    def replica_mean(vals: list[float]) -> float:
+        counted = [v for v in vals if v != 0]
+        return sum(counted) / len(counted) if counted else 0.0
+
+    return sum(replica_mean(vals) for vals in groups.values())
 
 
 def prom_hist_parts(

@@ -448,6 +448,38 @@ def _windows(texts: list[str]) -> list[dict]:
     ]
 
 
+def test_sglang_prompt_rates_ignore_a_rank_that_does_not_count_them():
+    """TP=2: SGLang exports prefill_effective_tokens_total from both ranks, only rank 0 counts.
+
+    Averaged as replicas, rank 1's zeros halved the computed and cached rates.
+    """
+    rank1 = _SCHED.replace('tp_rank="0"', 'tp_rank="1"')
+
+    def text(inp: float, hit: float) -> str:
+        return "\n".join(
+            [
+                _sglang(decode=0, input=inp, device_hit=hit, host_hit=0, storage_hit=0),
+                *(
+                    f'sglang:prefill_effective_tokens_total{{{rank1},mode="{mode}"}} 0'
+                    for mode in ("input", "device_hit", "host_hit", "storage_hit")
+                ),
+            ]
+        )
+
+    (window,) = _windows([text(1000, 9000), text(1500, 18000)])
+    assert window["prefill_tps"] == 500.0
+    assert window["cached_prefill_tps"] == 9000.0
+
+
+def test_prom_grouped_sum_still_averages_true_replicas():
+    samples = reporter.parse_prom_samples(
+        'x_total{tp_rank="0"} 10\nx_total{tp_rank="1"} 12\n'
+        'y_total{tp_rank="0"} 0\ny_total{tp_rank="1"} 0'
+    )
+    assert reporter.prom_grouped_sum(samples, "x_total") == 11.0
+    assert reporter.prom_grouped_sum(samples, "y_total") == 0.0
+
+
 def test_sglang_decode_is_counted_once_however_requests_finish():
     """A steady 1000 tokens/s reads as 1000 every second, a request finishing or not.
 
