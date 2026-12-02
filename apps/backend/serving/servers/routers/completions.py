@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from pydantic import ValidationError
 
 from routing.endpoint_health import http_status_of
 from routing.endpoints import endpoint_id_for_adapter
@@ -79,7 +80,7 @@ from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
-from serving.utils.errors import format_exception_for_db
+from serving.utils.errors import format_exception_for_db, summarize_validation_error
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
@@ -102,6 +103,29 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 router = APIRouter()
 _background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def unreadable_body_detail(exc: Exception) -> str:
+    """The 400 message for a request body that could not be decoded as JSON.
+
+    Says where the JSON breaks when the decoder knows, never what it read.
+    """
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Request body is not valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})"
+    return "Request body is not valid JSON"
+
+
+def invalid_body_detail(body: Any, exc: Exception) -> str:
+    """The 400 message for a decoded body that is not a chat completion request.
+
+    Names the first field at fault, as the Responses and Messages APIs do, so a
+    client sending ``{"model": ...}`` alone learns that ``messages`` is missing.
+    """
+    if not isinstance(body, dict):
+        return "Request body must be a JSON object"
+    if isinstance(exc, ValidationError):
+        return f"Invalid request body: {summarize_validation_error(exc, body)}"
+    return "Invalid request body"
 
 
 def _token_usage_is_sane(
@@ -1013,7 +1037,7 @@ async def chat_completions(
     try:
         body = await request.json()
     except Exception as e:
-        raise HTTPException(400, "Invalid JSON or schema in request body") from e
+        raise HTTPException(400, unreadable_body_detail(e)) from e
     return await serve_chat_http(
         body,
         request,
@@ -1105,7 +1129,7 @@ async def execute_chat(
     try:
         payload = ChatCompletionRequest.model_validate(body)
     except Exception as e:
-        raise HTTPException(400, "Invalid JSON or schema in request body") from e
+        raise HTTPException(400, invalid_body_detail(body, e)) from e
 
     # The probe marker is honoured only from a caller who cannot abuse it: an
     # authenticated internal/admin key, never an agent-sandbox credential.

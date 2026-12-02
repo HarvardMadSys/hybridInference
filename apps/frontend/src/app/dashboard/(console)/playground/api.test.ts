@@ -190,8 +190,18 @@ describe('buildCode', () => {
   it('shows a chat completion call with a bearer key', () => {
     const code = buildCode('curl', 'chat', 'https://gw.example/', OPTIONS);
     expect(code).toContain('curl https://gw.example/v1/chat/completions \\');
-    expect(code).toContain('Authorization: Bearer $HYBRID_API_KEY');
+    expect(code).toContain('Authorization: Bearer $HYBRIDINFERENCE_API_KEY');
     expect(code).toContain('"model": "glm-4.6"');
+  });
+
+  it("reads the key from the deployment's own variable in every language and format", () => {
+    for (const api of ['chat', 'responses', 'messages'] as const) {
+      const curl = buildCode('curl', api, 'https://gw.example', OPTIONS, 'EXAMPLE_API_KEY');
+      const python = buildCode('python', api, 'https://gw.example', OPTIONS, 'EXAMPLE_API_KEY');
+      expect(curl).toContain('$EXAMPLE_API_KEY');
+      expect(python).toContain('api_key=os.environ["EXAMPLE_API_KEY"],');
+      expect(`${curl}\n${python}`).not.toContain('HYBRIDINFERENCE_API_KEY');
+    }
   });
 
   it('sends the public Chat shape: system prompt in messages, streaming on', () => {
@@ -234,7 +244,7 @@ describe('buildCode', () => {
   it('shows an Anthropic Messages call with its headers', () => {
     const code = buildCode('curl', 'messages', 'https://gw.example', OPTIONS);
     expect(code).toContain('/v1/messages');
-    expect(code).toContain('x-api-key: $HYBRID_API_KEY');
+    expect(code).toContain('x-api-key: $HYBRIDINFERENCE_API_KEY');
     expect(code).toContain('anthropic-version: 2023-06-01');
   });
 

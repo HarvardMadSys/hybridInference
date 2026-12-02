@@ -811,9 +811,17 @@
     "source": "Email",
     "text": "邮箱"
   },
+  "auth.signup.email_refused": {
+    "source": "This email address cannot be used. Enter one that can receive mail.",
+    "text": "这个邮箱地址不能使用，请填写一个能正常收信的邮箱。"
+  },
   "auth.signup.fast_track": {
     "source": "Open to {org} students — sign up with your @{domain} email for instant access. Everyone else: please describe your use case below — we review and approve manually.",
     "text": "{org} 的学生用 @{domain} 邮箱注册，可以直接开通。其他人请在下面写写你的用途，我们会人工审核。"
+  },
+  "auth.signup.field_refused": {
+    "source": "Check this field and try again.",
+    "text": "请检查这一项后重试。"
   },
   "auth.signup.have_account": {
     "source": "Already have an account?",
@@ -4703,9 +4711,13 @@
     "source": "Internal cost attributed from logged usage. Today and This Month start at 00:00 UTC, when the daily quota resets. Not a bill — for transparency only.",
     "text": "根据请求日志估算出的内部成本。“今天”和“本月”都从 UTC 时间 00:00 开始算，也就是每日额度重置的时刻。这不是账单，只是让你心里有数。"
   },
+  "dashboard.usage.create_key": {
+    "source": "Create an API key",
+    "text": "创建 API key"
+  },
   "dashboard.usage.footnote": {
-    "source": "All prompts and responses are logged and may be open-sourced after anonymization. Free within plan limits; amounts are attribution from logs, not invoices.",
-    "text": "所有提示词和回复都会被记录，匿名化处理后可能会开源。套餐额度内免费；这里的金额只是根据日志做的成本归属，不是账单。"
+    "source": "Amounts are estimates attributed from logged usage, not invoices.",
+    "text": "这里的金额是根据记录的用量估算的成本，不是账单。"
   },
   "dashboard.usage.help_label": {
     "source": "About {label}",
@@ -4736,8 +4748,8 @@
     "text": "，说说你的使用场景。"
   },
   "dashboard.usage.no_key": {
-    "source": "API key not found",
-    "text": "没有找到 API key"
+    "source": "You have no active API key. Create one to start using the API.",
+    "text": "你还没有可用的 API key。创建一个就可以开始调用 API 了。"
   },
   "dashboard.usage.output_tokens": {
     "source": "Output Tokens",

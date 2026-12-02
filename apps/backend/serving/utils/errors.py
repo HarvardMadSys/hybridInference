@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pydantic import ValidationError
 
 _CATEGORIES: dict[str, tuple[str, ...]] = {
     "timeout": ("TimeoutError", "ReadTimeout", "WriteTimeout", "timed out"),
@@ -71,4 +75,71 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     return value
 
 
-__all__ = ["categorize_exception", "format_exception_for_db"]
+def _input_location(data: Any, loc: tuple[Any, ...], *, missing: bool) -> str:
+    """The parts of *loc* that address *data*, field names and list positions, dot-joined.
+
+    Pydantic also puts the member of a union in ``loc``: ``"stop": 5`` fails at
+    ``stop.str`` and ``stop.list[str]``. Those parts address nothing in the
+    input and are left out. The last part of a ``missing`` error names the field
+    the input lacks, so it is kept.
+    """
+    parts: list[str] = []
+    current = data
+    for index, part in enumerate(loc):
+        if (isinstance(current, dict) and part in current) or (
+            isinstance(current, list) and isinstance(part, int) and 0 <= part < len(current)
+        ):
+            current = current[part]
+        elif not (missing and index == len(loc) - 1):
+            continue
+        parts.append(str(part))
+    return ".".join(parts)
+
+
+def _either(messages: list[str]) -> str:
+    """One sentence for a union's alternatives: ``Input should be a valid string or list``."""
+    if len(messages) == 1:
+        return messages[0]
+    words = [message.split(" ") for message in messages]
+    shared = 0
+    while (
+        all(len(each) > shared + 1 for each in words) and len({each[shared] for each in words}) == 1
+    ):
+        shared += 1
+    if shared == 0:
+        return "; ".join(messages)
+    rest = " or ".join(" ".join(each[shared:]) for each in words)
+    return f"{' '.join(words[0][:shared])} {rest}"
+
+
+def summarize_validation_error(exc: ValidationError, data: Any) -> str:
+    """Name the first problem in *data* that *exc* reports and where it is, never the input.
+
+    ``messages.0.role: Input should be 'system', 'developer', 'user', 'assistant'
+    or 'tool'``, with ``(and 2 more)`` when other places have problems too: enough
+    for a client to find what to fix. A union's alternatives become one problem
+    at the field (``stop: Input should be a valid string or list``). *data* is
+    the input that was validated; it is only used to tell field names from
+    union members. Chat completion 400s and batch item refusals both use it.
+    """
+    errors = exc.errors(include_url=False, include_input=False, include_context=False)
+    if not errors:
+        return "invalid value"
+    problems: dict[str, list[str]] = {}
+    for error in errors:
+        where = _input_location(
+            data, tuple(error.get("loc", ())), missing=error.get("type") == "missing"
+        )
+        message = str(error.get("msg") or "invalid value").removeprefix("Value error, ")
+        messages = problems.setdefault(where, [])
+        if message not in messages:
+            messages.append(message)
+    where, messages = next(iter(problems.items()))
+    message = _either(messages)
+    text = f"{where}: {message}" if where else message
+    if len(problems) > 1:
+        text += f" (and {len(problems) - 1} more)"
+    return text
+
+
+__all__ = ["categorize_exception", "format_exception_for_db", "summarize_validation_error"]

@@ -311,6 +311,18 @@ async def check_and_record_login(
     return True, None
 
 
+def refusal_retry_after(reason: str | None) -> tuple[str, str]:
+    """When a client refused by :func:`check_and_record_login` may try again.
+
+    Returns the ``Retry-After`` value and a sentence saying the same, so the
+    person refused learns how long to wait, not just "later": the hourly
+    per-IP window for ``"ip"``, otherwise one of the 15-minute windows.
+    """
+    if reason == "ip":
+        return str(_HOUR_SECONDS), "Try again in an hour."
+    return str(_FIFTEEN_MIN_SECONDS), "Try again in 15 minutes."
+
+
 def refusal_worth_recording(ip: str, reason: str) -> bool:
     """Whether a refused sign-in from *ip* should be written to ``login_events``.
 

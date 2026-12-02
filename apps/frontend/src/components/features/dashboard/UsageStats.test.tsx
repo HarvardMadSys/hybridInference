@@ -2,6 +2,8 @@
 import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import { UsageStats } from './UsageStats';
 
 vi.mock('@/lib/hooks', () => ({
@@ -185,5 +187,66 @@ describe('UsageStats reasoning reporting', () => {
   it('reads an older backend without a reporting count as an exact sum', () => {
     renderUsage({ reasoning_tokens: 80 });
     expect(detail('Reasoning tokens')).toBe('80');
+  });
+});
+
+describe('UsageStats without an active key', () => {
+  it('invites the user to create a key instead of reporting an error', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, has_key: false } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(
+      screen.getByText('You have no active API key. Create one to start using the API.'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Create an API key' })).toHaveAttribute(
+      'href',
+      '/dashboard/keys',
+    );
+    expect(screen.queryByText('API key not found')).not.toBeInTheDocument();
+    // The quota panel belongs to a key, so it stays hidden.
+    expect(screen.queryByText('Daily quota remaining')).not.toBeInTheDocument();
+  });
+
+  it('shows no invitation once the user has a key', () => {
+    mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
+    render(<UsageStats />);
+    expect(screen.queryByRole('link', { name: 'Create an API key' })).not.toBeInTheDocument();
+  });
+});
+
+describe('UsageStats data policy', () => {
+  function renderWithNotice(notice: string) {
+    mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
+    render(
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          branding: { ...buildTimeSiteConfig.branding, dataPolicyNotice: notice },
+        }}
+      >
+        <UsageStats />
+      </SiteConfigProvider>,
+    );
+  }
+
+  it('claims no data policy of its own on a deployment that states none', () => {
+    renderWithNotice('');
+    const footnote = screen.getByText(
+      'Amounts are estimates attributed from logged usage, not invoices.',
+    );
+    expect(footnote).toHaveTextContent(
+      /^Amounts are estimates attributed from logged usage, not invoices\.$/,
+    );
+    expect(screen.queryByText(/open-sourced/)).not.toBeInTheDocument();
+  });
+
+  it("shows the deployment's own data-policy notice before the cost note", () => {
+    renderWithNotice('Prompts are kept for 30 days.');
+    expect(
+      screen.getByText(/^Prompts are kept for 30 days\. Amounts are estimates/),
+    ).toBeInTheDocument();
   });
 });

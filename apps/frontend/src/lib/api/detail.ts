@@ -38,9 +38,10 @@ const REQUEST_LOCATIONS = new Set(['body', 'query', 'path', 'header', 'cookie'])
  * The fields named by the gateway's 422, which replaces FastAPI's body so a
  * submitted password is never echoed back: `"Invalid request: body.password,
  * body.login_name"` — each a `loc` joined with dots, and no reasons. `null`
- * for any other message.
+ * for any other message. A form whose request goes through `jsonOrThrow`
+ * reads its error's message with this to put the refusal on the field.
  */
-function gatewayValidationFields(message: string): string[] | null {
+export function gatewayValidationFields(message: string): string[] | null {
   const match = /^Invalid request: (.+)$/.exec(message.trim());
   if (!match) return null;
   const fields: string[] = [];

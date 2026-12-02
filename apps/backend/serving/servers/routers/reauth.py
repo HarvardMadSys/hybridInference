@@ -19,7 +19,7 @@ from serving.schemas_auth import PhoneVerifyRequest
 from serving.servers.routers.phone_auth_routes import verify_phone_code
 from serving.utils import password as password_utils
 from serving.utils.device_cookie import recognized_device
-from serving.utils.login_rate_limit import check_and_record_login
+from serving.utils.login_rate_limit import check_and_record_login, refusal_retry_after
 from serving.utils.request_ip import get_client_ip_info
 from serving.utils.sms import is_sms_enabled
 
@@ -76,10 +76,11 @@ async def confirm_account_owner(
             session_id=sid,
         )
         if not allowed:
+            retry_after, try_again = refusal_retry_after(reason)
             raise HTTPException(
                 status_code=429,
-                detail="Too many attempts. Please try again later.",
-                headers={"Retry-After": "3600" if reason == "ip" else "900"},
+                detail=f"Too many attempts. {try_again}",
+                headers={"Retry-After": retry_after},
             )
         # A signed-in session: an anonymous flood must not refuse its owner here.
         if not password or not await password_utils.verify_password_async(

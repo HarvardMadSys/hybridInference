@@ -67,6 +67,7 @@ from serving.storage.batch_store import (
     TARGET_MESSAGES,
     TARGET_RESPONSES,
 )
+from serving.utils.errors import summarize_validation_error
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -516,22 +517,13 @@ async def _cached_route_model(
     return canonical, route
 
 
-def _describe(exc: ValidationError) -> str:
-    errors = exc.errors(include_url=False, include_input=False, include_context=False)
-    first = errors[0]
-    where = ".".join(str(part) for part in first.get("loc", ()))
-    text = f"{where}: {first['msg']}" if where else str(first["msg"])
-    if len(errors) > 1:
-        text += f" (and {len(errors) - 1} more)"
-    return text
-
-
 async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
     try:
         chat = ChatCompletionRequest.model_validate(body)
     except ValidationError as exc:
         raise ItemRejected(
-            "invalid_request", f"body is not a valid chat completion request: {_describe(exc)}"
+            "invalid_request",
+            f"body is not a valid chat completion request: {summarize_validation_error(exc, body)}",
         ) from None
     if chat.stream:
         raise ItemRejected("invalid_request", "stream must not be true in a batch", param="stream")
@@ -544,7 +536,8 @@ async def _admit_embeddings(body: dict[str, Any], ctx: AdmissionContext) -> str:
         request = EmbeddingRequest.model_validate(body)
     except ValidationError as exc:
         raise ItemRejected(
-            "invalid_request", f"body is not a valid embeddings request: {_describe(exc)}"
+            "invalid_request",
+            f"body is not a valid embeddings request: {summarize_validation_error(exc, body)}",
         ) from None
     return await _admit_embedding_model(request.model, ctx)
 
@@ -801,7 +794,8 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
         ChatCompletionRequest.model_validate(chat_body)
     except ValidationError as exc:
         raise ItemRejected(
-            "invalid_request", f"body is not a valid Responses request: {_describe(exc)}"
+            "invalid_request",
+            f"body is not a valid Responses request: {summarize_validation_error(exc, chat_body)}",
         ) from None
     canonical, _route = await _cached_route_model(body.get("model"), ctx, TARGET_RESPONSES)
     return canonical
