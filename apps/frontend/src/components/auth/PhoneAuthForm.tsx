@@ -28,7 +28,12 @@ import { TurnstileChallenge } from './TurnstileChallenge';
 import { SignupDetailsHeading } from './SignupDetailsHeading';
 
 type Props =
-  | { purpose: 'signup'; onSuccess: (result: SignupResponse) => void }
+  | {
+      purpose: 'signup';
+      onSuccess: (result: SignupResponse) => void;
+      /** The consent step's research confirmations were given (`givesResearchConsent`). */
+      researchConsent?: boolean;
+    }
   | { purpose: 'login'; onLogin: (phone: string, code: string) => Promise<void> }
   | { purpose: 'bind'; onSuccess: () => Promise<void> };
 
@@ -199,6 +204,7 @@ export function PhoneAuthForm(props: Props) {
           user_name: data.userName.trim(),
           use_case: useCase || undefined,
           accepted_tos: true,
+          research_consent: props.researchConsent ?? false,
         });
         const message =
           result.message ===

@@ -253,6 +253,8 @@ async def test_a_first_sign_in_creates_the_account_and_its_identity_together(sto
     assert user["email_verified"] is True
     assert user["password_hash"] is None
     assert (user["role"], user["status"]) == ("pro", "pending_approval")
+    # No consent step: the console asks at sign-in when the deployment asks.
+    assert (user["signup_consent"], user["research_consent_at"]) == ("none", None)
     assert (await store.get_user_identity(ISSUER, "new-member"))["user_id"] == user_id
     async with pool.acquire() as conn:
         default_projects = await conn.fetchval(

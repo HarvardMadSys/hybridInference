@@ -17,7 +17,12 @@ import { fill } from '@/lib/utils/interpolate';
 import { AuthField, AuthLoading, AuthNotice } from '@/components/auth/AuthForm';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
-import { NO_CONSENT, SignupConsentStep, type ConsentProgress } from './SignupConsentStep';
+import {
+  givesResearchConsent,
+  NO_CONSENT,
+  SignupConsentStep,
+  type ConsentProgress,
+} from './SignupConsentStep';
 import { SignupSteps, type SignupStep } from './SignupSteps';
 import { AuthMethodSelector } from '@/components/auth/AuthMethodSelector';
 import { PasswordInput, PasswordRules } from '@/components/auth/PasswordInput';
@@ -122,6 +127,9 @@ function SignupContent() {
     mode: 'onTouched',
   });
   const password = watch('password') ?? '';
+  // What the consent step's checked items amount to, sent with either way of
+  // signing up: the gateway requires it while the deployment asks for it.
+  const researchConsent = givesResearchConsent(consent, features.researchConsent);
 
   useEffect(() => {
     if (step === 'form') {
@@ -159,10 +167,11 @@ function SignupContent() {
         user_name: data.userName.trim(),
         use_case: combinedUseCase || undefined,
         // The account form is only reachable after every confirmation on the
-        // preceding step was checked — the console's four, or the module's
-        // `consentItems` when it publishes its own terms — and the backend
-        // stores one flag for all of them.
+        // preceding step was checked — the console's, or the module's
+        // `consentItems` when it publishes its own terms. Age and the terms
+        // are one flag, the research confirmations another.
         accepted_tos: true,
+        research_consent: researchConsent,
         turnstileToken: turnstileTokenRef.current ?? undefined,
       });
       finishSignup(result);
@@ -267,7 +276,11 @@ function SignupContent() {
       <SignupSteps current="form" onBack={() => setStep('consent')} />
       {features.phoneAuth && <AuthMethodSelector value={method} onChange={setMethod} />}
       {features.phoneAuth && method === 'phone' ? (
-        <PhoneAuthForm purpose="signup" onSuccess={finishSignup} />
+        <PhoneAuthForm
+          purpose="signup"
+          researchConsent={researchConsent}
+          onSuccess={finishSignup}
+        />
       ) : (
         <form onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
           {error && <AuthNotice tone="error">{error}</AuthNotice>}

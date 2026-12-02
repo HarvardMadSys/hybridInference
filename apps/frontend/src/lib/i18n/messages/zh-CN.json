@@ -335,6 +335,38 @@
     "source": "Before you create an account",
     "text": "创建账户之前"
   },
+  "auth.research_gate.admin": {
+    "source": "As an administrator, you can open Admin without agreeing.",
+    "text": "你是管理员，不同意也可以打开管理后台。"
+  },
+  "auth.research_gate.admin_link": {
+    "source": "Open Admin",
+    "text": "打开管理后台"
+  },
+  "auth.research_gate.agree": {
+    "source": "Agree and continue",
+    "text": "同意并继续"
+  },
+  "auth.research_gate.decline": {
+    "source": "Decline and sign out",
+    "text": "拒绝并退出登录"
+  },
+  "auth.research_gate.intro": {
+    "source": "{app_name} now asks everyone who uses it to agree to its research terms. Please read them and confirm each item to continue. If you decline, you will be signed out.",
+    "text": "{app_name} 现在请所有用户同意其研究条款。请阅读条款并逐项确认后继续。如果你拒绝，将会退出登录。"
+  },
+  "auth.research_gate.kicker": {
+    "source": "BEFORE YOU CONTINUE",
+    "text": "继续之前"
+  },
+  "auth.research_gate.reload_failed": {
+    "source": "Your consent was recorded, but your account could not be reloaded. Try again.",
+    "text": "已记录你的同意，但未能重新加载账号信息。请再试一次。"
+  },
+  "auth.research_gate.title": {
+    "source": "Consent to research use",
+    "text": "同意将数据用于研究"
+  },
   "auth.email_bind.bind_hint": {
     "source": "We will send a verification link to this address.",
     "text": "我们会往这个地址发送一封验证邮件。"

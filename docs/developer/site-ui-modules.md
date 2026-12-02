@@ -28,7 +28,7 @@ runtime.
 |---|---|
 | the home page, if it exports one | dashboard, chat, admin, team and authorize pages, and the `/agents` proxy integration |
 | the frame around the account pages, and where each field's parts go | the account forms, their fields, validation and submit calls |
-| the legal text and the sign-up confirmations, if it ships its own | the consent step, the one `accepted_tos` flag sign-up records, and the terms anchors the account pages link to |
+| the legal text and the sign-up confirmations, if it ships its own | the consent step, the consent flags sign-up sends, and the terms anchors the account pages link to |
 | its own wording for the account pages | the schemas, error codes, session handling and redirect rules |
 | the public pages' titles, and the language of the pages it renders | every console page's title and language |
 | its own stylesheet and design assets | the runtime branding document and `/site-config` |
@@ -145,8 +145,15 @@ section its `terms-s` anchor; the account pages link privacy to
 `/terms#terms-s5`. Declare `consentItems` with the `ConsentItems` type (a plain
 `ConsentItem[]` fails the type check, because it does not promise one item) and
 give each item a unique `id`. Every item unlocks once the visitor has read the
-terms to the end, and Continue waits for all of them. Sign-up records a single
-`accepted_tos` flag, sent only after every item is checked.
+terms to the end, and Continue waits for all of them. Sign-up sends
+`accepted_tos` only after every item is checked.
+
+On a deployment with `signup_research_consent` on, the checked items also count
+as consent to research use: sign-up sends `research_consent` with them, which
+the gateway then requires, and the console asks an account that has not
+consented for the same items at its next sign-in. A module that publishes its
+own terms must therefore ask for research participation and data sharing in
+them while that setting is on.
 
 `authMessages` changes wording, not validation or the required fields. The host
 keeps only the keys `AUTH_MESSAGE_KEYS` declares, with string values, so wording

@@ -71,11 +71,15 @@ class PhoneVerifyRequest(PhoneRequest):
 
 
 class PhoneSignupRequest(PhoneVerifyRequest):
-    """Phone registration with profile and terms acceptance."""
+    """Phone registration with profile and terms acceptance.
+
+    ``research_consent`` is as for :class:`SignupRequest`.
+    """
 
     user_name: UserName
     use_case: str | None = Field(default=None, max_length=2000)
     accepted_tos: bool
+    research_consent: bool = False
 
 
 class PhoneSignupResponse(BaseModel):
@@ -110,13 +114,20 @@ class BindEmailResponse(BaseModel):
 
 # Authentication request/response schemas
 class SignupRequest(BaseModel):
-    """User signup request."""
+    """User signup request.
+
+    ``accepted_tos`` is the confirmation of age and the Terms of Service.
+    ``research_consent`` is consent to research participation and research data
+    sharing: required while the deployment asks for it (the ``research_consent``
+    feature of ``/site-config``), and recorded with the account then.
+    """
 
     email: EmailStr
     password: str = Field(..., min_length=8)
     user_name: UserName
     use_case: str | None = Field(default=None, max_length=2000)
     accepted_tos: bool
+    research_consent: bool = False
     turnstile_token: str | None = None
 
 
@@ -247,6 +258,19 @@ class UserInfo(BaseModel):
     #: A member of an organization that is not a platform administrator: it
     #: signs in through single sign-on only, and cannot have a password.
     sso_only: bool = False
+    #: The deployment asks for research consent and this account has not given
+    #: it: the console shows the research terms before its pages (Admin
+    #: excepted) until the account accepts (``POST /user/research-consent``)
+    #: or signs out. Always false while the deployment does not ask.
+    research_consent_required: bool = False
+
+
+class ResearchConsentResponse(BaseModel):
+    """The account's research consent, as recorded."""
+
+    research_consent_at: datetime = Field(
+        description="When the account consented: the first time, if it already had."
+    )
 
 
 # Accounts signed in on one browser

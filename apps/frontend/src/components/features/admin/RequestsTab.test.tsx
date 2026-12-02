@@ -30,6 +30,8 @@ import {
   listRecentRequests,
 } from '@/lib/api/admin';
 import { chooseOption } from '@/test-utils/select';
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import toast from 'react-hot-toast';
 
 function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRecentRequestItem {
@@ -1137,6 +1139,82 @@ describe('RequestsTab volume by source', () => {
     await screen.findByText('gpt-4o-mini');
     expect(windowOfLastList()).toBeNull();
     expect(screen.getByRole('combobox', { name: 'Lookback window' })).toBeInTheDocument();
+  });
+});
+
+describe('RequestsTab research export', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getRequestMetrics).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      windows: [],
+    });
+    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      groups: [],
+      truncated: false,
+    });
+    vi.mocked(getRecentRequestOffloads).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      total_offloaded: 0,
+      groups: [],
+      truncated: false,
+    });
+    vi.mocked(listRecentRequests).mockResolvedValue({
+      requests: [makeRequest()],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    vi.mocked(exportRequests).mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  function renderTab(researchConsent: boolean): void {
+    render(
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          features: { ...buildTimeSiteConfig.features, researchConsent },
+        }}
+      >
+        <RequestsTab />
+      </SiteConfigProvider>,
+    );
+  }
+
+  it('offers an export of consented requests only where the deployment asks for consent', async () => {
+    renderTab(true);
+
+    await screen.findByText('gpt-4o-mini');
+    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Research consent only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+
+    await waitFor(() =>
+      expect(exportRequests).toHaveBeenCalledWith(
+        expect.objectContaining({ researchConsent: true }),
+      ),
+    );
+  });
+
+  it('offers no research export where the deployment does not ask for consent', async () => {
+    renderTab(false);
+
+    await screen.findByText('gpt-4o-mini');
+    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    expect(screen.queryByRole('checkbox', { name: 'Research consent only' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+
+    await waitFor(() => expect(exportRequests).toHaveBeenCalledOnce());
+    expect(vi.mocked(exportRequests).mock.calls[0][0].researchConsent).toBeUndefined();
   });
 });
 

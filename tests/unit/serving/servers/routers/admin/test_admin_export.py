@@ -427,6 +427,43 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
     assert db.log_admin_action.await_args.kwargs["details"]["outcome"] == "client_disconnect"
 
 
+@pytest.mark.parametrize("research_consent", [True, False])
+def test_a_research_export_takes_only_requests_sent_after_consent(research_consent):
+    """research_consent=true leaves out every account without consent, and what it sent before.
+
+    The predicate is on the users row the export already joins, so a request
+    with no account, and one from an account that never consented, is left
+    out. Accounts are then named by id alone: no name or email is read. The
+    audit row says which kind of export it was.
+    """
+    from serving.servers.app import app
+    from serving.servers.deps import get_admin_audit_actor, get_db_logger
+
+    db = _make_mock_db([[_make_mock_row()], []])
+    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
+    app.dependency_overrides[get_db_logger] = lambda: db
+    try:
+        client = TestClient(app)
+        resp = client.get(
+            "/admin/export/requests"
+            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
+            f"&research_consent={'true' if research_consent else 'false'}",
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 200
+    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
+    query = mock_conn.fetch.call_args[0][0]
+    predicate = "u.research_consent_at IS NOT NULL AND l.timestamp >= u.research_consent_at"
+    assert (predicate in query) is research_consent
+    assert "LEFT JOIN users u ON u.id = l.user_id" in query
+    assert ("NULL::text AS user_name, NULL::text AS user_email" in query) is research_consent
+    assert ("u.user_name, u.email AS user_email" in query) is not research_consent
+    details = db.log_admin_action.await_args.kwargs["details"]
+    assert details["research_consent"] is research_consent
+
+
 def test_export_outcome_can_hold_back_disconnects():
     """errors_excluding_disconnects keeps the error predicate but drops the 499s."""
     from serving.servers.app import app

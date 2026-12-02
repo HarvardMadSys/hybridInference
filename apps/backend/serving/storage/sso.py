@@ -218,8 +218,9 @@ class PostgresSsoMixin:
         One transaction: an account without its identity could never sign in
         again, and an identity without its account would point nowhere. The
         account has no password and its email counts as verified, because the
-        identity provider vouched for it. Returns False, having written
-        nothing, when the email or the identity was taken meanwhile.
+        identity provider vouched for it. It confirmed no terms
+        (``signup_consent = 'none'``). Returns False, having written nothing,
+        when the email or the identity was taken meanwhile.
 
         When the provider belongs to an organization, the account is created
         as its member.
@@ -236,9 +237,12 @@ class PostgresSsoMixin:
                 await lock_for_sign_in(conn)
                 if await refused_by_connection(conn, provider_id=provider_id, account_role=role):
                     raise OrganizationSuspendedError
+                # No consent step: the console asks for research consent at the
+                # account's first sign-in, while the deployment asks for it.
                 row = await conn.fetchrow(
                     "INSERT INTO users (id, email, password_hash, user_name, "
-                    "email_verified, status, role) VALUES ($1, $2, NULL, $3, TRUE, $4, $5) "
+                    "email_verified, status, role, signup_consent) "
+                    "VALUES ($1, $2, NULL, $3, TRUE, $4, $5, 'none') "
                     "ON CONFLICT DO NOTHING RETURNING id",
                     user_id,
                     email.lower(),

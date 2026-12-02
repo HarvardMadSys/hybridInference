@@ -40,6 +40,11 @@ interface User {
    * the gateway refuses to set one. Absent from an older gateway.
    */
   sso_only?: boolean;
+  /**
+   * The deployment asks for research consent and the account has not given
+   * it, so the console asks before its pages. Absent from an older gateway.
+   */
+  research_consent_required?: boolean;
 }
 
 interface ApiKeyResponse {
@@ -315,6 +320,16 @@ export async function updateProfile(data: {
     body: JSON.stringify(data),
   });
   return jsonOrThrow<User>(resp);
+}
+
+/**
+ * Record that the signed-in account consents to research use of its requests,
+ * after it agreed to the research terms the console showed it. Keeps an
+ * earlier consent's time. Refused (409) while the deployment does not ask.
+ */
+export async function giveResearchConsent(): Promise<{ research_consent_at: string }> {
+  const resp = await fetchWithAuth(API_BASE, '/user/research-consent', { method: 'POST' });
+  return jsonOrThrow<{ research_consent_at: string }>(resp);
 }
 
 /**

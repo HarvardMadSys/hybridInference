@@ -328,12 +328,18 @@ async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[s
 
 
 def account_user_info(
-    account: dict[str, Any], *, role: str | None = None, sso_only: bool = False
+    account: dict[str, Any],
+    *,
+    role: str | None = None,
+    sso_only: bool = False,
+    research_consent_required: bool = False,
 ) -> UserInfo:
     """Describe a signed-in account the way the login response does.
 
     *sso_only* is what the caller read of the account's organization: a member
     that is not a platform administrator signs in through single sign-on only.
+    *research_consent_required* is what the caller read of the account's
+    research consent (:func:`serving.auth.research_consent.consent_pending`).
     """
     user_role = role or account["role"] or "free"
     return UserInfo(
@@ -351,6 +357,7 @@ def account_user_info(
         created_at=account["created_at"],
         last_login_at=account.get("last_login_at"),
         sso_only=sso_only,
+        research_consent_required=research_consent_required,
     )
 
 
