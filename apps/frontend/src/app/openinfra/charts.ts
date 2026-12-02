@@ -361,6 +361,17 @@ export function buildCharts(hist: HistoryRows, f: InfraFormat): ChartSections {
       opts: compact,
     },
     {
+      id: 'running-batch',
+      title: t('openinfra.chart.running_batch.title', 'Running batch'),
+      unit: t('openinfra.chart.running_batch.unit', 'tokens'),
+      desc: t(
+        'openinfra.chart.running_batch.desc',
+        'Tokens in the running batch: every running request’s context, from SGLang’s /v1/loads. For vLLM, the mean tokens an engine step carries.',
+      ),
+      series: lines(sgG, 'active_tokens', null, (r) => serverName(r)),
+      opts: compact,
+    },
+    {
       id: 'ttft',
       title: t('openinfra.chart.ttft.title', 'TTFT'),
       unit: 's',

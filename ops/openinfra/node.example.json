@@ -6,7 +6,8 @@
   "flush_interval": 1,
   "sglang": [
     {
-      "url": "http://127.0.0.1:30000/metrics",
+      "url": "http://127.0.0.1:30000/v1/loads",
+      "api_key_env": "SGLANG_API_KEY",
       "id": "node-a-chat",
       "name": "chat-model",
       "engine": "sglang",

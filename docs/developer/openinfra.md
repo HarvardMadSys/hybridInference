@@ -93,6 +93,7 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `sglang[].engine` | `sglang` or `vllm` |
 | `sglang[].endpoint` | The address shown for it |
 | `sglang[].gpu_indexes` | The GPUs it runs on; its tab shows only those |
+| `sglang[].api_key_env` | For a `/v1/loads` URL on an engine started with `--api-key`: the environment variable, such as `SGLANG_API_KEY`, that holds the key. Put the variable in `reporter.env`, not the key in the node configuration |
 | `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
 | `sglang[].on_demand_model` | The engine's model id in that list, such as `BAAI/bge-m3` |
 
@@ -113,8 +114,13 @@ What each source needs:
 
 - **SGLang.** Start it with `--enable-metrics`. Without it, requests per
   minute, time to first token and time per output token come only from the
-  container logs, once a minute. If an engine's `/v1/loads` requires its API
-  key, point `url` at `/metrics`: the reporter sends no key.
+  container logs, once a minute. Point `url` at `/v1/loads`: only it has the
+  waiting tokens, running-batch tokens and maximum running requests, and the
+  reporter reads the sibling `/metrics` beside it as well. An engine started
+  with `--api-key` refuses `/v1/loads` without the key, while `/metrics` stays
+  open, so name the variable holding the key in `api_key_env`. Without a key,
+  or with a wrong one, the reporter logs the refusal once and reads `/metrics`
+  alone, and those three figures stay empty on the page.
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
   `"engine": "vllm"`. An engine started with KV offloading to host memory
   (`--kv-offloading-size`) fills the HiCache card and charts as SGLang's

@@ -322,6 +322,8 @@ export function history(grainMs = 60_000): OpenInfraHistory {
       prefill_avg_s: 0.3,
       used_tokens: 200_000,
       max_tokens: 500_000,
+      active_tokens: 100_000,
+      waiting_tokens: 5_000,
     })),
   );
   const cpu = ['node-a', 'node-b'].flatMap((nodeId) =>
