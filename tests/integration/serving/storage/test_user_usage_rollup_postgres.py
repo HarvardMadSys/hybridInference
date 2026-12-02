@@ -35,6 +35,24 @@ _ORACLE_SQL = (
     "WHERE user_id = ANY($1::text[]) GROUP BY user_id"
 )
 
+# The input, output and cache-read sums shown beside them: what summing the
+# user's rows gives, a count a row lacks adding nothing.
+_SUMS_ORACLE_SQL = (
+    "SELECT user_id, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, "
+    "COALESCE(SUM(completion_tokens), 0) AS completion_tokens, "
+    "COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens FROM api_logs "
+    "WHERE user_id = ANY($1::text[]) GROUP BY user_id"
+)
+
+# Each total by its name in the bulk totals, and the field a listed user has it in.
+_LISTED = {
+    "requests": "usage_alltime_requests",
+    "tokens": "usage_alltime_tokens",
+    "prompt_tokens": "usage_alltime_prompt_tokens",
+    "completion_tokens": "usage_alltime_completion_tokens",
+    "cache_read_tokens": "usage_alltime_cache_read_tokens",
+}
+
 # What get_bulk_user_turn_averages ran before, verbatim.
 _TURNS_ORACLE_SQL = """
                 SELECT user_id,
@@ -110,14 +128,28 @@ def _midnight(day) -> datetime:
 
 
 async def _log(
-    conn, user_id, at, tokens, *, status=200, error=None, turns=None, user_turns=None, tools=None
+    conn,
+    user_id,
+    at,
+    tokens,
+    *,
+    status=200,
+    error=None,
+    turns=None,
+    user_turns=None,
+    tools=None,
+    sums=(None, None, None),
 ) -> None:
-    """Insert one row; *at* is a naive UTC timestamp, or None for no timestamp."""
+    """Insert one row; *at* is a naive UTC timestamp, or None for no timestamp.
+
+    *sums* are its input, output and cache-read token counts.
+    """
     await conn.execute(
         "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
-        "total_tokens, cost_usd, status_code, error, num_turns, num_user_turns, tools) "
+        "total_tokens, cost_usd, status_code, error, num_turns, num_user_turns, tools, "
+        "prompt_tokens, completion_tokens, cache_read_tokens) "
         "VALUES ($1, 'm', 'p', $2, $3::timestamp AT TIME ZONE 'UTC', $4, 0, $5, $6, "
-        "$7, $8, $9::jsonb)",
+        "$7, $8, $9::jsonb, $10, $11, $12)",
         uuid.uuid4().hex,
         user_id,
         at,
@@ -127,6 +159,7 @@ async def _log(
         turns,
         user_turns,
         tools,
+        *sums,
     )
 
 
@@ -135,23 +168,26 @@ async def _seed(pool, settled) -> None:
     s = _midnight(settled)
     us = timedelta(microseconds=1)
     async with pool.acquire() as conn:
+        # (user, when, total tokens, (input, output, cache reads)). A NULL
+        # cache read is a count the upstream did not report; 0 is a miss.
         rows = [
-            ("heavy", s - timedelta(days=40) + timedelta(hours=3), 100),
-            ("heavy", s - timedelta(days=3) - us, 7),  # last instant of a day
-            ("heavy", s - timedelta(days=3), 11),  # first instant of the next
-            ("heavy", s - timedelta(days=1) + timedelta(hours=23), None),  # no tokens
-            ("heavy", s - us, 5),  # last instant before the settled day
-            ("heavy", s, 13),  # first live instant
-            ("heavy", s + timedelta(minutes=5), 17),
-            ("heavy", None, 19),  # no timestamp
-            ("light", s - timedelta(days=12), 0),  # free, zero tokens
-            ("light", s - timedelta(days=2) + timedelta(hours=6), 3),
-            ("erased", s - timedelta(days=5), 1000),
-            ("erased", s + timedelta(minutes=1), 1),
-            (None, s - timedelta(days=3), 50_000),  # no user: never counted
+            ("heavy", s - timedelta(days=40) + timedelta(hours=3), 100, (80, 20, 60)),
+            ("heavy", s - timedelta(days=3) - us, 7, (5, 2, None)),  # last instant of a day
+            ("heavy", s - timedelta(days=3), 11, (8, 3, 0)),  # first instant of the next
+            ("heavy", s - timedelta(days=1) + timedelta(hours=23), None, (None,) * 3),
+            ("heavy", s - us, 5, (4, 1, 4)),  # last instant before the settled day
+            ("heavy", s, 13, (10, 3, 6)),  # first live instant
+            ("heavy", s + timedelta(minutes=5), 17, (12, 5, None)),
+            ("heavy", None, 19, (15, 4, 10)),  # no timestamp
+            ("light", s - timedelta(days=12), 0, (0, 0, 0)),  # free, zero tokens
+            ("light", s - timedelta(days=2) + timedelta(hours=6), 3, (2, 1, 1)),
+            ("erased", s - timedelta(days=5), 1000, (900, 100, 450)),
+            ("erased", s + timedelta(minutes=1), 1, (1, 0, None)),
+            # No user: never counted.
+            (None, s - timedelta(days=3), 50_000, (40_000, 10_000, 30_000)),
         ]
-        for user_id, at, tokens in rows:
-            await _log(conn, user_id, at, tokens)
+        for user_id, at, tokens, sums in rows:
+            await _log(conn, user_id, at, tokens, sums=sums)
         cap = user_usage_rollup.ASK_QUESTION_TURN_CAP
         # Chat rows: (user, when, turns, user turns, tools).
         chat = [
@@ -214,28 +250,40 @@ async def _assert_behaviour_matches_oracle(pool) -> None:
         )
 
 
-async def _assert_matches_oracle(pool, op_store) -> None:
+async def _oracle_totals(pool) -> dict[str, dict[str, int]]:
+    """Every user's totals as the full scans give them, zeros included."""
+    oracle = {uid: dict.fromkeys(_LISTED, 0) for uid in _USERS}
     async with pool.acquire() as conn:
-        oracle = {uid: {"requests": 0, "tokens": 0} for uid in _USERS}
         for row in await conn.fetch(_ORACLE_SQL, _USERS):
-            oracle[row["user_id"]] = {"requests": row["requests"], "tokens": row["tokens"]}
+            oracle[row["user_id"]].update(requests=row["requests"], tokens=row["tokens"])
+        for row in await conn.fetch(_SUMS_ORACLE_SQL, _USERS):
+            oracle[row["user_id"]].update({c: row[c] for c in user_usage_rollup.TOKEN_SUMS})
+    return oracle
+
+
+def _listed(row) -> dict:
+    """A listed user's totals, by their names in the bulk totals."""
+    return {name: row[field] for name, field in _LISTED.items()}
+
+
+async def _assert_matches_oracle(pool, op_store) -> None:
+    oracle = await _oracle_totals(pool)
     assert await op_store.get_bulk_user_usage_totals(_USERS) == oracle
     await _assert_behaviour_matches_oracle(pool)
 
     _, rows, _ = await op_store.list_users()
-    assert {r["id"]: (r["usage_alltime_requests"], r["usage_alltime_tokens"]) for r in rows} == {
-        uid: (t["requests"], t["tokens"]) for uid, t in oracle.items()
-    }
+    assert {r["id"]: _listed(r) for r in rows} == oracle
+    not_asked = dict.fromkeys(user_usage_rollup.TOKEN_SUMS)
     for sort_by in ("requests", "tokens"):
-        _, rows, _ = await op_store.list_users(sort_by=sort_by, include_usage_totals=False)
         # Ties fall back to the newest account first; later _USERS are newer.
         expected = sorted(_USERS, key=lambda uid: (-oracle[uid][sort_by], -_USERS.index(uid)))
-        assert [r["id"] for r in rows] == expected
-        assert all(
-            (r["usage_alltime_requests"], r["usage_alltime_tokens"])
-            == (oracle[r["id"]]["requests"], oracle[r["id"]]["tokens"])
-            for r in rows
-        )
+        for include in (False, True):
+            _, rows, _ = await op_store.list_users(sort_by=sort_by, include_usage_totals=include)
+            assert [r["id"] for r in rows] == expected
+            # The sort brings both totals; the token sums only when asked for.
+            for r in rows:
+                want = oracle[r["id"]] if include else {**oracle[r["id"]], **not_asked}
+                assert _listed(r) == want
 
 
 async def _covered(pool) -> list:
@@ -330,6 +378,54 @@ async def test_days_counted_under_another_definition_are_counted_again(db):
             )
             == 0
         )
+    await _assert_matches_oracle(pool, op_store)
+
+
+async def test_token_sums_are_read_under_both_fingerprints(db):
+    """The token sums are dashboard sums, stored under the usage fingerprint too.
+
+    A day stored under another one is counted live for them, while the request
+    and token totals still read it from the table; a day stored under both is
+    read from the table, not counted again.
+    """
+    pool, op_store, _, settled = db
+    await _seed(pool, settled)
+    await user_usage_rollup.backfill_missing(pool)
+
+    stale = [settled - timedelta(days=3), settled - timedelta(days=40)]
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE user_usage_daily_coverage SET usage_definition = 'retired' "
+            "WHERE day = ANY($1::date[])",
+            stale,
+        )
+        # Wrong under the current usage definition; must be neither read nor added.
+        await conn.execute(
+            "UPDATE user_usage_daily "
+            "SET prompt_tokens = 999, completion_tokens = 999, cache_read_tokens = 999 "
+            "WHERE day = ANY($1::date[])",
+            stale,
+        )
+    await _assert_matches_oracle(pool, op_store)
+
+    # A stored day's sums are what is read for it: a change to them shows.
+    oracle = await _oracle_totals(pool)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE user_usage_daily SET cache_read_tokens = cache_read_tokens + 1000 "
+            "WHERE user_id = 'heavy' AND day = $1",
+            settled - timedelta(days=1),
+        )
+    totals = await op_store.get_bulk_user_usage_totals(["heavy"])
+    assert totals["heavy"]["cache_read_tokens"] == oracle["heavy"]["cache_read_tokens"] + 1000
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE user_usage_daily SET cache_read_tokens = cache_read_tokens - 1000 "
+            "WHERE user_id = 'heavy' AND day = $1",
+            settled - timedelta(days=1),
+        )
+
+    assert await user_usage_rollup.backfill_missing(pool) == 2
     await _assert_matches_oracle(pool, op_store)
 
 

@@ -7,6 +7,7 @@ import { StatusPill } from '@/components/features/console-shared/StatusPill';
 import { moneyAmount } from '@/lib/utils/money';
 import { isAnomalous } from './lib/anomaly';
 import { bandStyle } from './lib/automation';
+import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { ROLE_STYLE, STATUS_STYLE } from './ui';
 import { NoteIcon } from './UserDetailPanel';
 import { TagChip } from './TagChip';
@@ -115,6 +116,9 @@ export function UserRow({
   const rowHeight = compact ? 'h-10' : 'h-14';
   const edge = (id: ColumnId) => (groupStarts.has(id) ? 'border-l border-gray-100' : '');
   const cellBucket = todayCostBucket(today, pageMedianToday);
+  const input = user.usage_alltime_prompt_tokens ?? null;
+  const cacheRead = user.usage_alltime_cache_read_tokens ?? null;
+  const hitRatio = cacheHitRatio(cacheRead, input);
   const label = userAccountLabel(user);
   // The identity cell is sticky so it stays in view when the table scrolls
   // sideways; it needs an opaque background that follows the row's state.
@@ -315,15 +319,37 @@ export function UserRow({
         </td>
       )}
       {visible.has('tokens') && (
+        <TokenTotalCell value={user.usage_alltime_tokens} noun="tokens" edge={edge('tokens')} />
+      )}
+      {visible.has('input') && (
+        <TokenTotalCell value={input} noun="input tokens" edge={edge('input')} />
+      )}
+      {visible.has('output') && (
+        <TokenTotalCell
+          value={user.usage_alltime_completion_tokens ?? null}
+          noun="output tokens"
+          edge={edge('output')}
+        />
+      )}
+      {visible.has('cacheHit') && (
         <td
-          className={`${NUM} ${numTone(user.usage_alltime_tokens ?? 0)} ${edge('tokens')}`}
+          className={`${NUM} text-gray-700 ${edge('cacheHit')}`}
           title={
-            user.usage_alltime_tokens == null
-              ? 'All-time tokens not available'
-              : `${user.usage_alltime_tokens.toLocaleString()} tokens (all-time)`
+            hitRatio != null
+              ? `≈ ${(cacheRead ?? 0).toLocaleString()} of ${(input ?? 0).toLocaleString()} input tokens read from a prompt cache (all-time)`
+              : input === 0
+                ? 'No input tokens yet'
+                : 'Cache hit ratio not available'
           }
         >
-          {user.usage_alltime_tokens == null ? <Dash /> : formatCompact(user.usage_alltime_tokens)}
+          {hitRatio == null ? (
+            <Dash />
+          ) : (
+            <>
+              <span className="text-gray-400">≈</span>
+              {formatHitRatio(hitRatio)}
+            </>
+          )}
         </td>
       )}
       {visible.has('avgTurns') && (
@@ -374,4 +400,30 @@ export function UserRow({
 
 function Dash() {
   return <span className="text-gray-300">—</span>;
+}
+
+/** An all-time token total, compact, with the exact count on hover. */
+function TokenTotalCell({
+  value,
+  noun,
+  edge,
+}: {
+  value: number | null;
+  /** What is counted, e.g. "input tokens". */
+  noun: string;
+  /** The column group's left rule, if the column starts one. */
+  edge: string;
+}) {
+  return (
+    <td
+      className={`${NUM} ${numTone(value ?? 0)} ${edge}`}
+      title={
+        value == null
+          ? `All-time ${noun} not available`
+          : `${value.toLocaleString()} ${noun} (all-time)`
+      }
+    >
+      {value == null ? <Dash /> : formatCompact(value)}
+    </td>
+  );
 }

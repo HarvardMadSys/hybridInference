@@ -48,6 +48,13 @@ export interface AdminUser {
   usage_alltime_usd: number;
   usage_alltime_requests: number | null;
   usage_alltime_tokens: number | null;
+  /**
+   * All-time input, output and prompt-cache read token sums: null when the
+   * list was asked for without its usage totals, absent from an older gateway.
+   */
+  usage_alltime_prompt_tokens?: number | null;
+  usage_alltime_completion_tokens?: number | null;
+  usage_alltime_cache_read_tokens?: number | null;
   /** The user tags that apply to the account; absent from an older gateway. */
   tags?: string[];
 }
@@ -459,6 +466,14 @@ export async function unlinkUserSsoIdentity(
 export interface UserUsageTotals {
   requests: number;
   tokens: number;
+  /**
+   * All-time input, output and prompt-cache read token sums; absent from an
+   * older gateway. `cache_read_tokens` is the part of `prompt_tokens` read from
+   * a cache.
+   */
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cache_read_tokens?: number;
 }
 
 export async function getBulkUsageTotals(userIds: string[], signal?: AbortSignal) {

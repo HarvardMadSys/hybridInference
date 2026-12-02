@@ -15,9 +15,15 @@ from serving.storage import user_usage_rollup
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 
-def _metrics_row(user_id: str, **values: int) -> dict:
-    """A row of user_usage_rollup.metrics_sql: every metric, zero unless given."""
-    return {"user_id": user_id, **{c: 0 for c, _ in user_usage_rollup.METRICS}, **values}
+def _totals_row(user_id: str, **values: int) -> dict:
+    """A row of the statement user_usage_rollup.fetch_totals runs, zero unless given."""
+    columns = ("request_count", "total_tokens", *user_usage_rollup.TOKEN_SUMS)
+    return {"user_id": user_id, **dict.fromkeys(columns, 0), **values}
+
+
+def _token_sums_row(user_id: str, **values: int) -> dict:
+    """A row of user_usage_rollup.token_sums_sql, zero unless given."""
+    return {"user_id": user_id, **dict.fromkeys(user_usage_rollup.TOKEN_SUMS, 0), **values}
 
 
 @pytest.fixture
@@ -475,19 +481,33 @@ class TestListUsersNewFilters:
             [],  # today's costs lookup
             [],  # month's costs lookup
             [],  # alltime costs lookup
-            [_metrics_row("u1", request_count=42, total_tokens=123456)],
+            [
+                _totals_row(
+                    "u1",
+                    request_count=42,
+                    total_tokens=123456,
+                    prompt_tokens=100000,
+                    completion_tokens=23456,
+                    cache_read_tokens=60000,
+                )
+            ],
         ]
 
         _total, rows, _ = await store.list_users()
 
         assert rows[0]["usage_alltime_requests"] == 42
         assert rows[0]["usage_alltime_tokens"] == 123456
+        assert rows[0]["usage_alltime_prompt_tokens"] == 100000
+        assert rows[0]["usage_alltime_completion_tokens"] == 23456
+        assert rows[0]["usage_alltime_cache_read_tokens"] == 60000
         all_sqls = [c.args[0] for c in pg_conn.fetch.call_args_list]
         # Requests count every logged row (the rollup's request_count plus a
         # live COUNT), NOT the billable-only user_daily_cost.requests rollup,
-        # so free/zero-cost requests are included.
+        # so free/zero-cost requests are included. The token sums come from
+        # the same statement.
         (totals_sql,) = [sql for sql in all_sqls if "FROM user_usage_daily d" in sql]
         assert "COUNT(*)" in totals_sql and "SUM(l.total_tokens)" in totals_sql
+        assert "SUM(l.prompt_tokens)" in totals_sql and "SUM(l.cache_read_tokens)" in totals_sql
         assert "FROM api_logs l" in totals_sql
         assert "user_daily_cost" not in totals_sql
 
@@ -531,16 +551,45 @@ class TestDeferredUsageTotals:
         assert total == 1
         assert rows[0]["usage_alltime_requests"] is None
         assert rows[0]["usage_alltime_tokens"] is None
+        assert rows[0]["usage_alltime_prompt_tokens"] is None
+        assert rows[0]["usage_alltime_completion_tokens"] is None
+        assert rows[0]["usage_alltime_cache_read_tokens"] is None
         sqls = [call.args[0] for call in pg_conn.fetch.call_args_list]
         assert not any("user_usage_daily" in sql for sql in sqls)
 
     async def test_bulk_totals_keeps_zero_cost_requests_and_fills_empty_users(self, store, pg_conn):
-        pg_conn.fetch.return_value = [_metrics_row("u1", request_count=3, total_tokens=7)]
+        pg_conn.fetch.return_value = [
+            _totals_row(
+                "u1",
+                request_count=3,
+                total_tokens=7,
+                prompt_tokens=5,
+                completion_tokens=2,
+                cache_read_tokens=4,
+            )
+        ]
         result = await store.get_bulk_user_usage_totals(["u1", "empty"])
-        assert result == {"u1": {"requests": 3, "tokens": 7}, "empty": {"requests": 0, "tokens": 0}}
+        assert result == {
+            "u1": {
+                "requests": 3,
+                "tokens": 7,
+                "prompt_tokens": 5,
+                "completion_tokens": 2,
+                "cache_read_tokens": 4,
+            },
+            "empty": {
+                "requests": 0,
+                "tokens": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cache_read_tokens": 0,
+            },
+        }
         sql = pg_conn.fetch.call_args.args[0]
         assert "FROM user_usage_daily d" in sql and "d.user_id = ANY($1::text[])" in sql
         assert "COUNT(*)" in sql and "SUM(l.total_tokens)" in sql
+        assert "SUM(l.prompt_tokens)" in sql and "SUM(l.completion_tokens)" in sql
+        assert "SUM(l.cache_read_tokens)" in sql
         assert "cost_usd" not in sql
         assert pg_conn.fetch.await_count == 1
 
@@ -549,7 +598,8 @@ class TestDeferredUsageTotals:
         self, store, pg_conn, sort_by
     ):
         # Either usage sort computes both totals in its CTE, so neither needs
-        # the per-page enrichment.
+        # the per-page enrichment. Only the token sums are left, read per page
+        # when the caller asked for the usage totals.
         pg_conn.fetchrow.return_value = {"total": 1}
         for include in (False, True):
             pg_conn.fetch.side_effect = [
@@ -558,12 +608,27 @@ class TestDeferredUsageTotals:
                 [],
                 [],
                 [],
+                [_token_sums_row("u1", prompt_tokens=6, completion_tokens=2, cache_read_tokens=3)],
             ]
             pg_conn.fetch.reset_mock()
             _, rows, _ = await store.list_users(sort_by=sort_by, include_usage_totals=include)
             assert rows[0]["usage_alltime_requests"] == 4
             assert rows[0]["usage_alltime_tokens"] == 8
-            assert pg_conn.fetch.await_count == 5
+            sums = (
+                rows[0]["usage_alltime_prompt_tokens"],
+                rows[0]["usage_alltime_completion_tokens"],
+                rows[0]["usage_alltime_cache_read_tokens"],
+            )
+            if include:
+                assert sums == (6, 2, 3)
+                assert pg_conn.fetch.await_count == 6
+                sums_sql = pg_conn.fetch.call_args.args[0]
+                # Neither total is read again, only the sums.
+                assert "SUM(l.prompt_tokens)" in sums_sql and "COUNT(*)" not in sums_sql
+                assert "d.user_id = ANY($1::text[])" in sums_sql
+            else:
+                assert sums == (None, None, None)
+                assert pg_conn.fetch.await_count == 5
 
     async def test_empty_bulk_does_not_query_logs(self, store, pg_conn):
         assert await store.get_bulk_user_usage_totals([]) == {}

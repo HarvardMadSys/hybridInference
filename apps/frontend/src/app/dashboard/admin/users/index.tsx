@@ -200,9 +200,18 @@ export default function UsersTab() {
     setMissingOpenUser((missing) => (missing && missing.filters !== filters ? null : missing));
   }, [filters]);
   const missingOpenUserId = missingOpenUser?.filters === filters ? missingOpenUser.id : null;
+  // The list leaves out every all-time total its sort does not need; they are
+  // read for the page in bulk.
   const usageTotalsQuery = useBulkUsageTotals(
     users
-      .filter((u) => u.usage_alltime_requests == null || u.usage_alltime_tokens == null)
+      .filter(
+        (u) =>
+          u.usage_alltime_requests == null ||
+          u.usage_alltime_tokens == null ||
+          u.usage_alltime_prompt_tokens == null ||
+          u.usage_alltime_completion_tokens == null ||
+          u.usage_alltime_cache_read_tokens == null,
+      )
       .map((u) => u.id),
   );
 
@@ -236,6 +245,12 @@ export default function UsersTab() {
     usage_alltime_requests:
       u.usage_alltime_requests ?? usageTotalsQuery.data?.[u.id]?.requests ?? null,
     usage_alltime_tokens: u.usage_alltime_tokens ?? usageTotalsQuery.data?.[u.id]?.tokens ?? null,
+    usage_alltime_prompt_tokens:
+      u.usage_alltime_prompt_tokens ?? usageTotalsQuery.data?.[u.id]?.prompt_tokens ?? null,
+    usage_alltime_completion_tokens:
+      u.usage_alltime_completion_tokens ?? usageTotalsQuery.data?.[u.id]?.completion_tokens ?? null,
+    usage_alltime_cache_read_tokens:
+      u.usage_alltime_cache_read_tokens ?? usageTotalsQuery.data?.[u.id]?.cache_read_tokens ?? null,
   }));
 
   const userIds = users.map((u) => u.id);

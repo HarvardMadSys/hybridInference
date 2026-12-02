@@ -1410,11 +1410,13 @@ async def test_usage_totals_returned_by_default(admin_client):
     client, op_store, _log_store, _log = admin_client
 
     sc = {**_EMPTY_SC, "all": 1, "active": 1}
-    op_store.list_users.return_value = (
-        1,
-        [_user_row_with_usage(usage_alltime_requests=12, usage_alltime_tokens=3456)],
-        sc,
+    row = _user_row_with_usage(usage_alltime_requests=12, usage_alltime_tokens=3456)
+    row.update(
+        usage_alltime_prompt_tokens=3000,
+        usage_alltime_completion_tokens=456,
+        usage_alltime_cache_read_tokens=2400,
     )
+    op_store.list_users.return_value = (1, [row], sc)
 
     response = await client.get("/admin/users", headers=AUTH)
 
@@ -1422,6 +1424,9 @@ async def test_usage_totals_returned_by_default(admin_client):
     user = response.json()["users"][0]
     assert user["usage_alltime_requests"] == 12
     assert user["usage_alltime_tokens"] == 3456
+    assert user["usage_alltime_prompt_tokens"] == 3000
+    assert user["usage_alltime_completion_tokens"] == 456
+    assert user["usage_alltime_cache_read_tokens"] == 2400
 
 
 @pytest.mark.asyncio
@@ -2272,20 +2277,30 @@ async def test_lightweight_users_preserves_null_totals(admin_client):
     op_store.list_users.return_value = (1, [row], _EMPTY_SC)
     response = await client.get("/admin/users?include_usage_totals=false", headers=AUTH)
     assert response.status_code == 200
-    assert response.json()["users"][0]["usage_alltime_requests"] is None
-    assert response.json()["users"][0]["usage_alltime_tokens"] is None
+    user = response.json()["users"][0]
+    assert user["usage_alltime_requests"] is None
+    assert user["usage_alltime_tokens"] is None
+    # The token sums are left to the bulk totals as well.
+    assert user["usage_alltime_prompt_tokens"] is None
+    assert user["usage_alltime_completion_tokens"] is None
+    assert user["usage_alltime_cache_read_tokens"] is None
     assert op_store.list_users.call_args.kwargs["include_usage_totals"] is False
 
 
 @pytest.mark.asyncio
 async def test_bulk_usage_totals_requires_admin_and_bounds_request(admin_client):
     client, op_store, _, _ = admin_client
-    op_store.get_bulk_user_usage_totals = AsyncMock(
-        return_value={"u1": {"requests": 3, "tokens": 5}}
-    )
+    totals = {
+        "requests": 3,
+        "tokens": 5,
+        "prompt_tokens": 4,
+        "completion_tokens": 1,
+        "cache_read_tokens": 2,
+    }
+    op_store.get_bulk_user_usage_totals = AsyncMock(return_value={"u1": totals})
     response = await client.get("/admin/users/usage-totals?user_ids=u1", headers=AUTH)
     assert response.status_code == 200
-    assert response.json()["totals"]["u1"] == {"requests": 3, "tokens": 5}
+    assert response.json()["totals"]["u1"] == totals
     response = await client.get("/admin/users/usage-totals?user_ids=u1")
     assert response.status_code in (401, 403)
     response = await client.get(
