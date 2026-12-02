@@ -22,12 +22,30 @@ import SignupPage from './page';
 
 const mockedSignup = vi.mocked(signup);
 
+// The console's confirmations: age and the terms by default, and two more
+// about research on a deployment that asks for research consent.
 const CONSENT_CHECKBOXES = [
   /i confirm that i am at least 18 years old/i,
   /i agree to the terms of service/i,
+] as const;
+const RESEARCH_CONSENT_CHECKBOXES = [
+  ...CONSENT_CHECKBOXES,
   /i consent to participate in this research/i,
   /i understand and consent to the sharing and possible public release/i,
 ] as const;
+
+const RESEARCH_CONFIG = {
+  ...buildTimeSiteConfig,
+  features: { ...buildTimeSiteConfig.features, researchConsent: true },
+};
+
+function renderWithResearch(): void {
+  render(
+    <SiteConfigProvider initialConfig={RESEARCH_CONFIG}>
+      <SignupPage />
+    </SiteConfigProvider>,
+  );
+}
 
 function scrollTermsTo(fraction: number): void {
   const region = screen.getByRole('region', { name: 'Terms of Service' });
@@ -37,15 +55,15 @@ function scrollTermsTo(fraction: number): void {
   fireEvent.scroll(region);
 }
 
-function checkAllConsents(): void {
+function checkAllConsents(names: readonly RegExp[] = CONSENT_CHECKBOXES): void {
   scrollTermsTo(1);
-  for (const name of CONSENT_CHECKBOXES) {
+  for (const name of names) {
     fireEvent.click(screen.getByRole('checkbox', { name }));
   }
 }
 
-function completeConsentStep(): void {
-  checkAllConsents();
+function completeConsentStep(names: readonly RegExp[] = CONSENT_CHECKBOXES): void {
+  checkAllConsents(names);
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 }
 
@@ -91,14 +109,40 @@ describe('SignupPage', () => {
   });
 
   describe('consent step', () => {
-    it('shows the four consent checkboxes before any account fields', () => {
+    it('shows the age and terms confirmations before any account fields', () => {
       render(<SignupPage />);
 
       for (const name of CONSENT_CHECKBOXES) {
         expect(screen.getByRole('checkbox', { name })).not.toBeChecked();
       }
+      expect(screen.getAllByRole('checkbox')).toHaveLength(2);
       expect(screen.queryByLabelText('Email')).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Sign Up' })).not.toBeInTheDocument();
+    });
+
+    it('makes no research claims unless the deployment asks for research consent', () => {
+      render(<SignupPage />);
+
+      expect(screen.queryByText(/experimental research service/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: /research/i })).not.toBeInTheDocument();
+      const terms = screen.getByRole('region', { name: 'Terms of Service' });
+      expect(terms).not.toHaveTextContent(/research/i);
+      expect(terms).not.toHaveTextContent(/open-sourced/i);
+      expect(terms).toHaveTextContent(/request metadata may be logged/i);
+    });
+
+    it('with research consent, shows the research terms and four confirmations', () => {
+      renderWithResearch();
+
+      for (const name of RESEARCH_CONSENT_CHECKBOXES) {
+        expect(screen.getByRole('checkbox', { name })).not.toBeChecked();
+      }
+      expect(
+        screen.getByText(/is an experimental research service\. please read and confirm/i),
+      ).toBeInTheDocument();
+      const terms = screen.getByRole('region', { name: 'Terms of Service' });
+      expect(terms).toHaveTextContent(/is an experimental research service that provides/i);
+      expect(terms).toHaveTextContent(/may be published or open-sourced/i);
     });
 
     it('links back to sign-in exactly once', () => {
@@ -161,7 +205,7 @@ describe('SignupPage', () => {
     });
 
     it('describes what is logged for research and warns against sensitive data', () => {
-      render(<SignupPage />);
+      renderWithResearch();
 
       expect(screen.getByText(/prompts sent through/i)).toBeInTheDocument();
       expect(screen.getByText(/model responses/i)).toBeInTheDocument();
@@ -172,7 +216,7 @@ describe('SignupPage', () => {
     });
 
     it('explains public release, sanitization limits, and irreversibility', () => {
-      render(<SignupPage />);
+      renderWithResearch();
 
       expect(screen.getByText(/released as a research dataset/i)).toBeInTheDocument();
       expect(
@@ -215,13 +259,25 @@ describe('SignupPage', () => {
 
     it('counts the confirmations as they are checked', () => {
       render(<SignupPage />);
-      expect(screen.getByText('0 of 4 confirmed')).toBeInTheDocument();
+      expect(screen.getByText('0 of 2 confirmed')).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }));
       scrollTermsTo(1);
       fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[1] }));
 
+      expect(screen.getByText('2 of 2 confirmed')).toBeInTheDocument();
+    });
+
+    it('with research consent, counts four and waits for all of them', () => {
+      renderWithResearch();
+      expect(screen.getByText('0 of 4 confirmed')).toBeInTheDocument();
+
+      checkAllConsents(CONSENT_CHECKBOXES);
       expect(screen.getByText('2 of 4 confirmed')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+
+      checkAllConsents(RESEARCH_CONSENT_CHECKBOXES.slice(2));
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
     });
 
     it('reveals the account form after Continue', () => {

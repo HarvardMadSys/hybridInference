@@ -249,6 +249,27 @@ async def test_phone_auth_flag_is_sent_only_while_enabled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_manifest", [False, True], ids=["neutral", "manifest"])
+async def test_research_consent_flag_is_sent_only_while_enabled(
+    client, monkeypatch, tmp_path, with_manifest
+):
+    # Off is the default and is left out, like phone_auth: an older console
+    # parses `features` strictly. On, the console shows the research terms.
+    if with_manifest:
+        manifest = tmp_path / "distribution.yaml"
+        manifest.write_text(MANIFEST)
+        seed_site(monkeypatch, manifest)
+        get_settings.cache_clear()
+        get_distribution_config.cache_clear()
+
+    monkeypatch.setattr(site_config, "research_consent_required", lambda: False)
+    assert "research_consent" not in (await client.get("/site-config")).json()["features"]
+
+    monkeypatch.setattr(site_config, "research_consent_required", lambda: True)
+    assert (await client.get("/site-config")).json()["features"]["research_consent"] is True
+
+
+@pytest.mark.asyncio
 async def test_deployment_state_defaults(client):
     body = (await client.get("/site-config")).json()
 

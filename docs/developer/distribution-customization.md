@@ -17,12 +17,18 @@ console. Choose the smallest interface that covers your needs; the
 |---|---|---|
 | Site name, public URL, support email, and feature restrictions such as public registration and RAG | `SITE_CONFIGURATION` in Admin | Applies on settings refresh |
 | Logo, favicon, links, API example, team and sponsors, data-policy notice | `SITE_BRANDING` in Admin; optional images mounted through `SITE_ASSETS_DIR` | Applies on settings refresh |
+| Research consent at sign-up: the research version of the default terms, with confirmations for research participation and data sharing | `signup_research_consent` in Admin, on the Sign-up tab; the `SIGNUP_RESEARCH_CONSENT` environment variable seeds it | Applies on settings refresh |
 | Models, endpoints, aliases, weights and router settings | Admin Routing, `MODEL_CATALOG` and `ROUTING_POLICY` (see [Configuration](configuration.md)) | Catalog and policy changes need a backend restart; route edits apply online |
 | Cloud Agent link and `/agents` proxy | Frontend environment: `AGENT_PUBLIC_URL`, `AGENT_WEB_INTERNAL_URL`, `AGENT_CONTROL_PLANE_INTERNAL_URL` | Recreate the frontend container |
 | Link to another deployment's OpenInfra page | Frontend environment: `OPENINFRA_PUBLIC_URL` | Recreate the frontend container |
 | The home page, the frame and wording of the account pages, the legal text and sign-up confirmations, public page titles and language | A [Site UI module](site-ui-modules.md) | Build a frontend image with the module |
 | Adapters, Cloud Agent access rules and quota reporting | [Backend extensions](backend-extensions.md) listed in `BACKEND_EXTENSIONS` | Restart the backend; rebuild if the code is packaged in the image |
 | Extra routes, a different console layout, a new authentication flow | Application source, in upstream or a fork you maintain | Rebuild the affected images; outside Site UI API v1 |
+
+Research consent covers only the people who sign up while
+`signup_research_consent` is on. Sign-up records one acceptance of the terms
+then in force, so turning the setting on does not ask existing accounts again.
+Turn it on before opening sign-up, or ask existing users separately.
 
 Configuration cannot change the console's theme, sidebar or layout, and a
 navigation link does not create the page it points to.
