@@ -457,7 +457,9 @@ export function UsageStats(): JSX.Element {
               : researchConsent
                 ? `${t(
                     'dashboard.usage.research_notice',
-                    'All prompts and responses are logged and may be open-sourced after anonymization.',
+                    // As the research terms put it: logging depends on the
+                    // operator's configuration, so "may be".
+                    'Prompts and responses may be logged and, after anonymization, published or open-sourced for research.',
                   )} `
                 : null}
             {t(

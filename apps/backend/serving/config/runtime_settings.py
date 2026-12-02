@@ -102,7 +102,9 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
             "shows the research version of the Terms of Service and asks four "
             "confirmations (age, terms, research participation, research data "
             "sharing), and the dashboard says de-identified data may be published. "
-            "Off: neutral terms and two confirmations (age, terms)."
+            "Off: neutral terms and two confirmations (age, terms). Turning it on "
+            "asks only people who sign up afterwards: sign-up records one acceptance "
+            "of the terms then in force, so existing accounts are not asked again."
         ),
     },
     "log_full_payload": {

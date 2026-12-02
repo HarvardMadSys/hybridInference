@@ -256,7 +256,7 @@ describe('UsageStats data policy', () => {
     renderWithNotice('', true);
     expect(
       screen.getByText(
-        /^All prompts and responses are logged and may be open-sourced after anonymization\. Amounts are estimates/,
+        /^Prompts and responses may be logged and, after anonymization, published or open-sourced for research\. Amounts are estimates/,
       ),
     ).toBeInTheDocument();
   });

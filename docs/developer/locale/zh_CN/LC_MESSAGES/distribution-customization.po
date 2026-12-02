@@ -168,6 +168,16 @@ msgstr "应用源码，在上游或你维护的 fork 中修改"
 msgid "Rebuild the affected images; outside Site UI API v1"
 msgstr "重新构建受影响的镜像；不在 Site UI API v1 的范围内"
 
+#: ../developer/distribution-customization.md:28
+msgid ""
+"Research consent covers only the people who sign up while "
+"`signup_research_consent` is on. Sign-up records one acceptance of the "
+"terms then in force, so turning the setting on does not ask existing "
+"accounts again. Turn it on before opening sign-up, or ask existing users "
+"separately."
+msgstr ""
+"研究同意只覆盖在 `signup_research_consent` 开启期间注册的人。注册时只记录一次对当时生效条款的接受，因此开启该设置不会再次询问已有账号。请在开放注册之前开启，或另行征求已有用户的同意。"
+
 #: ../developer/distribution-customization.md:27
 msgid ""
 "Configuration cannot change the console's theme, sidebar or layout, and a"

@@ -25,6 +25,11 @@ console. Choose the smallest interface that covers your needs; the
 | Adapters, Cloud Agent access rules and quota reporting | [Backend extensions](backend-extensions.md) listed in `BACKEND_EXTENSIONS` | Restart the backend; rebuild if the code is packaged in the image |
 | Extra routes, a different console layout, a new authentication flow | Application source, in upstream or a fork you maintain | Rebuild the affected images; outside Site UI API v1 |
 
+Research consent covers only the people who sign up while
+`signup_research_consent` is on. Sign-up records one acceptance of the terms
+then in force, so turning the setting on does not ask existing accounts again.
+Turn it on before opening sign-up, or ask existing users separately.
+
 Configuration cannot change the console's theme, sidebar or layout, and a
 navigation link does not create the page it points to.
 

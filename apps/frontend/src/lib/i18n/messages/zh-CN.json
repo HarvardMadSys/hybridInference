@@ -4810,8 +4810,8 @@
     "text": "API 请求的次数，出错的也算在内。每次重试都单独计一次。"
   },
   "dashboard.usage.research_notice": {
-    "source": "All prompts and responses are logged and may be open-sourced after anonymization.",
-    "text": "所有提示词和回复都会被记录，匿名化处理后可能会开源。"
+    "source": "Prompts and responses may be logged and, after anonymization, published or open-sourced for research.",
+    "text": "提示词和回复可能会被记录，并在匿名化处理后为研究目的发布或开源。"
   },
   "dashboard.usage.resets_at": {
     "source": "Resets at {time}.",
