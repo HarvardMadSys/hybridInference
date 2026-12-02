@@ -1220,7 +1220,7 @@ export function RequestsTab({
             {features.researchConsent && (
               <label
                 className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none"
-                title="Only requests sent after their account consented to research use. Accounts that never consented are left out."
+                title="Only requests sent after their account consented to research use, with accounts named by id alone (no name or email). Accounts that never consented are left out."
               >
                 <input
                   type="checkbox"

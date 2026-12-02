@@ -8,7 +8,7 @@ import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { Button } from '@/components/ui/Button';
 import { giveResearchConsent } from '@/lib/api/user';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 
 /**
@@ -47,6 +47,10 @@ export function ResearchConsentGate(): JSX.Element {
         );
       }
     } catch (err) {
+      // 409: the deployment stopped asking while the question was open. The
+      // profile says so by now, and reading it again takes the question down;
+      // should it still ask, the refusal stays in view.
+      if (err instanceof APIError && err.statusCode === 409) await refreshUser();
       setError(getErrorMessage(err));
     } finally {
       setPending(null);

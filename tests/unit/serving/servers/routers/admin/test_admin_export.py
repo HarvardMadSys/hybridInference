@@ -433,7 +433,8 @@ def test_a_research_export_takes_only_requests_sent_after_consent(research_conse
 
     The predicate is on the users row the export already joins, so a request
     with no account, and one from an account that never consented, is left
-    out; the audit row says which kind of export it was.
+    out. Accounts are then named by id alone: no name or email is read. The
+    audit row says which kind of export it was.
     """
     from serving.servers.app import app
     from serving.servers.deps import get_admin_audit_actor, get_db_logger
@@ -457,6 +458,8 @@ def test_a_research_export_takes_only_requests_sent_after_consent(research_conse
     predicate = "u.research_consent_at IS NOT NULL AND l.timestamp >= u.research_consent_at"
     assert (predicate in query) is research_consent
     assert "LEFT JOIN users u ON u.id = l.user_id" in query
+    assert ("NULL::text AS user_name, NULL::text AS user_email" in query) is research_consent
+    assert ("u.user_name, u.email AS user_email" in query) is not research_consent
     details = db.log_admin_action.await_args.kwargs["details"]
     assert details["research_consent"] is research_consent
 

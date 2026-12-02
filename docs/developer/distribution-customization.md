@@ -31,11 +31,15 @@ it is asked at its next console sign-in, before any page but Admin, and is
 signed out if it declines. That covers accounts that signed up while the
 setting was off or before the gateway recorded consent, and accounts that
 single sign-on or first-run setup created. API keys keep working either way.
+Consent is recorded once and carries no terms version: nothing withdraws it,
+and changing the research terms does not ask the accounts that have already
+consented again.
 
 For a research dataset, export from Admin → Recent Requests with **Research
 consent only** (`research_consent=true` on `/admin/export/requests`). The
 export then takes only the requests each account sent at or after its consent,
-so an account that never consented, and whatever it sent before, stays out.
+so an account that never consented, and whatever it sent before, stays out. It
+names each account by its id alone, without its name or email.
 
 Configuration cannot change the console's theme, sidebar or layout, and a
 navigation link does not create the page it points to.

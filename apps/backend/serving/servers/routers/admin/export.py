@@ -225,7 +225,8 @@ def export_filters(
     - research_consent: If true, a research export: only requests sent at or
       after their account's research consent (``users.research_consent_at``).
       Requests of an account that never consented, and those it sent before
-      it did, are left out.
+      it did, are left out, and accounts are named by ``user_id`` alone
+      (``user_name`` and ``user_email`` are null).
     """
     if start_time.tzinfo is None:
         raise HTTPException(422, "start_time must be timezone-aware (e.g. 2024-01-01T00:00:00Z)")
@@ -346,6 +347,14 @@ async def _export_response(
     content_cols = (
         ", l.prompt, l.response, l.tools, l.metadata, l.request_payload" if include_content else ""
     )
+    # A research export names each account by its id alone: an account's name
+    # and email are direct identifiers, which a dataset that may be shared
+    # should not carry. The record keeps both fields, empty.
+    identity_cols = (
+        "NULL::text AS user_name, NULL::text AS user_email"
+        if filters.research_consent
+        else "u.user_name, u.email AS user_email"
+    )
     batch_size = 500
 
     start_str = filters.start_time.strftime("%Y%m%d")
@@ -404,7 +413,7 @@ async def _export_response(
                 rows = await conn.fetch(
                     f"""
                     SELECT
-                        l.request_id, l.user_id, u.user_name, u.email AS user_email,
+                        l.request_id, l.user_id, {identity_cols},
                         l.model_id, l.provider, l.timestamp,
                         l.status_code, l.latency_ms, l.ttft_ms,
                         l.prompt_tokens, l.completion_tokens, l.reasoning_tokens,

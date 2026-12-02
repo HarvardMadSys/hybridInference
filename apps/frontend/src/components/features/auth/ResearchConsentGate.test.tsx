@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
+import { APIError } from '@/lib/utils/errors';
 import { ProtectedRoute } from './ProtectedRoute';
 
 /**
@@ -130,20 +131,30 @@ describe('the research consent question', () => {
     expect(giveResearchConsent).not.toHaveBeenCalled();
   });
 
-  it('shows the gateway’s refusal and keeps asking', async () => {
+  it('shows a failure and keeps asking', async () => {
+    giveResearchConsent.mockRejectedValueOnce(new Error('Database not available'));
+    renderPage();
+
+    confirmEverything();
+    fireEvent.click(screen.getByRole('button', { name: 'Agree and continue' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(refreshUser).not.toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: 'Consent to research use' })).toBeInTheDocument();
+  });
+
+  it('reads the profile again when the deployment stopped asking meanwhile (409)', async () => {
+    // Turned off in Admin while the question was open: the profile now says
+    // no consent is asked, and reading it takes the question down.
     giveResearchConsent.mockRejectedValueOnce(
-      new Error('This deployment does not ask for research consent.'),
+      new APIError('CONFLICT', 'This deployment does not ask for research consent.', 409),
     );
     renderPage();
 
     confirmEverything();
     fireEvent.click(screen.getByRole('button', { name: 'Agree and continue' }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'This deployment does not ask for research consent.',
-    );
-    expect(refreshUser).not.toHaveBeenCalled();
-    expect(screen.getByRole('heading', { name: 'Consent to research use' })).toBeInTheDocument();
+    await waitFor(() => expect(refreshUser).toHaveBeenCalledOnce());
   });
 
   it('tells an administrator that Admin stays open without agreeing', () => {
