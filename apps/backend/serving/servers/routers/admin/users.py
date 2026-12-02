@@ -185,7 +185,10 @@ async def list_users(
       ``requests`` / ``tokens`` sort by the user's all-time request count and
       total token usage, respectively.
     - include_usage_totals: Set false to fetch lifetime request/token metrics separately.
-      Metrics needed for sorting are still computed; others return null.
+      Metrics needed for sorting are still computed; others return null. The
+      metrics are the request count, the token total, and the input, output and
+      cache-read token sums (``usage_alltime_prompt_tokens``,
+      ``usage_alltime_completion_tokens``, ``usage_alltime_cache_read_tokens``).
     - limit: Max results (default: 100)
     - offset: Pagination offset
     - min_cost_today / min_cost_month: filter to users whose today/month spend
@@ -298,6 +301,9 @@ async def list_users(
                 usage_alltime_usd=Decimal(str(row.get("usage_alltime", 0))),
                 usage_alltime_requests=row.get("usage_alltime_requests", 0),
                 usage_alltime_tokens=row.get("usage_alltime_tokens", 0),
+                usage_alltime_prompt_tokens=row.get("usage_alltime_prompt_tokens"),
+                usage_alltime_completion_tokens=row.get("usage_alltime_completion_tokens"),
+                usage_alltime_cache_read_tokens=row.get("usage_alltime_cache_read_tokens"),
                 tags=tags_by_user.get(row["id"], []),
                 **primary_amounts(row),
             )
@@ -401,7 +407,11 @@ async def admin_get_bulk_user_usage_totals(
     _admin_id: str = Depends(verify_admin_access),
     op_store=Depends(get_operational_store),
 ) -> BulkUserUsageTotalsResponse:
-    """Fetch lifetime request/token metrics for at most 200 users."""
+    """Fetch lifetime request/token metrics for at most 200 users.
+
+    Each user's request count and token total, and its input, output and
+    cache-read token sums, whose ratio approximates its prompt-cache hit ratio.
+    """
     if not op_store:
         raise HTTPException(500, "Database not configured")
     ids = [s.strip() for s in user_ids.split(",") if s.strip()]

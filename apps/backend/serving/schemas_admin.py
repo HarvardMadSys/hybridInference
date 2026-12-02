@@ -328,6 +328,11 @@ class UserListItem(MoneyResponse):
     # All-time request count and token total (back the requests/tokens sorts).
     usage_alltime_requests: int | None = 0
     usage_alltime_tokens: int | None = 0
+    # All-time input, output and prompt-cache read token sums; None when the
+    # list is asked for without its usage totals.
+    usage_alltime_prompt_tokens: int | None = None
+    usage_alltime_completion_tokens: int | None = None
+    usage_alltime_cache_read_tokens: int | None = None
     # The user tags that apply to the account (serving.user_tags), by name.
     tags: list[str] = Field(default_factory=list)
 
@@ -398,10 +403,20 @@ class BulkUserCostHistoryResponse(BaseModel):
 
 
 class UserUsageTotals(BaseModel):
-    """All logged requests and tokens, including free requests."""
+    """All logged requests and tokens, including free requests.
+
+    ``cache_read_tokens`` is the part of ``prompt_tokens`` read from a prompt
+    cache, so their ratio approximates the user's cache hit ratio. A request
+    whose upstream reports no cache count adds no reads, so it can read low.
+    The three token sums are None while the rollup is storing too many days
+    again to read them (``serving.storage.user_usage_rollup.fetch_token_sums``).
+    """
 
     requests: int = 0
     tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cache_read_tokens: int | None = None
 
 
 class BulkUserUsageTotalsResponse(BaseModel):

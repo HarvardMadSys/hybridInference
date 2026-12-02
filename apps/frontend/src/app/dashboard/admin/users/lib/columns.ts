@@ -9,6 +9,9 @@ export type ColumnId =
   | 'alltime'
   | 'requests'
   | 'tokens'
+  | 'input'
+  | 'output'
+  | 'cacheHit'
   | 'avgTurns'
   | 'avgUserTurns'
   | 'askQuestion'
@@ -34,6 +37,9 @@ export const COLUMN_GROUPS: ColumnGroup[] = [
     columns: [
       { id: 'requests', label: 'Requests' },
       { id: 'tokens', label: 'Tokens' },
+      { id: 'input', label: 'Input tokens' },
+      { id: 'output', label: 'Output tokens' },
+      { id: 'cacheHit', label: 'Cache hit ratio (approx.)' },
     ],
   },
   {

@@ -680,6 +680,80 @@ describe('UserTable ask-question column', () => {
   });
 });
 
+describe('UserTable input, output and cache hit columns', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('shows the all-time input and output tokens and the approximate cache hit ratio', () => {
+    renderTable({
+      ...baseUser,
+      usage_alltime_tokens: 1_700_000,
+      usage_alltime_prompt_tokens: 1_500_000,
+      usage_alltime_completion_tokens: 200_000,
+      usage_alltime_cache_read_tokens: 1_250_000,
+    });
+
+    expect(screen.getByText('Input')).toBeInTheDocument();
+    expect(screen.getByText('Output')).toBeInTheDocument();
+    expect(screen.getByText('Cache hit')).toHaveAttribute(
+      'title',
+      expect.stringMatching(/^Approximate prompt-cache hit ratio/),
+    );
+    expect(screen.getByTitle('1,500,000 input tokens (all-time)')).toHaveTextContent('1.5M');
+    expect(screen.getByTitle('200,000 output tokens (all-time)')).toHaveTextContent('200K');
+    expect(
+      screen.getByTitle(
+        '≈ 1,250,000 of 1,500,000 input tokens read from a prompt cache (all-time)',
+      ),
+    ).toHaveTextContent('≈83%');
+  });
+
+  it('shows a dash while the totals load and for a user with no input tokens', () => {
+    renderTable({
+      ...baseUser,
+      usage_alltime_prompt_tokens: null,
+      usage_alltime_completion_tokens: null,
+      usage_alltime_cache_read_tokens: null,
+    });
+    expect(screen.getByTitle('All-time input tokens not available')).toHaveTextContent('—');
+    expect(screen.getByTitle('All-time output tokens not available')).toHaveTextContent('—');
+    expect(screen.getByTitle('Cache hit ratio not available')).toHaveTextContent('—');
+    cleanup();
+
+    renderTable({
+      ...baseUser,
+      usage_alltime_prompt_tokens: 0,
+      usage_alltime_completion_tokens: 0,
+      usage_alltime_cache_read_tokens: 0,
+    });
+    expect(screen.getByTitle('No input tokens yet')).toHaveTextContent('—');
+  });
+
+  it('shows no ratio, and says why, when the cache reads exceed the input', () => {
+    renderTable({
+      ...baseUser,
+      usage_alltime_prompt_tokens: 1000,
+      usage_alltime_completion_tokens: 10,
+      usage_alltime_cache_read_tokens: 4500,
+    });
+    expect(
+      screen.getByTitle(
+        '4,500 cache reads exceed the 1,000 input tokens recorded, so no ratio is shown',
+      ),
+    ).toHaveTextContent('—');
+  });
+
+  it('can be hidden from the Columns menu like any metric column', () => {
+    renderTable(baseUser, { hiddenColumns: ['input', 'output', 'cacheHit'] });
+
+    expect(screen.queryByText('Input')).not.toBeInTheDocument();
+    expect(screen.queryByText('Output')).not.toBeInTheDocument();
+    expect(screen.queryByText('Cache hit')).not.toBeInTheDocument();
+    expect(screen.getByText('Tokens')).toBeInTheDocument();
+  });
+});
+
 describe('UserDetailPanel activity stats gating', () => {
   beforeEach(() => {
     vi.clearAllMocks();

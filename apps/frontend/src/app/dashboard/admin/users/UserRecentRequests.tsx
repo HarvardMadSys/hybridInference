@@ -13,9 +13,48 @@ import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { FoldedText } from '@/components/features/admin/requestContent';
 import { formatLatency } from '@/components/features/console-shared/format';
+import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { relTime } from './UserDetailPanel';
 
 const PAGE_SIZE = 25;
+
+/**
+ * The request's input tokens a provider read from its prompt cache, with their
+ * share of its input. A dash where the provider reported no cache count, which
+ * is not the same as a miss (0).
+ */
+function CacheHitCell({ req }: { req: AdminRecentRequestItem }) {
+  const hit = req.cache_read_tokens ?? null;
+  const input = req.prompt_tokens ?? null;
+  const ratio = cacheHitRatio(hit, input);
+  return (
+    <td
+      className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600"
+      title={
+        hit == null
+          ? input != null
+            ? 'The provider reported no cache count'
+            : undefined
+          : input != null && input > 0
+            ? `${hit.toLocaleString()} of ${input.toLocaleString()} input tokens read from the prompt cache`
+            : `${hit.toLocaleString()} input tokens read from the prompt cache`
+      }
+    >
+      {hit == null ? (
+        <span className="text-gray-300">—</span>
+      ) : (
+        <>
+          <span className={hit > 0 ? 'text-gray-700' : 'text-gray-400'}>
+            {hit.toLocaleString()}
+          </span>
+          {ratio != null && (
+            <span className="ml-1 text-[11px] text-gray-400">{formatHitRatio(ratio)}</span>
+          )}
+        </>
+      )}
+    </td>
+  );
+}
 
 interface RequestContentState {
   prompt: string | null;
@@ -185,6 +224,12 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                   <th className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500">
                     Tokens
                   </th>
+                  <th
+                    className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500"
+                    title="Input tokens the provider read from its prompt cache, and their share of the request's input"
+                  >
+                    Cache hit
+                  </th>
                   <th className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500">
                     Cost
                   </th>
@@ -248,6 +293,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                             '—'
                           )}
                         </td>
+                        <CacheHitCell req={req} />
                         <td className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600">
                           {money.requestCost(req)}
                         </td>
@@ -259,7 +305,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                       </tr>
                       {isExpanded && (
                         <tr className="border-b border-gray-100 bg-gray-50/40">
-                          <td colSpan={6} className="px-3 py-3">
+                          <td colSpan={7} className="px-3 py-3">
                             <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-[11px] sm:grid-cols-4">
                               <div>
                                 <span className="text-gray-500">Request ID:</span>{' '}

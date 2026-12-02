@@ -1910,8 +1910,12 @@ class PostgresOperationalStore(
         :mod:`serving.storage.user_usage_rollup` -- not
         ``user_daily_cost.requests``, which only tracks billable (cost > 0)
         requests and would miss free/zero-cost calls. Both metrics
-        are returned by default. With ``include_usage_totals=False``, metrics
-        not needed for sorting are ``None`` and can be fetched separately.
+        are returned by default, with the all-time input, output and
+        cache-read token sums (``usage_alltime_prompt_tokens``,
+        ``usage_alltime_completion_tokens``,
+        ``usage_alltime_cache_read_tokens``). With
+        ``include_usage_totals=False``, metrics not needed for sorting are
+        ``None`` and can be fetched separately.
 
         Filters (all keyword-only):
         - ``min_cost_today`` / ``min_cost_month``: filter to users whose
@@ -2334,12 +2338,14 @@ class PostgresOperationalStore(
                 alltime_amount_map = {}
 
             # Callers that load lifetime statistics separately skip them here.
-            # Sorting by either metric already returned both above.
-            totals = (
-                await user_usage_rollup.fetch_totals(conn, user_ids)
-                if include_usage_totals and not needs_usage_sort
-                else {}
-            )
+            # Sorting by requests or tokens already returned both above, so
+            # only the input, output and cache-read sums are left, per page.
+            if not include_usage_totals:
+                totals = {}
+            elif needs_usage_sort:
+                totals = await user_usage_rollup.fetch_token_sums(conn, user_ids)
+            else:
+                totals = await user_usage_rollup.fetch_totals(conn, user_ids)
 
         # Assemble result rows with usage columns.
         result_rows: list[Row] = []
@@ -2360,6 +2366,9 @@ class PostgresOperationalStore(
             for field, metric in (
                 ("usage_alltime_requests", "requests"),
                 ("usage_alltime_tokens", "tokens"),
+                ("usage_alltime_prompt_tokens", "prompt_tokens"),
+                ("usage_alltime_completion_tokens", "completion_tokens"),
+                ("usage_alltime_cache_read_tokens", "cache_read_tokens"),
             ):
                 if field not in r:
                     r[field] = totals.get(r["id"], {}).get(metric)

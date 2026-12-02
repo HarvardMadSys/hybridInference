@@ -709,6 +709,30 @@ export function UserTable(props: UserTableProps) {
                   title: 'All-time total tokens',
                   className: edge('tokens'),
                 })}
+              {visible.has('input') && (
+                <th
+                  className={`whitespace-nowrap px-2.5 py-2 text-right align-bottom ${edge('input')}`}
+                  title="All-time input (prompt) tokens"
+                >
+                  Input
+                </th>
+              )}
+              {visible.has('output') && (
+                <th
+                  className={`whitespace-nowrap px-2.5 py-2 text-right align-bottom ${edge('output')}`}
+                  title="All-time output (completion) tokens"
+                >
+                  Output
+                </th>
+              )}
+              {visible.has('cacheHit') && (
+                <th
+                  className={`whitespace-nowrap px-2.5 py-2 text-right align-bottom ${edge('cacheHit')}`}
+                  title="Approximate prompt-cache hit ratio (all-time): input tokens read from a provider's prompt cache ÷ input tokens. A request whose provider reports no cache count counts as a miss, so it can read low."
+                >
+                  Cache hit
+                </th>
+              )}
               {visible.has('avgTurns') && (
                 <th
                   className={`w-[4.5rem] px-2.5 py-2 text-right align-bottom leading-tight xl:w-auto xl:whitespace-nowrap ${edge('avgTurns')}`}

@@ -7,10 +7,8 @@ import uuid
 import pytest
 import pytest_asyncio
 
-from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.storage.postgres_operational import PostgresOperationalStore
-from tests.fixtures import postgres
-from tests.fixtures.accounting_schema import add_native_columns
+from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -27,10 +25,10 @@ async def store():
         async with pool.acquire() as db:
             for table in ("users", "api_keys", "user_daily_cost", "orgs", "org_memberships"):
                 await db.execute(f"CREATE TABLE {table} (LIKE public.{table} INCLUDING ALL)")
-            # api_logs with the daily usage rollup the totals read.
-            await ensure_api_logs_schema(db)
-            # The gateway's log writers name the native accounting columns.
-            await add_native_columns(db, ("api_logs",))
+            # api_logs with the daily usage rollup the totals read, and the
+            # native accounting columns the gateway's log writers name, as the
+            # migrations leave them.
+            await mig.ensure_api_logs_tables(db)
             await db.execute("""
                 INSERT INTO users (id, email, password_hash, status, created_at)
                 VALUES ('empty', 'empty@example.test', 'fixture', 'active', '2026-01-03'),
@@ -38,11 +36,13 @@ async def store():
                        ('large', 'large@example.test', 'fixture', 'suspended', '2026-01-01')
             """)
             await db.execute("""
-                INSERT INTO api_logs (request_id, model_id, provider, user_id, total_tokens, cost_usd)
-                VALUES ('a', 'fixture', 'fixture', 'many', 10, 0),
-                       ('b', 'fixture', 'fixture', 'many', 20, 0),
-                       ('c', 'fixture', 'fixture', 'many', NULL, 1),
-                       ('d', 'fixture', 'fixture', 'large', 999, 0)
+                INSERT INTO api_logs (request_id, model_id, provider, user_id, total_tokens,
+                                      cost_usd, prompt_tokens, completion_tokens,
+                                      cache_read_tokens)
+                VALUES ('a', 'fixture', 'fixture', 'many', 10, 0, 8, 2, 6),
+                       ('b', 'fixture', 'fixture', 'many', 20, 0, 15, 5, NULL),
+                       ('c', 'fixture', 'fixture', 'many', NULL, 1, NULL, NULL, NULL),
+                       ('d', 'fixture', 'fixture', 'large', 999, 0, 900, 99, 0)
             """)
         yield PostgresOperationalStore(pool)
     finally:
@@ -57,16 +57,41 @@ async def test_lightweight_and_bulk_match_default_including_free_requests(store)
     assert total == light_total == 3
     assert counts == light_counts
     totals = await store.get_bulk_user_usage_totals([r["id"] for r in lightweight])
+    # The input, output and cache-read sums: a count a row lacks adds nothing.
     assert totals == {
-        "empty": {"requests": 0, "tokens": 0},
-        "many": {"requests": 3, "tokens": 30},
-        "large": {"requests": 1, "tokens": 999},
+        "empty": {
+            "requests": 0,
+            "tokens": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_read_tokens": 0,
+        },
+        "many": {
+            "requests": 3,
+            "tokens": 30,
+            "prompt_tokens": 23,
+            "completion_tokens": 7,
+            "cache_read_tokens": 6,
+        },
+        "large": {
+            "requests": 1,
+            "tokens": 999,
+            "prompt_tokens": 900,
+            "completion_tokens": 99,
+            "cache_read_tokens": 0,
+        },
+    }
+    listed = {
+        "usage_alltime_requests": "requests",
+        "usage_alltime_tokens": "tokens",
+        "usage_alltime_prompt_tokens": "prompt_tokens",
+        "usage_alltime_completion_tokens": "completion_tokens",
+        "usage_alltime_cache_read_tokens": "cache_read_tokens",
     }
     for before, after in zip(baseline, lightweight, strict=True):
-        assert after["usage_alltime_requests"] is None
-        assert after["usage_alltime_tokens"] is None
-        after["usage_alltime_requests"] = totals[after["id"]]["requests"]
-        after["usage_alltime_tokens"] = totals[after["id"]]["tokens"]
+        for field, name in listed.items():
+            assert after[field] is None
+            after[field] = totals[after["id"]][name]
         assert before == after
 
 
