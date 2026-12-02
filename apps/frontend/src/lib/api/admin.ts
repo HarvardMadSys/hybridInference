@@ -1888,6 +1888,9 @@ interface ExportRequestsParams {
   source?: RequestSource;
   batchId?: string;
   includeContent?: boolean;
+  // A research export: only requests sent at or after their account's
+  // research consent. Accounts that never consented are left out.
+  researchConsent?: boolean;
 }
 
 /**
@@ -1915,6 +1918,7 @@ export async function exportRequests(params: ExportRequestsParams): Promise<void
   if (params.requestType) qs.set('request_type', params.requestType);
   setSourceParams(qs, { source: params.source, batchId: params.batchId });
   if (params.includeContent) qs.set('include_content', 'true');
+  if (params.researchConsent) qs.set('research_consent', 'true');
 
   const resp = await fetchWithAuth(API_BASE, `/admin/export/requests/link?${qs.toString()}`, {
     method: 'POST',

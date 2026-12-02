@@ -64,6 +64,17 @@ Their saved prober layout, the largest entry, comes to a few KiB even listing
 every model of a deployment of dozens; the language choice is under 100 bytes.
 """
 
+SignupConsent = Literal["terms", "research", "none"]
+"""What an account confirmed when it was created: ``users.signup_consent``.
+
+``terms`` is the deployment's Terms of Service (age and terms). ``research`` is
+those and consent to research participation and research data sharing, which
+sign-up asks for while ``signup_research_consent`` is on. ``none`` is an
+account created without a consent step: by single sign-on, by first-run setup
+(the first administrator), or as a service account. NULL in the column is an
+account created before the gateway recorded this.
+"""
+
 
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
@@ -504,6 +515,7 @@ class OperationalStore(ABC):
         signup_reason: str | None = None,
         login_name: str | None = None,
         is_service_account: bool = False,
+        signup_consent: SignupConsent | None = None,
     ) -> None:
         """Insert a new user row.
 
@@ -512,6 +524,9 @@ class OperationalStore(ABC):
         ``email`` may be None only for an account that has a ``login_name``.
         ``is_service_account`` marks an admin-created, API-key-only account
         (no email, unknowable password); browser sign-in refuses those.
+        ``signup_consent`` is what the account confirmed at sign-up
+        (:data:`SignupConsent`); ``research`` also records its research
+        consent, as of the insert.
         """
 
     @abstractmethod
@@ -535,7 +550,8 @@ class OperationalStore(ABC):
         """Create an active service account and its first API key in one transaction.
 
         The account has no email, holds *role*, is flagged
-        ``is_service_account`` and gets its Default project; the key is issued
+        ``is_service_account``, confirmed nothing at sign-up
+        (``signup_consent = 'none'``) and gets its Default project; the key is issued
         on that project with the given quota, which becomes the account's.
         Nothing is written unless all of it is. Returns the key row (at least
         ``id`` and ``created_at``).
@@ -586,7 +602,8 @@ class OperationalStore(ABC):
 
         In one transaction, serialized across processes: re-check that the
         users table is empty and the setup marker *marker_key* absent, insert
-        an active, verified ``admin`` without an email address, write the
+        an active, verified ``admin`` without an email address (and with
+        ``signup_consent = 'none'``: setup asks for no terms), write the
         marker, delete the setup code stored under *code_key* and audit
         ``setup.admin_created`` by *actor* (a ``bootstrap`` actor: no account
         existed to act) with the new account as its user target. Returns
@@ -620,6 +637,24 @@ class OperationalStore(ABC):
     @abstractmethod
     async def update_user_last_login(self, user_id: str) -> None:
         """Set ``last_login_at`` to the current timestamp."""
+
+    @abstractmethod
+    async def record_research_consent(self, user_id: str) -> datetime | None:
+        """Record that *user_id* consents to research use of its requests, as of now.
+
+        An earlier consent stands, with its time: a research export takes the
+        requests sent since the first one. Returns the recorded time, or None
+        when there is no such account.
+        """
+
+    @abstractmethod
+    async def get_research_consent_at(self, user_id: str) -> datetime | None:
+        """When *user_id* consented to research use of its requests; None if it has not.
+
+        Read from the database every time, never from a cache: a cached user
+        row can predate a consent another process recorded, and a stale "not
+        yet" would ask the account again.
+        """
 
     @abstractmethod
     async def delete_user(

@@ -8,7 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
-from serving.auth import sso_accounts
+from serving.auth import research_consent, sso_accounts
 from serving.auth.browser_sessions import (
     MAX_ACCOUNTS_PER_BROWSER,
     BrowserSession,
@@ -208,6 +208,7 @@ async def start_user_session(
             created_at=user_row["created_at"],
             last_login_at=datetime.now(UTC),
             is_admin=is_admin,
+            research_consent_required=await research_consent.consent_pending(op_store, user_row),
         ),
     )
 
@@ -272,6 +273,9 @@ async def signup(
             status_code=400,
             detail="You must agree to the Terms of Service to create an account",
         )
+    signup_consent = research_consent.signup_consent(research_consent=body.research_consent)
+    if signup_consent is None:
+        raise HTTPException(status_code=400, detail=research_consent.SIGNUP_REFUSAL)
 
     if not await verify_turnstile_token(
         body.turnstile_token,
@@ -333,6 +337,7 @@ async def signup(
         email_verified=not require_verification,
         status=initial_status,
         signup_reason=(body.use_case or "").strip() or None,
+        signup_consent=signup_consent,
     )
 
     # Send verification email only when verification is required and SMTP is configured.
@@ -377,6 +382,7 @@ async def signup(
             "status": initial_status,
             "requires_approval": require_approval,
             "use_case": body.use_case or None,
+            "signup_consent": signup_consent,
         },
     )
 
@@ -958,6 +964,9 @@ async def switch_account(
             role=user_role,
             sso_only=await organizations.signs_in_through_sso_only(
                 op_store, {"id": account["user_id"], "role": user_role, "email": account["email"]}
+            ),
+            research_consent_required=await research_consent.consent_pending(
+                op_store, {"id": account["user_id"]}
             ),
         ),
     )

@@ -46,6 +46,7 @@ from serving.storage.base import (
     ProviderKeyRow,
     ResetRedemption,
     Row,
+    SignupConsent,
 )
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
 from serving.storage.organizations import (
@@ -348,6 +349,8 @@ _USER_COLUMNS = (
     "admin_note",
     "suspension_message",
     "is_service_account",
+    "signup_consent",
+    "research_consent_at",
 )
 _USER_SELECT = ", ".join(
     f"{_USER_ROW_PREFERENCES} AS preferences" if column == "preferences" else column
@@ -1280,15 +1283,22 @@ class PostgresOperationalStore(
         signup_reason: str | None = None,
         login_name: str | None = None,
         is_service_account: bool = False,
+        signup_consent: SignupConsent | None = None,
     ) -> None:
-        """Insert a new user row and its Default project."""
+        """Insert a new user row and its Default project.
+
+        Research consent given at sign-up is recorded at the row's own
+        ``created_at``: both are the transaction's ``NOW()``.
+        """
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 "INSERT INTO users (id, email, password_hash, user_name, "
-                "email_verified, status, signup_reason, login_name, is_service_account) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "email_verified, status, signup_reason, login_name, is_service_account, "
+                "signup_consent, research_consent_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text, "
+                "CASE WHEN $10::text = 'research' THEN NOW() END)",
                 user_id,
                 email.lower() if email is not None else None,
                 password_hash,
@@ -1298,6 +1308,7 @@ class PostgresOperationalStore(
                 signup_reason,
                 login_name.lower() if login_name is not None else None,
                 is_service_account,
+                signup_consent,
             )
             await ensure_default_project(conn, user_id=user_id)
 
@@ -1385,8 +1396,8 @@ class PostgresOperationalStore(
                 return False
             await conn.execute(
                 "INSERT INTO users (id, email, login_name, password_hash, user_name, "
-                "role, status, email_verified) "
-                "VALUES ($1, NULL, $2, $3, $4, 'admin', 'active', TRUE)",
+                "role, status, email_verified, signup_consent) "
+                "VALUES ($1, NULL, $2, $3, $4, 'admin', 'active', TRUE, 'none')",
                 user_id,
                 login_name.lower(),
                 password_hash,
@@ -1448,8 +1459,8 @@ class PostgresOperationalStore(
             async with self._pool.acquire() as conn, conn.transaction():
                 await conn.execute(
                     "INSERT INTO users (id, email, password_hash, user_name, role, status, "
-                    "login_name, is_service_account) "
-                    "VALUES ($1, NULL, $2, $3, $4, 'active', $5, TRUE)",
+                    "login_name, is_service_account, signup_consent) "
+                    "VALUES ($1, NULL, $2, $3, $4, 'active', $5, TRUE, 'none')",
                     user_id,
                     password_hash,
                     user_name,
@@ -1560,6 +1571,22 @@ class PostgresOperationalStore(
         """Set ``last_login_at`` to the current timestamp."""
         async with self._pool.acquire() as conn:
             await conn.execute("UPDATE users SET last_login_at = NOW() WHERE id = $1", user_id)
+
+    async def record_research_consent(self, user_id: str) -> datetime | None:
+        """Record research consent as of now, unless the account already gave it."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "UPDATE users SET research_consent_at = COALESCE(research_consent_at, NOW()) "
+                "WHERE id = $1 RETURNING research_consent_at",
+                user_id,
+            )
+
+    async def get_research_consent_at(self, user_id: str) -> datetime | None:
+        """Read the account's research consent from its row, past every cache."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT research_consent_at FROM users WHERE id = $1", user_id
+            )
 
     async def delete_user(
         self,

@@ -132,6 +132,14 @@ a migration would block request logging. The design record is
   their key (Admin → Users, or `POST /admin/service-accounts/{id}/rotate-key`):
   the key keeps its row, limits and history, and the old secret stops working
   at once.
+- `users.signup_consent` is what an account confirmed when it was created:
+  `terms`, `research` (the terms and research consent, asked while
+  `signup_research_consent` is on) or `none` (single sign-on, first-run setup,
+  service accounts); NULL for an account created before it was recorded.
+  `users.research_consent_at` is when the account consented to research use, at
+  sign-up or later at sign-in. A research export takes only the requests it sent
+  from then on; see
+  [Distribution customization](distribution-customization.md#what-you-can-customize).
 
 ## Request logging and privacy
 

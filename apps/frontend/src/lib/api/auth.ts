@@ -19,6 +19,12 @@ interface SignupRequest {
   user_name: string;
   use_case?: string;
   accepted_tos: boolean;
+  /**
+   * Consent to research participation and research data sharing. Required
+   * while the deployment asks for it (`features.researchConsent`): the gateway
+   * refuses a sign-up without it, and records it with the account.
+   */
+  research_consent?: boolean;
   turnstileToken?: string;
 }
 
@@ -71,6 +77,8 @@ interface PhoneSignupRequest {
   user_name: string;
   use_case?: string;
   accepted_tos: true;
+  /** As for the email sign-up: required while the deployment asks for it. */
+  research_consent?: boolean;
 }
 
 export async function sendPhoneCode(data: {

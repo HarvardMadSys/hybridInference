@@ -91,9 +91,9 @@ msgstr "模块自带的法律文本和注册确认项"
 
 #: ../developer/site-ui-modules.md
 msgid ""
-"the consent step, the one `accepted_tos` flag sign-up records, and the "
-"terms anchors the account pages link to"
-msgstr "注册同意步骤、注册时记录的那一个 `accepted_tos` 标志，以及账号页面链接到的条款锚点"
+"the consent step, the consent flags sign-up sends, and the terms anchors "
+"the account pages link to"
+msgstr "注册同意步骤、注册时发送的同意标志，以及账号页面链接到的条款锚点"
 
 #: ../developer/site-ui-modules.md
 msgid "its own wording for the account pages"
@@ -429,14 +429,25 @@ msgid ""
 "`ConsentItems` type (a plain `ConsentItem[]` fails the type check, "
 "because it does not promise one item) and give each item a unique `id`. "
 "Every item unlocks once the visitor has read the terms to the end, and "
-"Continue waits for all of them. Sign-up records a single `accepted_tos` "
-"flag, sent only after every item is checked."
+"Continue waits for all of them. Sign-up sends `accepted_tos` only after "
+"every item is checked."
 msgstr ""
 "`TermsContent` 只渲染法律正文：各个章节以及日期之类的前言。页面标题属于外框。在 `/terms` 中，为每个章节加上 "
 "`terms-s` 锚点；账号页面把隐私链接到 `/terms#terms-s5`。用 `ConsentItems` 类型声明 "
 "`consentItems`（普通的 `ConsentItem[]` 无法通过类型检查，因为它不保证至少有一项），并为每一项设置唯一的 "
-"`id`。访客把条款读到末尾后，每一项才会解锁，而“继续”要等所有项都勾选。注册只记录一个 `accepted_tos` "
-"标志，并且只在每一项都勾选之后才发送。"
+"`id`。访客把条款读到末尾后，每一项才会解锁，而“继续”要等所有项都勾选。注册只在每一项都勾选之后才发送 `accepted_tos`。"
+
+#: ../developer/site-ui-modules.md:151
+msgid ""
+"On a deployment with `signup_research_consent` on, the checked items also"
+" count as consent to research use: sign-up sends `research_consent` with "
+"them, which the gateway then requires, and the console asks an account "
+"that has not consented for the same items at its next sign-in. A module "
+"that publishes its own terms must therefore ask for research "
+"participation and data sharing in them while that setting is on."
+msgstr ""
+"在开启 `signup_research_consent` 的部署上，勾选的各项同时算作对研究用途的同意：注册时会随之发送 "
+"`research_consent`，网关此时要求必须有它；对尚未同意的账号，控制台会在它下次登录时请它确认同样的各项。因此，在该设置开启期间，自带条款的模块必须在条款中征求对参与研究和数据共享的同意。"
 
 #: ../developer/site-ui-modules.md:149
 msgid ""
@@ -1037,4 +1048,3 @@ msgid ""
 msgstr ""
 "这些检查让模块遵守接口约定，但它们不是沙箱。模块被编译进应用，有可能绕过宿主门面；这些检查也不能证明它的运行时行为、CSS "
 "作用范围或无障碍性。修改接线时，请在浏览器中检查渲染出的页面：对生成文件的测试并不能说明浏览器收到了样式。"
-

@@ -22,7 +22,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 
 from serving import organizations
 from serving.audit import AuditTarget
-from serving.auth import sso_accounts
+from serving.auth import research_consent, sso_accounts
+from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
@@ -56,6 +57,7 @@ from serving.schemas_auth import (
     QuotaInfo,
     RecentRequestItem,
     RecentRequestsResponse,
+    ResearchConsentResponse,
     UsageResponse,
     UsageStats,
     UserInfo,
@@ -420,7 +422,42 @@ async def get_current_user_info(
             else None
         ),
         sso_only=sso_only,
+        research_consent_required=await research_consent.consent_pending(op_store, user_row),
     )
+
+
+@router.post("/research-consent", response_model=ResearchConsentResponse)
+async def give_research_consent(
+    request: Request,
+    current_user=Depends(get_current_user),
+    op_store=Depends(get_operational_store),
+    db_logger=Depends(get_db_logger),
+) -> ResearchConsentResponse:
+    """Record that the signed-in account consents to research use of its requests.
+
+    The console sends it when an account it asked at sign-in
+    (``research_consent_required`` on ``/user/me``) accepts the research terms.
+    Refused with 409 while the deployment does not ask for research consent:
+    consent is recorded only to the research terms. An earlier consent stands,
+    with its time, so calling it again changes nothing.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+    if not research_consent_required():
+        raise HTTPException(
+            status_code=409, detail="This deployment does not ask for research consent."
+        )
+    consented_at = await op_store.record_research_consent(current_user["user_id"])
+    if consented_at is None:
+        raise UserNotFoundError(current_user["user_id"])
+    await log_admin_action(
+        db_logger,
+        action="give_research_consent",
+        details={"actor": "user", "research_consent_at": consented_at.isoformat()},
+        actor=user_audit_actor(request, current_user),
+        target=AuditTarget.user(current_user["user_id"]),
+    )
+    return ResearchConsentResponse(research_consent_at=consented_at)
 
 
 @router.get("/models", response_model=ModelList)
@@ -1462,6 +1499,7 @@ async def update_profile(
         created_at=user_row["created_at"],
         last_login_at=user_row["last_login_at"],
         sso_only=await organizations.signs_in_through_sso_only(op_store, user_row),
+        research_consent_required=await research_consent.consent_pending(op_store, user_row),
     )
 
 

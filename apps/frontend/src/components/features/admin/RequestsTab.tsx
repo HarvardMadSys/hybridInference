@@ -33,6 +33,7 @@ import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { Select } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
+import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useConfirmAction } from './confirm/useConfirmAction';
 import { FoldedText } from './requestContent';
 import { BATCH_REQUESTS_PATH } from './batchRoutes';
@@ -705,6 +706,10 @@ export function RequestsTab({
   const [exportStartDate, setExportStartDate] = useState('');
   const [exportEndDate, setExportEndDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [exportIncludeContent, setExportIncludeContent] = useState(false);
+  // Offered while the deployment asks for research consent: the export then
+  // takes only what accounts sent after consenting.
+  const { features } = useSiteConfig();
+  const [exportResearchOnly, setExportResearchOnly] = useState(false);
   const [exportLoading, setExportLoading] = useState(false);
   const clearConfirmation = useConfirmAction();
   const requestClearConfirmation = clearConfirmation.request;
@@ -1212,6 +1217,20 @@ export function RequestsTab({
               />
               Include prompt &amp; response
             </label>
+            {features.researchConsent && (
+              <label
+                className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none"
+                title="Only requests sent after their account consented to research use. Accounts that never consented are left out."
+              >
+                <input
+                  type="checkbox"
+                  checked={exportResearchOnly}
+                  onChange={(e) => setExportResearchOnly(e.target.checked)}
+                  className="rounded border-gray-300"
+                />
+                Research consent only
+              </label>
+            )}
             <div className="ml-auto flex items-center gap-2 pb-2">
               <button
                 type="button"
@@ -1220,6 +1239,7 @@ export function RequestsTab({
                   setExportStartDate('');
                   setExportEndDate(new Date().toISOString().slice(0, 10));
                   setExportIncludeContent(false);
+                  setExportResearchOnly(false);
                 }}
                 className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-600 hover:bg-gray-50"
               >
@@ -1249,6 +1269,8 @@ export function RequestsTab({
                       source,
                       batchId: (isBatch && reqBatchFilter) || undefined,
                       includeContent: exportIncludeContent || undefined,
+                      researchConsent:
+                        (features.researchConsent && exportResearchOnly) || undefined,
                     });
                     setShowExportPanel(false);
                     // The browser takes the download from here, and the console

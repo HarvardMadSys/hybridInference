@@ -3,8 +3,21 @@
 import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/components/providers';
+import { ResearchConsentGate } from './ResearchConsentGate';
 
-export function ProtectedRoute({ children }: { children: React.ReactNode }) {
+export function ProtectedRoute({
+  children,
+  askResearchConsent = true,
+}: {
+  children: React.ReactNode;
+  /**
+   * Show the research terms instead of the page to an account that has not
+   * consented while the deployment asks for it (`research_consent_required`).
+   * Admin passes false: an administrator must always reach the setting that
+   * stops the question.
+   */
+  askResearchConsent?: boolean;
+}) {
   const router = useRouter();
   const { state } = useAuth();
 
@@ -24,6 +37,10 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
   if (!state.isAuthenticated) {
     return null;
+  }
+
+  if (askResearchConsent && state.user?.research_consent_required) {
+    return <ResearchConsentGate />;
   }
 
   return <>{children}</>;

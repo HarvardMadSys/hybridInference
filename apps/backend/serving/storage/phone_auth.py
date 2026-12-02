@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from serving.storage.base import SignupConsent
+
 #: What a code may be spent on is ``PhoneCodeRequest.purpose``. Every purpose
 #: but ``signup`` and ``login`` belongs to a signed-in account, which must still
 #: be active when the code is sent and when it is spent. ``OWNER_PURPOSES``
@@ -45,21 +47,35 @@ class PostgresPhoneAuthMixin:
         return await self.get_user_by_id(row["id"]) if row else None
 
     async def create_phone_user(
-        self, *, user_id: str, phone: str, user_name: str, status: str, signup_reason: str | None
+        self,
+        *,
+        user_id: str,
+        phone: str,
+        user_name: str,
+        status: str,
+        signup_reason: str | None,
+        signup_consent: SignupConsent | None = None,
     ) -> bool:
-        """Create a verified phone-only identity, refusing duplicate identifiers."""
+        """Create a verified phone-only identity, refusing duplicate identifiers.
+
+        *signup_consent* is what the account confirmed at sign-up, as for
+        :meth:`~serving.storage.base.OperationalStore.create_user`.
+        """
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "INSERT INTO users (id, email, password_hash, phone, phone_verified, "
-                "user_name, status, signup_reason) VALUES ($1, NULL, NULL, $2, TRUE, $3, $4, $5) "
+                "user_name, status, signup_reason, signup_consent, research_consent_at) "
+                "VALUES ($1, NULL, NULL, $2, TRUE, $3, $4, $5, $6::text, "
+                "CASE WHEN $6::text = 'research' THEN NOW() END) "
                 "ON CONFLICT DO NOTHING RETURNING id",
                 user_id,
                 phone,
                 user_name,
                 status,
                 signup_reason,
+                signup_consent,
             )
             if row is not None:
                 await ensure_default_project(conn, user_id=user_id)

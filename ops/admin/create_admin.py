@@ -58,10 +58,13 @@ async def _run(email: str, username: str, password: str | None, db_config: dict)
 
             user_id = generate_ulid()
             password_hash = hash_password(password)
+            # Shown no terms, like the first-run setup administrator: a
+            # deployment that asks for research consent asks at sign-in.
             await conn.execute(
                 """
-                INSERT INTO users (id, email, password_hash, user_name, role, status, email_verified)
-                VALUES ($1, $2, $3, $4, 'admin', 'active', TRUE)
+                INSERT INTO users (id, email, password_hash, user_name, role, status,
+                                   email_verified, signup_consent)
+                VALUES ($1, $2, $3, $4, 'admin', 'active', TRUE, 'none')
                 """,
                 user_id,
                 email,

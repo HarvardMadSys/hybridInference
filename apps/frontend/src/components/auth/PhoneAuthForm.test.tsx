@@ -334,6 +334,7 @@ describe('signup country code selection', () => {
         user_name: 'Phone User',
         use_case: undefined,
         accepted_tos: true,
+        research_consent: false,
       });
     },
   );

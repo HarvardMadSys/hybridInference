@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
     from serving.audit import AuditActor, AuditTarget
 
+    from .base import SignupConsent
+
 
 # ---------------------------------------------------------------------------
 # Cached wrapper
@@ -375,6 +377,16 @@ class CachedOperationalStore(OperationalStore):
         await self._store.update_user_last_login(user_id)
         await self._cache.delete(self._user_key(user_id))
 
+    async def record_research_consent(self, user_id: str) -> datetime | None:
+        """Delegate then invalidate user cache."""
+        consented_at = await self._store.record_research_consent(user_id)
+        await self._cache.delete(self._user_key(user_id))
+        return consented_at
+
+    async def get_research_consent_at(self, user_id: str) -> datetime | None:
+        """Delegate, uncached: it is the read that corrects a cached row."""
+        return await self._store.get_research_consent_at(user_id)
+
     async def delete_user(
         self,
         user_id: str,
@@ -682,6 +694,7 @@ class CachedOperationalStore(OperationalStore):
         signup_reason: str | None = None,
         login_name: str | None = None,
         is_service_account: bool = False,
+        signup_consent: SignupConsent | None = None,
     ) -> None:
         """Delegate to wrapped store."""
         return await self._store.create_user(
@@ -694,6 +707,7 @@ class CachedOperationalStore(OperationalStore):
             signup_reason=signup_reason,
             login_name=login_name,
             is_service_account=is_service_account,
+            signup_consent=signup_consent,
         )
 
     async def create_service_account(

@@ -390,6 +390,8 @@ describe('SignupPage', () => {
         user_name: 'Phone User',
         use_case: undefined,
         accepted_tos: true,
+        // The deployment asks for no research consent, so none was given.
+        research_consent: false,
       });
       expect(signup).not.toHaveBeenCalled();
     });
@@ -580,6 +582,40 @@ describe('SignupPage', () => {
 
       expect(mockedSignup).toHaveBeenCalledWith(
         expect.objectContaining({ email: 'admin@local.dev', accepted_tos: true }),
+      );
+    });
+
+    it('sends no research consent where the deployment does not ask for it', async () => {
+      await submitSignup({
+        message: 'Account created successfully. You can now log in.',
+        email: 'admin@local.dev',
+        user_id: '01LOCALADMIN',
+        requires_approval: false,
+      });
+
+      expect(mockedSignup).toHaveBeenCalledWith(
+        expect.objectContaining({ accepted_tos: true, research_consent: false }),
+      );
+    });
+
+    it('sends research consent once the four research confirmations were given', async () => {
+      // The gateway requires it while the deployment asks, and records it.
+      mockedSignup.mockResolvedValueOnce({
+        message: 'Account created successfully. You can now log in.',
+        email: 'admin@local.dev',
+        user_id: '01LOCALADMIN',
+        requires_approval: false,
+      });
+      renderWithResearch();
+
+      completeConsentStep(RESEARCH_CONSENT_CHECKBOXES);
+      fillAccountForm();
+      fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
+
+      await waitFor(() =>
+        expect(mockedSignup).toHaveBeenCalledWith(
+          expect.objectContaining({ accepted_tos: true, research_consent: true }),
+        ),
       );
     });
 

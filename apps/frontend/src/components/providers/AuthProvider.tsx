@@ -81,6 +81,12 @@ export interface AuthUser {
   organization?: OrganizationRef | null;
   /** The account signs in through single sign-on only, and has no password to set. */
   sso_only?: boolean;
+  /**
+   * The deployment asks for research consent and this account has not given
+   * it: the console shows the research terms before its pages, Admin
+   * excepted, until it agrees or signs out. Absent from an older gateway.
+   */
+  research_consent_required?: boolean;
 }
 
 export interface AuthState {
@@ -231,6 +237,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           sso_reauth_provider: me.sso_reauth_provider ?? null,
           organization: me.organization ?? null,
           sso_only: me.sso_only ?? false,
+          research_consent_required: me.research_consent_required ?? false,
         },
       });
       return true;

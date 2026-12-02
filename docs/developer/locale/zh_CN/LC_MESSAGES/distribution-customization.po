@@ -82,9 +82,10 @@ msgstr "Admin 中的 `SITE_BRANDING`；可选的图片通过 `SITE_ASSETS_DIR` �
 
 #: ../developer/distribution-customization.md
 msgid ""
-"Research consent at sign-up: the research version of the default terms, "
-"with confirmations for research participation and data sharing"
-msgstr "注册时的研究同意：默认条款的研究版本，并附带对参与研究和数据共享的确认"
+"Research consent: the research version of the default terms, with "
+"confirmations for research participation and data sharing, asked at sign-"
+"up and at the next sign-in of an account that has not given it"
+msgstr "研究同意：默认条款的研究版本，并附带对参与研究和数据共享的确认；注册时询问，尚未同意的账号在下次登录时询问"
 
 #: ../developer/distribution-customization.md
 msgid ""
@@ -170,13 +171,30 @@ msgstr "重新构建受影响的镜像；不在 Site UI API v1 的范围内"
 
 #: ../developer/distribution-customization.md:28
 msgid ""
-"Research consent covers only the people who sign up while "
-"`signup_research_consent` is on. Sign-up records one acceptance of the "
-"terms then in force, so turning the setting on does not ask existing "
-"accounts again. Turn it on before opening sign-up, or ask existing users "
-"separately."
+"While `signup_research_consent` is on, the gateway refuses a sign-up "
+"without research consent and records the consent with the account. An "
+"account without it is asked at its next console sign-in, before any page "
+"but Admin, and is signed out if it declines. That covers accounts that "
+"signed up while the setting was off or before the gateway recorded "
+"consent, and accounts that single sign-on or first-run setup created. API"
+" keys keep working either way."
 msgstr ""
-"研究同意只覆盖在 `signup_research_consent` 开启期间注册的人。注册时只记录一次对当时生效条款的接受，因此开启该设置不会再次询问已有账号。请在开放注册之前开启，或另行征求已有用户的同意。"
+"开启 `signup_research_consent` "
+"期间，网关会拒绝没有研究同意的注册，并把同意记录在账号上。没有研究同意的账号在下次登录控制台时会被询问，除 Admin "
+"外的页面都要等它同意后才显示；如果拒绝，账号会被退出登录。这包括在该设置关闭期间或网关开始记录同意之前注册的账号，以及通过单点登录或首次运行设置创建的账号。无论是否同意，API"
+" key 都照常可用。"
+
+#: ../developer/distribution-customization.md:35
+msgid ""
+"For a research dataset, export from Admin → Recent Requests with "
+"**Research consent only** (`research_consent=true` on "
+"`/admin/export/requests`). The export then takes only the requests each "
+"account sent at or after its consent, so an account that never consented,"
+" and whatever it sent before, stays out."
+msgstr ""
+"制作研究数据集时，请在 Admin → Recent Requests 中勾选 **Research consent only** 后导出（即 "
+"`/admin/export/requests` 的 "
+"`research_consent=true`）。导出只包含每个账号在同意之时及之后发送的请求，因此从未同意的账号，以及账号在同意之前发送的请求，都不会被导出。"
 
 #: ../developer/distribution-customization.md:27
 msgid ""
@@ -459,4 +477,3 @@ msgid ""
 "Promote only the tested image and configuration together, and keep the "
 "previous pair for rollback."
 msgstr "只把一起测试过的镜像和配置一同推广上线，并保留之前的组合以便回滚。"
-

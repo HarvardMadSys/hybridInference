@@ -72,6 +72,9 @@ async def test_the_account_its_role_project_and_key_are_written_together(store):
     assert user["role"] == "pro"
     assert user["status"] == "active"
     assert user["is_service_account"] is True
+    # Never shown terms, and never able to sign in to give research consent.
+    assert user["signup_consent"] == "none"
+    assert user["research_consent_at"] is None
 
     project = await store.get_default_project(f"{PREFIX}one")
     assert project is not None
