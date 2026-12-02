@@ -119,8 +119,9 @@ What each source needs:
   reporter reads the sibling `/metrics` beside it as well. An engine started
   with `--api-key` refuses `/v1/loads` without the key, while `/metrics` stays
   open, so name the variable holding the key in `api_key_env`. Without a key,
-  or with a wrong one, the reporter logs the refusal once and reads `/metrics`
-  alone, and those three figures stay empty on the page.
+  or with a wrong one, the reporter logs the refusal, reads `/metrics` alone and
+  asks `/v1/loads` again every five minutes; those three figures stay empty on
+  the page until it answers.
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
   `"engine": "vllm"`. An engine started with KV offloading to host memory
   (`--kv-offloading-size`) fills the HiCache card and charts as SGLang's
