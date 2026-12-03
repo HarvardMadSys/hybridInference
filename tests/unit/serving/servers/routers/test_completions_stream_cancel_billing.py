@@ -34,11 +34,11 @@ from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_texts_tokens_bounded,
 )
+from tests.fixtures.completions import DEEPSEEK_PRICING
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-PRICING = {"prompt": "2", "completion": "8"}
 MESSAGES = [
     {"role": "system", "content": "You are terse."},
     {"role": "user", "content": "Explain the halting problem in one paragraph."},
@@ -51,7 +51,7 @@ def _routing_chunk() -> str:
         "provider": "openai",
         "base_url": "https://api.openai.example/v1",
         "endpoint_id": "m:openai-api",
-        "pricing": PRICING,
+        "pricing": DEEPSEEK_PRICING,
     }
     return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
 
@@ -176,7 +176,7 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
         ]
     )
 
-    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": 30}, PRICING)
+    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": 30}, DEEPSEEK_PRICING)
     charged = await harness.charged()
     assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
     assert charged[0][2]["api_key_id"] == 41
@@ -186,7 +186,7 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
     assert row["usage"]["prompt_tokens"] == 1200
     assert row["usage"]["completion_tokens"] == 30
     # The row's own cost is computed from the same usage and price: it is the charge.
-    assert row["pricing"] == PRICING
+    assert row["pricing"] == DEEPSEEK_PRICING
     assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
     assert row["upstream_cost_usd"] == pytest.approx(expected)
 
@@ -215,7 +215,9 @@ async def test_disconnect_without_usage_bills_the_bounded_estimate():
         max_chars=INLINE_ESTIMATE_MAX_CHARS,
     )
     assert prompt > 0 and output > 0
-    expected = calculate_cost({"prompt_tokens": prompt, "completion_tokens": output}, PRICING)
+    expected = calculate_cost(
+        {"prompt_tokens": prompt, "completion_tokens": output}, DEEPSEEK_PRICING
+    )
     charged = await harness.charged()
     assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
 
@@ -254,7 +256,7 @@ async def test_gateway_timeout_is_billed_like_a_disconnect():
     assert row["status_code"] == 504
     assert row["metadata"]["terminal_state"] == "request_timeout"
     assert row["metadata"]["usage_estimated"] is True
-    assert row["pricing"] == PRICING
+    assert row["pricing"] == DEEPSEEK_PRICING
 
 
 @pytest.mark.asyncio
@@ -393,6 +395,6 @@ async def test_a_client_that_leaves_after_the_request_was_sent_is_billed(one_slo
     charged = await harness.charged()
     assert len(charged) == 1
     assert charged[0][1] == pytest.approx(
-        calculate_cost({"prompt_tokens": prompt, "completion_tokens": 0}, PRICING)
+        calculate_cost({"prompt_tokens": prompt, "completion_tokens": 0}, DEEPSEEK_PRICING)
     )
     assert harness.row()["metadata"]["usage_estimated"] is True
