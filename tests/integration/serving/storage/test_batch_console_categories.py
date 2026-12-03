@@ -138,6 +138,15 @@ CASES: list[tuple[str, dict[str, Any], str, str]] = [
         "in_progress",
         "processing",
     ),
+    # So is an inline batch whose window closed while a request ran.
+    ("draining-inline", {**INLINE, "status": "expired"}, "in_progress", "processing"),
+    # One stored before phases existed is final as it is: it is never sealed.
+    (
+        "expired-before-phases",
+        {**INLINE, "schema_version": 1, "status": "expired"},
+        "expired",
+        "issues",
+    ),
     # Completed: all successful, or not.
     ("all-ok-inline", {**INLINE, "status": "completed", **COUNTS_OK}, "completed", "completed"),
     ("all-ok-file", {**SEALED, "status": "completed", **COUNTS_OK}, "completed", "completed"),
@@ -178,6 +187,7 @@ CASES: list[tuple[str, dict[str, Any], str, str]] = [
         "expired-inline",
         {
             **INLINE,
+            "phase": "sealed",
             "status": "expired",
             "request_count": 10,
             "completed_count": 4,

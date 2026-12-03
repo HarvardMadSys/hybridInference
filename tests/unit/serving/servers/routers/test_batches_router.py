@@ -2191,13 +2191,18 @@ def _fail(item: dict[str, Any], code: str = "timeout", status: int = 504) -> Non
     )
 
 
+def _finish(store: FakeBatchStore, batch: dict[str, Any], status: str = "completed") -> None:
+    """Leave *batch* as its last request's end does: its status final, its results sealed."""
+    store.batches[batch["id"]].update(status=status, phase="sealed")
+
+
 async def test_retry_creates_a_batch_of_only_the_retryable_failures(client, store, scheduler):
     batch = await _create(client, body=_body(3))
     completed, timed_out, invalid = store.items[batch["id"]]
     completed.update(status="completed", status_code=200, response={"id": "c"})
     _fail(timed_out, "timeout", 504)
     _fail(invalid, "invalid_request", 400)
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
     notified = scheduler.notified
 
     response = await client.post(
@@ -2223,16 +2228,19 @@ async def test_retry_creates_a_batch_of_only_the_retryable_failures(client, stor
     assert store.batches[batch["id"]]["status"] == "completed"
 
 
-async def test_retry_keeps_source_metadata_and_target(client, store):
+async def test_retry_keeps_source_metadata_and_target(client, store, services):
+    services.embedding_adapters = {MODEL: _adapter(MODEL)}
     batch = await _create(client, body=_body(1, metadata={"run": "eval-1"}))
     source = store.batches[batch["id"]]
     source.update(
         status="failed",
+        phase="sealed",
         target="embeddings",
         endpoint="/v1/embeddings",
         api_surface="openai_file",
         protocol_profile=None,
     )
+    store.items[batch["id"]][0]["request"] = {"model": MODEL, "input": "hello"}
     _fail(store.items[batch["id"]][0], "upstream_error", 502)
 
     response = await client.post(
@@ -2258,7 +2266,7 @@ async def test_retry_keeps_source_metadata_and_target(client, store):
 async def test_every_transient_failure_is_retryable(client, store, code, status):
     batch = await _create(client)
     _fail(store.items[batch["id"]][0], code, status)
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
 
     response = await client.post(
         f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
@@ -2272,7 +2280,7 @@ async def test_every_transient_failure_is_retryable(client, store, code, status)
 async def test_a_permanent_failure_is_not_retried(client, store, code, status):
     batch = await _create(client)
     _fail(store.items[batch["id"]][0], code, status)
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
 
     response = await client.post(
         f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
@@ -2287,7 +2295,7 @@ async def test_a_permanent_failure_is_not_retried(client, store, code, status):
 async def test_any_finished_batch_can_be_retried(client, store, status):
     batch = await _create(client)
     _fail(store.items[batch["id"]][0])
-    store.batches[batch["id"]]["status"] = status
+    _finish(store, batch, status)
 
     response = await client.post(
         f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
@@ -2310,7 +2318,7 @@ async def test_an_unfinished_batch_is_409(client, store):
 
 async def test_a_batch_with_no_failed_request_is_409(client, store):
     batch = await _create(client)
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
 
     response = await client.post(
         f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
@@ -2329,7 +2337,7 @@ async def test_retrying_an_unknown_batch_is_404(client):
 async def test_another_users_batch_cannot_be_retried(client, store):
     batch = await _create(client, key="key-alice")
     _fail(store.items[batch["id"]][0])
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
 
     for key in ("key-bob", "key-root"):
         response = await client.post(f"/v1/batches/{batch['id']}/retry-failed", headers=_auth(key))
@@ -2341,7 +2349,7 @@ async def test_another_users_batch_cannot_be_retried(client, store):
 async def test_retrying_needs_the_create_role(client, store):
     batch = await _create(client, key="key-alice")
     _fail(store.items[batch["id"]][0])
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
     store.batches[batch["id"]]["user_id"] = "carol"
 
     response = await client.post(
@@ -2355,7 +2363,7 @@ async def test_retrying_needs_the_create_role(client, store):
 async def test_retrying_on_behalf_of_another_is_400(client, store):
     batch = await _create(client)
     _fail(store.items[batch["id"]][0])
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
 
     response = await client.post(
         f"/v1/batches/{batch['id']}/retry-failed",
@@ -2369,7 +2377,7 @@ async def test_retrying_on_behalf_of_another_is_400(client, store):
 async def test_retry_is_repeatable_while_the_source_exists(client, store):
     batch = await _create(client)
     _fail(store.items[batch["id"]][0])
-    store.batches[batch["id"]]["status"] = "completed"
+    _finish(store, batch)
     path = f"/v1/batches/{batch['id']}/retry-failed"
 
     first = await client.post(path, headers=_auth("key-alice"))
@@ -2378,3 +2386,71 @@ async def test_retry_is_repeatable_while_the_source_exists(client, store):
     assert first.status_code == second.status_code == 200
     assert first.json()["id"] != second.json()["id"]
     assert store.batches[batch["id"]]["status"] == "completed"
+
+
+async def test_a_batch_still_finishing_a_request_after_it_expired_is_not_retried_yet(client, store):
+    # Its window closed while a request ran: the batch is not finished until
+    # that one is, and a retry now would leave out whatever it ends with.
+    batch = await _create(client, body=_body(2))
+    _fail(store.items[batch["id"]][0])
+    store.items[batch["id"]][1]["status"] = "running"
+    store.batches[batch["id"]]["status"] = "expired"
+
+    response = await client.post(
+        f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
+    )
+
+    assert response.status_code == 409, response.text
+    assert "is in_progress" in _message(response)
+    assert len(store.batches) == 1
+
+
+async def test_a_retry_checks_each_request_as_a_create_does(client, store, users):
+    # Retried, the request fails like a create with it: here the caller lost the
+    # role the model needs, so it would only fail when it ran.
+    batch = await _create(
+        client, key="key-root", body={"requests": [_request("only", _chat(ADMIN_MODEL))]}
+    )
+    _fail(store.items[batch["id"]][0])
+    _finish(store, batch)
+    users["key-root"]["role"] = "internal"
+
+    response = await client.post(
+        f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-root")
+    )
+
+    assert response.status_code in (400, 404), response.text
+    assert "custom_id 'only'" in _message(response)
+    assert len(store.batches) == 1
+
+
+async def test_a_retry_holds_no_more_requests_than_a_create_may(client, store, settings):
+    batch = await _create(client, body=_body(3))
+    for item in store.items[batch["id"]]:
+        _fail(item)
+    _finish(store, batch)
+    settings["BATCH_MAX_REQUESTS"] = "2"
+
+    response = await client.post(
+        f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
+    )
+
+    assert response.status_code == 400, response.text
+    assert "at most 2 requests" in _message(response)
+    assert len(store.batches) == 1
+
+
+async def test_an_inline_batch_is_in_progress_until_its_running_requests_finish(client, store):
+    # Expired with a request running: that request still finishes and counts,
+    # so the batch shows in_progress until it has, as a file batch does.
+    batch = await _create(client, body=_body(2))
+    store.items[batch["id"]][1]["status"] = "running"
+    store.batches[batch["id"]].update(status="expired", expired_at=datetime.now(UTC))
+
+    shown = (await client.get(f"/v1/batches/{batch['id']}", headers=_auth())).json()
+    assert (shown["status"], shown["expired_at"]) == ("in_progress", None)
+
+    _finish(store, batch, "expired")
+    shown = (await client.get(f"/v1/batches/{batch['id']}", headers=_auth())).json()
+    assert shown["status"] == "expired"
+    assert shown["expired_at"] is not None

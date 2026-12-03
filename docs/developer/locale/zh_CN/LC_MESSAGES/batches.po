@@ -468,8 +468,13 @@ msgid "`in_progress`"
 msgstr ""
 
 #: ../developer/batches.md:23
-msgid "Requests are running"
-msgstr "请求正在运行"
+msgid ""
+"Requests are running. A batch that expired or failed while requests were "
+"running stays `in_progress` until they finish, so their results are in it "
+"when it shows `expired` or `failed`"
+msgstr ""
+"请求正在运行。在请求运行期间过期或失败的批次会保持 `in_progress`，直到这些请求结束，"
+"因此当它显示 `expired` 或 `failed` 时，这些请求的结果已在其中"
 
 #: ../developer/batches.md:23
 msgid "`finalizing`"

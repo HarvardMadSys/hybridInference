@@ -377,10 +377,14 @@ def display_status_sql(alias: str) -> str:
     status matches exactly the batches listed with it: a file batch is
     ``validating`` until its input is checked, ``finalizing`` (or
     ``cancelling``) while its result files are sealed, and shows its final
-    status only once they are published; any other batch shows its status.
+    status only once they are published; any other batch shows its status,
+    except ``in_progress`` while requests run after it expired or failed.
     """
     return f"""(CASE
-        WHEN {alias}.api_surface <> '{SURFACE_OPENAI_FILE}' THEN {alias}.status
+        WHEN {alias}.api_surface <> '{SURFACE_OPENAI_FILE}' THEN
+            CASE WHEN {alias}.phase = '{PHASE_RUNNABLE}' AND {alias}.schema_version >= 2
+                      AND {alias}.status IN ('expired', 'failed')
+                 THEN 'in_progress' ELSE {alias}.status END
         WHEN {alias}.phase = '{PHASE_VALIDATING}' THEN
             CASE WHEN {alias}.status = 'cancelling' THEN 'cancelling' ELSE 'validating' END
         WHEN {alias}.phase = '{PHASE_SEALING}' THEN

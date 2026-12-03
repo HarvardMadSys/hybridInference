@@ -785,12 +785,16 @@ async def retry_failed_batch(
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
     services=Depends(get_services),
+    router_exec=Depends(get_router),
+    visibility_resolver=Depends(get_model_visibility_resolver),
 ) -> BatchRetryFailed:
     """Retry a finished batch's requests that failed for a transient reason.
 
     A new batch holds only those requests, with their original ``custom_id`` and
     body; its metadata names the source in ``retried_from``. Completed requests
-    are neither rerun nor billed again, and the source batch is unchanged.
+    are neither rerun nor billed again, and the source batch is unchanged. The
+    requests are checked as a create checks them, so one the caller may no
+    longer send is refused now rather than failed when it runs.
     """
     store, config = _surface(store)
     _may_create(request, user_ctx, config)
@@ -798,10 +802,13 @@ async def retry_failed_batch(
     source = await store.get_batch(batch_id, user_id=owner)
     if source is None:
         raise _not_found(batch_id)
-    if source["status"] not in TERMINAL_BATCH_STATUSES:
+    if not results_final(source):
+        # Not before its results are: a batch that expired or failed while
+        # requests ran is not finished until they are, and a copy taken now
+        # would leave out whatever they fail with.
         raise HTTPException(
             409,
-            f"Batch '{batch_id}' is {source['status']}; only a finished batch can be retried",
+            f"Batch '{batch_id}' is {display_status(source)}; only a finished batch can be retried",
         )
     items, skipped = await store.retryable_failed_items(batch_id, RETRYABLE_ITEM_ERROR_CODES)
     if not items:
@@ -809,6 +816,9 @@ async def retry_failed_batch(
             409,
             f"Batch '{batch_id}' has no failed requests that may pass on a new attempt",
         )
+    await _check_retried(
+        items, source, user_ctx, config, services, router_exec, visibility_resolver
+    )
     metadata = dict(source.get("metadata") or {})
     metadata["retried_from"] = batch_id
     row = await admission.create(
@@ -844,6 +854,48 @@ async def retry_failed_batch(
         retried=len(items),
         skipped=skipped,
     )
+
+
+async def _check_retried(
+    items: list[dict[str, Any]],
+    source: dict[str, Any],
+    user_ctx: dict[str, Any],
+    config: BatchConfig,
+    services: Any,
+    router_exec: Any,
+    visibility_resolver: Any,
+) -> None:
+    """Check the requests a retry copies as a create would; pin each one's model.
+
+    The first problem answers 400 and names the request by its ``custom_id``:
+    the caller never sent this body, so its position in it means nothing to
+    them.
+    """
+    if len(items) > config.max_requests:
+        raise HTTPException(
+            400,
+            f"A batch may hold at most {config.max_requests} requests; this retry has {len(items)}",
+        )
+    version = source.get("protocol_profile") if source.get("target") == TARGET_MESSAGES else None
+    if version is not None and version not in config.anthropic_versions:
+        raise _unsupported_version(version)
+    ctx = _admission_context(
+        user_ctx,
+        services=services,
+        router_exec=router_exec,
+        visibility_resolver=visibility_resolver,
+        anthropic_version=version,
+    )
+    for index, item in enumerate(items):
+        if index and index % _YIELD_EVERY == 0:
+            await asyncio.sleep(0)
+        canonical, problem = await check_item(source["target"], item["request"], ctx)
+        if problem is not None or canonical is None:
+            raise HTTPException(
+                400,
+                f"custom_id {item['custom_id']!r}: {problem.message if problem else 'refused'}",
+            )
+        item["model_id"] = canonical
 
 
 @router.delete("/v1/batches/{batch_id}", response_model=BatchDeleted)

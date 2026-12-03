@@ -143,7 +143,7 @@ Poll `GET /v1/batches/{id}` until `status` is `completed`, `failed`, `expired` o
 | Status | Meaning |
 |---|---|
 | `validating` | Stored; no request has started yet |
-| `in_progress` | Requests are running |
+| `in_progress` | Requests are running. A batch that expired or failed while requests were running stays `in_progress` until they finish, so their results are in it when it shows `expired` or `failed` |
 | `finalizing` | A file batch: every request has finished and its output files are being written |
 | `completed` | Every request has finished, successfully or not. Read each one's outcome in the results |
 | `failed` | The creating key or account is no longer valid (`error` is `owner_unauthorized`), and unstarted requests fail with `batch_failed`. A file batch also fails when its input is invalid; nothing runs and `errors` lists the problems |
