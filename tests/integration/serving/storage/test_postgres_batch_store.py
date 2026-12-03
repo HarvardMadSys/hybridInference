@@ -606,6 +606,29 @@ async def test_nul_characters_round_trip_through_every_payload_column(pool, stor
     }
 
 
+async def test_a_late_completion_does_not_write_into_a_batch_being_deleted(pool, store):
+    # The lease ran out while the worker still waited on the upstream, so the
+    # delete went ahead; its rows are removed in slices, or once a download
+    # lets go. The worker's late answer must not seal the batch -- and queue a
+    # webhook for a batch that answers 404 -- as a deleted batch's would not.
+    model = _model()
+    created = await _create(store, _items(model, 1))
+    (item,) = await _claim(store, model)
+    await _expire_lease(pool, item["id"])
+    await _execute(
+        pool, "UPDATE batch_jobs SET delete_requested_at = now() WHERE id = $1", created["id"]
+    )
+
+    assert await _complete(store, item) is False
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT phase, completed_count FROM batch_jobs WHERE id = $1", created["id"]
+        )
+    assert (row["phase"], row["completed_count"]) == ("runnable", 0)
+    assert await _statuses(pool, created["id"]) == ["running"]
+
+
 async def test_an_error_message_cut_inside_a_surrogate_pair_is_stored(store):
     # A provider's error message, truncated in UTF-16 units (an echoed emoji
     # cut in half), decodes to a lone surrogate. PostgreSQL refuses one in a

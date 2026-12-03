@@ -711,11 +711,14 @@ _CLAIM_TOUCH_USERS_SQL = """
 
 _NEXT_SEQ_SQL = "SELECT nextval('batch_claim_seq') AS seq FROM generate_series(1, $1)"
 
-# The batch of an item, locked before the item itself (see the lock order).
+# The batch of an item, locked before the item itself (see the lock order). A
+# batch being deleted is not found: a worker's late write to it is a no-op, as
+# it is once the rows are gone, and never seals it or queues its webhook.
 _LOCK_ITEM_BATCH_SQL = """
     SELECT id, status, user_id
     FROM batch_jobs
     WHERE id = (SELECT batch_id FROM batch_items WHERE id = $1)
+      AND delete_requested_at IS NULL
     FOR NO KEY UPDATE
 """
 
