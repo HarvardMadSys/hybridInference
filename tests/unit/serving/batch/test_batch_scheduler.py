@@ -2056,6 +2056,38 @@ async def test_after_a_spend_hold_one_item_tries_the_limit_before_the_rest(worke
     assert scheduler._owner_rooms(cfg) == {}
 
 
+async def test_a_project_cap_below_the_batch_quota_does_not_churn_the_owners_items(
+    worker, dispatch, auth
+):
+    # The owner's project runs one request at a time; their role's batch quota
+    # allows many. Once one of their items runs, the rest wait for the project's
+    # slot. They were claimed, looked up and handed back round after round
+    # instead: some thirty a second, each a released batch_attempts row.
+    auth.outcome = _owner_ctx(project_id="proj_1", project_max_concurrent_requests=1)
+    store = FakeStore()
+    store.add(40)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, caps={"m1": 64}, timings=BUSY)
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    await asyncio.sleep(0.05)
+    # The first round could not know the project's cap before looking the
+    # owner up; it hands back what it claimed past the cap, without looking
+    # the owner up again for each.
+    assert len(auth.calls) <= 2
+    released, looked_up = store.calls["release_item"], len(auth.calls)
+    await asyncio.sleep(0.3)  # some sixty rounds at BUSY's poll
+
+    assert dispatch.running["m1"] == 1
+    assert store.calls["release_item"] - released <= 1
+    assert len(auth.calls) - looked_up <= 1
+    assert all(claim["user_rooms"].get(OWNER) == 0 for claim in store.claims[-3:])
+    gate.set()
+    await until(lambda: store.count("completed") == 40, timeout=10)
+    assert dispatch.peak["m1"] == 1
+
+
 @pytest.mark.asyncio
 async def test_project_cap_is_shared_by_batch_and_interactive_work():
     limiter = UserConcurrencyLimiter(static_limits_provider({"free": 10}))

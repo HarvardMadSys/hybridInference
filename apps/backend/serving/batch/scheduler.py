@@ -321,6 +321,13 @@ class BatchScheduler:
         # and those whose hold ended: one item of theirs is tried before more.
         self._owner_held: dict[str, float] = {}
         self._owner_probing: set[str] = set()
+        # Each owner's project concurrency cap as last looked up (shared with
+        # their interactive requests), and the owners whose quota or project
+        # had no slot free here a moment ago, until when: their items are not
+        # claimed or looked up meanwhile, rather than claimed and handed back
+        # round after round.
+        self._owner_scope_caps: dict[str, int] = {}
+        self._owner_slot_held: dict[str, float] = {}
         self._failure_streak: Counter[str] = Counter()
         self._cooldown_until: dict[str, float] = {}
         # Why each model in _cooldown_until is held: "failures" (failed
@@ -967,12 +974,27 @@ class BatchScheduler:
             cap = self._owner_cap(owner, cfg)
             if cap is not None:
                 rooms[owner] = max(0, cap - self._owner_running[owner])
+        for owner, scope_cap in self._owner_scope_caps.items():
+            # The project's slots are shared deployment-wide and with the
+            # owner's interactive requests, so this is only an upper bound; a
+            # slot refused after all holds the owner for a moment (_attempt).
+            room = max(0, scope_cap - self._owner_running[owner])
+            rooms[owner] = min(rooms.get(owner, room), room)
         held = self._held_owners()
         for owner in self._owner_probing:
             rooms[owner] = 0 if self._owner_running[owner] else 1
         for owner in held:
             rooms[owner] = 0
+        for owner in self._slot_held_owners():
+            rooms[owner] = 0
         return rooms
+
+    def _slot_held_owners(self) -> list[str]:
+        """The owners with no slot of their quota or project free here a moment ago."""
+        now = self._clock()
+        for owner in [o for o, until in self._owner_slot_held.items() if until <= now]:
+            del self._owner_slot_held[owner]
+        return list(self._owner_slot_held)
 
     def _held_owners(self) -> list[str]:
         """The owners held back here for a moment, moving those whose hold ended to probing."""
@@ -989,12 +1011,18 @@ class BatchScheduler:
         role = user_ctx.get("role", "free") or "free"
         self._owner_roles.pop(owner, None)
         self._owner_roles[owner] = (role, bool(user_ctx.get("is_admin", False)))
+        scope_caps = [capacity for _scope, _slot, capacity in scope_concurrency_limits(user_ctx)]
+        if scope_caps:
+            self._owner_scope_caps[owner] = min(scope_caps)
+        else:
+            self._owner_scope_caps.pop(owner, None)
         if len(self._owner_roles) > _MAX_REMEMBERED_OWNERS:
             # Forget the owner seen longest ago with nothing running here; it
             # is looked up again on its next item.
             for stale in self._owner_roles:
                 if not self._owner_running[stale]:
                     del self._owner_roles[stale]
+                    self._owner_scope_caps.pop(stale, None)
                     break
 
     def _results_full(self, batch_id: str, cfg: BatchConfig) -> bool:
@@ -1004,9 +1032,12 @@ class BatchScheduler:
         return bool(budget) and spent is not None and spent(batch_id, budget)
 
     def _owner_at_cap(self, owner: str, cfg: BatchConfig) -> bool:
-        """Whether every slot of the owner's batch quota is taken here, as last known."""
+        """Whether every slot of the owner's batch quota, or project, is taken here, as last known."""
         cap = self._owner_cap(owner, cfg)
-        return cap is not None and self._owner_slots[owner] >= cap
+        if cap is not None and self._owner_slots[owner] >= cap:
+            return True
+        scope_cap = self._owner_scope_caps.get(owner)
+        return scope_cap is not None and self._owner_slots[owner] >= scope_cap
 
     def _model_failed(self, model_id: str) -> None:
         streak = self._failure_streak[model_id] + 1
@@ -1170,9 +1201,9 @@ class BatchScheduler:
                 cost_status="not_billed",
             )
             return
-        if self._owner_at_cap(entry.user_id, cfg):
-            # Every slot of the owner's quota is taken here: no use looking the
-            # owner up only to find that out.
+        if self._owner_at_cap(entry.user_id, cfg) or entry.user_id in self._slot_held_owners():
+            # Every slot of the owner's quota or project is taken here, or was
+            # a moment ago: no use looking the owner up only to find that out.
             await self._defer_for_slot(entry)
             return
         if entry.user_id in self._held_owners():
@@ -1247,6 +1278,10 @@ class BatchScheduler:
         dispatch_body = self._dispatch_body(item, entry, target)
         give_back = await self._take_user_slot(user_ctx, entry.model_id, owner=entry.user_id)
         if give_back is None:
+            # No slot of the owner's quota, or of their project's cap (which
+            # their interactive requests share), is free: their other items
+            # wait, unclaimed and not looked up, until one may have ended.
+            self._owner_slot_held[entry.user_id] = self._clock() + self._timings.slot_retry_seconds
             await self._defer_for_slot(entry)
             return
         reservation = None
