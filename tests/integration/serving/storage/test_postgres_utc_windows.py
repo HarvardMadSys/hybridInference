@@ -15,6 +15,7 @@ window the session's zone moves shows up as a different sum.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -46,6 +47,24 @@ def _month_start() -> datetime:
     return _midnight().replace(day=1)
 
 
+#: Far more than a test here takes from seeding its rows to its last read.
+DAY_MARGIN = timedelta(minutes=2)
+
+
+async def _clear_of_midnight() -> None:
+    """Wait out UTC midnight when it is less than ``DAY_MARGIN`` away.
+
+    The rows sit around the UTC midnight of when they are seeded, and the
+    stores take "today" from the database's ``NOW()`` at each read. A test
+    that crossed midnight between the two would see a different "today" in
+    the zones read after it (as a run at 23:59 UTC did), so it starts after
+    midnight instead.
+    """
+    left = _midnight() + timedelta(days=1) - _now()
+    if left < DAY_MARGIN:
+        await asyncio.sleep(left.total_seconds() + 1)
+
+
 #: (request id suffix, timestamp, cost): either side of each UTC boundary.
 def _rows() -> list[tuple[str, datetime, Decimal]]:
     return [
@@ -61,6 +80,7 @@ def _expected(since: datetime) -> float:
 
 @pytest_asyncio.fixture
 async def seeded():
+    await _clear_of_midnight()
     pool = await postgres.create_pool(min_size=1, max_size=3)
     log_store = PostgresLogStore(pool, fence_secret=postgres.FENCE_SECRET)
     await log_store.initialize()
