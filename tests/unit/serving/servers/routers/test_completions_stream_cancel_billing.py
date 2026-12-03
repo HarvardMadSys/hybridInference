@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,12 +30,13 @@ from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import StreamSession
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.storage.utils import calculate_cost
+from serving.utils import context as req_ctx
 from serving.utils.tokens import (
     INLINE_ESTIMATE_MAX_CHARS,
     estimate_prompt_tokens_bounded,
     estimate_texts_tokens_bounded,
 )
-from tests.fixtures.completions import DEEPSEEK_PRICING
+from tests.fixtures.completions import DEEPSEEK_PRICING, deepseek_pricing_lookup
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -85,19 +87,41 @@ async def _sent_after_routing(chunks: list[str]) -> AsyncIterator[str]:
             report_sent()
 
 
+async def _sent_before_first_chunk(chunks: list[str]) -> AsyncIterator[str]:
+    """Yield *chunks*, reporting the request sent before the first one.
+
+    Without a routing chunk there is no frame to hang the report on; the
+    adapter still reports the request when it sends it.
+    """
+    for index, chunk in enumerate(chunks):
+        if index == 0:
+            report_sent()
+        yield chunk
+
+
 class _Harness:
     """A session over a real CostTracker, whose store records every increment."""
 
-    def __init__(self, *, timed_out: bool = False, probe: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        timed_out: bool = False,
+        probe: bool = False,
+        provider: str | None = None,
+        pricing_lookup: PricingLookup | None = None,
+        model: str = "m",
+    ) -> None:
         self.op_store = MagicMock()
         self.op_store.increment_user_cost = AsyncMock()
+        self.provider = provider
         self.tracker = CostTracker(
-            op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes={}))
+            op_store=self.op_store,
+            pricing=pricing_lookup or PricingLookup(router=MagicMock(routes={})),
         )
         self.logger = MagicMock(spec=CompletionsLogger)
         self.session = StreamSession(
-            routing=RoutingInfo(request_id="rid", model="m"),
-            model="m",
+            routing=RoutingInfo(request_id="rid", model=model),
+            model=model,
             messages=MESSAGES,
             params={"stream": True, "tools": TOOLS},
             request_id="rid",
@@ -116,19 +140,27 @@ class _Harness:
             timeout_fired_probe=lambda: timed_out,
         )
 
-    async def run_then_cancel(self, chunks: list[str]) -> None:
+    def _context(self):
+        """The request context the routing layer publishes the provider into."""
+        return req_ctx.push(provider=self.provider) if self.provider else nullcontext()
+
+    async def run_then_cancel(self, chunks: list[str], *, sent_before_first: bool = False) -> None:
         """Feed *chunks*, then cancel the response task while the stream waits for more."""
         arrived = asyncio.Event()
+        reported = (
+            _sent_before_first_chunk(chunks) if sent_before_first else _sent_after_routing(chunks)
+        )
 
         async def _upstream() -> AsyncIterator[str]:
-            async for chunk in _sent_after_routing(chunks):
+            async for chunk in reported:
                 yield chunk
             arrived.set()
             await asyncio.sleep(30)
 
         async def _respond() -> None:
-            async for _frame in self.session.stream(_upstream()):
-                pass
+            with self._context():
+                async for _frame in self.session.stream(_upstream()):
+                    pass
 
         response_task = asyncio.ensure_future(_respond())
         await arrived.wait()
@@ -147,10 +179,11 @@ class _Harness:
                 yield chunk
             await asyncio.sleep(30)
 
-        gen = self.session.stream(_upstream())
-        while last_text not in await gen.__anext__():
-            pass
-        await gen.aclose()
+        with self._context():
+            gen = self.session.stream(_upstream())
+            while last_text not in await gen.__anext__():
+                pass
+            await gen.aclose()
 
     async def charged(self) -> list[tuple[str, float, dict[str, Any]]]:
         for task in list(self.tracker._background_tasks):
@@ -398,3 +431,55 @@ async def test_a_client_that_leaves_after_the_request_was_sent_is_billed(one_slo
         calculate_cost({"prompt_tokens": prompt, "completion_tokens": 0}, DEEPSEEK_PRICING)
     )
     assert harness.row()["metadata"]["usage_estimated"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_without_a_routing_block_bills_the_context_provider():
+    """Only the request context names the provider; the disconnect still bills it."""
+    harness = _Harness(
+        provider="deepseek",
+        pricing_lookup=deepseek_pricing_lookup(),
+        model="deepseek-chat",
+    )
+    await harness.run_then_cancel(
+        [
+            _delta_chunk({"content": "The halting problem"}),
+            _usage_chunk({"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230}),
+        ],
+        sent_before_first=True,
+    )
+
+    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": 30}, DEEPSEEK_PRICING)
+    charged = await harness.charged()
+    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
+    row = harness.row()
+    assert row["status_code"] == 499
+    assert row["provider"] == "deepseek"
+    assert row["pricing"] == DEEPSEEK_PRICING
+    assert row["upstream_cost_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_names_the_provider_that_priced_it():
+    """An adapter routing block wins over the context: the row names what charged.
+
+    The success path has always named the adapter's provider. A cancelled row
+    named the context provider instead, so a request whose adapter block and
+    request context disagreed could show one provider while charging another.
+    """
+    harness = _Harness(provider="deepseek")
+    await harness.run_then_cancel(
+        [
+            _routing_chunk(),
+            _delta_chunk({"content": "The halting problem"}),
+            _usage_chunk({"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230}),
+        ]
+    )
+
+    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": 30}, DEEPSEEK_PRICING)
+    charged = await harness.charged()
+    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
+    row = harness.row()
+    assert row["provider"] == "openai"
+    assert row["pricing"] == DEEPSEEK_PRICING
+    assert row["upstream_cost_usd"] == pytest.approx(expected)
