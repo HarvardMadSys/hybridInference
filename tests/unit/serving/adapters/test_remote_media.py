@@ -21,12 +21,14 @@ import copy
 import errno
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 import pytest
 from aiohttp import web
 
 from serving.adapters import remote_media
+from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.remote_media import (
@@ -392,6 +394,44 @@ async def test_a_slow_fetch_is_refused_in_time(media, monkeypatch):
         )
 
 
+@pytest.fixture(autouse=True)
+def _fresh_route_hosts():
+    """Each test judges route hosts anew."""
+    remote_media._ROUTE_HOSTS.clear()
+    yield
+    remote_media._ROUTE_HOSTS.clear()
+
+
+class _Names(dict):
+    """Host name -> addresses, and the names looked up."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookups: list[str] = []
+
+
+@pytest.fixture
+def dns(monkeypatch):
+    """Route host names resolve to what the test puts here; any other name fails.
+
+    The documentation range 203.0.113.0/24 stands for a public address.
+    """
+    names = _Names()
+    real = remote_media.is_public_address
+
+    async def resolve(host, port=0, family=0):
+        names.lookups.append(host)
+        if host not in names:
+            raise OSError(errno.ENOENT, f"{host} does not resolve")
+        return [{"hostname": host, "host": address, "port": port} for address in names[host]]
+
+    monkeypatch.setattr(remote_media._RESOLVER, "resolve", resolve)
+    monkeypatch.setattr(
+        remote_media, "is_public_address", lambda a: a.startswith("203.0.113.") or real(a)
+    )
+    return names
+
+
 # ---------------------------------------------------------------------------
 # The adapter: self-hosted routes inline, cloud routes forward
 # ---------------------------------------------------------------------------
@@ -426,13 +466,13 @@ json_mod = json
 
 
 def _adapter(
-    base_url: str, deployment_type: str = "auto"
+    base_url: str, deployment_type: str = "auto", provider: str = "vllm"
 ) -> tuple[OpenAICompatAdapter, _RecordingHTTP]:
     adapter = OpenAICompatAdapter(
         ModelConfig(
             id="vision",
             name="Vision",
-            provider="vllm",
+            provider=provider,
             base_url=base_url,
             deployment_type=deployment_type,
             provider_model_id="vision",
@@ -461,12 +501,14 @@ async def _send(adapter: OpenAICompatAdapter, messages, stream: bool) -> None:
         ("http://localhost:8000/v1", "auto"),
         ("http://host.docker.internal:8200/v1", "auto"),
         ("http://10.0.0.5:8000/v1", "self_hosted"),
+        ("http://10.0.0.5:8000/v1", "auto"),
+        ("http://[fd00::5]:8000/v1", "auto"),
     ],
-    ids=["localhost", "docker-host", "declared"],
+    ids=["localhost", "docker-host", "declared", "lan", "lan-v6"],
 )
 async def test_a_self_hosted_route_sends_the_image_inline(media, base_url, deployment_type, stream):
     media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
-    adapter, http = _adapter(base_url, deployment_type)
+    adapter, http = _adapter(base_url, deployment_type, provider="gpu-box")
     messages = _user(_image(f"{media.base}/cat.png"))
 
     await _send(adapter, messages, stream)
@@ -488,13 +530,14 @@ async def test_a_self_hosted_route_sends_the_image_inline(media, base_url, deplo
     ids=["provider", "declared-provider"],
 )
 async def test_a_cloud_route_forwards_the_url_as_before(
-    base_url, deployment_type, stream, monkeypatch
+    base_url, deployment_type, stream, monkeypatch, dns
 ):
     async def _no_fetch(*_a, **_k):
         raise AssertionError("a cloud route fetches nothing")
 
     monkeypatch.setattr(remote_media, "_fetch", _no_fetch)
-    adapter, http = _adapter(base_url, deployment_type)
+    dns["api.provider.example"] = ["203.0.113.7"]
+    adapter, http = _adapter(base_url, deployment_type, provider="deepseek")
     messages = _user(_image("http://10.0.0.1/internal.png"))
 
     await _send(adapter, messages, stream)
@@ -578,3 +621,270 @@ def test_embedded_ipv4_from_the_shared_classifier_is_not_public(address):
     from serving.adapters.remote_media import is_public_address
 
     assert not is_public_address(address)
+
+
+# ---------------------------------------------------------------------------
+# Which routes the gateway fetches for
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "deployment_type", "provider", "resolves_to", "expected"),
+    [
+        ("https://gpu.example/v1", "self_hosted", "deepseek", ["203.0.113.7"], True),
+        ("http://10.0.0.5:8000/v1", "provider_api", "gpu-box", None, False),
+        ("http://localhost:8000/v1", "auto", "gpu-box", None, True),
+        ("http://203.0.113.9:8000/v1", "auto", "vllm", None, True),
+        ("http://203.0.113.9:8000/v1", "auto", "sglang", None, True),
+        ("http://203.0.113.9:8000/v1", "auto", "gpu-box", None, False),
+        ("http://192.168.1.20:8000/v1", "auto", "gpu-box", None, True),
+        ("http://169.254.10.1/v1", "auto", "gpu-box", None, True),
+        ("http://gpu-3:8000/v1", "auto", "gpu-box", ["10.0.0.3"], True),
+        ("http://vllm.svc.cluster.local/v1", "auto", "gpu-box", ["10.96.0.9"], True),
+        ("https://mixed.example/v1", "auto", "gpu-box", ["203.0.113.7", "10.0.0.3"], True),
+        ("https://api.provider.example/v1", "auto", "deepseek", ["203.0.113.7"], False),
+        ("https://unresolvable.example/v1", "auto", "deepseek", None, True),
+        ("", "auto", "deepseek", None, True),
+    ],
+    ids=[
+        "declared-self-hosted",
+        "declared-provider",
+        "loopback",
+        "vllm-on-a-public-address",
+        "sglang-on-a-public-address",
+        "public-address",
+        "lan-address",
+        "link-local-address",
+        "name-on-the-lan",
+        "cluster-dns",
+        "name-with-one-private-address",
+        "provider-api",
+        "unresolvable-name",
+        "no-base-url",
+    ],
+)
+async def test_which_routes_read_our_network(
+    dns, base_url, deployment_type, provider, resolves_to, expected
+):
+    if resolves_to is not None:
+        dns[urlsplit(base_url).hostname] = resolves_to
+
+    reads = await remote_media.engine_reads_our_network(
+        base_url, deployment_type=deployment_type, provider=provider
+    )
+
+    assert reads is expected
+
+
+@pytest.mark.asyncio
+async def test_a_route_host_is_resolved_once(dns):
+    dns["api.provider.example"] = ["203.0.113.7"]
+
+    for _ in range(3):
+        assert not await remote_media.engine_reads_our_network(
+            "https://api.provider.example/v1", provider="deepseek"
+        )
+
+    assert dns.lookups == ["api.provider.example"]
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_remote_media_resolves_nothing(dns):
+    adapter, http = _adapter("https://api.provider.example/v1", provider="deepseek")
+
+    await adapter.chat_completion(_user(_image("data:image/png;base64,iVBORw0KGgo=")))
+
+    assert dns.lookups == []
+    assert len(http.sent) == 1
+
+
+# ---------------------------------------------------------------------------
+# Content given as one bare part
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_content_given_as_one_bare_part_is_inlined(media):
+    media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
+    messages = [{"role": "user", "content": _image(f"{media.base}/cat.png")}]
+    original = copy.deepcopy(messages)
+
+    out = await inline_remote_media(messages)
+
+    expected = f"data:image/png;base64,{base64.b64encode(PNG).decode()}"
+    assert out[0]["content"] == {"type": "image_url", "image_url": {"url": expected}}
+    assert messages == original
+
+
+@pytest.mark.asyncio
+async def test_a_bare_part_cannot_carry_an_internal_url_to_the_engine():
+    adapter, http = _adapter("http://localhost:8000/v1")
+    messages = [{"role": "user", "content": _image("http://169.254.169.254/latest/meta-data/")}]
+
+    with pytest.raises(RemoteMediaRefused) as caught:
+        await adapter.chat_completion(messages)
+
+    assert caught.value.message.startswith("messages[0].content.image_url ")
+    assert http.sent == []
+
+
+# ---------------------------------------------------------------------------
+# Anthropic Messages bodies
+# ---------------------------------------------------------------------------
+
+
+def _url_image(url: str) -> dict[str, Any]:
+    return {"type": "image", "source": {"type": "url", "url": url}}
+
+
+def _tool_turns(*blocks: dict[str, Any]) -> list[dict[str, Any]]:
+    """A tool call, then its result carrying *blocks*."""
+    return [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "shot", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": list(blocks)}],
+        },
+    ]
+
+
+_PNG_SOURCE = {"type": "base64", "media_type": "image/png", "data": base64.b64encode(PNG).decode()}
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_url_image_is_sent_as_base64(media):
+    media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
+    url = f"{media.base}/cat.png"
+    inline = {"type": "image", "source": {"type": "url", "url": "data:image/png;base64,AAAA"}}
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "look"}, _url_image(url), inline]},
+        *_tool_turns(_url_image(url)),
+    ]
+    original = copy.deepcopy(messages)
+    paused = []
+
+    out = await remote_media.inline_remote_anthropic_media(
+        messages, before_fetch=lambda: paused.append(1)
+    )
+
+    assert out[0]["content"][1] == {"type": "image", "source": _PNG_SOURCE}
+    assert out[0]["content"][2] is inline  # inline already: left to the engine
+    assert out[2]["content"][0]["content"][0] == {"type": "image", "source": _PNG_SOURCE}
+    assert out[1] is messages[1]
+    assert messages == original
+    assert media.hits == ["/cat.png"]
+    assert paused == [1]
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_url_image_at_an_internal_address_is_refused():
+    messages = _tool_turns(_url_image("http://169.254.169.254/latest/meta-data/"))
+
+    with pytest.raises(RemoteMediaRefused) as caught:
+        await remote_media.inline_remote_anthropic_media(messages)
+
+    assert caught.value.message == (
+        "messages[1].content[0].content[0].source.url could not be fetched: "
+        "its host is not a public address."
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_document_url_is_refused_before_any_fetch(monkeypatch):
+    async def _no_fetch(*_a, **_k):
+        raise AssertionError("nothing is fetched")
+
+    monkeypatch.setattr(remote_media, "_fetch", _no_fetch)
+    document = {"type": "document", "source": {"type": "url", "url": "http://10.0.0.1/a.pdf"}}
+    messages = [{"role": "user", "content": [document]}]
+
+    assert remote_media.has_remote_anthropic_media(messages)
+    with pytest.raises(RemoteMediaRefused) as caught:
+        await remote_media.inline_remote_anthropic_media(messages)
+
+    assert caught.value.message.startswith("messages[0].content[0].source must be base64")
+
+
+def _anthropic_adapter(base_url: str, monkeypatch) -> tuple[AnthropicAdapter, list[dict]]:
+    from serving.http import AsyncHTTPClient
+
+    sent: list[dict[str, Any]] = []
+
+    async def json_post_with_retry(self, url, json=None, **_kw):
+        sent.append(json)
+        return {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "content": [{"type": "text", "text": "a cat"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        }
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", json_post_with_retry)
+    adapter = AnthropicAdapter(
+        ModelConfig(
+            id="vision",
+            name="Vision",
+            provider="anthropic",
+            base_url=base_url,
+            api_key="k",
+            provider_model_id="vision",
+            input_modalities=["text", "image"],
+            supported_params=["max_tokens"],
+        )
+    )
+    return adapter, sent
+
+
+@pytest.mark.asyncio
+async def test_a_messages_body_for_a_self_hosted_engine_carries_the_image_inline(
+    media, monkeypatch
+):
+    media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
+    adapter, sent = _anthropic_adapter("http://localhost:8000", monkeypatch)
+    body = {
+        "model": "vision",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": [_url_image(f"{media.base}/cat.png")]}],
+    }
+    original = copy.deepcopy(body)
+
+    await adapter.messages(body, request_id="r1")
+
+    (forwarded,) = sent
+    assert forwarded["messages"][0]["content"][0] == {"type": "image", "source": _PNG_SOURCE}
+    assert body == original
+
+
+@pytest.mark.asyncio
+async def test_chat_for_a_self_hosted_anthropic_engine_carries_the_image_inline(media, monkeypatch):
+    media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
+    adapter, sent = _anthropic_adapter("http://localhost:8000", monkeypatch)
+
+    await adapter.chat_completion(_user(_image(f"{media.base}/cat.png")), max_tokens=16)
+
+    (forwarded,) = sent
+    assert forwarded["messages"][0]["content"][1] == {"type": "image", "source": _PNG_SOURCE}
+
+
+@pytest.mark.asyncio
+async def test_a_messages_body_for_anthropic_keeps_its_url(dns, monkeypatch):
+    async def _no_fetch(*_a, **_k):
+        raise AssertionError("a provider route fetches nothing")
+
+    monkeypatch.setattr(remote_media, "_fetch", _no_fetch)
+    dns["api.anthropic.com"] = ["203.0.113.8"]
+    adapter, sent = _anthropic_adapter("https://api.anthropic.com", monkeypatch)
+    image = _url_image("http://10.0.0.1/internal.png")
+    body = {"model": "vision", "max_tokens": 16, "messages": [{"role": "user", "content": [image]}]}
+
+    await adapter.messages(body, request_id="r1")
+
+    (forwarded,) = sent
+    assert forwarded["messages"][0]["content"][0] == image
