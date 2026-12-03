@@ -656,6 +656,10 @@ def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
     )
 
     if isinstance(result, MessagesError):
+        if result.queued is not None:
+            # The model waits for capacity upstream, as the other targets'
+            # executions say by raising: the item goes back, its attempt unspent.
+            return _model_queued(result.queued, result.message)
         return result.status, result.body()
     if isinstance(result, MessagesResponse):
         encoded = json.dumps(

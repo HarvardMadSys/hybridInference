@@ -95,6 +95,55 @@ async def test_each_target_is_billed_once_and_the_attempt_sees_that_charge(targe
     assert result.request_id == row["request_id"]
 
 
+def _model_queued_answer(retry_after: float) -> BaseException:
+    """The upstream's "model queued" 503, as ``serving.http`` raises it."""
+    from unittest.mock import MagicMock
+
+    from serving.exceptions import UpstreamModelQueued
+
+    error = UpstreamModelQueued(
+        request_info=MagicMock(), history=(), status=503, message="Service Unavailable"
+    )
+    error.retry_after = retry_after
+    error.error_body = (
+        '{"error": {"message": "the model is queued on the cluster, waiting for a GPU.",'
+        ' "type": "model_queued", "code": "model_queued"}}'
+    )
+    return error
+
+
+@pytest.mark.parametrize("target", ["chat", "messages", "responses"])
+async def test_a_model_queued_answer_requeues_the_item_on_every_generative_target(target):
+    # Waiting for capacity spends no attempt on any target. The Messages surface
+    # answers an upstream failure with a value rather than raising, and once
+    # dropped the signal: its items failed as service_unavailable, spent an
+    # attempt each and counted toward the model's failure streak.
+    app, services, upstream, _ = _setup()
+
+    async def queued(messages: list[dict[str, Any]], **params: Any) -> dict:
+        upstream.calls.append({"messages": messages, "params": params})
+        raise _model_queued_answer(600.0)
+
+    upstream.chat_completion = queued  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-q",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert len(upstream.calls) == 1
+    assert result.status_code == 503
+    assert result.error["code"] == "model_queued", result.error
+    assert result.requeue_after == 600.0
+    assert result.retryable is True
+    assert result.cost_status == "not_billed"
+
+
 async def test_the_targets_answer_in_their_own_shapes():
     app, services, _upstream, _embedder = _setup()
 
