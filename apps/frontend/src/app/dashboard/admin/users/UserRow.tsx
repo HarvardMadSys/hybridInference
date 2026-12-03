@@ -10,6 +10,7 @@ import { bandStyle } from './lib/automation';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { ROLE_STYLE, STATUS_STYLE } from './ui';
 import { NoteIcon } from './UserDetailPanel';
+import { LabelChip } from '@/components/features/admin/LabelChip';
 import { TagChip } from './TagChip';
 import type {
   UserAskQuestionFraction,
@@ -26,6 +27,8 @@ interface UserRowProps {
   turns: UserTurnAverages | undefined;
   askQuestion: UserAskQuestionFraction | undefined;
   automation: UserAutomationScore | undefined;
+  /** The model-written labels (Users → Portraits); not tags. */
+  labels?: string[];
   scoreState: 'idle' | 'loading' | 'loaded';
   pageMedianToday: number;
   density: Density;
@@ -83,6 +86,7 @@ export function UserRow({
   turns,
   askQuestion,
   automation,
+  labels,
   scoreState,
   pageMedianToday,
   density,
@@ -209,6 +213,9 @@ export function UserRow({
           )}
           {(user.tags ?? []).map((tag) => (
             <TagChip key={tag} name={tag} />
+          ))}
+          {(labels ?? []).map((label) => (
+            <LabelChip key={`label-${label}`} label={label} />
           ))}
         </div>
         {/* Labelled buttons beside the pill on wide screens, under it when the

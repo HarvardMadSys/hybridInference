@@ -1743,6 +1743,150 @@ export async function updateUsageInsightsSettings(
   return jsonOrThrow<UsageInsightsSettings>(resp);
 }
 
+// User portraits: a model-written picture of each account whose UTC-day spend
+// reaches a line. Administrators only: an account never sees its own.
+export interface UserPortraitStats {
+  requests?: number;
+  errors?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cost_usd?: number;
+  /** Requests whose conversation carries tool calls. */
+  tool_requests?: number;
+  /** The most tool calls any one request's conversation held. */
+  max_conversation_tool_calls?: number;
+  sessions?: number;
+  active_hours?: number;
+  first_at?: string | null;
+  last_at?: string | null;
+  models?: { model: string; requests: number }[];
+  clients?: { client: string; requests: number }[];
+}
+
+export type UserPortraitRisk = 'none' | 'low' | 'medium' | 'high';
+
+export interface UserPortrait {
+  user_id: string;
+  email: string | null;
+  user_name: string | null;
+  day: string;
+  status: 'ok' | 'no_content' | 'error';
+  stats: UserPortraitStats;
+  portrait: string | null;
+  summary: string | null;
+  topics: string[];
+  /** The model's labels for the account itself (not user tags). */
+  labels: string[];
+  risk: UserPortraitRisk | null;
+  concerns: string | null;
+  model: string | null;
+  sampled_requests: number;
+  error: string | null;
+  generated_at: string | null;
+}
+
+export interface UserPortraitRun {
+  day: string;
+  started_at: string | null;
+  finished_at: string | null;
+  users_total: number;
+  users_done: number;
+  users_failed: number;
+  triggered_by: string | null;
+  error: string | null;
+}
+
+export interface UserPortraitDay {
+  day: string;
+  run: UserPortraitRun | null;
+  portraits: UserPortrait[];
+}
+
+export interface UserPortraitSettings {
+  enabled: boolean;
+  /** An account is portrayed once its spend for the UTC day reaches this (USD). */
+  min_daily_cost: number;
+  max_users: number;
+  model_override: string | null;
+  effective_model: string;
+  api_key_configured: boolean;
+}
+
+export interface UserPortraitSettingsUpdate {
+  enabled?: boolean;
+  min_daily_cost?: number;
+  max_users?: number;
+  /** '' clears the override, so the Usage Insights model is used. */
+  model_override?: string;
+}
+
+export async function getUserPortraitSettings(): Promise<UserPortraitSettings> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/settings');
+  return jsonOrThrow<UserPortraitSettings>(resp);
+}
+
+export async function updateUserPortraitSettings(
+  patch: UserPortraitSettingsUpdate,
+): Promise<UserPortraitSettings> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return jsonOrThrow<UserPortraitSettings>(resp);
+}
+
+export async function listUserPortraitRuns(limit = 30): Promise<UserPortraitRun[]> {
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits/runs?limit=${limit}`);
+  return jsonOrThrow<UserPortraitRun[]>(resp);
+}
+
+/** Every portrait of one UTC day (YYYY-MM-DD); the latest scanned day when omitted. */
+export async function getUserPortraitDay(day?: string): Promise<UserPortraitDay> {
+  const query = day ? `?day=${encodeURIComponent(day)}` : '';
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits${query}`);
+  return jsonOrThrow<UserPortraitDay>(resp);
+}
+
+export async function getUserPortraitHistory(userId: string, limit = 14): Promise<UserPortrait[]> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}?limit=${limit}`,
+  );
+  return jsonOrThrow<UserPortrait[]>(resp);
+}
+
+export interface UserLabels {
+  labels: string[];
+  /** The day of the portrait the labels come from. */
+  day: string;
+}
+
+/**
+ * The current labels (those of the latest portrait) of up to 200 accounts.
+ * Accounts without a portrait are left out. Labels are not user tags.
+ */
+export async function getBulkUserLabels(
+  userIds: string[],
+): Promise<{ labels: Record<string, UserLabels> }> {
+  const params = new URLSearchParams();
+  for (const id of userIds) params.append('user_ids', id);
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits/labels?${params.toString()}`);
+  return jsonOrThrow<{ labels: Record<string, UserLabels> }>(resp);
+}
+
+/** Starts a background sweep of one UTC day (today when omitted). */
+export async function runUserPortraits(
+  req: { day?: string; force?: boolean } = {},
+): Promise<{ day: string; started: boolean }> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return jsonOrThrow<{ day: string; started: boolean }>(resp);
+}
+
 // ========================================
 // Broadcast Email
 // ========================================
