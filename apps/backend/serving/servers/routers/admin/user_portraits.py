@@ -1,0 +1,266 @@
+"""Admin endpoints for the daily user portraits (:mod:`serving.admin.user_portraits`).
+
+- ``GET/PUT /admin/user-portraits/settings``: turn the daily scan on, its hour,
+  how many accounts it covers, and an optional model for it alone.
+- ``GET /admin/user-portraits/runs``: the recent days' scans.
+- ``GET /admin/user-portraits?day=``: every portrait written for one day,
+  riskiest and busiest first.
+- ``GET /admin/user-portraits/users/{user_id}``: one account's recent days.
+- ``POST /admin/user-portraits/run``: scan a day now, in the background.
+
+Settings changes and manual runs are recorded in the audit log.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from serving.admin import user_portraits as portraits
+from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
+from serving.schemas_admin import (
+    UserPortrait,
+    UserPortraitDay,
+    UserPortraitRun,
+    UserPortraitRunRequest,
+    UserPortraitRunStarted,
+    UserPortraitSettings,
+    UserPortraitSettingsUpdate,
+)
+from serving.servers.auth import log_admin_action
+from serving.servers.deps import (
+    get_admin_audit_actor,
+    get_db_logger,
+    get_operational_store,
+    verify_admin_access,
+)
+from serving.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+router = APIRouter(prefix="/admin")
+
+#: How far back a manual run may go; ``api_logs`` rarely keeps more.
+MAX_RUN_AGE_DAYS = 31
+#: A run that started this recently and has not finished is taken as running.
+RUNNING_FOR = timedelta(hours=3)
+
+#: Manual runs in flight in this process, kept so they are not collected.
+_RUN_TASKS: set[asyncio.Task[Any]] = set()
+
+_RISK_ORDER = "CASE p.risk WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END"
+
+_PORTRAIT_COLUMNS = (
+    "p.user_id, u.email, u.user_name, p.day, p.status, p.stats, p.portrait, p.summary, "
+    "p.topics, p.risk, p.concerns, p.model, p.sampled_requests, p.error, p.generated_at"
+)
+
+
+def _pool(db_logger):
+    if not db_logger or not db_logger.pool:
+        raise HTTPException(500, "Database not configured")
+    return db_logger.pool
+
+
+def _portrait(row: Any) -> UserPortrait:
+    data = dict(row)
+    stats = data.get("stats")
+    if isinstance(stats, str):
+        try:
+            stats = json.loads(stats)
+        except json.JSONDecodeError:
+            stats = {}
+    data["stats"] = stats if isinstance(stats, dict) else {}
+    data["topics"] = list(data.get("topics") or [])
+    return UserPortrait.model_validate(data)
+
+
+async def _settings(conn) -> UserPortraitSettings:
+    config = await portraits.load_config(conn)
+    api_key, model = await portraits._analysis_provider(conn, config)
+    return UserPortraitSettings(
+        enabled=config.enabled,
+        hour_utc=config.hour_utc,
+        max_users=config.max_users,
+        model_override=config.model_override,
+        effective_model=model,
+        api_key_configured=bool(api_key),
+    )
+
+
+@router.get("/user-portraits/settings", response_model=UserPortraitSettings)
+async def get_user_portrait_settings(
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> UserPortraitSettings:
+    """Return the scan's settings and the model it would use."""
+    async with _pool(db_logger).acquire() as conn:
+        return await _settings(conn)
+
+
+@router.put("/user-portraits/settings", response_model=UserPortraitSettings)
+async def update_user_portrait_settings(
+    payload: UserPortraitSettingsUpdate,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    db_logger=Depends(get_db_logger),
+    op_store=Depends(get_operational_store),
+) -> UserPortraitSettings:
+    """Change the scan's settings; an omitted field is kept."""
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+    rows: list[tuple[str, str, str]] = []
+    if payload.enabled is not None:
+        rows.append((portraits.SETTING_ENABLED, "true" if payload.enabled else "false", "bool"))
+    if payload.hour_utc is not None:
+        rows.append((portraits.SETTING_HOUR, str(payload.hour_utc), "int"))
+    if payload.max_users is not None:
+        rows.append((portraits.SETTING_MAX_USERS, str(payload.max_users), "int"))
+    clear_model = payload.model_override is not None and not payload.model_override.strip()
+    if payload.model_override is not None and not clear_model:
+        rows.append((portraits.SETTING_MODEL, payload.model_override.strip(), "str"))
+    if rows:
+        await op_store.set_settings(rows, admin_id)
+    if clear_model:
+        await op_store.delete_setting(portraits.SETTING_MODEL)
+
+    await log_admin_action(
+        op_store,
+        action="user_portraits_settings_update",
+        details=payload.model_dump(exclude_none=True),
+        actor=actor,
+    )
+    async with _pool(db_logger).acquire() as conn:
+        return await _settings(conn)
+
+
+@router.get("/user-portraits/runs", response_model=list[UserPortraitRun])
+async def list_user_portrait_runs(
+    limit: int = Query(30, ge=1, le=120),
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> list[UserPortraitRun]:
+    """The most recent days' scans, newest first."""
+    async with _pool(db_logger).acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
+            "triggered_by, error FROM user_portrait_runs ORDER BY day DESC LIMIT $1",
+            limit,
+        )
+    return [UserPortraitRun.model_validate(dict(row)) for row in rows]
+
+
+@router.get("/user-portraits", response_model=UserPortraitDay)
+async def list_user_portraits(
+    day: date | None = Query(None, description="UTC day; defaults to the latest scanned day"),
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> UserPortraitDay:
+    """Every portrait of one day: riskiest first, then the busiest accounts."""
+    async with _pool(db_logger).acquire() as conn:
+        if day is None:
+            day = await conn.fetchval(
+                "SELECT GREATEST((SELECT max(day) FROM user_portraits), "
+                "(SELECT max(day) FROM user_portrait_runs))"
+            )
+        if day is None:
+            day = datetime.now(UTC).date() - timedelta(days=1)
+        run = await conn.fetchrow(
+            "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
+            "triggered_by, error FROM user_portrait_runs WHERE day = $1",
+            day,
+        )
+        rows = await conn.fetch(
+            f"SELECT {_PORTRAIT_COLUMNS} FROM user_portraits p "
+            "JOIN users u ON u.id = p.user_id WHERE p.day = $1 "
+            f"ORDER BY {_RISK_ORDER}, COALESCE((p.stats->>'requests')::bigint, 0) DESC, p.user_id",
+            day,
+        )
+    return UserPortraitDay(
+        day=day,
+        run=UserPortraitRun.model_validate(dict(run)) if run else None,
+        portraits=[_portrait(row) for row in rows],
+    )
+
+
+@router.get("/user-portraits/users/{user_id}", response_model=list[UserPortrait])
+async def list_user_portrait_history(
+    user_id: str,
+    limit: int = Query(14, ge=1, le=90),
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> list[UserPortrait]:
+    """One account's portraits, newest day first."""
+    async with _pool(db_logger).acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT {_PORTRAIT_COLUMNS} FROM user_portraits p "
+            "JOIN users u ON u.id = p.user_id WHERE p.user_id = $1 "
+            "ORDER BY p.day DESC LIMIT $2",
+            user_id,
+            limit,
+        )
+    return [_portrait(row) for row in rows]
+
+
+async def _run_in_background(pool, day: date, triggered_by: str, force: bool) -> None:
+    try:
+        result = await portraits.run_day(pool, day, triggered_by=triggered_by, force=force)
+        if result is None:
+            logger.info("user_portraits: manual run of %s skipped, another run holds the lock", day)
+    except portraits.PortraitsUnavailable as exc:
+        logger.warning("user_portraits: manual run of %s: %s", day, exc)
+    except Exception:
+        logger.exception("user_portraits: manual run of %s failed", day)
+
+
+@router.post("/user-portraits/run", response_model=UserPortraitRunStarted, status_code=202)
+async def run_user_portraits(
+    payload: UserPortraitRunRequest,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    db_logger=Depends(get_db_logger),
+) -> UserPortraitRunStarted:
+    """Scan one day now. Runs in the background; poll the day for progress.
+
+    Works whether or not the daily schedule is on. Only the accounts without a
+    portrait for the day (or whose last attempt failed) run, unless ``force``.
+    """
+    pool = _pool(db_logger)
+    today = datetime.now(UTC).date()
+    day = payload.day or today - timedelta(days=1)
+    if day > today:
+        raise HTTPException(400, "That day has not started yet.")
+    if day < today - timedelta(days=MAX_RUN_AGE_DAYS):
+        raise HTTPException(400, f"Only the last {MAX_RUN_AGE_DAYS} days can be scanned.")
+
+    async with pool.acquire() as conn:
+        config = await portraits.load_config(conn)
+        api_key, _model = await portraits._analysis_provider(conn, config)
+        if not api_key:
+            raise HTTPException(
+                400,
+                "No analysis API key configured. The scan runs through this gateway, "
+                "so add one of its own API keys in Admin → Settings → Usage Insights.",
+            )
+        running = await conn.fetchval(
+            "SELECT day FROM user_portrait_runs WHERE finished_at IS NULL "
+            "AND started_at > NOW() - $1::interval ORDER BY started_at DESC LIMIT 1",
+            RUNNING_FOR,
+        )
+    if running is not None:
+        raise HTTPException(409, f"A scan of {running.isoformat()} is still running.")
+
+    await log_admin_action(
+        db_logger,
+        action="user_portraits_run",
+        details={"day": day.isoformat(), "force": payload.force},
+        actor=actor,
+    )
+    task = asyncio.create_task(_run_in_background(pool, day, admin_id, payload.force))
+    _RUN_TASKS.add(task)
+    task.add_done_callback(_RUN_TASKS.discard)
+    return UserPortraitRunStarted(day=day, started=True)

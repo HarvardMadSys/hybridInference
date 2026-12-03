@@ -25,6 +25,7 @@ import type {
 import { UserAutomationPanel } from './UserAutomationPanel';
 import { UserProjects } from './UserProjects';
 import { UserRecentRequests } from './UserRecentRequests';
+import { UserPortraitsPanel } from './UserPortraitsPanel';
 import { UserUsageInsights } from './UserUsageInsights';
 import { UserTagsSection } from './UserTagsSection';
 import {
@@ -1231,6 +1232,8 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
       <UserProjects key={`projects-${u.id}`} userId={u.id} />
       {/* On-demand automation score. */}
       <UserAutomationPanel key={`automation-${u.id}`} userId={u.id} />
+      {/* The daily scan's portraits of this account. */}
+      <UserPortraitsPanel key={`portraits-${u.id}`} userId={u.id} />
       {/* LLM analysis of this user's requests. */}
       <UserUsageInsights key={`insights-${u.id}`} userId={u.id} />
       {/* Recent requests made by this user. */}

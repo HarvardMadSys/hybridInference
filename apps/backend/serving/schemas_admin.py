@@ -1,7 +1,7 @@
 """Pydantic schemas for admin API endpoints."""
 
 import math
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, ClassVar, Literal
 
@@ -1568,6 +1568,90 @@ class UsageInsightsSamplesResponse(BaseModel):
     samples: list[UsageInsightsSample]
     sampled_requests: int
     scope: str
+
+
+class UserPortraitSettings(BaseModel):
+    """The daily user-portrait scan's settings (GET /admin/user-portraits/settings)."""
+
+    enabled: bool
+    hour_utc: int
+    max_users: int
+    model_override: str | None = None
+    #: The model the scan uses: the override, else the Usage Insights model.
+    effective_model: str
+    #: Whether the Usage Insights API key the scan calls with is set.
+    api_key_configured: bool
+
+
+class UserPortraitSettingsUpdate(BaseModel):
+    """Body for PUT /admin/user-portraits/settings; an omitted field is kept.
+
+    ``model_override``: an empty string clears it (the Usage Insights model is used).
+    """
+
+    enabled: bool | None = None
+    hour_utc: int | None = Field(None, ge=0, le=23)
+    max_users: int | None = Field(None, ge=1, le=500)
+    model_override: str | None = Field(None, max_length=200)
+
+
+class UserPortraitRun(BaseModel):
+    """One day's scan, as ``user_portrait_runs`` records it."""
+
+    day: date
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    users_total: int = 0
+    users_done: int = 0
+    users_failed: int = 0
+    triggered_by: str | None = None
+    error: str | None = None
+
+
+class UserPortrait(BaseModel):
+    """One account's portrait for one UTC day."""
+
+    user_id: str
+    email: str | None = None
+    user_name: str | None = None
+    day: date
+    status: str  # ok | no_content | error
+    stats: dict[str, Any] = Field(default_factory=dict)
+    portrait: str | None = None
+    summary: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    risk: str | None = None
+    concerns: str | None = None
+    model: str | None = None
+    sampled_requests: int = 0
+    error: str | None = None
+    generated_at: datetime | None = None
+
+
+class UserPortraitDay(BaseModel):
+    """GET /admin/user-portraits: every portrait of one day, and its run."""
+
+    day: date
+    run: UserPortraitRun | None = None
+    portraits: list[UserPortrait]
+
+
+class UserPortraitRunRequest(BaseModel):
+    """Body for POST /admin/user-portraits/run.
+
+    ``day`` defaults to yesterday (UTC). ``force`` writes again the accounts
+    already portrayed that day; otherwise only missing and failed ones run.
+    """
+
+    day: date | None = None
+    force: bool = False
+
+
+class UserPortraitRunStarted(BaseModel):
+    """Response for POST /admin/user-portraits/run: the scan runs in the background."""
+
+    day: date
+    started: bool
 
 
 # ========================================

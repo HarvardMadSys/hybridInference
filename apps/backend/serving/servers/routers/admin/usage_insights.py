@@ -345,17 +345,32 @@ def _message_text(message: dict) -> str:
     return ""
 
 
-async def _call_analysis_model(api_key: str, model: str, content: str) -> str:
-    """Call the OpenAI-compatible chat-completions endpoint and return the text."""
+async def _call_analysis_model(
+    api_key: str,
+    model: str,
+    content: str,
+    *,
+    system_prompt: str = _SYSTEM_PROMPT,
+    max_tokens: int = _MAX_OUTPUT_TOKENS,
+    timeout_sec: float = _ANALYSIS_TIMEOUT_SEC,
+    user_agent: str = "hybridinference-usage-insights/1.0",
+) -> str:
+    """Call the OpenAI-compatible chat-completions endpoint and return the text.
+
+    The keyword arguments let the daily user portraits
+    (:mod:`serving.admin.user_portraits`), which run off the request path,
+    use their own instructions, output budget and a longer timeout. Every
+    failure is an :class:`HTTPException` with an administrator-readable detail.
+    """
     url = _analysis_base_url().rstrip("/") + "/chat/completions"
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ],
         "temperature": 0.3,
-        "max_tokens": _MAX_OUTPUT_TOKENS,
+        "max_tokens": max_tokens,
         "stream": False,
     }
     headers = {
@@ -365,14 +380,14 @@ async def _call_analysis_model(api_key: str, model: str, content: str) -> str:
         # synthetic probe keeps it out of api_logs (so a later report can't
         # re-sample it) and off the admin's quota.
         "X-Probe": "synthetic",
-        "User-Agent": "hybridinference-usage-insights/1.0",
+        "User-Agent": user_agent,
     }
     try:
         data = await AsyncHTTPClient.shared().json_post(
             url,
             json=body,
             headers=headers,
-            timeout=aiohttp.ClientTimeout(total=_ANALYSIS_TIMEOUT_SEC),
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
         )
     except aiohttp.ClientResponseError as e:
         # The upstream is the gateway's own trusted domain; surface a bounded
@@ -388,7 +403,7 @@ async def _call_analysis_model(api_key: str, model: str, content: str) -> str:
         # aiohttp's timeout. Return a clean JSON 504 before the edge proxy would
         # cut the request with a non-JSON 5xx (which the client shows as a
         # generic "Network error").
-        logger.warning("usage-insights analysis timed out after %ss", _ANALYSIS_TIMEOUT_SEC)
+        logger.warning("usage-insights analysis timed out after %ss", timeout_sec)
         raise HTTPException(
             504,
             "The analysis model took too long to respond. Try a smaller sample "

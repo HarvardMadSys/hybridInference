@@ -394,6 +394,20 @@ msgid "Named groups of accounts and the limits their members get"
 msgstr "命名的账号分组，以及其成员受到的限制"
 
 #: ../developer/database.md
+msgid "User portraits"
+msgstr "用户画像"
+
+#: ../developer/database.md
+msgid "`user_portraits`, `user_portrait_runs`"
+msgstr ""
+
+#: ../developer/database.md
+msgid ""
+"The daily model-written portrait of each active account, and each day's "
+"scan; see [User portraits](user-portraits.md)"
+msgstr "每个活跃账号由模型每日生成的画像，以及每天的扫描记录；参见[用户画像](user-portraits.md)"
+
+#: ../developer/database.md
 msgid "Admin"
 msgstr "管理"
 

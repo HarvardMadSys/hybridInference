@@ -1743,6 +1743,124 @@ export async function updateUsageInsightsSettings(
   return jsonOrThrow<UsageInsightsSettings>(resp);
 }
 
+// Daily user portraits: a model-written picture of each active account per UTC day.
+export interface UserPortraitStats {
+  requests?: number;
+  errors?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cost_usd?: number;
+  tool_calls?: number;
+  sessions?: number;
+  active_hours?: number;
+  first_at?: string | null;
+  last_at?: string | null;
+  models?: { model: string; requests: number }[];
+  clients?: { client: string; requests: number }[];
+}
+
+export type UserPortraitRisk = 'none' | 'low' | 'medium' | 'high';
+
+export interface UserPortrait {
+  user_id: string;
+  email: string | null;
+  user_name: string | null;
+  day: string;
+  status: 'ok' | 'no_content' | 'error';
+  stats: UserPortraitStats;
+  portrait: string | null;
+  summary: string | null;
+  topics: string[];
+  risk: UserPortraitRisk | null;
+  concerns: string | null;
+  model: string | null;
+  sampled_requests: number;
+  error: string | null;
+  generated_at: string | null;
+}
+
+export interface UserPortraitRun {
+  day: string;
+  started_at: string | null;
+  finished_at: string | null;
+  users_total: number;
+  users_done: number;
+  users_failed: number;
+  triggered_by: string | null;
+  error: string | null;
+}
+
+export interface UserPortraitDay {
+  day: string;
+  run: UserPortraitRun | null;
+  portraits: UserPortrait[];
+}
+
+export interface UserPortraitSettings {
+  enabled: boolean;
+  hour_utc: number;
+  max_users: number;
+  model_override: string | null;
+  effective_model: string;
+  api_key_configured: boolean;
+}
+
+export interface UserPortraitSettingsUpdate {
+  enabled?: boolean;
+  hour_utc?: number;
+  max_users?: number;
+  /** '' clears the override, so the Usage Insights model is used. */
+  model_override?: string;
+}
+
+export async function getUserPortraitSettings(): Promise<UserPortraitSettings> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/settings');
+  return jsonOrThrow<UserPortraitSettings>(resp);
+}
+
+export async function updateUserPortraitSettings(
+  patch: UserPortraitSettingsUpdate,
+): Promise<UserPortraitSettings> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return jsonOrThrow<UserPortraitSettings>(resp);
+}
+
+export async function listUserPortraitRuns(limit = 30): Promise<UserPortraitRun[]> {
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits/runs?limit=${limit}`);
+  return jsonOrThrow<UserPortraitRun[]>(resp);
+}
+
+/** Every portrait of one UTC day (YYYY-MM-DD); the latest scanned day when omitted. */
+export async function getUserPortraitDay(day?: string): Promise<UserPortraitDay> {
+  const query = day ? `?day=${encodeURIComponent(day)}` : '';
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits${query}`);
+  return jsonOrThrow<UserPortraitDay>(resp);
+}
+
+export async function getUserPortraitHistory(userId: string, limit = 14): Promise<UserPortrait[]> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}?limit=${limit}`,
+  );
+  return jsonOrThrow<UserPortrait[]>(resp);
+}
+
+/** Starts a background scan of one UTC day (yesterday when omitted). */
+export async function runUserPortraits(
+  req: { day?: string; force?: boolean } = {},
+): Promise<{ day: string; started: boolean }> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return jsonOrThrow<{ day: string; started: boolean }>(resp);
+}
+
 // ========================================
 // Broadcast Email
 // ========================================

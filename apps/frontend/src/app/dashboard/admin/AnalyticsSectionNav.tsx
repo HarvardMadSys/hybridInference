@@ -9,6 +9,7 @@ const ANALYTICS_PATH = '/dashboard/admin/analytics';
 const SECTIONS = [
   { href: ANALYTICS_PATH, label: 'Overview' },
   { href: `${ANALYTICS_PATH}/geo`, label: 'Request origins' },
+  { href: `${ANALYTICS_PATH}/portraits`, label: 'User portraits' },
 ] as const;
 
 /** The segmented control above every Analytics page. */

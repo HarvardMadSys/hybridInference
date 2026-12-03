@@ -153,6 +153,7 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    accounting
    trusted-proxies-and-client-ips
    automation-score
+   user-portraits
    user-tags
    duplicate-accounts
 
