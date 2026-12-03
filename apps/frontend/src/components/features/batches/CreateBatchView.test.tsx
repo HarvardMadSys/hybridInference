@@ -17,6 +17,8 @@ import {
 } from '@/lib/api/batches';
 
 import { CreateBatchView } from './CreateBatchView';
+import { emptyDraft, type CreateDraft } from './createDraft';
+import { ReviewStep } from './createSteps';
 
 let currentUser: string | null = 'alice';
 vi.mock('@/components/providers', () => ({
@@ -844,5 +846,40 @@ describe('CreateBatchView: a list the report cuts short', () => {
     expect(await screen.findByTestId('other-params')).toHaveTextContent(
       /^Other parameters in the file, kept as they are: top_p \(2\)$/,
     );
+  });
+});
+
+describe('ReviewStep: the parameters it confirms', () => {
+  function renderReview(draft: Partial<CreateDraft>) {
+    render(
+      <ReviewStep
+        report={VALID}
+        context={context()}
+        draft={{ ...emptyDraft(), ...draft }}
+        target="chat"
+        submitting={false}
+        blocked={null}
+        onBack={() => {}}
+        onSubmit={() => {}}
+      />,
+    );
+  }
+
+  it('confirms no override that is not sent: a parameter set to nothing', () => {
+    renderReview({ temperatureMode: 'set', temperature: '', maxTokensMode: 'set', maxTokens: ' ' });
+    expect(screen.getByText("The file's values, unchanged")).toBeInTheDocument();
+    expect(screen.queryByText(/on every request/)).not.toBeInTheDocument();
+  });
+
+  it('confirms each override as it is sent', () => {
+    renderReview({
+      temperatureMode: 'set',
+      temperature: '0.70',
+      maxTokensMode: 'set',
+      maxTokens: '64',
+    });
+    expect(
+      screen.getByText('temperature = 0.7 on every request · max_tokens = 64 on every request'),
+    ).toBeInTheDocument();
   });
 });
