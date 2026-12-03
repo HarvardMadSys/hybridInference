@@ -326,7 +326,7 @@ class AnthropicAdapter(BaseAdapter):
 
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
-            "messages": convert_messages(messages),
+            "messages": convert_messages(await self._inline_remote_media(messages)),
             "max_tokens": validated.get("max_tokens", self.config.max_output_length),
         }
 
@@ -394,7 +394,7 @@ class AnthropicAdapter(BaseAdapter):
 
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
-            "messages": convert_messages(messages),
+            "messages": convert_messages(await self._inline_remote_media(messages)),
             "max_tokens": validated.get("max_tokens", self.config.max_output_length),
             "stream": True,
         }
@@ -546,6 +546,8 @@ class AnthropicAdapter(BaseAdapter):
         refuse_server_tools(body, extra_headers)
         forward = dict(body)
         forward["model"] = self._upstream_model()
+        if isinstance(body.get("messages"), list):
+            forward["messages"] = await self._inline_remote_anthropic_media(body["messages"])
 
         http = AsyncHTTPClient.shared()
         # retries=1: non-idempotent POST, see chat_completion.
@@ -579,6 +581,8 @@ class AnthropicAdapter(BaseAdapter):
         refuse_server_tools(body, extra_headers)
         forward = dict(body)
         forward["model"] = self._upstream_model()
+        if isinstance(body.get("messages"), list):
+            forward["messages"] = await self._inline_remote_anthropic_media(body["messages"])
         forward["stream"] = True
 
         http = AsyncHTTPClient.shared()

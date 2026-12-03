@@ -101,7 +101,7 @@ class ClaudeAdapter(BaseAdapter):
         # Note: API uses Vertex AI style - model is in URL, not payload
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
-            "messages": self._convert_messages(messages),
+            "messages": self._convert_messages(await self._inline_remote_media(messages)),
             # Claude Vertex expects message blocks; stream flag left to endpoint semantics
         }
 
@@ -201,7 +201,7 @@ class ClaudeAdapter(BaseAdapter):
         # Build Claude-specific payload
         # Note: API uses Vertex AI style - model is in URL, not payload
         # Also: streaming is determined by endpoint, not "stream" parameter
-        converted_msgs = self._convert_messages(messages)
+        converted_msgs = self._convert_messages(await self._inline_remote_media(messages))
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
             "messages": converted_msgs,

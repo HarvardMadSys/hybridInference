@@ -326,6 +326,67 @@ class BaseAdapter(ABC):
         """Execute streaming chat completion request."""
         pass
 
+    async def _inline_remote_media(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return OpenAI-form messages to send, remote media inlined if the engine is ours.
+
+        A self-hosted engine (vLLM, SGLang) fetches a media URL from this
+        deployment's own network, so for such a route the gateway fetches it
+        instead, through a client that reaches only public addresses, and sends
+        it on as a ``data:`` URL (:mod:`serving.adapters.remote_media`). A
+        provider API fetches from its own network, so other routes send the
+        messages as they are. Which routes are ours:
+        :func:`~serving.adapters.remote_media.engine_reads_our_network`.
+
+        Only the payload changes: the caller keeps ``messages`` -- the usage
+        estimate reads them, and a fallback to a cloud route sends their URLs.
+
+        Raises:
+            RemoteMediaRefused: A URL was refused or could not be fetched (400).
+        """
+        from serving.adapters import remote_media
+        from serving.adapters.dispatch_watch import report_queued
+
+        if not remote_media.has_remote_media(messages):
+            return messages
+        if not await self._engine_reads_our_network():
+            return messages
+        # The fetch is the gateway's time, not the engine's: pause a first-token
+        # watch as a wait for an outbound slot does. The slot this attempt takes
+        # next restarts it (``report_sent``).
+        return await remote_media.inline_remote_media(messages, before_fetch=report_queued)
+
+    async def _inline_remote_anthropic_media(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """The Anthropic-form counterpart of :meth:`_inline_remote_media`.
+
+        For a Messages body forwarded as it is: a URL image source becomes a
+        ``base64`` one when the engine is ours.
+
+        Raises:
+            RemoteMediaRefused: A URL source was refused or could not be fetched (400).
+        """
+        from serving.adapters import remote_media
+        from serving.adapters.dispatch_watch import report_queued
+
+        if not remote_media.has_remote_anthropic_media(messages):
+            return messages
+        if not await self._engine_reads_our_network():
+            return messages
+        return await remote_media.inline_remote_anthropic_media(
+            messages, before_fetch=report_queued
+        )
+
+    async def _engine_reads_our_network(self) -> bool:
+        """Whether this route's endpoint fetches media from this deployment's network."""
+        from serving.adapters.remote_media import engine_reads_our_network
+
+        return await engine_reads_our_network(
+            self.config.base_url,
+            deployment_type=self.config.deployment_type,
+            provider=self.config.provider,
+        )
+
     def _reads_images(self) -> bool:
         """Whether this route declares image input (``input_modalities``)."""
         return "image" in (getattr(self.config, "input_modalities", None) or ["text"])
