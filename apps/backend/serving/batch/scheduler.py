@@ -1056,7 +1056,12 @@ class BatchScheduler:
             self._failure_streak[model_id] = streak
             return
         self._failure_streak.pop(model_id, None)
-        self._cooldown_until[model_id] = self._clock() + self._timings.cooldown_seconds
+        until = self._clock() + self._timings.cooldown_seconds
+        if until <= self._cooldown_until.get(model_id, 0.0):
+            # Held longer already, as its upstream asked when it queued the
+            # model: that hold, and the reason shown for it, stand.
+            return
+        self._cooldown_until[model_id] = until
         self._hold_reasons[model_id] = "failures"
         logger.info(
             "batch: model %s failed %d times in a row; no new claims for %.0fs",

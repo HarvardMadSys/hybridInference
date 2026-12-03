@@ -2070,6 +2070,37 @@ async def test_no_result_budget_when_it_is_turned_off(worker, dispatch, settings
     assert store.items[1]["max_batch_result_bytes"] is None
 
 
+async def test_a_failure_streak_does_not_cut_short_a_longer_queued_hold(worker):
+    # The upstream queued the model for ten minutes; requests claimed before
+    # that then failed five times in a row. Their three-minute hold replaced
+    # the upstream's, and claims resumed seven minutes early, labelled failures.
+    clock = [100.0]
+    scheduler = worker(FakeStore())
+    scheduler._clock = lambda: clock[0]
+    scheduler._hold_model("m1", 600)
+
+    for _ in range(scheduler._timings.cooldown_failures):
+        scheduler._model_failed("m1")
+
+    assert scheduler._cooldown_until["m1"] == 700.0
+    assert scheduler._hold_reasons["m1"] == "queued"
+
+
+async def test_a_failure_streak_outlasting_a_short_queued_hold_holds_the_model_for_failures(
+    worker,
+):
+    clock = [100.0]
+    scheduler = worker(FakeStore())
+    scheduler._clock = lambda: clock[0]
+    scheduler._hold_model("m1", 30)
+
+    for _ in range(scheduler._timings.cooldown_failures):
+        scheduler._model_failed("m1")
+
+    assert scheduler._cooldown_until["m1"] == 100.0 + scheduler._timings.cooldown_seconds
+    assert scheduler._hold_reasons["m1"] == "failures"
+
+
 async def test_after_a_spend_hold_one_item_tries_the_limit_before_the_rest(worker, settings):
     clock = [100.0]
     store = FakeStore()
