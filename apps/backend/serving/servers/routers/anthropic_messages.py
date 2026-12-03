@@ -241,6 +241,7 @@ def _messages_error(
     error_type: str | None = None,
     headers: dict[str, str] | None = None,
     queued: UpstreamModelQueued | None = None,
+    upstream_status: int | None = None,
 ) -> MessagesError:
     """:func:`_anthropic_error` as a value, for the execution function.
 
@@ -253,6 +254,7 @@ def _messages_error(
         error_type=error_type or _ERROR_TYPE_BY_STATUS.get(status, "api_error"),
         headers=headers,
         queued=queued,
+        upstream_status=upstream_status,
     )
 
 
@@ -2120,6 +2122,11 @@ class MessagesError:
     #: its model waits for capacity. Never rendered; a batch attempt reads it
     #: to requeue its item, as on the other targets, instead of failing it.
     queued: UpstreamModelQueued | None = field(default=None, repr=False, compare=False)
+    #: The provider's own HTTP status behind this error, when a provider
+    #: answered: ``status`` is what the caller gets, which remaps a provider's
+    #: 401, 402 and 403 for the Anthropic SDK. Never rendered; a batch attempt
+    #: classifies the provider's answer by it, as on the other targets.
+    upstream_status: int | None = field(default=None, repr=False, compare=False)
 
     def body(self) -> dict[str, Any]:
         """The Anthropic error envelope."""
@@ -3408,7 +3415,11 @@ async def execute_messages(
             completions_logger=completions_logger,
         )
         return _messages_error(
-            client_status, error_message, error_type=err_type, queued=model_queued_cause(exc)
+            client_status,
+            error_message,
+            error_type=err_type,
+            queued=model_queued_cause(exc),
+            upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
         # Every upstream key is in cooldown (typically after provider 429/401

@@ -650,8 +650,10 @@ msgid "`upstream_error`"
 msgstr ""
 
 #: ../developer/batches.md:23
-msgid "Another server error after every retry"
-msgstr "所有重试之后仍是其他服务器错误"
+msgid ""
+"Another server error after every retry, such as the model's provider "
+"refusing this gateway's own key or account (`401`, `402`)"
+msgstr "所有重试之后仍出现的其他服务器错误，例如模型的提供方拒绝了本网关自己的密钥或账户（`401`、`402`）"
 
 #: ../developer/batches.md:23
 msgid "`result_too_large`"

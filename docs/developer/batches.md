@@ -216,7 +216,7 @@ A finished request is `completed`, with its endpoint's response in `response.bod
 | `timeout` | Ran out of time (`504`); not retried |
 | `service_unavailable` | No endpoint could serve it after every retry (`503`) |
 | `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
-| `upstream_error` | Another server error after every retry |
+| `upstream_error` | Another server error after every retry, such as the model's provider refusing this gateway's own key or account (`401`, `402`) |
 | `result_too_large` | The response was larger than one request may store, or the batch's responses had reached their storage limit (the requests still to run then fail without running) |
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the completion window closed |
