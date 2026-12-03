@@ -160,22 +160,70 @@ describe('a module’s legal text', () => {
     fireEvent.click(second);
 
     fireEvent.click(continueButton);
-    fireEvent.change(screen.getByLabelText('Email'), {
-      target: { value: 'visitor@example.test' },
-    });
-    fireEvent.change(screen.getByLabelText(/^Nickname/), { target: { value: 'Visitor' } });
-    fireEvent.change(screen.getByLabelText(/^Password/), { target: { value: 'Visitor123' } });
-    fireEvent.change(screen.getByLabelText('Confirm Password'), {
-      target: { value: 'Visitor123' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
+    signUpAsVisitor();
 
-    // The backend records one flag for the whole step.
+    // The terms are one flag; a deployment that asks for no research consent
+    // gets none.
     expect(
       await screen.findByText('Account created successfully. You can now log in.'),
     ).toBeInTheDocument();
     expect(signup).toHaveBeenCalledWith(
-      expect.objectContaining({ email: 'visitor@example.test', accepted_tos: true }),
+      expect.objectContaining({
+        email: 'visitor@example.test',
+        accepted_tos: true,
+        research_consent: false,
+      }),
+    );
+  });
+
+  it('counts every module confirmation as research consent where the deployment asks', async () => {
+    // A deployment that asks for research consent with legal text of its own
+    // asks for it in that text: the console cannot tell which item is which.
+    const { SignupPage, signup } = await compileInFixture();
+    const { SiteConfigProvider } = await import('@/components/providers/SiteConfigProvider');
+    const { buildTimeSiteConfig } = await import('@/config/site-config');
+    signup.mockResolvedValueOnce({
+      message: 'Account created successfully. You can now log in.',
+      email: 'visitor@example.test',
+      user_id: '01VISITOR',
+      requires_approval: false,
+    });
+    render(
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          features: { ...buildTimeSiteConfig.features, researchConsent: true },
+        }}
+      >
+        <SignupPage />
+      </SiteConfigProvider>,
+    );
+
+    // Still the module's confirmations, and only those.
+    expect(screen.queryByRole('heading', { name: /research participation/i })).toBeNull();
+    scrollTermsToEnd();
+    for (const name of CONFIRMATIONS) fireEvent.click(screen.getByRole('checkbox', { name }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    signUpAsVisitor();
+
+    expect(
+      await screen.findByText('Account created successfully. You can now log in.'),
+    ).toBeInTheDocument();
+    expect(signup).toHaveBeenCalledWith(
+      expect.objectContaining({ accepted_tos: true, research_consent: true }),
     );
   });
 });
+
+/** Fill in the account form after the consent step, and submit it. */
+function signUpAsVisitor(): void {
+  fireEvent.change(screen.getByLabelText('Email'), {
+    target: { value: 'visitor@example.test' },
+  });
+  fireEvent.change(screen.getByLabelText(/^Nickname/), { target: { value: 'Visitor' } });
+  fireEvent.change(screen.getByLabelText(/^Password/), { target: { value: 'Visitor123' } });
+  fireEvent.change(screen.getByLabelText('Confirm Password'), {
+    target: { value: 'Visitor123' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
+}

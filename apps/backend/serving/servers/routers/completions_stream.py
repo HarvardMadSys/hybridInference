@@ -36,6 +36,7 @@ from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.upstream_limiter import EngineDeclined
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
 from serving.servers.routers.completions_cost import charge_kwargs
@@ -87,7 +88,9 @@ _SENTINEL: Any = object()
 
 def _extract_exception_status_code(exc: BaseException, default: int = 500) -> int:
     """Return the HTTP status carried by common upstream exception shapes."""
-    if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError)):
+    # A decline by an engine's admission process that nothing carried to the
+    # cloud: the request reached no engine, and the decline has no status.
+    if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
         return 503
 
     # Key-pool exhaustion raised before anything was sent: a local
@@ -248,16 +251,25 @@ class _TTFTTracker:
     untouched. The reference clock restarts when a fallback attempt
     begins, so ttft_ms measures the attempt that actually produced the
     first token rather than accumulating the failed attempts before it.
+
+    A second clock never restarts: from_entry_ms is the same first token
+    measured from the request's entry, what its client waited. The two
+    differ only for a request that left one upstream for another before
+    any output, such as a local engine's queue for the cloud.
     """
 
     def __init__(self, start_time: float) -> None:
+        self._entry = start_time
         self._start = start_time
         self._ttft_ms: int | None = None
+        self._from_entry_ms: int | None = None
 
     def maybe_record(self, has_meaningful_delta: bool) -> None:
         """Record TTFT if not already set and a meaningful delta is present."""
         if self._ttft_ms is None and has_meaningful_delta:
-            self._ttft_ms = int((time.time() - self._start) * 1000)
+            now = time.time()
+            self._ttft_ms = int((now - self._start) * 1000)
+            self._from_entry_ms = int((now - self._entry) * 1000)
             logger.debug(f"TTFT recorded: {self._ttft_ms}ms")
 
     def restart(self, new_start: float) -> None:
@@ -274,6 +286,21 @@ class _TTFTTracker:
     @property
     def ttft_ms(self) -> int | None:
         return self._ttft_ms
+
+    @property
+    def from_entry_ms(self) -> int | None:
+        """The first token's time from the request's entry; None before it."""
+        return self._from_entry_ms
+
+    def annotate(self, metadata: dict[str, Any]) -> None:
+        """Add ``ttft_from_entry_ms`` to a log row's metadata when it differs from ``ttft_ms``.
+
+        A row that changed upstream before its first token then keeps what its
+        client waited beside the serving attempt's own time; every other row
+        is left as it was.
+        """
+        if self._from_entry_ms is not None and self._from_entry_ms != self._ttft_ms:
+            metadata["ttft_from_entry_ms"] = self._from_entry_ms
 
 
 class StreamSession:
@@ -1093,6 +1120,7 @@ class StreamSession:
             )
 
         if self._log_store and not self._suppress_synthetic_logging:
+            self._ttft.annotate(self._metadata)
             self._completions_logger.schedule_log(
                 self._request_id,
                 {
@@ -1209,6 +1237,7 @@ class StreamSession:
                     **self._metadata,
                     **json_safe({k: v for k, v in exc_routing.items() if k != "upstream_cost_usd"}),
                 }
+            self._ttft.annotate(metadata_for_error)
             self._completions_logger.schedule_log(
                 self._request_id,
                 {
@@ -1360,6 +1389,7 @@ class StreamSession:
             if billed_usage is not None:
                 pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         metadata_for_log["terminal_state"] = terminal_state
+        self._ttft.annotate(metadata_for_log)
         if usage_estimated:
             metadata_for_log["usage_estimated"] = True
 

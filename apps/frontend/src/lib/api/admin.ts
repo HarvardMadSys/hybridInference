@@ -48,6 +48,13 @@ export interface AdminUser {
   usage_alltime_usd: number;
   usage_alltime_requests: number | null;
   usage_alltime_tokens: number | null;
+  /**
+   * All-time input, output and prompt-cache read token sums: null when the
+   * list was asked for without its usage totals, absent from an older gateway.
+   */
+  usage_alltime_prompt_tokens?: number | null;
+  usage_alltime_completion_tokens?: number | null;
+  usage_alltime_cache_read_tokens?: number | null;
   /** The user tags that apply to the account; absent from an older gateway. */
   tags?: string[];
 }
@@ -459,6 +466,15 @@ export async function unlinkUserSsoIdentity(
 export interface UserUsageTotals {
   requests: number;
   tokens: number;
+  /**
+   * All-time input, output and prompt-cache read token sums; absent from an
+   * older gateway, and null while the gateway is storing too many days again
+   * to read them. `cache_read_tokens` is the part of `prompt_tokens` read from
+   * a cache.
+   */
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  cache_read_tokens?: number | null;
 }
 
 export async function getBulkUsageTotals(userIds: string[], signal?: AbortSignal) {
@@ -1872,6 +1888,9 @@ interface ExportRequestsParams {
   source?: RequestSource;
   batchId?: string;
   includeContent?: boolean;
+  // A research export: only requests sent at or after their account's
+  // research consent. Accounts that never consented are left out.
+  researchConsent?: boolean;
 }
 
 /**
@@ -1899,6 +1918,7 @@ export async function exportRequests(params: ExportRequestsParams): Promise<void
   if (params.requestType) qs.set('request_type', params.requestType);
   setSourceParams(qs, { source: params.source, batchId: params.batchId });
   if (params.includeContent) qs.set('include_content', 'true');
+  if (params.researchConsent) qs.set('research_consent', 'true');
 
   const resp = await fetchWithAuth(API_BASE, `/admin/export/requests/link?${qs.toString()}`, {
     method: 'POST',

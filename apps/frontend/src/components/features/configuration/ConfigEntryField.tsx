@@ -20,6 +20,7 @@ import { DocumentEditor } from './DocumentEditor';
 import { ModelCatalogEditor } from './ModelCatalogEditor';
 import { NOT_A_LOGIN_FIELD } from './notALoginField';
 import { RoutingPolicyEditor } from './RoutingPolicyEditor';
+import { SiteConfigurationEditor } from './SiteConfigurationEditor';
 
 // Exported from here too, where the settings' other editors import it.
 export { NOT_A_LOGIN_FIELD };
@@ -278,13 +279,16 @@ export function ConfigEntryField({
     );
     // A JSON document is edited one value at a time; the text is its JSON view.
     // The model catalog has an editor of its own: models as cards, routes as rows.
-    // So does the routing policy: one card, each value under a readable name.
+    // So do the routing policy and the site configuration: one card, each
+    // value under a readable name, and the site's features as switches.
     const Editor =
       entry.key === 'MODEL_CATALOG'
         ? ModelCatalogEditor
         : entry.key === 'ROUTING_POLICY'
           ? RoutingPolicyEditor
-          : DocumentEditor;
+          : entry.key === 'SITE_CONFIGURATION'
+            ? SiteConfigurationEditor
+            : DocumentEditor;
     control = entry.document ? (
       <Editor
         entry={entry}

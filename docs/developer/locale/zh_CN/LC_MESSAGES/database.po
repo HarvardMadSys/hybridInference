@@ -589,6 +589,23 @@ msgstr ""
 "`users.login_name`（不区分大小写地唯一）登录。通过手机号注册的账号有 `users.phone`，没有邮箱。管理员为使用 API"
 " key 而创建的服务账号没有邮箱，也不能在浏览器中登录（`users.is_service_account`）。只有管理员能轮换其 key（Admin → Users，或 `POST /admin/service-accounts/{id}/rotate-key`）：key 保留原有的行、限额和历史，旧密钥立即失效。"
 
+#: ../developer/database.md:129
+msgid ""
+"`users.signup_consent` is what an account confirmed when it was created: "
+"`terms`, `research` (the terms and research consent, asked while "
+"`signup_research_consent` is on) or `none` (single sign-on, first-run "
+"setup, service accounts); NULL for an account created before it was "
+"recorded. `users.research_consent_at` is when the account consented to "
+"research use, at sign-up or later at sign-in. A research export takes "
+"only the requests it sent from then on; see [Distribution customization"
+"](distribution-customization.md#what-you-can-customize)."
+msgstr ""
+"`users.signup_consent` 记录账号创建时确认了什么：`terms`、`research`（条款加研究同意，在开启 "
+"`signup_research_consent` 期间询问）或 `none`（单点登录、首次运行设置、服务账号）；开始记录之前创建的账号为 "
+"NULL。`users.research_consent_at` "
+"是账号同意将数据用于研究的时间，可能在注册时，也可能在之后登录时。研究导出只包含账号从那时起发送的请求；见[发行版定制"
+"](distribution-customization.md#what-you-can-customize)。"
+
 #: ../developer/database.md:136
 msgid "Request logging and privacy"
 msgstr "请求日志与隐私"

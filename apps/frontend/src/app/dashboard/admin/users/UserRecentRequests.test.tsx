@@ -92,3 +92,49 @@ describe('UserRecentRequests paging', () => {
     await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[8]).toBe(true));
   });
 });
+
+describe('UserRecentRequests cache hit tokens', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(cleanup);
+
+  it("shows each request's cache hit tokens, a miss, and a count never reported", async () => {
+    mockPage({
+      requests: [
+        { ...makeRequest(0), prompt_tokens: 1200, cache_read_tokens: 1000 },
+        { ...makeRequest(1), prompt_tokens: 300, cache_read_tokens: 0 },
+        { ...makeRequest(2), prompt_tokens: 80, cache_read_tokens: null },
+        {
+          ...makeRequest(3),
+          prompt_tokens: null,
+          completion_tokens: null,
+          cache_read_tokens: null,
+          status_code: 500,
+        },
+      ],
+      total: 4,
+      has_more: false,
+    });
+
+    render(<UserRecentRequests userId="user_1" />);
+
+    expect(await screen.findByText('Cache hit')).toBeInTheDocument();
+    const hit = screen.getByTitle('1,000 of 1,200 input tokens read from the prompt cache');
+    expect(hit).toHaveTextContent('1,000');
+    expect(hit).toHaveTextContent('83%');
+    // A measured miss reads 0, not a dash.
+    const miss = screen.getByTitle('0 of 300 input tokens read from the prompt cache');
+    expect(miss).toHaveTextContent('0');
+    expect(miss).toHaveTextContent('0%');
+    // Not a miss: the provider did not say.
+    expect(screen.getByTitle('The provider reported no cache count')).toHaveTextContent('—');
+    // A failed request with no tokens at all: a bare dash.
+    const rows = screen.getAllByRole('row');
+    expect(rows).toHaveLength(5);
+    const failedCacheCell = rows[4].querySelectorAll('td')[4];
+    expect(failedCacheCell).toHaveTextContent('—');
+    expect(failedCacheCell).not.toHaveAttribute('title');
+  });
+});

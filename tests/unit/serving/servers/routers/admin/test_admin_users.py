@@ -109,6 +109,7 @@ async def admin_client(monkeypatch, mock_stores):
     response_store.delete_user_responses = AsyncMock(return_value=0)
     batch_store = MagicMock()
     batch_store.delete_user_batches = AsyncMock(return_value=0)
+    batch_store.clear_user_batch_pauses = AsyncMock(return_value=0)
 
     services = AppServices(
         router=router,
@@ -1410,11 +1411,13 @@ async def test_usage_totals_returned_by_default(admin_client):
     client, op_store, _log_store, _log = admin_client
 
     sc = {**_EMPTY_SC, "all": 1, "active": 1}
-    op_store.list_users.return_value = (
-        1,
-        [_user_row_with_usage(usage_alltime_requests=12, usage_alltime_tokens=3456)],
-        sc,
+    row = _user_row_with_usage(usage_alltime_requests=12, usage_alltime_tokens=3456)
+    row.update(
+        usage_alltime_prompt_tokens=3000,
+        usage_alltime_completion_tokens=456,
+        usage_alltime_cache_read_tokens=2400,
     )
+    op_store.list_users.return_value = (1, [row], sc)
 
     response = await client.get("/admin/users", headers=AUTH)
 
@@ -1422,6 +1425,9 @@ async def test_usage_totals_returned_by_default(admin_client):
     user = response.json()["users"][0]
     assert user["usage_alltime_requests"] == 12
     assert user["usage_alltime_tokens"] == 3456
+    assert user["usage_alltime_prompt_tokens"] == 3000
+    assert user["usage_alltime_completion_tokens"] == 456
+    assert user["usage_alltime_cache_read_tokens"] == 2400
 
 
 @pytest.mark.asyncio
@@ -2272,20 +2278,30 @@ async def test_lightweight_users_preserves_null_totals(admin_client):
     op_store.list_users.return_value = (1, [row], _EMPTY_SC)
     response = await client.get("/admin/users?include_usage_totals=false", headers=AUTH)
     assert response.status_code == 200
-    assert response.json()["users"][0]["usage_alltime_requests"] is None
-    assert response.json()["users"][0]["usage_alltime_tokens"] is None
+    user = response.json()["users"][0]
+    assert user["usage_alltime_requests"] is None
+    assert user["usage_alltime_tokens"] is None
+    # The token sums are left to the bulk totals as well.
+    assert user["usage_alltime_prompt_tokens"] is None
+    assert user["usage_alltime_completion_tokens"] is None
+    assert user["usage_alltime_cache_read_tokens"] is None
     assert op_store.list_users.call_args.kwargs["include_usage_totals"] is False
 
 
 @pytest.mark.asyncio
 async def test_bulk_usage_totals_requires_admin_and_bounds_request(admin_client):
     client, op_store, _, _ = admin_client
-    op_store.get_bulk_user_usage_totals = AsyncMock(
-        return_value={"u1": {"requests": 3, "tokens": 5}}
-    )
+    totals = {
+        "requests": 3,
+        "tokens": 5,
+        "prompt_tokens": 4,
+        "completion_tokens": 1,
+        "cache_read_tokens": 2,
+    }
+    op_store.get_bulk_user_usage_totals = AsyncMock(return_value={"u1": totals})
     response = await client.get("/admin/users/usage-totals?user_ids=u1", headers=AUTH)
     assert response.status_code == 200
-    assert response.json()["totals"]["u1"] == {"requests": 3, "tokens": 5}
+    assert response.json()["totals"]["u1"] == totals
     response = await client.get("/admin/users/usage-totals?user_ids=u1")
     assert response.status_code in (401, 403)
     response = await client.get(
@@ -2297,6 +2313,19 @@ async def test_bulk_usage_totals_requires_admin_and_bounds_request(admin_client)
     response = await client.get("/admin/users/usage-totals", headers=AUTH)
     assert response.json() == {"totals": {}}
     op_store.get_bulk_user_usage_totals.assert_awaited_once_with(["u1"])
+
+
+@pytest.mark.asyncio
+async def test_bulk_usage_totals_say_when_the_token_sums_are_not_available(admin_client):
+    """While the rollup stores many days again, the token sums are null, not 0."""
+    client, op_store, _, _ = admin_client
+    unavailable = {"prompt_tokens": None, "completion_tokens": None, "cache_read_tokens": None}
+    op_store.get_bulk_user_usage_totals = AsyncMock(
+        return_value={"u1": {"requests": 3, "tokens": 5, **unavailable}}
+    )
+    response = await client.get("/admin/users/usage-totals?user_ids=u1", headers=AUTH)
+    assert response.status_code == 200
+    assert response.json()["totals"]["u1"] == {"requests": 3, "tokens": 5, **unavailable}
 
 
 # ========================================================================
@@ -2476,6 +2505,55 @@ async def test_a_quota_needs_a_live_key_and_is_written_to_it(admin_client):
         "quota_monthly_cost_usd",
         "max_concurrent_requests",
     }
+
+
+@pytest.mark.asyncio
+async def test_a_changed_quota_lifts_the_quota_pauses_of_the_users_batches(admin_client):
+    """Raising a spent quota lets the user's paused batches run now, not at midnight UTC."""
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    op_store.update_key = AsyncMock()
+    batch_store = client._transport.app.state.services.batch_store
+
+    op_store.get_active_key_by_account.return_value = None
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"quota_daily_cost_usd": "5"})
+    assert resp.status_code == 409
+    # Nothing was changed, so nothing is lifted.
+    batch_store.clear_user_batch_pauses.assert_not_awaited()
+
+    op_store.get_active_key_by_account.return_value = {"id": 1}
+    batch_store.clear_user_batch_pauses.return_value = 2
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"quota_daily_cost_usd": "5"})
+    assert resp.status_code == 200, resp.text
+    lifted = [call.args for call in batch_store.clear_user_batch_pauses.await_args_list]
+    assert lifted == [(["u1"], "quota"), (["u1"], "monthly_quota")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pause_lift_does_not_fail_the_stored_change(admin_client):
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    op_store.update_key = AsyncMock()
+    op_store.get_active_key_by_account.return_value = {"id": 1}
+    batch_store = client._transport.app.state.services.batch_store
+    batch_store.clear_user_batch_pauses.side_effect = RuntimeError("database went away")
+
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"quota_daily_cost_usd": "5"})
+
+    assert resp.status_code == 200, resp.text
+    op_store.update_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_note_alone_lifts_no_batch_pause(admin_client):
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    batch_store = client._transport.app.state.services.batch_store
+
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"admin_note": "hello"})
+
+    assert resp.status_code == 200, resp.text
+    batch_store.clear_user_batch_pauses.assert_not_awaited()
 
 
 @pytest.mark.asyncio

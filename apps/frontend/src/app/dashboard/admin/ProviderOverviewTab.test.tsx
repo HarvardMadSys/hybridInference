@@ -115,6 +115,8 @@ describe('ProviderOverviewTab', () => {
     expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
     expect(screen.queryByText('Config')).not.toBeInTheDocument();
     expect(screen.queryByText('Custom')).not.toBeInTheDocument();
+    // Every provider can be edited, built-in or custom.
+    expect(screen.getByRole('button', { name: 'Edit OpenRouter' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Edit Acme' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete Acme' })).toBeDisabled();
     expect(screen.getByText('Remove linked model routes before deleting.')).toBeInTheDocument();
@@ -618,6 +620,72 @@ describe('ProviderOverviewTab', () => {
             probe_model_id: 'm-1',
           },
         ],
+      ]);
+    });
+  });
+
+  describe('editing a built-in provider', () => {
+    const ZAI: ProviderDefinitionItem = {
+      provider: 'zai',
+      display_name: 'ZAI',
+      adapter_kind: 'zai',
+      default_base_url: 'https://api.z.ai/api/paas/v4/',
+      source: 'built_in',
+      status: 'active',
+      keys_count: 1,
+      models_count: 4,
+      created_at: null,
+      updated_at: null,
+    };
+
+    function listing(provider: ProviderDefinitionItem) {
+      vi.mocked(listProviderDefinitions).mockResolvedValue({
+        adapter_kinds: ['openai_compat'],
+        providers: [provider],
+      });
+    }
+
+    it('renames it, leaving the Base URL to its routes', async () => {
+      listing(ZAI);
+      vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ZAI, display_name: 'Z.ai' });
+      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit ZAI' }));
+
+      const baseUrl = screen.getByLabelText('Base URL');
+      expect(baseUrl).toHaveValue('https://api.z.ai/api/paas/v4/');
+      expect(baseUrl).toBeDisabled();
+      expect(screen.getByRole('link', { name: 'Routing' })).toHaveAttribute(
+        'href',
+        '/dashboard/admin/routing',
+      );
+      expect(screen.queryByLabelText('API key')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Probe' })).toBeNull();
+
+      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: ' Z.ai ' } });
+      expect(screen.getByText('1 unsaved change')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes to ZAI' }));
+
+      await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
+      expect(vi.mocked(updateProviderDefinition).mock.calls).toEqual([
+        ['zai', { display_name: 'Z.ai' }],
+      ]);
+      expect(toast.success).toHaveBeenCalledWith('Provider updated');
+    });
+
+    it('renames one whose routes name no Base URL the registry can show', async () => {
+      listing({ ...ZAI, default_base_url: '' });
+      vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ZAI, display_name: 'Z.ai' });
+      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit ZAI' }));
+
+      expect(screen.getByLabelText('Base URL')).toHaveAttribute('placeholder', 'Set by each route');
+      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Z.ai' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes to ZAI' }));
+
+      await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(vi.mocked(updateProviderDefinition).mock.calls).toEqual([
+        ['zai', { display_name: 'Z.ai' }],
       ]);
     });
   });

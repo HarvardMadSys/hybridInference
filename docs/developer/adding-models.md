@@ -69,6 +69,7 @@ Most fields can also be set on a route, where the route's value wins. `id` and
 | `processor` | string | auto | Output processor for `OpenAICompatAdapter`: `default`, `glm`, `qwen_coder` or `think_block` |
 | `extra_body` | dict | | Fields merged into OpenAI-compatible request bodies; core fields and client parameters win |
 | `priority_scheduling` | bool | false | Normally set per route; see [Prioritizing decode on an sglang route](add-local-model.md#prioritizing-decode-on-an-sglang-route) |
+| `admission` | string | | Which admission process answers at this endpoint in the engine's place. `"nimbus"`: a Nimbus router in admission-only mode beside the engine; its 409 with a `nimbus` object in the body is read as a decline, a request that reached no engine, and not as an upstream error. Route-level only |
 | `route_metadata` | dict | | Free-form metadata for routing strategies |
 | `pricing` | dict | zeros | `prompt`, `completion`, `input_cache_reads` and `input_cache_writes` per 1M tokens; `request` per request; `image` per image |
 | `pricing_currency` | string | `USD` | `USD` or `CNY`, for `pricing` and `pricing_schedule`; see [Accounting Currency](accounting.md) |

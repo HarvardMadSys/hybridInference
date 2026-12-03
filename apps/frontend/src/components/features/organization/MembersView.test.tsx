@@ -350,6 +350,17 @@ describe('the members of the organization', () => {
     expect(today()).toHaveValue(null);
   });
 
+  it('goes straight to a typed page', () => {
+    answer({ total: 500, members: [LEI] });
+
+    render(<MembersView />);
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Go to page' }), {
+      target: { value: '4' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    expect(asked()).toMatchObject({ offset: 150 });
+  });
+
   it('searches once the typing pauses, from the first page', async () => {
     answer({ total: 120, members: [LEI] });
 

@@ -50,6 +50,8 @@ GUARDED = {
     "signup_enabled",
     "signup_require_email_verification",
     "signup_admin_notify_enabled",
+    # What new users consent to: the research version of the terms.
+    "signup_research_consent",
     "log_full_payload",
     "log_rejected_requests",
     "user_concurrency_free",

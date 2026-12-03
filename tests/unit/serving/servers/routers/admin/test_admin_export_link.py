@@ -357,12 +357,27 @@ async def test_the_link_names_the_download_route_wherever_the_router_is_mounted(
     assert download.status_code == 200
 
 
-def test_only_a_json_true_turns_a_flag_on():
+@pytest.mark.parametrize("flag", ["include_content", "research_consent"])
+def test_only_a_json_true_turns_a_flag_on(flag):
     claims = export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC), end_time=datetime(2024, 12, 31, tzinfo=UTC)
     ).to_claims()
 
-    assert export.ExportFilters.from_claims({**claims, "include_content": True}).include_content
+    assert getattr(export.ExportFilters.from_claims({**claims, flag: True}), flag) is True
     for written in ("false", "true", 1, None):
-        filters = export.ExportFilters.from_claims({**claims, "include_content": written})
-        assert filters.include_content is False
+        filters = export.ExportFilters.from_claims({**claims, flag: written})
+        assert getattr(filters, flag) is False
+
+
+def test_a_link_keeps_the_research_filter_it_was_issued_with():
+    filters = export.ExportFilters(
+        start_time=datetime(2024, 1, 1, tzinfo=UTC),
+        end_time=datetime(2024, 12, 31, tzinfo=UTC),
+        research_consent=True,
+    )
+    assert export.ExportFilters.from_claims(filters.to_claims()) == filters
+
+    # A link issued before the filter existed names no such claim: it exports
+    # what it was issued for, every account's requests.
+    older = {k: v for k, v in filters.to_claims().items() if k != "research_consent"}
+    assert export.ExportFilters.from_claims(older).research_consent is False

@@ -413,6 +413,11 @@ def display_category_sql(alias: str) -> str:
     END)"""
 
 
+#: A batch held back for its owner (``pause_user_batches``): one that would
+#: run but for its pause. Over ``batch_jobs AS j``.
+_PAUSED_JOB_SQL = "(j.status IN ('validating', 'in_progress') AND j.paused_until > now())"
+
+
 def _claimable_job_sql(alias: str) -> str:
     """The one predicate for a batch whose items may be claimed now."""
     return (
@@ -3763,6 +3768,261 @@ class BatchStore:
             )
         return {
             row["model_id"]: {"running": row["running"], "queued": row["queued"]} for row in rows
+        }
+
+    async def health(
+        self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
+    ) -> dict[str, Any]:
+        """What batch work is doing across the deployment, for the admin console.
+
+        Read from the database, so every process's work is in it; the
+        process-local state (a model a worker cools down, say) is the
+        scheduler's own (``BatchScheduler.status_snapshot``).
+
+        Returns:
+            ``models``: one row per model with an open item: ``running`` (live
+            leases), ``stalled`` (running, lease run out: its worker stopped
+            without handing it back, and another takes it over), ``ready``
+            (queued, due, in a batch items may be claimed from: waiting only
+            for capacity), ``backing_off`` (queued, waiting out a retry
+            backoff or a capacity wait), ``paused`` (queued in a batch paused
+            for its owner's quota, budget or role), ``held`` (queued in a batch
+            nothing may be claimed from for another reason: still being
+            prepared, cancelling, being deleted, its window just closed),
+            ``retrying`` (queued after a failed attempt), ``ready_owners``
+            (the owners of the ready items: each runs only their role's batch
+            quota at a time per worker), ``oldest_ready_at`` (when the
+            longest-waiting ready item was created) and ``next_retry_at``.
+
+            ``interactive``: the interactive requests in flight per canonical
+            model id, as every process last published them within
+            ``load_ttl_seconds`` (the age past which the workers stop counting
+            a process's rows): what batch work on the model yields to.
+
+            ``workers``: one row per worker that holds a running item or
+            published its heartbeat within ``seen_seconds``: ``running``,
+            ``stalled``, ``lease_expires_at`` (its earliest lease) and
+            ``seen_at`` (its last heartbeat; None for a worker that never
+            published one, or not lately).
+
+            ``paused``: one row per pause reason: ``batches``, ``users``,
+            ``until`` (the latest).
+
+            ``recent``: the attempts of unfinished batches that ended within
+            ``recent_seconds``, one row per ``outcome`` and error ``code``,
+            with ``attempts``. Only unfinished batches, so the read stays on
+            the attempts index; a finished batch's outcome is in its counts.
+        """
+        async with self._pool.acquire() as conn:
+            models = await conn.fetch(
+                f"""
+                SELECT i.model_id,
+                       count(*) FILTER (
+                           WHERE i.status = 'running' AND i.lease_expires_at > now()
+                       ) AS running,
+                       count(*) FILTER (
+                           WHERE i.status = 'running' AND i.lease_expires_at <= now()
+                       ) AS stalled,
+                       count(*) FILTER (
+                           WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
+                             AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
+                       ) AS ready,
+                       count(*) FILTER (
+                           WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
+                             AND i.next_attempt_at > now()
+                       ) AS backing_off,
+                       count(*) FILTER (
+                           WHERE i.status = 'queued' AND {_PAUSED_JOB_SQL}
+                       ) AS paused,
+                       count(*) FILTER (
+                           WHERE i.status = 'queued' AND NOT {_claimable_job_sql("j")}
+                             AND NOT COALESCE({_PAUSED_JOB_SQL}, false)
+                       ) AS held,
+                       count(*) FILTER (
+                           WHERE i.status = 'queued' AND i.attempts > 0
+                       ) AS retrying,
+                       count(DISTINCT j.user_id) FILTER (
+                           WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
+                             AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
+                       ) AS ready_owners,
+                       min(i.created_at) FILTER (
+                           WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
+                             AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
+                       ) AS oldest_ready_at,
+                       min(i.next_attempt_at) FILTER (
+                           WHERE i.status = 'queued' AND i.next_attempt_at > now()
+                       ) AS next_retry_at
+                FROM batch_items AS i
+                JOIN batch_jobs AS j ON j.id = i.batch_id
+                WHERE i.status IN ('queued', 'running')
+                GROUP BY i.model_id
+                ORDER BY i.model_id
+                """
+            )
+            interactive = await conn.fetch(
+                """
+                SELECT model_id, sum(in_flight)::int AS in_flight
+                FROM batch_interactive_load
+                WHERE updated_at > now() - make_interval(secs => $1) AND model_id <> ''
+                GROUP BY model_id
+                """,
+                float(load_ttl_seconds),
+            )
+            workers = await conn.fetch(
+                """
+                WITH holders AS (
+                    SELECT claimed_by AS worker_id,
+                           count(*) FILTER (WHERE lease_expires_at > now()) AS running,
+                           count(*) FILTER (WHERE lease_expires_at <= now()) AS stalled,
+                           min(lease_expires_at) AS lease_expires_at
+                    FROM batch_items
+                    WHERE status = 'running' AND claimed_by IS NOT NULL
+                    GROUP BY claimed_by
+                ),
+                seen AS (
+                    SELECT process_id AS worker_id, max(updated_at) AS seen_at
+                    FROM batch_interactive_load
+                    WHERE updated_at > now() - make_interval(secs => $1)
+                    GROUP BY process_id
+                )
+                SELECT COALESCE(h.worker_id, s.worker_id) AS worker_id,
+                       COALESCE(h.running, 0) AS running,
+                       COALESCE(h.stalled, 0) AS stalled,
+                       h.lease_expires_at,
+                       s.seen_at
+                FROM holders AS h
+                FULL JOIN seen AS s ON s.worker_id = h.worker_id
+                ORDER BY 1
+                """,
+                float(seen_seconds),
+            )
+            paused = await conn.fetch(
+                f"""
+                SELECT COALESCE(j.paused_reason, 'other') AS reason,
+                       count(*) AS batches,
+                       count(DISTINCT j.user_id) AS users,
+                       max(j.paused_until) AS until
+                FROM batch_jobs AS j
+                WHERE {_PAUSED_JOB_SQL}
+                GROUP BY 1
+                ORDER BY 1
+                """
+            )
+            recent = await conn.fetch(
+                """
+                SELECT a.outcome, a.error->>'code' AS code, count(*) AS attempts
+                FROM batch_jobs AS j
+                JOIN batch_attempts AS a ON a.batch_id = j.id
+                WHERE j.status IN ('validating', 'in_progress', 'finalizing', 'cancelling')
+                  AND a.finished_at > now() - make_interval(secs => $1)
+                GROUP BY 1, 2
+                ORDER BY 3 DESC, 1, 2
+                """,
+                float(recent_seconds),
+            )
+        return {
+            "models": [dict(row) for row in models],
+            "interactive": {row["model_id"]: row["in_flight"] for row in interactive},
+            "workers": [dict(row) for row in workers],
+            "paused": [dict(row) for row in paused],
+            "recent": [dict(row) for row in recent],
+        }
+
+    async def item_diagnostics(
+        self,
+        batch_id: str,
+        *,
+        status: str | None = None,
+        after: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """A page of a batch's items as the worker sees them, without their content.
+
+        No request or response: what the item is doing, which needs no
+        ``db_store_full_content``. In submission order, optionally of one
+        ``status``: ``id, custom_id, model_id, status, attempts,
+        next_attempt_at, claimed_by, lease_expires_at, started_at,
+        completed_at, status_code, error`` (``{code, message, status}`` of the
+        last attempt, the message cut at 500 characters), ``prompt_tokens,
+        completion_tokens, cost_usd, cost_status, request_id``.
+
+        Returns:
+            ``(rows, more)``.
+        """
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, custom_id, model_id, status, attempts, next_attempt_at,
+                       claimed_by, lease_expires_at, started_at, completed_at, status_code,
+                       error->>'code' AS error_code,
+                       left(error->>'message', 500) AS error_message,
+                       error->'status' AS error_status,
+                       prompt_tokens, completion_tokens, cost_usd, cost_status, request_id
+                FROM batch_items
+                WHERE batch_id = $1 AND id > $2 AND ($3::text IS NULL OR status = $3)
+                ORDER BY id
+                LIMIT $4
+                """,
+                batch_id,
+                after,
+                status,
+                limit + 1,
+            )
+        page = []
+        for row in rows[:limit]:
+            item = dict(row)
+            code = item.pop("error_code")
+            message = item.pop("error_message")
+            error_status = _load_json(item.pop("error_status"))
+            item["error"] = (
+                None
+                if code is None and message is None
+                else {
+                    "code": code,
+                    "message": message,
+                    "status": error_status if isinstance(error_status, int) else None,
+                }
+            )
+            item["cost_usd"] = float(item["cost_usd"]) if item["cost_usd"] is not None else None
+            page.append(item)
+        return page, len(rows) > limit
+
+    async def item_breakdown(self, batch_id: str) -> dict[str, list[dict[str, Any]]]:
+        """How a batch's items stand and how its attempts went, counted by error code.
+
+        Returns:
+            ``items``: one row per item ``status`` and the ``code`` of its last
+            error (None without one), with ``items`` and their ``attempts``.
+            ``attempts``: one row per attempt ``outcome`` (``succeeded``,
+            ``failed``, ``retry``, ``released``, ``abandoned``; None while
+            running) and error ``code``, with ``attempts``: the retries an item
+            went through even when it succeeded in the end.
+        """
+        async with self._pool.acquire() as conn:
+            items = await conn.fetch(
+                """
+                SELECT status, error->>'code' AS code, count(*) AS items,
+                       sum(attempts)::bigint AS attempts
+                FROM batch_items
+                WHERE batch_id = $1
+                GROUP BY 1, 2
+                ORDER BY 3 DESC, 1, 2
+                """,
+                batch_id,
+            )
+            attempts = await conn.fetch(
+                """
+                SELECT outcome, error->>'code' AS code, count(*) AS attempts
+                FROM batch_attempts
+                WHERE batch_id = $1
+                GROUP BY 1, 2
+                ORDER BY 3 DESC, 1, 2
+                """,
+                batch_id,
+            )
+        return {
+            "items": [dict(row) for row in items],
+            "attempts": [dict(row) for row in attempts],
         }
 
     # -- internals ---------------------------------------------------------------

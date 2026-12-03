@@ -691,9 +691,11 @@ def read_host() -> dict[str, Any]:
     }
 
 
-def fetch(url: str) -> str:
-    """The body at *url*, within five seconds."""
-    req = urllib.request.Request(url, headers={"User-Agent": "openinfra-reporter/1.0"})
+def fetch(url: str, headers: dict[str, str] | None = None) -> str:
+    """The body at *url*, within five seconds, sent with *headers*."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "openinfra-reporter/1.0", **(headers or {})}
+    )
     with urllib.request.urlopen(req, timeout=5) as response:
         return response.read().decode("utf-8", "replace")
 
@@ -815,7 +817,13 @@ def prom_grouped_sum(
     name: str,
     extra: dict[str, str] | None = None,
 ) -> float | None:
-    """The sum over the label sets of *name*, each the mean of its parallel ranks' replicas."""
+    """The sum over the label sets of *name*, each the mean of its parallel ranks' replicas.
+
+    A rank that reports 0 where another reports a value does not count that
+    series and is no replica: SGLang exports ``prefill_effective_tokens_total``
+    from every TP rank, but only rank 0 counts it, so averaging the ranks
+    halved a TP=2 engine's prompt-token rates. Such zeros are left out.
+    """
     groups: dict[tuple[tuple[str, str], ...], list[float]] = defaultdict(list)
     for n, labels, v in samples:
         if n != name:
@@ -830,7 +838,12 @@ def prom_grouped_sum(
         groups[key].append(v)
     if not groups:
         return None
-    return sum(sum(vals) / len(vals) for vals in groups.values())
+
+    def replica_mean(vals: list[float]) -> float:
+        counted = [v for v in vals if v != 0]
+        return sum(counted) / len(counted) if counted else 0.0
+
+    return sum(replica_mean(vals) for vals in groups.values())
 
 
 def prom_hist_parts(
@@ -882,6 +895,7 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
     )
     kv_bytes = prom_info_label(samples, "vllm:cache_config_info", "kv_cache_memory_bytes")
     kv_cache_gb = round(kv_bytes / 1024**3, 2) if kv_bytes else None
+    offload = _vllm_kv_offload(samples)
 
     out: dict[str, Any] = {
         "engine": "vllm",
@@ -937,27 +951,19 @@ def parse_vllm_prom(body: str) -> dict[str, Any]:
         "http_error_total": _sum_http_status(samples, ("4xx", "5xx")),
         # Cache SOURCE, which vLLM breaks out and the dashboard has columns for.
         # prompt_tokens_cached_by_source_total names the tier a cached prompt
-        # token came from: "device" is the on-GPU prefix cache and "host" is
-        # the CPU tier of KV offloading, sglang's device and host caches. An
-        # older vLLM has only prompt_tokens_by_source_total, where
-        # local_cache_hit is the GPU cache and external_kv_transfer whatever a
-        # KV connector supplied. Both read 0 rather than absent, so the column
-        # is an honest zero, not a gap.
+        # token came from: "device" is the on-GPU prefix cache, sglang's device
+        # cache. An older vLLM has only prompt_tokens_by_source_total, where
+        # local_cache_hit is the GPU cache. The host column is
+        # _vllm_host_cached_tokens(). Both read 0 rather than absent, so the
+        # column is an honest zero, not a gap.
         "device_cached_tokens_total": _first_present(
-            prom_sum_label(
-                samples, "vllm:prompt_tokens_cached_by_source_total", "source", "device"
-            ),
+            prom_sum_label(samples, _VLLM_CACHED_BY_SOURCE, "source", "device"),
             prom_sum_label(
                 samples, "vllm:prompt_tokens_by_source_total", "source", "local_cache_hit"
             ),
         ),
-        "host_cached_tokens_total": _first_present(
-            prom_sum_label(samples, "vllm:prompt_tokens_cached_by_source_total", "source", "host"),
-            prom_sum_label(
-                samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
-            ),
-        ),
-        **_vllm_kv_offload(samples),
+        "host_cached_tokens_total": _vllm_host_cached_tokens(samples),
+        **offload,
         **_latency_fields(
             samples,
             ttft="vllm:time_to_first_token_seconds",
@@ -1009,20 +1015,114 @@ def _first_present(*values: float | None) -> float | None:
     return next((v for v in values if v is not None), None)
 
 
+_VLLM_CACHED_BY_SOURCE = "vllm:prompt_tokens_cached_by_source_total"
+
+
+def _vllm_host_cached_tokens(samples: list[tuple[str, dict[str, str], float]]) -> float | None:
+    """Cached prompt tokens whose KV came from outside the GPU, for the host column.
+
+    The page splits cached prompt tokens into the GPU cache and the host cache,
+    so this is every source of ``prompt_tokens_cached_by_source_total`` but
+    "device": the CPU tier's "host" hits, and those of any other KV
+    connector. A connector that names no tier, LMCache or NIXL for instance,
+    counts its hits as "external_unspecified". An older vLLM has only
+    ``prompt_tokens_by_source_total``, whose external_kv_transfer is the same
+    tokens. Load-backs are the CPU tier's hits alone (see _vllm_kv_offload()).
+    """
+    vals = [
+        v
+        for n, labels, v in samples
+        if n == _VLLM_CACHED_BY_SOURCE and labels.get("source") not in (None, "device")
+    ]
+    if vals:
+        return sum(vals)
+    return prom_sum_label(
+        samples, "vllm:prompt_tokens_by_source_total", "source", "external_kv_transfer"
+    )
+
+
+def _label_number(labels: dict[str, str], key: str) -> float | None:
+    """A numeric label, or None when it is absent, empty, "None" or not a number."""
+    raw = labels.get(key)
+    if raw in (None, "", "None"):
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _vllm_offload_pools(
+    samples: list[tuple[str, dict[str, str], float]],
+) -> dict[str, tuple[float, float | None]]:
+    """Each engine's CPU tier, as its (tokens, bytes), keyed by the ``engine`` label.
+
+    Every engine of a data-parallel server reports its own pool on
+    ``vllm:kv_offload_config_info``, so the server's tier is their sum, not
+    the first engine's.
+    """
+    pools: dict[str, tuple[float, float | None]] = {}
+    for name, labels, _v in samples:
+        if name != "vllm:kv_offload_config_info":
+            continue
+        tokens = _label_number(labels, "cpu_kv_cache_size_tokens")
+        if not tokens:
+            continue
+        size = _label_number(labels, "cpu_kv_cache_size_bytes")
+        engine = labels.get("engine", "")
+        held_tokens, held_bytes = pools.get(engine, (0.0, 0.0))
+        pools[engine] = (
+            held_tokens + tokens,
+            None if size is None or held_bytes is None else held_bytes + size,
+        )
+    return pools
+
+
+def _vllm_offload_stored_bytes(
+    samples: list[tuple[str, dict[str, str], float]], engine: str | None
+) -> float | None:
+    """The bytes *engine* has backed up to its CPU tier, or None without a counter.
+
+    ``vllm:kv_offload_store_bytes_total`` appears with the engine's first
+    store; ``vllm:kv_offload_total_bytes_total{transfer_type="GPU_to_CPU"}``,
+    which vLLM deprecated for it and still mirrors, exists from the start.
+    *engine* None takes every engine's series.
+    """
+    for name, extra in (
+        ("vllm:kv_offload_store_bytes_total", {}),
+        ("vllm:kv_offload_total_bytes_total", {"transfer_type": "GPU_to_CPU"}),
+    ):
+        vals = [
+            v
+            for n, labels, v in samples
+            if n == name
+            and (engine is None or labels.get("engine", "") == engine)
+            and all(labels.get(k) == val for k, val in extra.items())
+        ]
+        if vals:
+            return sum(vals)
+    return None
+
+
 def _vllm_kv_offload(samples: list[tuple[str, dict[str, str], float]]) -> dict[str, Any]:
     """vLLM's CPU tier of KV offloading, in the fields sglang's HiCache fills.
 
     With ``--kv-offloading-size`` (the native OffloadingConnector), vLLM keeps
     evicted KV blocks in host DRAM and loads them back on a prefix hit, which
-    is what sglang's hierarchical cache does. It reports the tier differently:
+    is what sglang's hierarchical cache does. It reports the tier differently,
+    and per engine, so a data-parallel server's figures are its engines' sums:
 
     - The pool's size is a label on ``vllm:kv_offload_config_info``, in tokens
       (``cpu_kv_cache_size_tokens``) and bytes.
-    - Traffic is counted in bytes per direction,
-      ``vllm:kv_offload_total_bytes_total{transfer_type}``. Divided by the
-      pool's bytes per token it becomes sglang's token counters: GPU_to_CPU is
-      a backup (``hicache_backup_tokens_total``), CPU_to_GPU a load-back
-      (``load_back_tokens_total``).
+    - Backups are counted in bytes, by ``vllm:kv_offload_store_bytes_total``
+      (see :func:`_vllm_offload_stored_bytes`). Divided by the pool's bytes
+      per token they become sglang's ``hicache_backup_tokens_total``.
+    - Load-backs are the tier's hits, the "host" source of
+      ``prompt_tokens_cached_by_source_total``: each is a token loaded back
+      to the GPU, which is sglang's ``load_back_tokens_total``. vLLM's load
+      bytes cannot stand in for them. On an MLA model with tensor parallelism
+      the pool holds one copy of each block, written by one GPU and read by
+      every GPU, so the load bytes count each load once per GPU.
 
     - vLLM exports no fill. ``vllm:kv_offload_cpu_cache_usage_perc`` is not
       one: it counts the chunks pinned by transfers in flight and leaves out
@@ -1030,34 +1130,39 @@ def _vllm_kv_offload(samples: list[tuple[str, dict[str, str], float]]) -> dict[s
       idle engine whose pool is full. The fill is derived instead: the pool
       stores a block once and frees it only to make room (LRU), so what it
       holds is every token backed up since the engine started, up to the
-      pool's size. That is exact until the pool fills, and the pool stays
-      full from then on. sglang's ``hicache_host_used_tokens`` counts the
-      same thing, the tokens held in host memory.
+      pool's size, taken per engine. sglang's ``hicache_host_used_tokens``
+      counts the same thing, the tokens held in host memory. It is
+      approximate on hybrid and sliding-window models, whose pool vLLM sizes
+      in tokens for requests of the maximum length, and it stays high after
+      the prefix cache is reset, until the engine restarts.
 
     vLLM has no eviction counter, so evict_tokens_total stays absent and its
     series blank rather than zero. An engine without KV offloading has none of
     these series, and gets none of the fields.
     """
-    out: dict[str, Any] = {}
-    host_tokens = prom_info_label(
-        samples, "vllm:kv_offload_config_info", "cpu_kv_cache_size_tokens"
-    )
-    host_bytes = prom_info_label(samples, "vllm:kv_offload_config_info", "cpu_kv_cache_size_bytes")
-    if host_tokens:
-        out["hicache_host_total"] = host_tokens
-    if host_tokens and host_bytes:
-        bytes_per_token = host_bytes / host_tokens
-        for direction, key in (
-            ("CPU_to_GPU", "loadback_tokens_total"),
-            ("GPU_to_CPU", "backup_tokens_total"),
-        ):
-            moved = prom_sum_label(
-                samples, "vllm:kv_offload_total_bytes_total", "transfer_type", direction
-            )
-            if moved is not None:
-                out[key] = moved / bytes_per_token
-        if "backup_tokens_total" in out:
-            out["hicache_host_used"] = round(min(out["backup_tokens_total"], host_tokens))
+    pools = _vllm_offload_pools(samples)
+    if not pools:
+        return {}
+    out: dict[str, Any] = {"hicache_host_total": sum(tokens for tokens, _ in pools.values())}
+    sized = [(engine, tokens, size) for engine, (tokens, size) in pools.items() if size]
+    if len(sized) < len(pools):
+        # A pool without a byte size has no bytes per token, so its backups
+        # can't be counted, and a server total without them would read low.
+        sized = []
+    backed_up: list[tuple[float, float]] = []
+    for engine, tokens, size in sized:
+        stored = _vllm_offload_stored_bytes(samples, engine)
+        if stored is None and len(pools) == 1:
+            # A lone pool owns every store counter, whatever their engine label says.
+            stored = _vllm_offload_stored_bytes(samples, None)
+        if stored is not None:
+            backed_up.append((stored * tokens / size, tokens))
+    if backed_up:
+        out["backup_tokens_total"] = sum(tokens for tokens, _ in backed_up)
+        out["hicache_host_used"] = round(sum(min(tokens, pool) for tokens, pool in backed_up))
+    loaded = prom_sum_label(samples, _VLLM_CACHED_BY_SOURCE, "source", "host")
+    if loaded is not None:
+        out["loadback_tokens_total"] = loaded
     return out
 
 
@@ -1318,6 +1423,11 @@ def connection_refused(exc: BaseException) -> bool:
 
 
 _no_metrics_noted: set[str] = set()
+#: Each engine whose /v1/loads refused its key: when to ask it again (time.monotonic()).
+_loads_refused_until: dict[str, float] = {}
+#: Seconds a refused /v1/loads is left alone, read from /metrics, before it is asked again.
+LOADS_RETRY_S = 300.0
+_no_api_key_noted: set[str] = set()
 #: Each repeating failure's last report and the reports held back since.
 _error_log: dict[str, tuple[float, int]] = {}
 #: Seconds between reports of one failure; main() sets it from --log-interval.
@@ -1352,6 +1462,71 @@ def note_no_sibling_metrics(target: dict[str, Any], url: str, why: str) -> None:
         file=sys.stderr,
         flush=True,
     )
+
+
+def engine_api_key(target: dict[str, Any]) -> str | None:
+    """The API key the engine wants on ``/v1/loads``: the variable ``api_key_env`` names.
+
+    SGLang started with ``--api-key`` answers ``/v1/loads`` with 401 to a
+    request without it, while ``/metrics`` stays open. The key is read from the
+    environment (the service's ``reporter.env``), never from the node
+    configuration, so that file holds no secret.
+    """
+    name = target.get("api_key_env")
+    if not name:
+        return None
+    key = os.environ.get(str(name), "").strip()
+    if key:
+        return key
+    ident = target.get("id") or target["url"]
+    if ident not in _no_api_key_noted:
+        _no_api_key_noted.add(ident)
+        print(
+            f"sglang {ident}: api_key_env names {name}, which is not set; "
+            "/v1/loads is asked without a key",
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
+def fetch_engine(target: dict[str, Any]) -> tuple[str, str | None]:
+    """The engine's scrape and the sibling ``/metrics`` still to overlay on it, if any.
+
+    ``/v1/loads`` goes with the engine's API key when one is configured. When it
+    refuses (401 or 403: the engine wants a key the reporter does not have),
+    the sibling ``/metrics``, which SGLang never guards, is read in its place,
+    so the engine keeps reporting what ``/metrics`` has. A refused ``/v1/loads``
+    is asked again only every ``LOADS_RETRY_S``, not on every flush; the log
+    says when it starts refusing and when it answers again.
+    """
+    url = target["url"]
+    metrics_url = sibling_metrics_url(url)
+    if metrics_url is None:
+        return fetch(url), None
+    ident = target.get("id") or url
+    if time.monotonic() < _loads_refused_until.get(ident, -math.inf):
+        return fetch(metrics_url), None
+    key = engine_api_key(target)
+    try:
+        body = fetch(url, {"Authorization": f"Bearer {key}"}) if key else fetch(url)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401, 403):
+            raise
+        if ident not in _loads_refused_until:
+            print(
+                f"sglang {ident}: {url} answered HTTP {exc.code}; read from {metrics_url} "
+                f"instead, asking again every {LOADS_RETRY_S:.0f}s, without waiting tokens, "
+                "running-batch tokens or max running requests -- set api_key_env in the node "
+                "configuration to a variable holding the engine's --api-key",
+                file=sys.stderr,
+                flush=True,
+            )
+        _loads_refused_until[ident] = time.monotonic() + LOADS_RETRY_S
+        return fetch(metrics_url), None
+    if _loads_refused_until.pop(ident, None) is not None:
+        print(f"sglang {ident}: {url} answers again", file=sys.stderr, flush=True)
+    return body, metrics_url
 
 
 def parse_sglang_body(body: str) -> dict[str, Any]:
@@ -1745,9 +1920,8 @@ def scrape(args: argparse.Namespace, targets: list[dict[str, str]]) -> dict[str,
 
     def sglang_job(target: dict[str, str]) -> None:
         try:
-            body = fetch(target["url"])
+            body, metrics_url = fetch_engine(target)
             parsed = parse_sglang_body(body)
-            metrics_url = sibling_metrics_url(target["url"])
             if metrics_url:
                 try:
                     extra = parse_sglang_prom(fetch(metrics_url))

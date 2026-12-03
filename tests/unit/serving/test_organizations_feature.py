@@ -95,6 +95,10 @@ async def test_turning_off_is_refused_while_an_organization_exists():
     with pytest.raises(HTTPException) as refused:
         await organizations.refuse_turning_off(store, _site({"organizations": False}))
     assert refused.value.status_code == 409
+    # The console matches this sentence to mark its Organizations switch.
+    assert refused.value.detail.startswith(
+        "Organizations cannot be turned off while one exists. Delete each organization first ("
+    )
     assert "Org 0" in refused.value.detail
     assert "and 2 more" in refused.value.detail
 

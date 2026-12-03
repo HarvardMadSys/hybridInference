@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BatchesTab } from './BatchesTab';
 import {
   adminCancelBatch,
+  getAdminBatchItems,
   getAdminBatchRequests,
   getBatchSummary,
   listAllBatches,
@@ -17,6 +18,9 @@ vi.mock('@/lib/api/batches', () => ({
   listAllBatches: vi.fn(),
   adminCancelBatch: vi.fn(),
   getAdminBatchRequests: vi.fn(),
+  // The live health section and a batch's diagnosis have tests of their own.
+  getBatchHealth: vi.fn(() => new Promise(() => {})),
+  getAdminBatchItems: vi.fn(() => new Promise(() => {})),
   isCancellable: (batch: { status: string }) => batch.status === 'in_progress',
 }));
 const confirmRequests = vi.hoisted(() => [] as { run: () => Promise<void> }[]);
@@ -430,6 +434,33 @@ describe('Finish estimate and prompts', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Hide prompts' }));
     await waitFor(() => expect(screen.queryByTestId('request-req-1')).toBeNull());
+  });
+
+  it("diagnoses a batch's requests without their prompts, one panel at a time", async () => {
+    vi.mocked(listAllBatches).mockResolvedValue(page('slow-batch'));
+    vi.mocked(getAdminBatchRequests).mockResolvedValue({
+      object: 'list',
+      data: [],
+      has_more: false,
+      last_id: null,
+    });
+    render(<BatchesTab />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Diagnose' }));
+    expect(screen.getByTestId('diagnostics-slow-batch')).toBeInTheDocument();
+    expect(getAdminBatchItems).toHaveBeenCalledWith('slow-batch', { status: '', after: 0 });
+    expect(getAdminBatchRequests).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Prompts' }));
+    expect(await screen.findByTestId('requests-slow-batch')).toBeInTheDocument();
+    expect(screen.queryByTestId('diagnostics-slow-batch')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Diagnose' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hide prompts' }));
+    await waitFor(() => expect(screen.queryByTestId('requests-slow-batch')).toBeNull());
   });
 
   it('says so where the gateway keeps no prompts', async () => {

@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
+from serving.auth import research_consent
 from serving.auth.browser_sessions import complete_sign_in, hash_refresh_token, prepare_sign_in
 from serving.auth.signup_policy import allowlist_is_empty, is_public_signup_enabled
 from serving.config.settings import get_signup_notify_emails, settings
@@ -257,6 +258,10 @@ async def phone_signup(
         )
     if not body.accepted_tos:
         raise HTTPException(400, "You must agree to the Terms of Service to create an account")
+    # Before the code is spent, so a refused request leaves it usable.
+    signup_consent = research_consent.signup_consent(research_consent=body.research_consent)
+    if signup_consent is None:
+        raise HTTPException(400, research_consent.SIGNUP_REFUSAL)
     await verify_phone_code(request, body, "signup", op_store)
     status = "active" if await allowlist_is_empty(op_store) else "pending_approval"
     user_id = generate_ulid()
@@ -266,6 +271,7 @@ async def phone_signup(
         user_name=body.user_name,
         status=status,
         signup_reason=(body.use_case or "").strip() or None,
+        signup_consent=signup_consent,
     )
     if not created:
         raise HTTPException(409, "Registration failed. Please try again.")
@@ -301,6 +307,7 @@ async def phone_signup(
             "status": status,
             "requires_approval": status == "pending_approval",
             "use_case": body.use_case or None,
+            "signup_consent": signup_consent,
         },
     )
     return PhoneSignupResponse(
@@ -432,6 +439,7 @@ async def phone_login(
             is_admin=user_role == "admin",
             created_at=user["created_at"],
             last_login_at=datetime.now(UTC),
+            research_consent_required=await research_consent.consent_pending(op_store, user),
         ),
     )
 

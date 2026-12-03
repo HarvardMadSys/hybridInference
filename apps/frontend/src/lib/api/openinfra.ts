@@ -2,7 +2,7 @@
 // the admin-only export of their history.
 
 import { config } from '@/config/env';
-import { fetchWithAuth, jsonOrThrow } from '@/lib/api/client';
+import { fetchWithAuth, isSessionGone, jsonOrThrow } from '@/lib/api/client';
 
 const API_BASE = config.apiBase;
 
@@ -336,14 +336,32 @@ export function getOpenInfraRequests(engine: string): Promise<OpenInfraResult<Op
 }
 
 /**
- * A history's outcomes: the snapshot's three, and two refusals of a fine one
- * (more points a line than anyone may read). `password`: the password is
- * missing or wrong. `locked`: the deployment has set none, so serves none.
+ * A history's outcomes: the snapshot's three, two refusals of a fine one
+ * (more points a line than anyone may read), and one of an administrator's.
+ * `password`: the password is missing or wrong. `locked`: the deployment has
+ * set none, so serves none. `admin`: only an administrator's session reads
+ * this spacing, and the reader's is not one, or no longer is.
  */
 export type OpenInfraHistoryResult =
   | OpenInfraResult<OpenInfraHistory>
   | { status: 'password' }
-  | { status: 'locked' };
+  | { status: 'locked' }
+  | { status: 'admin' };
+
+/** The gateway's `error.type` for a spacing the public history serves to no one. */
+const ADMIN_ONLY_ERROR = 'openinfra_admin_only';
+
+/** The `detail.error.type` of a refusal, or '' when it has none. */
+async function refusalType(resp: Response): Promise<string> {
+  try {
+    const body: unknown = await resp.json();
+    if (!isObject(body) || !isObject(body.detail) || !isObject(body.detail.error)) return '';
+    const type = body.detail.error.type;
+    return typeof type === 'string' ? type : '';
+  } catch {
+    return '';
+  }
+}
 
 /** The spacing of a history's points, when the reader chose one. */
 export interface HistoryGrain {
@@ -351,6 +369,11 @@ export interface HistoryGrain {
   grain: number;
   /** The password for a fine history, when the reader gave one. */
   password?: string;
+  /**
+   * Read as this tab's administrator session, through the admin API: every
+   * spacing, one-second points included, without the password.
+   */
+  admin?: boolean;
 }
 
 /**
@@ -364,6 +387,22 @@ export async function getOpenInfraHistory(
   const query = new URLSearchParams({ hours: String(hours) });
   if (!chosen) return getDocument(`/public-openinfra/history?${query.toString()}`, isHistory);
   query.set('grain', String(chosen.grain));
+  if (chosen.admin) {
+    try {
+      const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/history?${query.toString()}`, {
+        headers: { Accept: 'application/json' },
+      });
+      // The session ended, or the account is no longer an administrator.
+      if (resp.status === 401 || resp.status === 403) return { status: 'admin' };
+      if (resp.status === 404) return { status: 'unavailable' };
+      if (!resp.ok) return { status: 'error' };
+      const body: unknown = await resp.json();
+      return isHistory(body) ? { status: 'ok', data: body } : { status: 'error' };
+    } catch (err) {
+      // A session that ended or was replaced is thrown rather than answered.
+      return isSessionGone(err) ? { status: 'admin' } : { status: 'error' };
+    }
+  }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (chosen.password) headers['X-OpenInfra-Password'] = chosen.password;
   try {
@@ -371,7 +410,11 @@ export async function getOpenInfraHistory(
       headers,
     });
     if (resp.status === 401) return { status: 'password' };
-    if (resp.status === 403) return { status: 'locked' };
+    if (resp.status === 403) {
+      return (await refusalType(resp)) === ADMIN_ONLY_ERROR
+        ? { status: 'admin' }
+        : { status: 'locked' };
+    }
     if (resp.status === 404) return { status: 'unavailable' };
     if (!resp.ok) return { status: 'error' };
     const body: unknown = await resp.json();

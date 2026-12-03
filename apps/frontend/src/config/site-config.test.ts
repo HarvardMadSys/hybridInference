@@ -253,7 +253,20 @@ describe('resolveRuntimeSiteConfig', () => {
       publicStats: false,
       openinfra: false,
       organizations: true,
+      researchConsent: false,
     });
+  });
+
+  it('reads research consent as opt-in: only an explicit true turns it on', () => {
+    const withFeature = (research_consent: unknown) =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, research_consent },
+      }).features.researchConsent;
+    expect(withFeature(true)).toBe(true);
+    expect(withFeature(false)).toBe(false);
+    expect(withFeature(null)).toBe(false);
+    expect(resolveRuntimeSiteConfig(runtimeDocument).features.researchConsent).toBe(false);
   });
 
   it('preserves build-time branding exactly when v1 branding is null', () => {
@@ -486,6 +499,7 @@ describe('first-run setup and configuration health', () => {
       publicStats: false,
       openinfra: false,
       organizations: true,
+      researchConsent: false,
     });
   });
 

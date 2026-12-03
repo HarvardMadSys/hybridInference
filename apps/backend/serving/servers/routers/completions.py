@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from pydantic import ValidationError
 
 from routing.endpoint_health import http_status_of
 from routing.endpoints import endpoint_id_for_adapter
@@ -20,6 +21,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, ProviderPinError, TargetUnavailableError
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import (
     AutoModelUnavailable,
     apply_to_chat_request,
@@ -78,7 +80,7 @@ from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
-from serving.utils.errors import format_exception_for_db
+from serving.utils.errors import format_exception_for_db, summarize_validation_error
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
@@ -101,6 +103,29 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 router = APIRouter()
 _background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def unreadable_body_detail(exc: Exception) -> str:
+    """The 400 message for a request body that could not be decoded as JSON.
+
+    Says where the JSON breaks when the decoder knows, never what it read.
+    """
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Request body is not valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})"
+    return "Request body is not valid JSON"
+
+
+def invalid_body_detail(body: Any, exc: Exception) -> str:
+    """The 400 message for a decoded body that is not a chat completion request.
+
+    Names the first field at fault, as the Responses and Messages APIs do, so a
+    client sending ``{"model": ...}`` alone learns that ``messages`` is missing.
+    """
+    if not isinstance(body, dict):
+        return "Request body must be a JSON object"
+    if isinstance(exc, ValidationError):
+        return f"Invalid request body: {summarize_validation_error(exc, body)}"
+    return "Invalid request body"
 
 
 def _token_usage_is_sane(
@@ -199,6 +224,37 @@ async def _should_force_chat_completions_streaming(
         return await runtime_settings.get_bool("force_chat_completions_streaming")
     except KeyError:
         return False
+
+
+def _answered_by_admission(route: Any) -> bool:
+    """Return whether a route of the model is answered by an engine's admission process.
+
+    The process serves streams only, and it is a closed connection that tells
+    it a waiting request's client has gone (``ModelConfig.admission``). Sent
+    upstream as a stream and buffered, a non-streaming request reaches it as
+    every other request does, and its client is kept alive while it waits.
+    """
+    return any(
+        getattr(adapter.config, "admission", None) is not None
+        for adapter, _weight in getattr(route, "adapters", None) or ()
+    )
+
+
+def _buffers_for_admission(options: ChatOptions, params: dict[str, Any], route: Any) -> bool:
+    """Return whether a non-streaming request goes upstream as a buffered stream.
+
+    For a model an engine's admission process answers for
+    (``_answered_by_admission``), on the routes that may buffer
+    (``ChatOptions.buffers_for_admission``). Not for a request whose
+    ``response_format`` asks for JSON: only the non-streaming path checks the
+    reply against it and asks again (``conform_reply``), so buffering it would
+    change the answer.
+    """
+    return (
+        options.buffers_for_admission
+        and requested_format(params) is None
+        and _answered_by_admission(route)
+    )
 
 
 _FORCE_STREAMING_KEEPALIVE_S = 15
@@ -640,15 +696,19 @@ class ChatOptions:
     ``runtime_settings`` decides two things only: whether a non-streaming
     request is streamed upstream and buffered (``force_chat_completions_streaming``),
     and whether a trusted probe is logged (``log_synthetic_probes``). Without
-    settings neither applies. Nothing here touches access, billing or routing.
+    settings neither applies. ``buffers_for_admission`` buffers a
+    non-streaming request the same way, whatever the settings say, when an
+    engine's admission process answers for its model (``_answered_by_admission``).
+    Nothing here touches access, billing or routing.
     """
 
     runtime_settings: RuntimeSettings | None
+    buffers_for_admission: bool = False
 
     @classmethod
     def online(cls, runtime_settings: RuntimeSettings | None) -> ChatOptions:
         """``/v1/chat/completions`` and the compatibility routes."""
-        return cls(runtime_settings=runtime_settings)
+        return cls(runtime_settings=runtime_settings, buffers_for_admission=True)
 
     @classmethod
     def delegated(cls) -> ChatOptions:
@@ -977,7 +1037,7 @@ async def chat_completions(
     try:
         body = await request.json()
     except Exception as e:
-        raise HTTPException(400, "Invalid JSON or schema in request body") from e
+        raise HTTPException(400, unreadable_body_detail(e)) from e
     return await serve_chat_http(
         body,
         request,
@@ -1069,7 +1129,7 @@ async def execute_chat(
     try:
         payload = ChatCompletionRequest.model_validate(body)
     except Exception as e:
-        raise HTTPException(400, "Invalid JSON or schema in request body") from e
+        raise HTTPException(400, invalid_body_detail(body, e)) from e
 
     # The probe marker is honoured only from a caller who cannot abuse it: an
     # authenticated internal/admin key, never an agent-sandbox credential.
@@ -1497,6 +1557,10 @@ async def execute_chat(
     active_router = router_exec
     if model_router_registry is not None and pin_provider is None:
         active_router = model_router_registry.get_router(model)
+    if not effective_stream and _buffers_for_admission(options, params, route):
+        force_streaming = True
+        effective_stream = True
+        params["stream"] = True
 
     # Thread the external request id into params so the router correlates its
     # routing metadata, prefix-cache stash, and observation under one id instead
@@ -1780,7 +1844,11 @@ async def execute_chat(
             detail=scrub_error_for_user(exc, request_id, 400),
         ) from exc
 
-    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+    except (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined) as exc:
+        # An engine's admission process declined a request nothing else could
+        # take -- one pinned to its route, say, which no router carries to the
+        # cloud. The decline has no status of its own, and is no internal fault.
+        #
         # Full provider outage: every circuit breaker for this model is open.
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic

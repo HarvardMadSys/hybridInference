@@ -1,7 +1,8 @@
-"""Admin endpoints for the per-model batch concurrency caps."""
+"""Admin endpoints for batch work: per-model caps, every user's batches, and live health."""
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -29,6 +30,16 @@ class _FakeBatchStore:
         self.write_error: Exception | None = None
         #: The stored size of each item's content, for the page's byte budget.
         self.item_bytes = 1
+        #: What ``health`` answers.
+        self.health_rows: dict = {
+            "models": [],
+            "interactive": {},
+            "workers": [],
+            "paused": [],
+            "recent": [],
+        }
+        #: What ``item_diagnostics`` answers, whatever it is asked.
+        self.diagnostics: list[dict] = []
 
     async def list_model_limits(self) -> dict[str, int]:
         return dict(self.limits)
@@ -81,6 +92,28 @@ class _FakeBatchStore:
         # Like the store: one item at least, then as many as fit the budget.
         page = after_cursor[: max(1, min(limit, max_bytes // self.item_bytes))]
         return page, len(page) < len(after_cursor)
+
+    async def health(
+        self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
+    ) -> dict:
+        self.writes.append(("health", recent_seconds, seen_seconds, load_ttl_seconds))
+        return {
+            key: [dict(row) for row in value] if isinstance(value, list) else dict(value)
+            for key, value in self.health_rows.items()
+        }
+
+    async def item_diagnostics(
+        self, batch_id: str, *, status: str | None, after: int, limit: int
+    ) -> tuple[list[dict], bool]:
+        self.writes.append(("diagnostics", batch_id, status, after, limit))
+        return [dict(row) for row in self.diagnostics], False
+
+    async def item_breakdown(self, batch_id: str) -> dict:
+        self.writes.append(("breakdown", batch_id))
+        return {
+            "items": [{"status": "failed", "code": "timeout", "items": 1, "attempts": 2}],
+            "attempts": [{"outcome": "retry", "code": "timeout", "attempts": 1}],
+        }
 
     async def user_labels(self, user_ids: list[str]) -> dict[str, dict]:
         self.writes.append(("labels", tuple(user_ids)))
@@ -604,3 +637,215 @@ async def test_without_a_database_both_endpoints_say_so(admin_client):
     assert listed.status_code == 500
     assert listed.json()["detail"] == "Database not configured"
     assert patched.status_code == 500
+
+
+# --- live health -------------------------------------------------------------------------
+
+_T = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+
+def _health_model(model_id: str, **counts) -> dict:
+    row = {
+        "model_id": model_id,
+        "running": 0,
+        "stalled": 0,
+        "ready": 0,
+        "backing_off": 0,
+        "paused": 0,
+        "held": 0,
+        "retrying": 0,
+        "ready_owners": 0,
+        "oldest_ready_at": None,
+        "next_retry_at": None,
+    }
+    row.update(counts)
+    return row
+
+
+async def test_health_sizes_each_models_room_as_a_worker_claims(admin_client, stored_settings):
+    client, store = admin_client
+    stored_settings["BATCH_INTERACTIVE_RESERVE"] = "2"
+    store.limits = {"provider/model": 4}
+    store.health_rows = {
+        # An alias's batch work yields to the traffic of the model it names.
+        "models": [
+            _health_model(
+                "public-model-alias",
+                running=2,
+                stalled=1,
+                ready=3,
+                ready_owners=2,
+                oldest_ready_at=_T,
+                next_retry_at=_T,
+            ),
+            _health_model("provider/model", running=4, ready=1),
+        ],
+        "interactive": {"public-model": 5, "provider/model": 1},
+        "workers": [
+            {
+                "worker_id": "host:1:abc",
+                "running": 2,
+                "stalled": 1,
+                "lease_expires_at": _T,
+                "seen_at": None,
+            }
+        ],
+        "paused": [{"reason": "quota", "batches": 1, "users": 1, "until": _T}],
+        "recent": [{"outcome": "retry", "code": "timeout", "attempts": 3}],
+    }
+
+    response = await client.get("/admin/batch/health", headers=ADMIN)
+
+    assert response.status_code == 200
+    body = response.json()
+    # Interactive load is read with the workers' own TTL; workers are listed longer.
+    assert ("health", 3600, 30.0, 10.0) in store.writes
+    models = _by_id(body)
+    alias = models["public-model-alias"]
+    assert alias["interactive"] == 5
+    assert alias["max_concurrency"] is None
+    assert alias["effective_concurrency"] == 64
+    # The cap, less interactive load and its reserve, less the live leases; a
+    # stalled request takes no room, as the next claim takes it back.
+    assert alias["room"] == 64 - 5 - 2 - 2
+    assert alias["oldest_ready_at"] == int(_T.timestamp())
+    assert alias["next_retry_at"] == int(_T.timestamp())
+    capped = models["provider/model"]
+    assert (capped["max_concurrency"], capped["effective_concurrency"]) == (4, 4)
+    assert capped["room"] == 0
+    assert body["workers"][0]["lease_expires_at"] == int(_T.timestamp())
+    assert body["workers"][0]["seen_at"] is None
+    assert body["paused"] == [
+        {"reason": "quota", "batches": 1, "users": 1, "until": int(_T.timestamp())}
+    ]
+    assert body["recent"] == [{"outcome": "retry", "code": "timeout", "attempts": 3}]
+    assert body["interactive_reserve"] == 2
+    assert body["role_concurrency"]["free"] == 8
+    assert "interactive" not in body
+    # No worker runs in this test's process.
+    assert body["this_worker"] is None
+
+
+async def test_health_room_ignores_interactive_load_when_batch_work_does_not_yield(
+    admin_client, stored_settings
+):
+    client, store = admin_client
+    stored_settings["BATCH_YIELD_TO_INTERACTIVE"] = "0"
+    store.health_rows["models"] = [_health_model("public-model", running=10)]
+    store.health_rows["interactive"] = {"public-model": 50}
+
+    body = (await client.get("/admin/batch/health", headers=ADMIN)).json()
+
+    assert body["yield_to_interactive"] is False
+    assert _by_id(body)["public-model"]["room"] == 54
+
+
+async def test_health_carries_what_only_this_processs_worker_knows(admin_client):
+    client, _ = admin_client
+    scheduler = MagicMock()
+    scheduler.status_snapshot.return_value = {"worker_id": "host:1:abc", "running": True}
+    client.app.state.services.batch_scheduler = scheduler
+
+    body = (await client.get("/admin/batch/health", headers=ADMIN)).json()
+
+    assert body["this_worker"] == {"worker_id": "host:1:abc", "running": True}
+
+
+# --- a batch's requests, without content ---------------------------------------------------
+
+
+async def test_an_admin_reads_where_a_batchs_requests_stand_without_their_content(admin_client):
+    client, store = admin_client
+    # No prompt is kept: what the worker did with each request is still readable.
+    _store_prompts(client, False)
+    store.diagnostics = [
+        {
+            "id": 7,
+            "custom_id": "slow",
+            "model_id": "public-model",
+            "status": "queued",
+            "attempts": 2,
+            "next_attempt_at": _T,
+            "claimed_by": None,
+            "lease_expires_at": None,
+            "started_at": _T,
+            "completed_at": None,
+            "status_code": 504,
+            "error": {"code": "timeout", "message": "upstream timed out", "status": 504},
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "cost_usd": None,
+            "cost_status": "unknown",
+            "request_id": "req_1",
+        }
+    ]
+
+    response = await client.get(
+        "/admin/batch/jobs/batch_1/items?status=queued&limit=20", headers=ADMIN
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert ("diagnostics", "batch_1", "queued", 0, 20) in store.writes
+    [item] = body["data"]
+    assert item["next_attempt_at"] == int(_T.timestamp())
+    assert item["started_at"] == int(_T.timestamp())
+    assert item["completed_at"] is None
+    assert item["error"]["code"] == "timeout"
+    assert "request" not in item and "response" not in item
+    assert body["breakdown"]["items"] == [
+        {"status": "failed", "code": "timeout", "items": 1, "attempts": 2}
+    ]
+    assert (body["has_more"], body["last_id"]) == (False, 7)
+    assert isinstance(body["generated_at"], int)
+    # Content-free, so not an audited read.
+    client.audit.assert_not_awaited()
+
+
+async def test_a_later_page_of_request_states_carries_no_breakdown(admin_client):
+    client, store = admin_client
+
+    body = (await client.get("/admin/batch/jobs/batch_1/items?after=7", headers=ADMIN)).json()
+
+    assert body["breakdown"] is None
+    assert body["last_id"] is None
+    assert not any(write[0] == "breakdown" for write in store.writes)
+
+
+async def test_request_states_of_an_unknown_batch_are_a_404(admin_client):
+    client, store = admin_client
+
+    response = await client.get("/admin/batch/jobs/batch_missing/items", headers=ADMIN)
+
+    assert response.status_code == 404
+    assert not any(write[0] == "diagnostics" for write in store.writes)
+
+
+@pytest.mark.parametrize("query", ["status=bogus", "limit=0", "limit=201", "after=-1"])
+async def test_request_states_refuse_a_query_out_of_range(admin_client, query):
+    client, _ = admin_client
+
+    response = await client.get(f"/admin/batch/jobs/batch_1/items?{query}", headers=ADMIN)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("path", ["/admin/batch/health", "/admin/batch/jobs/batch_1/items"])
+async def test_health_and_request_states_need_an_administrator(admin_client, path):
+    client, store = admin_client
+
+    response = await client.get(path)
+
+    assert response.status_code == 401
+    assert store.writes == []
+
+
+@pytest.mark.parametrize("path", ["/admin/batch/health", "/admin/batch/jobs/batch_1/items"])
+async def test_health_and_request_states_need_a_database(admin_client, path):
+    client, _ = admin_client
+    client.app.state.services.batch_store = None
+
+    response = await client.get(path, headers=ADMIN)
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Database not configured"

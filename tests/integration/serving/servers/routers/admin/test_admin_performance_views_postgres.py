@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -231,6 +232,53 @@ async def test_the_numbers_are_the_same_with_and_without_the_index(db):
     month = next(w for w in without.windows if w.key == "1mo")
     assert month.prompt_tokens.count == 62
     assert month.prompt_tokens.max < 99999
+
+
+@pytest.mark.asyncio
+async def test_a_windows_count_and_histogram_read_one_snapshot(db):
+    """A row committed between a window's two statements is in both or in neither.
+
+    The count and the histogram are separate statements. Read in two snapshots,
+    a row written in between was in a bucket but not in the count: in CI, the
+    test's own rows landing while the startup warm-up was computing.
+    """
+    await _seed(db)
+    writer = await db.acquire()
+
+    class _CommitsAfterEachCount:
+        """The loader's connection, with another one logging a row after each count."""
+
+        def __init__(self, conn) -> None:
+            self._conn = conn
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+        async def fetchrow(self, *args, **kwargs):
+            row = await self._conn.fetchrow(*args, **kwargs)
+            # Counted by every metric: a streaming success with every field.
+            await _log(writer, ago=timedelta(seconds=1))
+            return row
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with db.acquire() as conn:
+                yield _CommitsAfterEachCount(conn)
+
+    try:
+        response = await metrics._load_performance_metrics(MagicMock(pool=_Pool()))
+    finally:
+        await db.release(writer)
+
+    assert response.windows
+    for window in response.windows:
+        for name in ("prompt_tokens", "completion_tokens", "ttft_ms", "throughput_tps"):
+            distribution = getattr(window, name)
+            assert sum(b.count for b in distribution.histogram) == distribution.count, (
+                window.key,
+                name,
+            )
 
 
 # ---------------------------------------------------------------------------

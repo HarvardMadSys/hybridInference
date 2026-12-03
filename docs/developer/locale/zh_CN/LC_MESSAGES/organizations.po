@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-29 00:32-0500\n"
+"POT-Creation-Date: 2026-12-01 02:06+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -17,7 +17,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/organizations.md:1
 msgid "Organizations"
@@ -1865,48 +1865,50 @@ msgstr "关闭机构功能"
 #: ../developer/organizations.md:659
 msgid ""
 "Organizations are on unless you turn them off. A deployment that does not"
-" use them can drop them from the console: set `features.organizations` to"
-" `false` in the `SITE_CONFIGURATION` setting (**Admin → Settings**), as "
-"[the distribution manifest](distribution-customization.md#the-"
-"distribution-manifest) describes."
-msgstr ""
-"除非你把它关掉，机构功能默认开启。不使用机构的部署可以把它从控制台中去掉：按照[发行版 manifest](distribution-"
-"customization.md#the-distribution-manifest)的说明，在 `SITE_CONFIGURATION` 设置项（**Admin → "
-"Settings**）中把 `features.organizations` 设为 `false`。"
+" use them can drop them from the console: in **Admin → Settings → General"
+" → Site & features**, switch **Organizations** off and select **Save**. "
+"The switch sets `features.organizations` to `false` in the "
+"`SITE_CONFIGURATION` setting, as [the distribution manifest"
+"](distribution-customization.md#the-distribution-manifest) describes; as "
+"JSON, the document is:"
+msgstr "除非你把它关掉，机构功能默认开启。不使用机构的部署可以把它从控制台中去掉：在 **Admin → Settings → General → Site & features** 中把 **Organizations** 开关关闭，然后选择 **Save**。这个开关会在 `SITE_CONFIGURATION` 设置项中把 `features.organizations` 设为 `false`，正如[发行版 manifest](distribution-customization.md#the-distribution-manifest)所述；以 JSON 表示，文档是："
 
-#: ../developer/organizations.md:673
+#: ../developer/organizations.md:674
 msgid "While they are off:"
 msgstr "关闭期间："
 
-#: ../developer/organizations.md:675
+#: ../developer/organizations.md:676
 msgid ""
 "**Admin** has no **Organizations** tab, and **Admin → Users** has no "
 "**Organization** column or filter."
-msgstr "**Admin** 中没有 **Organizations** 标签页，**Admin → Users** 中也没有 **Organization** 列和筛选条件。"
+msgstr ""
+"**Admin** 中没有 **Organizations** 标签页，**Admin → Users** 中也没有 "
+"**Organization** 列和筛选条件。"
 
-#: ../developer/organizations.md:677
+#: ../developer/organizations.md:678
 msgid ""
 "No account is offered the organization console. `GET /user/me` answers "
 "`organization: null`."
 msgstr "不会向任何账号提供机构控制台。`GET /user/me` 返回 `organization: null`。"
 
-#: ../developer/organizations.md:679
+#: ../developer/organizations.md:680
 msgid ""
 "The routes below `/admin/organizations` and `/user/organization` answer "
 "404 with `Organizations are turned off on this deployment.`"
 msgstr ""
-"`/admin/organizations` 和 `/user/organization` 之下的路由返回 404，内容为 `Organizations are "
-"turned off on this deployment.`"
+"`/admin/organizations` 和 `/user/organization` 之下的路由返回 404，内容为 "
+"`Organizations are turned off on this deployment.`"
 
-#: ../developer/organizations.md:681
+#: ../developer/organizations.md:682
 msgid ""
 "`GET /site-config` has `features.organizations: false`. While "
 "organizations are on, it leaves the key out, so a console that predates "
 "the setting keeps working."
 msgstr ""
-"`GET /site-config` 中带有 `features.organizations: false`。机构功能开启时，它不带这个键，因此早于该设置的控制台仍能正常工作。"
+"`GET /site-config` 中带有 `features.organizations: "
+"false`。机构功能开启时，它不带这个键，因此早于该设置的控制台仍能正常工作。"
 
-#: ../developer/organizations.md:685
+#: ../developer/organizations.md:686
 msgid ""
 "Admin refuses to turn organizations off while one exists, with a 409 that"
 " names it, and so does a restore of a configuration backup. Delete each "
@@ -1916,15 +1918,15 @@ msgid ""
 "password, under its limit and its suspension, with no page to change "
 "them."
 msgstr ""
-"只要还有机构存在，Admin 就拒绝关闭机构功能，返回的 409 会写明是哪个机构；恢复配置备份时也一样。请先按照[删除](#delete)一节删除每个机构。关闭只会关掉管理机构的页面和路由，不会改变任何账号的规则：留下来的机构会让它的成员继续没有密码、继续受它的上限和停用约束，却没有任何页面可以修改。"
+"只要还有机构存在，Admin 就拒绝关闭机构功能，返回的 409 "
+"会写明是哪个机构；恢复配置备份时也一样。请先按照[删除](#delete)一节删除每个机构。关闭只会关掉管理机构的页面和路由，不会改变任何账号的规则：留下来的机构会让它的成员继续没有密码、继续受它的上限和停用约束，却没有任何页面可以修改。"
 
-#: ../developer/organizations.md:692
+#: ../developer/organizations.md:693
 msgid ""
-"To turn organizations on again, set `features.organizations` to `true`, "
-"or remove the key. Single sign-on works the same either way; see [Single "
-"Sign-On](sso.md)."
-msgstr ""
-"要重新开启机构功能，把 `features.organizations` 设为 `true`，或者删掉这个键。两种情况下单点登录的行为都一样；见[单点登录](sso.md)。"
+"To turn organizations on again, switch **Organizations** on, which "
+"removes the key, or set `features.organizations` to `true`. Single sign-"
+"on works the same either way; see [Single Sign-On](sso.md)."
+msgstr "要重新开启机构功能，打开 **Organizations** 开关（这会删掉该键），或者把 `features.organizations` 设为 `true`。两种情况下单点登录的行为都一样；见[单点登录](sso.md)。"
 
 #~ msgid ""
 #~ "**Requests that run at the same "
@@ -1979,3 +1981,4 @@ msgstr ""
 #~ "stop its members and to change "
 #~ "nothing else:"
 #~ msgstr "停用一个机构，就是让它的成员停下来，其他什么都不改："
+

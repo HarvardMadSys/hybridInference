@@ -216,6 +216,29 @@ def test_ttft_tracker_restart_is_noop_after_record():
     assert t.ttft_ms == first
 
 
+def test_ttft_tracker_entry_clock_survives_a_restart():
+    # A local queue held the request 10s before it left for the cloud.
+    t = _TTFTTracker(time.time() - 10.0)
+    t.restart(time.time())
+    t.maybe_record(True)
+    assert t.ttft_ms < 5000
+    assert t.from_entry_ms >= 10000
+    metadata: dict = {}
+    t.annotate(metadata)
+    assert metadata == {"ttft_from_entry_ms": t.from_entry_ms}
+
+
+def test_ttft_tracker_annotates_nothing_without_a_restart_or_a_token():
+    t = _TTFTTracker(time.time() - 0.1)
+    metadata: dict = {}
+    t.annotate(metadata)  # no first token yet
+    assert metadata == {}
+    t.maybe_record(True)
+    assert t.from_entry_ms == t.ttft_ms
+    t.annotate(metadata)
+    assert metadata == {}
+
+
 # ---------------------------------------------------------------------------
 # StreamSession.stream — happy path
 # ---------------------------------------------------------------------------
@@ -507,6 +530,39 @@ async def test_ttft_clock_restarts_on_fallback_routing_chunk():
     obs_kwargs = cl_logger.record_routing_observation.call_args.kwargs
     assert obs_kwargs["ttft_ms"] < 5000
     assert obs_kwargs["total_latency_ms"] >= 10000
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_row_keeps_the_clients_wait_beside_the_attempts_ttft():
+    """A request that left its first upstream before any output (a local engine's
+    queue for the cloud, say) logs what its client waited for the first token as
+    ``metadata.ttft_from_entry_ms``, beside ``ttft_ms``, the serving attempt's."""
+    cl_logger = MagicMock(spec=CompletionsLogger)
+    session = _make_session(completions_logger=cl_logger, start_time=time.time() - 10.0)
+    chunks = [
+        _routing_chunk("anthropic", fallback=True),
+        _content_chunk("gpt-4", "hello", finish="stop"),
+    ]
+    await _consume(session.stream(_aiter(chunks)))
+
+    log_data = cl_logger.schedule_log.call_args.args[1]
+    assert log_data["ttft_ms"] < 5000
+    assert log_data["metadata"]["ttft_from_entry_ms"] >= 10000
+
+
+@pytest.mark.asyncio
+async def test_a_row_served_by_its_first_upstream_gains_no_entry_ttft():
+    cl_logger = MagicMock(spec=CompletionsLogger)
+    session = _make_session(completions_logger=cl_logger, start_time=time.time() - 10.0)
+    chunks = [
+        _routing_chunk("openai"),
+        _content_chunk("gpt-4", "hello", finish="stop"),
+    ]
+    await _consume(session.stream(_aiter(chunks)))
+
+    log_data = cl_logger.schedule_log.call_args.args[1]
+    assert log_data["ttft_ms"] >= 10000
+    assert "ttft_from_entry_ms" not in log_data["metadata"]
 
 
 def _adapter_final_chunk(provider: str) -> str:

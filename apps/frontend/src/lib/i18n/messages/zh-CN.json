@@ -335,6 +335,38 @@
     "source": "Before you create an account",
     "text": "创建账户之前"
   },
+  "auth.research_gate.admin": {
+    "source": "As an administrator, you can open Admin without agreeing.",
+    "text": "你是管理员，不同意也可以打开管理后台。"
+  },
+  "auth.research_gate.admin_link": {
+    "source": "Open Admin",
+    "text": "打开管理后台"
+  },
+  "auth.research_gate.agree": {
+    "source": "Agree and continue",
+    "text": "同意并继续"
+  },
+  "auth.research_gate.decline": {
+    "source": "Decline and sign out",
+    "text": "拒绝并退出登录"
+  },
+  "auth.research_gate.intro": {
+    "source": "{app_name} now asks everyone who uses it to agree to its research terms. Please read them and confirm each item to continue. If you decline, you will be signed out.",
+    "text": "{app_name} 现在请所有用户同意其研究条款。请阅读条款并逐项确认后继续。如果你拒绝，将会退出登录。"
+  },
+  "auth.research_gate.kicker": {
+    "source": "BEFORE YOU CONTINUE",
+    "text": "继续之前"
+  },
+  "auth.research_gate.reload_failed": {
+    "source": "Your consent was recorded, but your account could not be reloaded. Try again.",
+    "text": "已记录你的同意，但未能重新加载账号信息。请再试一次。"
+  },
+  "auth.research_gate.title": {
+    "source": "Consent to research use",
+    "text": "同意将数据用于研究"
+  },
   "auth.email_bind.bind_hint": {
     "source": "We will send a verification link to this address.",
     "text": "我们会往这个地址发送一封验证邮件。"
@@ -811,9 +843,17 @@
     "source": "Email",
     "text": "邮箱"
   },
+  "auth.signup.email_refused": {
+    "source": "This email address cannot be used. Enter one that can receive mail.",
+    "text": "这个邮箱地址不能使用，请填写一个能正常收信的邮箱。"
+  },
   "auth.signup.fast_track": {
     "source": "Open to {org} students — sign up with your @{domain} email for instant access. Everyone else: please describe your use case below — we review and approve manually.",
     "text": "{org} 的学生用 @{domain} 邮箱注册，可以直接开通。其他人请在下面写写你的用途，我们会人工审核。"
+  },
+  "auth.signup.field_refused": {
+    "source": "Check this field and try again.",
+    "text": "请检查这一项后重试。"
   },
   "auth.signup.have_account": {
     "source": "Already have an account?",
@@ -2124,8 +2164,8 @@
     "text": "已暂停：这个批次所用的项目已用完预算。将在 {until} 之后再次检查；在该项目的页面调高预算可以更早恢复。"
   },
   "batches.paused.quota": {
-    "source": "Paused: your daily quota is spent. It resumes after {until} (when the quota renews at 00:00 UTC) or once your quota is raised.",
-    "text": "已暂停：今日额度已用完。将在 {until} 之后（额度于 UTC 0 点重置时）或额度调整后恢复。"
+    "source": "Paused: your daily quota is spent. It is checked again after {until}; it resumes once your quota is raised, or when it renews at 00:00 UTC.",
+    "text": "已暂停：今日额度已用完。将在 {until} 之后再次检查；额度调高后，或额度于 UTC 0 点重置后恢复。"
   },
   "batches.paused.role": {
     "source": "Paused: your plan no longer includes Batch. It is checked again after {until}; you can still cancel it or download what finished.",
@@ -2654,6 +2694,14 @@
   "common.opens_new_tab": {
     "source": " (opens in a new tab)",
     "text": "（在新标签页打开）"
+  },
+  "common.pager.go": {
+    "source": "Go",
+    "text": "前往"
+  },
+  "common.pager.jump_label": {
+    "source": "Go to page",
+    "text": "前往页码"
   },
   "console.audit.changed": {
     "source": "Changed ",
@@ -3223,6 +3271,18 @@
     "source": "requests/min",
     "text": "请求/分钟"
   },
+  "openinfra.chart.running_batch.desc": {
+    "source": "Tokens in the running batch: every running request’s context, from SGLang’s /v1/loads. For vLLM, the mean tokens an engine step carries.",
+    "text": "运行中批次的 token：所有运行中请求的上下文，来自 SGLang 的 /v1/loads。vLLM 则是每个引擎步骤平均处理的 token 数。"
+  },
+  "openinfra.chart.running_batch.title": {
+    "source": "Running batch",
+    "text": "运行中批次"
+  },
+  "openinfra.chart.running_batch.unit": {
+    "source": "tokens",
+    "text": "token"
+  },
   "openinfra.chart.shape.desc": {
     "source": "Mean token counts per request in each point’s interval: the full prompt, the uncached (computed) prompt, and the generation length.",
     "text": "每个点的时间段内每个请求的平均 token 数：完整提示词、未命中缓存（需要计算）的提示词，以及生成长度。"
@@ -3575,6 +3635,10 @@
     "source": "VRAM",
     "text": "显存"
   },
+  "openinfra.grain.admin_only": {
+    "source": "That granularity is shown to administrators only; sign in as one to see it. The charts keep the range’s own granularity.",
+    "text": "该粒度仅向管理员显示；请以管理员身份登录后查看。图表仍按该时间范围的默认粒度显示。"
+  },
   "openinfra.grain.auto": {
     "source": "Auto",
     "text": "自动"
@@ -3608,8 +3672,8 @@
     "text": "密码"
   },
   "openinfra.grain.password_desc": {
-    "source": "This much detail, more than 7,200 points a line (one-second points over more than 2 hours, for example), needs the password.",
-    "text": "这么细的数据（每条线超过 7,200 个点，例如超过 2 小时的每秒数据）需要密码。"
+    "source": "This much detail, more than 7,200 points a line (five-second points over more than 10 hours, for example), needs the password.",
+    "text": "这么细的数据（每条线超过 7,200 个点，例如超过 10 小时的每 5 秒数据）需要密码。"
   },
   "openinfra.grain.password_submit": {
     "source": "Show",
@@ -4691,9 +4755,13 @@
     "source": "Internal cost attributed from logged usage. Today and This Month start at 00:00 UTC, when the daily quota resets. Not a bill — for transparency only.",
     "text": "根据请求日志估算出的内部成本。“今天”和“本月”都从 UTC 时间 00:00 开始算，也就是每日额度重置的时刻。这不是账单，只是让你心里有数。"
   },
+  "dashboard.usage.create_key": {
+    "source": "Create an API key",
+    "text": "创建 API key"
+  },
   "dashboard.usage.footnote": {
-    "source": "All prompts and responses are logged and may be open-sourced after anonymization. Free within plan limits; amounts are attribution from logs, not invoices.",
-    "text": "所有提示词和回复都会被记录，匿名化处理后可能会开源。套餐额度内免费；这里的金额只是根据日志做的成本归属，不是账单。"
+    "source": "Amounts are estimates attributed from logged usage, not invoices.",
+    "text": "这里的金额是根据记录的用量估算的成本，不是账单。"
   },
   "dashboard.usage.help_label": {
     "source": "About {label}",
@@ -4724,8 +4792,8 @@
     "text": "，说说你的使用场景。"
   },
   "dashboard.usage.no_key": {
-    "source": "API key not found",
-    "text": "没有找到 API key"
+    "source": "You have no active API key. Create one to start using the API.",
+    "text": "你还没有可用的 API key。创建一个就可以开始调用 API 了。"
   },
   "dashboard.usage.output_tokens": {
     "source": "Output Tokens",
@@ -4784,6 +4852,10 @@
   "dashboard.usage.requests_help": {
     "source": "Number of API requests (including errors). Retries count as separate requests.",
     "text": "API 请求的次数，出错的也算在内。每次重试都单独计一次。"
+  },
+  "dashboard.usage.research_notice": {
+    "source": "Prompts and responses may be logged and, after anonymization, published or open-sourced for research.",
+    "text": "提示词和回复可能会被记录，并在匿名化处理后为研究目的发布或开源。"
   },
   "dashboard.usage.resets_at": {
     "source": "Resets at {time}.",
@@ -6909,18 +6981,30 @@
     "source": "The people behind",
     "text": "幕后团队 ·"
   },
-  "terms.header.intro": {
-    "source": "Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-    "text": "最近更新：2026 年 6 月 20 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
-  },
+  "terms.header.intro": [
+    {
+      "source": "Last updated: June 20, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+      "text": "最近更新：2026 年 6 月 20 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+    },
+    {
+      "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+      "text": "最近更新：2026 年 12 月 2 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+    }
+  ],
   "terms.header.title": {
     "source": "Terms of Service",
     "text": "服务条款"
   },
-  "terms.s1.body_1": {
-    "source": "{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.",
-    "text": "{app_name} 是一项实验性研究服务，为实验和相关开发工作提供托管和路由的大语言模型推理能力。"
-  },
+  "terms.s1.body_1": [
+    {
+      "source": "{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.",
+      "text": "{app_name} 是一项实验性研究服务，为实验和相关开发工作提供托管和路由的大语言模型推理能力。"
+    },
+    {
+      "source": "{app_name} provides access to hosted and routed large language model inference.",
+      "text": "{app_name} 提供托管和路由的大语言模型推理能力。"
+    }
+  ],
   "terms.s1.body_2": {
     "source": "The service may route requests across local inference servers and remote model providers. Available models, providers, limits, features, latency, throughput, output quality, and routing behavior may change without notice, and there is no performance guarantee.",
     "text": "本服务可能会把请求路由到本地推理服务器或远程模型提供方。可用的模型、提供方、限额、功能、延迟、吞吐量、输出质量和路由方式都可能随时调整，恕不另行通知，也不对性能作任何保证。"
@@ -6981,10 +7065,16 @@
     "source": "4. Quotas and Limits",
     "text": "4. 额度与限制"
   },
-  "terms.s5.body_1": {
-    "source": "All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
-    "text": "出于研究目的，所有提示词和回复都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
-  },
+  "terms.s5.body_1": [
+    {
+      "source": "All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
+      "text": "出于研究目的，所有提示词和回复都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
+    },
+    {
+      "source": "Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
+      "text": "提示词、回复和请求元数据都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
+    }
+  ],
   "terms.s5.body_2": {
     "source": "We sanitize all text before analysis where feasible to reduce sensitive or identifying content in analysis workflows. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.",
     "text": "在条件允许时，我们会在分析之前对所有文本进行清洗，以减少分析流程中的敏感或可识别信息。但清洗并不能保证日志、衍生数据或第三方提供方系统中的所有敏感信息都被清除。"

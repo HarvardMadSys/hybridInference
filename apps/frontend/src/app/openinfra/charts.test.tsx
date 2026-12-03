@@ -27,7 +27,7 @@ describe('buildCharts', () => {
       'dcgm-nvlink',
       'dcgm-pcie',
     ]);
-    expect(charts.engine).toHaveLength(18);
+    expect(charts.engine).toHaveLength(19);
     for (const chart of [...charts.host, ...charts.gpu, ...charts.engine]) {
       expect(chart.title, chart.id).not.toBe('');
       expect(chart.desc, chart.id).not.toBe('');
@@ -61,5 +61,10 @@ describe('buildCharts', () => {
     // TTFT's parts keep their colors whatever the deployment.
     expect(byId.ttft.series.map((s) => s.color)).toEqual([ROLE.second, ROLE.first, ROLE.third]);
     expect(byId.ttft.opts.format?.(0.5)).toBe('0.50s');
+    // The prefill queue and the running batch, in tokens, side by side.
+    const ids = charts.engine.map((c) => c.id);
+    expect(ids.indexOf('running-batch')).toBe(ids.indexOf('waiting-tokens') + 1);
+    expect(byId['waiting-tokens'].series[0].points[0].v).toBe(5_000);
+    expect(byId['running-batch'].series[0].points[0].v).toBe(100_000);
   });
 });

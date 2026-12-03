@@ -19,7 +19,7 @@ from serving.analytics import duplicate_accounts
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import sso_accounts
 from serving.auth.two_factor import admin_two_factor_required, has_authenticator
-from serving.config.provider_labels import resolve_display_names
+from serving.config.provider_labels import provider_display_names
 from serving.config.settings import ROLE_RANK, get_settings
 from serving.exceptions import AmbiguousAPIKeyError, HardDeleteStateChanged, LoginNameTakenError
 from serving.model_access import (
@@ -85,6 +85,7 @@ from serving.servers.deps import (
     AppServices,
     get_admin_audit_actor,
     get_admin_user_id,
+    get_batch_store,
     get_batch_store_for_purge,
     get_log_store,
     get_operational_store,
@@ -185,7 +186,10 @@ async def list_users(
       ``requests`` / ``tokens`` sort by the user's all-time request count and
       total token usage, respectively.
     - include_usage_totals: Set false to fetch lifetime request/token metrics separately.
-      Metrics needed for sorting are still computed; others return null.
+      Metrics needed for sorting are still computed; others return null. The
+      metrics are the request count, the token total, and the input, output and
+      cache-read token sums (``usage_alltime_prompt_tokens``,
+      ``usage_alltime_completion_tokens``, ``usage_alltime_cache_read_tokens``).
     - limit: Max results (default: 100)
     - offset: Pagination offset
     - min_cost_today / min_cost_month: filter to users whose today/month spend
@@ -298,6 +302,9 @@ async def list_users(
                 usage_alltime_usd=Decimal(str(row.get("usage_alltime", 0))),
                 usage_alltime_requests=row.get("usage_alltime_requests", 0),
                 usage_alltime_tokens=row.get("usage_alltime_tokens", 0),
+                usage_alltime_prompt_tokens=row.get("usage_alltime_prompt_tokens"),
+                usage_alltime_completion_tokens=row.get("usage_alltime_completion_tokens"),
+                usage_alltime_cache_read_tokens=row.get("usage_alltime_cache_read_tokens"),
                 tags=tags_by_user.get(row["id"], []),
                 **primary_amounts(row),
             )
@@ -341,7 +348,7 @@ async def list_user_filter_providers(
         raise HTTPException(500, "Database not configured")
     logged = set(await op_store.list_user_activity_providers(days=30))
     routable = set(_enumerate_routable_providers(services.router))
-    display_names = resolve_display_names(services.router)
+    display_names = await provider_display_names(services)
     return ListUserFilterProvidersResponse(
         providers=[
             UserFilterProvider(
@@ -401,7 +408,11 @@ async def admin_get_bulk_user_usage_totals(
     _admin_id: str = Depends(verify_admin_access),
     op_store=Depends(get_operational_store),
 ) -> BulkUserUsageTotalsResponse:
-    """Fetch lifetime request/token metrics for at most 200 users."""
+    """Fetch lifetime request/token metrics for at most 200 users.
+
+    Each user's request count and token total, and its input, output and
+    cache-read token sums, whose ratio approximates its prompt-cache hit ratio.
+    """
     if not op_store:
         raise HTTPException(500, "Database not configured")
     ids = [s.strip() for s in user_ids.split(",") if s.strip()]
@@ -1274,6 +1285,38 @@ async def unlink_user_sso_identity(
     )
 
 
+async def _lift_batch_pauses(batch_store: Any, user_id: str, reasons: list[str]) -> None:
+    """Let the user's batches paused for one of *reasons* be claimed again now.
+
+    For a pause whose limit an administrator just changed: the worker tries
+    one item, and pauses the batches again if the limit still stands, so a
+    lowered limit loses nothing. Best effort, after the change is stored: a
+    pause left in place is checked again on its own, within the hour for a
+    quota and within minutes for a role.
+    """
+    if batch_store is None:
+        return
+    for reason in reasons:
+        try:
+            lifted = await batch_store.clear_user_batch_pauses([user_id], reason)
+        except Exception:
+            logger.warning(
+                "could not lift the %s pause of the batches of user %s",
+                reason,
+                user_id,
+                exc_info=True,
+            )
+            continue
+        if lifted:
+            logger.info(
+                "lifted the %s pause of %d batch(es) of user %s",
+                reason,
+                lifted,
+                user_id,
+                extra={"event": "batch_pause_lifted", "user_id": user_id, "reason": reason},
+            )
+
+
 @router.patch("/users/{user_id}", response_model=UpdateUserResponse)
 async def update_user(
     request: Request,
@@ -1283,6 +1326,7 @@ async def update_user(
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
     router_exec=Depends(get_router),
+    batch_store=Depends(get_batch_store),
 ) -> UpdateUserResponse:
     """Update user account status or API key settings (quota).
 
@@ -1463,6 +1507,15 @@ async def update_user(
         await op_store.set_user_preference(user_id, DISABLED_MODELS_PREFERENCE_KEY, disabled_models)
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")
+
+    # Batches paused for a limit this request changed are tried again now
+    # rather than at their next check; one still refused is paused again.
+    lifted_pauses: list[str] = []
+    if key_fields:
+        lifted_pauses += ["quota", "monthly_quota"]
+    if new_role is not None and new_role != current_role:
+        lifted_pauses.append("role")
+    await _lift_batch_pauses(batch_store, user_id, lifted_pauses)
 
     audit_details: dict[str, object] = {"updated_fields": updated, "values": payload_dict}
     if new_role is not None:

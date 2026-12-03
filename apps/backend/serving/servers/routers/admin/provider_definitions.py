@@ -15,7 +15,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from serving.adapters import dynamic_keys, provider_registry
 from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
-from serving.config.provider_labels import BUILT_IN_DISPLAY_NAMES, humanize_provider
+from serving.config.provider_labels import (
+    BUILT_IN_DISPLAY_NAMES,
+    built_in_display_name_overrides,
+    display_name_setting_key,
+    humanize_provider,
+)
 from serving.schemas_admin import (
     CreateProviderDefinitionRequest,
     DeleteProviderDefinitionResponse,
@@ -109,6 +114,16 @@ def _display_name(provider: str) -> str:
     return BUILT_IN_DISPLAY_NAMES.get(provider) or humanize_provider(provider)
 
 
+def _built_in_display_name(provider: str, config_spec: ConfigProviderSpec | None) -> str:
+    """Return the name a built-in provider has when no administrator renamed it.
+
+    A route-level ``provider_display_name`` wins over the built-in label, so this
+    tab agrees with the performance, token-usage, and availability views, which
+    read the same catalog-declared name.
+    """
+    return (config_spec.display_name if config_spec else "") or _display_name(provider)
+
+
 def _expand_config_string(value: Any) -> str:
     """Expand a whole-value ``${VAR}`` / ``${VAR:-default}`` from models.yaml.
 
@@ -198,9 +213,10 @@ def _is_config_managed_provider(
     Deliberately excludes ``dynamic_keys.get_known_providers()``: custom
     providers register themselves there, so consulting it would misclassify a
     custom provider as built-in and take the custom delete path for it.
-    Built-in providers are not editable in this registry — they are managed
-    via the model catalog, the Routing tab, and the Keys tab — but they can
-    be deleted, which removes their catalog routes (see the delete endpoint).
+    Only a built-in provider's name is edited in this registry; its routes,
+    and the Base URL each of them sets, are managed in the Routing tab and its
+    keys in the Keys tab. Deleting one removes its catalog routes (see the
+    delete endpoint).
     """
     return provider in _config_managed_provider_names(config_specs)
 
@@ -642,7 +658,13 @@ async def _build_provider_item(
     source: str,
     op_store,
     models_by_provider: dict[str, set[str]],
+    display_name_override: str | None = None,
 ) -> ProviderDefinitionItem:
+    """Build one registry row.
+
+    *display_name_override* is the name an administrator gave a built-in
+    provider; a custom provider's name is its definition's.
+    """
     runtime_base_urls = dynamic_keys.get_registered_base_urls(provider)
     runtime_base_url = runtime_base_urls[0] if runtime_base_urls else ""
 
@@ -655,10 +677,7 @@ async def _build_provider_item(
         updated_at = custom_row.updated_at
     elif provider in PROVIDER_TARGETS:
         target = PROVIDER_TARGETS[provider]
-        # A route-level provider_display_name wins over the built-in label, so
-        # this tab agrees with the performance, token-usage, and availability
-        # views — which read the same config-declared name.
-        display_name = (config_spec.display_name if config_spec else "") or target.label
+        display_name = display_name_override or _built_in_display_name(provider, config_spec)
         adapter_kind = target.kind
         base_url = (
             runtime_base_url
@@ -669,7 +688,7 @@ async def _build_provider_item(
         created_at = None
         updated_at = None
     else:
-        display_name = (config_spec.display_name if config_spec else "") or _display_name(provider)
+        display_name = display_name_override or _built_in_display_name(provider, config_spec)
         adapter_kind = config_spec.adapter_kind if config_spec else provider
         config_base_url = config_spec.default_base_url if config_spec else ""
         base_url = runtime_base_url or _base_url_with_provider_default(provider, config_base_url)
@@ -862,6 +881,9 @@ async def list_provider_definitions(
         runtime_models_by_provider,
         config_specs,
     )
+    # Read by the analytics views' rule, so a name shows here only where it
+    # shows everywhere.
+    renamed = await built_in_display_name_overrides(op_store)
     rows = [
         await _build_provider_item(
             provider=provider,
@@ -870,6 +892,7 @@ async def list_provider_definitions(
             source="custom" if provider in custom_rows else "built_in",
             op_store=op_store,
             models_by_provider=models_by_provider,
+            display_name_override=None if provider in custom_rows else renamed.get(provider),
         )
         for provider in sorted(providers)
     ]
@@ -952,6 +975,10 @@ async def create_provider_definition(
         resolver = getattr(services, "disabled_provider_resolver", None)
         if resolver is not None:
             resolver.clear_disabled(provider)
+    # The definition holds this provider's name now. A name once given to a
+    # built-in provider by this slug goes, so it cannot return should the slug
+    # be built-in again.
+    await op_store.delete_setting(display_name_setting_key(provider))
     # A newly known provider starts with no cached tier declarations, and
     # ``add_key_to_provider`` below reconciles against that cache — load first so a
     # reserved row for this slug (one that outlived an earlier definition) is
@@ -984,6 +1011,81 @@ async def create_provider_definition(
     )
 
 
+async def _update_built_in_provider(
+    provider: str,
+    payload: UpdateProviderDefinitionRequest,
+    *,
+    admin_id: str,
+    actor: AuditActor,
+    op_store,
+    services,
+    config_specs: dict[str, ConfigProviderSpec],
+) -> ProviderDefinitionItem:
+    """Rename a built-in provider: its name is all this registry edits of one.
+
+    The name is a ``site_settings`` row, which every backend process reads on
+    its next request; the model catalog is not touched. A name typed back to
+    the one the provider has without it removes the row, so the provider
+    follows its catalog again. Each of its routes sets its own Base URL, edited
+    in Routing, so a new Base URL is refused rather than stored where no route
+    would read it.
+    """
+    if provider not in _registry_provider_names(config_specs) | _runtime_route_providers(services):
+        raise HTTPException(status_code=404, detail="provider not found")
+    config_spec = config_specs.get(provider)
+    setting_key = display_name_setting_key(provider)
+    stored = await op_store.get_setting(setting_key)
+    current = await _build_provider_item(
+        provider=provider,
+        custom_row=None,
+        config_spec=config_spec,
+        source="built_in",
+        op_store=op_store,
+        models_by_provider=_merge_config_models_by_provider(
+            _models_by_provider(services),
+            config_specs,
+        ),
+        display_name_override=str((stored or {}).get("value") or "").strip() or None,
+    )
+
+    if (
+        payload.default_base_url is not None
+        and payload.default_base_url.strip() != current.default_base_url
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{current.display_name} is a built-in provider, and each of its routes sets "
+                "its own Base URL. Change the Base URL on those routes in Routing."
+            ),
+        )
+    display_name = current.display_name
+    if payload.display_name is not None:
+        display_name = payload.display_name.strip()
+        if not display_name:
+            raise HTTPException(status_code=422, detail="display_name must not be blank")
+    if display_name == current.display_name:
+        return current
+
+    if display_name == _built_in_display_name(provider, config_spec):
+        await op_store.delete_setting(setting_key)
+    else:
+        await op_store.set_setting(setting_key, display_name, "str", admin_id)
+    await log_admin_action(
+        op_store,
+        action="provider_definition.update",
+        actor=actor,
+        target=AuditTarget.provider(provider),
+        details={
+            "provider": provider,
+            "source": "built_in",
+            "display_name": display_name,
+            "previous_display_name": current.display_name,
+        },
+    )
+    return current.model_copy(update={"display_name": display_name})
+
+
 @router.patch(
     "/provider-definitions/{provider}",
     response_model=ProviderDefinitionItem,
@@ -996,24 +1098,43 @@ async def update_provider_definition(
     op_store=Depends(get_operational_store),
     services=Depends(get_services),
 ) -> ProviderDefinitionItem:
-    """Update a custom provider definition.
+    """Update a provider in the registry.
 
-    Built-in providers are read-only here: they are defined in
-    config/models.yaml and managed through the Routing and Keys tabs.
+    A custom provider's name and Base URL are its definition's; a new Base URL
+    is probed first and refused while models route to the provider. A built-in
+    provider, one that code or the model catalog declares or that only live
+    routes name, can only be renamed (see ``_update_built_in_provider``).
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
 
     provider_slug = _validate_provider_slug(provider)
     config_specs = _configured_provider_specs()
-    if _is_config_managed_provider(provider_slug, config_specs):
-        raise HTTPException(
-            status_code=409,
-            detail="Built-in providers are defined in config/models.yaml and cannot be edited here.",
-        )
     row = await op_store.get_provider_definition(provider_slug)
-    if row is None:
-        raise HTTPException(status_code=404, detail="provider not found")
+    # Classified as the list classifies it: a definition row is a custom
+    # provider unless code or the catalog owns the slug.
+    if row is None or _is_config_managed_provider(provider_slug, config_specs):
+        if row is not None and provider_slug in config_route_provider_labels(config_specs):
+            # Boot keeps such a definition (see apply_provider_definitions_at_boot),
+            # and the analytics views name a custom provider by its definition, so
+            # a name stored here would show in this registry and nowhere else.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{provider_slug} is both a custom provider and a route provider label "
+                    "in the model catalog, so a new name would not show everywhere. "
+                    "Rename the route label in the catalog first."
+                ),
+            )
+        return await _update_built_in_provider(
+            provider_slug,
+            payload,
+            admin_id=admin_id,
+            actor=actor,
+            op_store=op_store,
+            services=services,
+            config_specs=config_specs,
+        )
 
     display_name = row.display_name
     if payload.display_name is not None:
@@ -1109,8 +1230,9 @@ async def delete_provider_definition(
     A custom provider must be unused, as before. A built-in (config-managed)
     provider is removed from the stored model catalog instead: its routes are
     dropped, models left without a route are dropped with them, its stored
-    keys are deleted, and it is disabled so live routing stops using it at
-    once. The catalog edit is what makes the removal survive a restart.
+    keys and any name given to it here are deleted, and it is disabled so live
+    routing stops using it at once. The catalog edit is what makes the removal
+    survive a restart.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -1166,6 +1288,7 @@ async def delete_provider_definition(
     if resolver is not None:
         resolver.set_disabled(provider_slug)
     deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
+    await op_store.delete_setting(display_name_setting_key(provider_slug))
     if row is not None:
         await op_store.delete_provider_definition(provider_slug)
         provider_registry.unregister_provider_definition(provider_slug)

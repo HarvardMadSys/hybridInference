@@ -90,6 +90,7 @@ async def test_guesses_through_the_session_are_still_bounded():
     with pytest.raises(HTTPException) as limited:
         await _confirm(PASSWORD)
     assert (limited.value.status_code, limited.value.headers["Retry-After"]) == (429, "900")
+    assert limited.value.detail == "Too many attempts. Try again in 15 minutes."
 
 
 async def test_a_resolved_client_keeps_its_hourly_window():
@@ -99,4 +100,5 @@ async def test_a_resolved_client_keeps_its_hourly_window():
     with pytest.raises(HTTPException) as limited:
         await _confirm(PASSWORD, _request("8.8.8.8"))
     assert (limited.value.status_code, limited.value.headers["Retry-After"]) == (429, "3600")
+    assert limited.value.detail == "Too many attempts. Try again in an hour."
     await _confirm(PASSWORD, _request("8.8.4.4"))

@@ -37,8 +37,11 @@ audit, security confirmation and backup as every other setting:
 **Admin → Routing → Models** edits `MODEL_CATALOG`; **Admin → Settings** edits
 each of the rest under the **Advanced settings** of the tab it configures:
 `ROUTING_POLICY` on **Routing**, `ALERT_RULES` on **Alerts**, `SSO_PROVIDERS` on
-**Sign-in & security**, and `SITE_CONFIGURATION` and `SITE_BRANDING` on
-**General**. Admin shows a document as one plain-string field
+**Sign-in & security**, and `SITE_BRANDING` on **General**. `SITE_CONFIGURATION`
+is at the top of **General**, as **Site & features**: a form with a switch for
+each feature, the site's identity and the ledger currency, which keeps every
+key it does not show. `ROUTING_POLICY` has a form of its own too. Admin shows
+any other document as one plain-string field
 per value, named by its path, such as `models[0].route[0].base_url`. Numbers
 and `true`/`false` keep their type, and a list of strings is one
 comma-separated field. To add or remove a key or a list item, switch to
@@ -179,6 +182,14 @@ errors, cache hits and throughput.
 
 Credentials are write-only. Built-in adapter kinds and catalog-owned provider
 names are reserved.
+
+Editing a built-in provider, one the catalog or the gateway declares or that
+only routes added in **Routing** use, renames it in every Admin view. Every
+backend process shows the new name at once, without a restart. The name is
+stored with the runtime settings, so a configuration backup carries it;
+setting the original name again removes the stored one. Each of a built-in
+provider's routes keeps its own Base URL, which you change on that route in
+**Routing**. A custom provider's name and Base URL are edited together.
 
 A provider's Base URL may name any host, private and loopback addresses
 included, so you can add a self-hosted engine (vLLM, SGLang, Ollama). Cloud

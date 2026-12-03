@@ -164,6 +164,11 @@ class Settings(BaseSettings):
     # Email the configured recipients when a new user registers and needs
     # approval. Set SIGNUP_ADMIN_NOTIFY_ENABLED=false to suppress these.
     signup_admin_notify_enabled: bool = True
+    # Ask users to consent to research use of their requests: at sign-up (the
+    # research version of the Terms and two more confirmations), and at the next
+    # sign-in of an account that has not consented. Off: neutral terms. A
+    # research deployment sets SIGNUP_RESEARCH_CONSENT=1.
+    signup_research_consent: bool = False
 
     # Rate limiting
     signup_rate_limit_per_hour: int = 5

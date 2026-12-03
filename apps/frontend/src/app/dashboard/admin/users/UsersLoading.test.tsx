@@ -89,9 +89,108 @@ it('shows the real table while lifetime totals are pending, then fills them in',
   await waitFor(() =>
     expect(getBulkUsageTotals).toHaveBeenCalledWith(['fixture-user'], expect.any(AbortSignal)),
   );
-  await act(async () => resolve({ totals: { 'fixture-user': { requests: 0, tokens: 12345 } } }));
+  await act(async () =>
+    resolve({
+      totals: {
+        'fixture-user': {
+          requests: 0,
+          tokens: 12345,
+          prompt_tokens: 12000,
+          completion_tokens: 345,
+          cache_read_tokens: 3000,
+        },
+      },
+    }),
+  );
   expect(await screen.findByTitle('0 requests (all-time)')).toHaveTextContent('0');
   expect(screen.getByTitle('12,345 tokens (all-time)')).toBeInTheDocument();
+  expect(screen.getByTitle('12,000 input tokens (all-time)')).toHaveTextContent('12K');
+  expect(screen.getByTitle('345 output tokens (all-time)')).toHaveTextContent('345');
+  expect(
+    screen.getByTitle('≈ 3,000 of 12,000 input tokens read from a prompt cache (all-time)'),
+  ).toHaveTextContent('≈25%');
+});
+
+it('reads the token sums in bulk for a page that already has its requests and tokens', async () => {
+  // A list sorted by requests or tokens carries both, and leaves out the token sums.
+  vi.mocked(listUsers).mockResolvedValue({
+    total: 1,
+    users: [
+      {
+        ...user,
+        usage_alltime_requests: 9,
+        usage_alltime_tokens: 900,
+        usage_alltime_prompt_tokens: null,
+        usage_alltime_completion_tokens: null,
+        usage_alltime_cache_read_tokens: null,
+      },
+    ],
+    status_counts: {
+      all: 1,
+      active: 1,
+      pending_approval: 0,
+      suspended: 0,
+      rejected: 0,
+      deleted: 0,
+    },
+  });
+  vi.mocked(getBulkUsageTotals).mockResolvedValue({
+    totals: {
+      'fixture-user': {
+        requests: 9,
+        tokens: 900,
+        prompt_tokens: 800,
+        completion_tokens: 100,
+        cache_read_tokens: 0,
+      },
+    },
+  });
+  renderUsers();
+  expect(await screen.findByTitle('9 requests (all-time)')).toBeInTheDocument();
+  expect(getBulkUsageTotals).toHaveBeenCalledWith(['fixture-user'], expect.any(AbortSignal));
+  expect(await screen.findByTitle('800 input tokens (all-time)')).toBeInTheDocument();
+  expect(
+    screen.getByTitle('≈ 0 of 800 input tokens read from a prompt cache (all-time)'),
+  ).toHaveTextContent('≈0%');
+});
+
+it('does not ask an older gateway for the token sums it does not have', async () => {
+  // Its list has no token sum fields at all, and its requests and tokens are in.
+  vi.mocked(listUsers).mockResolvedValue({
+    total: 1,
+    users: [{ ...user, usage_alltime_requests: 9, usage_alltime_tokens: 900 }],
+    status_counts: {
+      all: 1,
+      active: 1,
+      pending_approval: 0,
+      suspended: 0,
+      rejected: 0,
+      deleted: 0,
+    },
+  });
+  renderUsers();
+  expect(await screen.findByTitle('9 requests (all-time)')).toBeInTheDocument();
+  expect(screen.getByTitle('All-time input tokens not available')).toHaveTextContent('—');
+  expect(getBulkUsageTotals).not.toHaveBeenCalled();
+});
+
+it('shows a dash for token sums the gateway cannot read yet', async () => {
+  // While its rollup stores the days again, the sums come back null.
+  vi.mocked(getBulkUsageTotals).mockResolvedValue({
+    totals: {
+      'fixture-user': {
+        requests: 4,
+        tokens: 40,
+        prompt_tokens: null,
+        completion_tokens: null,
+        cache_read_tokens: null,
+      },
+    },
+  });
+  renderUsers();
+  expect(await screen.findByTitle('4 requests (all-time)')).toBeInTheDocument();
+  expect(screen.getByTitle('All-time input tokens not available')).toHaveTextContent('—');
+  expect(screen.getByTitle('Cache hit ratio not available')).toHaveTextContent('—');
 });
 
 it('keeps management usable on statistics failure and retries only when asked', async () => {

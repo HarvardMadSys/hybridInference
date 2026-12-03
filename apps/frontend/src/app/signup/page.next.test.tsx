@@ -36,11 +36,10 @@ import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import SignupPage from './page';
 
+// The console's default confirmations; research consent adds two more.
 const CONSENT_CHECKBOXES = [
   /i confirm that i am at least 18 years old/i,
   /i agree to the terms of service/i,
-  /i consent to participate in this research/i,
-  /i understand and consent to the sharing and possible public release/i,
 ] as const;
 
 function completeConsentStep(): void {

@@ -39,8 +39,9 @@ engine does not read these metrics.
    `POST /internal/openinfra/ingest` answers `404` and nothing is collected.
 2. **Install a reporter** on each GPU host, as described in
    [Running a reporter on a GPU host](#running-a-reporter-on-a-gpu-host).
-3. **Publish.** Add `"openinfra": true` to `features` in the
-   `SITE_CONFIGURATION` document (see
+3. **Publish.** Switch **OpenInfra fleet page** on in **Admin → Settings →
+   General → Site & features**, which adds `"openinfra": true` to `features`
+   in the `SITE_CONFIGURATION` document (see
    [Application documents](configuration.md#application-documents)). The
    header and footer then link to `/openinfra`, and the page's data endpoints
    answer. Without the flag they answer `404` and the page says "OpenInfra is
@@ -54,7 +55,7 @@ within seconds:
 | `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
-| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as one-second points over more than 2 hours. See [What the page reads](#what-the-page-reads) |
+| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours. See [What the page reads](#what-the-page-reads) |
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
@@ -92,6 +93,7 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `sglang[].engine` | `sglang` or `vllm` |
 | `sglang[].endpoint` | The address shown for it |
 | `sglang[].gpu_indexes` | The GPUs it runs on; its tab shows only those |
+| `sglang[].api_key_env` | For a `/v1/loads` URL on an engine started with `--api-key`: the environment variable, such as `SGLANG_API_KEY`, that holds the key. Put the variable in `reporter.env`, not the key in the node configuration |
 | `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
 | `sglang[].on_demand_model` | The engine's model id in that list, such as `BAAI/bge-m3` |
 
@@ -112,18 +114,33 @@ What each source needs:
 
 - **SGLang.** Start it with `--enable-metrics`. Without it, requests per
   minute, time to first token and time per output token come only from the
-  container logs, once a minute. If an engine's `/v1/loads` requires its API
-  key, point `url` at `/metrics`: the reporter sends no key.
+  container logs, once a minute. Point `url` at `/v1/loads`: only it has the
+  waiting tokens, running-batch tokens and maximum running requests, and the
+  reporter reads the sibling `/metrics` beside it as well. An engine started
+  with `--api-key` refuses `/v1/loads` without the key, while `/metrics` stays
+  open, so name the variable holding the key in `api_key_env`. Without a key,
+  or with a wrong one, the reporter logs the refusal, reads `/metrics` alone and
+  asks `/v1/loads` again every five minutes; those three figures stay empty on
+  the page until it answers.
 - **vLLM.** It has no `/v1/loads`: point `url` at `/metrics` and set
   `"engine": "vllm"`. An engine started with KV offloading to host memory
   (`--kv-offloading-size`) fills the HiCache card and charts as SGLang's
-  hierarchical cache does, in tokens: the pool's size from
-  `vllm:kv_offload_config_info`, backups and load-backs from
-  `vllm:kv_offload_total_bytes_total` divided by the pool's bytes per token,
-  and host-cache hits from `vllm:prompt_tokens_cached_by_source_total`. vLLM
-  exports no fill, so the page shows the tokens backed up since the engine
-  started, up to the pool's size; the pool frees a block only to make room, so
-  that is what it holds. vLLM counts no evictions, so that series stays blank.
+  hierarchical cache does, in tokens, summed over a data-parallel server's
+  engines: the pool's size from `vllm:kv_offload_config_info`, backups from
+  `vllm:kv_offload_store_bytes_total` (or its deprecated twin,
+  `vllm:kv_offload_total_bytes_total`) divided by the pool's bytes per token,
+  and load-backs from the `host` tier of
+  `vllm:prompt_tokens_cached_by_source_total`. vLLM's load bytes are not used:
+  on an MLA model with tensor parallelism on one node, every GPU loads the
+  pool's single copy, so they count each load once per GPU. vLLM exports no
+  fill, so the page shows the tokens each engine has backed up since it
+  started, up to its pool's size; the pool frees a block only to make room, so
+  that is about what it holds. It reads high after the prefix cache is reset,
+  until the engine restarts, and is approximate on hybrid and sliding-window
+  models, whose pool vLLM sizes for requests of the maximum length. vLLM counts
+  no evictions, so that series stays blank. Host-cache hits are every cached
+  prompt token that came from outside the GPU, with or without offloading: the
+  CPU tier's, and those of any other KV connector, such as LMCache.
 - **Recent requests** from SGLang come only from the engine's container logs,
   read once a minute, whatever counters the engine has. This needs `docker`
   (the docker group, or `sudo -n docker`); the unit's install commands add
@@ -255,10 +272,13 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   `grain` chooses the spacing instead, in seconds: 1, 5, 10, 20, 60, 300, 1200
   or 3600 (`auto` or nothing keeps the window's own; anything else answers
   `400`). The page offers it as **Granularity** and records it as `?grain=`.
-  A window and spacing of up to 7,200 points a series is anyone's to read:
-  one-second points over 2 hours, five-second ones over 6. More than that is a
-  fine history, served only with the password below, and more than 86,400
-  points a series (one-second points over a day) is never served (`400`).
+  One-second points are for administrators only: this read answers `403` for
+  them over any window, password or not, and the page offers them only to an
+  administrator, who reads them through the admin API below. Otherwise a window
+  and spacing of up to 7,200 points a series is anyone's to read: five-second
+  points over 6 hours, one-minute ones over 3 days. More than that is a fine
+  history, served only with the password below, and more than 86,400 points a
+  series (one-second points over a day) is never served (`400`).
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
   `X-OpenInfra-Password` header: `401` without it or with another, `403`
@@ -277,6 +297,13 @@ An export has at most 86,400 points a series (400 past that) and needs no
 password. Points finer than 20 minutes come from the per-second samples, so
 they reach back only `OPENINFRA_RETENTION_DAYS`. The API answers whether or not
 the page is published.
+
+Administrators read the history at any of those spacings, one-second points
+included, with `GET /admin/openinfra/history?hours=24&grain=1&node=` as their
+session and without the password. The windows, `node` and the limit of 86,400
+points a series are the public read's. The page reads every granularity an
+administrator chooses there, and the API too answers whether or not the page is
+published.
 
 ## Storage
 

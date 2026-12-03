@@ -8,7 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
-from serving.auth import sso_accounts
+from serving.auth import research_consent, sso_accounts
 from serving.auth.browser_sessions import (
     MAX_ACCOUNTS_PER_BROWSER,
     BrowserSession,
@@ -92,7 +92,11 @@ from serving.utils.jwt import (
     get_refresh_token_expire_days,
 )
 from serving.utils.logging import get_logger
-from serving.utils.login_rate_limit import check_and_record_login, refusal_worth_recording
+from serving.utils.login_rate_limit import (
+    check_and_record_login,
+    refusal_retry_after,
+    refusal_worth_recording,
+)
 from serving.utils.mail_rate_limit import MailKind, check_and_record_mail_request
 from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip_info
@@ -204,6 +208,7 @@ async def start_user_session(
             created_at=user_row["created_at"],
             last_login_at=datetime.now(UTC),
             is_admin=is_admin,
+            research_consent_required=await research_consent.consent_pending(op_store, user_row),
         ),
     )
 
@@ -268,6 +273,9 @@ async def signup(
             status_code=400,
             detail="You must agree to the Terms of Service to create an account",
         )
+    signup_consent = research_consent.signup_consent(research_consent=body.research_consent)
+    if signup_consent is None:
+        raise HTTPException(status_code=400, detail=research_consent.SIGNUP_REFUSAL)
 
     if not await verify_turnstile_token(
         body.turnstile_token,
@@ -329,6 +337,7 @@ async def signup(
         email_verified=not require_verification,
         status=initial_status,
         signup_reason=(body.use_case or "").strip() or None,
+        signup_consent=signup_consent,
     )
 
     # Send verification email only when verification is required and SMTP is configured.
@@ -373,6 +382,7 @@ async def signup(
             "status": initial_status,
             "requires_approval": require_approval,
             "use_case": body.use_case or None,
+            "signup_consent": signup_consent,
         },
     )
 
@@ -487,14 +497,14 @@ async def login(
         # "ip" is the hourly per-IP window; "email" (this account from this
         # address), "account" (from every address) and "device" (this
         # browser) are 15-minute windows.
-        retry_after = "3600" if reason == "ip" else "900"
+        retry_after, try_again = refusal_retry_after(reason)
         # One row a minute per address and window, not one per attempt: a
         # source that keeps trying past a limit costs no database write each.
         if refusal_worth_recording(client_ip, reason or ""):
             await _record("failure", failure_reason="rate_limited", user_id=None)
         raise HTTPException(
             status_code=429,
-            detail="Too many login attempts. Please try again later.",
+            detail=f"Too many login attempts. {try_again}",
             headers={"Retry-After": retry_after},
         )
 
@@ -954,6 +964,9 @@ async def switch_account(
             role=user_role,
             sso_only=await organizations.signs_in_through_sso_only(
                 op_store, {"id": account["user_id"], "role": user_role, "email": account["email"]}
+            ),
+            research_consent_required=await research_consent.consent_pending(
+                op_store, {"id": account["user_id"]}
             ),
         ),
     )

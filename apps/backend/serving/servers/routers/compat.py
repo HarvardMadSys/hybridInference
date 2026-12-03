@@ -22,7 +22,13 @@ from serving.servers.deps import (
     get_router,
 )
 
-from .completions import ChatServices, ChatStream, release_unstarted_chat_streams, serve_chat_http
+from .completions import (
+    ChatServices,
+    ChatStream,
+    release_unstarted_chat_streams,
+    serve_chat_http,
+    unreadable_body_detail,
+)
 
 router = APIRouter()
 
@@ -51,7 +57,7 @@ async def single_completion(
     try:
         body = await request.json()
     except Exception as e:
-        raise HTTPException(400, "Invalid JSON or schema in request body") from e
+        raise HTTPException(400, unreadable_body_detail(e)) from e
     return await serve_chat_http(
         body,
         request,
@@ -96,9 +102,9 @@ async def legacy_completions(
     try:
         body = await request.json()
     except Exception as e:
-        raise HTTPException(400, "Invalid JSON or schema in request body") from e
+        raise HTTPException(400, unreadable_body_detail(e)) from e
     if not isinstance(body, dict):
-        raise HTTPException(400, "Invalid JSON or schema in request body")
+        raise HTTPException(400, "Request body must be a JSON object")
     prompt = body.get("prompt", "")
     messages = [{"role": "user", "content": prompt}]
     body["messages"] = messages

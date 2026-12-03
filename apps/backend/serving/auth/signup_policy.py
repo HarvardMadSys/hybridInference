@@ -94,6 +94,29 @@ async def is_public_signup_enabled() -> bool:
     return await _runtime_signup_enabled(runtime_settings)
 
 
+def research_consent_required() -> bool:
+    """Whether the deployment asks for consent to research use: ``signup_research_consent``.
+
+    It decides which terms ``/site-config`` tells the console to show, and the
+    same value decides what the gateway holds clients to
+    (:mod:`serving.auth.research_consent`): whether sign-up requires research
+    consent, and which accounts the console asks at sign-in. ``/site-config``
+    is rendered on every console page, so this never reads the store: it takes
+    the runtime cache, which :meth:`RuntimeSettings.refresh` reloads for every
+    setting with one query, and the environment's value until the first load.
+    A deployment that sets ``SIGNUP_RESEARCH_CONSENT`` therefore gets its
+    research terms from the first request.
+    """
+    fallback = get_settings().signup_research_consent
+    try:
+        runtime_settings = get_runtime_settings_instance()
+    except RuntimeError:
+        # Database-free deployments do not initialize the runtime store.
+        return fallback
+    cached, value = runtime_settings.get_cached("signup_research_consent")
+    return bool(value) if cached else fallback
+
+
 def _signup_policy_lock() -> asyncio.Lock:
     """Return a lock owned by the running loop, replacing one from a dead loop.
 

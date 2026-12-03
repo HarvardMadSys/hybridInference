@@ -165,6 +165,7 @@ class ExportFilters:
     source: str | None = None
     batch_id: str | None = None
     include_content: bool = False
+    research_consent: bool = False
 
     def to_claims(self) -> dict[str, Any]:
         """The filters as JSON values, the times in ISO 8601."""
@@ -180,9 +181,11 @@ class ExportFilters:
         values["start_time"] = datetime.fromisoformat(claims["start_time"])
         values["end_time"] = datetime.fromisoformat(claims["end_time"])
         # Only a JSON true is true: a string "false", should a claim ever be
-        # written as one, must not turn content on.
+        # written as one, must not turn content on. A link issued before
+        # research_consent existed has no such claim, and takes every account.
         values["errors_only"] = values["errors_only"] is True
         values["include_content"] = values["include_content"] is True
+        values["research_consent"] = values["research_consent"] is True
         return cls(**values)
 
 
@@ -198,6 +201,7 @@ def export_filters(
     source: str | None = None,
     batch_id: str | None = None,
     include_content: bool = False,
+    research_consent: bool = False,
 ) -> ExportFilters:
     """Read an export's filters from the query.
 
@@ -218,6 +222,11 @@ def export_filters(
       ``/admin/recent-requests``; any other value is a 422
     - batch_id: Export one batch's requests (exact match)
     - include_content: If true, include prompt and response fields
+    - research_consent: If true, a research export: only requests sent at or
+      after their account's research consent (``users.research_consent_at``).
+      Requests of an account that never consented, and those it sent before
+      it did, are left out, and accounts are named by ``user_id`` alone
+      (``user_name`` and ``user_email`` are null).
     """
     if start_time.tzinfo is None:
         raise HTTPException(422, "start_time must be timezone-aware (e.g. 2024-01-01T00:00:00Z)")
@@ -237,6 +246,7 @@ def export_filters(
         source=source,
         batch_id=batch_id,
         include_content=include_content,
+        research_consent=research_consent,
     )
     # Refuse a filter it cannot apply now, before an export or a link starts.
     _where(filters)
@@ -303,6 +313,15 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
         params.append(filters.batch_id)
         where_clauses.append(f"l.batch_job_id = ${len(params)}")
 
+    # A research export: only what an account sent once it had consented to
+    # research use. The SELECT already joins users; a request with no account
+    # has a NULL consent there, and is left out with those of every account
+    # that never consented. Constant predicate.
+    if filters.research_consent:
+        where_clauses.append(
+            "u.research_consent_at IS NOT NULL AND l.timestamp >= u.research_consent_at"
+        )
+
     return where_clauses, params
 
 
@@ -327,6 +346,14 @@ async def _export_response(
     include_content = filters.include_content
     content_cols = (
         ", l.prompt, l.response, l.tools, l.metadata, l.request_payload" if include_content else ""
+    )
+    # A research export names each account by its id alone: an account's name
+    # and email are direct identifiers, which a dataset that may be shared
+    # should not carry. The record keeps both fields, empty.
+    identity_cols = (
+        "NULL::text AS user_name, NULL::text AS user_email"
+        if filters.research_consent
+        else "u.user_name, u.email AS user_email"
     )
     batch_size = 500
 
@@ -356,6 +383,7 @@ async def _export_response(
             "request_type": filters.request_type,
             "source": filters.source,
             "batch_id": filters.batch_id,
+            "research_consent": filters.research_consent,
             "via": via,
         },
     )
@@ -385,7 +413,7 @@ async def _export_response(
                 rows = await conn.fetch(
                     f"""
                     SELECT
-                        l.request_id, l.user_id, u.user_name, u.email AS user_email,
+                        l.request_id, l.user_id, {identity_cols},
                         l.model_id, l.provider, l.timestamp,
                         l.status_code, l.latency_ms, l.ttft_ms,
                         l.prompt_tokens, l.completion_tokens, l.reasoning_tokens,

@@ -328,6 +328,11 @@ class UserListItem(MoneyResponse):
     # All-time request count and token total (back the requests/tokens sorts).
     usage_alltime_requests: int | None = 0
     usage_alltime_tokens: int | None = 0
+    # All-time input, output and prompt-cache read token sums; None when the
+    # list is asked for without its usage totals.
+    usage_alltime_prompt_tokens: int | None = None
+    usage_alltime_completion_tokens: int | None = None
+    usage_alltime_cache_read_tokens: int | None = None
     # The user tags that apply to the account (serving.user_tags), by name.
     tags: list[str] = Field(default_factory=list)
 
@@ -398,10 +403,20 @@ class BulkUserCostHistoryResponse(BaseModel):
 
 
 class UserUsageTotals(BaseModel):
-    """All logged requests and tokens, including free requests."""
+    """All logged requests and tokens, including free requests.
+
+    ``cache_read_tokens`` is the part of ``prompt_tokens`` read from a prompt
+    cache, so their ratio approximates the user's cache hit ratio. A request
+    whose upstream reports no cache count adds no reads, so it can read low.
+    The three token sums are None while the rollup is storing too many days
+    again to read them (``serving.storage.user_usage_rollup.fetch_token_sums``).
+    """
 
     requests: int = 0
     tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    cache_read_tokens: int | None = None
 
 
 class BulkUserUsageTotalsResponse(BaseModel):
@@ -3117,6 +3132,10 @@ class AddSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimporte
 # ---------------------------------------------------------------------------
 
 
+#: The longest name a provider can be given in the registry, built-in or custom.
+PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120
+
+
 class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
     """Provider registry row for the admin Providers overview."""
 
@@ -3161,7 +3180,7 @@ class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     """Request body for creating an admin-managed custom provider."""
 
     provider: str = Field(..., min_length=1, max_length=64)
-    display_name: str = Field(..., min_length=1, max_length=120)
+    display_name: str = Field(..., min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH)
     adapter_kind: Literal["openai_compat"] = "openai_compat"
     default_base_url: str = Field(..., min_length=1, max_length=2048)
     api_key: str = Field(..., min_length=1, max_length=4096)
@@ -3172,7 +3191,9 @@ class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
 class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
     """Request body for updating an admin-managed provider definition."""
 
-    display_name: str | None = Field(None, min_length=1, max_length=120)
+    display_name: str | None = Field(
+        None, min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH
+    )
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)

@@ -283,6 +283,57 @@ async def test_an_upstream_timeout_is_marked_timed_out(error):
 
     assert result.timed_out is True
     assert result.error is not None
+    # Both read as the documented ``timeout``. The upstream call's own timeout
+    # was stored as the surface answered it, ``upstream_error`` 500 "Internal
+    # server error", which blamed the gateway for a generation that ran past
+    # the limit and gave the owner no hint to lower ``max_tokens``.
+    assert (result.status_code, result.error["code"], result.error["status"]) == (
+        504,
+        "timeout",
+        504,
+    )
+    if isinstance(error, TimeoutError):
+        assert result.error["message"] == "The upstream did not answer within its timeout."
+    # The upstream may have run, and charged, after the answer was lost.
+    assert result.cost_status == "unknown"
+
+
+async def test_no_available_route_is_reported_as_such_and_retried(monkeypatch):
+    """Every route held out (open circuits, weight 0): a 503 that names no endpoint.
+
+    The chat surface answers it with a generic "Internal server error", which
+    in a result read as a fault of the gateway, not a model waiting to
+    recover; the item says what the Messages surface says for the same case.
+    """
+    from unittest.mock import AsyncMock
+
+    from routing.routers import AllCircuitsOpenError
+
+    upstream = _Upstream()
+    app, services = _setup(upstream)
+    monkeypatch.setattr(
+        services.router,
+        "chat_completion",
+        AsyncMock(
+            side_effect=AllCircuitsOpenError(
+                f"No admissible route for model {MODEL}: {MODEL}:local-1=circuit_open"
+            )
+        ),
+    )
+
+    result = await _dispatch(app, services)
+
+    assert result.error is not None
+    assert (result.status_code, result.error["code"], result.retryable) == (
+        503,
+        "service_unavailable",
+        True,
+    )
+    assert result.error["message"] == f"No provider is currently available for model '{MODEL}'"
+    # The owner is told nothing about the deployment's endpoints.
+    assert "circuit_open" not in result.error["message"]
+    assert result.timed_out is False
+    assert upstream.calls == []
 
 
 async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out():

@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-11-28 06:31+0000\n"
+"POT-Creation-Date: 2026-12-01 02:06+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -12,7 +12,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/distribution-customization.md:1
 msgid "Distribution customization"
@@ -79,6 +79,19 @@ msgid ""
 "`SITE_BRANDING` in Admin; optional images mounted through "
 "`SITE_ASSETS_DIR`"
 msgstr "Admin 中的 `SITE_BRANDING`；可选的图片通过 `SITE_ASSETS_DIR` 挂载"
+
+#: ../developer/distribution-customization.md
+msgid ""
+"Research consent: the research version of the default terms, with "
+"confirmations for research participation and data sharing, asked at sign-"
+"up and at the next sign-in of an account that has not given it"
+msgstr "研究同意：默认条款的研究版本，并附带对参与研究和数据共享的确认；注册时询问，尚未同意的账号在下次登录时询问"
+
+#: ../developer/distribution-customization.md
+msgid ""
+"`signup_research_consent` in Admin, on the Sign-up tab; the "
+"`SIGNUP_RESEARCH_CONSENT` environment variable seeds it"
+msgstr "Admin 注册标签页中的 `signup_research_consent`；环境变量 `SIGNUP_RESEARCH_CONSENT` 为其提供初始值"
 
 #: ../developer/distribution-customization.md
 msgid "Models, endpoints, aliases, weights and router settings"
@@ -156,6 +169,37 @@ msgstr "应用源码，在上游或你维护的 fork 中修改"
 msgid "Rebuild the affected images; outside Site UI API v1"
 msgstr "重新构建受影响的镜像；不在 Site UI API v1 的范围内"
 
+#: ../developer/distribution-customization.md:28
+msgid ""
+"While `signup_research_consent` is on, the gateway refuses a sign-up "
+"without research consent and records the consent with the account. An "
+"account without it is asked at its next console sign-in, before any page "
+"but Admin, and is signed out if it declines. That covers accounts that "
+"signed up while the setting was off or before the gateway recorded "
+"consent, and accounts that single sign-on or first-run setup created. API"
+" keys keep working either way. Consent is recorded once and carries no "
+"terms version: nothing withdraws it, and changing the research terms does"
+" not ask the accounts that have already consented again."
+msgstr ""
+"开启 `signup_research_consent` "
+"期间，网关会拒绝没有研究同意的注册，并把同意记录在账号上。没有研究同意的账号在下次登录控制台时会被询问，除 Admin "
+"外的页面都要等它同意后才显示；如果拒绝，账号会被退出登录。这包括在该设置关闭期间或网关开始记录同意之前注册的账号，以及通过单点登录或首次运行设置创建的账号。无论是否同意，API"
+" key 都照常可用。同意只记录一次，也不带条款版本：没有任何操作能撤回它，修改研究条款也不会再次询问已经同意过的账号。"
+
+#: ../developer/distribution-customization.md:35
+msgid ""
+"For a research dataset, export from Admin → Recent Requests with "
+"**Research consent only** (`research_consent=true` on "
+"`/admin/export/requests`). The export then takes only the requests each "
+"account sent at or after its consent, so an account that never consented,"
+" and whatever it sent before, stays out. It names each account by its id "
+"alone, without its name or email."
+msgstr ""
+"制作研究数据集时，请在 Admin → Recent Requests 中勾选 **Research consent only** 后导出（即 "
+"`/admin/export/requests` 的 "
+"`research_consent=true`）。导出只包含每个账号在同意之时及之后发送的请求，因此从未同意的账号，以及账号在同意之前发送的请求，都不会被导出。导出中只用"
+" id 标识账号，不含其名称或邮箱。"
+
 #: ../developer/distribution-customization.md:27
 msgid ""
 "Configuration cannot change the console's theme, sidebar or layout, and a"
@@ -195,20 +239,23 @@ msgstr "发行版 manifest"
 #: ../developer/distribution-customization.md:44
 msgid ""
 "The distribution manifest is the `SITE_CONFIGURATION` setting: a JSON "
-"document with the deployment's identity, public site and feature policy."
-msgstr "发行版 manifest 就是 `SITE_CONFIGURATION` 设置项：一份 JSON 文档，包含部署的身份、公开站点和功能策略。"
+"document with the deployment's identity, public site and feature policy. "
+"**Admin → Settings → General → Site & features** edits it as a form, with"
+" a switch for each feature below; its **JSON** view shows the whole "
+"document."
+msgstr "发行版 manifest 就是 `SITE_CONFIGURATION` 设置项：一份 JSON 文档，包含部署的身份、公开站点和功能策略。**Admin → Settings → General → Site & features** 以表单编辑它，下文的每项功能都有一个开关；它的 **JSON** 视图显示整份文档。"
 
-#: ../developer/distribution-customization.md:57
+#: ../developer/distribution-customization.md:59
 msgid ""
 "`features.public_signup: false` closes sign-up in both the API and the "
 "console, whatever the ordinary sign-up switch says."
 msgstr "`features.public_signup: false` 会同时在 API 和控制台中关闭注册，无论普通的注册开关如何设置。"
 
-#: ../developer/distribution-customization.md:59
+#: ../developer/distribution-customization.md:61
 msgid "`features.rag: false` turns off the RAG endpoints."
 msgstr "`features.rag: false` 会关闭 RAG 端点。"
 
-#: ../developer/distribution-customization.md:60
+#: ../developer/distribution-customization.md:62
 msgid ""
 "`features.organizations: false` turns organizations off: **Admin → "
 "Organizations**, the organization console and their API routes, which "
@@ -219,7 +266,7 @@ msgstr ""
 "Organizations**、机构控制台以及它们的 API 路由，这些路由随后返回 404。只要还有机构存在，Admin "
 "就会拒绝这项修改；见[关闭机构功能](organizations.md#turn-organizations-off)。"
 
-#: ../developer/distribution-customization.md:60
+#: ../developer/distribution-customization.md:66
 msgid ""
 "`features.openinfra: true` publishes, at `/openinfra`, the GPU fleet and "
 "engine metrics that OpenInfra reporters collect. Collecting is the "
@@ -229,7 +276,7 @@ msgstr ""
 "集群和推理引擎指标。数据收集由另一个设置项 `OPENINFRA_INGEST_TOKEN` 控制；见 "
 "[OpenInfra](openinfra.md)。"
 
-#: ../developer/distribution-customization.md:63
+#: ../developer/distribution-customization.md:69
 msgid ""
 "`features.public_stats: true` publishes usage statistics. Schedule "
 "`python -m serving.analytics.public_stats` with the backend's "
@@ -237,20 +284,19 @@ msgid ""
 "through `docker compose exec backend`); without a stored model catalog, "
 "its snapshot has no per-model section. The charts and the headline "
 "numbers start at the oldest log the retained tables hold (`--weeks N` "
-"limits the charts to the last N weeks). To count rows pruned before those "
-"tables existed, stream their "
-"`api_logs` archives through `python -m "
+"limits the charts to the last N weeks). To count rows pruned before those"
+" tables existed, stream their `api_logs` archives through `python -m "
 "serving.analytics.public_stats_backfill`, which refuses any range it "
 "would count twice."
 msgstr ""
 "`features.public_stats: true` 会公开用量统计。请用后端的环境（包括 `DB_*` 和 "
 "`BACKEND_EXTENSIONS`）定时运行 `python -m serving.analytics.public_stats`（例如通过"
-" `docker compose exec backend`）；没有已保存的模型目录时，它生成的快照不含按模型统计的部分。"
-"图表和顶部的数字都从保留表中最早的日志开始（`--weeks N` 可让图表只覆盖最近 N 周）。若要统计这些表出现之前就已从 "
-"`api_logs` 删除的请求，把它们的归档通过 `python -m "
+" `docker compose exec "
+"backend`）；没有已保存的模型目录时，它生成的快照不含按模型统计的部分。图表和顶部的数字都从保留表中最早的日志开始（`--weeks N` "
+"可让图表只覆盖最近 N 周）。若要统计这些表出现之前就已从 `api_logs` 删除的请求，把它们的归档通过 `python -m "
 "serving.analytics.public_stats_backfill` 读入；任何会被重复统计的范围它都会拒绝。"
 
-#: ../developer/distribution-customization.md:68
+#: ../developer/distribution-customization.md:79
 msgid ""
 "`accounting.currency` defaults to `USD`. Switching to `CNY` needs an "
 "offline ledger migration first, and once the gateway runs on a ledger "
@@ -259,27 +305,33 @@ msgstr ""
 "`accounting.currency` 默认为 `USD`。改为 `CNY` 之前需要先做一次离线账本迁移；网关一旦在账本上运行，Admin "
 "就会拒绝这项修改；见[记账货币](accounting.md)。"
 
-#: ../developer/distribution-customization.md:72
-msgid "The document accepts no file paths. Use the `MODEL_CATALOG` setting (**Admin → Routing → Models**) and the `ROUTING_POLICY`, `ALERT_RULES` and `SITE_BRANDING` settings (under **Advanced settings** on the **Routing**, **Alerts** and **General** tabs of **Admin → Settings**) instead. Router selection belongs to each model in the catalog."
-msgstr "该文档不接受文件路径。请改用 `MODEL_CATALOG` 设置项（**Admin → Routing → Models**），以及 `ROUTING_POLICY`、`ALERT_RULES` 和 `SITE_BRANDING` 设置项（位于 **Admin → Settings** 中 **Routing**、**Alerts** 和 **General** 标签页的 **Advanced settings** 下）。router 的选择属于目录中的每个模型。"
+#: ../developer/distribution-customization.md:83
+msgid ""
+"The document accepts no file paths. Use the `MODEL_CATALOG` setting "
+"(**Admin → Routing → Models**) and the `ROUTING_POLICY`, `ALERT_RULES` "
+"and `SITE_BRANDING` settings (under **Advanced settings** on the "
+"**Routing**, **Alerts** and **General** tabs of **Admin → Settings**) "
+"instead. Router selection belongs to each model in the catalog."
+msgstr ""
+"该文档不接受文件路径。请改用 `MODEL_CATALOG` 设置项（**Admin → Routing → Models**），以及 "
+"`ROUTING_POLICY`、`ALERT_RULES` 和 `SITE_BRANDING` 设置项（位于 **Admin → "
+"Settings** 中 **Routing**、**Alerts** 和 **General** 标签页的 **Advanced "
+"settings** 下）。router 的选择属于目录中的每个模型。"
 
-#: ../developer/distribution-customization.md:78
+#: ../developer/distribution-customization.md:89
 msgid "Activating a manifest"
 msgstr "启用 manifest"
 
-#: ../developer/distribution-customization.md:80
+#: ../developer/distribution-customization.md:91
 msgid ""
-"Save the document in Admin Settings. It applies when backend settings "
-"refresh, normally within ten seconds. An old YAML manifest is not "
-"imported: store its settings as this document, as [the upgrade "
+"Save the form or the document in Admin Settings. It applies when backend "
+"settings refresh, normally within ten seconds. An old YAML manifest is "
+"not imported: store its settings as this document, as [the upgrade "
 "notes](configuration.md#model-and-routing-documents-in-the-database) "
 "describe."
-msgstr ""
-"在 Admin Settings 中保存该文档。后端刷新设置时它就会生效，通常在十秒以内。旧的 YAML manifest "
-"不会被导入：请按照[升级说明](configuration.md#model-and-routing-documents-in-the-databa"
-"se)，把其中的设置保存为这份文档。"
+msgstr "在 Admin Settings 中保存表单或该文档。后端刷新设置时它就会生效，通常在十秒以内。旧的 YAML manifest 不会被导入：请按照[升级说明](configuration.md#model-and-routing-documents-in-the-database)，把其中的设置保存为这份文档。"
 
-#: ../developer/distribution-customization.md:85
+#: ../developer/distribution-customization.md:97
 msgid ""
 "If the stored document stops validating, the gateway passes over it: the "
 "explicit `SITE_*` settings and then neutral defaults apply, public sign-"
@@ -290,11 +342,11 @@ msgstr ""
 "如果已保存的文档不再通过校验，网关会跳过它：先采用显式的 `SITE_*` 设置项，再采用中性默认值；公开注册关闭，RAG 端点返回 "
 "`503`，控制台报告配置不完整，直到管理员修正该文档。"
 
-#: ../developer/distribution-customization.md:90
+#: ../developer/distribution-customization.md:102
 msgid "Identity, and what the manifest must not contain"
 msgstr "站点信息，以及 manifest 里不能放什么"
 
-#: ../developer/distribution-customization.md:92
+#: ../developer/distribution-customization.md:104
 #, python-brace-format
 msgid ""
 "The site configuration and branding documents are public. Keep "
@@ -306,11 +358,11 @@ msgstr ""
 "站点配置和品牌文档都是公开的。不要在其中放入凭据；站点配置会拒绝任何凭据，即使是 `${NAME}` 引用。显式的 `SITE_*` 设置项（例如"
 " `SITE_NAME` 和 `SITE_SUPPORT_EMAIL`）优先于这两份文档。两者都没有设置的部署是中性的。"
 
-#: ../developer/distribution-customization.md:98
+#: ../developer/distribution-customization.md:110
 msgid "Runtime branding"
 msgstr "运行时品牌配置"
 
-#: ../developer/distribution-customization.md:100
+#: ../developer/distribution-customization.md:112
 msgid ""
 "Set the `SITE_BRANDING` document in Admin Settings; "
 "`config/examples/branding.example.json` shows its shape. The console "
@@ -321,11 +373,11 @@ msgstr ""
 "`config/examples/branding.example.json`。控制台从 `/site-config` "
 "读取它，因此修改后无需新镜像。公开图片可以通过 `SITE_ASSETS_DIR` 以只读方式挂载。"
 
-#: ../developer/distribution-customization.md:105
+#: ../developer/distribution-customization.md:117
 msgid "The example distribution"
 msgstr "示例发行版"
 
-#: ../developer/distribution-customization.md:107
+#: ../developer/distribution-customization.md:119
 msgid ""
 "`make up DISTRIBUTION=example` selects the local tutorial overlay and "
 "seeds its JSON settings. `make demo DISTRIBUTION=example` adds PostgreSQL"
@@ -337,11 +389,11 @@ msgstr ""
 "DISTRIBUTION=example` 再加上 PostgreSQL 和控制台；此后以已保存的设置为准。`EXAMPLE_OVERLAY` "
 "标记让示例不参与发行版的自动发现，因此总要按名称显式选择它。"
 
-#: ../developer/distribution-customization.md:113
+#: ../developer/distribution-customization.md:125
 msgid "Upgrade checklist"
 msgstr "升级检查清单"
 
-#: ../developer/distribution-customization.md:115
+#: ../developer/distribution-customization.md:127
 msgid ""
 "This repository maintains the application and the interfaces it "
 "publishes: configuration, Site UI modules and backend extensions. Each "
@@ -351,17 +403,17 @@ msgstr ""
 "本仓库维护应用本身，以及它对外发布的接口：配置、Site UI 模块和后端扩展。每个发行版自己维护自己的配置、模块、部署以及可能有的 "
 "fork，并自己决定什么时候升级。"
 
-#: ../developer/distribution-customization.md:120
+#: ../developer/distribution-customization.md:132
 msgid "An existing source fork"
 msgstr "已有的源码 fork"
 
-#: ../developer/distribution-customization.md:122
+#: ../developer/distribution-customization.md:134
 msgid ""
 "Inventory local changes by route and behavior. Separate branding values, "
 "public-page presentation, shared-console changes and backend logic."
 msgstr "按路由和行为盘点本地修改，区分品牌值、公开页面展示、共享控制台修改和后端逻辑。"
 
-#: ../developer/distribution-customization.md:124
+#: ../developer/distribution-customization.md:136
 msgid ""
 "Where they fit, move values into configuration and public-page "
 "presentation into a Site UI module. This is optional; you can keep the "
@@ -370,61 +422,61 @@ msgstr ""
 "在合适的地方，把各项取值移到配置中，把公开页面的呈现移到 Site UI 模块中。这一步可选；你也可以保留 "
 "fork，并承担随之而来的持续合并和验证工作。"
 
-#: ../developer/distribution-customization.md:127
+#: ../developer/distribution-customization.md:139
 msgid ""
 "List the source changes that remain. Console redesigns, extra routes and "
 "new authentication behavior do not become supported module features "
 "because you move their files into the module directory."
 msgstr "列出剩下的源码改动。把控制台重新设计、新增路由和新的认证行为的文件挪进模块目录，并不会让它们成为受支持的模块功能。"
 
-#: ../developer/distribution-customization.md:130
+#: ../developer/distribution-customization.md:142
 msgid ""
 "Merge the upstream version in a separate branch, resolve conflicts "
 "against your required behavior, and build the exact frontend and backend "
 "pair."
 msgstr "在单独的分支中合并上游版本，按你需要的行为解决冲突，并构建确定的前后端镜像组合。"
 
-#: ../developer/distribution-customization.md:132
+#: ../developer/distribution-customization.md:144
 msgid ""
 "Verify the distribution in staging before promoting it. A clean merge or "
 "a green upstream CI does not verify a fork's pages or flows."
 msgstr "在推广上线之前，先在预发布环境验证发行版。干净的合并或上游 CI 通过，都不能证明 fork 的页面和流程没有问题。"
 
-#: ../developer/distribution-customization.md:135
+#: ../developer/distribution-customization.md:147
 msgid "Before promotion"
 msgstr "上线前"
 
-#: ../developer/distribution-customization.md:137
+#: ../developer/distribution-customization.md:149
 msgid ""
 "Pin the upstream version and, for a custom UI, the module version and the"
 " image digest. Keep the matching configuration and asset versions "
 "recoverable."
 msgstr "钉住上游版本；对于自定义 UI，还要钉住模块版本和镜像 digest。保证对应的配置和静态资源版本可以恢复。"
 
-#: ../developer/distribution-customization.md:140
+#: ../developer/distribution-customization.md:152
 msgid "Read the configuration and API migration notes for the target version."
 msgstr "阅读目标版本的配置和 API 迁移说明。"
 
-#: ../developer/distribution-customization.md:141
+#: ../developer/distribution-customization.md:153
 msgid ""
 "Check the image's `/app/site-ui-manifest.json` to confirm the standard or"
 " custom build, and test packaged and mounted assets over HTTP."
 msgstr "检查镜像中的 `/app/site-ui-manifest.json`，确认是标准构建还是自定义构建，并通过 HTTP 测试打包的和挂载的静态资源。"
 
-#: ../developer/distribution-customization.md:143
+#: ../developer/distribution-customization.md:155
 msgid ""
 "Check the public routes, configured links, narrow and wide layouts, "
 "keyboard access, form validation, loading and errors, sign-in and sign-"
 "out, and the registration policy."
 msgstr "检查公开路由、已配置的链接、窄屏和宽屏布局、键盘操作、表单校验、加载和错误状态、登录和退出，以及注册策略。"
 
-#: ../developer/distribution-customization.md:146
+#: ../developer/distribution-customization.md:158
 msgid ""
 "Check the signed-in console, user and admin permissions, and an inference"
 " request against the deployed candidate, including any fork behavior."
 msgstr "针对已部署的候选版本，检查登录后的控制台、普通用户和管理员的权限，以及一个推理请求，包括 fork 特有的行为。"
 
-#: ../developer/distribution-customization.md:148
+#: ../developer/distribution-customization.md:160
 msgid ""
 "Promote only the tested image and configuration together, and keep the "
 "previous pair for rollback."

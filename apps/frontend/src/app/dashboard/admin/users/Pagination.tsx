@@ -1,5 +1,6 @@
 'use client';
 
+import { PageJump } from '@/components/ui/PageJump';
 import { Select } from '@/components/ui/Select';
 
 export const PAGE_SIZE_OPTIONS = [50, 100, 250, 500] as const;
@@ -74,7 +75,7 @@ export function Pagination({
         </label>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-gray-500">
           Page <span className="font-medium text-gray-900">{page + 1}</span> of {pageCount}
         </span>
@@ -94,6 +95,7 @@ export function Pagination({
         >
           Next
         </button>
+        <PageJump pageCount={pageCount} onPageChange={onPageChange} />
       </div>
     </div>
   );

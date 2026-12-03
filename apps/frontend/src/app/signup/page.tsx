@@ -7,6 +7,7 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { buildCombinedUseCase, createAuthSchemas, SignupFormData } from '@/lib/schemas/auth';
 import { signup, type SignupResponse } from '@/lib/api/auth';
+import { gatewayValidationFields } from '@/lib/api/detail';
 import { loginHref, rememberAuthNext } from '@/lib/utils/authNext';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { internalPathOr } from '@/lib/utils/navigation';
@@ -16,7 +17,12 @@ import { fill } from '@/lib/utils/interpolate';
 import { AuthField, AuthLoading, AuthNotice } from '@/components/auth/AuthForm';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
-import { NO_CONSENT, SignupConsentStep, type ConsentProgress } from './SignupConsentStep';
+import {
+  givesResearchConsent,
+  NO_CONSENT,
+  SignupConsentStep,
+  type ConsentProgress,
+} from './SignupConsentStep';
 import { SignupSteps, type SignupStep } from './SignupSteps';
 import { AuthMethodSelector } from '@/components/auth/AuthMethodSelector';
 import { PasswordInput, PasswordRules } from '@/components/auth/PasswordInput';
@@ -73,6 +79,14 @@ function askedNext(searchParams: Pick<URLSearchParams, 'get'> | null): string {
   return internalPathOr('', searchParams?.get('next'));
 }
 
+/** The account form's field for each sign-up request field the gateway may refuse. */
+const REFUSABLE_FIELDS: Partial<Record<string, keyof SignupFormData>> = {
+  email: 'email',
+  user_name: 'userName',
+  password: 'password',
+  use_case: 'useCase',
+};
+
 function SignupContent() {
   const t = useT();
   const skin = useAuthAppearance();
@@ -104,6 +118,7 @@ function SignupContent() {
     register,
     handleSubmit,
     watch,
+    setError: setFieldError,
     formState: { errors },
   } = useForm<SignupFormData>({
     resolver: zodResolver(runtimeSignupSchema),
@@ -112,6 +127,9 @@ function SignupContent() {
     mode: 'onTouched',
   });
   const password = watch('password') ?? '';
+  // What the consent step's checked items amount to, sent with either way of
+  // signing up: the gateway requires it while the deployment asks for it.
+  const researchConsent = givesResearchConsent(consent, features.researchConsent);
 
   useEffect(() => {
     if (step === 'form') {
@@ -149,15 +167,37 @@ function SignupContent() {
         user_name: data.userName.trim(),
         use_case: combinedUseCase || undefined,
         // The account form is only reachable after every confirmation on the
-        // preceding step was checked — the console's four, or the module's
-        // `consentItems` when it publishes its own terms — and the backend
-        // stores one flag for all of them.
+        // preceding step was checked — the console's, or the module's
+        // `consentItems` when it publishes its own terms. Age and the terms
+        // are one flag, the research confirmations another.
         accepted_tos: true,
+        research_consent: researchConsent,
         turnstileToken: turnstileTokenRef.current ?? undefined,
       });
       finishSignup(result);
     } catch (err) {
-      setError(getErrorMessage(err));
+      // The gateway's 422 names the fields it refused and no reasons
+      // ("Invalid request: body.email"). Put each on its field, in words a
+      // visitor can act on, as first-run setup does; the server's own rules
+      // can be stricter than the form's, as for a reserved domain like .test.
+      const refused = (err instanceof Error && gatewayValidationFields(err.message)) || [];
+      const fields = refused.flatMap((name) => REFUSABLE_FIELDS[name] ?? []);
+      fields.forEach((field, index) =>
+        setFieldError(
+          field,
+          {
+            message:
+              field === 'email'
+                ? t(
+                    'auth.signup.email_refused',
+                    'This email address cannot be used. Enter one that can receive mail.',
+                  )
+                : t('auth.signup.field_refused', 'Check this field and try again.'),
+          },
+          { shouldFocus: index === 0 },
+        ),
+      );
+      if (fields.length === 0 || fields.length < refused.length) setError(getErrorMessage(err));
     } finally {
       turnstileTokenRef.current = null;
       setCaptchaReset((value) => value + 1);
@@ -236,7 +276,11 @@ function SignupContent() {
       <SignupSteps current="form" onBack={() => setStep('consent')} />
       {features.phoneAuth && <AuthMethodSelector value={method} onChange={setMethod} />}
       {features.phoneAuth && method === 'phone' ? (
-        <PhoneAuthForm purpose="signup" onSuccess={finishSignup} />
+        <PhoneAuthForm
+          purpose="signup"
+          researchConsent={researchConsent}
+          onSuccess={finishSignup}
+        />
       ) : (
         <form onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
           {error && <AuthNotice tone="error">{error}</AuthNotice>}

@@ -185,17 +185,96 @@ async def test_a_request_over_an_element_limit_is_a_400_before_it_is_validated(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/completions", "/completion"])
-@pytest.mark.parametrize("content", [b"{not json", b"[1, 2]", b'"prompt"'])
-async def test_a_malformed_body_is_a_400_on_both_legacy_routes(
-    compat_client: AsyncClient, path: str, content: bytes
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/completion"])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (
+            b"{not json",
+            "Request body is not valid JSON: Expecting property name enclosed in double "
+            "quotes (line 1, column 2)",
+        ),
+        (b"[1, 2]", "Request body must be a JSON object"),
+        (b'"prompt"', "Request body must be a JSON object"),
+    ],
+    ids=["not-json", "list", "string"],
+)
+async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
+    compat_client: AsyncClient, path: str, content: bytes, message: str
 ):
     resp = await compat_client.post(
         path, content=content, headers={"content-type": "application/json"}
     )
 
     assert resp.status_code == status.HTTP_400_BAD_REQUEST
-    assert resp.json()["error"]["message"] == "Invalid JSON or schema in request body"
+    assert resp.json()["error"]["message"] == message
+
+
+_HI = [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"model": "trk"}, "messages: Field required"),
+        ({"messages": _HI}, "model: Field required"),
+        ({}, "model: Field required (and 1 more)"),
+        ({"model": "trk", "messages": "hi"}, "messages: Input should be a valid list"),
+        (
+            {"model": "trk", "messages": [{"role": "robot", "content": "hi"}]},
+            "messages.0.role: Input should be 'system', 'developer', 'user', 'assistant' or 'tool'",
+        ),
+        (
+            {"model": "trk", "messages": _HI, "temperature": "hot"},
+            "temperature: Input should be a valid number, unable to parse string as a number",
+        ),
+        # Union fields: one problem at the field, not Pydantic's `stop.str`.
+        (
+            {"model": "trk", "messages": _HI, "stop": 5},
+            "stop: Input should be a valid string or list",
+        ),
+        (
+            {"model": "trk", "messages": _HI, "tool_choice": 5},
+            "tool_choice: Input should be a valid string or dictionary",
+        ),
+    ],
+    ids=[
+        "no-messages",
+        "no-model",
+        "empty",
+        "messages-string",
+        "bad-role",
+        "bad-temperature",
+        "union-stop",
+        "union-tool-choice",
+    ],
+)
+async def test_an_invalid_chat_body_names_the_field_at_fault(
+    compat_app: FastAPI, compat_client: AsyncClient, body: dict[str, Any], message: str
+):
+    adapter = compat_app.state.services.router.routes["trk"].adapters[0][0]  # type: ignore[attr-defined]
+
+    resp = await compat_client.post("/v1/chat/completions", json=body)
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.json()["error"]["message"] == f"Invalid request body: {message}"
+    assert adapter.last_messages is None
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_chat_body_is_described_without_the_value_it_rejected(
+    compat_client: AsyncClient,
+):
+    resp = await compat_client.post(
+        "/v1/chat/completions",
+        json={"model": "trk", "messages": _HI, "max_tokens": "sk-secret-value"},
+    )
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    message = resp.json()["error"]["message"]
+    assert message.startswith("Invalid request body: max_tokens: ")
+    assert "sk-secret-value" not in message
 
 
 @pytest.mark.asyncio

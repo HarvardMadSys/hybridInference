@@ -179,11 +179,28 @@ PASSWORD = "test-history-password"
 @pytest.mark.asyncio
 async def test_history_at_a_chosen_grain(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
-    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=2&grain=1")
+    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=0.5&grain=5")
     assert resp.status_code == 200
-    # One-second points over two hours are anyone's, reused for their second.
-    assert resp.headers["cache-control"] == "public, max-age=1"
-    assert builds == [("history", {"hours": 2.0, "grain": 1_000, "node": "", "retired": ()})]
+    # Five-second points over half an hour are anyone's, reused for their five seconds.
+    assert resp.headers["cache-control"] == "public, max-age=5"
+    assert builds == [("history", {"hours": 0.5, "grain": 5_000, "node": "", "retired": ()})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours", ["0.25", "2", "24"])
+async def test_one_second_points_are_an_administrators(monkeypatch, tmp_path, builds, hours):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
+    resp = await _call(
+        _db(),
+        "GET",
+        f"/public-openinfra/history?hours={hours}&grain=1",
+        headers={"X-OpenInfra-Password": PASSWORD},
+    )
+    # Refused over any window, whether or not the password comes with it.
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["error"]["type"] == "openinfra_admin_only"
+    assert builds == []
 
 
 @pytest.mark.asyncio
@@ -236,7 +253,7 @@ def test_more_than_7200_points_a_series_need_the_password(hours, grain, needed):
 async def test_a_fine_history_needs_the_password(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
     _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
-    path = "/public-openinfra/history?hours=24&grain=1"
+    path = "/public-openinfra/history?hours=24&grain=5"
     db = _db()
     async with AsyncClient(transport=ASGITransport(app=_app(db)), base_url="http://test") as client:
         missing = await client.get(path)
@@ -249,7 +266,7 @@ async def test_a_fine_history_needs_the_password(monkeypatch, tmp_path, builds):
     assert missing.json()["detail"]["error"]["type"] == "openinfra_password_required"
     assert right.status_code == 200
     assert right.headers["cache-control"] == "private, max-age=30"
-    assert builds == [("history", {"hours": 24.0, "grain": 1_000, "node": "", "retired": ()})]
+    assert builds == [("history", {"hours": 24.0, "grain": 5_000, "node": "", "retired": ()})]
 
 
 @pytest.mark.asyncio
@@ -259,7 +276,7 @@ async def test_no_fine_history_while_no_password_is_set(monkeypatch, tmp_path, b
     resp = await _call(
         _db(),
         "GET",
-        "/public-openinfra/history?hours=3&grain=1",
+        "/public-openinfra/history?hours=12&grain=5",
         headers={"X-OpenInfra-Password": ""},
     )
     assert resp.status_code == 403
@@ -555,3 +572,49 @@ async def test_export_follows_the_chosen_grain(monkeypatch):
     )
     assert too_fine.status_code == 400
     assert unknown.status_code == 400
+
+
+# --- an administrator's history ------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_admin_history_needs_an_administrator(builds):
+    resp = await _call(_db(), "GET", "/admin/openinfra/history?hours=2&grain=1")
+    assert resp.status_code == 401
+    assert builds == []
+
+
+@pytest.mark.asyncio
+async def test_admin_history_serves_one_second_points_without_the_password(monkeypatch, builds):
+    _settings(monkeypatch)
+    app = _app(_db())
+    app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        short = await client.get("/admin/openinfra/history?hours=2&grain=1")
+        day = await client.get("/admin/openinfra/history?hours=24&grain=1&node=node-a")
+        coarse = await client.get("/admin/openinfra/history?hours=24&grain=5")
+        auto = await client.get("/admin/openinfra/history?hours=168")
+        too_many = await client.get("/admin/openinfra/history?hours=48&grain=1")
+        stranger = await client.get("/admin/openinfra/history?hours=2&grain=1&node=node-z")
+        unknown = await client.get("/admin/openinfra/history?grain=7")
+    assert short.status_code == day.status_code == coarse.status_code == auto.status_code == 200
+    assert short.headers["cache-control"] == "private, max-age=1"
+    assert day.headers["cache-control"] == "private, max-age=30"
+    assert builds == [
+        ("history", {"hours": 2.0, "grain": 1_000, "node": "", "retired": ()}),
+        ("history", {"hours": 24.0, "grain": 1_000, "node": "node-a", "retired": ()}),
+        ("history", {"hours": 24.0, "grain": 5_000, "node": "", "retired": ()}),
+        ("history", {"hours": 168.0, "grain": None, "node": "", "retired": ()}),
+    ]
+    assert too_many.status_code == 400
+    assert stranger.status_code == 404
+    assert unknown.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_admin_history_without_a_database_is_a_503():
+    app = _app(None)
+    app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/admin/openinfra/history?hours=2&grain=1")
+    assert resp.status_code == 503

@@ -46,6 +46,7 @@ from serving.storage.base import (
     ProviderKeyRow,
     ResetRedemption,
     Row,
+    SignupConsent,
 )
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
 from serving.storage.organizations import (
@@ -348,6 +349,8 @@ _USER_COLUMNS = (
     "admin_note",
     "suspension_message",
     "is_service_account",
+    "signup_consent",
+    "research_consent_at",
 )
 _USER_SELECT = ", ".join(
     f"{_USER_ROW_PREFERENCES} AS preferences" if column == "preferences" else column
@@ -1261,15 +1264,22 @@ class PostgresOperationalStore(
         signup_reason: str | None = None,
         login_name: str | None = None,
         is_service_account: bool = False,
+        signup_consent: SignupConsent | None = None,
     ) -> None:
-        """Insert a new user row and its Default project."""
+        """Insert a new user row and its Default project.
+
+        Research consent given at sign-up is recorded at the row's own
+        ``created_at``: both are the transaction's ``NOW()``.
+        """
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(
                 "INSERT INTO users (id, email, password_hash, user_name, "
-                "email_verified, status, signup_reason, login_name, is_service_account) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "email_verified, status, signup_reason, login_name, is_service_account, "
+                "signup_consent, research_consent_at) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text, "
+                "CASE WHEN $10::text = 'research' THEN NOW() END)",
                 user_id,
                 email.lower() if email is not None else None,
                 password_hash,
@@ -1279,6 +1289,7 @@ class PostgresOperationalStore(
                 signup_reason,
                 login_name.lower() if login_name is not None else None,
                 is_service_account,
+                signup_consent,
             )
             await ensure_default_project(conn, user_id=user_id)
 
@@ -1366,8 +1377,8 @@ class PostgresOperationalStore(
                 return False
             await conn.execute(
                 "INSERT INTO users (id, email, login_name, password_hash, user_name, "
-                "role, status, email_verified) "
-                "VALUES ($1, NULL, $2, $3, $4, 'admin', 'active', TRUE)",
+                "role, status, email_verified, signup_consent) "
+                "VALUES ($1, NULL, $2, $3, $4, 'admin', 'active', TRUE, 'none')",
                 user_id,
                 login_name.lower(),
                 password_hash,
@@ -1429,8 +1440,8 @@ class PostgresOperationalStore(
             async with self._pool.acquire() as conn, conn.transaction():
                 await conn.execute(
                     "INSERT INTO users (id, email, password_hash, user_name, role, status, "
-                    "login_name, is_service_account) "
-                    "VALUES ($1, NULL, $2, $3, $4, 'active', $5, TRUE)",
+                    "login_name, is_service_account, signup_consent) "
+                    "VALUES ($1, NULL, $2, $3, $4, 'active', $5, TRUE, 'none')",
                     user_id,
                     password_hash,
                     user_name,
@@ -1541,6 +1552,22 @@ class PostgresOperationalStore(
         """Set ``last_login_at`` to the current timestamp."""
         async with self._pool.acquire() as conn:
             await conn.execute("UPDATE users SET last_login_at = NOW() WHERE id = $1", user_id)
+
+    async def record_research_consent(self, user_id: str) -> datetime | None:
+        """Record research consent as of now, unless the account already gave it."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "UPDATE users SET research_consent_at = COALESCE(research_consent_at, NOW()) "
+                "WHERE id = $1 RETURNING research_consent_at",
+                user_id,
+            )
+
+    async def get_research_consent_at(self, user_id: str) -> datetime | None:
+        """Read the account's research consent from its row, past every cache."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT research_consent_at FROM users WHERE id = $1", user_id
+            )
 
     async def delete_user(
         self,
@@ -1890,8 +1917,12 @@ class PostgresOperationalStore(
         :mod:`serving.storage.user_usage_rollup` -- not
         ``user_daily_cost.requests``, which only tracks billable (cost > 0)
         requests and would miss free/zero-cost calls. Both metrics
-        are returned by default. With ``include_usage_totals=False``, metrics
-        not needed for sorting are ``None`` and can be fetched separately.
+        are returned by default, with the all-time input, output and
+        cache-read token sums (``usage_alltime_prompt_tokens``,
+        ``usage_alltime_completion_tokens``,
+        ``usage_alltime_cache_read_tokens``). With
+        ``include_usage_totals=False``, metrics not needed for sorting are
+        ``None`` and can be fetched separately.
 
         Filters (all keyword-only):
         - ``min_cost_today`` / ``min_cost_month``: filter to users whose
@@ -2314,12 +2345,14 @@ class PostgresOperationalStore(
                 alltime_amount_map = {}
 
             # Callers that load lifetime statistics separately skip them here.
-            # Sorting by either metric already returned both above.
-            totals = (
-                await user_usage_rollup.fetch_totals(conn, user_ids)
-                if include_usage_totals and not needs_usage_sort
-                else {}
-            )
+            # Sorting by requests or tokens already returned both above, so
+            # only the input, output and cache-read sums are left, per page.
+            if not include_usage_totals:
+                totals = {}
+            elif needs_usage_sort:
+                totals = await user_usage_rollup.fetch_token_sums(conn, user_ids)
+            else:
+                totals = await user_usage_rollup.fetch_totals(conn, user_ids)
 
         # Assemble result rows with usage columns.
         result_rows: list[Row] = []
@@ -2340,6 +2373,9 @@ class PostgresOperationalStore(
             for field, metric in (
                 ("usage_alltime_requests", "requests"),
                 ("usage_alltime_tokens", "tokens"),
+                ("usage_alltime_prompt_tokens", "prompt_tokens"),
+                ("usage_alltime_completion_tokens", "completion_tokens"),
+                ("usage_alltime_cache_read_tokens", "cache_read_tokens"),
             ):
                 if field not in r:
                     r[field] = totals.get(r["id"], {}).get(metric)

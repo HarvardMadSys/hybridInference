@@ -10,17 +10,22 @@ batch work on the model. Every process reads the caps through
 others within seconds.
 
 It also gives administrators an overview of every user's batches
-(``/admin/batch/jobs``, ``/admin/batch/summary``) and lets them cancel one.
+(``/admin/batch/jobs``, ``/admin/batch/summary``) and lets them cancel one,
+and shows what the batch workers are doing (``/admin/batch/health``) and how
+one batch's requests stand (``/admin/batch/jobs/{id}/items``), neither of which
+returns what a request sent or was answered.
 """
 
 from __future__ import annotations
 
+import time
 from typing import Any, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from serving.audit import AuditActor, AuditTarget
 from serving.batch.config import batch_config
+from serving.batch.interactive_load import LOAD_TTL_SECONDS
 from serving.batch.schemas import BatchStatus
 from serving.schemas_admin import (
     BatchModelLimitItem,
@@ -28,6 +33,7 @@ from serving.schemas_admin import (
     UpdateBatchModelLimitRequest,
 )
 from serving.servers.auth import log_admin_action
+from serving.servers.concurrency import canonical_model_id
 from serving.servers.deps import (
     get_admin_audit_actor,
     get_batch_model_limits,
@@ -237,6 +243,142 @@ async def batch_summary(
     }
     totals["cost_usd"] = sum(user["cost_usd"] for user in users)
     return {"users": users, "totals": totals}
+
+
+#: How far back the health view counts the attempts of unfinished batches.
+HEALTH_RECENT_SECONDS = 3600
+#: How recent a worker's heartbeat must be for the health view to list it
+#: idle. Workers publish one every two seconds (the shared interactive load).
+HEALTH_SEEN_SECONDS = 30.0
+
+#: The statuses a batch item has.
+_ITEM_STATUS_PATTERN = "^(queued|running|completed|failed|cancelled|expired)$"
+
+
+def _epoch(value: Any) -> int | None:
+    return int(value.timestamp()) if value is not None else None
+
+
+@router.get("/batch/health")
+async def batch_health(
+    _admin_id: str = Depends(verify_admin_access),
+    services=Depends(get_services),
+    batch_store=Depends(get_batch_store),
+) -> dict[str, Any]:
+    """What batch work is doing now, across the deployment, and why it waits.
+
+    ``models`` lists each model with open batch requests: running, stalled
+    (a lease ran out), ready (waiting only for capacity), backing off (waiting
+    out a retry), paused (the owner's quota, budget or role), held, and how
+    many have failed an attempt already; with its cap and the interactive
+    requests in flight that batch work yields to. ``workers`` lists the batch
+    workers holding requests or seen lately, ``paused`` the paused batches by
+    reason, and ``recent`` the outcomes of the last hour's attempts of
+    unfinished batches by error code. ``this_worker`` is what only the worker
+    of the process answering knows: models it gives no new claims for a while
+    (after failures in a row, or while their upstream queues them for
+    capacity). Nothing a request sent or was answered is returned.
+    """
+    if batch_store is None:
+        raise HTTPException(status_code=500, detail="Database not configured")
+    cfg = batch_config()
+    health = await batch_store.health(
+        recent_seconds=HEALTH_RECENT_SECONDS,
+        seen_seconds=HEALTH_SEEN_SECONDS,
+        # Interactive load as the workers count it, so `room` is what they see.
+        load_ttl_seconds=LOAD_TTL_SECONDS,
+    )
+    overrides = await batch_store.list_model_limits()
+    default = cfg.default_model_concurrency
+    interactive = health.pop("interactive")
+    router_exec = getattr(services, "router", None)
+    embeddings = getattr(services, "embedding_adapters", None)
+    for row in health["models"]:
+        override = overrides.get(row["model_id"])
+        row["max_concurrency"] = override
+        row["effective_concurrency"] = default if override is None else override
+        # Interactive load is published under the canonical id, as the worker
+        # reads it (BatchScheduler._canonical): an alias's batch work yields to
+        # the traffic of the model it names.
+        canonical = (
+            canonical_model_id(row["model_id"], router=router_exec, embedding_adapters=embeddings)
+            or row["model_id"]
+        )
+        row["interactive"] = int(interactive.get(canonical, 0))
+        # The batch requests the model may start now, deployment-wide, as a
+        # worker sizes its claims (BatchScheduler._top_up, claim_items): the
+        # cap, less what interactive traffic takes and the reserve kept for
+        # it, less what runs under a live lease. A stalled request takes no
+        # room: the next claim takes it back.
+        cap = row["effective_concurrency"]
+        if cfg.yield_to_interactive:
+            cap -= row["interactive"] + cfg.interactive_reserve
+        row["room"] = max(0, cap - row["running"])
+        row["oldest_ready_at"] = _epoch(row["oldest_ready_at"])
+        row["next_retry_at"] = _epoch(row["next_retry_at"])
+    for row in health["workers"]:
+        row["lease_expires_at"] = _epoch(row["lease_expires_at"])
+        row["seen_at"] = _epoch(row["seen_at"])
+    for row in health["paused"]:
+        row["until"] = _epoch(row["until"])
+    scheduler = getattr(services, "batch_scheduler", None)
+    return {
+        "generated_at": int(time.time()),
+        "enabled": cfg.enabled,
+        "default_concurrency": default,
+        "yield_to_interactive": cfg.yield_to_interactive,
+        "interactive_reserve": cfg.interactive_reserve,
+        # Each owner's batch quota by role: how many of their requests one
+        # worker runs at a time (0: no cap).
+        "role_concurrency": dict(sorted(cfg.role_concurrency.items())),
+        "recent_seconds": HEALTH_RECENT_SECONDS,
+        **health,
+        "this_worker": scheduler.status_snapshot() if scheduler is not None else None,
+    }
+
+
+@router.get("/batch/jobs/{batch_id}/items")
+async def admin_batch_items(
+    batch_id: str,
+    status: str | None = Query(
+        None, pattern=_ITEM_STATUS_PATTERN, description="Only items with this status"
+    ),
+    after: int = Query(0, ge=0, description="The last item id of the previous page"),
+    limit: int = Query(50, ge=1, le=200),
+    _admin_id: str = Depends(verify_admin_access),
+    batch_store=Depends(get_batch_store),
+) -> dict[str, Any]:
+    """How one batch's requests stand, without what they sent or were answered.
+
+    A page of items in submission order (optionally of one ``status``), each
+    with its attempts, the last attempt's error (code, status and message),
+    when it is tried next, which worker runs it and until when its lease
+    holds, its tokens and cost. The first page (no ``after``) also carries a
+    ``breakdown``: the items by status and error code, and every attempt by
+    outcome and error code, which counts the retries of requests that
+    succeeded in the end. Available whether or not the request log keeps
+    prompts, since no content is returned.
+    """
+    if batch_store is None:
+        raise HTTPException(status_code=500, detail="Database not configured")
+    batch = await batch_store.get_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    page, more = await batch_store.item_diagnostics(
+        batch_id, status=status, after=after, limit=limit
+    )
+    for item in page:
+        for key in ("next_attempt_at", "lease_expires_at", "started_at", "completed_at"):
+            item[key] = _epoch(item[key])
+    breakdown = await batch_store.item_breakdown(batch_id) if after == 0 else None
+    return {
+        "generated_at": int(time.time()),
+        "object": "list",
+        "data": page,
+        "has_more": more,
+        "last_id": page[-1]["id"] if page else None,
+        "breakdown": breakdown,
+    }
 
 
 #: The most stored JSON (requests, responses and errors) one page of

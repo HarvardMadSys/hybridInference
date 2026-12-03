@@ -116,6 +116,10 @@ async def test_concurrent_claims_create_exactly_one_admin(setup_store):
     assert admin["role"] == "admin"
     assert admin["status"] == "active"
     assert admin["email_verified"] is True
+    # Setup asks for no terms; a deployment that asks for research consent
+    # asks the administrator at sign-in, outside Admin.
+    assert admin["signup_consent"] == "none"
+    assert admin["research_consent_at"] is None
     winner = int(admin["id"].rsplit("-", 1)[1])
     assert marker["value"] == f"2026-10-10T12:00:0{winner}+00:00"
     assert marker["updated_by"] == f"admin{winner}"

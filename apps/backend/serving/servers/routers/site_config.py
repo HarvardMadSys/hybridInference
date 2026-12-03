@@ -20,7 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from serving.accounting import get_accounting_policy
-from serving.auth.signup_policy import is_public_signup_enabled
+from serving.auth.signup_policy import is_public_signup_enabled, research_consent_required
 from serving.config.app_config import get_config_health
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.config.settings import get_settings
@@ -63,7 +63,9 @@ async def _deployment_state(
 
 # Feature flags that are off unless a deployment turns them on, each newer than
 # some console still in use. Consoles read a missing one as off.
-_OPT_IN_FEATURES = frozenset({"public_stats", "phone_auth", "openinfra"})
+# ``research_consent`` is the ``signup_research_consent`` setting: the console
+# shows the research version of its terms and sign-up confirmations.
+_OPT_IN_FEATURES = frozenset({"public_stats", "phone_auth", "openinfra", "research_consent"})
 # Feature flags that are on unless a deployment turns them off, each newer than
 # some console still in use. Consoles read a missing one as on.
 _OPT_OUT_FEATURES = frozenset({"organizations"})
@@ -111,6 +113,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         # The distribution module logs it, once per configuration change.
         config, site_invalid = None, True
     public_signup = False if site_invalid else await is_public_signup_enabled()
+    research_consent = research_consent_required()
     services = getattr(request.app.state, "services", None) if request is not None else None
     deployment_state = await _deployment_state(
         getattr(services, "router", None), site_invalid=site_invalid
@@ -135,6 +138,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
                     **({"rag": False} if site_invalid else {}),
                     "public_signup": public_signup,
                     "phone_auth": phone_auth_enabled,
+                    "research_consent": research_consent,
                 }
             ),
             **deployment_state,
@@ -155,6 +159,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
                 **config.features.model_dump(),
                 "public_signup": public_signup,
                 "phone_auth": phone_auth_enabled,
+                "research_consent": research_consent,
             }
         ),
         "branding": (

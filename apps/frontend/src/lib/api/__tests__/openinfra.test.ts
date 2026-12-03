@@ -97,8 +97,54 @@ describe('getOpenInfraHistory', () => {
     expect(init.headers['X-OpenInfra-Password']).toBeUndefined();
 
     fetchMock.mockResolvedValueOnce(json(HISTORY));
-    await getOpenInfraHistory(24, { grain: 1, password: 'secret' });
+    await getOpenInfraHistory(24, { grain: 5, password: 'secret' });
     expect(fetchMock.mock.calls[1][1].headers['X-OpenInfra-Password']).toBe('secret');
+  });
+
+  it('reads an administrator’s granularity through the admin API, as the session', async () => {
+    setAccessToken(makeFakeToken());
+    fetchMock.mockResolvedValueOnce(json(HISTORY));
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({
+      status: 'ok',
+      data: HISTORY,
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    const requested = new URL(String(url), 'http://console.test');
+    expect(requested.pathname).toBe('/admin/openinfra/history');
+    expect(requested.searchParams.get('hours')).toBe('24');
+    expect(requested.searchParams.get('grain')).toBe('1');
+    const headers = new Headers(init.headers);
+    expect(headers.get('Authorization')).toMatch(/^Bearer /);
+    expect(headers.get('X-OpenInfra-Password')).toBeNull();
+
+    // A session that ended, or an account no longer an administrator.
+    fetchMock.mockResolvedValueOnce(json({ detail: 'Admin access required.' }, 403));
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({ status: 'admin' });
+    // A 401 is retried after a refresh; one the refresh cannot mend is the same refusal.
+    fetchMock.mockResolvedValueOnce(json({ detail: 'Not authenticated' }, 401));
+    fetchMock.mockResolvedValueOnce(json({ detail: 'Session expired' }, 401));
+    expect(await getOpenInfraHistory(24, { grain: 1, admin: true })).toEqual({ status: 'admin' });
+
+    // Signed in again.
+    setAccessToken(makeFakeToken());
+    fetchMock.mockResolvedValueOnce(json({ detail: 'No such node has reported.' }, 404));
+    expect(await getOpenInfraHistory(24, { grain: 5, admin: true })).toEqual({
+      status: 'unavailable',
+    });
+    fetchMock.mockResolvedValueOnce(json({ detail: 'grain' }, 400));
+    expect(await getOpenInfraHistory(48, { grain: 1, admin: true })).toEqual({ status: 'error' });
+  });
+
+  it('tells a spacing only an administrator reads from a deployment that has set no password', async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({ detail: { error: { type: 'openinfra_admin_only', message: 'x' } } }, 403),
+    );
+    expect(await getOpenInfraHistory(2, { grain: 1 })).toEqual({ status: 'admin' });
+
+    fetchMock.mockResolvedValueOnce(
+      json({ detail: { error: { type: 'openinfra_fine_history_off', message: 'x' } } }, 403),
+    );
+    expect(await getOpenInfraHistory(24, { grain: 5 })).toEqual({ status: 'locked' });
   });
 
   it('tells a missing or wrong password from a deployment that has set none', async () => {
