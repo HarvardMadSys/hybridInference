@@ -158,16 +158,21 @@ async def test_admin_performance_metrics_distributions(auth_client, require_db):
 
     try:
         # The result is kept for a few minutes and may already hold an earlier
-        # computation (the startup warm-up); ask for one over the rows above,
-        # and, as the console does, poll until it has been computed.
+        # computation (the startup warm-up). With nothing kept yet, a request
+        # waits for the computation already running -- the warm-up, which may
+        # have started before the rows above -- and ``refresh`` starts nothing
+        # new. So ask twice: the first settles whatever was running, the second
+        # starts a computation that sees the rows. As the console does, poll
+        # until each has been computed.
         headers = {"Authorization": "Bearer test-admin-token"}
-        resp = await auth_client.get("/admin/performance-metrics?refresh=true", headers=headers)
-        for _ in range(300):
-            assert resp.status_code == 200, resp.text
-            if not resp.json()["refreshing"]:
-                break
-            await asyncio.sleep(0.1)
-            resp = await auth_client.get("/admin/performance-metrics", headers=headers)
+        for _attempt in range(2):
+            resp = await auth_client.get("/admin/performance-metrics?refresh=true", headers=headers)
+            for _ in range(300):
+                assert resp.status_code == 200, resp.text
+                if not resp.json()["refreshing"]:
+                    break
+                await asyncio.sleep(0.1)
+                resp = await auth_client.get("/admin/performance-metrics", headers=headers)
         body = resp.json()
         assert body["refreshing"] is False
         assert "generated_at" in body
