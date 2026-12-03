@@ -55,6 +55,8 @@ import anyio
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
 from serving.batch.attempts import observing
 from serving.batch.targets import TARGET_PATHS
@@ -292,10 +294,15 @@ async def _dispatch(
                 outcome, uncertain = _TIMED_OUT, True
             elif (queued := model_queued_cause(exc)) is not None:
                 outcome = _model_queued(queued, _detail_message(exc.detail, exc.status_code))
+            elif _caused_by_timeout(exc):
+                # The surface answers its upstream call's own timeout with the
+                # status it finds on the exception, 500 when there is none, and
+                # a generic "Internal server error". The result says what it was.
+                outcome = _UPSTREAM_TIMED_OUT
+            elif _no_route(exc):
+                outcome = _failure(503, _no_route_message(request_body))
             else:
                 outcome = _failure(exc.status_code, _detail_message(exc.detail, exc.status_code))
-                if _caused_by_timeout(exc):
-                    outcome = replace(outcome, timed_out=True)
         except Exception as exc:
             uncertain = True
             if deadline.cancel_called:
@@ -606,6 +613,33 @@ def _model_queued(exc: BaseException, message: str) -> DispatchResult:
 
 # An attempt abandoned at its deadline.
 _TIMED_OUT = _failure(504, "The request did not complete in time.")
+
+#: An attempt whose upstream call ran past its own timeout
+#: (``UPSTREAM_COMPLETION_TIMEOUT_S``): ``timeout``, as the batch results
+#: document it, not the surface's generic 500, so the caller can tell a
+#: generation too long for the limit (lower ``max_tokens``, or split the
+#: prompt) from a server fault.
+_UPSTREAM_TIMED_OUT = _failure(504, "The upstream did not answer within its timeout.")
+
+#: What a surface raises when no route of the model could take the request:
+#: every circuit open or its half-open probe held, every route at weight 0, or
+#: an engine's admission declining what nothing else could carry. The chat
+#: surface answers it 503 with the generic "Internal server error", which reads
+#: in a result as a fault of the gateway rather than a model waiting to recover.
+_NO_ROUTE_CAUSES = (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)
+
+
+def _no_route(exc: HTTPException) -> bool:
+    """Whether the surface answered 503 because no route could take the request."""
+    return exc.status_code == 503 and isinstance(exc.__cause__, _NO_ROUTE_CAUSES)
+
+
+def _no_route_message(body: dict[str, Any]) -> str:
+    """The Messages surface's wording for the same case, which names no endpoint."""
+    model = body.get("model")
+    if isinstance(model, str) and model:
+        return f"No provider is currently available for model '{model}'"
+    return "No provider is currently available for this model"
 
 
 def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:

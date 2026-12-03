@@ -2598,6 +2598,142 @@ async def test_model_stats_count_live_running_and_queued_items(pool, store):
     assert (await store.model_stats())[first] == {"running": 2, "queued": 0}
 
 
+async def _health_scene(pool: Any, store: BatchStore) -> tuple[str, dict[str, Any], datetime]:
+    """One model's open work in every state the health view tells apart.
+
+    Alice's batch: one request running, one whose lease ran out, one backing
+    off after a 429, three ready. Bob's batch paused for his quota; Carol's
+    being deleted.
+    """
+    model = _model()
+    running = await _create(store, _items(model, 6, prefix="a"))
+    await _create(store, _items(model, 2, prefix="p"), user="bob")
+    held = await _create(store, _items(model, 1, prefix="h"), user="carol")
+    await _execute(
+        pool, "UPDATE batch_jobs SET delete_requested_at = now() WHERE id = $1", held["id"]
+    )
+    assert await store.pause_user_batches("bob", datetime.now(UTC) + timedelta(hours=1), "quota")
+
+    stalled, backing_off, live = await _claim(store, model, limit=3)
+    assert {item["batch_id"] for item in (stalled, backing_off, live)} == {running["id"]}
+    await _expire_lease(pool, stalled["id"])
+    retry_at = datetime.now(UTC) + timedelta(minutes=10)
+    assert await _retry(store, backing_off, when=retry_at)
+    return model, running, retry_at
+
+
+async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_apart(pool, store):
+    model, _, retry_at = await _health_scene(pool, store)
+    await store.publish_interactive_load(process_id="worker-1", load={model: 2})
+    await store.publish_interactive_load(process_id="worker-idle", load={})
+
+    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+
+    [row] = [row for row in health["models"] if row["model_id"] == model]
+    counts = {key: row[key] for key in ("running", "stalled", "ready", "backing_off")}
+    assert counts == {"running": 1, "stalled": 1, "ready": 3, "backing_off": 1}
+    assert (row["paused"], row["held"], row["retrying"], row["ready_owners"]) == (2, 1, 1, 1)
+    assert row["oldest_ready_at"] is not None
+    assert abs(row["next_retry_at"] - retry_at) < timedelta(seconds=1)
+    assert health["interactive"] == {model: 2}
+
+    workers = {worker["worker_id"]: worker for worker in health["workers"]}
+    holder = workers["worker-1"]
+    assert (holder["running"], holder["stalled"]) == (1, 1)
+    # Its earliest lease is the one that ran out.
+    assert holder["lease_expires_at"] < datetime.now(UTC)
+    assert holder["seen_at"] is not None
+    idle = workers["worker-idle"]
+    assert (idle["running"], idle["stalled"], idle["lease_expires_at"]) == (0, 0, None)
+
+    [pause] = health["paused"]
+    assert (pause["reason"], pause["batches"], pause["users"]) == ("quota", 1, 1)
+    # Only finished attempts count: the retried one; the running ones have none yet.
+    assert health["recent"] == [{"outcome": "retry", "code": "rate_limited", "attempts": 1}]
+
+
+async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, store):
+    model = _model()
+    await store.publish_interactive_load(process_id="worker-gone", load={})
+    await store.publish_interactive_load(process_id="worker-quiet", load={model: 4})
+    await _execute(
+        pool,
+        "UPDATE batch_interactive_load SET updated_at = now() - interval '1 minute' "
+        "WHERE process_id = 'worker-gone'",
+    )
+    await _execute(
+        pool,
+        "UPDATE batch_interactive_load SET updated_at = now() - interval '20 seconds' "
+        "WHERE process_id = 'worker-quiet'",
+    )
+
+    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+
+    listed = {worker["worker_id"] for worker in health["workers"]}
+    assert "worker-gone" not in listed
+    # Still listed, but its load is past the workers' TTL: they no longer yield to it.
+    assert "worker-quiet" in listed
+    assert model not in health["interactive"]
+
+
+async def test_health_counts_only_a_batch_that_would_run_as_paused(pool, store):
+    model = _model()
+    paused = await _create(store, _items(model, 2))
+    assert await store.pause_user_batches("alice", datetime.now(UTC) + timedelta(hours=1), "quota")
+    # A cancel under way leaves the pause behind: its requests are held, not paused.
+    await _execute(pool, "UPDATE batch_jobs SET status = 'cancelling' WHERE id = $1", paused["id"])
+
+    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+
+    [row] = [row for row in health["models"] if row["model_id"] == model]
+    assert (row["paused"], row["held"]) == (0, 2)
+    assert health["paused"] == []
+
+
+async def test_item_diagnostics_page_a_batchs_requests_without_their_content(pool, store):
+    _, running, retry_at = await _health_scene(pool, store)
+
+    page, more = await store.item_diagnostics(running["id"], limit=10)
+
+    assert not more
+    assert [item["custom_id"] for item in page] == [f"a-{i}" for i in range(6)]
+    assert "request" not in page[0] and "response" not in page[0]
+    by_id = {item["custom_id"]: item for item in page}
+    retried = next(item for item in page if item["error"] is not None)
+    assert retried["status"] == "queued"
+    assert retried["attempts"] == 1
+    assert retried["error"] == {"code": "rate_limited", "message": "slow down", "status": 429}
+    assert abs(retried["next_attempt_at"] - retry_at) < timedelta(seconds=1)
+    claimed = [item for item in page if item["status"] == "running"]
+    assert {item["claimed_by"] for item in claimed} == {"worker-1"}
+    assert all(item["lease_expires_at"] is not None for item in claimed)
+    assert by_id["a-5"]["status"] == "queued" and by_id["a-5"]["attempts"] == 0
+
+    queued, more = await store.item_diagnostics(running["id"], status="queued", limit=2)
+    assert len(queued) == 2 and more
+    rest, more = await store.item_diagnostics(
+        running["id"], status="queued", after=queued[-1]["id"], limit=2
+    )
+    assert len(rest) == 2 and not more
+    assert {item["status"] for item in [*queued, *rest]} == {"queued"}
+
+
+async def test_item_breakdown_counts_requests_by_status_and_every_attempt_by_outcome(pool, store):
+    _, running, _ = await _health_scene(pool, store)
+
+    breakdown = await store.item_breakdown(running["id"])
+
+    assert breakdown["items"] == [
+        {"status": "queued", "code": None, "items": 3, "attempts": 0},
+        {"status": "running", "code": None, "items": 2, "attempts": 2},
+        {"status": "queued", "code": "rate_limited", "items": 1, "attempts": 1},
+    ]
+    assert breakdown["attempts"] == [
+        {"outcome": None, "code": None, "attempts": 2},
+        {"outcome": "retry", "code": "rate_limited", "attempts": 1},
+    ]
+
+
 async def test_batch_summary_counts_cancelled_requests_as_done(store):
     model = _model()
     cancelled = await _create(store, _items(model, 3))
