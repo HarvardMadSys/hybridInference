@@ -1087,9 +1087,10 @@ class StreamSession:
 
         provider = "router"
         pricing: dict[str, str] | None = None
-        if self._adapter_routing:
+        if self._adapter_routing or self._provider_from_ctx:
             provider = self._routing.provider or "router"
             pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
+        if self._adapter_routing:
             # Strip upstream_cost_usd from metadata JSONB; the dedicated column
             # api_logs.upstream_cost_usd is the canonical store. Avoids leaking the
             # internal cost into any future admin route that returns raw metadata.
@@ -1100,10 +1101,6 @@ class StreamSession:
                 {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
             )
         elif self._provider_from_ctx:
-            provider = self._provider_from_ctx
-            pricing = self._pricing_lookup.raw_dict_for_routing(
-                dataclasses.replace(self._routing, provider=provider)
-            )
             logger.debug(f"Using provider from context for DB logging: {provider}")
 
         # Increment daily cost counter for billed requests via the
