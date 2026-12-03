@@ -9,11 +9,17 @@ could make them read internal services -- and learn from the errors which
 addresses answer. SGLang also opens a local file for a "URL" that is a path
 ending in an image extension.
 
-So for a route the gateway classifies as self-hosted (``is_local_endpoint``,
-the classification outbound admission uses), every media URL that is not a
-``data:`` URL is fetched here, through a client that can reach only public
-addresses, and replaced with a ``data:`` URL the engine decodes without any
-network access. Cloud routes are left alone: their URLs travel as before.
+So for a route whose endpoint would fetch from our network
+(:func:`engine_reads_our_network`: a declared ``self_hosted`` route, or under
+``auto`` one that outbound admission counts local, one labelled ``vllm`` or
+``sglang``, or one whose host is not a public address), every media URL that
+is not a ``data:`` URL is fetched here, through a client that can reach only
+public addresses, and replaced with a ``data:`` URL the engine decodes without
+any network access. That errs toward fetching: for a provider it costs only
+the fetch, while a missed engine is a request forgery. Media given as one bare
+content part is covered, and so is an Anthropic Messages body forwarded to an
+engine that serves ``/v1/messages`` itself (:func:`inline_remote_anthropic_media`).
+Provider routes are left alone: their URLs travel as before.
 
 The fetch accepts only ``http`` and ``https``. Every connection, redirects
 included, is checked at connect time against the address actually being
@@ -49,6 +55,7 @@ import base64
 import concurrent.futures
 import contextlib
 import errno
+import ipaddress
 import re
 import socket
 import time
@@ -75,6 +82,10 @@ __all__ = [
     "MAX_REMOTE_MEDIA",
     "MAX_TOTAL_MEDIA_BYTES",
     "RemoteMediaRefused",
+    "engine_reads_our_network",
+    "has_remote_anthropic_media",
+    "has_remote_media",
+    "inline_remote_anthropic_media",
     "inline_remote_media",
     "is_public_address",
 ]
@@ -483,14 +494,28 @@ def _passes_unfetched(url: str, kind: str) -> bool:
     )
 
 
-def _remote_media(messages: list[dict[str, Any]]) -> list[tuple[int, int, str, str]]:
-    """``(message, part, field, url)`` for each media URL the engine would fetch."""
-    found: list[tuple[int, int, str, str]] = []
+def _content_parts(message: Any) -> list[tuple[int | None, Any]]:
+    """``(index, part)`` for each part of a message's content.
+
+    A list of parts, or one part given as a bare mapping (index ``None``): the
+    engines decode either, so a bare part must not slip past the guard.
+    """
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, dict):
+        return [(None, content)]
+    if isinstance(content, list):
+        return list(enumerate(content))
+    return []
+
+
+def _remote_media(messages: list[dict[str, Any]]) -> list[tuple[int, int | None, str, str]]:
+    """``(message, part, field, url)`` for each media URL the engine would fetch.
+
+    ``part`` is ``None`` for content that is one bare part.
+    """
+    found: list[tuple[int, int | None, str, str]] = []
     for m_idx, message in enumerate(messages):
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list):
-            continue
-        for p_idx, part in enumerate(content):
+        for p_idx, part in _content_parts(message):
             if not isinstance(part, dict):
                 continue
             for field, kind in _MEDIA_FIELDS.items():
@@ -498,6 +523,16 @@ def _remote_media(messages: list[dict[str, Any]]) -> list[tuple[int, int, str, s
                 if url is not None and not _passes_unfetched(url, kind):
                     found.append((m_idx, p_idx, field, url))
     return found
+
+
+def _where(m_idx: int, p_idx: int | None, field: str) -> str:
+    part = "" if p_idx is None else f"[{p_idx}]"
+    return f"messages[{m_idx}].content{part}.{field}"
+
+
+def has_remote_media(messages: list[dict[str, Any]]) -> bool:
+    """Whether OpenAI-form ``messages`` name a media URL an engine would fetch."""
+    return bool(_remote_media(messages))
 
 
 async def inline_remote_media(
@@ -523,10 +558,44 @@ async def inline_remote_media(
     # turn. Keyed by field too, since the media type expected differs.
     first_seen: dict[tuple[str, str], str] = {}
     for m_idx, p_idx, field, url in found:
-        where = f"messages[{m_idx}].content[{p_idx}].{field}"
+        first_seen.setdefault((field, url), _where(m_idx, p_idx, field))
+    inlined = await _inline_urls(first_seen, before_fetch)
+
+    out = list(messages)
+    for m_idx, p_idx, field, url in found:
+        message = out[m_idx]
+        if p_idx is None:
+            part = message["content"]
+            out[m_idx] = {
+                **message,
+                "content": {**part, field: _with_url(part[field], inlined[(field, url)])},
+            }
+            continue
+        if message is messages[m_idx]:
+            message = out[m_idx] = {**message, "content": list(message["content"])}
+        part = message["content"][p_idx]
+        message["content"][p_idx] = {
+            **part,
+            field: _with_url(part[field], inlined[(field, url)]),
+        }
+    return out
+
+
+async def _inline_urls(
+    first_seen: dict[tuple[str, str], str],
+    before_fetch: Callable[[], None] | None,
+) -> dict[tuple[str, str], str]:
+    """The ``data:`` URL for each ``(field, url)``: kept from an earlier attempt, or fetched.
+
+    *first_seen* maps each to where the request first names it.
+
+    Raises:
+        RemoteMediaRefused: A URL is not http(s), there are too many, or one
+            was refused or could not be fetched.
+    """
+    for (_field, url), where in first_seen.items():
         if _scheme(url) not in ("http", "https"):
             raise RemoteMediaRefused(f"{where} must be an http(s) or data: URL.")
-        first_seen.setdefault((field, url), where)
     if len(first_seen) > MAX_REMOTE_MEDIA:
         raise RemoteMediaRefused(
             f"The request names {len(first_seen)} remote media URLs; at most "
@@ -549,18 +618,196 @@ async def inline_remote_media(
         if request is not None:
             for (field, url), data_url in fetched.items():
                 _MEMO.put(request, field, url, data_url)
+    return inlined
 
-    out = list(messages)
-    for m_idx, p_idx, field, url in found:
-        message = out[m_idx]
-        if message is messages[m_idx]:
-            message = out[m_idx] = {**message, "content": list(message["content"])}
-        part = message["content"][p_idx]
-        message["content"][p_idx] = {
-            **part,
-            field: _with_url(part[field], inlined[(field, url)]),
-        }
-    return out
+
+# ---------------------------------------------------------------------------
+# Anthropic Messages bodies
+# ---------------------------------------------------------------------------
+
+
+def _anthropic_url_sources(messages: Any) -> list[tuple[str, str]]:
+    """``(where, url)`` for each ``image`` block whose ``source`` is a URL to fetch.
+
+    Scans each message's content and the content of its ``tool_result`` blocks.
+    A ``data:`` URL is inline already and is not listed.
+
+    Raises:
+        RemoteMediaRefused: A block other than an image names a URL source (a
+            ``document`` PDF, say): nothing here fetches one safely.
+    """
+    found: list[tuple[str, str]] = []
+
+    def scan(blocks: Any, where: str) -> None:
+        if not isinstance(blocks, list):
+            return
+        for b_idx, block in enumerate(blocks):
+            if not isinstance(block, dict):
+                continue
+            here = f"{where}[{b_idx}]"
+            source = block.get("source")
+            if isinstance(source, dict) and source.get("type") == "url":
+                url = source.get("url")
+                if block.get("type") != "image" or not isinstance(url, str):
+                    raise RemoteMediaRefused(
+                        f"{here}.source must be base64 for this model, not a URL."
+                    )
+                if _scheme(url) != "data":
+                    found.append((f"{here}.source.url", url))
+            if block.get("type") == "tool_result":
+                scan(block.get("content"), f"{here}.content")
+
+    if isinstance(messages, list):
+        for m_idx, message in enumerate(messages):
+            if isinstance(message, dict):
+                scan(message.get("content"), f"messages[{m_idx}].content")
+    return found
+
+
+def has_remote_anthropic_media(messages: Any) -> bool:
+    """Whether Anthropic-form ``messages`` name a URL source an engine would fetch.
+
+    True too for a URL source this module refuses, so the caller goes on to
+    :func:`inline_remote_anthropic_media`, which raises for it.
+    """
+    try:
+        return bool(_anthropic_url_sources(messages))
+    except RemoteMediaRefused:
+        return True
+
+
+def _base64_source(data_url: str) -> dict[str, str]:
+    """An Anthropic ``base64`` image source for a ``data:<type>;base64,<data>`` URL."""
+    head, _, data = data_url.partition(",")
+    media_type = head[len("data:") :].split(";", 1)[0]
+    return {"type": "base64", "media_type": media_type, "data": data}
+
+
+async def inline_remote_anthropic_media(
+    messages: list[dict[str, Any]],
+    *,
+    before_fetch: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Return Anthropic-form ``messages`` with each URL image fetched and sent as base64.
+
+    The Anthropic counterpart of :func:`inline_remote_media`, for a Messages
+    body bound for an engine that serves ``/v1/messages`` itself: copy-on-write,
+    the same fetch, limits and per-request memo.
+
+    Raises:
+        RemoteMediaRefused: A URL source was refused or could not be fetched.
+    """
+    found = _anthropic_url_sources(messages)
+    if not found:
+        return messages
+    first_seen: dict[tuple[str, str], str] = {}
+    for where, url in found:
+        first_seen.setdefault(("image_url", url), where)
+    inlined = await _inline_urls(first_seen, before_fetch)
+    sources = {url: _base64_source(data_url) for (_f, url), data_url in inlined.items()}
+
+    def rebuild(blocks: Any) -> Any:
+        if not isinstance(blocks, list):
+            return blocks
+        out: list[Any] | None = None
+        for b_idx, block in enumerate(blocks):
+            new = block
+            if isinstance(block, dict):
+                source = block.get("source")
+                if (
+                    block.get("type") == "image"
+                    and isinstance(source, dict)
+                    and source.get("type") == "url"
+                    and source.get("url") in sources
+                ):
+                    new = {**block, "source": sources[source["url"]]}
+                elif block.get("type") == "tool_result":
+                    content = rebuild(block.get("content"))
+                    if content is not block.get("content"):
+                        new = {**block, "content": content}
+            if new is not block:
+                if out is None:
+                    out = list(blocks)
+                out[b_idx] = new
+        return blocks if out is None else out
+
+    result = list(messages)
+    for m_idx, message in enumerate(messages):
+        if isinstance(message, dict):
+            content = rebuild(message.get("content"))
+            if content is not message.get("content"):
+                result[m_idx] = {**message, "content": content}
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Which routes the gateway fetches for
+# ---------------------------------------------------------------------------
+
+
+#: Provider labels whose endpoint is an inference engine that fetches media
+#: itself, wherever its address is.
+_ENGINE_PROVIDERS = frozenset({"vllm", "sglang"})
+#: How long a route host's verdict is kept.
+_ROUTE_HOST_TTL_S = 300.0
+_ROUTE_HOST_MAX = 256
+_ROUTE_HOSTS: dict[str, tuple[float, bool]] = {}
+
+
+async def engine_reads_our_network(
+    base_url: str | None,
+    *,
+    deployment_type: str = "auto",
+    provider: str | None = None,
+) -> bool:
+    """Whether the endpoint at *base_url* would fetch media URLs from this deployment's network.
+
+    Such an endpoint gets remote media inlined by the gateway instead. A route
+    declared ``self_hosted`` does, one declared ``provider_api`` does not. Left
+    ``auto``, a route does when outbound admission already counts it local
+    (``is_local_endpoint``), when its provider label is an engine (vLLM, SGLang),
+    or when its host is not a public address: a LAN or cluster address, or a
+    name that resolves to one. A name that cannot be resolved counts as
+    internal: the gateway fetching media for a provider costs only the fetch.
+    """
+    from serving.adapters.upstream_limiter import is_local_endpoint
+
+    if deployment_type != "auto":
+        return deployment_type == "self_hosted"
+    if is_local_endpoint(base_url, deployment_type="auto"):
+        return True
+    if provider in _ENGINE_PROVIDERS:
+        return True
+    try:
+        host = (urlsplit(base_url or "").hostname or "").lower()
+    except ValueError:
+        return True
+    if not host:
+        return True
+    return not await _host_is_public(host)
+
+
+async def _host_is_public(host: str) -> bool:
+    """Whether *host* is a public address, or a name whose every address is public."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return is_public_address(host)
+    now = time.monotonic()
+    kept = _ROUTE_HOSTS.get(host)
+    if kept is not None and now - kept[0] < _ROUTE_HOST_TTL_S:
+        return kept[1]
+    try:
+        resolved = await _RESOLVER.resolve(host, 0, socket.AF_UNSPEC)
+        public = bool(resolved) and all(is_public_address(r["host"]) for r in resolved)
+    except OSError:
+        public = False
+    if len(_ROUTE_HOSTS) >= _ROUTE_HOST_MAX:
+        _ROUTE_HOSTS.clear()
+    _ROUTE_HOSTS[host] = (now, public)
+    return public
 
 
 async def _fetch_all(wanted: dict[tuple[str, str], str]) -> dict[tuple[str, str], str]:
