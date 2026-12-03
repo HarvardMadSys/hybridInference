@@ -2261,6 +2261,8 @@ async def test_retry_keeps_source_metadata_and_target(client, store, services):
         ("upstream_error", 502),
         ("service_unavailable", 503),
         ("rate_limited", 429),
+        # Still waiting for capacity upstream when the window closed.
+        ("model_queued", 503),
     ],
 )
 async def test_every_transient_failure_is_retryable(client, store, code, status):

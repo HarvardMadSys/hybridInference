@@ -276,8 +276,10 @@ ACTIVE_BATCH_STATUSES: frozenset[str] = frozenset({"validating", "in_progress", 
 #: Item error codes that may pass when the request is sent again. The rest
 #: (``invalid_request``, ``forbidden``, ``model_not_found``, ``batch_failed``,
 #: ``batch_expired``) would fail the same way, or never ran at all.
+#: ``model_queued`` is a request whose model was still waiting for capacity
+#: upstream when the batch's window closed.
 RETRYABLE_ITEM_ERROR_CODES: frozenset[str] = frozenset(
-    {"timeout", "upstream_error", "service_unavailable", "rate_limited"}
+    {"timeout", "upstream_error", "service_unavailable", "model_queued", "rate_limited"}
 )
 
 #: How long an idempotency record outlives the batch's end (or its deletion).

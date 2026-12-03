@@ -638,6 +638,14 @@ msgid "No endpoint could serve it after every retry (`503`)"
 msgstr "所有重试之后仍没有端点能处理它（`503`）"
 
 #: ../developer/batches.md:23
+msgid "`model_queued`"
+msgstr ""
+
+#: ../developer/batches.md:23
+msgid "The model was still waiting for capacity (`503`) when the window closed"
+msgstr "完成窗口关闭时，模型仍在等待容量（`503`）"
+
+#: ../developer/batches.md:23
 msgid "`upstream_error`"
 msgstr ""
 
@@ -686,14 +694,16 @@ msgstr "重试失败的请求"
 #, python-brace-format
 msgid ""
 "`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests "
-"that failed with `timeout`, `service_unavailable`, `upstream_error` or "
-"`rate_limited` into a new batch of direct requests, with their original "
+"that failed with `timeout`, `service_unavailable`, `model_queued`, "
+"`upstream_error` or `rate_limited` into a new batch of direct requests, "
+"with their original "
 "`custom_id` and body, in submission order. Requests that failed with any "
 "other code would fail the same way and are skipped. Completed requests "
 "are not rerun or billed again, and the source batch is unchanged."
 msgstr ""
 "`POST /v1/batches/{id}/retry-failed` 把已结束批次中以 "
-"`timeout`、`service_unavailable`、`upstream_error` 或 `rate_limited` "
+"`timeout`、`service_unavailable`、`model_queued`、`upstream_error` 或 "
+"`rate_limited` "
 "失败的请求，按提交顺序连同原来的 `custom_id` "
 "和请求体复制到一个新的直接提交批次中。以其他错误码失败的请求会以同样方式再次失败，因此被跳过。已完成的请求不会重新运行或再次计费，源批次保持不变。"
 

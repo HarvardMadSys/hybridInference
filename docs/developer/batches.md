@@ -215,6 +215,7 @@ A finished request is `completed`, with its endpoint's response in `response.bod
 | `rate_limited` | Still rate-limited after every retry (`429`) |
 | `timeout` | Ran out of time (`504`); not retried |
 | `service_unavailable` | No endpoint could serve it after every retry (`503`) |
+| `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
 | `upstream_error` | Another server error after every retry |
 | `result_too_large` | The response was larger than one request may store, or the batch's responses had reached their storage limit (the requests still to run then fail without running) |
 | `batch_failed` | Not run: the batch failed |
@@ -267,7 +268,7 @@ while True:
 
 ## Retry the failed requests
 
-`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
+`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `model_queued`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
 
 ```json
 {
