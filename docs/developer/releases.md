@@ -122,7 +122,7 @@ Going back past such a release means restoring the pre-upgrade backup, which
 loses later writes. There is no schema downgrade, and deleting a volume is a
 reset, not a rollback.
 
-From the release with `0033_drop_legacy_orgs`, the oldest release to roll back
+From the release with `0034_drop_legacy_orgs`, the oldest release to roll back
 to is the one with `0030_legacy_orgs_unused`. Upgrade through that release too:
 from an older one, both revisions run while the older backend still serves, and
 it fails every sign-up, key and project creation and hard delete until the new

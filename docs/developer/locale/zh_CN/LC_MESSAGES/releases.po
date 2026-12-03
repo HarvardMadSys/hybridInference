@@ -286,13 +286,13 @@ msgstr ""
 
 #: ../developer/releases.md:126
 msgid ""
-"From the release with `0033_drop_legacy_orgs`, the oldest release to roll "
+"From the release with `0034_drop_legacy_orgs`, the oldest release to roll "
 "back to is the one with `0030_legacy_orgs_unused`. Upgrade through that "
 "release too: from an older one, both revisions run while the older backend "
 "still serves, and it fails every sign-up, key and project creation and hard "
 "delete until the new backend starts."
 msgstr ""
-"从包含 `0033_drop_legacy_orgs` 的版本起，最早可以回滚到的是包含 "
+"从包含 `0034_drop_legacy_orgs` 的版本起，最早可以回滚到的是包含 "
 "`0030_legacy_orgs_unused` 的版本。升级时也要经过这个版本：如果从更早的版本直接升级，两个 revision "
 "会在旧后端仍在服务时一起运行，在新后端启动之前，旧后端的每次注册、key 和项目创建以及永久删除都会失败。"
 

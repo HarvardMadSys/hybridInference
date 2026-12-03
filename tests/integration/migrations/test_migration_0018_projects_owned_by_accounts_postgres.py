@@ -21,7 +21,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 PREVIOUS = "0017_revoke_scoped_keys"
 #: The last revision with the triggers this revision added.
 BRIDGED = "0029_orgs"
-#: The release that stopped writing the organizations; ``0033_drop_legacy_orgs`` drops them.
+#: The release that stopped writing the organizations; ``0034_drop_legacy_orgs`` drops them.
 KEPT = "0030_legacy_orgs_unused"
 
 #: The lock the previous release's quota writers take, shared, per transaction.

@@ -12,7 +12,7 @@ the gateway instead of serving with a ledger that keeps only USD.
 
 ``0022_ledger_currency`` also gave ``organizations``, the personal
 organizations of ``0015_projects``, native budgets and a trigger.
-``0033_drop_legacy_orgs`` dropped that table, so it is not listed.
+``0034_drop_legacy_orgs`` dropped that table, so it is not listed.
 """
 
 from __future__ import annotations

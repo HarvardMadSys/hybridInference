@@ -439,7 +439,7 @@ _KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, 
 
 #: The columns of a project row the store returns, by name. With ``SELECT *``,
 #: a revision that drops a column while this code serves, as
-#: ``0033_drop_legacy_orgs`` dropped ``projects.org_id``, would change the
+#: ``0034_drop_legacy_orgs`` dropped ``projects.org_id``, would change the
 #: result columns of a statement a pooled connection prepared before, and
 #: PostgreSQL refuses that inside a transaction (asyncpg's
 #: ``InvalidCachedStatementError``).
