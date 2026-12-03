@@ -447,6 +447,32 @@ function detailFixture(overrides: Partial<UserDetail> = {}): UserDetail {
   };
 }
 
+describe('UserTable portrait labels', () => {
+  afterEach(cleanup);
+
+  const userLabels = {
+    'user-1': {
+      day: '2026-12-03',
+      labels: ['graduate student', 'agentic coding', 'compilers', 'night owl', 'python'],
+    },
+  };
+
+  it('shows the first labels on their own line in the comfortable view, counting the rest', () => {
+    renderTable(baseUser, { userLabels, density: 'comfortable' });
+    const line = screen.getByLabelText('Labels');
+    expect(within(line).getByText('graduate student')).toBeVisible();
+    expect(within(line).getByText('compilers')).toBeVisible();
+    expect(within(line).queryByText('night owl')).toBeNull();
+    expect(within(line).getByText('+2')).toHaveAttribute('title', 'night owl, python');
+  });
+
+  it('shows no labels in the compact view', () => {
+    renderTable(baseUser, { userLabels, density: 'compact' });
+    expect(screen.queryByLabelText('Labels')).toBeNull();
+    expect(screen.queryByText('graduate student')).toBeNull();
+  });
+});
+
 describe('UserTable phone-only identity', () => {
   afterEach(() => {
     cleanup();

@@ -214,10 +214,11 @@ export function UserRow({
           {(user.tags ?? []).map((tag) => (
             <TagChip key={tag} name={tag} />
           ))}
-          {(labels ?? []).map((label) => (
-            <LabelChip key={`label-${label}`} label={label} />
-          ))}
         </div>
+        {/* Model-written labels only in the comfortable view, on a line of
+            their own under the status, as the name has its username under it;
+            the compact view keeps rows to one line. */}
+        {!compact && labels && labels.length > 0 && <RowLabels labels={labels} />}
         {/* Labelled buttons beside the pill on wide screens, under it when the
             column is narrow; compact rows keep one line with icon buttons. */}
         {user.status === 'pending_approval' && (
@@ -409,6 +410,30 @@ export function UserRow({
 
 function Dash() {
   return <span className="text-gray-300">—</span>;
+}
+
+/** The most labels a row shows; the rest are counted, and named on hover. */
+export const ROW_LABEL_LIMIT = 3;
+
+/** An account's labels as the second line of its status cell. */
+function RowLabels({ labels }: { labels: string[] }) {
+  const shown = labels.slice(0, ROW_LABEL_LIMIT);
+  const rest = labels.slice(ROW_LABEL_LIMIT);
+  return (
+    <div className="mt-0.5 flex items-center gap-1" aria-label="Labels">
+      {shown.map((label) => (
+        <LabelChip key={`label-${label}`} label={label} />
+      ))}
+      {rest.length > 0 && (
+        <span
+          className="inline-flex items-center rounded-full border border-dashed border-violet-300 px-1.5 py-0.5 text-[11px] font-medium text-violet-600"
+          title={rest.join(', ')}
+        >
+          +{rest.length}
+        </span>
+      )}
+    </div>
+  );
 }
 
 /** An all-time token total, compact, with the exact count on hover. */
