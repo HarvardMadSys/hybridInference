@@ -835,8 +835,19 @@ class BatchScheduler:
             if self._stopping or self._paused:
                 # Stopping, or paused, while the claim was in flight: hand them
                 # straight back, unstarted, for another process to run.
-                await self._release(entry)
-                self._forget(entry)
+                try:
+                    await self._release(entry)
+                except Exception:
+                    logger.warning(
+                        "batch item %s: handing it back failed; left to its lease",
+                        entry.item_id,
+                        extra={"event": "batch_release_failed", "model": entry.model_id},
+                        exc_info=True,
+                    )
+                finally:
+                    # Forgotten even so: counted as running here, its lease would
+                    # be renewed by every heartbeat and never run out.
+                    self._forget(entry)
                 continue
             entry.task = asyncio.create_task(
                 self._run_item(entry, item),

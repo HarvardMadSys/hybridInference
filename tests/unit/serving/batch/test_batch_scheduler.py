@@ -478,6 +478,36 @@ async def test_notify_wakes_an_idle_loop(worker):
     await until(lambda: store.count("completed") == 3)
 
 
+async def test_a_failed_hand_back_while_pausing_leaves_nothing_counted_as_running(worker):
+    # Paused while its claim was in flight, the worker hands the claimed items
+    # straight back. One whose hand-back failed stayed counted as running here:
+    # every heartbeat renewed its lease and this process never claimed it
+    # again, so it never ran while the process lived. Forgotten, its lease runs
+    # out and another claim takes it.
+    scheduler: BatchScheduler | None = None
+
+    class PausingStore(FakeStore):
+        async def claim_items(self, **options):
+            claimed = await super().claim_items(**options)
+            scheduler.pause_claims()
+            return claimed
+
+        async def release_item(self, **options):
+            self.calls["release_item"] += 1
+            raise ConnectionError("the store is unreachable")
+
+    store = PausingStore()
+    store.add(2)
+    scheduler = worker(store)
+
+    await scheduler._top_up("m1", batch_config_module.batch_config(), scheduler._clock(), None)
+
+    assert store.calls["release_item"] == 2
+    assert scheduler._in_flight == {}
+    assert not scheduler._running
+    assert not scheduler._owner_running
+
+
 async def test_runs_no_more_than_the_models_cap(worker, dispatch):
     store = FakeStore()
     store.add(6)
