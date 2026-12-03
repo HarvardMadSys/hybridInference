@@ -62,11 +62,12 @@ items from here, so whatever coordinates the processes lives in SQL:
   insert happen in one transaction, so concurrent creates cannot pass a cap
   together.
 - **Lock order**: claims, heartbeats and user deletes take model advisory locks
-  in sorted order before row locks; a claim then takes per-user claim locks in
-  sorted order. Admission takes the user admission lock before any row lock.
-  Worker writes lock a batch before its item, and several batch rows in id
-  order. No transaction reverses a shared lock order, so two transactions
-  cannot wait on each other in a cycle.
+  in sorted order before row locks; a claim then locks the batches it serves
+  in id order, and the users' ``batch_user_state`` rows in user id order.
+  Admission takes the user admission lock before any row lock. Worker writes
+  lock a batch before its item, and several batch rows in id order. No
+  transaction reverses a shared lock order, so two transactions cannot wait on
+  each other in a cycle.
 
 The tables come from the schema migrations (:mod:`migrations`).
 """
@@ -2451,8 +2452,7 @@ class BatchStore:
             )
             await conn.execute(
                 _CLAIM_TOUCH_USERS_SQL,
-                users_in_order,
-                seqs[len(batches_in_order) :],
+                *_users_in_lock_order(users_in_order, seqs[len(batches_in_order) :]),
             )
         return [
             {
@@ -4418,6 +4418,20 @@ def _without_lone_surrogates(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_without_lone_surrogates(item) for item in value]
     return value
+
+
+def _users_in_lock_order(users_in_order: list[str], seqs: list[int]) -> tuple[list[str], list[int]]:
+    """The users a claim served, by user id, each with the seq of its place in the service order.
+
+    Their ``batch_user_state`` rows are locked in the order they are upserted.
+    Claims for different models run at once and may serve the same users in
+    opposite orders: in service order, each could hold one user's row while
+    waiting for another's that the other holds, and PostgreSQL would fail one
+    of them as a deadlock. The seqs still record the service order.
+    """
+    seq_of = dict(zip(users_in_order, seqs, strict=True))
+    ordered = sorted(seq_of)
+    return ordered, [seq_of[user] for user in ordered]
 
 
 def _dump_request(item: dict[str, Any]) -> str | None:
