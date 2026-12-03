@@ -1004,11 +1004,6 @@ class OpenAIToAnthropicStreamTranslator:
         return dict(self._usage)
 
     @property
-    def finish_reason(self) -> str | None:
-        """The upstream's finish reason, or None while it has given none."""
-        return self._finish_reason
-
-    @property
     def openai_usage(self) -> dict[str, int | None] | None:
         """The upstream's reported OpenAI-shaped counts, or None if it reported none.
 

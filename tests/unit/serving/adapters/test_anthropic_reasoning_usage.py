@@ -243,7 +243,6 @@ def _stream_chunks(usage: dict[str, Any] | None = USAGE) -> list[bytes | Excepti
     chunks: list[bytes | Exception] = [
         _chunk({"reasoning_content": THINKING}),
         _chunk({"content": "answer"}),
-        _chunk(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
     ]
     if usage is not None:
         chunks.append(_chunk(usage=usage))

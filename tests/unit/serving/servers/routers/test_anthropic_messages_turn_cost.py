@@ -38,7 +38,7 @@ class _Upstream(BaseAdapter):
         raise NotImplementedError
 
     async def stream_chat_completion(self, messages, **params):
-        delta = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        delta = {"choices": [{"index": 0, "delta": {"content": "ok"}}]}
         yield f"data: {json.dumps(delta)}\n\n"
 
 
