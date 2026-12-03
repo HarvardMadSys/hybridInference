@@ -3304,7 +3304,13 @@ interface UpdateProviderRoutePayload {
   concurrency_limit?: number | null;
 }
 
+/**
+ * A routing policy the console can set. A model's `strategy` can also name a
+ * router only its catalog entry sets (`nimbus`), which the console shows but
+ * does not set.
+ */
 export type ProviderRouteStrategy = 'fixed' | 'routewise';
+
 export type ProviderRouteType = 'quota' | 'concurrency' | 'on_demand';
 
 interface CreateProviderRoutePayload {

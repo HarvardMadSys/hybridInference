@@ -676,6 +676,31 @@ function createProviderOptionsFor(
 // Why a control that would drop an unsaved draft is unavailable for now.
 const HELD_FOR_DRAFTS = 'Save or discard the unsaved changes first';
 
+/** Whether the console can set this routing policy; the catalog can name others (`nimbus`). */
+function isProviderRouteStrategy(value: string): value is ProviderRouteStrategy {
+  return value === 'fixed' || value === 'routewise';
+}
+
+// Why the routing policy of a model on a catalog-set router cannot be changed here.
+function catalogRouterHeld(router: string) {
+  return (
+    `The model catalog sets the ${router} router. The console can only set fixed or ` +
+    `routewise and could not switch the model back to ${router}, so change it in the catalog.`
+  );
+}
+
+/** How the routes' weights are used under a router the model catalog sets. */
+function catalogRouterWeightsNote(router: string, modelId: string) {
+  if (router === 'nimbus') {
+    return (
+      `Nimbus admission at the engine decides which of ${modelId}'s requests stay on ` +
+      'its self-hosted routes; the rest go to its cloud routes. Weights only choose ' +
+      'among the self-hosted routes and among the cloud routes, and a route weighted 0 takes none.'
+    );
+  }
+  return `The ${router} router, set in the model catalog, decides how ${modelId}'s requests are split, not these weights alone.`;
+}
+
 export function ProviderRoutesTab() {
   const router = useRouter();
   const money = useMoney();
@@ -900,16 +925,21 @@ export function ProviderRoutesTab() {
     selectedEffort && 'reasoning_efforts_published' in selectedEffort ? selectedEffort : null;
   const strategy = selectedRoutes[0]?.strategy ?? 'fixed';
   const isRoutewise = strategy === 'routewise';
-  // RouteWise does not use offload routes, and the console refuses to switch a
-  // model that has one; a fixed model needs a second route to offload to. The
-  // panel still appears whenever a policy is stored (a RouteWise model's
-  // registry `router:` changed, or the other route went), so the leftover can
-  // be seen and cleared, and when the policies failed to load, to say so.
+  const isFixed = strategy === 'fixed';
+  // A router only the model catalog sets (`nimbus`): shown as it is, and the
+  // policy is not switched from here, since nothing here could switch it back.
+  const catalogRouter = isProviderRouteStrategy(strategy) ? null : strategy;
+  // Only fixed routing uses offload routes (RouteWise and a catalog router such
+  // as Nimbus do not), and the console refuses to switch a model that has one; a
+  // fixed model needs a second route to offload to. The panel still appears
+  // whenever a policy is stored (a model's registry `router:` changed, or the
+  // other route went), so the leftover can be seen and cleared, and when the
+  // policies failed to load, to say so.
   const showOffloadPanel =
     Boolean(selectedModel) &&
     selectedRoutes.length > 0 &&
     (selectedOffload !== null ||
-      (!isRoutewise && (selectedRoutes.length > 1 || offloadLoadError !== null)));
+      (isFixed && (selectedRoutes.length > 1 || offloadLoadError !== null)));
   const createStrategy = creatingModel ? newModelStrategy : strategy;
   const createIsRoutewise = createStrategy === 'routewise';
   const createRouteTypeOptions = useMemo(
@@ -2227,7 +2257,7 @@ export function ProviderRoutesTab() {
   const saveStrategy = async () => {
     const model = selectedModel;
     const next = draftStrategy;
-    if (!model || next === null || next === strategy || policyHeld) return;
+    if (!model || next === null || next === strategy || policyHeld || catalogRouter) return;
     setStrategyError(null);
     const failure = await confirmation.perform({
       key: `${model} routing policy`,
@@ -2361,26 +2391,44 @@ export function ProviderRoutesTab() {
           <label className="text-[13px] text-gray-500" htmlFor="provider-route-strategy">
             Routing policy
           </label>
-          <Select<ProviderRouteStrategy>
+          <Select
             id="provider-route-strategy"
-            value={draftStrategy ?? (strategy === 'routewise' ? 'routewise' : 'fixed')}
+            value={draftStrategy ?? strategy}
             // A draft only; Save changes writes it.
             onValueChange={(next) => {
+              if (catalogRouter || !isProviderRouteStrategy(next)) return;
               setDraftStrategy(next === strategy ? null : next);
               setStrategyError(null);
             }}
             // Held while another routing draft is unsaved, since a switch would
             // drop it. A policy chosen first stays changeable; its Save waits.
+            // A catalog-set router is never switched from here.
             disabled={
-              !selectedModel || loading || confirmation.busy || (!strategyChanged && policyHeld)
+              !selectedModel ||
+              loading ||
+              confirmation.busy ||
+              catalogRouter !== null ||
+              (!strategyChanged && policyHeld)
             }
-            title={!strategyChanged && policyHeld ? HELD_FOR_DRAFTS : undefined}
-            options={[
-              { value: 'routewise', label: 'routewise' },
-              { value: 'fixed', label: 'fixed' },
-            ]}
+            title={
+              catalogRouter
+                ? catalogRouterHeld(catalogRouter)
+                : !strategyChanged && policyHeld
+                  ? HELD_FOR_DRAFTS
+                  : undefined
+            }
+            options={
+              catalogRouter
+                ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
+                : [
+                    { value: 'routewise', label: 'routewise' },
+                    { value: 'fixed', label: 'fixed' },
+                  ]
+            }
             size="md"
-            className={`w-32 font-medium ${strategyChanged ? '!border-amber-400' : ''}`}
+            className={`${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
+              strategyChanged ? '!border-amber-400' : ''
+            }`}
           />
           <button
             type="button"
@@ -2430,7 +2478,7 @@ export function ProviderRoutesTab() {
           routes={selectedRoutes}
           offload={selectedOffload}
           queue={offloadQueue}
-          editable={!isRoutewise}
+          editable={isFixed}
           loadError={offloadLoadError}
           routeLabel={(route) =>
             `${routeTargetLabel(route, providerSelectBaseOptions, openRouterSelectOptions)} (${
@@ -2448,8 +2496,10 @@ export function ProviderRoutesTab() {
 
       {!isRoutewise && selectedRoutes.length > 0 && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[12px] text-gray-500">
-            Fixed weights decide each route&apos;s share of {selectedModel}&apos;s requests.
+          <p className="text-[12px] text-gray-500" data-testid="route-weights-note">
+            {catalogRouter
+              ? catalogRouterWeightsNote(catalogRouter, selectedModel)
+              : `Fixed weights decide each route's share of ${selectedModel}'s requests.`}
           </p>
         </div>
       )}
@@ -3389,7 +3439,7 @@ export function ProviderRoutesTab() {
                         className="text-[12px] font-medium text-gray-500"
                         htmlFor="new-route-weight"
                       >
-                        Fixed weight
+                        {catalogRouter ? 'Weight' : 'Fixed weight'}
                       </label>
                       <input
                         id="new-route-weight"
