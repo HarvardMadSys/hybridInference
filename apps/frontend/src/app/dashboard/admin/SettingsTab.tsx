@@ -54,6 +54,7 @@ import {
   SETTINGS_TABS,
   blocksOf,
   isNamedCategory,
+  panelMatchesQuery,
   runtimeGroupOf,
   sectionOfBlock,
   tabOfSection,
@@ -601,7 +602,10 @@ export function SettingsTab({
       case 'runtime':
         return runtimeForGroup(block.group).length > 0;
       case 'panel':
-        return false;
+        // Found by its name or what it is for; nothing in one is ever missing.
+        return (
+          !editor.missingOnly && panelMatchesQuery(block.panel, searchQuery) && hasContent(block)
+        );
     }
   };
 
@@ -745,8 +749,23 @@ export function SettingsTab({
       case 'panel':
         content = panelSection(
           block.panel,
-          !filtering && tab.key === currentTab && (state === null || state === 'shown'),
+          filtering
+            ? matchesFilter(block)
+            : tab.key === currentTab && (state === null || state === 'shown'),
         );
+        // A panel draws its own heading: where it lives is said above it.
+        if (filtering && tag && matchesFilter(block)) {
+          content = (
+            <>
+              <p className="mb-2">
+                <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600">
+                  {tag}
+                </span>
+              </p>
+              {content}
+            </>
+          );
+        }
         break;
     }
     if (state !== null) {
@@ -818,6 +837,15 @@ export function SettingsTab({
   };
 
   const matching = matchingSettingCount(editor) + matchingRuntime.length;
+  // The sections with their own API a search finds by name, on every tab.
+  const matchingPanels = filtering
+    ? tabs.reduce(
+        (total, tab) =>
+          total +
+          blocksOf(tab).filter((block) => block.kind === 'panel' && matchesFilter(block)).length,
+        0,
+      )
+    : 0;
   const totalUnsaved =
     editor.groups.reduce((total, group) => total + editor.dirtyCount(group), 0) +
     Object.values(unsavedBySection).reduce((total, count) => total + count, 0);
@@ -864,8 +892,11 @@ export function SettingsTab({
       {filtering ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 text-[12px] text-gray-600">
           <span aria-live="polite">
-            {matching === 1 ? '1 setting matches' : `${matching} settings match`}, from every tab.
-            Sections with their own API are hidden until the filter is cleared.
+            {matching === 1 ? '1 setting matches' : `${matching} settings match`}, from every tab
+            {matchingPanels > 0
+              ? `, and ${matchingPanels === 1 ? '1 section matches' : `${matchingPanels} sections match`} by name`
+              : ''}
+            . Other sections with their own controls are hidden until the filter is cleared.
           </span>
           <button type="button" onClick={clearFilters} className={BUTTON_GHOST}>
             Clear filters
@@ -891,7 +922,10 @@ export function SettingsTab({
         </div>
       </div>
 
-      {filtering && editor.visibleGroups.length === 0 && matchingRuntime.length === 0 ? (
+      {filtering &&
+      editor.visibleGroups.length === 0 &&
+      matchingRuntime.length === 0 &&
+      matchingPanels === 0 ? (
         <AdminEmptyState
           title={
             editor.missingOnly && editor.config?.missing.length === 0 && !editor.query.trim()

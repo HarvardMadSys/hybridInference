@@ -109,6 +109,37 @@ export type SettingsPanelKey =
   | 'add-variable'
   | 'backup';
 
+/**
+ * What a search finds a section with its own API by: its title, then the
+ * words an administrator may look for it under. Such a section has no
+ * settings for the search to read, so without these it would never be found.
+ * The Overview is no setting: a search never lists it.
+ */
+export const PANEL_SEARCH_TERMS: Readonly<Record<SettingsPanelKey, readonly string[]>> = {
+  overview: [],
+  'usage-insights': ['Usage Insights', 'analyze usage', 'analysis', 'LLM', 'API key'],
+  'signup-policy': [
+    'Signup Policy',
+    'sign-up',
+    'allowed domains',
+    'email domain',
+    'auto-approve',
+    'approval',
+  ],
+  'batch-concurrency': ['Batch Concurrency', 'batch cap', 'pause batch', 'per-model'],
+  routewise: ['RouteWise', 'router', 'routing decisions'],
+  'alert-snooze': ['Alert Notifications', 'snooze', 'mute all alerts', 'maintenance'],
+  'alert-mutes': ['Alert Types', 'mute alert', 'muted alerts', 'incident'],
+  'add-variable': ['Add variable', 'provider variable', 'environment variable'],
+  backup: ['Backup & Restore', 'backup', 'restore', 'export', 'import', 'download settings'],
+};
+
+/** Whether a search, trimmed and lower-cased, finds a section with its own API. */
+export function panelMatchesQuery(panel: SettingsPanelKey, query: string): boolean {
+  const terms = PANEL_SEARCH_TERMS[panel];
+  return query !== '' && terms.length > 0 && terms.join(' ').toLowerCase().includes(query);
+}
+
 export type SettingsBlock =
   /**
    * A configuration category. With a `part`, the settings ADVANCED_SETTINGS
