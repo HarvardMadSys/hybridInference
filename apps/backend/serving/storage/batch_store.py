@@ -2177,6 +2177,15 @@ class BatchStore:
                 "WHERE adopted_by_batch_id = $1 AND deleted_at IS NULL",
                 batch_id,
             )
+            # So do its output and error files (manifests, no bytes): hidden now,
+            # not when the rows are finally removed, which a download or a large
+            # batch can put off. A sealer publishing new ones checks the mark
+            # under this batch's lock.
+            await conn.execute(
+                "UPDATE batch_files SET deleted_at = now() "
+                "WHERE batch_id = $1 AND kind IN ('output', 'error') AND deleted_at IS NULL",
+                batch_id,
+            )
             reading = await conn.fetchval(
                 "SELECT (SELECT read_lease_until > clock_timestamp() FROM batch_jobs WHERE id = $1) "
                 "OR EXISTS (SELECT 1 FROM batch_read_leases "
