@@ -145,15 +145,25 @@ def display_status(row: dict[str, Any]) -> str:
     The same for every target. A file batch shows ``validating`` until its
     input is checked, ``finalizing`` while its output files are sealed
     (``cancelling`` when it was cancelled), and its final status only once they
-    are published; anything still finishing its running requests after an
-    expiry or failure shows ``in_progress`` until then. Any other batch -- an
-    inline one, or one the retired Message Batches API stored -- shows its
-    execution status. ``serving.storage.batch_store.display_status_sql`` is the
-    same rule in SQL, for filtering by status.
+    are published. Any other batch -- an inline one, or one the retired Message
+    Batches API stored -- shows its execution status. Either kind, expired or
+    failed while requests were running, shows ``in_progress`` until they have
+    finished: their results still count, and a client that stopped polling at
+    ``expired`` would miss them (``output.jsonl`` and retry-failed wait for
+    them too). A batch stored before phases existed is never sealed, so its
+    status is final as it is.
+    ``serving.storage.batch_store.display_status_sql`` is the same rule in SQL,
+    for filtering by status.
     """
     status = row["status"]
     phase = row.get("phase") or "runnable"
     if row.get("api_surface") != "openai_file":
+        if (
+            phase == "runnable"
+            and status in ("expired", "failed")
+            and int(row.get("schema_version") or 1) >= 2
+        ):
+            return "in_progress"
         return status
     if phase == "validating":
         return "cancelling" if status == "cancelling" else "validating"

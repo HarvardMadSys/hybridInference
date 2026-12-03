@@ -16,7 +16,7 @@ import type {
 import { fill } from '@/lib/utils/interpolate';
 
 import { consoleTypeLabel, formatBytes, formatTime } from './batchText';
-import type { CreateDraft } from './createDraft';
+import { draftOverrides, type CreateDraft } from './createDraft';
 import { errorReportFile, saveText } from './errorReport';
 import { FormatExample } from './FormatExample';
 
@@ -721,10 +721,12 @@ export function ReviewStep({
   const resolution = report.model_resolution;
   const limits = context?.limits;
   const credential = context?.credential;
+  // What is sent, as it is sent: a parameter set to nothing is not overridden.
+  const sent = draftOverrides(draft, target);
   const overrides = Object.entries({
-    temperature: draft.temperatureMode === 'set' && target === 'chat' ? draft.temperature : null,
-    max_tokens: draft.maxTokensMode === 'set' && target === 'chat' ? draft.maxTokens : null,
-  }).filter(([, value]) => value !== null);
+    temperature: sent.temperature,
+    max_tokens: sent.max_tokens,
+  }).filter(([, value]) => value !== undefined);
   return (
     <StepCard title={t('batches.create.step.review', 'Check and confirm')}>
       {!report.valid ? (

@@ -150,6 +150,40 @@ async def session_model_context(current_user: dict[str, Any], op_store: Any) -> 
     return {**current_user, "disabled_models": disabled}
 
 
+async def _run_key_context(store: Any, owner: str, op_store: Any) -> dict[str, Any] | None:
+    """The active batch key's context, read as a submission reads it; None without a usable one.
+
+    A batch runs under this key, and the key can narrow the models its owner
+    may use (its own allowlist, its project's). The quota is not checked: what
+    this answers is only read.
+    """
+    if not is_user_auth_enabled():
+        return None
+    credential = await store.active_batch_credential(owner)
+    if credential is None:
+        return None
+    try:
+        ctx = await authenticate_stored_key(credential["key_hash"], op_store, check_quota=False)
+    except Exception:
+        # Revoked, expired, a suspended organization, a database hiccup: the
+        # account's own access is shown, and the submission says what is wrong.
+        logger.info("Batch console: the active key could not be read", exc_info=True)
+        return None
+    return ctx if ctx.get("user_id") == owner else None
+
+
+async def checking_context(
+    store: Any, current_user: dict[str, Any], op_store: Any
+) -> dict[str, Any]:
+    """The context a check and the model list read model access in.
+
+    The run key's, so they refuse exactly what the submission will; without a
+    usable key, the account's own (:func:`session_model_context`).
+    """
+    key_ctx = await _run_key_context(store, current_user["user_id"], op_store)
+    return key_ctx if key_ctx is not None else await session_model_context(current_user, op_store)
+
+
 def _admission_context(
     user_ctx: dict[str, Any], *, services: Any, router_exec: Any, visibility_resolver: Any
 ) -> AdmissionContext:
@@ -282,25 +316,22 @@ async def create_context(
     response.headers["Cache-Control"] = "no-store"
     owner = current_user["user_id"]
     credential = await store.active_batch_credential(owner)
+    key_ctx = await _run_key_context(store, owner, op_store)
     quota = None
-    if credential is not None and is_user_auth_enabled():
-        try:
-            ctx = await authenticate_stored_key(credential["key_hash"], op_store, check_quota=False)
-            quota = {
-                "daily_usd": ctx.get("quota_daily_cost_usd"),
-                "spent_today_usd": ctx.get("spent_today_usd"),
-                # On a non-USD ledger, its amounts too, as exact decimal
-                # strings; the ``_usd`` values stay USD equivalents.
-                **native_only(
-                    daily=_ledger_amount(ctx.get("quota_daily_cost")),
-                    spent_today=_ledger_amount(ctx.get("spent_today")),
-                ),
-            }
-        except Exception:
-            logger.info("Batch create context: the key's quota could not be read", exc_info=True)
-    session_ctx = await session_model_context(current_user, op_store)
+    if key_ctx is not None:
+        quota = {
+            "daily_usd": key_ctx.get("quota_daily_cost_usd"),
+            "spent_today_usd": key_ctx.get("spent_today_usd"),
+            # On a non-USD ledger, its amounts too, as exact decimal
+            # strings; the ``_usd`` values stay USD equivalents.
+            **native_only(
+                daily=_ledger_amount(key_ctx.get("quota_daily_cost")),
+                spent_today=_ledger_amount(key_ctx.get("spent_today")),
+            ),
+        }
+    # The models the run key may use, as a submission checks them.
     models, _info = await _catalog(
-        session_ctx,
+        key_ctx if key_ctx is not None else await session_model_context(current_user, op_store),
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         visibility_resolver=visibility_resolver,
@@ -480,15 +511,17 @@ async def preflight(
 ) -> dict[str, Any]:
     """Identify and check a source file, read only: nothing is stored, run or billed.
 
-    Model access is the account's own (role, visibility, disabled models) --
-    no API key or quota is needed to check a file.
+    Model access is the active API key's, as the submission's will be: the
+    account's (role, visibility, disabled models) narrowed by the key's
+    allowlist and its project's. Without a usable key, the account's own --
+    no key or quota is needed to check a file.
     """
     store, file_store, config = _surface(store, file_store)
     response.headers["Cache-Control"] = "no-store"
     _may_submit(current_user, config)
     owner = current_user["user_id"]
     source = await _own_source(file_store, body.source_file_id, owner)
-    user_ctx = await session_model_context(current_user, op_store)
+    user_ctx = await checking_context(store, current_user, op_store)
     _models, info = await _catalog(
         user_ctx,
         router_exec=router_exec,

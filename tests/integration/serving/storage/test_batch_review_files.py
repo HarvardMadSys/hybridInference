@@ -108,3 +108,59 @@ async def test_failed_uploads_count_against_the_hourly_limit(stores):
         await open_upload()
     assert refused.value.kind == "uploads_per_hour"
     assert (await files.usage(owner))["uploads_last_hour"] == 3
+
+
+async def test_a_deleted_batchs_result_files_are_hidden_with_it(stores):
+    # Its rows are removed a slice at a time, or once a download lets go. Until
+    # then its output and error files were still listed and served: a download
+    # answered 200 with the file's length and ended after its headers.
+    batches, files = stores
+    owner = f"owner-{uuid.uuid4().hex[:8]}"
+    model = f"m-{uuid.uuid4().hex[:6]}"
+    created = await batches.create_batch(
+        batch_id=f"batch_{uuid.uuid4().hex}",
+        user_id=owner,
+        key_hash=None,
+        endpoint="/v1/chat/completions",
+        model_ids=[model],
+        items=[
+            {
+                "custom_id": "only",
+                "model_id": model,
+                "request": {"model": model, "messages": [{"role": "user", "content": "x"}]},
+            }
+        ],
+        metadata=None,
+        completion_window_seconds=3600,
+        retention_seconds=3600,
+        target="chat",
+    )
+    output_id, error_id = f"file-{uuid.uuid4().hex}", f"file-{uuid.uuid4().hex}"
+    async with batches.pool.acquire() as conn:
+        for file_id, kind in ((output_id, "output"), (error_id, "error")):
+            await conn.execute(
+                """
+                INSERT INTO batch_files
+                    (id, user_id, purpose, kind, filename, status, bytes, sha256,
+                     line_count, batch_id, generation, renderer_version, ready_at)
+                VALUES ($1, $2, 'batch_output', $3, $4, 'ready', 10, 'x', 1, $5, 1, 1, now())
+                """,
+                file_id,
+                owner,
+                kind,
+                f"{kind}.jsonl",
+                created["id"],
+            )
+        # A download is reading the batch, so its rows outlive the delete.
+        await conn.execute(
+            "UPDATE batch_jobs SET read_lease_until = now() + interval '1 minute' WHERE id = $1",
+            created["id"],
+        )
+    assert await files.get_file(output_id, user_id=owner) is not None
+
+    assert await batches.delete_batch(created["id"], user_id=owner) is True
+
+    assert await files.get_file(output_id, user_id=owner) is None
+    assert await files.get_file(error_id, user_id=owner) is None
+    listed = {row["id"] for row in await files.list_files(user_id=owner, limit=100)}
+    assert not listed & {output_id, error_id}

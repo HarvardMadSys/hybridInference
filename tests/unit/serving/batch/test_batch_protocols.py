@@ -154,12 +154,25 @@ def test_display_status_is_projected_from_phase():
         renderers.display_status({**file_row, "status": "completed", "phase": "sealed"})
         == "completed"
     )
-    # An inline batch keeps its status as it always did.
-    assert (
-        renderers.display_status(
-            {"api_surface": "openai_inline", "status": "expired", "phase": "runnable"}
+    # An inline batch expired or failed while requests ran shows in_progress
+    # until they finish and it is sealed, as a file batch does.
+    inline = {"api_surface": "openai_inline", "schema_version": 2}
+    for status in ("expired", "failed"):
+        assert (
+            renderers.display_status({**inline, "status": status, "phase": "runnable"})
+            == "in_progress"
         )
-        == "expired"
+        assert renderers.display_status({**inline, "status": status, "phase": "sealed"}) == status
+        # One stored before phases existed is never sealed: its status is final.
+        assert (
+            renderers.display_status(
+                {**inline, "schema_version": 1, "status": status, "phase": "runnable"}
+            )
+            == status
+        )
+    assert (
+        renderers.display_status({**inline, "status": "cancelling", "phase": "runnable"})
+        == "cancelling"
     )
     # So does one the retired Message Batches API stored: the words are those
     # of /v1/batches, never "ended" or "canceling".

@@ -71,8 +71,10 @@ from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
 from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
 from serving.exceptions import (
+    UpstreamModelQueued,
     conceal_served_model,
     generic_message_for_status,
+    model_queued_cause,
     operator_safe_error,
     safe_detail_text,
     scrub_error_for_user,
@@ -238,6 +240,8 @@ def _messages_error(
     *,
     error_type: str | None = None,
     headers: dict[str, str] | None = None,
+    queued: UpstreamModelQueued | None = None,
+    upstream_status: int | None = None,
 ) -> MessagesError:
     """:func:`_anthropic_error` as a value, for the execution function.
 
@@ -249,6 +253,8 @@ def _messages_error(
         message=conceal_served_model(message),
         error_type=error_type or _ERROR_TYPE_BY_STATUS.get(status, "api_error"),
         headers=headers,
+        queued=queued,
+        upstream_status=upstream_status,
     )
 
 
@@ -2112,6 +2118,15 @@ class MessagesError:
     message: str
     error_type: str
     headers: dict[str, str] | None = field(default=None)
+    #: The upstream's "model queued" answer behind this error, if it is one:
+    #: its model waits for capacity. Never rendered; a batch attempt reads it
+    #: to requeue its item, as on the other targets, instead of failing it.
+    queued: UpstreamModelQueued | None = field(default=None, repr=False, compare=False)
+    #: The provider's own HTTP status behind this error, when a provider
+    #: answered: ``status`` is what the caller gets, which remaps a provider's
+    #: 401, 402 and 403 for the Anthropic SDK. Never rendered; a batch attempt
+    #: classifies the provider's answer by it, as on the other targets.
+    upstream_status: int | None = field(default=None, repr=False, compare=False)
 
     def body(self) -> dict[str, Any]:
         """The Anthropic error envelope."""
@@ -3367,7 +3382,7 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
             completions_logger=completions_logger,
         )
-        return _messages_error(exc.status_code, error_message)
+        return _messages_error(exc.status_code, error_message, queued=model_queued_cause(exc))
     except aiohttp.ClientResponseError as exc:
         client_status, err_type = _map_upstream_status(exc.status)
         # For a remapped upstream auth/permission failure, suppress the
@@ -3399,7 +3414,13 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
             completions_logger=completions_logger,
         )
-        return _messages_error(client_status, error_message, error_type=err_type)
+        return _messages_error(
+            client_status,
+            error_message,
+            error_type=err_type,
+            queued=model_queued_cause(exc),
+            upstream_status=exc.status,
+        )
     except KeyPoolExhausted as exc:
         # Every upstream key is in cooldown (typically after provider 429/401
         # muted them). This is a rate-limit condition, not an internal error:

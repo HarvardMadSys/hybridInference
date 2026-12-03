@@ -143,7 +143,7 @@ Poll `GET /v1/batches/{id}` until `status` is `completed`, `failed`, `expired` o
 | Status | Meaning |
 |---|---|
 | `validating` | Stored; no request has started yet |
-| `in_progress` | Requests are running |
+| `in_progress` | Requests are running. A batch that expired or failed while requests were running stays `in_progress` until they finish, so their results are in it when it shows `expired` or `failed` |
 | `finalizing` | A file batch: every request has finished and its output files are being written |
 | `completed` | Every request has finished, successfully or not. Read each one's outcome in the results |
 | `failed` | The creating key or account is no longer valid (`error` is `owner_unauthorized`), and unstarted requests fail with `batch_failed`. A file batch also fails when its input is invalid; nothing runs and `errors` lists the problems |
@@ -215,7 +215,8 @@ A finished request is `completed`, with its endpoint's response in `response.bod
 | `rate_limited` | Still rate-limited after every retry (`429`) |
 | `timeout` | Ran out of time (`504`); not retried |
 | `service_unavailable` | No endpoint could serve it after every retry (`503`) |
-| `upstream_error` | Another server error after every retry |
+| `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
+| `upstream_error` | Another server error after every retry, such as the model's provider refusing this gateway's own key or account (`401`, `402`) |
 | `result_too_large` | The response was larger than one request may store, or the batch's responses had reached their storage limit (the requests still to run then fail without running) |
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the completion window closed |
@@ -267,7 +268,7 @@ while True:
 
 ## Retry the failed requests
 
-`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
+`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `model_queued`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
 
 ```json
 {
