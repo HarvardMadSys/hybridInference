@@ -78,6 +78,7 @@ import base64
 import contextlib
 import json
 import math
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -4360,11 +4361,21 @@ def _dump_json(value: Any) -> str | None:
 
     Ordinary values retain their JSONB shape. A value containing a NUL uses a
     versioned JSON-array envelope because PostgreSQL JSONB cannot represent
-    U+0000, even as an escape.
+    U+0000, even as an escape. An unpaired UTF-16 surrogate, which PostgreSQL
+    refuses too, is replaced by U+FFFD.
     """
     if value is None:
         return None
     encoded = json.dumps(value)
+    # ``json.dumps`` escapes a character beyond the BMP as a surrogate pair, so
+    # text without ``\ud`` holds no surrogate. A lone one comes from text cut
+    # inside a pair -- a provider's error message truncated in UTF-16 units --
+    # and would make the write fail, leaving the request to run again at every
+    # lease. Such a character is replaced, as a UTF-8 decoder replaces an
+    # invalid sequence.
+    if "\\ud" in encoded and _has_lone_surrogate(value):
+        value = _without_lone_surrogates(value)
+        encoded = json.dumps(value)
     # ``json.dumps`` writes a U+0000 anywhere in the value as the escape
     # ``\u0000``, so text without that escape holds none: walking the value
     # (slow, for a large result) is needed only when the text has it.
@@ -4372,6 +4383,41 @@ def _dump_json(value: Any) -> str | None:
         payload = base64.b64encode(encoded.encode("utf-8")).decode("ascii")
         return json.dumps([_JSON_ENVELOPE_MARKER, payload])
     return encoded
+
+
+#: A surrogate code point. ``json.loads`` joins an escaped pair into one
+#: character, so one left in a decoded string is unpaired.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _has_lone_surrogate(value: Any) -> bool:
+    """Whether a string anywhere in *value*, a key included, holds an unpaired surrogate."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _SURROGATE.search(current):
+                return True
+        elif isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+        elif isinstance(current, list | tuple):
+            stack.extend(current)
+    return False
+
+
+def _without_lone_surrogates(value: Any) -> Any:
+    """A copy of *value* with every unpaired surrogate in its strings replaced by U+FFFD."""
+    if isinstance(value, str):
+        return _SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {
+            _without_lone_surrogates(key): _without_lone_surrogates(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_without_lone_surrogates(item) for item in value]
+    return value
 
 
 def _dump_request(item: dict[str, Any]) -> str | None:

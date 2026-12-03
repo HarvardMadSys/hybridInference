@@ -606,6 +606,35 @@ async def test_nul_characters_round_trip_through_every_payload_column(pool, stor
     }
 
 
+async def test_an_error_message_cut_inside_a_surrogate_pair_is_stored(store):
+    # A provider's error message, truncated in UTF-16 units (an echoed emoji
+    # cut in half), decodes to a lone surrogate. PostgreSQL refuses one in a
+    # JSONB value, so the result could not be written: the request was left
+    # to its lease and sent again at every one. It is stored with U+FFFD.
+    model = _model()
+    created = await _create(store, _items(model, 2))
+    retried, failed = await _claim(store, model)
+    cut = {"code": "upstream_error", "message": "Invalid content near 'ok \ud83d", "status": 502}
+
+    assert await store.retry_item(
+        item_id=retried["id"],
+        worker_id="worker-1",
+        attempt=retried["attempts"],
+        next_attempt_at=datetime.now(UTC) + timedelta(hours=1),
+        error=cut,
+    )
+    assert await _complete(store, failed, error={**cut, "message": "\ude00 then the rest"})
+
+    results = {
+        item["custom_id"]: item for item in await batch_results.read_all(store, created["id"])
+    }
+    assert results["req-0"]["error"]["message"] == "Invalid content near 'ok \ufffd"
+    assert results["req-1"]["error"]["message"] == "\ufffd then the rest"
+    # An intact pair is kept as it is.
+    kept = {"message": "fine \U0001f600"}
+    assert batch_store._load_json(batch_store._dump_json(kept)) == kept
+
+
 async def test_json_envelope_preserves_reserved_shape_and_legacy_string_collisions():
     marker = batch_store._JSON_ENVELOPE_MARKER
     collision = [marker, "eyJsb29rcyI6ICJsaWtlIGFuIGVudmVsb3BlIn0="]
