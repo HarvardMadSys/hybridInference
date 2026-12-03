@@ -1751,7 +1751,10 @@ export interface UserPortraitStats {
   prompt_tokens?: number;
   completion_tokens?: number;
   cost_usd?: number;
-  tool_calls?: number;
+  /** Requests whose conversation carries tool calls. */
+  tool_requests?: number;
+  /** The most tool calls any one request's conversation held. */
+  max_conversation_tool_calls?: number;
   sessions?: number;
   active_hours?: number;
   first_at?: string | null;

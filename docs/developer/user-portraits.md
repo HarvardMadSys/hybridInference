@@ -12,7 +12,7 @@ Every 10 minutes, one replica sweeps the current UTC day and the previous one, s
 
 For each account the sweep:
 
-1. measures the day so far from `api_logs`: requests, errors, tokens, cost, active hours, sessions, tool calls, top models and clients. Synthetic probes are left out;
+1. measures the day so far from `api_logs`: requests, errors, tokens, cost, active hours, sessions, the requests whose conversation carries tool calls and the most tool calls in one conversation, top models and clients. Synthetic probes are left out;
 2. draws up to 25 random requests with stored content from that day. They are rendered exactly as **Usage Insights** renders them: the client, the system-prompt opener and the user turns, each cut to 600 characters;
 3. sends the stats, the sample and the account's previous portrait to the analysis model, which answers in JSON (`portrait`, `summary`, `topics`, `risk`, `concerns`). Handing over the previous portrait lets a portrait be refined from day to day rather than rewritten;
 4. stores one `user_portraits` row per account and day.

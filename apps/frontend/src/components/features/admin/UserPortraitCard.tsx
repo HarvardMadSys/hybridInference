@@ -29,7 +29,7 @@ export function portraitStatsLine(portrait: UserPortrait): string {
   if (s.cost_usd) parts.push(`$${s.cost_usd.toFixed(2)}`);
   if (s.active_hours) parts.push(`${s.active_hours}h active`);
   if (s.sessions) parts.push(`${NUMBER.format(s.sessions)} sessions`);
-  if (s.tool_calls) parts.push(`${NUMBER.format(s.tool_calls)} tool calls`);
+  if (s.tool_requests) parts.push(`${NUMBER.format(s.tool_requests)} with tool calls`);
   return parts.join(' · ');
 }
 

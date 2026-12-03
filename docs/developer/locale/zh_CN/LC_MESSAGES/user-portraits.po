@@ -76,10 +76,12 @@ msgstr "对每个账号，扫描会："
 #: ../developer/user-portraits.md:15
 msgid ""
 "measures the day so far from `api_logs`: requests, errors, tokens, cost, "
-"active hours, sessions, tool calls, top models and clients. Synthetic probes"
-" are left out;"
+"active hours, sessions, the requests whose conversation carries tool calls "
+"and the most tool calls in one conversation, top models and clients. "
+"Synthetic probes are left out;"
 msgstr ""
-"从 `api_logs` 统计当天到目前为止的活动：请求数、错误、token、费用、活跃小时、会话、工具调用、主要模型和客户端。合成探测请求不计入；"
+"从 `api_logs` "
+"统计当天到目前为止的活动：请求数、错误、token、费用、活跃小时、会话、对话中带工具调用的请求数和单个对话中的最多工具调用数、主要模型和客户端。合成探测请求不计入；"
 
 #: ../developer/user-portraits.md:16
 msgid ""

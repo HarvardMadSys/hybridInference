@@ -205,6 +205,8 @@ async def test_only_accounts_over_the_spend_line_are_portrayed(pool, model):
     assert stats["errors"] == 1
     assert stats["active_hours"] == 4
     assert stats["prompt_tokens"] == 500
+    # No request here carries tool calls.
+    assert (stats["tool_requests"], stats["max_conversation_tool_calls"]) == (0, 0)
     assert stats["models"] == [{"model": "glm-5.1", "requests": 5}]
     assert stats["clients"] == [{"client": "claude-cli/2.0", "requests": 5}]
 

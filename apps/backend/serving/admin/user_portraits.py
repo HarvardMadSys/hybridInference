@@ -252,7 +252,12 @@ async def day_stats(conn: Any, user_id: str, day: date) -> dict[str, Any]:
                COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
                COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd,
-               COALESCE(SUM(num_tool_calls), 0)::bigint AS tool_calls,
+               -- num_tool_calls counts the calls in a request's whole
+               -- conversation, which every later turn sends again: summing it
+               -- counts one call once per turn. Count the requests that carry
+               -- tool calls, and the most any one conversation holds.
+               COUNT(*) FILTER (WHERE num_tool_calls > 0) AS tool_requests,
+               COALESCE(MAX(num_tool_calls), 0) AS max_conversation_tool_calls,
                COUNT(DISTINCT session_id) AS sessions,
                COUNT(DISTINCT date_trunc('hour', timestamp AT TIME ZONE 'UTC')) AS active_hours,
                MIN(timestamp) AS first_at,
@@ -292,7 +297,8 @@ async def day_stats(conn: Any, user_id: str, day: date) -> dict[str, Any]:
         "prompt_tokens": int(t.get("prompt_tokens") or 0),
         "completion_tokens": int(t.get("completion_tokens") or 0),
         "cost_usd": round(float(t.get("cost_usd") or 0.0), 6),
-        "tool_calls": int(t.get("tool_calls") or 0),
+        "tool_requests": int(t.get("tool_requests") or 0),
+        "max_conversation_tool_calls": int(t.get("max_conversation_tool_calls") or 0),
         "sessions": int(t.get("sessions") or 0),
         "active_hours": int(t.get("active_hours") or 0),
         "first_at": t["first_at"].isoformat() if t.get("first_at") else None,
