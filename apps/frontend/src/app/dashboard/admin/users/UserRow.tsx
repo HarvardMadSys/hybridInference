@@ -165,7 +165,13 @@ export function UserRow({
           </svg>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-[13px] font-medium text-gray-900" title={label}>
+              {/* The chips beside it do not shrink, so the name keeps a floor
+                  of its own: with a role and a Service chip it was truncated
+                  to a bare ellipsis. */}
+              <span
+                className="min-w-[5.5rem] truncate text-[13px] font-medium text-gray-900"
+                title={label}
+              >
                 {label}
               </span>
               {user.role !== 'free' && (
@@ -190,7 +196,9 @@ export function UserRow({
                 </span>
               )}
             </div>
-            {!compact && user.user_name && (
+            {/* A service account's Name is what the admin called it (the row's
+                label is its login name), so it shows in the compact view too. */}
+            {(!compact || user.is_service_account) && user.user_name && (
               <div className="truncate text-[12px] text-gray-500" title={user.user_name}>
                 {user.user_name}
               </div>
