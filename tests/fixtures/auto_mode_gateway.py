@@ -82,6 +82,7 @@ class _Recorder(BaseAdapter):
     ) -> AsyncGenerator[str, None]:
         self._record(messages, params)
         yield self.format_stream_chunk(model=self.config.id, content="ok")
+        yield self.format_stream_chunk(model=self.config.id, content="", finish_reason="stop")
         yield "data: [DONE]\n\n"
 
 

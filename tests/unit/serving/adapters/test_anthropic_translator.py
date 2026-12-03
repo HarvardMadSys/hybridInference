@@ -2555,6 +2555,68 @@ def test_request_tool_result_image_follows_the_tool_message():
     assert "[image]" not in str(messages)
 
 
+def test_request_tool_reference_results_name_the_tools_found():
+    """A tool search's result is a list of tool_reference blocks. Each becomes a
+    line naming the tool, beside the result's text, and so on every later turn
+    that carries it: dropped, the result read as empty and the model had to guess
+    which tool the search had found."""
+    found = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_search",
+        "content": [
+            {"type": "tool_reference", "tool_name": "Read"},
+            {"type": "tool_reference", "tool_name": "Write"},
+        ],
+    }
+    mixed = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_mixed",
+        "content": [
+            {"type": "text", "text": "Two tools match."},
+            {"type": "tool_reference", "tool_name": "Grep"},
+        ],
+    }
+    body = {
+        "model": "m",
+        "max_tokens": 10,
+        "messages": [
+            {"role": "user", "content": "Find a tool that reads files."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_search", "name": "ToolSearch", "input": {}},
+                    {"type": "tool_use", "id": "toolu_mixed", "name": "ToolSearch", "input": {}},
+                ],
+            },
+            {"role": "user", "content": [found, mixed]},
+            {"role": "assistant", "content": "I will read it."},
+            {"role": "user", "content": "Go on."},
+        ],
+    }
+
+    messages, _ = anthropic_request_to_openai(body)
+
+    tool_messages = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    assert tool_messages == {
+        "toolu_search": "Tool found: Read\nTool found: Write",
+        "toolu_mixed": "Two tools match.\nTool found: Grep",
+    }
+
+
+def test_request_tool_reference_without_a_name_adds_nothing():
+    body = _tool_result_body(
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [{"type": "tool_reference"}, {"type": "text", "text": "ok"}],
+        }
+    )
+
+    messages, _ = anthropic_request_to_openai(body)
+
+    assert messages[0]["content"] == "ok"
+
+
 def test_request_tool_images_follow_every_tool_message_and_join_the_turn_text():
     """Tool messages stay contiguous; the turn keeps one user message, images first."""
     body = _tool_result_body(

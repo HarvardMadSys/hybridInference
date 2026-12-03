@@ -501,8 +501,12 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
     """Flatten Anthropic tool_result content's text to a string.
 
     Anthropic tool_result content can be a string or list of blocks; OpenAI tool
-    messages take a string. Text blocks are joined with newlines. An image block
-    is not text: ``_tool_result_images`` carries it to the next user message.
+    messages take a string. Text blocks are joined with newlines. A
+    ``tool_reference`` block, which a tool search returns for each tool it found,
+    becomes a line naming that tool: dropped, a search that found only tools
+    read as an empty result, and the model was left to guess which one to call.
+    An image block is not text: ``_tool_result_images`` carries it to the next
+    user message.
     An image that is not carried -- the destination reads no images, or the
     image has no URL form (an unknown ``source`` type) -- leaves an ``[image]``
     placeholder, so the result does not read as empty.
@@ -519,6 +523,10 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
                 text_val = block.get("text")
                 if isinstance(text_val, str):
                     parts.append(text_val)
+            elif btype == "tool_reference":
+                name = block.get("tool_name")
+                if isinstance(name, str) and name:
+                    parts.append(f"Tool found: {name}")
             elif btype == "image" and not (
                 carry_images and _image_block_to_url(block.get("source")) is not None
             ):
@@ -994,6 +1002,11 @@ class OpenAIToAnthropicStreamTranslator:
     def usage(self) -> dict[str, int]:
         """Return a copy of current usage counters."""
         return dict(self._usage)
+
+    @property
+    def finish_reason(self) -> str | None:
+        """The upstream's finish reason, or None while it has given none."""
+        return self._finish_reason
 
     @property
     def openai_usage(self) -> dict[str, int | None] | None:

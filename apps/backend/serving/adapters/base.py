@@ -9,12 +9,17 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
+import aiohttp
+
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
 from serving.stream import make_stream_chunk
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+#: Why an Anthropic stream fails when its upstream ended without a finish reason.
+UNFINISHED_STREAM_ERROR = "Upstream stream ended without a finish_reason"
 
 DeploymentType = Literal["auto", "self_hosted", "provider_api"]
 
@@ -466,6 +471,14 @@ class BaseAdapter(ABC):
                 for ant in translator.abort():
                     yield ant
                 raise
+        if translator.finish_reason is None:
+            # The upstream ended its stream, [DONE] or not, without saying why the
+            # reply stopped. Its text may be half an answer: ending it with
+            # end_turn would tell the client it is whole. It fails as a stream
+            # cut off does, with the content already received.
+            for ant in translator.abort():
+                yield ant
+            raise aiohttp.ClientError(UNFINISHED_STREAM_ERROR)
         # Hand the accumulated usage to the router's DB-logging step. The
         # upstream has finished and finalize() changes no count, so this is
         # done before the terminal events are yielded: a client that leaves

@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
 import pytest
 
 if TYPE_CHECKING:
@@ -216,6 +217,44 @@ async def test_stream_messages_upstream_error_flushes_received_content_without_t
     # Anthropic terminal event; the router must see the exception instead.
     assert b"event: message_stop" not in out
     assert b"event: message_delta" not in out
+
+
+@pytest.mark.parametrize("done", [True, False])
+@pytest.mark.asyncio
+async def test_stream_messages_without_a_finish_reason_fails_instead_of_ending(done):
+    """An upstream that ends without a finish reason, [DONE] or not, may have sent
+    half an answer: the client gets what arrived and no successful end, and the
+    caller sees the failure, as for a stream cut off."""
+    chunks = [_openai_text_chunk("The result is ")]
+    if done:
+        chunks.append("data: [DONE]\n\n")
+    a = _ScriptedOpenAIAdapter(_cfg(), chunks)
+    out = b""
+    with pytest.raises(aiohttp.ClientError, match="without a finish_reason"):
+        async for chunk in a.stream_messages(_stream_body(), request_id="req_unfinished"):
+            out += chunk
+
+    assert b'"text": "The result is "' in out
+    assert b"event: message_stop" not in out
+    assert b"event: message_delta" not in out
+
+
+@pytest.mark.asyncio
+async def test_stream_messages_with_a_finish_reason_still_ends():
+    """A finish reason in the last chunk ends the message as before."""
+    a = _ScriptedOpenAIAdapter(
+        _cfg(),
+        [
+            _openai_text_chunk("Done."),
+            'data: {"id":"x","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+        ],
+    )
+    out = b""
+    async for chunk in a.stream_messages(_stream_body(), request_id="req_finished"):
+        out += chunk
+    assert b'"stop_reason": "end_turn"' in out
+    assert b"event: message_stop" in out
 
 
 @pytest.mark.asyncio

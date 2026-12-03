@@ -527,6 +527,7 @@ async def _stream_text(gateway: _Gateway, path: str, body: dict[str, Any]) -> tu
 _CHAT_SSE = (
     'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n'
     'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]}\n\n'
+    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'
     "data: [DONE]\n\n"
 )
 
