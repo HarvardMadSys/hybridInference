@@ -262,7 +262,8 @@ export default function UsersTab() {
   const turnAverages = turnQuery.data ?? {};
   const askQuestionQuery = useBulkAskQuestionFractions(userIds);
   const askQuestionFractions = askQuestionQuery.data ?? {};
-  const labelsQuery = useBulkUserLabels(userIds);
+  // Labels show only in the comfortable view, so the compact one need not fetch them.
+  const labelsQuery = useBulkUserLabels(userIds, density === 'comfortable');
   const userLabels = labelsQuery.data ?? {};
 
   // Automation score (human vs. script) is computed on demand: the admin clicks
