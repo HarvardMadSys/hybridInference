@@ -2164,8 +2164,8 @@
     "text": "已暂停：这个批次所用的项目已用完预算。将在 {until} 之后再次检查；在该项目的页面调高预算可以更早恢复。"
   },
   "batches.paused.quota": {
-    "source": "Paused: your daily quota is spent. It resumes after {until} (when the quota renews at 00:00 UTC) or once your quota is raised.",
-    "text": "已暂停：今日额度已用完。将在 {until} 之后（额度于 UTC 0 点重置时）或额度调整后恢复。"
+    "source": "Paused: your daily quota is spent. It is checked again after {until}; it resumes once your quota is raised, or when it renews at 00:00 UTC.",
+    "text": "已暂停：今日额度已用完。将在 {until} 之后再次检查；额度调高后，或额度于 UTC 0 点重置后恢复。"
   },
   "batches.paused.role": {
     "source": "Paused: your plan no longer includes Batch. It is checked again after {until}; you can still cancel it or download what finished.",

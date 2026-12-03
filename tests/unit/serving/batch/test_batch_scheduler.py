@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 import types
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -601,11 +602,42 @@ async def test_a_verdict_that_cannot_be_recorded_does_not_spin(worker, dispatch,
     assert dispatch.calls == []
 
 
-async def test_a_spent_quota_pauses_the_owners_batches_until_it_renews(worker, dispatch, auth):
+async def test_a_spent_daily_quota_pauses_the_owners_batches_and_checks_again_hourly(
+    worker, dispatch, auth
+):
+    """Not until midnight UTC: an admin who raises the quota sees the batches resume.
+
+    The pause lasted until the quota renewed, however far it was raised
+    meanwhile, while the console promised the batches would resume once it was.
+    """
     reset_at = datetime.now(UTC) + timedelta(hours=3)
     auth.outcome = StoredKeyQuotaExceeded(quota_usd=10.0, spent_usd=10.0, reset_at=reset_at)
     store = FakeStore()
     store.add(2)
+    scheduler = worker(store)
+    before = datetime.now(UTC)
+
+    scheduler.start()
+    await until(lambda: OWNER in store.paused)
+    await settle()
+
+    assert store.pause_reasons[OWNER] == "quota"
+    assert store.pause_key_hashes[OWNER] is None
+    assert before + timedelta(seconds=SLOW.budget_recheck_seconds) <= store.paused[OWNER]
+    assert store.paused[OWNER] <= datetime.now(UTC) + timedelta(seconds=SLOW.budget_recheck_seconds)
+    assert store.paused[OWNER] < reset_at
+    assert store.count("queued") == 2
+    assert {item["attempts"] for item in store.items.values()} == {0}
+    assert dispatch.calls == []
+
+
+async def test_a_daily_quota_renewing_before_the_recheck_pauses_until_it_renews(
+    worker, dispatch, auth
+):
+    reset_at = datetime.now(UTC) + timedelta(minutes=10)
+    auth.outcome = StoredKeyQuotaExceeded(quota_usd=10.0, spent_usd=10.0, reset_at=reset_at)
+    store = FakeStore()
+    store.add(1)
     scheduler = worker(store)
 
     scheduler.start()
@@ -614,9 +646,6 @@ async def test_a_spent_quota_pauses_the_owners_batches_until_it_renews(worker, d
 
     assert store.paused[OWNER] == reset_at
     assert store.pause_reasons[OWNER] == "quota"
-    assert store.count("queued") == 2
-    assert {item["attempts"] for item in store.items.values()} == {0}
-    assert dispatch.calls == []
 
 
 async def test_a_spent_monthly_quota_pauses_the_owners_batches_and_checks_again_hourly(
@@ -1638,6 +1667,60 @@ async def test_a_model_hold_is_capped_and_only_extends(worker):
     now[0] += 60
     scheduler._hold_model("m1", 120)
     assert scheduler._cooldown_until["m1"] == 1000.0 + cap
+
+
+async def test_the_status_snapshot_names_each_model_held_back_here_and_why(worker):
+    now = [1000.0]
+    timings = dataclasses.replace(SLOW, cooldown_failures=3, cooldown_seconds=180)
+    scheduler = worker(FakeStore(), timings=timings)
+    scheduler._clock = lambda: now[0]
+
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["worker_id"] == "worker-a"
+    assert (snapshot["running"], snapshot["draining"], snapshot["items_running"]) == (
+        False,
+        False,
+        0,
+    )
+    assert snapshot["model_holds"] == []
+    assert snapshot["cooldown_failures"] == 3
+
+    # Two failures in a row are a streak; the third holds the model back.
+    scheduler._model_failed("m1")
+    scheduler._model_failed("m1")
+    assert scheduler.status_snapshot()["failure_streaks"] == {"m1": 2}
+    scheduler._model_failed("m1")
+    # A model whose upstream queues its requests for capacity is held too.
+    scheduler._note_queued("m2", alert_hours=6)
+    scheduler._hold_model("m2", 120)
+
+    wall = time.time()
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["failure_streaks"] == {}
+    holds = {hold["model_id"]: hold for hold in snapshot["model_holds"]}
+    assert holds["m1"]["reason"] == "failures"
+    assert holds["m2"]["reason"] == "queued"
+    # Deadlines are wall-clock (epoch) seconds, not the worker's monotonic clock.
+    assert holds["m1"]["until"] == pytest.approx(wall + 180, abs=5)
+    assert holds["m2"]["until"] == pytest.approx(wall + 120, abs=5)
+    [waiting] = snapshot["models_waiting_for_capacity"]
+    assert waiting["model_id"] == "m2"
+    assert waiting["since"] == pytest.approx(wall, abs=5)
+
+    # A hold that has run out is not reported.
+    now[0] += 150
+    assert [hold["model_id"] for hold in scheduler.status_snapshot()["model_holds"]] == ["m1"]
+
+    # Still waiting for capacity, m2 now fails three times in a row: the hold
+    # is for the failures, whatever the model waited for before.
+    assert not scheduler._cooling_down("m2", now[0])
+    for _ in range(3):
+        scheduler._model_failed("m2")
+    holds = {hold["model_id"]: hold for hold in scheduler.status_snapshot()["model_holds"]}
+    assert holds["m2"]["reason"] == "failures"
+    assert "m2" in {
+        entry["model_id"] for entry in scheduler.status_snapshot()["models_waiting_for_capacity"]
+    }
 
 
 async def test_a_model_queued_answer_fails_once_the_window_would_close(worker, dispatch):

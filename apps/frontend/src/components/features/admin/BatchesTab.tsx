@@ -19,6 +19,8 @@ import {
   TABLE_CELL,
   TABLE_HEAD_CELL,
 } from '@/components/features/admin/adminStyles';
+import { BatchDiagnosticsPanel } from '@/components/features/admin/BatchDiagnosticsPanel';
+import { BatchHealthSection } from '@/components/features/admin/BatchHealthSection';
 import { BatchRequestsPanel } from '@/components/features/admin/BatchRequestsPanel';
 import { BATCH_REQUESTS_PATH } from '@/components/features/admin/batchRoutes';
 import {
@@ -282,8 +284,8 @@ export function BatchesTab() {
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [userId, setUserId] = useState('');
   const [status, setStatus] = useState<BatchStatus | ''>('');
-  /** The batch whose requests are shown under its row. */
-  const [openRequests, setOpenRequests] = useState<string | null>(null);
+  /** The batch shown under its row: its requests' diagnosis, or their prompts. */
+  const [open, setOpen] = useState<{ id: string; view: 'diagnosis' | 'prompts' } | null>(null);
   const owner = userId.trim();
   const {
     batches,
@@ -323,6 +325,14 @@ export function BatchesTab() {
     void reload();
   }
 
+  function isOpen(id: string, view: 'diagnosis' | 'prompts'): boolean {
+    return open?.id === id && open.view === view;
+  }
+
+  function toggle(id: string, view: 'diagnosis' | 'prompts') {
+    setOpen((shown) => (shown?.id === id && shown.view === view ? null : { id, view }));
+  }
+
   function cancel(batch: ConsoleBatch) {
     confirmation.request({
       title: 'Cancel batch',
@@ -347,6 +357,7 @@ export function BatchesTab() {
   return (
     <div className="space-y-8">
       {confirmation.dialog}
+      <BatchHealthSection />
       <AdminSection
         title="Batch usage"
         description="Totals across every stored batch, then per owner. Known cost leaves out attempts whose cost is unknown. Select a user to list only their batches below."
@@ -491,7 +502,11 @@ export function BatchesTab() {
             <AdminEmptyState title="No batches">No batch matches these filters.</AdminEmptyState>
           )
         ) : (
-          <div className={`${PANEL} relative overflow-x-auto`}>
+          // A size container, so a row's panel can be as wide as the visible table.
+          <div
+            className={`${PANEL} relative overflow-x-auto`}
+            style={{ containerType: 'inline-size' }}
+          >
             <table className="min-w-full divide-y divide-gray-200">
               <thead>
                 <tr>
@@ -558,13 +573,21 @@ export function BatchesTab() {
                         <button
                           type="button"
                           className={ROW_ACTION}
-                          aria-expanded={openRequests === batch.id}
+                          aria-expanded={isOpen(batch.id, 'diagnosis')}
                           aria-controls={`requests-row-${batch.id}`}
-                          onClick={() =>
-                            setOpenRequests((open) => (open === batch.id ? null : batch.id))
-                          }
+                          title="Each request's attempts, last error and where it stands; no prompts"
+                          onClick={() => toggle(batch.id, 'diagnosis')}
                         >
-                          {openRequests === batch.id ? 'Hide prompts' : 'Prompts'}
+                          {isOpen(batch.id, 'diagnosis') ? 'Hide diagnosis' : 'Diagnose'}
+                        </button>
+                        <button
+                          type="button"
+                          className={ROW_ACTION}
+                          aria-expanded={isOpen(batch.id, 'prompts')}
+                          aria-controls={`requests-row-${batch.id}`}
+                          onClick={() => toggle(batch.id, 'prompts')}
+                        >
+                          {isOpen(batch.id, 'prompts') ? 'Hide prompts' : 'Prompts'}
                         </button>
                         <Link
                           href={`${BATCH_REQUESTS_PATH}?batch=${encodeURIComponent(batch.id)}`}
@@ -586,10 +609,19 @@ export function BatchesTab() {
                         )}
                       </td>
                     </tr>
-                    {openRequests === batch.id && (
+                    {open?.id === batch.id && (
                       <tr id={`requests-row-${batch.id}`}>
                         <td colSpan={9} className="bg-gray-50 px-4 py-3">
-                          <BatchRequestsPanel batchId={batch.id} />
+                          {/* The row spans the whole table, which scrolls when it is wider
+                              than the page: the panel keeps to the visible width, pinned
+                              left, so its controls and columns are in view. */}
+                          <div className="sticky left-4" style={{ width: 'calc(100cqw - 2rem)' }}>
+                            {open.view === 'diagnosis' ? (
+                              <BatchDiagnosticsPanel batchId={batch.id} />
+                            ) : (
+                              <BatchRequestsPanel batchId={batch.id} />
+                            )}
+                          </div>
                         </td>
                       </tr>
                     )}

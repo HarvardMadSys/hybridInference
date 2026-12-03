@@ -101,6 +101,10 @@ class InteractiveLoad:
 #: The process's count, kept by ``enforce_user_concurrency``.
 INTERACTIVE_LOAD = InteractiveLoad()
 
+#: How fresh a process's published counts must be to count: older rows are a
+#: process that died or lost the database.
+LOAD_TTL_SECONDS = 10.0
+
 
 class SharedInteractiveLoad:
     """The deployment's interactive load: every process's published counts.
@@ -123,7 +127,7 @@ class SharedInteractiveLoad:
         *,
         process_id: str,
         local: InteractiveLoad,
-        ttl_seconds: float = 10.0,
+        ttl_seconds: float = LOAD_TTL_SECONDS,
         publish_seconds: float = 2.0,
     ) -> None:
         self._store = store

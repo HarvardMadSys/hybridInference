@@ -692,6 +692,166 @@ export async function getAdminBatchRequests(
   return jsonOrThrow<AdminBatchItemPage>(resp);
 }
 
+/** One model's open batch requests, across the deployment. Times are epoch seconds. */
+export interface BatchHealthModel {
+  model_id: string;
+  /** Running under a live lease. */
+  running: number;
+  /** Running, but the lease ran out: the worker stopped without handing them back. */
+  stalled: number;
+  /** Queued and due: waiting only for capacity. */
+  ready: number;
+  /** Queued, waiting out a retry backoff or a capacity wait. */
+  backing_off: number;
+  /** Queued in a batch paused for its owner's quota, budget or role. */
+  paused: number;
+  /** Queued in a batch nothing may be claimed from for another reason. */
+  held: number;
+  /** Queued after a failed attempt. */
+  retrying: number;
+  /** The owners of the ready requests: each runs only their role's batch quota at a time per worker. */
+  ready_owners: number;
+  oldest_ready_at: number | null;
+  next_retry_at: number | null;
+  /** Interactive requests in flight on the model, which batch work yields to. */
+  interactive: number;
+  max_concurrency: number | null;
+  effective_concurrency: number;
+  /** How many more batch requests the model may start now: its cap, less interactive load and what runs. */
+  room: number;
+}
+
+export interface BatchHealthWorker {
+  worker_id: string;
+  running: number;
+  stalled: number;
+  lease_expires_at: number | null;
+  /** Its last heartbeat; null when it published none lately. */
+  seen_at: number | null;
+}
+
+export interface BatchHealthPause {
+  reason: string;
+  batches: number;
+  users: number;
+  until: number | null;
+}
+
+export interface BatchHealthOutcome {
+  /** `succeeded`, `failed`, `retry`, `released`, `abandoned`; null while running. */
+  outcome: string | null;
+  code: string | null;
+  attempts: number;
+}
+
+/** What only the worker of the process that answered knows. */
+export interface BatchWorkerSnapshot {
+  worker_id: string;
+  running: boolean;
+  enabled: boolean | null;
+  /** Handing its work over for a release: it claims nothing new. */
+  draining: boolean;
+  items_running: number;
+  models_running: Record<string, number>;
+  /** Models it gives no new claims until `until`: after failures in a row, or queued upstream. */
+  model_holds: { model_id: string; reason: 'failures' | 'queued'; until: number }[];
+  models_waiting_for_capacity: { model_id: string; since: number }[];
+  failure_streaks: Record<string, number>;
+  cooldown_failures: number;
+  owners_held: number;
+  shared_load_unavailable: boolean;
+}
+
+export interface BatchHealth {
+  generated_at: number;
+  enabled: boolean;
+  default_concurrency: number;
+  yield_to_interactive: boolean;
+  interactive_reserve: number;
+  /** Each owner's batch quota by role: their requests one worker runs at a time (0: no cap). */
+  role_concurrency: Record<string, number>;
+  /** How far back `recent` counts. */
+  recent_seconds: number;
+  models: BatchHealthModel[];
+  workers: BatchHealthWorker[];
+  paused: BatchHealthPause[];
+  /** The attempts of unfinished batches that ended within `recent_seconds`. */
+  recent: BatchHealthOutcome[];
+  this_worker: BatchWorkerSnapshot | null;
+}
+
+/** What batch work is doing now, across the deployment, and why it waits. */
+export async function getBatchHealth(): Promise<BatchHealth> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/batch/health');
+  return jsonOrThrow<BatchHealth>(resp);
+}
+
+/** The status a batch request has. */
+export type BatchItemStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+/** One request of a batch as the worker sees it, without what it sent or was answered. */
+export interface AdminBatchItemStatus {
+  id: number;
+  custom_id: string;
+  model_id: string;
+  status: BatchItemStatus;
+  attempts: number;
+  next_attempt_at: number | null;
+  claimed_by: string | null;
+  lease_expires_at: number | null;
+  started_at: number | null;
+  completed_at: number | null;
+  status_code: number | null;
+  /** The last attempt's error. */
+  error: { code: string | null; message: string | null; status: number | null } | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  cost_usd: number | null;
+  cost_status: string | null;
+  request_id: string | null;
+}
+
+export interface AdminBatchBreakdown {
+  /** Requests by status and the code of their last error. */
+  items: { status: string; code: string | null; items: number; attempts: number }[];
+  /** Every attempt by outcome and error code, retries of requests that succeeded included. */
+  attempts: BatchHealthOutcome[];
+}
+
+export interface AdminBatchItemStatusPage {
+  /** The server's clock when it answered, epoch seconds. */
+  generated_at: number;
+  object: 'list';
+  data: AdminBatchItemStatus[];
+  has_more: boolean;
+  last_id: number | null;
+  /** On the first page only. */
+  breakdown: AdminBatchBreakdown | null;
+}
+
+/** A page of one batch's requests with their attempts and errors; no content, no audit. */
+export async function getAdminBatchItems(
+  batchId: string,
+  options: { status?: BatchItemStatus | ''; after?: number; limit?: number } = {},
+): Promise<AdminBatchItemStatusPage> {
+  const params = new URLSearchParams({
+    after: String(options.after ?? 0),
+    limit: String(options.limit ?? 50),
+  });
+  if (options.status) params.set('status', options.status);
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/batch/jobs/${encodeURIComponent(batchId)}/items?${params.toString()}`,
+  );
+  return jsonOrThrow<AdminBatchItemStatusPage>(resp);
+}
+
 export async function adminCancelBatch(batchId: string): Promise<ConsoleBatch> {
   const resp = await fetchWithAuth(
     API_BASE,

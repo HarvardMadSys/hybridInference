@@ -98,7 +98,7 @@ export function pauseText(batch: ConsoleBatch, t: Translate): string | null {
     return fill(
       t(
         'batches.paused.quota',
-        'Paused: your daily quota is spent. It resumes after {until} (when the quota renews at 00:00 UTC) or once your quota is raised.',
+        'Paused: your daily quota is spent. It is checked again after {until}; it resumes once your quota is raised, or when it renews at 00:00 UTC.',
       ),
       { until },
     );

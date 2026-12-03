@@ -181,9 +181,9 @@ class SchedulerTimings:
     #: running, costs not written yet), while what the database holds leaves
     #: room: those end soon, and the limit is checked again then.
     spend_retry_seconds: float = 30.0
-    #: At most how long batches paused on a spent key budget or a spent monthly
-    #: quota wait before the limit is checked again: a budget or quota can be
-    #: raised any time, and a monthly one renews only at the start of the month.
+    #: At most how long batches paused on a spent key budget or a spent daily or
+    #: monthly quota wait before the limit is checked again: a budget or quota
+    #: can be raised any time, and renews only at the end of its day or month.
     budget_recheck_seconds: float = 3600.0
     #: How long one attempt may run before it is abandoned as a timeout. The
     #: adapters bound each upstream call already; this bounds an attempt that
@@ -323,6 +323,9 @@ class BatchScheduler:
         self._owner_probing: set[str] = set()
         self._failure_streak: Counter[str] = Counter()
         self._cooldown_until: dict[str, float] = {}
+        # Why each model in _cooldown_until is held: "failures" (failed
+        # cooldown_failures times in a row) or "queued" (its upstream queued it).
+        self._hold_reasons: dict[str, str] = {}
         # A model's current wait for capacity upstream: since when, the latest
         # "queued" answer, and whether its alert has been sent.
         self._queued_since: dict[str, float] = {}
@@ -397,6 +400,47 @@ class BatchScheduler:
                 "batch worker %s resumed", self._worker_id, extra={"event": "batch_worker_resumed"}
             )
             self._wake.set()
+
+    def status_snapshot(self) -> dict[str, Any]:
+        """What this process's worker is doing and holding back, for the admin console.
+
+        Only this process: another gateway process runs a worker of its own,
+        and the deployment-wide picture comes from the database
+        (``BatchStore.health``). What only a worker knows is here: a model it
+        gives no new claims for a while, after ``cooldown_failures`` retryable
+        failures in a row (``failures``) or because the model's upstream queued
+        it for capacity (``queued``), and each model's current failure streak.
+        Times are epoch seconds.
+        """
+        now = self._clock()
+        offset = time.time() - now
+        holds = [
+            {
+                "model_id": model_id,
+                "reason": self._hold_reasons.get(model_id, "failures"),
+                "until": until + offset,
+            }
+            for model_id, until in sorted(self._cooldown_until.items())
+            if until > now
+        ]
+        waiting = [
+            {"model_id": model_id, "since": since + offset}
+            for model_id, since in sorted(self._queued_since.items())
+        ]
+        return {
+            "worker_id": self._worker_id,
+            "running": self._task is not None and not self._task.done(),
+            "enabled": self._enabled,
+            "draining": self._paused,
+            "items_running": sum(self._running.values()),
+            "models_running": dict(sorted(self._running.items())),
+            "model_holds": holds,
+            "models_waiting_for_capacity": waiting,
+            "failure_streaks": dict(sorted(self._failure_streak.items())),
+            "cooldown_failures": self._timings.cooldown_failures,
+            "owners_held": sum(1 for until in self._owner_held.values() if until > now),
+            "shared_load_unavailable": self._shared_unavailable,
+        }
 
     def handoff_report(self) -> dict[str, Any]:
         """What this worker still runs, for a release handoff (:mod:`serving.servers.handoff`).
@@ -841,6 +885,7 @@ class BatchScheduler:
         if now < until:
             return True
         del self._cooldown_until[model_id]
+        self._hold_reasons.pop(model_id, None)
         logger.info(
             "batch: model %s cooled down; claiming again",
             model_id,
@@ -970,6 +1015,7 @@ class BatchScheduler:
             return
         self._failure_streak.pop(model_id, None)
         self._cooldown_until[model_id] = self._clock() + self._timings.cooldown_seconds
+        self._hold_reasons[model_id] = "failures"
         logger.info(
             "batch: model %s failed %d times in a row; no new claims for %.0fs",
             model_id,
@@ -994,6 +1040,7 @@ class BatchScheduler:
         if until <= self._cooldown_until.get(model_id, 0.0):
             return
         self._cooldown_until[model_id] = until
+        self._hold_reasons[model_id] = "queued"
         logger.info(
             "batch: model %s is queued for capacity upstream; no new claims for %.0fs",
             model_id,
@@ -1305,15 +1352,17 @@ class BatchScheduler:
         """Hand the item back and pause what the spent limit covers."""
         owner = item["user_id"]
         await self._release(entry, delay=self._timings.owner_retry_seconds)
-        if exc.scope == "account" and exc.window == "day":
-            await self._pause_owner(owner, exc.reset_at, "daily cost quota spent", kind="quota")
-            return
-        # A key budget or the monthly quota: checked again within the
-        # recheck interval, so one raised mid-window takes effect.
+        # Every spent limit is checked again within the recheck interval, so one
+        # raised mid-window takes effect. The daily quota was held until it
+        # renewed at midnight UTC, however far it was raised meanwhile, while
+        # the console told its owner the batches resume once it is raised.
         until = min(
             exc.reset_at,
             datetime.now(UTC) + timedelta(seconds=self._timings.budget_recheck_seconds),
         )
+        if exc.scope == "account" and exc.window == "day":
+            await self._pause_owner(owner, until, "daily cost quota spent", kind="quota")
+            return
         if exc.scope == "account":
             await self._pause_owner(owner, until, "monthly cost quota spent", kind="monthly_quota")
             return

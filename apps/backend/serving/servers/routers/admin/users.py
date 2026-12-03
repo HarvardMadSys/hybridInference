@@ -85,6 +85,7 @@ from serving.servers.deps import (
     AppServices,
     get_admin_audit_actor,
     get_admin_user_id,
+    get_batch_store,
     get_batch_store_for_purge,
     get_log_store,
     get_operational_store,
@@ -1284,6 +1285,38 @@ async def unlink_user_sso_identity(
     )
 
 
+async def _lift_batch_pauses(batch_store: Any, user_id: str, reasons: list[str]) -> None:
+    """Let the user's batches paused for one of *reasons* be claimed again now.
+
+    For a pause whose limit an administrator just changed: the worker tries
+    one item, and pauses the batches again if the limit still stands, so a
+    lowered limit loses nothing. Best effort, after the change is stored: a
+    pause left in place is checked again on its own, within the hour for a
+    quota and within minutes for a role.
+    """
+    if batch_store is None:
+        return
+    for reason in reasons:
+        try:
+            lifted = await batch_store.clear_user_batch_pauses([user_id], reason)
+        except Exception:
+            logger.warning(
+                "could not lift the %s pause of the batches of user %s",
+                reason,
+                user_id,
+                exc_info=True,
+            )
+            continue
+        if lifted:
+            logger.info(
+                "lifted the %s pause of %d batch(es) of user %s",
+                reason,
+                lifted,
+                user_id,
+                extra={"event": "batch_pause_lifted", "user_id": user_id, "reason": reason},
+            )
+
+
 @router.patch("/users/{user_id}", response_model=UpdateUserResponse)
 async def update_user(
     request: Request,
@@ -1293,6 +1326,7 @@ async def update_user(
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
     router_exec=Depends(get_router),
+    batch_store=Depends(get_batch_store),
 ) -> UpdateUserResponse:
     """Update user account status or API key settings (quota).
 
@@ -1473,6 +1507,15 @@ async def update_user(
         await op_store.set_user_preference(user_id, DISABLED_MODELS_PREFERENCE_KEY, disabled_models)
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")
+
+    # Batches paused for a limit this request changed are tried again now
+    # rather than at their next check; one still refused is paused again.
+    lifted_pauses: list[str] = []
+    if key_fields:
+        lifted_pauses += ["quota", "monthly_quota"]
+    if new_role is not None and new_role != current_role:
+        lifted_pauses.append("role")
+    await _lift_batch_pauses(batch_store, user_id, lifted_pauses)
 
     audit_details: dict[str, object] = {"updated_fields": updated, "values": payload_dict}
     if new_role is not None:

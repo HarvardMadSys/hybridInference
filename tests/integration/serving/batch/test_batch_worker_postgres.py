@@ -14,6 +14,7 @@ import asyncio
 import time
 import uuid
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from unittest.mock import MagicMock
@@ -343,7 +344,9 @@ async def test_an_owner_whose_role_drops_is_paused_until_it_returns(gateway, own
     assert len(a.calls) == 3
 
 
-async def test_a_spent_daily_quota_pauses_the_owner_until_it_renews(gateway, owner):
+async def test_a_spent_daily_quota_pauses_the_owner_and_checks_again_within_the_hour(
+    gateway, owner
+):
     store, a = gateway.store, gateway.models["a"]
     await owner["op_store"].update_key(owner["user_id"], quota_daily_cost_usd=Decimal("0.001"))
     async with store._pool.acquire() as conn:
@@ -358,9 +361,15 @@ async def test_a_spent_daily_quota_pauses_the_owner_until_it_renews(gateway, own
     await _until(lambda: _paused(store, batch_id), what="the batch to be paused")
 
     row = await store.get_batch(batch_id)
-    # Paused until the quota renews at the next UTC midnight.
-    assert row["paused_until"].hour == 0 and row["paused_until"].minute == 0
-    assert (row["paused_until"] - row["created_at"]).total_seconds() <= 24 * 3600
+    # Paused until the quota renews at the next UTC midnight, or the hourly
+    # check before it: a quota raised meanwhile takes effect then, not at
+    # midnight.
+    created = row["created_at"].astimezone(UTC)
+    midnight = (created + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    recheck = created + timedelta(seconds=_TIMINGS.budget_recheck_seconds)
+    assert row["paused_until"] <= min(midnight, recheck) + timedelta(seconds=30)
+    assert row["paused_until"] > datetime.now(UTC)
+    assert row["paused_reason"] == "quota"
     assert row["status"] in ("validating", "in_progress")
     assert not a.calls
 

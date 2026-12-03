@@ -109,6 +109,7 @@ async def admin_client(monkeypatch, mock_stores):
     response_store.delete_user_responses = AsyncMock(return_value=0)
     batch_store = MagicMock()
     batch_store.delete_user_batches = AsyncMock(return_value=0)
+    batch_store.clear_user_batch_pauses = AsyncMock(return_value=0)
 
     services = AppServices(
         router=router,
@@ -2504,6 +2505,55 @@ async def test_a_quota_needs_a_live_key_and_is_written_to_it(admin_client):
         "quota_monthly_cost_usd",
         "max_concurrent_requests",
     }
+
+
+@pytest.mark.asyncio
+async def test_a_changed_quota_lifts_the_quota_pauses_of_the_users_batches(admin_client):
+    """Raising a spent quota lets the user's paused batches run now, not at midnight UTC."""
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    op_store.update_key = AsyncMock()
+    batch_store = client._transport.app.state.services.batch_store
+
+    op_store.get_active_key_by_account.return_value = None
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"quota_daily_cost_usd": "5"})
+    assert resp.status_code == 409
+    # Nothing was changed, so nothing is lifted.
+    batch_store.clear_user_batch_pauses.assert_not_awaited()
+
+    op_store.get_active_key_by_account.return_value = {"id": 1}
+    batch_store.clear_user_batch_pauses.return_value = 2
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"quota_daily_cost_usd": "5"})
+    assert resp.status_code == 200, resp.text
+    lifted = [call.args for call in batch_store.clear_user_batch_pauses.await_args_list]
+    assert lifted == [(["u1"], "quota"), (["u1"], "monthly_quota")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pause_lift_does_not_fail_the_stored_change(admin_client):
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    op_store.update_key = AsyncMock()
+    op_store.get_active_key_by_account.return_value = {"id": 1}
+    batch_store = client._transport.app.state.services.batch_store
+    batch_store.clear_user_batch_pauses.side_effect = RuntimeError("database went away")
+
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"quota_daily_cost_usd": "5"})
+
+    assert resp.status_code == 200, resp.text
+    op_store.update_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_note_alone_lifts_no_batch_pause(admin_client):
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    batch_store = client._transport.app.state.services.batch_store
+
+    resp = await client.patch("/admin/users/u1", headers=AUTH, json={"admin_note": "hello"})
+
+    assert resp.status_code == 200, resp.text
+    batch_store.clear_user_batch_pauses.assert_not_awaited()
 
 
 @pytest.mark.asyncio
