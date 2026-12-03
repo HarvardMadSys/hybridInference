@@ -211,6 +211,7 @@ class ConfigEntry:
     minimum: float | None = None
     maximum: float | None = None
     #: A switch read as ``value != "0"``: stored as ``1``/``0``, not ``true``/``false``.
+    #: Values from elsewhere (the environment) are read through :func:`flag_form`.
     flag: bool = False
     #: The key whose value applies while this one is empty.
     fallback_key: str | None = None
@@ -242,6 +243,23 @@ def parse_bool(raw: str) -> bool:
     if word in FALSE_WORDS:
         return False
     raise ValueError(raw)
+
+
+def flag_form(raw: str) -> str:
+    """Return a switch's value as its readers compare it, ``value != "0"``.
+
+    A switch (``ConfigEntry.flag``) is stored as ``1``/``0``, but a value from
+    the environment, and the row imported from it, is spelled as the operator
+    wrote it: compared with ``"0"``, ``false``, ``off`` or ``no`` turned the
+    switch on. A boolean spelling becomes ``1`` or ``0``; any other value is
+    returned unchanged.
+    """
+    word = raw.strip().lower()
+    if word in FALSE_WORDS:
+        return "0"
+    if word in TRUE_WORDS:
+        return "1"
+    return raw
 
 
 def _auth_secret_required(context: RequirementContext) -> bool:
