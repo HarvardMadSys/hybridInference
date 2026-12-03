@@ -1181,3 +1181,148 @@ vllm:prompt_tokens_cached_by_source_total{model_name="m",source="external_unspec
     no_connector = older.replace('external_kv_transfer"} 30', 'external_kv_transfer"} 0')
     m = reporter.parse_vllm_prom(no_connector)
     assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 0)
+
+
+# --- /v1/loads behind the engine's --api-key ------------------------------------
+
+_CHAT = {
+    "url": "http://127.0.0.1:30000/v1/loads",
+    "id": "node-a-chat",
+    "name": "chat",
+    "engine": "sglang",
+    "endpoint": "http://node-a:30000",
+    "gpu_indexes": [0],
+    "api_key_env": "CHAT_ENGINE_KEY",
+}
+
+_LOADS = json.dumps(
+    {
+        "loads": [
+            {
+                "num_running_reqs": 6,
+                "num_waiting_reqs": 2,
+                "num_waiting_uncached_tokens": 12_000,
+                "num_active_tokens": 48_000,
+                "max_running_requests": 256,
+                "num_used_tokens": 50_000,
+                "max_total_num_tokens": 100_000,
+                "token_usage": 0.5,
+            }
+        ]
+    }
+)
+
+
+class _Engine:
+    """SGLang started with ``--api-key secret``: /v1/loads wants it, /metrics does not."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, dict[str, str] | None]] = []
+
+    def __call__(self, url: str, headers: dict[str, str] | None = None) -> str:
+        self.asked.append((url, headers))
+        if url.endswith("/metrics"):
+            return SGLANG_METRICS.format(prompt=0, generated=0, requests=0, ttft_sum=0)
+        if (headers or {}).get("Authorization") != "Bearer secret":
+            raise reporter.urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+        return _LOADS
+
+
+@pytest.fixture
+def engine(monkeypatch) -> _Engine:
+    fake = _Engine()
+    monkeypatch.setattr(reporter, "fetch", fake)
+    monkeypatch.setattr(reporter, "read_host", lambda: {})
+    monkeypatch.setattr(reporter, "scrape_dcgm", lambda: {})
+    monkeypatch.setattr(reporter, "_loads_refused_until", {})
+    monkeypatch.setattr(reporter, "_no_api_key_noted", set())
+    monkeypatch.setattr(reporter, "_no_metrics_noted", set())
+    return fake
+
+
+def _scrape_chat() -> dict:
+    args = argparse.Namespace(skip_gpu=True, skip_sglang=False, once=True)
+    return reporter.scrape(args, [_CHAT])["sglang"]["node-a-chat"]["metrics"]
+
+
+def test_v1_loads_goes_with_the_engines_api_key(monkeypatch, engine):
+    """The waiting and running-batch tokens come only from /v1/loads, which wants the key."""
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "secret")
+    metrics = _scrape_chat()
+    assert metrics["num_waiting_uncached_tokens"] == 12_000
+    assert metrics["num_active_tokens"] == 48_000
+    assert metrics["max_running_requests"] == 256
+    assert engine.asked[0] == (_CHAT["url"], {"Authorization": "Bearer secret"})
+    # /metrics is open: the key goes only where it is needed.
+    assert engine.asked[1] == ("http://127.0.0.1:30000/metrics", None)
+
+
+_METRICS_URL = "http://127.0.0.1:30000/metrics"
+
+
+@pytest.mark.parametrize("key", [None, "wrong"])
+def test_a_refused_v1_loads_falls_back_to_metrics_and_says_so_once(
+    monkeypatch, capsys, engine, key
+):
+    if key is None:
+        monkeypatch.delenv("CHAT_ENGINE_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CHAT_ENGINE_KEY", key)
+    metrics = _scrape_chat()
+    _scrape_chat()
+    # Still reported, from /metrics, without what only /v1/loads has.
+    assert metrics["num_running_reqs"] == 3
+    assert "num_waiting_uncached_tokens" not in metrics
+    # The refusal is remembered: the second flush goes straight to /metrics.
+    assert [url for url, _ in engine.asked] == [_CHAT["url"], _METRICS_URL, _METRICS_URL]
+    err = capsys.readouterr().err
+    assert err.count("answered HTTP 401") == 1
+    assert "api_key_env" in err
+    if key is None:
+        assert err.count("CHAT_ENGINE_KEY, which is not set") == 1
+
+
+def test_a_refused_v1_loads_is_asked_again_and_its_recovery_logged(monkeypatch, capsys, engine):
+    now = [1000.0]
+    monkeypatch.setattr(reporter.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "rotated")
+    reporter.fetch_engine(_CHAT)
+    now[0] += reporter.LOADS_RETRY_S - 1
+    reporter.fetch_engine(_CHAT)
+    assert [url for url, _ in engine.asked] == [_CHAT["url"], _METRICS_URL, _METRICS_URL]
+
+    # The key is fixed; after the interval /v1/loads is asked, and answers.
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "secret")
+    now[0] += 1
+    assert reporter.fetch_engine(_CHAT) == (_LOADS, _METRICS_URL)
+    assert "answers again" in capsys.readouterr().err
+
+    # A key that breaks again is reported again.
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "broken")
+    reporter.fetch_engine(_CHAT)
+    assert "answered HTTP 401" in capsys.readouterr().err
+
+
+def test_an_engine_without_api_key_env_is_asked_without_a_key(monkeypatch, engine):
+    plain = {k: v for k, v in _CHAT.items() if k != "api_key_env"}
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "secret")
+    assert reporter.engine_api_key(plain) is None
+    reporter.fetch_engine(plain)
+    # Asked without a key; this engine wants one, so it falls back to /metrics.
+    assert engine.asked == [(_CHAT["url"], None), (_METRICS_URL, None)]
+
+
+def test_a_metrics_target_is_never_sent_a_key(monkeypatch, engine):
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "secret")
+    target = {**_CHAT, "url": "http://127.0.0.1:30000/metrics"}
+    reporter.fetch_engine(target)
+    assert engine.asked == [(target["url"], None)]
+
+
+def test_other_errors_from_v1_loads_are_not_masked(monkeypatch, engine):
+    def busy(url: str, headers: dict[str, str] | None = None) -> str:
+        raise reporter.urllib.error.HTTPError(url, 503, "busy", {}, None)
+
+    monkeypatch.setattr(reporter, "fetch", busy)
+    with pytest.raises(reporter.urllib.error.HTTPError):
+        reporter.fetch_engine(_CHAT)

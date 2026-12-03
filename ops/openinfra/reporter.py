@@ -691,9 +691,11 @@ def read_host() -> dict[str, Any]:
     }
 
 
-def fetch(url: str) -> str:
-    """The body at *url*, within five seconds."""
-    req = urllib.request.Request(url, headers={"User-Agent": "openinfra-reporter/1.0"})
+def fetch(url: str, headers: dict[str, str] | None = None) -> str:
+    """The body at *url*, within five seconds, sent with *headers*."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "openinfra-reporter/1.0", **(headers or {})}
+    )
     with urllib.request.urlopen(req, timeout=5) as response:
         return response.read().decode("utf-8", "replace")
 
@@ -1421,6 +1423,11 @@ def connection_refused(exc: BaseException) -> bool:
 
 
 _no_metrics_noted: set[str] = set()
+#: Each engine whose /v1/loads refused its key: when to ask it again (time.monotonic()).
+_loads_refused_until: dict[str, float] = {}
+#: Seconds a refused /v1/loads is left alone, read from /metrics, before it is asked again.
+LOADS_RETRY_S = 300.0
+_no_api_key_noted: set[str] = set()
 #: Each repeating failure's last report and the reports held back since.
 _error_log: dict[str, tuple[float, int]] = {}
 #: Seconds between reports of one failure; main() sets it from --log-interval.
@@ -1455,6 +1462,71 @@ def note_no_sibling_metrics(target: dict[str, Any], url: str, why: str) -> None:
         file=sys.stderr,
         flush=True,
     )
+
+
+def engine_api_key(target: dict[str, Any]) -> str | None:
+    """The API key the engine wants on ``/v1/loads``: the variable ``api_key_env`` names.
+
+    SGLang started with ``--api-key`` answers ``/v1/loads`` with 401 to a
+    request without it, while ``/metrics`` stays open. The key is read from the
+    environment (the service's ``reporter.env``), never from the node
+    configuration, so that file holds no secret.
+    """
+    name = target.get("api_key_env")
+    if not name:
+        return None
+    key = os.environ.get(str(name), "").strip()
+    if key:
+        return key
+    ident = target.get("id") or target["url"]
+    if ident not in _no_api_key_noted:
+        _no_api_key_noted.add(ident)
+        print(
+            f"sglang {ident}: api_key_env names {name}, which is not set; "
+            "/v1/loads is asked without a key",
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
+def fetch_engine(target: dict[str, Any]) -> tuple[str, str | None]:
+    """The engine's scrape and the sibling ``/metrics`` still to overlay on it, if any.
+
+    ``/v1/loads`` goes with the engine's API key when one is configured. When it
+    refuses (401 or 403: the engine wants a key the reporter does not have),
+    the sibling ``/metrics``, which SGLang never guards, is read in its place,
+    so the engine keeps reporting what ``/metrics`` has. A refused ``/v1/loads``
+    is asked again only every ``LOADS_RETRY_S``, not on every flush; the log
+    says when it starts refusing and when it answers again.
+    """
+    url = target["url"]
+    metrics_url = sibling_metrics_url(url)
+    if metrics_url is None:
+        return fetch(url), None
+    ident = target.get("id") or url
+    if time.monotonic() < _loads_refused_until.get(ident, -math.inf):
+        return fetch(metrics_url), None
+    key = engine_api_key(target)
+    try:
+        body = fetch(url, {"Authorization": f"Bearer {key}"}) if key else fetch(url)
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401, 403):
+            raise
+        if ident not in _loads_refused_until:
+            print(
+                f"sglang {ident}: {url} answered HTTP {exc.code}; read from {metrics_url} "
+                f"instead, asking again every {LOADS_RETRY_S:.0f}s, without waiting tokens, "
+                "running-batch tokens or max running requests -- set api_key_env in the node "
+                "configuration to a variable holding the engine's --api-key",
+                file=sys.stderr,
+                flush=True,
+            )
+        _loads_refused_until[ident] = time.monotonic() + LOADS_RETRY_S
+        return fetch(metrics_url), None
+    if _loads_refused_until.pop(ident, None) is not None:
+        print(f"sglang {ident}: {url} answers again", file=sys.stderr, flush=True)
+    return body, metrics_url
 
 
 def parse_sglang_body(body: str) -> dict[str, Any]:
@@ -1848,9 +1920,8 @@ def scrape(args: argparse.Namespace, targets: list[dict[str, str]]) -> dict[str,
 
     def sglang_job(target: dict[str, str]) -> None:
         try:
-            body = fetch(target["url"])
+            body, metrics_url = fetch_engine(target)
             parsed = parse_sglang_body(body)
-            metrics_url = sibling_metrics_url(target["url"])
             if metrics_url:
                 try:
                     extra = parse_sglang_prom(fetch(metrics_url))

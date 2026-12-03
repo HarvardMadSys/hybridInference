@@ -3271,6 +3271,18 @@
     "source": "requests/min",
     "text": "请求/分钟"
   },
+  "openinfra.chart.running_batch.desc": {
+    "source": "Tokens in the running batch: every running request’s context, from SGLang’s /v1/loads. For vLLM, the mean tokens an engine step carries.",
+    "text": "运行中批次的 token：所有运行中请求的上下文，来自 SGLang 的 /v1/loads。vLLM 则是每个引擎步骤平均处理的 token 数。"
+  },
+  "openinfra.chart.running_batch.title": {
+    "source": "Running batch",
+    "text": "运行中批次"
+  },
+  "openinfra.chart.running_batch.unit": {
+    "source": "tokens",
+    "text": "token"
+  },
   "openinfra.chart.shape.desc": {
     "source": "Mean token counts per request in each point’s interval: the full prompt, the uncached (computed) prompt, and the generation length.",
     "text": "每个点的时间段内每个请求的平均 token 数：完整提示词、未命中缓存（需要计算）的提示词，以及生成长度。"
