@@ -1010,7 +1010,7 @@ class StreamSession:
         """
         try:
             usage = self._usage_for_db()
-            if not self._adapter_routing or usage is None:
+            if usage is None or not (self._adapter_routing or self._provider_from_ctx):
                 return None
             return self._cost_tracker.quote(routing=self._routing, usage=usage)
         except Exception:

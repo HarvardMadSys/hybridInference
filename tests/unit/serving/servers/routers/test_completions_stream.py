@@ -476,6 +476,39 @@ async def test_a_context_only_stream_bills_the_row_it_logs():
 
 
 @pytest.mark.asyncio
+async def test_a_context_only_stream_quotes_the_charge_it_makes():
+    """The usage chunk tells the client the amount the stream is charged.
+
+    The quote read ``_adapter_routing`` only, so a context-only stream charged
+    at its end quoted nothing in its usage chunk: the client was shown no cost
+    for a request the ledger billed.
+    """
+    op_store = MagicMock()
+    op_store.increment_user_cost = AsyncMock()
+    tracker = CostTracker(op_store=op_store, pricing=deepseek_pricing_lookup())
+    cl_logger = MagicMock(spec=CompletionsLogger)
+    session = _make_session(
+        cost_tracker=tracker,
+        pricing_lookup=tracker._pricing,
+        completions_logger=cl_logger,
+        routing=RoutingInfo(request_id="rid-1", model="deepseek-chat"),
+    )
+    chunks = [
+        _content_chunk("deepseek-chat", "hi", finish="stop"),
+        _usage_chunk("deepseek-chat", CONTEXT_ONLY_USAGE),
+    ]
+
+    with req_ctx.push(provider="deepseek"):
+        frames = await _consume(session.stream(_aiter(chunks)))
+    for task in list(tracker._background_tasks):
+        await task
+
+    expected = calculate_cost(CONTEXT_ONLY_USAGE, DEEPSEEK_PRICING)
+    quoted = [json.loads(frame[6:])["usage"]["cost_usd"] for frame in frames if "cost_usd" in frame]
+    assert quoted == [pytest.approx(expected)]
+
+
+@pytest.mark.asyncio
 async def test_a_context_only_stream_on_an_unpriced_route_logs_no_cost_and_charges_nothing():
     """A known provider without a price keeps both records empty.
 
