@@ -148,6 +148,7 @@ def model(monkeypatch):
                 "portrait": "A developer working on a parser.",
                 "summary": ["Fixed a parser", "Ran tests"],
                 "topics": ["Parsers", "python", "parsers"],
+                "labels": ["Rust", "agentic  coding", "rust"],
                 "risk": "low",
                 "concerns": "Many retries.",
             }
@@ -194,6 +195,7 @@ async def test_only_accounts_over_the_spend_line_are_portrayed(pool, model):
     assert row["portrait"] == "A developer working on a parser."
     assert row["summary"] == "- Fixed a parser\n- Ran tests"
     assert row["topics"] == ["parsers", "python"]
+    assert row["labels"] == ["rust", "agentic coding"]
     assert (row["risk"], row["concerns"], row["model"]) == (
         "low",
         "Many retries.",
@@ -317,8 +319,8 @@ async def test_the_earlier_portrait_is_handed_to_the_model(pool, model):
     user = await _user(pool, "returning")
     async with pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO user_portraits (user_id, day, status, portrait) "
-            "VALUES ($1, $2, 'ok', 'Earlier: a student of chemistry.')",
+            "INSERT INTO user_portraits (user_id, day, status, portrait, labels) "
+            "VALUES ($1, $2, 'ok', 'Earlier: a student of chemistry.', '{student,chemistry}')",
             user,
             DAY - timedelta(days=3),
         )
@@ -328,6 +330,7 @@ async def test_the_earlier_portrait_is_handed_to_the_model(pool, model):
     await user_portraits.run_day(pool, DAY)
 
     assert "Earlier portrait: Earlier: a student of chemistry." in calls[0]["content"]
+    assert "Earlier labels: student, chemistry" in calls[0]["content"]
 
 
 async def test_no_key_no_run(pool, model):
@@ -371,3 +374,34 @@ async def test_portraits_leave_with_their_account(pool, model):
         await conn.execute("DELETE FROM users WHERE id = $1", user)
 
     assert user not in await _portraits(pool)
+
+
+async def test_an_accounts_labels_are_its_latest_portraits(pool, model):
+    """The Users list shows the labels of each account's latest portrait."""
+    from serving.servers.routers.admin.user_portraits import list_user_labels
+
+    class _Logger:
+        def __init__(self, pool_):
+            self.pool = pool_
+
+    user = await _user(pool, "labelled")
+    never = await _user(pool, "neverportrayed")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO user_portraits (user_id, day, status, portrait, labels) VALUES "
+            "($1, $2, 'ok', 'old', '{student}'), "
+            "($1, $3, 'ok', 'new', '{researcher,rust}'), "
+            "($1, $4, 'error', NULL, '{}')",
+            user,
+            DAY - timedelta(days=2),
+            DAY - timedelta(days=1),
+            DAY,
+        )
+
+    response = await list_user_labels(
+        user_ids=[user, never], _admin_id="a", db_logger=_Logger(pool)
+    )
+
+    assert set(response.labels) == {user}
+    assert response.labels[user].labels == ["researcher", "rust"]
+    assert response.labels[user].day == DAY - timedelta(days=1)

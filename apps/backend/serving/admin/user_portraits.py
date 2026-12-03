@@ -17,7 +17,8 @@ arriving in one batch. For each account it
    own API with the Usage Insights key and marked as a synthetic probe so the
    call is neither logged nor re-sampled -- for a JSON answer: the account's
    ``portrait`` (who it appears to be, refined from the previous portrait),
-   a ``summary`` of the day, ``topics``, and a ``risk`` level with
+   ``labels`` for the account itself (refined from the previous labels), a
+   ``summary`` of the day, the day's ``topics``, and a ``risk`` level with
    ``concerns``;
 4. stores one ``user_portraits`` row for the account and day.
 
@@ -92,6 +93,11 @@ MAX_OUTPUT_TOKENS = 2_048
 
 RISK_LEVELS = ("none", "low", "medium", "high")
 MAX_TOPICS = 8
+#: Labels describe the account, not one day: who it is, how it uses the
+#: gateway, its field. An account's current labels are its latest portrait's.
+#: They are the model's, and separate from user tags (which carry limits).
+MAX_LABELS = 6
+MAX_LABEL_CHARS = 32
 
 _LOCK_KEY = "hashtextextended('hybridinference:user-portraits', 0)"
 _LOCK_SQL = f"SELECT pg_try_advisory_lock({_LOCK_KEY})"
@@ -115,8 +121,15 @@ SYSTEM_PROMPT = (
     '- "summary": Markdown, 3-6 short bullets on what the account did THIS day: '
     "tasks, projects, notable requests. Ground every bullet in the sample or "
     "the stats.\n"
-    f'- "topics": up to {MAX_TOPICS} short lowercase topic tags (e.g. "python", '
-    '"web scraping", "translation").\n'
+    f'- "labels": up to {MAX_LABELS} short lowercase labels (1-3 words each) for '
+    'the ACCOUNT itself, not this one day: who it is (e.g. "student", '
+    '"researcher", "startup", "hobbyist"), how it uses the gateway (e.g. '
+    '"agentic coding", "interactive chat", "batch pipeline", "unattended '
+    'agent"), and its main field (e.g. "rust", "web development", "data '
+    'science"). Keep the earlier labels that still hold, so they stay stable '
+    "from day to day; change one only when today's evidence contradicts it.\n"
+    f'- "topics": up to {MAX_TOPICS} short lowercase topic tags for THIS day '
+    '(e.g. "python", "web scraping", "translation").\n'
     '- "risk": one of "none", "low", "medium", "high": signs of abuse, policy '
     "violations, credential sharing, reselling, automated scraping of the "
     "gateway, or attempts to extract secrets.\n"
@@ -346,19 +359,27 @@ async def day_samples(conn: Any, user_id: str, day: date) -> list[dict[str, Any]
     return [s for s in samples if s["user_messages"] or s["system_opener"]]
 
 
-async def previous_portrait(conn: Any, user_id: str, day: date) -> str | None:
-    """The account's most recent portrait written for a day before *day*."""
-    return await conn.fetchval(
-        "SELECT portrait FROM user_portraits "
+async def previous_portrait(conn: Any, user_id: str, day: date) -> tuple[str | None, list[str]]:
+    """The account's most recent portrait and labels written for a day before *day*."""
+    row = await conn.fetchrow(
+        "SELECT portrait, labels FROM user_portraits "
         "WHERE user_id = $1 AND day < $2 AND status = 'ok' AND portrait IS NOT NULL "
         "ORDER BY day DESC LIMIT 1",
         user_id,
         day,
     )
+    if row is None:
+        return None, []
+    return row["portrait"], list(row["labels"] or [])
 
 
 def build_content(
-    day: date, stats: dict[str, Any], rendered: str, used: int, previous: str | None
+    day: date,
+    stats: dict[str, Any],
+    rendered: str,
+    used: int,
+    previous: str | None,
+    previous_labels: list[str] | None = None,
 ) -> str:
     """The user message handed to the analysis model for one account and day."""
     parts = [
@@ -367,6 +388,9 @@ def build_content(
         json.dumps(stats, ensure_ascii=False),
         "",
         f"Earlier portrait: {previous}" if previous else "Earlier portrait: none (first day seen)",
+        f"Earlier labels: {', '.join(previous_labels)}"
+        if previous_labels
+        else "Earlier labels: none",
         "",
         f"Random sample of {used} of this day's requests:",
         "",
@@ -396,19 +420,15 @@ def parse_result(text: str) -> dict[str, Any]:
     summary = data.get("summary")
     if isinstance(summary, list):
         summary = "\n".join(f"- {item}" for item in summary if isinstance(item, str))
-    topics_raw = data.get("topics") if isinstance(data.get("topics"), list) else []
-    topics: list[str] = []
-    for topic in topics_raw:
-        if isinstance(topic, str) and topic.strip() and topic.strip().lower() not in topics:
-            topics.append(topic.strip().lower()[:40])
-        if len(topics) == MAX_TOPICS:
-            break
+    topics = _short_list(data.get("topics"), MAX_TOPICS, 40)
+    labels = _short_list(data.get("labels"), MAX_LABELS, MAX_LABEL_CHARS)
     risk = str(data.get("risk") or "none").strip().lower()
     concerns = data.get("concerns")
     return {
         "portrait": portrait.strip()[:2_000],
         "summary": summary.strip()[:6_000] if isinstance(summary, str) else None,
         "topics": topics,
+        "labels": labels,
         "risk": risk if risk in RISK_LEVELS else "none",
         "concerns": concerns.strip()[:1_000]
         if isinstance(concerns, str) and concerns.strip()
@@ -416,15 +436,30 @@ def parse_result(text: str) -> dict[str, Any]:
     }
 
 
+def _short_list(value: Any, limit: int, max_chars: int) -> list[str]:
+    """Lowercased, trimmed, de-duplicated strings from *value*, at most *limit*."""
+    items: list[str] = []
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, str):
+            continue
+        text = " ".join(item.split()).lower()[:max_chars]
+        if text and text not in items:
+            items.append(text)
+        if len(items) == limit:
+            break
+    return items
+
+
 _UPSERT_SQL = """
     INSERT INTO user_portraits
         (user_id, day, status, stats, portrait, summary, topics, risk, concerns,
-         model, sampled_requests, error, generated_at)
-    VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::text[], $8, $9, $10, $11, $12, NOW())
+         model, sampled_requests, error, labels, generated_at)
+    VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::text[], $8, $9, $10, $11, $12, $13::text[], NOW())
     ON CONFLICT (user_id, day) DO UPDATE SET
         status = EXCLUDED.status, stats = EXCLUDED.stats,
         portrait = EXCLUDED.portrait, summary = EXCLUDED.summary,
-        topics = EXCLUDED.topics, risk = EXCLUDED.risk, concerns = EXCLUDED.concerns,
+        topics = EXCLUDED.topics, labels = EXCLUDED.labels,
+        risk = EXCLUDED.risk, concerns = EXCLUDED.concerns,
         model = EXCLUDED.model, sampled_requests = EXCLUDED.sampled_requests,
         error = EXCLUDED.error, generated_at = NOW(),
         attempts = user_portraits.attempts + 1
@@ -458,6 +493,7 @@ async def _store(
         model,
         sampled,
         error,
+        result.get("labels") or [],
     )
 
 
@@ -470,14 +506,14 @@ async def portray_user(pool: Any, user_id: str, day: date, *, api_key: str, mode
     async with pool.acquire() as conn:
         stats = await day_stats(conn, user_id, day)
         samples = await day_samples(conn, user_id, day)
-        previous = await previous_portrait(conn, user_id, day)
+        previous, previous_labels = await previous_portrait(conn, user_id, day)
     if not samples:
         async with pool.acquire() as conn:
             await _store(conn, user_id, day, status="no_content", stats=stats, model=None)
         return "no_content"
 
     rendered, used = _render_samples(samples)
-    content = build_content(day, stats, rendered, used, previous)
+    content = build_content(day, stats, rendered, used, previous, previous_labels)
     status, result, error = "ok", None, None
     try:
         text = await _call_analysis_model(

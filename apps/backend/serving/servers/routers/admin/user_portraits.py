@@ -7,6 +7,9 @@
 - ``GET /admin/user-portraits?day=``: every portrait written for one day,
   riskiest and biggest spenders first.
 - ``GET /admin/user-portraits/users/{user_id}``: one account's recent days.
+- ``GET /admin/user-portraits/labels?user_ids=``: the current labels (those of
+  the latest portrait) of up to 200 accounts, for the Users list. Labels are
+  the model's and separate from user tags.
 - ``POST /admin/user-portraits/run``: sweep a day now, in the background.
 
 These are the only routes that read portraits, and every one requires an
@@ -26,6 +29,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from serving.admin import user_portraits as portraits
 from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
 from serving.schemas_admin import (
+    UserLabels,
+    UserLabelsResponse,
     UserPortrait,
     UserPortraitDay,
     UserPortraitRun,
@@ -59,7 +64,8 @@ _RISK_ORDER = "CASE p.risk WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' TH
 
 _PORTRAIT_COLUMNS = (
     "p.user_id, u.email, u.user_name, p.day, p.status, p.stats, p.portrait, p.summary, "
-    "p.topics, p.risk, p.concerns, p.model, p.sampled_requests, p.error, p.generated_at"
+    "p.topics, p.labels, p.risk, p.concerns, p.model, p.sampled_requests, p.error, "
+    "p.generated_at"
 )
 
 
@@ -79,6 +85,7 @@ def _portrait(row: Any) -> UserPortrait:
             stats = {}
     data["stats"] = stats if isinstance(stats, dict) else {}
     data["topics"] = list(data.get("topics") or [])
+    data["labels"] = list(data.get("labels") or [])
     return UserPortrait.model_validate(data)
 
 
@@ -207,6 +214,35 @@ async def list_user_portrait_history(
             limit,
         )
     return [_portrait(row) for row in rows]
+
+
+#: Accounts one labels request may ask for, as the other bulk Users endpoints.
+MAX_LABEL_USERS = 200
+
+
+@router.get("/user-portraits/labels", response_model=UserLabelsResponse)
+async def list_user_labels(
+    user_ids: list[str] = Query(..., description="Account ids, at most 200"),
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> UserLabelsResponse:
+    """The current labels of each account asked for: those of its latest portrait."""
+    ids = list(dict.fromkeys(user_ids))
+    if len(ids) > MAX_LABEL_USERS:
+        raise HTTPException(400, f"At most {MAX_LABEL_USERS} user_ids per request.")
+    async with _pool(db_logger).acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT DISTINCT ON (user_id) user_id, labels, day FROM user_portraits "
+            "WHERE user_id = ANY($1::text[]) AND status = 'ok' "
+            "ORDER BY user_id, day DESC",
+            ids,
+        )
+    return UserLabelsResponse(
+        labels={
+            row["user_id"]: UserLabels(labels=list(row["labels"] or []), day=row["day"])
+            for row in rows
+        }
+    )
 
 
 async def _run_in_background(pool, day: date, triggered_by: str, force: bool) -> None:

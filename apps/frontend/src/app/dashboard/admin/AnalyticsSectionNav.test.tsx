@@ -24,7 +24,7 @@ describe('AnalyticsSectionNav', () => {
     cleanup();
   });
 
-  it('links to the overview, request origins and user portraits', () => {
+  it('links to the overview and request origins', () => {
     render(<AnalyticsSectionNav />);
 
     const nav = screen.getByRole('navigation', { name: 'Analytics sections' });
@@ -35,7 +35,6 @@ describe('AnalyticsSectionNav', () => {
     ).toEqual([
       ['Overview', '/dashboard/admin/analytics'],
       ['Request origins', '/dashboard/admin/analytics/geo'],
-      ['User portraits', '/dashboard/admin/analytics/portraits'],
     ]);
   });
 

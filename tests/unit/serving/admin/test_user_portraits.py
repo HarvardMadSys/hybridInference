@@ -26,6 +26,8 @@ class TestParseResult:
                     "portrait": "  A data scientist.  ",
                     "summary": "- Cleaned a CSV",
                     "topics": ["Pandas", "pandas", " SQL ", 3, ""] + [f"t{i}" for i in range(10)],
+                    "labels": ["Data  Scientist", "data scientist", "x" * 50]
+                    + [f"l{i}" for i in range(10)],
                     "risk": "MEDIUM",
                     "concerns": "  Shares a key.  ",
                 }
@@ -37,6 +39,8 @@ class TestParseResult:
         assert result["summary"] == "- Cleaned a CSV"
         assert result["topics"][:2] == ["pandas", "sql"]
         assert len(result["topics"]) == up.MAX_TOPICS
+        assert result["labels"][:2] == ["data scientist", "x" * up.MAX_LABEL_CHARS]
+        assert len(result["labels"]) == up.MAX_LABELS
         assert result["risk"] == "medium"
         assert result["concerns"] == "Shares a key."
 
@@ -46,6 +50,7 @@ class TestParseResult:
             "portrait": "x",
             "summary": None,
             "topics": [],
+            "labels": [],
             # An unknown level is not invented into one.
             "risk": "none",
             "concerns": None,
@@ -105,6 +110,9 @@ class TestSchedule:
         assert "### Request 1" in content
         first = up.build_content(date(2026, 12, 2), {}, "", 0, None)
         assert "Earlier portrait: none" in first
+        assert "Earlier labels: none" in first
+        again = up.build_content(date(2026, 12, 2), {}, "", 0, "x", ["student", "rust"])
+        assert "Earlier labels: student, rust" in again
 
 
 #: SQL that reads or writes either table.

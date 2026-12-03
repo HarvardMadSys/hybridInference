@@ -3,8 +3,11 @@
 - ``user_portraits``: one row per account per UTC day its spend reached the
   configured line. The sweep (:mod:`serving.admin.user_portraits`) writes the
   day's measured activity (``stats``) and, from a sample of that day's user turns, the
-  analysis model's ``portrait`` of who the account appears to be, a
-  ``summary`` of what it did, its ``topics``, and a ``risk`` level with the
+  analysis model's ``portrait`` of who the account appears to be, its
+  ``labels`` (short descriptions of the account itself, which the model keeps
+  stable from day to day; the account's current labels are its latest
+  portrait's, and they are separate from user tags), a ``summary`` of what it
+  did, the day's ``topics``, and a ``risk`` level with the
   model's ``concerns``. ``status`` is ``ok``, ``no_content`` (no stored
   prompts to read, so only the stats) or ``error`` (the model call failed;
   ``error`` says why; ``attempts`` counts the tries, which a sweep caps). The
@@ -42,6 +45,7 @@ STATEMENTS: tuple[str, ...] = (
     "portrait TEXT, "
     "summary TEXT, "
     "topics TEXT[] NOT NULL DEFAULT '{}', "
+    "labels TEXT[] NOT NULL DEFAULT '{}', "
     "risk TEXT CHECK (risk IN ('none', 'low', 'medium', 'high')), "
     "concerns TEXT, "
     "model TEXT, "

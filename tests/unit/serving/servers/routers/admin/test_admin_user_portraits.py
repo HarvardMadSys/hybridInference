@@ -165,5 +165,22 @@ async def test_an_account_that_is_not_an_administrator_cannot_read_portraits(adm
         "/admin/user-portraits/runs",
         "/admin/user-portraits/settings",
         "/admin/user-portraits/users/u-1",
+        "/admin/user-portraits/labels?user_ids=u-1",
     ):
         assert (await _call(app, "GET", path)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_labels_are_asked_for_at_most_200_accounts(admin_app):
+    app, conn, _store = admin_app
+    conn.fetch = AsyncMock(
+        return_value=[{"user_id": "u-1", "labels": ["rust"], "day": date(2026, 12, 2)}]
+    )
+    ok = await _call(app, "GET", "/admin/user-portraits/labels?user_ids=u-1&user_ids=u-1")
+    assert ok.status_code == 200
+    assert ok.json() == {"labels": {"u-1": {"labels": ["rust"], "day": "2026-12-02"}}}
+    # Repeated ids are asked for once.
+    assert conn.fetch.await_args.args[1] == ["u-1"]
+
+    many = "&".join(f"user_ids=u-{i}" for i in range(201))
+    assert (await _call(app, "GET", f"/admin/user-portraits/labels?{many}")).status_code == 400

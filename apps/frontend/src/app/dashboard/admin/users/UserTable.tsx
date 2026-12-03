@@ -19,6 +19,7 @@ import type {
   UpdateUserData,
   UserAskQuestionFraction,
   UserAutomationScore,
+  UserLabels,
   UserDetail,
   UserTurnAverages,
 } from '@/lib/api/admin';
@@ -37,6 +38,8 @@ interface UserTableProps {
   turnAverages: Record<string, UserTurnAverages>;
   askQuestionFractions: Record<string, UserAskQuestionFraction>;
   automationScores: Record<string, UserAutomationScore>;
+  /** Each account's model-written labels (Users → Portraits); not tags. */
+  userLabels?: Record<string, UserLabels>;
   scoreState: 'idle' | 'loading' | 'loaded';
   scoreSortDir: 'desc' | 'asc' | null;
   onScoreHeader: () => void;
@@ -134,6 +137,7 @@ export function UserTable(props: UserTableProps) {
     turnAverages,
     askQuestionFractions,
     automationScores,
+    userLabels = {},
     scoreState,
     scoreSortDir,
     onScoreHeader,
@@ -827,6 +831,7 @@ export function UserTable(props: UserTableProps) {
                     turns={turnAverages[u.id]}
                     askQuestion={askQuestionFractions[u.id]}
                     automation={automationScores[u.id]}
+                    labels={userLabels[u.id]?.labels}
                     scoreState={scoreState}
                     pageMedianToday={pageMedianToday}
                     density={density}

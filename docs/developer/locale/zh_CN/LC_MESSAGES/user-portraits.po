@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 11:25-0500\n"
+"POT-Creation-Date: 2026-12-03 13:20-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: zh_CN <LL@li.org>\n"
@@ -95,12 +95,12 @@ msgstr ""
 #: ../developer/user-portraits.md:17
 msgid ""
 "sends the stats, the sample and the account's previous portrait to the "
-"analysis model, which answers in JSON (`portrait`, `summary`, `topics`, "
-"`risk`, `concerns`). Handing over the previous portrait lets a portrait be "
-"refined from day to day rather than rewritten;"
+"analysis model, which answers in JSON (`portrait`, `labels`, `summary`, "
+"`topics`, `risk`, `concerns`). Handing over the previous portrait and labels"
+" lets them be refined from day to day rather than rewritten;"
 msgstr ""
-"把统计、样本和该账号之前的画像发送给分析模型，模型以 JSON "
-"回答（`portrait`、`summary`、`topics`、`risk`、`concerns`）。传入之前的画像，使画像能逐日完善，而不是每天重写；"
+"把统计、样本以及该账号之前的画像和标签发送给分析模型，模型以 JSON "
+"回答（`portrait`、`labels`、`summary`、`topics`、`risk`、`concerns`）。传入之前的画像和标签，使它们能逐日完善，而不是每天重写；"
 
 #: ../developer/user-portraits.md:18
 msgid "stores one `user_portraits` row per account and day."
@@ -118,6 +118,34 @@ msgstr ""
 "分析模型是本网关提供的模型。它通过网关自己的 API、使用 **Usage Insights** 的 API key（Admin → Settings "
 "→ Usage Insights）调用，并标记为合成探测，因此这些调用既不会被记录，也不会再被抽样。除非画像页面设置了自己的模型，画像使用 Usage "
 "Insights 的模型。每次同时分析三个账号。"
+
+#: ../developer/user-portraits.md:22
+msgid "Labels"
+msgstr "标签"
+
+#: ../developer/user-portraits.md:24
+msgid ""
+"Besides the day's topics, the model gives each account up to six short "
+"**labels** about the account itself: who it is (`student`, `researcher`), "
+"how it uses the gateway (`agentic coding`, `batch pipeline`), and its main "
+"field (`rust`, `data science`). It sees the previous labels and keeps those "
+"that still hold, so they stay stable from day to day. An account's current "
+"labels are those of its latest portrait. The Users list shows them beside "
+"each account's tags, as dashed violet chips, and the portraits page shows "
+"them on every card and searches them."
+msgstr ""
+"除了当天的主题，模型还会为每个账号给出最多六个关于账号本身的简短**标签**：它是谁（`student`、`researcher`）、如何使用网关（`agentic"
+" coding`、`batch pipeline`），以及主要领域（`rust`、`data "
+"science`）。模型能看到之前的标签，并保留仍然成立的标签，因此标签逐日保持稳定。账号当前的标签取自其最新的画像。用户列表在每个账号的标签（tag）旁以紫色虚线小标签显示它们，画像页面在每张卡片上显示它们，并可按标签搜索。"
+
+#: ../developer/user-portraits.md:26
+msgid ""
+"Labels are not user tags. They carry no limits, nothing reads them to decide"
+" anything, and the portraits never add, change or remove a tag. Like the "
+"portraits, only administrators see them."
+msgstr ""
+"标签不是用户标签（user tags）。它们不带任何限制，也没有任何逻辑依据它们做决定，画像也从不添加、修改或删除任何 "
+"tag。与画像一样，只有管理员能看到它们。"
 
 #: ../developer/user-portraits.md:5
 msgid "Row status"
@@ -155,7 +183,7 @@ msgid ""
 "sweep tries again after 30 minutes, at most 3 attempts in all."
 msgstr "模型调用失败或其回答不可用。`error` 说明原因。扫描会在 30 分钟后重试，总共最多尝试 3 次。"
 
-#: ../developer/user-portraits.md:28
+#: ../developer/user-portraits.md:34
 msgid ""
 "**Portray this day now** on the portraits page sweeps any of the last 31 "
 "days in the background. It also retries accounts that ran out of attempts, "
@@ -167,11 +195,11 @@ msgstr ""
 "**Rewrite existing portraits** "
 "时，会为所有超过阈值的账号重新生成画像。同一时间只运行一次扫描。设置变更和手动运行会记录在审计日志中。"
 
-#: ../developer/user-portraits.md:30
+#: ../developer/user-portraits.md:36
 msgid "Settings"
 msgstr "设置"
 
-#: ../developer/user-portraits.md:32
+#: ../developer/user-portraits.md:38
 msgid "All of these are `site_settings` rows, edited on the portraits page:"
 msgstr "以下均为 `site_settings` 行，在画像页面上编辑："
 
@@ -232,7 +260,7 @@ msgid ""
 "The analysis model for the portraits; unset uses the Usage Insights model"
 msgstr "画像使用的分析模型；未设置时使用 Usage Insights 的模型"
 
-#: ../developer/user-portraits.md:41
+#: ../developer/user-portraits.md:47
 msgid "Reference"
 msgstr "参考"
 
@@ -261,7 +289,8 @@ msgstr "Admin 端点"
 msgid ""
 "`GET/PUT /admin/user-portraits/settings`, `GET /admin/user-portraits/runs`, "
 "`GET /admin/user-portraits?day=`, `GET /admin/user-"
-"portraits/users/{user_id}`, `POST /admin/user-portraits/run` "
+"portraits/users/{user_id}`, `GET /admin/user-portraits/labels?user_ids=`, "
+"`POST /admin/user-portraits/run` "
 "(`apps/backend/serving/servers/routers/admin/user_portraits.py`)"
 msgstr ""
 
@@ -281,3 +310,10 @@ msgstr "仪表盘"
 #: ../developer/user-portraits.md:5
 msgid "`apps/frontend/src/components/features/admin/UserPortraitsTab.tsx`"
 msgstr ""
+
+#~ msgid ""
+#~ "`GET/PUT /admin/user-portraits/settings`, `GET /admin/user-portraits/runs`, "
+#~ "`GET /admin/user-portraits?day=`, `GET /admin/user-"
+#~ "portraits/users/{user_id}`, `POST /admin/user-portraits/run` "
+#~ "(`apps/backend/serving/servers/routers/admin/user_portraits.py`)"
+#~ msgstr ""

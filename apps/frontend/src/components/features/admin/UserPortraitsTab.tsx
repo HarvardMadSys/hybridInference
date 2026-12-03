@@ -261,7 +261,7 @@ export function UserPortraitsTab() {
       if (risk === 'flagged' && (!p.risk || p.risk === 'none')) return false;
       if (risk === 'high' && p.risk !== 'high') return false;
       if (!q) return true;
-      return [p.email, p.user_name, p.user_id, p.portrait, p.summary, ...p.topics]
+      return [p.email, p.user_name, p.user_id, p.portrait, p.summary, ...p.topics, ...p.labels]
         .filter(Boolean)
         .some((text) => (text as string).toLowerCase().includes(q));
     });
@@ -364,7 +364,7 @@ export function UserPortraitsTab() {
         <input
           type="search"
           aria-label="Search portraits"
-          placeholder="Search account, topic or text"
+          placeholder="Search account, label, topic or text"
           className={`${CONTROL} ml-auto w-64`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}

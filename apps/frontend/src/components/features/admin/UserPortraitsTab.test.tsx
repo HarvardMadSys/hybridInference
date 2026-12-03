@@ -44,6 +44,7 @@ function portrait(overrides: Partial<UserPortrait>): UserPortrait {
     portrait: 'A graduate student building a compiler with Claude Code.',
     summary: '- Debugged a parser\n- Wrote tests',
     topics: ['compilers', 'python'],
+    labels: ['graduate student', 'agentic coding'],
     risk: 'none',
     concerns: null,
     model: 'glm-5.1',
@@ -169,5 +170,19 @@ describe('UserPortraitsTab: who sees it', () => {
   it('says that only administrators see portraits', async () => {
     render(<UserPortraitsTab />);
     expect(await screen.findByText(/Only administrators see these\./)).toBeVisible();
+  });
+});
+
+describe('UserPortraitsTab: labels', () => {
+  it("shows each account's labels and finds accounts by them", async () => {
+    render(<UserPortraitsTab />);
+    await screen.findByText('ada@example.edu');
+    // Two portraits, two labels each, every one marked as not a tag.
+    expect(screen.getAllByTitle('Label written by the portrait model (not a tag)')).toHaveLength(4);
+
+    fireEvent.change(screen.getByLabelText('Search portraits'), {
+      target: { value: 'graduate student' },
+    });
+    expect(screen.getByText('ada@example.edu')).toBeVisible();
   });
 });

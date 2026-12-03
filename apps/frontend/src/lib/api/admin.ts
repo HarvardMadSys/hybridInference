@@ -1775,6 +1775,8 @@ export interface UserPortrait {
   portrait: string | null;
   summary: string | null;
   topics: string[];
+  /** The model's labels for the account itself (not user tags). */
+  labels: string[];
   risk: UserPortraitRisk | null;
   concerns: string | null;
   model: string | null;
@@ -1852,6 +1854,25 @@ export async function getUserPortraitHistory(userId: string, limit = 14): Promis
     `/admin/user-portraits/users/${encodeURIComponent(userId)}?limit=${limit}`,
   );
   return jsonOrThrow<UserPortrait[]>(resp);
+}
+
+export interface UserLabels {
+  labels: string[];
+  /** The day of the portrait the labels come from. */
+  day: string;
+}
+
+/**
+ * The current labels (those of the latest portrait) of up to 200 accounts.
+ * Accounts without a portrait are left out. Labels are not user tags.
+ */
+export async function getBulkUserLabels(
+  userIds: string[],
+): Promise<{ labels: Record<string, UserLabels> }> {
+  const params = new URLSearchParams();
+  for (const id of userIds) params.append('user_ids', id);
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits/labels?${params.toString()}`);
+  return jsonOrThrow<{ labels: Record<string, UserLabels> }>(resp);
 }
 
 /** Starts a background sweep of one UTC day (today when omitted). */

@@ -1627,12 +1627,30 @@ class UserPortrait(BaseModel):
     portrait: str | None = None
     summary: str | None = None
     topics: list[str] = Field(default_factory=list)
+    #: The model's labels for the account itself (not user tags).
+    labels: list[str] = Field(default_factory=list)
     risk: str | None = None
     concerns: str | None = None
     model: str | None = None
     sampled_requests: int = 0
     error: str | None = None
     generated_at: datetime | None = None
+
+
+class UserLabels(BaseModel):
+    """One account's current labels: those of its latest portrait."""
+
+    labels: list[str]
+    day: date
+
+
+class UserLabelsResponse(BaseModel):
+    """GET /admin/user-portraits/labels: current labels by account id.
+
+    An account without a portrait is left out.
+    """
+
+    labels: dict[str, UserLabels]
 
 
 class UserPortraitDay(BaseModel):

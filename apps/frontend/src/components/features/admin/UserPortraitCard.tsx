@@ -8,6 +8,7 @@ import type { UserPortrait, UserPortraitRisk } from '@/lib/api/admin';
 import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
 
 import { MARKDOWN_PROSE, PILL } from './adminStyles';
+import { LabelChip } from './LabelChip';
 
 const RISK_STYLE: Record<UserPortraitRisk, string> = {
   none: 'bg-gray-100 text-gray-600',
@@ -79,6 +80,13 @@ export function UserPortraitCard({
         ))}
       </header>
 
+      {portrait.labels.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1" aria-label="Labels">
+          {portrait.labels.map((label) => (
+            <LabelChip key={label} label={label} />
+          ))}
+        </div>
+      )}
       <p className="mt-1 text-[11px] text-gray-500">{portraitStatsLine(portrait)}</p>
       {(models.length > 0 || clients.length > 0) && (
         <p className="mt-0.5 truncate text-[11px] text-gray-400">
