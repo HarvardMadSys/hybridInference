@@ -12,16 +12,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.servers.routers.completions_cost import CostTracker
+from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import (
     ToolCallAccumulator,
     _TTFTTracker,
     _unparseable_tool_call_arguments,
 )
+from serving.servers.routers.routing_info import RoutingInfo
+from serving.storage.utils import calculate_cost
+from serving.utils import context as req_ctx
 from serving.utils.logging import _STRUCTURED_LOG_KEYS, JsonFormatter, PlainFormatter
 from tests.fixtures.completions import (
+    DEEPSEEK_PRICING,
     _make_session,
+    deepseek_pricing_lookup,
 )
 
 if TYPE_CHECKING:
@@ -424,6 +429,88 @@ async def test_finalization_propagates_usage_and_schedules_cost_when_routing_pre
     log_data = cl_logger.schedule_log.call_args.args[1]
     assert log_data["provider"] == "openai"
     assert log_data["usage"]["prompt_tokens"] == 5
+
+
+CONTEXT_ONLY_USAGE = {"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230}
+
+
+@pytest.mark.asyncio
+async def test_a_context_only_stream_bills_the_row_it_logs():
+    """A stream without an adapter ``_routing`` block prices the row and charges it alike.
+
+    Every shipped router emits a synthetic routing frame, so this is the
+    extension surface: only ``gemini``/``anthropic`` adapters can stream without
+    one, and only when something outside those routers drives them. Billing used
+    to price the row from a patched routing copy while charging from the
+    unpriced one, so api_logs claimed a cost the spend ledger never recorded.
+    """
+    op_store = MagicMock()
+    op_store.increment_user_cost = AsyncMock()
+    tracker = CostTracker(op_store=op_store, pricing=deepseek_pricing_lookup())
+    cl_logger = MagicMock(spec=CompletionsLogger)
+    session = _make_session(
+        cost_tracker=tracker,
+        pricing_lookup=tracker._pricing,
+        completions_logger=cl_logger,
+        routing=RoutingInfo(request_id="rid-1", model="deepseek-chat"),
+    )
+    chunks = [
+        _content_chunk("deepseek-chat", "hi", finish="stop"),
+        _usage_chunk("deepseek-chat", CONTEXT_ONLY_USAGE),
+    ]
+
+    with req_ctx.push(provider="deepseek"):
+        await _consume(session.stream(_aiter(chunks)))
+    for task in list(tracker._background_tasks):
+        await task
+
+    expected = calculate_cost(CONTEXT_ONLY_USAGE, DEEPSEEK_PRICING)
+    row = cl_logger.schedule_log.call_args.args[1]
+    charged = [(call.args[0], call.args[1]) for call in op_store.increment_user_cost.call_args_list]
+
+    assert row["provider"] == "deepseek"
+    assert row["pricing"] == DEEPSEEK_PRICING
+    assert charged == [("user-1", pytest.approx(expected))]
+    assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
+    assert row["upstream_cost_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_a_context_only_stream_on_an_unpriced_route_logs_no_cost_and_charges_nothing():
+    """A known provider without a price keeps both records empty.
+
+    The widened charge guard must not turn an unknown price into a zero-cost
+    charge or a priced row: the row and the ledger agree by staying empty.
+    """
+    op_store = MagicMock()
+    op_store.increment_user_cost = AsyncMock()
+    tracker = CostTracker(
+        op_store=op_store,
+        pricing=PricingLookup(router=SimpleNamespace(routes={})),
+    )
+    cl_logger = MagicMock(spec=CompletionsLogger)
+    session = _make_session(
+        cost_tracker=tracker,
+        pricing_lookup=tracker._pricing,
+        completions_logger=cl_logger,
+        routing=RoutingInfo(request_id="rid-2", model="deepseek-chat"),
+    )
+    chunks = [
+        _content_chunk("deepseek-chat", "hi", finish="stop"),
+        _usage_chunk("deepseek-chat", CONTEXT_ONLY_USAGE),
+    ]
+
+    with req_ctx.push(provider="deepseek"):
+        frames = await _consume(session.stream(_aiter(chunks)))
+    for task in list(tracker._background_tasks):
+        await task
+
+    row = cl_logger.schedule_log.call_args.args[1]
+    assert row["provider"] == "deepseek"
+    assert row["pricing"] is None
+    assert row["upstream_cost_usd"] is None
+    op_store.increment_user_cost.assert_not_awaited()
+    assert not any("cost_usd" in frame for frame in frames)
 
 
 @pytest.mark.asyncio

@@ -872,6 +872,9 @@ class StreamSession:
         ctx = req_ctx.get()
         if ctx and "provider" in ctx:
             self._provider_from_ctx = ctx["provider"]
+            # Bind it into the routing every billing path prices from. Without
+            # this, each path needs its own provider fallback and they drift.
+            self._routing = dataclasses.replace(self._routing, provider=self._provider_from_ctx)
             logger.debug(f"Extracted provider from context: {self._provider_from_ctx}")
 
     def _record_ttft_from_delta(self, chunk_json: dict[str, Any]) -> None:
@@ -1111,7 +1114,7 @@ class StreamSession:
         # affect log noise but never cost/quota (mirrors embeddings.py).
         # The usage chunk already told the client this charge
         # (``_quoted_charge``): the same usage, on the same routing.
-        if self._adapter_routing:
+        if self._adapter_routing or self._provider_from_ctx:
             self._routing = await self._cost_tracker.schedule_increment(
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
