@@ -1,11 +1,15 @@
-"""The daily user portraits: a model-written picture of each active account.
+"""User portraits: a model-written picture of each account that spends enough.
 
-Once a day, at ``user_portraits_hour_utc`` (minute :data:`RUN_MINUTE`), one
-replica scans the previous UTC day. For each account that sent requests that
-day -- the busiest ``user_portraits_max_users`` of them -- it
+Every :data:`SWEEP_INTERVAL_MINUTES` minutes, one replica sweeps the current
+UTC day (and the previous one, so an account that crossed the line just before
+midnight is not missed). Each account whose spend that day has reached
+``user_portraits_min_daily_cost`` (USD, from ``user_daily_cost``) and has no
+portrait for the day yet is portrayed once. Accounts cross the line at
+different times, so the model calls spread out over the day instead of
+arriving in one batch. For each account it
 
-1. measures the day from ``api_logs`` (requests, errors, tokens, cost, active
-   hours, sessions, tool calls, models, clients);
+1. measures the day so far from ``api_logs`` (requests, errors, tokens, cost,
+   active hours, sessions, tool calls, models, clients);
 2. draws a random sample of that day's stored user turns, rendered exactly as
    the on-demand Usage Insights analysis renders them
    (:mod:`serving.servers.routers.admin.usage_insights`);
@@ -19,17 +23,22 @@ day -- the busiest ``user_portraits_max_users`` of them -- it
 
 An account with no stored prompts that day (full-content logging off, or only
 embeddings) gets its stats only, as ``no_content``, without a model call. A
-failed model call is stored as ``error`` and is tried again by the next run
-of that day (an administrator's *Run now*); the schedule runs each day once.
+failed model call is stored as ``error``; a sweep tries it again after
+:data:`RETRY_AFTER`, at most :data:`MAX_ATTEMPTS` times in all. At most
+``user_portraits_max_users`` accounts are portrayed per day.
+
+**Administrators only.** Portraits are read only by the admin endpoints
+(:mod:`serving.servers.routers.admin.user_portraits`); no user-facing route
+or export reads ``user_portraits``, and the account itself never sees one.
 
 **Off until an administrator turns it on.** It sends account content to a
-model every day, so ``user_portraits_enabled`` defaults to false, and it needs
-the Usage Insights API key. ``user_portraits_model`` overrides the Usage
-Insights model for the scan only.
+model, so ``user_portraits_enabled`` defaults to false, and it needs the Usage
+Insights API key. ``user_portraits_model`` overrides the Usage Insights model
+for the portraits only.
 
-**One run at a time.** A run holds a session advisory lock for its whole
+**One sweep at a time.** A sweep holds a session advisory lock for its whole
 length; a replica that cannot take it skips its turn. ``user_portrait_runs``
-records each day's run, so the hourly check does nothing once the day is done.
+records the latest sweep of each day.
 """
 
 from __future__ import annotations
@@ -48,18 +57,26 @@ logger = get_logger(__name__)
 
 # site_settings keys. The API key (and default model) are Usage Insights'.
 SETTING_ENABLED = "user_portraits_enabled"
-SETTING_HOUR = "user_portraits_hour_utc"
+SETTING_MIN_COST = "user_portraits_min_daily_cost"
 SETTING_MAX_USERS = "user_portraits_max_users"
 SETTING_MODEL = "user_portraits_model"
 
-DEFAULT_HOUR_UTC = 2
-DEFAULT_MAX_USERS = 50
-#: The most accounts one day's run may cover.
-MAX_USERS_LIMIT = 500
+#: An account is portrayed once its spend for the UTC day reaches this (USD).
+DEFAULT_MIN_DAILY_COST = 1.0
+MIN_DAILY_COST_LIMIT = (0.01, 10_000.0)
+#: The most accounts portrayed per day.
+DEFAULT_MAX_USERS = 100
+MAX_USERS_LIMIT = 1_000
 
-#: Minute past each hour the schedule checks whether the day is due; clear of
-#: the rollups (multiples of five) and the other hourly jobs (7, 23).
-RUN_MINUTE = 41
+#: How often the sweep runs; offset from the rollups (multiples of five) and
+#: the user-tag detector (2, 12, ...).
+SWEEP_INTERVAL_MINUTES = 10
+SWEEP_MINUTE_OFFSET = 4
+#: A failed account is tried again after this, at most MAX_ATTEMPTS times.
+RETRY_AFTER = timedelta(minutes=30)
+MAX_ATTEMPTS = 3
+#: Accounts one sweep portrays at most; the rest wait for the next sweep.
+MAX_PER_SWEEP = 20
 
 #: User turns sampled per account and day, each message cut to MAX_CHARS.
 SAMPLES_PER_USER = 25
@@ -120,14 +137,19 @@ class PortraitConfig:
     """The scan's settings, read from ``site_settings`` at each run."""
 
     enabled: bool = False
-    hour_utc: int = DEFAULT_HOUR_UTC
+    min_daily_cost: float = DEFAULT_MIN_DAILY_COST
     max_users: int = DEFAULT_MAX_USERS
     model_override: str | None = None
 
 
 @dataclass
 class RunResult:
-    """What one run of one day did."""
+    """What one sweep of one day did.
+
+    ``users_total`` counts the accounts over the line that day (within the
+    daily cap), ``users_done`` those with a portrait (or stats only), and
+    ``users_failed`` those whose latest attempt failed.
+    """
 
     day: date
     users_total: int = 0
@@ -144,17 +166,27 @@ def _bounded_int(value: str | None, default: int, low: int, high: int) -> int:
     return number if low <= number <= high else default
 
 
+def _bounded_float(value: str | None, default: float, low: float, high: float) -> float:
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return number if low <= number <= high else default
+
+
 async def load_config(conn: Any) -> PortraitConfig:
     """Read the scan's settings; an unset or malformed one takes its default."""
     rows = await conn.fetch(
         "SELECT key, value FROM site_settings WHERE key = ANY($1::text[])",
-        [SETTING_ENABLED, SETTING_HOUR, SETTING_MAX_USERS, SETTING_MODEL],
+        [SETTING_ENABLED, SETTING_MIN_COST, SETTING_MAX_USERS, SETTING_MODEL],
     )
     values = {row["key"]: row["value"] for row in rows}
     model = (values.get(SETTING_MODEL) or "").strip() or None
     return PortraitConfig(
         enabled=str(values.get(SETTING_ENABLED, "")).strip().lower() == "true",
-        hour_utc=_bounded_int(values.get(SETTING_HOUR), DEFAULT_HOUR_UTC, 0, 23),
+        min_daily_cost=_bounded_float(
+            values.get(SETTING_MIN_COST), DEFAULT_MIN_DAILY_COST, *MIN_DAILY_COST_LIMIT
+        ),
         max_users=_bounded_int(
             values.get(SETTING_MAX_USERS), DEFAULT_MAX_USERS, 1, MAX_USERS_LIMIT
         ),
@@ -186,25 +218,28 @@ def day_window(day: date) -> tuple[datetime, datetime]:
     return start, start + timedelta(days=1)
 
 
-async def active_users(conn: Any, day: date, limit: int) -> list[dict[str, Any]]:
-    """The accounts that sent requests on *day*, busiest first, at most *limit*."""
-    start, end = day_window(day)
+async def qualifying_users(
+    conn: Any, day: date, min_cost: float, limit: int
+) -> list[dict[str, Any]]:
+    """The accounts whose spend on *day* reached *min_cost*, biggest first, at most *limit*.
+
+    ``user_daily_cost`` is the running per-account counter the quota checks
+    keep, so this reads one small row per account instead of the request log.
+    """
     rows = await conn.fetch(
         """
-        SELECT l.user_id, COUNT(*) AS requests
-        FROM api_logs l
-        JOIN users u ON u.id = l.user_id
-        WHERE l.timestamp >= $1 AND l.timestamp < $2
-          AND (l.metadata->>'synthetic_probe') IS DISTINCT FROM 'true'
-        GROUP BY l.user_id
-        ORDER BY requests DESC, l.user_id
+        SELECT d.user_id, d.cost_usd::float8 AS cost_usd
+        FROM user_daily_cost d
+        JOIN users u ON u.id = d.user_id
+        WHERE d.day = $1 AND d.cost_usd >= $2
+        ORDER BY d.cost_usd DESC, d.user_id
         LIMIT $3
         """,
-        start,
-        end,
+        day.isoformat(),
+        min_cost,
         limit,
     )
-    return [{"user_id": row["user_id"], "requests": int(row["requests"])} for row in rows]
+    return [{"user_id": row["user_id"], "cost_usd": float(row["cost_usd"])} for row in rows]
 
 
 async def day_stats(conn: Any, user_id: str, day: date) -> dict[str, Any]:
@@ -385,7 +420,8 @@ _UPSERT_SQL = """
         portrait = EXCLUDED.portrait, summary = EXCLUDED.summary,
         topics = EXCLUDED.topics, risk = EXCLUDED.risk, concerns = EXCLUDED.concerns,
         model = EXCLUDED.model, sampled_requests = EXCLUDED.sampled_requests,
-        error = EXCLUDED.error, generated_at = NOW()
+        error = EXCLUDED.error, generated_at = NOW(),
+        attempts = user_portraits.attempts + 1
 """
 
 
@@ -467,14 +503,33 @@ async def portray_user(pool: Any, user_id: str, day: date, *, api_key: str, mode
     return status
 
 
+#: The accounts of a day a sweep leaves alone: portrayed, or failed too
+#: recently or too often. A forced sweep leaves none alone.
+_SETTLED_SQL = """
+    SELECT user_id FROM user_portraits
+    WHERE day = $1 AND (
+        status IN ('ok', 'no_content')
+        OR attempts >= $2
+        OR generated_at > NOW() - $3::interval
+    )
+"""
+
+_COUNTS_SQL = """
+    SELECT COUNT(*) FILTER (WHERE status IN ('ok', 'no_content')) AS done,
+           COUNT(*) FILTER (WHERE status = 'error') AS failed
+    FROM user_portraits WHERE day = $1 AND user_id = ANY($2::text[])
+"""
+
+
 async def run_day(
     pool: Any, day: date, *, triggered_by: str = "schedule", force: bool = False
 ) -> RunResult | None:
-    """Portray every account active on *day* that has no portrait for it yet.
+    """Portray the accounts over the spend line on *day* that are not portrayed yet.
 
-    With *force*, accounts already portrayed are written again. None when
-    another run holds the lock. Raises :class:`PortraitsUnavailable` when no
-    API key is configured.
+    An administrator's run (*triggered_by* not ``schedule``) also retries
+    accounts that failed too often, and with *force* writes every account over
+    the line again. None when another sweep holds the lock. Raises
+    :class:`PortraitsUnavailable` when no API key is configured.
     """
     async with pool.acquire() as lock_conn:
         if not await lock_conn.fetchval(_LOCK_SQL):
@@ -486,64 +541,46 @@ async def run_day(
                 raise PortraitsUnavailable(
                     "No analysis API key: set one in Admin → Settings → Usage Insights."
                 )
-            await lock_conn.execute(
-                "INSERT INTO user_portrait_runs (day, started_at, triggered_by) "
-                "VALUES ($1, NOW(), $2) "
-                "ON CONFLICT (day) DO UPDATE SET started_at = NOW(), finished_at = NULL, "
-                "triggered_by = EXCLUDED.triggered_by, users_total = 0, users_done = 0, "
-                "users_failed = 0, error = NULL",
-                day,
-                triggered_by,
-            )
-            result = RunResult(day=day)
-            try:
-                users = await active_users(lock_conn, day, config.max_users)
-                result.users_total = len(users)
-                done: set[str] = set()
-                if not force:
-                    done = {
-                        row["user_id"]
-                        for row in await lock_conn.fetch(
-                            "SELECT user_id FROM user_portraits "
-                            "WHERE day = $1 AND status IN ('ok', 'no_content')",
-                            day,
-                        )
-                    }
-                todo = [u["user_id"] for u in users if u["user_id"] not in done]
-                result.users_skipped = len(users) - len(todo)
-                result.users_done = result.users_skipped
+            manual = triggered_by != "schedule"
+            users = await qualifying_users(lock_conn, day, config.min_daily_cost, config.max_users)
+            ids = [u["user_id"] for u in users]
+            settled: set[str] = set()
+            if not force:
+                settled = {
+                    row["user_id"]
+                    for row in await lock_conn.fetch(
+                        _SETTLED_SQL,
+                        day,
+                        10**6 if manual else MAX_ATTEMPTS,
+                        timedelta(0) if manual else RETRY_AFTER,
+                    )
+                }
+            todo = [user_id for user_id in ids if user_id not in settled]
+            if not manual:
+                todo = todo[:MAX_PER_SWEEP]
+            result = RunResult(day=day, users_total=len(ids), users_skipped=len(ids) - len(todo))
+            if todo or manual:
                 await lock_conn.execute(
-                    "UPDATE user_portrait_runs SET users_total = $2, users_done = $3 "
-                    "WHERE day = $1",
+                    "INSERT INTO user_portrait_runs (day, started_at, triggered_by, users_total) "
+                    "VALUES ($1, NOW(), $2, $3) "
+                    "ON CONFLICT (day) DO UPDATE SET started_at = NOW(), finished_at = NULL, "
+                    "triggered_by = EXCLUDED.triggered_by, users_total = EXCLUDED.users_total, "
+                    "error = NULL",
                     day,
-                    result.users_total,
-                    result.users_done,
+                    triggered_by,
+                    len(ids),
                 )
-                semaphore = asyncio.Semaphore(CONCURRENCY)
+            semaphore = asyncio.Semaphore(CONCURRENCY)
 
-                async def _one(user_id: str) -> None:
-                    async with semaphore:
-                        try:
-                            status = await portray_user(
-                                pool, user_id, day, api_key=api_key, model=model
-                            )
-                        except Exception:
-                            logger.exception("user_portraits: account %s failed", user_id)
-                            status = "error"
-                    if status == "error":
-                        result.users_failed += 1
-                    else:
-                        result.users_done += 1
-                    # Progress for the dashboard while the run goes on.
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE user_portrait_runs SET users_done = $2, users_failed = $3 "
-                            "WHERE day = $1",
-                            day,
-                            result.users_done,
-                            result.users_failed,
-                        )
+            async def _one(user_id: str) -> None:
+                async with semaphore:
+                    try:
+                        await portray_user(pool, user_id, day, api_key=api_key, model=model)
+                    except Exception:
+                        logger.exception("user_portraits: account %s failed", user_id)
+                    await _record_counts(pool, day, ids, result)
 
+            try:
                 await asyncio.gather(*(_one(user_id) for user_id in todo))
             except Exception as exc:
                 await lock_conn.execute(
@@ -552,47 +589,52 @@ async def run_day(
                     str(exc)[:1_000],
                 )
                 raise
-            await lock_conn.execute(
-                "UPDATE user_portrait_runs SET finished_at = NOW(), users_total = $2, "
-                "users_done = $3, users_failed = $4 WHERE day = $1",
-                day,
-                result.users_total,
-                result.users_done,
-                result.users_failed,
-            )
+            await _record_counts(pool, day, ids, result)
+            if todo or manual:
+                await lock_conn.execute(
+                    "UPDATE user_portrait_runs SET finished_at = NOW() WHERE day = $1", day
+                )
             return result
         finally:
             await lock_conn.execute(_UNLOCK_SQL)
 
 
-def due_day(config: PortraitConfig, now: datetime) -> date | None:
-    """The day the schedule should scan at *now*: yesterday, once its hour came."""
-    if not config.enabled or now.hour < config.hour_utc:
-        return None
-    return (now - timedelta(days=1)).date()
+async def _record_counts(pool: Any, day: date, ids: list[str], result: RunResult) -> None:
+    """Count the day's portrayed and failed accounts into *result* and its run row."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(_COUNTS_SQL, day, ids)
+        result.users_done, result.users_failed = int(row["done"]), int(row["failed"])
+        await conn.execute(
+            "UPDATE user_portrait_runs SET users_done = $2, users_failed = $3 WHERE day = $1",
+            day,
+            result.users_done,
+            result.users_failed,
+        )
+
+
+def sweep_days(now: datetime) -> list[date]:
+    """The days a sweep at *now* covers: today, and yesterday for late crossings."""
+    today = now.astimezone(UTC).date()
+    return [today, today - timedelta(days=1)]
 
 
 async def scheduled_job(pool: Any, now: datetime | None = None) -> None:
-    """The hourly check, for the scheduler: scans yesterday once it is due. Never raises."""
+    """The sweep, for the scheduler: portrays whoever crossed the line. Never raises."""
     started_at = time.monotonic()
+    portrayed = 0
     outcome = "idle"
-    result: RunResult | None = None
-    day: date | None = None
     try:
         async with pool.acquire() as conn:
             config = await load_config(conn)
-            day = due_day(config, now or datetime.now(UTC))
-            finished = (
-                await conn.fetchval(
-                    "SELECT finished_at IS NOT NULL FROM user_portrait_runs WHERE day = $1", day
-                )
-                if day
-                else None
-            )
-        if day is None or finished:
+        if not config.enabled:
             return
-        result = await run_day(pool, day)
-        outcome = "skipped" if result is None else "ok"
+        for day in sweep_days(now or datetime.now(UTC)):
+            result = await run_day(pool, day)
+            if result is None:
+                outcome = "skipped"
+                return
+            portrayed += result.users_total - result.users_skipped
+        outcome = "ok" if portrayed else "idle"
     except PortraitsUnavailable as exc:
         outcome = "unconfigured"
         logger.warning("user_portraits: %s", exc)
@@ -602,28 +644,30 @@ async def scheduled_job(pool: Any, now: datetime | None = None) -> None:
     finally:
         if outcome != "idle":
             logger.info(
-                "user_portraits: outcome=%s day=%s total=%s failed=%s duration_ms=%d",
+                "user_portraits: outcome=%s attempted=%d duration_ms=%d",
                 outcome,
-                day,
-                result.users_total if result else None,
-                result.users_failed if result else None,
+                portrayed,
                 int((time.monotonic() - started_at) * 1000),
-                extra={"event": "user_portraits", "outcome": outcome, "day": str(day)},
+                extra={"event": "user_portraits", "outcome": outcome, "attempted": portrayed},
             )
 
 
 def register_portraits_job(scheduler: Any, pool: Any) -> None:
-    """Register the hourly check on the running AsyncIOScheduler."""
+    """Register the sweep on the running AsyncIOScheduler, every few minutes."""
     from apscheduler.triggers.cron import CronTrigger
 
     scheduler.add_job(
         scheduled_job,
-        trigger=CronTrigger(minute=RUN_MINUTE, timezone=UTC),
+        trigger=CronTrigger(
+            minute=f"{SWEEP_MINUTE_OFFSET}-59/{SWEEP_INTERVAL_MINUTES}", timezone=UTC
+        ),
         args=[pool],
         id="user_portraits",
         replace_existing=True,
-        misfire_grace_time=1800,
+        misfire_grace_time=300,
         coalesce=True,
         max_instances=1,
     )
-    logger.info("user_portraits: registered on scheduler (hourly check at :%02d)", RUN_MINUTE)
+    logger.info(
+        "user_portraits: registered on scheduler (every %d minutes)", SWEEP_INTERVAL_MINUTES
+    )

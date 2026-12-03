@@ -1,17 +1,18 @@
-"""User portraits: a daily, model-written picture of each active account.
+"""User portraits: a model-written picture of each account that spends enough.
 
-- ``user_portraits``: one row per account per UTC day it sent requests. The
-  daily scan (:mod:`serving.admin.user_portraits`) writes the day's measured
-  activity (``stats``) and, from a sample of that day's user turns, the
+- ``user_portraits``: one row per account per UTC day its spend reached the
+  configured line. The sweep (:mod:`serving.admin.user_portraits`) writes the
+  day's measured activity (``stats``) and, from a sample of that day's user turns, the
   analysis model's ``portrait`` of who the account appears to be, a
   ``summary`` of what it did, its ``topics``, and a ``risk`` level with the
   model's ``concerns``. ``status`` is ``ok``, ``no_content`` (no stored
   prompts to read, so only the stats) or ``error`` (the model call failed;
-  ``error`` says why, and the next run of that day tries again). The rows go
-  with the account (``ON DELETE CASCADE``).
-- ``user_portrait_runs``: one row per scanned day: when its scan started and
-  finished, how many accounts it covered, and who started it (``schedule`` or
-  an administrator's id).
+  ``error`` says why; ``attempts`` counts the tries, which a sweep caps). The
+  rows go with the account (``ON DELETE CASCADE``). Only administrators read
+  them.
+- ``user_portrait_runs``: the latest sweep of each day: when it started and
+  finished, how many accounts were over the line and how many are done or
+  failed, and who started it (``schedule`` or an administrator's id).
 
 Expand only: two new tables that earlier code never reads.
 
@@ -46,6 +47,7 @@ STATEMENTS: tuple[str, ...] = (
     "model TEXT, "
     "sampled_requests INTEGER NOT NULL DEFAULT 0, "
     "error TEXT, "
+    "attempts INTEGER NOT NULL DEFAULT 1, "
     "generated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "
     "PRIMARY KEY (user_id, day)"
     ")",

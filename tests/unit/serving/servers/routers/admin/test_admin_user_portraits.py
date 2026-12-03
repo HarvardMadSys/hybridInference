@@ -127,23 +127,43 @@ async def test_a_second_run_is_refused_while_one_runs(admin_app):
 @pytest.mark.asyncio
 async def test_settings_are_validated_and_saved(admin_app):
     app, _conn, store = admin_app
-    bad = await _call(app, "PUT", "/admin/user-portraits/settings", json={"hour_utc": 24})
+    bad = await _call(app, "PUT", "/admin/user-portraits/settings", json={"min_daily_cost": 0})
     assert bad.status_code == 422
 
     resp = await _call(
         app,
         "PUT",
         "/admin/user-portraits/settings",
-        json={"enabled": True, "hour_utc": 4, "max_users": 20, "model_override": ""},
+        json={"enabled": True, "min_daily_cost": 2.5, "max_users": 20, "model_override": ""},
     )
     assert resp.status_code == 200
     store.set_settings.assert_awaited_once_with(
         [
             (up.SETTING_ENABLED, "true", "bool"),
-            (up.SETTING_HOUR, "4", "int"),
+            (up.SETTING_MIN_COST, "2.5", "float"),
             (up.SETTING_MAX_USERS, "20", "int"),
         ],
         "admin-1",
     )
     # An empty model clears the override.
     store.delete_setting.assert_awaited_once_with(up.SETTING_MODEL)
+
+
+@pytest.mark.asyncio
+async def test_an_account_that_is_not_an_administrator_cannot_read_portraits(admin_app):
+    """An account never sees a portrait, its own included."""
+    from fastapi import HTTPException
+
+    app, _conn, _store = admin_app
+
+    def _not_admin():
+        raise HTTPException(403, "Admin access required")
+
+    app.dependency_overrides[verify_admin_access] = _not_admin
+    for path in (
+        "/admin/user-portraits",
+        "/admin/user-portraits/runs",
+        "/admin/user-portraits/settings",
+        "/admin/user-portraits/users/u-1",
+    ):
+        assert (await _call(app, "GET", path)).status_code == 403

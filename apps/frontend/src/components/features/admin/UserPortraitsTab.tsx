@@ -32,9 +32,8 @@ const POLL_MS = 5000;
 
 type RiskFilter = 'all' | 'flagged' | 'high';
 
-function yesterdayUtc(): string {
-  const d = new Date(Date.now() - 24 * 3600 * 1000);
-  return d.toISOString().slice(0, 10);
+function todayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
 }
 
 function isRunning(run: UserPortraitRun | null | undefined): boolean {
@@ -42,17 +41,17 @@ function isRunning(run: UserPortraitRun | null | undefined): boolean {
 }
 
 function runLine(run: UserPortraitRun | null): string {
-  if (!run) return 'Not scanned yet.';
-  const who = run.triggered_by === 'schedule' ? 'the schedule' : 'an administrator';
-  const counts = `${run.users_done} of ${run.users_total} accounts${
+  if (!run) return 'No account has crossed the line this day yet.';
+  const who = run.triggered_by === 'schedule' ? 'the sweep' : 'an administrator';
+  const counts = `${run.users_done} of ${run.users_total} accounts over the line portrayed${
     run.users_failed ? `, ${run.users_failed} failed` : ''
   }`;
-  if (isRunning(run)) return `Scanning… ${counts} (started by ${who}).`;
+  if (isRunning(run)) return `Portraying… ${counts} (started by ${who}).`;
   const when = run.finished_at ? new Date(run.finished_at).toLocaleString('en-US') : '';
-  return `Scanned ${when}: ${counts} (started by ${who}).${run.error ? ` ${run.error}` : ''}`;
+  return `Last sweep ${when}: ${counts} (by ${who}).${run.error ? ` ${run.error}` : ''}`;
 }
 
-/** The daily scan's schedule: on/off, hour, accounts covered, model. */
+/** The sweep's settings: on/off, the spend line, the daily cap, the model. */
 function ScheduleSettings({
   settings,
   onSaved,
@@ -62,22 +61,22 @@ function ScheduleSettings({
 }) {
   const writes = useConfirmAction();
   const [enabled, setEnabled] = useState(settings.enabled);
-  const [hour, setHour] = useState(String(settings.hour_utc));
+  const [minCost, setMinCost] = useState(String(settings.min_daily_cost));
   const [maxUsers, setMaxUsers] = useState(String(settings.max_users));
   const [model, setModel] = useState(settings.model_override ?? '');
   const [error, setError] = useState<string | null>(null);
 
-  const hourNumber = Number(hour);
+  const costNumber = Number(minCost);
   const maxNumber = Number(maxUsers);
   const invalid =
-    !Number.isInteger(hourNumber) || hourNumber < 0 || hourNumber > 23
-      ? 'Hour must be 0–23.'
-      : !Number.isInteger(maxNumber) || maxNumber < 1 || maxNumber > 500
-        ? 'Accounts must be 1–500.'
+    minCost.trim() === '' || !Number.isFinite(costNumber) || costNumber < 0.01 || costNumber > 10000
+      ? 'Daily spend must be between $0.01 and $10,000.'
+      : !Number.isInteger(maxNumber) || maxNumber < 1 || maxNumber > 1000
+        ? 'Accounts must be 1–1000.'
         : null;
   const changed =
     enabled !== settings.enabled ||
-    hourNumber !== settings.hour_utc ||
+    costNumber !== settings.min_daily_cost ||
     maxNumber !== settings.max_users ||
     model.trim() !== (settings.model_override ?? '');
 
@@ -89,7 +88,7 @@ function ScheduleSettings({
         onSaved(
           await updateUserPortraitSettings({
             enabled,
-            hour_utc: hourNumber,
+            min_daily_cost: costNumber,
             max_users: maxNumber,
             model_override: model.trim(),
           }),
@@ -109,20 +108,20 @@ function ScheduleSettings({
             checked={enabled}
             onChange={(e) => setEnabled(e.target.checked)}
           />
-          Scan every day
+          Portray accounts
         </label>
         <div>
-          <label className={FORM_LABEL} htmlFor="portrait-hour">
-            Hour (UTC)
+          <label className={FORM_LABEL} htmlFor="portrait-min-cost">
+            Daily spend ($)
           </label>
           <input
-            id="portrait-hour"
+            id="portrait-min-cost"
             type="number"
-            min={0}
-            max={23}
-            className={`${CONTROL} w-20`}
-            value={hour}
-            onChange={(e) => setHour(e.target.value)}
+            min={0.01}
+            step={0.01}
+            className={`${CONTROL} w-24`}
+            value={minCost}
+            onChange={(e) => setMinCost(e.target.value)}
           />
         </div>
         <div>
@@ -133,7 +132,7 @@ function ScheduleSettings({
             id="portrait-max"
             type="number"
             min={1}
-            max={500}
+            max={1000}
             className={`${CONTROL} w-24`}
             value={maxUsers}
             onChange={(e) => setMaxUsers(e.target.value)}
@@ -161,10 +160,12 @@ function ScheduleSettings({
         </button>
       </div>
       <p className={FIELD_HINT}>
-        Once a day after the hour, the busiest accounts of the previous UTC day are scanned: a
-        random sample of their user turns is sent to {settings.effective_model} through this
-        gateway, using the Usage Insights API key. Settings changes and manual runs are recorded in
-        the audit log.
+        When an account&apos;s spend for the UTC day reaches the line, the next sweep (every 10
+        minutes) portrays it once for that day: a random sample of its user turns so far is sent to{' '}
+        {settings.effective_model} through this gateway, using the Usage Insights API key. Accounts
+        cross at different times, so the calls spread out over the day. Portraits are shown only to
+        administrators, never to the account. Settings changes and manual runs are recorded in the
+        audit log.
       </p>
       {invalid && changed && <p className="mt-2 text-[12px] text-red-600">{invalid}</p>}
       {error && (
@@ -175,8 +176,8 @@ function ScheduleSettings({
       {!settings.api_key_configured && (
         <div className="mt-2">
           <AdminNotice tone="warning">
-            No analysis API key is set, so no scan can run. Add one in Admin → Settings → Usage
-            Insights.
+            No analysis API key is set, so no portrait can be written. Add one in Admin → Settings →
+            Usage Insights.
           </AdminNotice>
         </div>
       )}
@@ -185,8 +186,9 @@ function ScheduleSettings({
 }
 
 /**
- * Admin → Analytics → User portraits: each active account's daily portrait,
- * written by a model this gateway serves from a sample of that day's prompts.
+ * Admin → Users → Portraits: a portrait of each account whose spend for the
+ * UTC day reached the line, written by a model this gateway serves from a
+ * sample of that day's prompts. Administrators only.
  */
 export function UserPortraitsTab() {
   const [settings, setSettings] = useState<UserPortraitSettings | null>(null);
@@ -277,7 +279,7 @@ export function UserPortraitsTab() {
   const dayOptions = useMemo(() => {
     const days = new Set(runs.map((r) => r.day));
     if (day) days.add(day);
-    days.add(yesterdayUtc());
+    days.add(todayUtc());
     return [...days].sort().reverse();
   }, [runs, day]);
 
@@ -286,10 +288,10 @@ export function UserPortraitsTab() {
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-xl font-semibold tracking-tight text-gray-900">User portraits</h2>
+        <h2 className="text-xl font-semibold tracking-tight text-gray-900">Portraits</h2>
         <p className="mt-1 text-sm text-gray-500">
-          A daily, model-written picture of each active account: who it appears to be, what it did
-          that day, and anything that looks risky.
+          A model-written picture of each account that spends over the line in a day: who it appears
+          to be, what it did that day, and anything that looks risky. Only administrators see these.
         </p>
       </div>
 
@@ -330,7 +332,7 @@ export function UserPortraitsTab() {
             disabled={!day || starting || running || !settings?.api_key_configured}
             onClick={() => void runNow()}
           >
-            {starting ? 'Starting…' : running ? 'Scanning…' : 'Scan this day now'}
+            {starting ? 'Starting…' : running ? 'Portraying…' : 'Portray this day now'}
           </button>
         </div>
         <p className="text-[12px] text-gray-500" suppressHydrationWarning>
@@ -373,7 +375,7 @@ export function UserPortraitsTab() {
         <AdminEmptyState title="No portraits">
           {data?.portraits.length
             ? 'Nothing matches the filter.'
-            : 'This day has no portraits yet. Scan it now, or turn on the daily scan.'}
+            : 'No account has a portrait for this day yet.'}
         </AdminEmptyState>
       ) : (
         <div className="space-y-3">

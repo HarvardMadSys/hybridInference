@@ -11,8 +11,9 @@ import { getErrorMessage } from '@/lib/utils/errors';
 const FIRST_DAYS = 3;
 
 /**
- * The account's daily portraits in its admin detail panel: the latest first,
- * older days on request. Written by the daily scan (Analytics → User portraits).
+ * The account's portraits in its admin detail panel: the latest first, older
+ * days on request. Written on the days its spend crossed the line (Users →
+ * Portraits). Administrators only: the account never sees them.
  */
 export function UserPortraitsPanel({ userId }: { userId: string }) {
   const [portraits, setPortraits] = useState<UserPortrait[] | null>(null);
@@ -40,7 +41,8 @@ export function UserPortraitsPanel({ userId }: { userId: string }) {
       {!portraits && !error && <AdminLoading size="sm" />}
       {portraits && portraits.length === 0 && (
         <p className="text-[12px] text-gray-500">
-          No portrait yet: the daily scan writes one for each day this account sends requests.
+          No portrait yet: one is written on each day this account&apos;s spend crosses the line set
+          in Users → Portraits.
         </p>
       )}
       {shown.map((p) => (

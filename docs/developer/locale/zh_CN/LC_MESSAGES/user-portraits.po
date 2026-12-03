@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 11:08-0500\n"
+"POT-Creation-Date: 2026-12-03 11:25-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: zh_CN <LL@li.org>\n"
@@ -21,56 +21,67 @@ msgstr ""
 "Generated-By: Babel 2.19.0\n"
 
 #: ../developer/user-portraits.md:1
-msgid "User portraits (daily scan)"
-msgstr "用户画像（每日扫描）"
+msgid "User portraits"
+msgstr "用户画像"
 
 #: ../developer/user-portraits.md:3
 msgid ""
-"Once a day the gateway can write a short, model-written **portrait** of each"
-" account that was active the previous UTC day: who the account appears to "
+"The gateway can write a short, model-written **portrait** of each account "
+"that spends more than a set amount in a UTC day: who the account appears to "
 "be, what it did that day, its topics, and a risk level. Administrators read "
-"them in **Admin → Analytics → User portraits**, and each account's recent "
-"days in its detail panel under **Daily portraits**."
+"them in **Admin → Users → Portraits**, and an account's recent days in its "
+"detail panel under **Daily portraits**."
 msgstr ""
-"网关每天可以为前一个 UTC "
-"日有活动的每个账号写一份由模型生成的简短**画像**：这个账号看起来是谁、当天做了什么、涉及哪些主题，以及风险等级。管理员在 **Admin → "
-"Analytics → User portraits** 中查看，每个账号最近几天的画像也显示在其详情面板的 **Daily portraits** "
-"下。"
+"对于在一个 UTC "
+"日内花费超过设定金额的每个账号，网关可以写一份由模型生成的简短**画像**：这个账号看起来是谁、当天做了什么、涉及哪些主题，以及风险等级。管理员在 "
+"**Admin → Users → Portraits** 中查看，账号最近几天的画像也显示在其详情面板的 **Daily portraits** 下。"
 
 #: ../developer/user-portraits.md:6
 msgid ""
-"The scan profiles accounts from the text of their requests. It sends a "
-"random sample of each active account's user turns to an analysis model every"
-" day. It is **off** until an administrator turns it on. A deployment that "
-"runs it on real traffic should say so in its privacy policy, and should use "
-"a portrait as input to a human decision, not as grounds for automated "
-"enforcement. Portraits are deleted with their account."
+"Portraits are for administrators only. Every route that reads them requires "
+"an administrator, and no user-facing page, route or export reads them, so an"
+" account never sees its own portrait. The portraits are built from the text "
+"of the account's requests. A random sample of its user turns goes to an "
+"analysis model. The feature is **off** until an administrator turns it on. A"
+" deployment that runs it on real traffic should say so in its privacy "
+"policy, and should use a portrait as input to a human decision, not as "
+"grounds for automated enforcement. Portraits are deleted with their account."
 msgstr ""
-"扫描根据账号请求的文本为其建立画像。它每天把每个活跃账号的用户轮次随机抽样发送给分析模型。在管理员开启之前，它是**关闭**的。在真实流量上运行它的部署应在隐私政策中说明，并且应把画像作为人工决策的参考，而不是自动处置的依据。画像随账号一起删除。"
+"画像只供管理员查看。读取画像的每个路由都要求管理员权限，任何面向用户的页面、路由或导出都不会读取它们，因此账号永远看不到自己的画像。画像根据账号请求的文本生成：其用户轮次的随机样本会发送给分析模型。在管理员开启之前，该功能是**关闭**的。在真实流量上运行它的部署应在隐私政策中说明，并且应把画像作为人工决策的参考，而不是自动处置的依据。画像随账号一起删除。"
 
 #: ../developer/user-portraits.md:9
-msgid "How a day is scanned"
-msgstr "一天是如何扫描的"
+msgid "When an account is portrayed"
+msgstr "何时为账号生成画像"
 
 #: ../developer/user-portraits.md:11
 msgid ""
-"At minute 41 of every hour, one replica checks whether yesterday (UTC) is "
-"due: the scan is on, the configured hour has come, and `user_portrait_runs` "
-"has no finished run for that day. If it is due, the replica takes an "
-"advisory lock and, for the busiest accounts of the day (up to **Accounts per"
-" day**):"
+"Every 10 minutes, one replica sweeps the current UTC day and the previous "
+"one, so an account that crosses the line just before midnight is not missed."
+" Each account whose spend that day has reached **Daily spend** (USD, default"
+" `1.00`, read from `user_daily_cost`) and has no portrait for that day yet "
+"is portrayed once. Accounts cross the line at different times, so the model "
+"calls spread out over the day instead of arriving in one batch. At most "
+"**Accounts per day** accounts get a portrait each day (the biggest spenders "
+"first), and one sweep handles at most 20."
 msgstr ""
-"每小时的第 41 分钟，一个副本检查昨天（UTC）是否到期：扫描已开启、已到配置的小时，并且 `user_portrait_runs` "
-"中没有该日已完成的运行。到期时，该副本获取一个 advisory lock，并对当天最繁忙的账号（最多 **Accounts per day** 个）："
+"每 10 分钟，一个副本扫描当前 UTC 日和前一天，这样在午夜前刚越过阈值的账号也不会遗漏。当天花费达到 **Daily spend**（美元，默认 "
+"`1.00`，读自 "
+"`user_daily_cost`）且该日尚无画像的账号，会被生成一次画像。账号越过阈值的时间各不相同，因此模型调用分散在一天之中，而不是集中在一批。每天最多为"
+" **Accounts per day** 个账号生成画像（花费最多的优先），每次扫描最多处理 20 个。"
 
 #: ../developer/user-portraits.md:13
-msgid ""
-"measures the day from `api_logs`: requests, errors, tokens, cost, active "
-"hours, sessions, tool calls, top models and clients. Synthetic probes are "
-"left out;"
-msgstr "从 `api_logs` 统计这一天：请求数、错误、token、费用、活跃小时、会话、工具调用、主要模型和客户端。合成探测请求不计入；"
+msgid "For each account the sweep:"
+msgstr "对每个账号，扫描会："
 
-#: ../developer/user-portraits.md:14
+#: ../developer/user-portraits.md:15
+msgid ""
+"measures the day so far from `api_logs`: requests, errors, tokens, cost, "
+"active hours, sessions, tool calls, top models and clients. Synthetic probes"
+" are left out;"
+msgstr ""
+"从 `api_logs` 统计当天到目前为止的活动：请求数、错误、token、费用、活跃小时、会话、工具调用、主要模型和客户端。合成探测请求不计入；"
+
+#: ../developer/user-portraits.md:16
 msgid ""
 "draws up to 25 random requests with stored content from that day. They are "
 "rendered exactly as **Usage Insights** renders them: the client, the system-"
@@ -79,7 +90,7 @@ msgstr ""
 "从当天保存了内容的请求中随机抽取最多 25 个。它们的呈现方式与 **Usage Insights** "
 "完全相同：客户端、系统提示词开头和用户轮次，每条截断为 600 个字符；"
 
-#: ../developer/user-portraits.md:15
+#: ../developer/user-portraits.md:17
 msgid ""
 "sends the stats, the sample and the account's previous portrait to the "
 "analysis model, which answers in JSON (`portrait`, `summary`, `topics`, "
@@ -89,21 +100,21 @@ msgstr ""
 "把统计、样本和该账号之前的画像发送给分析模型，模型以 JSON "
 "回答（`portrait`、`summary`、`topics`、`risk`、`concerns`）。传入之前的画像，使画像能逐日完善，而不是每天重写；"
 
-#: ../developer/user-portraits.md:16
+#: ../developer/user-portraits.md:18
 msgid "stores one `user_portraits` row per account and day."
 msgstr "为每个账号每天保存一行 `user_portraits`。"
 
-#: ../developer/user-portraits.md:18
+#: ../developer/user-portraits.md:20
 msgid ""
 "The analysis model is one this gateway serves. It is called through the "
 "gateway's own API, with the **Usage Insights** API key (Admin → Settings → "
 "Usage Insights), and is marked as a synthetic probe, so the calls are "
-"neither logged nor sampled again. The scan uses the Usage Insights model "
-"unless the portraits page sets its own. Three accounts are analysed at a "
+"neither logged nor sampled again. The portraits use the Usage Insights model"
+" unless the portraits page sets its own. Three accounts are analysed at a "
 "time."
 msgstr ""
 "分析模型是本网关提供的模型。它通过网关自己的 API、使用 **Usage Insights** 的 API key（Admin → Settings "
-"→ Usage Insights）调用，并标记为合成探测，因此这些调用既不会被记录，也不会再被抽样。除非画像页面设置了自己的模型，扫描使用 Usage "
+"→ Usage Insights）调用，并标记为合成探测，因此这些调用既不会被记录，也不会再被抽样。除非画像页面设置了自己的模型，画像使用 Usage "
 "Insights 的模型。每次同时分析三个账号。"
 
 #: ../developer/user-portraits.md:5
@@ -137,26 +148,28 @@ msgid "`error`"
 msgstr ""
 
 #: ../developer/user-portraits.md:5
-msgid "The model call failed or its answer was not usable. `error` says why."
-msgstr "模型调用失败或其回答不可用。`error` 说明原因。"
-
-#: ../developer/user-portraits.md:26
 msgid ""
-"The schedule scans each day once. **Scan this day now** on the portraits "
-"page scans any of the last 31 days in the background. It writes the accounts"
-" that have no portrait yet or whose last attempt failed, or every account "
-"with **Rewrite existing portraits**. Only one scan runs at a time. Settings "
-"changes and manual runs are recorded in the audit log."
-msgstr ""
-"计划任务每天只扫描一次。画像页面上的 **Scan this day now** 可在后台扫描最近 31 "
-"天中的任意一天。它写入尚无画像或上次尝试失败的账号；勾选 **Rewrite existing portraits** "
-"时写入所有账号。同一时间只运行一次扫描。设置变更和手动运行会记录在审计日志中。"
+"The model call failed or its answer was not usable. `error` says why. A "
+"sweep tries again after 30 minutes, at most 3 attempts in all."
+msgstr "模型调用失败或其回答不可用。`error` 说明原因。扫描会在 30 分钟后重试，总共最多尝试 3 次。"
 
 #: ../developer/user-portraits.md:28
+msgid ""
+"**Portray this day now** on the portraits page sweeps any of the last 31 "
+"days in the background. It also retries accounts that ran out of attempts, "
+"and with **Rewrite existing portraits** it writes every account over the "
+"line again. Only one sweep runs at a time. Settings changes and manual runs "
+"are recorded in the audit log."
+msgstr ""
+"画像页面上的 **Portray this day now** 可在后台扫描最近 31 天中的任意一天。它也会重试已用完尝试次数的账号；勾选 "
+"**Rewrite existing portraits** "
+"时，会为所有超过阈值的账号重新生成画像。同一时间只运行一次扫描。设置变更和手动运行会记录在审计日志中。"
+
+#: ../developer/user-portraits.md:30
 msgid "Settings"
 msgstr "设置"
 
-#: ../developer/user-portraits.md:30
+#: ../developer/user-portraits.md:32
 msgid "All of these are `site_settings` rows, edited on the portraits page:"
 msgstr "以下均为 `site_settings` 行，在画像页面上编辑："
 
@@ -177,32 +190,32 @@ msgid "`false`"
 msgstr ""
 
 #: ../developer/user-portraits.md:5
-msgid "Scan every day"
-msgstr "每天扫描"
+msgid "Portray accounts"
+msgstr "为账号生成画像"
 
 #: ../developer/user-portraits.md:5
-msgid "`user_portraits_hour_utc`"
+msgid "`user_portraits_min_daily_cost`"
 msgstr ""
 
 #: ../developer/user-portraits.md:5
-msgid "`2`"
+msgid "`1.0`"
 msgstr ""
 
 #: ../developer/user-portraits.md:5
-msgid "The UTC hour from which yesterday is scanned"
-msgstr "从该 UTC 小时起扫描昨天"
+msgid "The spend in a UTC day (USD) at which an account is portrayed"
+msgstr "账号在一个 UTC 日内花费达到该金额（美元）时生成画像"
 
 #: ../developer/user-portraits.md:5
 msgid "`user_portraits_max_users`"
 msgstr ""
 
 #: ../developer/user-portraits.md:5
-msgid "`50`"
+msgid "`100`"
 msgstr ""
 
 #: ../developer/user-portraits.md:5
-msgid "The most accounts scanned per day (1–500), busiest first"
-msgstr "每天最多扫描的账号数（1–500），最繁忙的优先"
+msgid "The most accounts portrayed per day (1–1000), biggest spenders first"
+msgstr "每天最多生成画像的账号数（1–1000），花费最多的优先"
 
 #: ../developer/user-portraits.md:5
 msgid "`user_portraits_model`"
@@ -213,10 +226,11 @@ msgid "unset"
 msgstr "未设置"
 
 #: ../developer/user-portraits.md:5
-msgid "The analysis model for the scan; unset uses the Usage Insights model"
-msgstr "扫描使用的分析模型；未设置时使用 Usage Insights 的模型"
+msgid ""
+"The analysis model for the portraits; unset uses the Usage Insights model"
+msgstr "画像使用的分析模型；未设置时使用 Usage Insights 的模型"
 
-#: ../developer/user-portraits.md:39
+#: ../developer/user-portraits.md:41
 msgid "Reference"
 msgstr "参考"
 
@@ -229,7 +243,7 @@ msgid "Where"
 msgstr "位置"
 
 #: ../developer/user-portraits.md:5
-msgid "The scan"
+msgid "The sweep"
 msgstr "扫描"
 
 #: ../developer/user-portraits.md:5

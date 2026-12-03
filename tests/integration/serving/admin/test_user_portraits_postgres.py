@@ -1,9 +1,10 @@
-"""The daily user portraits against PostgreSQL: one day's scan, end to end.
+"""User portraits against PostgreSQL: the spend-triggered sweep, end to end.
 
-What a mock cannot show: which accounts a day's scan picks, the stats its SQL
-measures, that probes and other days are left out, that an account without
-stored prompts gets stats only, that a failed account is retried and a done
-one is not, and that the portraits leave with their account.
+What a mock cannot show: which accounts a sweep picks (spend over the line,
+from ``user_daily_cost``), the stats its SQL measures, that probes and other
+days are left out, that an account without stored prompts gets stats only,
+that a failed account is retried after a pause and only so often, that a
+done one is not, and that the portraits leave with their account.
 """
 
 from __future__ import annotations
@@ -29,11 +30,17 @@ DAY = date(2001, 3, 4)
 async def _cleanup(pool) -> None:
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM api_logs WHERE request_id LIKE 'portrait-%'")
+        await conn.execute("DELETE FROM user_daily_cost WHERE user_id LIKE $1", f"{PREFIX}%")
         await conn.execute("DELETE FROM users WHERE id LIKE $1", f"{PREFIX}%")
         await conn.execute("DELETE FROM user_portrait_runs WHERE day = $1", DAY)
         await conn.execute(
             "DELETE FROM site_settings WHERE key = ANY($1::text[])",
-            [usage_insights._SETTING_API_KEY, user_portraits.SETTING_MODEL],
+            [
+                usage_insights._SETTING_API_KEY,
+                user_portraits.SETTING_MODEL,
+                user_portraits.SETTING_ENABLED,
+                user_portraits.SETTING_MAX_USERS,
+            ],
         )
 
 
@@ -100,6 +107,28 @@ async def _request(
         )
 
 
+async def _spend(pool, user_id: str, cost: float, day: date = DAY) -> None:
+    """The account's running spend for *day*, as the quota counters keep it."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO user_daily_cost (user_id, day, cost_usd, requests) VALUES ($1, $2, $3, 1) "
+            "ON CONFLICT (user_id, day) DO UPDATE SET cost_usd = EXCLUDED.cost_usd",
+            user_id,
+            day.isoformat(),
+            cost,
+        )
+
+
+async def _setting(pool, key: str, value: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO site_settings (key, value, value_type) VALUES ($1, $2, 'str') "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            key,
+            value,
+        )
+
+
 def _at(hour: int, day: date = DAY) -> datetime:
     return datetime(day.year, day.month, day.day, hour, 15, tzinfo=UTC)
 
@@ -136,28 +165,31 @@ async def _portraits(pool) -> dict[str, dict]:
     return {row["user_id"]: dict(row) for row in rows}
 
 
-async def test_a_day_is_scanned_once_per_active_account(pool, model):
+async def test_only_accounts_over_the_spend_line_are_portrayed(pool, model):
     calls, _ = model
-    busy = await _user(pool, "busy")
-    quiet = await _user(pool, "quiet")
+    big = await _user(pool, "big")
+    small = await _user(pool, "small")
     nocontent = await _user(pool, "nocontent")
-    other_day = await _user(pool, "otherday")
     for hour in (1, 1, 2, 9):
-        await _request(pool, busy, _at(hour))
-    await _request(pool, busy, _at(3), status=500)
-    await _request(pool, busy, _at(4), probe=True, text="probe text must not be read")
-    await _request(pool, quiet, _at(12), text="translate this")
+        await _request(pool, big, _at(hour))
+    await _request(pool, big, _at(3), status=500)
+    await _request(pool, big, _at(4), probe=True, text="probe text must not be read")
+    await _request(pool, small, _at(12), text="translate this")
     await _request(pool, nocontent, _at(5), text=None)
-    await _request(pool, other_day, _at(5, DAY + timedelta(days=1)))
+    await _spend(pool, big, 3.50)
+    await _spend(pool, small, 0.99)
+    await _spend(pool, nocontent, 1.00)
+    # Over the line on another day only.
+    await _spend(pool, small, 5.0, DAY + timedelta(days=1))
 
     result = await user_portraits.run_day(pool, DAY, triggered_by="admin-1")
 
     assert result is not None
-    assert (result.users_total, result.users_done, result.users_failed) == (3, 3, 0)
+    assert (result.users_total, result.users_done, result.users_failed) == (2, 2, 0)
     stored = await _portraits(pool)
-    assert set(stored) == {busy, quiet, nocontent}
+    assert set(stored) == {big, nocontent}
 
-    row = stored[busy]
+    row = stored[big]
     assert row["status"] == "ok"
     assert row["portrait"] == "A developer working on a parser."
     assert row["summary"] == "- Fixed a parser\n- Ran tests"
@@ -179,22 +211,65 @@ async def test_a_day_is_scanned_once_per_active_account(pool, model):
     # No stored prompts: stats only, and no model call for it.
     assert stored[nocontent]["status"] == "no_content"
     assert stored[nocontent]["portrait"] is None
-    assert len(calls) == 2
-    assert all("probe text must not be read" not in c["content"] for c in calls)
-    assert all(c["system_prompt"] == user_portraits.SYSTEM_PROMPT for c in calls)
+    assert len(calls) == 1
+    assert "probe text must not be read" not in calls[0]["content"]
+    assert calls[0]["system_prompt"] == user_portraits.SYSTEM_PROMPT
 
     async with pool.acquire() as conn:
         run = await conn.fetchrow("SELECT * FROM user_portrait_runs WHERE day = $1", DAY)
     assert run["finished_at"] is not None
-    assert (run["users_total"], run["users_done"], run["triggered_by"]) == (3, 3, "admin-1")
+    assert (run["users_total"], run["users_done"], run["triggered_by"]) == (2, 2, "admin-1")
 
 
-async def test_a_failed_account_is_retried_and_a_done_one_is_not(pool, model):
+async def test_an_account_is_portrayed_once_when_it_crosses_the_line(pool, model):
+    """The sweep portrays an account on the first sweep after it crosses, and never again."""
+    calls, _ = model
+    user = await _user(pool, "crossing")
+    await _request(pool, user, _at(8))
+    await _spend(pool, user, 0.40)
+
+    assert (await user_portraits.run_day(pool, DAY)).users_total == 0
+    assert calls == []
+
+    await _spend(pool, user, 1.20)
+    await user_portraits.run_day(pool, DAY)
+    await _spend(pool, user, 9.00)
+    await user_portraits.run_day(pool, DAY)
+
+    assert len(calls) == 1
+    assert (await _portraits(pool))[user]["status"] == "ok"
+
+
+async def test_the_line_and_the_daily_cap_are_settings(pool, model):
+    calls, _ = model
+    users = [await _user(pool, f"cap{i}") for i in range(3)]
+    for i, user in enumerate(users):
+        await _request(pool, user, _at(8))
+        await _spend(pool, user, 0.30 + i)
+    await _setting(pool, user_portraits.SETTING_MIN_COST, "0.25")
+    await _setting(pool, user_portraits.SETTING_MAX_USERS, "2")
+    try:
+        result = await user_portraits.run_day(pool, DAY)
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM site_settings WHERE key = $1", user_portraits.SETTING_MIN_COST
+            )
+
+    # All three are over 0.25; the cap keeps the two biggest spenders.
+    assert result.users_total == 2
+    assert set(await _portraits(pool)) == {users[2], users[1]}
+    assert len(calls) == 2
+
+
+async def test_a_failed_account_is_retried_after_a_pause_and_only_so_often(pool, model):
     calls, fail = model
     good = await _user(pool, "good")
     flaky = await _user(pool, "flaky")
     await _request(pool, good, _at(8), text="write a poem")
     await _request(pool, flaky, _at(8), text="FLAKY request")
+    await _spend(pool, good, 2.0)
+    await _spend(pool, flaky, 2.0)
     fail.add("FLAKY")
 
     first = await user_portraits.run_day(pool, DAY)
@@ -203,15 +278,35 @@ async def test_a_failed_account_is_retried_and_a_done_one_is_not(pool, model):
     assert stored[flaky]["status"] == "error"
     assert "boom" in stored[flaky]["error"]
 
-    fail.clear()
+    # Too soon: the next sweep leaves it alone.
     calls.clear()
+    await user_portraits.run_day(pool, DAY)
+    assert calls == []
+
+    async def _age(attempts: int) -> None:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE user_portraits SET generated_at = NOW() - interval '1 hour', "
+                "attempts = $2 WHERE user_id = $1",
+                flaky,
+                attempts,
+            )
+
+    # Out of attempts: the sweep gives up on it ...
+    await _age(user_portraits.MAX_ATTEMPTS)
+    await user_portraits.run_day(pool, DAY)
+    assert calls == []
+
+    # ... but an administrator's run still tries, and so does a sweep after a pause.
+    await _age(1)
+    fail.clear()
     second = await user_portraits.run_day(pool, DAY)
-    assert (second.users_done, second.users_failed, second.users_skipped) == (2, 0, 1)
+    assert (second.users_done, second.users_failed) == (2, 0)
     assert len(calls) == 1 and "FLAKY" in calls[0]["content"]
-    assert (await _portraits(pool))[flaky]["status"] == "ok"
+    assert (await _portraits(pool))[flaky]["attempts"] == 2
 
     calls.clear()
-    await user_portraits.run_day(pool, DAY, force=True)
+    await user_portraits.run_day(pool, DAY, triggered_by="admin-1", force=True)
     assert len(calls) == 2
 
 
@@ -226,6 +321,7 @@ async def test_the_earlier_portrait_is_handed_to_the_model(pool, model):
             DAY - timedelta(days=3),
         )
     await _request(pool, user, _at(10))
+    await _spend(pool, user, 1.5)
 
     await user_portraits.run_day(pool, DAY)
 
@@ -241,45 +337,35 @@ async def test_no_key_no_run(pool, model):
         await user_portraits.run_day(pool, DAY)
 
 
-async def test_the_schedule_scans_yesterday_once(pool, model, monkeypatch):
-    user = await _user(pool, "scheduled")
-    await _request(pool, user, _at(6))
-    now = datetime(DAY.year, DAY.month, DAY.day, tzinfo=UTC) + timedelta(days=1, hours=3)
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO site_settings (key, value, value_type) VALUES ($1, 'true', 'bool') "
-            "ON CONFLICT (key) DO UPDATE SET value = 'true'",
-            user_portraits.SETTING_ENABLED,
-        )
-    try:
-        ran: list[date] = []
-        real_run_day = user_portraits.run_day
+async def test_the_sweep_covers_today_and_yesterday_and_only_when_on(pool, model):
+    calls, _ = model
+    late = await _user(pool, "late")
+    await _request(pool, late, _at(23))
+    await _spend(pool, late, 1.10)
+    # Ten past midnight the next day: the account crossed at 23:55 yesterday.
+    now = datetime(DAY.year, DAY.month, DAY.day, tzinfo=UTC) + timedelta(days=1, minutes=10)
 
-        async def _counting(pool_, day, **kwargs):
-            ran.append(day)
-            return await real_run_day(pool_, day, **kwargs)
+    await user_portraits.scheduled_job(pool, now=now)
+    assert calls == []  # off by default
 
-        monkeypatch.setattr(user_portraits, "run_day", _counting)
-        await user_portraits.scheduled_job(pool, now=now)
-        await user_portraits.scheduled_job(pool, now=now + timedelta(hours=1))
-    finally:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM site_settings WHERE key = $1", user_portraits.SETTING_ENABLED
-            )
+    await _setting(pool, user_portraits.SETTING_ENABLED, "true")
+    await user_portraits.scheduled_job(pool, now=now)
+    await user_portraits.scheduled_job(pool, now=now + timedelta(minutes=10))
 
-    assert ran == [DAY]
-    assert (await _portraits(pool))[user]["status"] == "ok"
+    assert len(calls) == 1
+    assert (await _portraits(pool))[late]["status"] == "ok"
 
 
 async def test_portraits_leave_with_their_account(pool, model):
     user = await _user(pool, "leaving")
     await _request(pool, user, _at(7))
+    await _spend(pool, user, 2.0)
     await user_portraits.run_day(pool, DAY)
     assert user in await _portraits(pool)
 
     async with pool.acquire() as conn:
         await conn.execute("DELETE FROM api_logs WHERE user_id = $1", user)
+        await conn.execute("DELETE FROM user_daily_cost WHERE user_id = $1", user)
         await conn.execute("DELETE FROM users WHERE id = $1", user)
 
     assert user not in await _portraits(pool)

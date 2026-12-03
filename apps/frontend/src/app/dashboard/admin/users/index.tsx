@@ -385,7 +385,7 @@ export default function UsersTab() {
   };
 
   return (
-    <div className="mt-6 space-y-4">
+    <div className="space-y-4">
       <SummaryCards onCardClick={onCardClick} activeView={filterState.view} />
 
       <UserTagsPanel

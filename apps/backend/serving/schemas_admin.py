@@ -1571,10 +1571,12 @@ class UsageInsightsSamplesResponse(BaseModel):
 
 
 class UserPortraitSettings(BaseModel):
-    """The daily user-portrait scan's settings (GET /admin/user-portraits/settings)."""
+    """The user-portrait sweep's settings (GET /admin/user-portraits/settings)."""
 
     enabled: bool
-    hour_utc: int
+    #: An account is portrayed once its spend for the UTC day reaches this (USD).
+    min_daily_cost: float
+    #: The most accounts portrayed per day.
     max_users: int
     model_override: str | None = None
     #: The model the scan uses: the override, else the Usage Insights model.
@@ -1590,13 +1592,18 @@ class UserPortraitSettingsUpdate(BaseModel):
     """
 
     enabled: bool | None = None
-    hour_utc: int | None = Field(None, ge=0, le=23)
-    max_users: int | None = Field(None, ge=1, le=500)
+    min_daily_cost: float | None = Field(None, ge=0.01, le=10_000)
+    max_users: int | None = Field(None, ge=1, le=1_000)
     model_override: str | None = Field(None, max_length=200)
 
 
 class UserPortraitRun(BaseModel):
-    """One day's scan, as ``user_portrait_runs`` records it."""
+    """The latest sweep of one day, as ``user_portrait_runs`` records it.
+
+    ``users_total``: accounts over the spend line that day (within the daily
+    cap); ``users_done``: those portrayed; ``users_failed``: those whose latest
+    attempt failed.
+    """
 
     day: date
     started_at: datetime | None = None
@@ -1639,8 +1646,9 @@ class UserPortraitDay(BaseModel):
 class UserPortraitRunRequest(BaseModel):
     """Body for POST /admin/user-portraits/run.
 
-    ``day`` defaults to yesterday (UTC). ``force`` writes again the accounts
-    already portrayed that day; otherwise only missing and failed ones run.
+    ``day`` defaults to today (UTC). The accounts over the spend line that day
+    without a portrait, or whose attempts failed, are portrayed; ``force``
+    writes the portrayed ones again too.
     """
 
     day: date | None = None
@@ -1648,7 +1656,7 @@ class UserPortraitRunRequest(BaseModel):
 
 
 class UserPortraitRunStarted(BaseModel):
-    """Response for POST /admin/user-portraits/run: the scan runs in the background."""
+    """Response for POST /admin/user-portraits/run: the sweep runs in the background."""
 
     day: date
     started: bool

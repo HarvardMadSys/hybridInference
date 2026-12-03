@@ -1,14 +1,17 @@
-"""Admin endpoints for the daily user portraits (:mod:`serving.admin.user_portraits`).
+"""Admin endpoints for the user portraits (:mod:`serving.admin.user_portraits`).
 
-- ``GET/PUT /admin/user-portraits/settings``: turn the daily scan on, its hour,
-  how many accounts it covers, and an optional model for it alone.
-- ``GET /admin/user-portraits/runs``: the recent days' scans.
+- ``GET/PUT /admin/user-portraits/settings``: turn the sweep on, the daily
+  spend that triggers a portrait, how many accounts a day may get one, and an
+  optional model for the portraits alone.
+- ``GET /admin/user-portraits/runs``: the recent days' sweeps.
 - ``GET /admin/user-portraits?day=``: every portrait written for one day,
-  riskiest and busiest first.
+  riskiest and biggest spenders first.
 - ``GET /admin/user-portraits/users/{user_id}``: one account's recent days.
-- ``POST /admin/user-portraits/run``: scan a day now, in the background.
+- ``POST /admin/user-portraits/run``: sweep a day now, in the background.
 
-Settings changes and manual runs are recorded in the audit log.
+These are the only routes that read portraits, and every one requires an
+administrator: an account never sees its own portrait. Settings changes and
+manual runs are recorded in the audit log.
 """
 
 from __future__ import annotations
@@ -84,7 +87,7 @@ async def _settings(conn) -> UserPortraitSettings:
     api_key, model = await portraits._analysis_provider(conn, config)
     return UserPortraitSettings(
         enabled=config.enabled,
-        hour_utc=config.hour_utc,
+        min_daily_cost=config.min_daily_cost,
         max_users=config.max_users,
         model_override=config.model_override,
         effective_model=model,
@@ -116,8 +119,8 @@ async def update_user_portrait_settings(
     rows: list[tuple[str, str, str]] = []
     if payload.enabled is not None:
         rows.append((portraits.SETTING_ENABLED, "true" if payload.enabled else "false", "bool"))
-    if payload.hour_utc is not None:
-        rows.append((portraits.SETTING_HOUR, str(payload.hour_utc), "int"))
+    if payload.min_daily_cost is not None:
+        rows.append((portraits.SETTING_MIN_COST, str(payload.min_daily_cost), "float"))
     if payload.max_users is not None:
         rows.append((portraits.SETTING_MAX_USERS, str(payload.max_users), "int"))
     clear_model = payload.model_override is not None and not payload.model_override.strip()
@@ -144,7 +147,7 @@ async def list_user_portrait_runs(
     _admin_id: str = Depends(verify_admin_access),
     db_logger=Depends(get_db_logger),
 ) -> list[UserPortraitRun]:
-    """The most recent days' scans, newest first."""
+    """The most recent days' sweeps, newest first."""
     async with _pool(db_logger).acquire() as conn:
         rows = await conn.fetch(
             "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
@@ -160,7 +163,7 @@ async def list_user_portraits(
     _admin_id: str = Depends(verify_admin_access),
     db_logger=Depends(get_db_logger),
 ) -> UserPortraitDay:
-    """Every portrait of one day: riskiest first, then the busiest accounts."""
+    """Every portrait of one day: riskiest first, then the biggest spenders."""
     async with _pool(db_logger).acquire() as conn:
         if day is None:
             day = await conn.fetchval(
@@ -168,7 +171,7 @@ async def list_user_portraits(
                 "(SELECT max(day) FROM user_portrait_runs))"
             )
         if day is None:
-            day = datetime.now(UTC).date() - timedelta(days=1)
+            day = datetime.now(UTC).date()
         run = await conn.fetchrow(
             "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
             "triggered_by, error FROM user_portrait_runs WHERE day = $1",
@@ -177,7 +180,7 @@ async def list_user_portraits(
         rows = await conn.fetch(
             f"SELECT {_PORTRAIT_COLUMNS} FROM user_portraits p "
             "JOIN users u ON u.id = p.user_id WHERE p.day = $1 "
-            f"ORDER BY {_RISK_ORDER}, COALESCE((p.stats->>'requests')::bigint, 0) DESC, p.user_id",
+            f"ORDER BY {_RISK_ORDER}, COALESCE((p.stats->>'cost_usd')::float8, 0) DESC, p.user_id",
             day,
         )
     return UserPortraitDay(
@@ -224,14 +227,15 @@ async def run_user_portraits(
     actor: AuditActor = Depends(get_admin_audit_actor),
     db_logger=Depends(get_db_logger),
 ) -> UserPortraitRunStarted:
-    """Scan one day now. Runs in the background; poll the day for progress.
+    """Sweep one day now. Runs in the background; poll the day for progress.
 
-    Works whether or not the daily schedule is on. Only the accounts without a
-    portrait for the day (or whose last attempt failed) run, unless ``force``.
+    Works whether or not the sweep is on. The accounts over the spend line
+    that day without a portrait, or whose attempts failed, are portrayed;
+    ``force`` writes the portrayed ones again too.
     """
     pool = _pool(db_logger)
     today = datetime.now(UTC).date()
-    day = payload.day or today - timedelta(days=1)
+    day = payload.day or today
     if day > today:
         raise HTTPException(400, "That day has not started yet.")
     if day < today - timedelta(days=MAX_RUN_AGE_DAYS):
@@ -243,7 +247,7 @@ async def run_user_portraits(
         if not api_key:
             raise HTTPException(
                 400,
-                "No analysis API key configured. The scan runs through this gateway, "
+                "No analysis API key configured. Portraits are written through this gateway, "
                 "so add one of its own API keys in Admin → Settings → Usage Insights.",
             )
         running = await conn.fetchval(
@@ -252,7 +256,7 @@ async def run_user_portraits(
             RUNNING_FOR,
         )
     if running is not None:
-        raise HTTPException(409, f"A scan of {running.isoformat()} is still running.")
+        raise HTTPException(409, f"A sweep of {running.isoformat()} is still running.")
 
     await log_admin_action(
         db_logger,

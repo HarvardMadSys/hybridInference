@@ -26,7 +26,7 @@ import { UserPortraitsTab } from './UserPortraitsTab';
 
 const SETTINGS: UserPortraitSettings = {
   enabled: false,
-  hour_utc: 2,
+  min_daily_cost: 1,
   max_users: 50,
   model_override: null,
   effective_model: 'glm-5.1',
@@ -102,7 +102,7 @@ describe('UserPortraitsTab', () => {
     expect(screen.getByText('risk: high')).toBeVisible();
     expect(screen.getAllByText(/120 requests · 2 errors · 53K tokens/)).toHaveLength(2);
     expect(
-      screen.getByText(/Scanned .*: 2 of 2 accounts \(started by the schedule\)/),
+      screen.getByText(/Last sweep .*: 2 of 2 accounts over the line portrayed \(by the sweep\)/),
     ).toBeVisible();
     expect(screen.getByRole('link', { name: 'ada@example.edu' })).toHaveAttribute(
       'href',
@@ -124,42 +124,50 @@ describe('UserPortraitsTab', () => {
     expect(screen.queryByText('bot@example.com')).toBeNull();
   });
 
-  it('scans the chosen day on request', async () => {
+  it('portrays the chosen day on request', async () => {
     render(<UserPortraitsTab />);
     await screen.findByText('ada@example.edu');
     fireEvent.click(screen.getByLabelText('Rewrite existing portraits'));
-    fireEvent.click(screen.getByRole('button', { name: 'Scan this day now' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Portray this day now' }));
     await waitFor(() =>
       expect(runUserPortraits).toHaveBeenCalledWith({ day: '2026-12-02', force: true }),
     );
   });
 
-  it('saves the schedule', async () => {
+  it('saves the spend line', async () => {
     vi.mocked(updateUserPortraitSettings).mockResolvedValue({ ...SETTINGS, enabled: true });
     render(<UserPortraitsTab />);
     await screen.findByText('ada@example.edu');
     const save = screen.getByRole('button', { name: 'Save' });
     expect(save).toBeDisabled();
 
-    fireEvent.click(screen.getByLabelText('Scan every day'));
+    fireEvent.click(screen.getByLabelText('Portray accounts'));
+    fireEvent.change(screen.getByLabelText('Daily spend ($)'), { target: { value: '2.5' } });
     fireEvent.click(save);
     await waitFor(() =>
       expect(updateUserPortraitSettings).toHaveBeenCalledWith({
         enabled: true,
-        hour_utc: 2,
+        min_daily_cost: 2.5,
         max_users: 50,
         model_override: '',
       }),
     );
   });
 
-  it('says why no scan can run without an analysis key', async () => {
+  it('says why no portrait can be written without an analysis key', async () => {
     vi.mocked(getUserPortraitSettings).mockResolvedValue({
       ...SETTINGS,
       api_key_configured: false,
     });
     render(<UserPortraitsTab />);
     expect(await screen.findByText(/No analysis API key is set/)).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Scan this day now' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Portray this day now' })).toBeDisabled();
+  });
+});
+
+describe('UserPortraitsTab: who sees it', () => {
+  it('says that only administrators see portraits', async () => {
+    render(<UserPortraitsTab />);
+    expect(await screen.findByText(/Only administrators see these\./)).toBeVisible();
   });
 });

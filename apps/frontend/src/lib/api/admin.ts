@@ -1743,7 +1743,8 @@ export async function updateUsageInsightsSettings(
   return jsonOrThrow<UsageInsightsSettings>(resp);
 }
 
-// Daily user portraits: a model-written picture of each active account per UTC day.
+// User portraits: a model-written picture of each account whose UTC-day spend
+// reaches a line. Administrators only: an account never sees its own.
 export interface UserPortraitStats {
   requests?: number;
   errors?: number;
@@ -1798,7 +1799,8 @@ export interface UserPortraitDay {
 
 export interface UserPortraitSettings {
   enabled: boolean;
-  hour_utc: number;
+  /** An account is portrayed once its spend for the UTC day reaches this (USD). */
+  min_daily_cost: number;
   max_users: number;
   model_override: string | null;
   effective_model: string;
@@ -1807,7 +1809,7 @@ export interface UserPortraitSettings {
 
 export interface UserPortraitSettingsUpdate {
   enabled?: boolean;
-  hour_utc?: number;
+  min_daily_cost?: number;
   max_users?: number;
   /** '' clears the override, so the Usage Insights model is used. */
   model_override?: string;
@@ -1849,7 +1851,7 @@ export async function getUserPortraitHistory(userId: string, limit = 14): Promis
   return jsonOrThrow<UserPortrait[]>(resp);
 }
 
-/** Starts a background scan of one UTC day (yesterday when omitted). */
+/** Starts a background sweep of one UTC day (today when omitted). */
 export async function runUserPortraits(
   req: { day?: string; force?: boolean } = {},
 ): Promise<{ day: string; started: boolean }> {

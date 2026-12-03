@@ -7,7 +7,9 @@ The scan itself runs against PostgreSQL in
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, date, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -63,13 +65,9 @@ class TestParseResult:
 
 
 class TestSchedule:
-    def test_due_only_when_on_and_after_the_hour(self):
-        on = up.PortraitConfig(enabled=True, hour_utc=2)
-        assert up.due_day(on, datetime(2026, 12, 3, 1, 41, tzinfo=UTC)) is None
-        assert up.due_day(on, datetime(2026, 12, 3, 2, 41, tzinfo=UTC)) == date(2026, 12, 2)
-        assert up.due_day(on, datetime(2026, 12, 3, 23, 41, tzinfo=UTC)) == date(2026, 12, 2)
-        off = up.PortraitConfig(enabled=False, hour_utc=0)
-        assert up.due_day(off, datetime(2026, 12, 3, 5, tzinfo=UTC)) is None
+    def test_a_sweep_covers_today_and_yesterday(self):
+        now = datetime(2026, 12, 3, 0, 4, tzinfo=UTC)
+        assert up.sweep_days(now) == [date(2026, 12, 3), date(2026, 12, 2)]
 
     @pytest.mark.asyncio
     async def test_config_falls_back_on_malformed_values(self):
@@ -77,7 +75,7 @@ class TestSchedule:
         conn.fetch = AsyncMock(
             return_value=[
                 {"key": up.SETTING_ENABLED, "value": "TRUE"},
-                {"key": up.SETTING_HOUR, "value": "25"},
+                {"key": up.SETTING_MIN_COST, "value": "-1"},
                 {"key": up.SETTING_MAX_USERS, "value": "abc"},
                 {"key": up.SETTING_MODEL, "value": "  "},
             ]
@@ -85,10 +83,17 @@ class TestSchedule:
         config = await up.load_config(conn)
         assert config == up.PortraitConfig(
             enabled=True,
-            hour_utc=up.DEFAULT_HOUR_UTC,
+            min_daily_cost=up.DEFAULT_MIN_DAILY_COST,
             max_users=up.DEFAULT_MAX_USERS,
             model_override=None,
         )
+
+    @pytest.mark.asyncio
+    async def test_config_reads_a_fractional_line(self):
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[{"key": up.SETTING_MIN_COST, "value": "2.5"}])
+        assert (await up.load_config(conn)).min_daily_cost == 2.5
+        assert up.DEFAULT_MIN_DAILY_COST == 1.0
 
     def test_the_content_carries_stats_sample_and_earlier_portrait(self):
         content = up.build_content(
@@ -100,3 +105,28 @@ class TestSchedule:
         assert "### Request 1" in content
         first = up.build_content(date(2026, 12, 2), {}, "", 0, None)
         assert "Earlier portrait: none" in first
+
+
+#: SQL that reads or writes either table.
+_READS_PORTRAITS = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+user_portrait(?:s|_runs)\b", re.IGNORECASE
+)
+
+
+def test_only_the_admin_modules_read_portraits():
+    """Portraits are for administrators: no other backend module may read the table.
+
+    A user-facing route, export or account page that read ``user_portraits``
+    would show an account the model's portrait of it.
+    """
+    root = Path(__file__).resolve().parents[4] / "apps" / "backend" / "serving"
+    allowed = {
+        root / "admin" / "user_portraits.py",
+        root / "servers" / "routers" / "admin" / "user_portraits.py",
+    }
+    readers = sorted(
+        str(path.relative_to(root))
+        for path in root.rglob("*.py")
+        if path not in allowed and _READS_PORTRAITS.search(path.read_text(encoding="utf-8"))
+    )
+    assert readers == []
