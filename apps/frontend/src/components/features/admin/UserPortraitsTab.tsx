@@ -8,6 +8,7 @@ import {
   listUserPortraitRuns,
   runUserPortraits,
   updateUserPortraitSettings,
+  type UserPortrait,
   type UserPortraitDay,
   type UserPortraitRun,
   type UserPortraitSettings,
@@ -31,6 +32,56 @@ import { UserPortraitCard } from './UserPortraitCard';
 const POLL_MS = 5000;
 
 type RiskFilter = 'all' | 'flagged' | 'high';
+
+const RISK_RANK: Record<string, number> = { high: 3, medium: 2, low: 1, none: 0 };
+
+function tokensOf(p: UserPortrait): number {
+  return (p.stats?.prompt_tokens ?? 0) + (p.stats?.completion_tokens ?? 0);
+}
+
+/** The orders the list can take. Each key reads a number (or text) from a portrait. */
+const SORTS = {
+  risk: { label: 'Risk', value: (p: UserPortrait) => (p.risk ? (RISK_RANK[p.risk] ?? 0) : -1) },
+  cost: { label: 'Spend', value: (p: UserPortrait) => p.stats?.cost_usd ?? 0 },
+  requests: { label: 'Requests', value: (p: UserPortrait) => p.stats?.requests ?? 0 },
+  tokens: { label: 'Tokens', value: tokensOf },
+  errors: { label: 'Errors', value: (p: UserPortrait) => p.stats?.errors ?? 0 },
+  tool_requests: {
+    label: 'Requests with tool calls',
+    value: (p: UserPortrait) => p.stats?.tool_requests ?? 0,
+  },
+  sessions: { label: 'Sessions', value: (p: UserPortrait) => p.stats?.sessions ?? 0 },
+  active_hours: { label: 'Active hours', value: (p: UserPortrait) => p.stats?.active_hours ?? 0 },
+  account: {
+    label: 'Account',
+    value: (p: UserPortrait) => (p.email || p.user_name || p.user_id).toLowerCase(),
+  },
+  generated_at: { label: 'Written', value: (p: UserPortrait) => p.generated_at ?? '' },
+} satisfies Record<string, { label: string; value: (p: UserPortrait) => number | string }>;
+
+export type PortraitSort = keyof typeof SORTS;
+
+/**
+ * The portraits in the chosen order. Text sorts A→Z when ascending, numbers
+ * small→large; ties fall back to spend (most first), then the account id, so
+ * the order is stable between polls.
+ */
+export function sortPortraits(
+  portraits: UserPortrait[],
+  sort: PortraitSort,
+  direction: 'asc' | 'desc',
+): UserPortrait[] {
+  const read = SORTS[sort].value;
+  const sign = direction === 'asc' ? 1 : -1;
+  const compare = (a: number | string, b: number | string) =>
+    typeof a === 'string' || typeof b === 'string' ? String(a).localeCompare(String(b)) : a - b;
+  return [...portraits].sort(
+    (a, b) =>
+      sign * compare(read(a), read(b)) ||
+      (b.stats?.cost_usd ?? 0) - (a.stats?.cost_usd ?? 0) ||
+      a.user_id.localeCompare(b.user_id),
+  );
+}
 
 function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
@@ -202,6 +253,8 @@ export function UserPortraitsTab() {
   const [force, setForce] = useState(false);
   const [risk, setRisk] = useState<RiskFilter>('all');
   const [query, setQuery] = useState('');
+  const [sort, setSort] = useState<PortraitSort>('risk');
+  const [direction, setDirection] = useState<'asc' | 'desc'>('desc');
   const mounted = useRef(true);
 
   const load = useCallback(async (which: string | null, quiet = false) => {
@@ -257,7 +310,7 @@ export function UserPortraitsTab() {
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (data?.portraits ?? []).filter((p) => {
+    const matching = (data?.portraits ?? []).filter((p) => {
       if (risk === 'flagged' && (!p.risk || p.risk === 'none')) return false;
       if (risk === 'high' && p.risk !== 'high') return false;
       if (!q) return true;
@@ -265,7 +318,8 @@ export function UserPortraitsTab() {
         .filter(Boolean)
         .some((text) => (text as string).toLowerCase().includes(q));
     });
-  }, [data, risk, query]);
+    return sortPortraits(matching, sort, direction);
+  }, [data, risk, query, sort, direction]);
 
   const counts = useMemo(() => {
     const all = data?.portraits ?? [];
@@ -361,11 +415,44 @@ export function UserPortraitsTab() {
             {label}
           </button>
         ))}
+        <label className="ml-auto flex items-center gap-1.5 text-[12px] text-gray-600">
+          Sort by
+          <select
+            aria-label="Sort portraits by"
+            className={`${CONTROL} w-48`}
+            value={sort}
+            onChange={(e) => {
+              const next = e.target.value as PortraitSort;
+              setSort(next);
+              // Text reads best A→Z; every number, largest first.
+              setDirection(next === 'account' ? 'asc' : 'desc');
+            }}
+          >
+            {(Object.keys(SORTS) as PortraitSort[]).map((key) => (
+              <option key={key} value={key}>
+                {SORTS[key].label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className={BUTTON_SECONDARY}
+          aria-label={
+            direction === 'desc'
+              ? 'Descending: click for ascending'
+              : 'Ascending: click for descending'
+          }
+          title={direction === 'desc' ? 'Descending' : 'Ascending'}
+          onClick={() => setDirection((d) => (d === 'desc' ? 'asc' : 'desc'))}
+        >
+          {direction === 'desc' ? '↓' : '↑'}
+        </button>
         <input
           type="search"
           aria-label="Search portraits"
           placeholder="Search account, label, topic or text"
-          className={`${CONTROL} ml-auto w-64`}
+          className={`${CONTROL} w-64`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />

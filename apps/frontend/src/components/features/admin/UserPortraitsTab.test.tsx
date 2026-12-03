@@ -111,6 +111,58 @@ describe('UserPortraitsTab', () => {
     );
   });
 
+  it('opens the account in Users from each card', async () => {
+    render(<UserPortraitsTab />);
+    await screen.findByText('ada@example.edu');
+    expect(screen.getByRole('link', { name: 'Open account bot@example.com' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/users?q=u-2&open=u-2',
+    );
+  });
+
+  it('sorts by risk first, then by the chosen measure either way', async () => {
+    vi.mocked(getUserPortraitDay).mockResolvedValue({
+      ...DAY,
+      portraits: [
+        portrait({
+          user_id: 'u-a',
+          email: 'a@x.io',
+          risk: 'none',
+          stats: { requests: 900, cost_usd: 2 },
+        }),
+        portrait({
+          user_id: 'u-b',
+          email: 'b@x.io',
+          risk: 'high',
+          stats: { requests: 10, cost_usd: 1 },
+        }),
+        portrait({
+          user_id: 'u-c',
+          email: 'c@x.io',
+          risk: 'medium',
+          stats: { requests: 300, cost_usd: 5 },
+        }),
+      ],
+    });
+    render(<UserPortraitsTab />);
+    await screen.findByText('a@x.io');
+    const order = () =>
+      screen
+        .getAllByRole('link', { name: /^Open account / })
+        .map((a) => a.getAttribute('aria-label')!.replace('Open account ', ''));
+
+    expect(order()).toEqual(['b@x.io', 'c@x.io', 'a@x.io']);
+
+    fireEvent.change(screen.getByLabelText('Sort portraits by'), { target: { value: 'requests' } });
+    expect(order()).toEqual(['a@x.io', 'c@x.io', 'b@x.io']);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Descending/ }));
+    expect(order()).toEqual(['b@x.io', 'c@x.io', 'a@x.io']);
+
+    fireEvent.change(screen.getByLabelText('Sort portraits by'), { target: { value: 'account' } });
+    expect(order()).toEqual(['a@x.io', 'b@x.io', 'c@x.io']);
+  });
+
   it('filters to flagged accounts and by text', async () => {
     render(<UserPortraitsTab />);
     await screen.findByText('ada@example.edu');

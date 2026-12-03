@@ -4,6 +4,7 @@ import Link from 'next/link';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
+import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import type { UserPortrait, UserPortraitRisk } from '@/lib/api/admin';
 import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
 
@@ -58,7 +59,7 @@ export function UserPortraitCard({
       <header className="flex flex-wrap items-center gap-2">
         {showUser ? (
           <Link
-            href={`/dashboard/admin/users?q=${encodeURIComponent(portrait.user_id)}&open=${encodeURIComponent(portrait.user_id)}`}
+            href={userDetailHref(portrait.user_id)}
             className="text-[13px] font-semibold text-gray-900 hover:underline"
           >
             {label}
@@ -78,6 +79,16 @@ export function UserPortraitCard({
             {topic}
           </span>
         ))}
+        {showUser && (
+          <Link
+            href={userDetailHref(portrait.user_id)}
+            aria-label={`Open account ${label}`}
+            title="Open the account in Users to suspend it or change its limits"
+            className="ml-auto rounded-md border border-gray-200 px-2.5 py-1 text-[12px] font-medium text-gray-700 hover:bg-gray-50"
+          >
+            Open account →
+          </Link>
+        )}
       </header>
 
       {portrait.labels.length > 0 && (
