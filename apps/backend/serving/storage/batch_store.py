@@ -3407,15 +3407,22 @@ class BatchStore:
         return _batch_row(row)
 
     async def fail_validation(
-        self, *, batch_id: str, worker_id: str | None, errors: dict[str, Any]
+        self,
+        *,
+        batch_id: str,
+        worker_id: str | None,
+        errors: dict[str, Any] | None,
+        error: dict[str, Any] | None = None,
     ) -> bool:
         """Fail a batch whose input did not validate: nothing of it ever runs.
 
         Its staged items are removed, it counts no request, and it is final
-        (``failed``) with ``validation_error`` holding the problems found. A
-        batch cancelled or expired while it was validated ends that way
-        instead (``errors`` is then ignored). With ``worker_id`` None, as from
-        the sweep, any lease is taken over.
+        (``failed``) with ``validation_error`` holding the problems found, or
+        with ``error`` saying why the whole batch failed when the input was
+        never judged (its key no longer authenticates). A batch cancelled or
+        expired while it was validated ends that way instead (``errors`` and
+        ``error`` are then ignored). With ``worker_id`` None, as from the
+        sweep, any lease is taken over.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
@@ -3438,12 +3445,15 @@ class BatchStore:
                 SET request_count = 0, completed_count = 0, failed_count = 0,
                     cancelled_count = 0, expired_count = 0,
                     validation_error = CASE WHEN $2 = 'failed' THEN $3::jsonb END,
+                    error = CASE WHEN $2 = 'failed' THEN COALESCE($4::jsonb, error)
+                                 ELSE error END,
                     phase = 'runnable', work_owner = NULL, work_expires_at = NULL
                 WHERE id = $1
                 """,
                 batch_id,
                 final,
                 _dump_json(errors),
+                _dump_json(error),
             )
             await self._finalize(conn, batch_id, final)
         return True
