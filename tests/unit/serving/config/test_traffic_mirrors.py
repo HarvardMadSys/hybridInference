@@ -127,6 +127,44 @@ def test_a_row_that_is_not_an_object_is_refused(raw):
 
 
 @pytest.mark.parametrize(
+    ("field", "moment"),
+    [
+        # Each is a valid ISO date and time, but has no UTC equivalent: encoding
+        # it would raise, so a save or stop of the row could never be written.
+        ("expires_at", "9999-12-31T23:00:00-05:00"),
+        ("created_at", "0001-01-01T00:00:00+05:00"),
+        ("updated_at", "9999-12-31T23:59:59-00:01"),
+    ],
+)
+def test_a_moment_without_a_utc_equivalent_is_refused(field, moment):
+    payload = _payload()
+    payload[field] = moment
+    with pytest.raises(ValueError, match=f"{field} is out of range"):
+        decode_test(json.dumps(payload))
+    with pytest.raises(ValueError, match=f"{field} is out of range"):
+        _test(**{field: datetime.fromisoformat(moment)})
+
+
+def test_a_stored_version_leaves_room_for_the_next_write():
+    last = _test(version=tm.MAX_VERSION - 1)
+    assert decode_test(encode_test(last)) == last
+    # The stop or save of that row can still be written...
+    written = dataclasses.replace(last, state="stopped", version=last.version + 1)
+    # ...but a row at the highest version never runs: nothing could follow it.
+    with pytest.raises(ValueError, match="version must be between"):
+        decode_test(encode_test(written))
+
+
+def test_results_begin_when_the_test_was_created_unless_that_lies_ahead():
+    assert _test().results_since(NOW) == NOW
+    assert _test(created_at=None).results_since(NOW) == tm.RESULTS_EPOCH
+    # A creation time still to come (a restored or hand-edited row) would hide
+    # every result, and the spend the daily caps count, until then.
+    ahead = _test(created_at=NOW + timedelta(days=365))
+    assert ahead.results_since(NOW) == tm.RESULTS_EPOCH
+
+
+@pytest.mark.parametrize(
     ("target", "message"),
     [
         (MirrorTarget(mode="route", model="glm-4.6"), "needs the route_id"),
@@ -387,6 +425,48 @@ async def test_a_cleared_test_is_gone_at_once():
 
     assert resolver.get_record("glm-new-engine") is None
     assert resolver.tests_for_model("glm-4.6", now=NOW) == ()
+
+
+async def test_a_write_that_finishes_late_never_undoes_a_newer_one():
+    resolver = TrafficMirrorResolver(_Store([]), clock=_Clock())
+    await resolver.load_all()
+    saved, stopped = _test(version=2), _test(state="stopped", version=3)
+
+    # The stop committed after the save, but its reply came back first.
+    resolver.set_test(stopped)
+    resolver.set_test(saved)
+
+    assert resolver.get_record("glm-new-engine").test == stopped
+    assert resolver.tests_for_model("glm-4.6", now=NOW) == ()
+
+
+async def test_a_save_that_lost_to_a_delete_does_not_bring_the_test_back():
+    resolver = TrafficMirrorResolver(_Store([_row(_test())]), clock=_Clock())
+    await resolver.load_all()
+
+    token = resolver.write_token()  # the save begins
+    resolver.clear_test("glm-new-engine")  # a delete lands while it waits
+    resolver.set_test(_test(version=2), token=token)
+
+    assert resolver.get_record("glm-new-engine") is None
+    assert resolver.tests_for_model("glm-4.6", now=NOW) == ()
+
+    # A save that began after the delete is published.
+    resolver.set_test(_test(version=1), token=resolver.write_token())
+    assert resolver.get_record("glm-new-engine").test == _test(version=1)
+
+
+async def test_a_test_created_again_replaces_the_old_one_whatever_its_version():
+    old = _test(version=5)
+    resolver = TrafficMirrorResolver(_Store([_row(old)]), clock=_Clock())
+    await resolver.load_all()
+
+    # Deleted and created again by another process: a lower version, but
+    # another creation, so the versions do not compare.
+    again = _test(version=1, state="stopped", created_at=NOW + timedelta(hours=1))
+    resolver.set_test(again)
+
+    assert resolver.get_record("glm-new-engine").test == again
 
 
 async def test_the_stored_ids_include_unreadable_rows_and_fail_soft():

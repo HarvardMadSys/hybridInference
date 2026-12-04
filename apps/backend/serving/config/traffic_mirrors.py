@@ -65,9 +65,14 @@ SALT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 #: How long a test runs when nobody says, and the longest it may be set to run.
 DEFAULT_EXPIRY = timedelta(days=7)
+#: Where the results of a test with no usable creation time begin.
+RESULTS_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_EXPIRY = timedelta(days=30)
 #: Tests a deployment may hold, and running tests one source model may have.
 MAX_TESTS = 50
+#: The highest version a test may hold. A stored row must be below it, so that
+#: the next save or stop of what was read can always be written.
+MAX_VERSION = 2**53
 MAX_RUNNING_PER_SOURCE = 3
 #: Seconds without a successful reload after which no test runs.
 STALE_AFTER_SECONDS = 60.0
@@ -146,6 +151,12 @@ def _number(value: Any, name: str, low: float, high: float) -> float:
 def _moment(value: Any, name: str) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None:
         _fail(f"{name} must be a date and time with a time zone")
+    try:
+        # What encode_test writes; a moment whose offset carries it past the
+        # range of datetime (year 1 or 9999) has none, and could never be saved.
+        value.astimezone(UTC)
+    except (OverflowError, ValueError):
+        _fail(f"{name} is out of range")
     return value
 
 
@@ -324,13 +335,25 @@ class TrafficMirrorTest:
         _choice(self.state, "state", STATES)
         _flag(self.store_text, "store_text")
         _flag(self.allow_shared_capacity, "allow_shared_capacity")
-        _integer(self.version, "version", 1, 2**53)
+        _integer(self.version, "version", 1, MAX_VERSION)
         for name in ("created_at", "updated_at"):
             if getattr(self, name) is not None:
                 _moment(getattr(self, name), name)
         for name in ("created_by", "updated_by"):
             if getattr(self, name) is not None:
                 _text(getattr(self, name), name, MAX_ID_CHARS)
+
+    def results_since(self, now: datetime) -> datetime:
+        """Where this test's results begin: when it was created.
+
+        A ``created_at`` after *now* is ignored. The API never writes one, but a
+        restored or hand-edited row could, and read as is it would hide every
+        result, and the spend the daily caps count, until that moment.
+        """
+        created = self.created_at
+        if created is None or created > now:
+            return RESULTS_EPOCH
+        return created
 
     @property
     def effective_max_in_flight(self) -> int:
@@ -504,6 +527,8 @@ def decode_test(raw: Any) -> TrafficMirrorTest:
         _fail(
             f"mirror test schema version {version!r} is not supported (expected {SCHEMA_VERSION})"
         )
+    # Below the highest a test may hold, so a stop of this row can be written.
+    _integer(payload["version"], "version", 1, MAX_VERSION - 1)
     target = _object(payload["target"], "target", _TARGET_KEYS)
     filters = _object(payload["filters"], "filters", _FILTER_KEYS)
     caps = _object(payload["caps"], "caps", _CAP_KEYS)
@@ -658,6 +683,13 @@ class TrafficMirrorResolver:
     that was just stopped. A fenced reload is dropped; the next one picks up
     what it missed.
 
+    Two admin writes in one process can finish in another order than they
+    committed. :meth:`set_test` therefore never replaces a newer version of the
+    same test (one ``created_at``) with an older one, and drops a write that
+    began before :meth:`clear_test` dropped that test (its ``token``, from
+    :meth:`write_token`): a save that lost the race to a delete must not bring
+    the test back.
+
     A row that does not decode is kept aside with the reason (shown by the
     admin list, so it can be deleted) and never runs.
     """
@@ -669,6 +701,8 @@ class TrafficMirrorResolver:
         self._invalid: dict[str, str] = {}
         self._by_source: dict[str, tuple[TrafficMirrorTest, ...]] = {}
         self._generation = 0
+        #: The generation at which each test id was last dropped locally.
+        self._cleared: dict[str, int] = {}
         self._loaded_at: float | None = None
         self._lock = RLock()
 
@@ -753,15 +787,35 @@ class TrafficMirrorResolver:
         with self._lock:
             return dict(self._invalid)
 
+    def write_token(self) -> int:
+        """Mark the start of an admin write, for :meth:`set_test`'s ``token``."""
+        with self._lock:
+            return self._generation
+
     def set_test(
         self,
         test: TrafficMirrorTest,
         *,
         updated_at: datetime | None = None,
         updated_by: str | None = None,
+        token: int | None = None,
     ) -> None:
-        """Publish a test after a successful admin write."""
+        """Publish a test after a successful admin write.
+
+        Ignored when the test was dropped locally since ``token`` (taken before
+        the write began), or when a newer version of the same test is already
+        published. A reload settles what either leaves out.
+        """
         with self._lock:
+            if token is not None and self._cleared.get(test.test_id, -1) > token:
+                return
+            held = self._records.get(test.test_id)
+            if (
+                held is not None
+                and held.test.created_at == test.created_at
+                and held.test.version > test.version
+            ):
+                return
             self._generation += 1
             records = dict(self._records)
             records[test.test_id] = TrafficMirrorRecord(
@@ -775,6 +829,7 @@ class TrafficMirrorResolver:
         """Drop a test after an admin delete, or a write whose outcome is unknown."""
         with self._lock:
             self._generation += 1
+            self._cleared[test_id] = self._generation
             if test_id in self._records or test_id in self._invalid:
                 self._records = {k: v for k, v in self._records.items() if k != test_id}
                 self._invalid = {k: v for k, v in self._invalid.items() if k != test_id}

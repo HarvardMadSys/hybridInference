@@ -41,6 +41,8 @@ from serving.config.traffic_mirrors import (
     TRAFFIC_MIRROR_VALUE_TYPE,
     decode_test,
     id_from_setting_key,
+    inactive_reason,
+    validate_for_save,
 )
 
 try:
@@ -287,10 +289,14 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
     if key.startswith(TRAFFIC_MIRROR_SETTING_PREFIX):
         # Read as the gateway reads it: a row it could not read would never run,
         # and is refused here rather than restored as a test that silently does
-        # nothing.
+        # nothing. A test that would run must end in time, as a save requires;
+        # one already expired runs nothing and restores as it was.
         test_id = id_from_setting_key(key)
         try:
             test = decode_test(value)
+            now = datetime.now(UTC)
+            if inactive_reason(test, now) is None:
+                validate_for_save(test, now=now)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
         if test.test_id != test_id:

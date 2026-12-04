@@ -84,6 +84,8 @@ _PURGE_MINUTE = 50
 
 #: Characters an arm's error message keeps.
 ERROR_MAX_CHARS = 2000
+#: The longest finish reason, model id, endpoint id or error class kept.
+LABEL_MAX_CHARS = 256
 
 #: The statuses of a mirror arm that count as the target's success or failure.
 MIRROR_OK_STATUS = "ok"
@@ -564,6 +566,15 @@ def _bounded(text: str | None, max_chars: int) -> str | None:
     return elide_middle(_clean_text(str(text)), max_chars)
 
 
+def _label(text: str | None) -> str | None:
+    """A short value an upstream or an adapter reports, as PostgreSQL TEXT takes it.
+
+    A finish reason or a served model id comes from the provider's reply: a null
+    byte in it would fail the whole write, and its length is the provider's.
+    """
+    return _bounded(text, LABEL_MAX_CHARS)
+
+
 def _int32(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -705,8 +716,8 @@ class TrafficMirrorStore:
             text = outcome.response_text
             values.update(
                 {
-                    f"{arm}_endpoint_id": outcome.endpoint_id,
-                    f"{arm}_served_model_id": outcome.served_model_id,
+                    f"{arm}_endpoint_id": _label(outcome.endpoint_id),
+                    f"{arm}_served_model_id": _label(outcome.served_model_id),
                     f"{arm}_latency_ms": _int32(outcome.latency_ms),
                     f"{arm}_ttft_ms": _int32(outcome.ttft_ms),
                     f"{arm}_prompt_tokens": _int32(outcome.prompt_tokens),
@@ -714,7 +725,7 @@ class TrafficMirrorStore:
                     f"{arm}_reasoning_tokens": _int32(outcome.reasoning_tokens),
                     f"{arm}_cache_read_tokens": _int32(outcome.cache_read_tokens),
                     f"{arm}_cost_usd": _cost(outcome.cost_usd),
-                    f"{arm}_finish_reason": outcome.finish_reason,
+                    f"{arm}_finish_reason": _label(outcome.finish_reason),
                     f"{arm}_error": _bounded(outcome.error, ERROR_MAX_CHARS),
                     f"{arm}_response_chars": None if text is None else _int32(len(text)),
                     f"{arm}_response_hash": (
@@ -732,7 +743,7 @@ class TrafficMirrorStore:
             {
                 "mirror_status": mirror.status,
                 "mirror_status_code": _int32(mirror.status_code),
-                "mirror_error_class": mirror.error_class,
+                "mirror_error_class": _label(mirror.error_class),
                 "mirror_started_after_ms": _int32(mirror.started_after_ms),
             }
         )
@@ -1122,21 +1133,29 @@ async def purge_test(
 
 async def retention_job(
     pool: Any,
-    retention_days: Callable[[], int],
+    retention_days: Callable[[], int | None],
     live_test_ids: Callable[[], Awaitable[Collection[str] | None]],
 ) -> None:
     """The hourly purge, for the scheduler: never raises.
 
     Deletes the rows older than ``retention_days()``, then the rows of tests no
     longer configured, once they are :data:`ORPHAN_GRACE` old. When
-    ``live_test_ids()`` cannot say which tests exist (None), no test's rows are
-    taken for orphans.
+    ``retention_days()`` is None (the setting has not loaded), nothing is
+    deleted by age; when ``live_test_ids()`` cannot say which tests exist
+    (None), no test's rows are taken for orphans.
     """
     started_at = time.monotonic()
     expired = orphaned = 0
     outcome = "error"
     try:
-        expired = await purge_expired(pool, retention_days=retention_days())
+        days = retention_days()
+        if days is None:
+            logger.warning(
+                "traffic_mirror_retention: the retention setting has not loaded; "
+                "deleting nothing by age this time"
+            )
+        else:
+            expired = await purge_expired(pool, retention_days=days)
         live = await live_test_ids()
         if live is not None:
             cutoff = datetime.now(UTC) - ORPHAN_GRACE
@@ -1160,7 +1179,7 @@ def register_retention_job(
     scheduler: Any,
     pool: Any,
     *,
-    retention_days: Callable[[], int],
+    retention_days: Callable[[], int | None],
     live_test_ids: Callable[[], Awaitable[Collection[str] | None]],
 ) -> None:
     """Register the hourly purge of mirror results on the existing AsyncIOScheduler."""

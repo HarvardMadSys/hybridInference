@@ -1056,7 +1056,12 @@ async def test_a_restore_confirms_every_guarded_runtime_setting(
     assert f"site_settings:{key}" in preview.json()["security_changes"]
 
 
-def _mirror_test_row(test_id: str = "cand", *, key: str | None = None) -> dict[str, Any]:
+def _mirror_test_row(
+    test_id: str = "cand",
+    *,
+    key: str | None = None,
+    expires_in: timedelta = timedelta(days=3),
+) -> dict[str, Any]:
     """A running mirror test of ``chat``, as a backup holds its ``site_settings`` row."""
     test = TrafficMirrorTest(
         test_id=test_id,
@@ -1065,7 +1070,7 @@ def _mirror_test_row(test_id: str = "cand", *, key: str | None = None) -> dict[s
         target=MirrorTarget(mode="route", model="chat", route_id="candidate"),
         rate=0.1,
         salt="salt-1",
-        expires_at=datetime.now(UTC) + timedelta(days=3),
+        expires_at=datetime.now(UTC) + expires_in,
         state="running",
     )
     return {"key": key or setting_key(test_id), "value": encode_test(test), "value_type": "json"}
@@ -1120,6 +1125,24 @@ def test_a_restored_mirror_test_is_read_as_the_gateway_reads_it(setting, detail)
         _validate_site_setting(ConfigBackupSiteSetting(**setting))
     assert exc_info.value.status_code == 400
     assert detail in exc_info.value.detail
+
+
+def test_a_restored_test_that_would_run_ends_as_a_save_requires() -> None:
+    """A backup cannot start a test for longer than a save may; an ended one restores."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    for_a_year = _mirror_test_row(expires_in=timedelta(days=365))
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(**for_a_year))
+    assert exc_info.value.status_code == 400
+    assert "at most 30 days" in exc_info.value.detail
+
+    # One whose time is up copies nothing, so an older backup restores as it was.
+    ended = _mirror_test_row(expires_in=-timedelta(days=1))
+    assert _validate_site_setting(ConfigBackupSiteSetting(**ended))[0] == ended["key"]
 
 
 @pytest.mark.asyncio

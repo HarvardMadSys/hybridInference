@@ -20,6 +20,7 @@ from serving.storage.erasure_fence import fence_account_advisory_key, fence_acco
 from serving.storage.traffic_mirror_store import (
     COLUMNS,
     ERROR_MAX_CHARS,
+    LABEL_MAX_CHARS,
     ArmOutcome,
     MirrorOutcome,
     MirrorSample,
@@ -139,6 +140,28 @@ def test_text_and_errors_are_bounded_and_cleaned():
     assert values["primary_response_chars"] == len(long_answer)
     assert values["prompt"] == "nulbyte and a lone ? surrogate"
     assert values["metadata"] == '{"note":"nul"}'
+
+
+def test_what_an_upstream_reports_is_cleaned_and_bounded():
+    # A finish reason or model id comes from the provider's reply: a null byte
+    # in it would fail the whole write, and its length is the provider's.
+    store = TrafficMirrorStore(_pool(), fence_secret=SECRET)
+    values = store.row_values(
+        _sample(
+            primary=ArmOutcome(
+                finish_reason="stop\x00",
+                served_model_id="m" * (LABEL_MAX_CHARS + 50),
+                endpoint_id="ep-\ud800",
+            ),
+            mirror=MirrorOutcome(status="error", error_class="Boom\x00", finish_reason="length"),
+        )
+    )
+    assert values["primary_finish_reason"] == "stop"
+    assert len(values["primary_served_model_id"]) == LABEL_MAX_CHARS
+    assert values["primary_endpoint_id"] == "ep-?"
+    assert values["mirror_error_class"] == "Boom"
+    assert values["mirror_finish_reason"] == "length"
+    assert values["mirror_served_model_id"] is None
 
 
 @pytest.mark.parametrize(
@@ -291,3 +314,39 @@ async def test_a_failed_write_is_logged_once_a_minute_and_never_raises(caplog):
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 2
     assert "(2 earlier failures unlogged)" in warnings[1]
+
+
+# -- retention ----------------------------------------------------------------
+
+
+async def test_nothing_is_deleted_by_age_before_the_retention_setting_loads(monkeypatch, caplog):
+    calls: list[tuple[str, Any]] = []
+
+    async def purge_expired(pool, *, retention_days, batch=tms.PURGE_BATCH):
+        calls.append(("expired", retention_days))
+        return 0
+
+    async def result_test_ids(pool):
+        return {"gone"}
+
+    async def purge_test(pool, test_id, *, created_before):
+        calls.append(("orphaned", test_id))
+        return 1, False
+
+    async def live():
+        return set()
+
+    monkeypatch.setattr(tms, "purge_expired", purge_expired)
+    monkeypatch.setattr(tms, "result_test_ids", result_test_ids)
+    monkeypatch.setattr(tms, "purge_test", purge_test)
+
+    with caplog.at_level(logging.WARNING, logger=tms.logger.name):
+        await tms.retention_job(object(), lambda: None, live)
+    # The default could delete rows a longer stored retention keeps; a deleted
+    # test's rows go whatever the retention.
+    assert calls == [("orphaned", "gone")]
+    assert "has not loaded" in caplog.text
+
+    calls.clear()
+    await tms.retention_job(object(), lambda: 8, live)
+    assert calls == [("expired", 8), ("orphaned", "gone")]

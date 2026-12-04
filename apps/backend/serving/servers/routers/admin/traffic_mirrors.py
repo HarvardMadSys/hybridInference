@@ -77,6 +77,7 @@ from serving.config.traffic_mirrors import (
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.model_access import baseline_required_role
 from serving.pricing import PricingUnavailableError, effective_pricing
+from serving.reserved_models import reserved_models
 from serving.schemas_admin import (
     DeleteTrafficMirrorResponse,
     ListTrafficMirrorsResponse,
@@ -128,8 +129,10 @@ SUMMARY_CACHE_SECONDS = 20.0
 _SUMMARY_CACHE_MAX = 32
 #: How many times a stop retries a write that lost a race to another save.
 _STOP_ATTEMPTS = 5
-#: Rows older than any test: the epoch of a test stored without a creation time.
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+#: The highest id a result row can have (BIGSERIAL).
+_MAX_ROW_ID = 2**63 - 1
+#: The longest id DELETE accepts for a stored row it cannot read.
+_MAX_STORED_ID_CHARS = 256
 
 #: The global settings, by their name in the API.
 _SETTING_KEYS: dict[str, str] = {
@@ -193,6 +196,11 @@ def _decode_row(test_id: str, row: Mapping[str, Any]) -> _Stored:
 
 def _is_test_id(test_id: str) -> bool:
     return bool(TEST_ID_RE.fullmatch(test_id)) and test_id not in RESERVED_TEST_IDS
+
+
+def _is_stored_id(test_id: str) -> bool:
+    """Whether *test_id* could name a stored row, even one no save could write."""
+    return 0 < len(test_id) <= _MAX_STORED_ID_CHARS and test_id.isprintable()
 
 
 async def _read_stored(op_store: Any, test_id: str) -> _Stored | None:
@@ -266,9 +274,13 @@ def _settings_from_rows(rows: Mapping[str, Mapping[str, Any]]) -> TrafficMirrorS
     )
 
 
-async def _stored_settings(op_store: Any) -> TrafficMirrorSettings:
+async def _stored_setting_rows(op_store: Any) -> dict[str, Mapping[str, Any]]:
     rows = {key: await op_store.get_setting(key) for key in _SETTING_KEYS.values()}
-    return _settings_from_rows({key: row for key, row in rows.items() if row is not None})
+    return {key: row for key, row in rows.items() if row is not None}
+
+
+async def _stored_settings(op_store: Any) -> TrafficMirrorSettings:
+    return _settings_from_rows(await _stored_setting_rows(op_store))
 
 
 # -- what a target reaches ----------------------------------------------------
@@ -291,10 +303,13 @@ class _Route:
 
 @dataclass(frozen=True, slots=True)
 class _Inventory:
-    """The route table, each model's required role, and what serves users."""
+    """The route table, the models that serve users, and the upstreams they use."""
 
     routes: Mapping[str, list[_Route]]
-    roles: Mapping[str, str]
+    #: The models users' requests reach: every one but those only administrators
+    #: may use, and any of those reserved for an application, which serves
+    #: that application's users whatever role the model requires.
+    serves_users: frozenset[str]
     #: Each upstream (engine or provider key) to the routes serving users through it.
     user_upstreams: Mapping[str, frozenset[int]]
 
@@ -393,7 +408,8 @@ async def _inventory(services: Any, op_store: Any) -> _Inventory:
         for row in await op_store.list_model_visibility_overrides()
     }
     route_configs = getattr(services.router, "routes", {})
-    roles: dict[str, str] = {}
+    reserved = reserved_models()
+    serves_users: set[str] = set()
     for model_id in table:
         config = route_configs.get(model_id)
         role = baseline_required_role(config) if config is not None else "free"
@@ -401,10 +417,13 @@ async def _inventory(services: Any, op_store: Any) -> _Inventory:
         if override is not None:
             # An unknown stored role fails closed, as the visibility resolver reads it.
             role = override if override in VALID_ROLES else "admin"
-        roles[model_id] = role
+        # A request from an application a model is reserved for is not held to
+        # the model's role (serving.model_access), so such a model serves users.
+        if role != "admin" or reserved.get(model_id):
+            serves_users.add(model_id)
     user_upstreams: dict[str, set[int]] = {}
     for model_id, routes in table.items():
-        if roles[model_id] == "admin":
+        if model_id not in serves_users:
             continue
         for route in routes:
             if route.weight > 0:
@@ -412,7 +431,7 @@ async def _inventory(services: Any, op_store: Any) -> _Inventory:
                     user_upstreams.setdefault(upstream, set()).add(id(route.adapter))
     return _Inventory(
         routes=table,
-        roles=roles,
+        serves_users=frozenset(serves_users),
         user_upstreams={k: frozenset(v) for k, v in user_upstreams.items()},
     )
 
@@ -427,15 +446,16 @@ class _TargetCheck:
 
 
 def _reached_routes(
-    test: TrafficMirrorTest, routes: list[_Route], roles: Mapping[str, str]
+    test: TrafficMirrorTest, routes: list[_Route], serves_users: frozenset[str]
 ) -> tuple[list[_Route], str | None]:
     """The routes copies may reach, and why they cannot, if they cannot."""
     target = test.target
     if target.mode == "router":
-        if roles.get(target.model) != "admin":
+        if target.model in serves_users:
             return [], (
-                "A router target must be a model only administrators may use: its router "
-                "learns from the copies, and must not route anyone's requests on that"
+                "A router target must be a model only administrators may use, and not one "
+                "reserved for an application: its router learns from the copies, and must "
+                "not route anyone's requests on that"
             )
         live = [route for route in routes if route.weight > 0]
         if not live:
@@ -468,9 +488,7 @@ def _reached_routes(
 
 def _shared_capacity(reached: list[_Route], inventory: _Inventory) -> str | None:
     """Why copies to *reached* would compete with users' requests, or None."""
-    if any(
-        route.weight > 0 and inventory.roles.get(route.model_id) != "admin" for route in reached
-    ):
+    if any(route.weight > 0 and route.model_id in inventory.serves_users for route in reached):
         return (
             "The target already serves users' requests, so copies would compete with them; "
             "give it weight 0, or set allow_shared_capacity to accept that"
@@ -525,7 +543,7 @@ def _check_target(
     routes = inventory.routes.get(test.target.model)
     if routes is None:
         return _TargetCheck(problem=f"The target model {test.target.model!r} does not exist")
-    reached, problem = _reached_routes(test, routes, inventory.roles)
+    reached, problem = _reached_routes(test, routes, inventory.serves_users)
     if problem is None and not test.allow_shared_capacity:
         problem = _shared_capacity(reached, inventory)
     return _TargetCheck(
@@ -566,10 +584,10 @@ def _limits(store: TrafficMirrorStore) -> TrafficMirrorLimits:
 
 
 async def _spend(
-    store: TrafficMirrorStore, tests: Iterable[TrafficMirrorTest]
+    store: TrafficMirrorStore, tests: Iterable[TrafficMirrorTest], *, now: datetime
 ) -> dict[str, TrafficMirrorSpend] | None:
     """Each test's copies today; None when they cannot be read."""
-    epochs = {test.test_id: test.created_at or _EPOCH for test in tests}
+    epochs = {test.test_id: test.results_since(now) for test in tests}
     try:
         spent = await store.spend_today(epochs)
     except Exception:
@@ -656,13 +674,14 @@ async def _describe(services: Any, op_store: Any, test: TrafficMirrorTest) -> Tr
     resolver, store = _require_mirrors(services)
     inventory = await _inventory(services, op_store)
     settings = await _stored_settings(op_store)
+    now = datetime.now(UTC)
     return _item(
         test,
         check=_check_target(services, test, inventory, text_storage=store.persist_text),
         resolver=resolver,
         enabled=settings.enabled,
-        spend=await _spend(store, [test]),
-        now=datetime.now(UTC),
+        spend=await _spend(store, [test], now=now),
+        now=now,
     )
 
 
@@ -728,8 +747,8 @@ async def list_traffic_mirrors(
     )
     tests = [entry.test for _, entry in sorted(stored.items()) if entry.test is not None]
     inventory = await _inventory(services, op_store)
-    spend = await _spend(store, tests)
     now = datetime.now(UTC)
+    spend = await _spend(store, tests, now=now)
     return ListTrafficMirrorsResponse(
         settings=settings,
         snapshot_fresh=resolver.ready(),
@@ -782,11 +801,17 @@ async def update_traffic_mirror_settings(
     Turning mirroring on, or raising a limit, asks the signed-in administrator
     to confirm (``ADMIN_TOKEN`` cannot); turning it off or lowering a limit
     never does. Every process applies a change within seconds.
+
+    Each value is written only over the one this request read, so a change
+    judged against a value someone else has since replaced (a "lower" that
+    would now raise) is never written: 409, with the values written before it
+    kept.
     """
     _require_db(op_store)
     if rt is None:
         raise HTTPException(status_code=500, detail="Runtime settings are not available")
-    old = await _stored_settings(op_store)
+    rows = await _stored_setting_rows(op_store)
+    old = _settings_from_rows(rows)
     changes: dict[str, Any] = {}
     for name, key in _SETTING_KEYS.items():
         value = getattr(payload, name)
@@ -807,19 +832,26 @@ async def update_traffic_mirror_settings(
             else "Raising the traffic mirroring limits"
         )
         await _confirm(request, op_store, payload.password, action=action)
-    await op_store.set_settings(
-        [
-            (
-                _SETTING_KEYS[name],
-                str(value),
-                RUNTIME_SETTINGS_REGISTRY[_SETTING_KEYS[name]]["type"],
-            )
-            for name, value in changes.items()
-        ],
-        admin_id,
-    )
+    written: dict[str, Any] = {}
     for name, value in changes.items():
-        rt.set_cached(_SETTING_KEYS[name], value)
+        key = _SETTING_KEYS[name]
+        row = rows.get(key)
+        if not await op_store.compare_and_set_setting(
+            key,
+            None if row is None else str(row["value"]),
+            str(value),
+            RUNTIME_SETTINGS_REGISTRY[key]["type"],
+            admin_id,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{name} changed while the settings were saved; reload them"
+                    + (f" ({', '.join(sorted(written))} saved)" if written else "")
+                ),
+            )
+        written[name] = value
+        rt.set_cached(key, value)
         await log_admin_action(
             op_store,
             action="routing.traffic_mirrors.settings",
@@ -832,7 +864,7 @@ async def update_traffic_mirror_settings(
                 "widened": name in widened,
             },
         )
-    return old.model_copy(update=changes)
+    return old.model_copy(update=written)
 
 
 # -- endpoints: one test ------------------------------------------------------
@@ -1008,6 +1040,7 @@ async def save_traffic_mirror(
         )
         await _confirm(request, op_store, payload.password, action=action)
 
+    token = resolver.write_token()
     try:
         written = await op_store.compare_and_set_setting(
             setting_key(test_id),
@@ -1025,7 +1058,7 @@ async def save_traffic_mirror(
         raise HTTPException(
             status_code=409, detail=f"The test {test_id!r} changed while it was saved; reload it"
         )
-    resolver.set_test(test, updated_at=now, updated_by=admin)
+    resolver.set_test(test, updated_at=now, updated_by=admin, token=token)
     await log_admin_action(
         op_store,
         action="routing.traffic_mirrors.create"
@@ -1058,6 +1091,7 @@ async def stop_traffic_mirror(
         raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
     admin = admin_id[:MAX_ID_CHARS]
     for _attempt in range(_STOP_ATTEMPTS):
+        token = resolver.write_token()
         stored = await _read_stored(op_store, test_id)
         if stored is None:
             raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
@@ -1066,7 +1100,9 @@ async def stop_traffic_mirror(
         old = stored.test
         if old.state == "stopped":
             # What this process runs follows the store at once.
-            resolver.set_test(old, updated_at=stored.updated_at, updated_by=stored.updated_by)
+            resolver.set_test(
+                old, updated_at=stored.updated_at, updated_by=stored.updated_by, token=token
+            )
             return await _describe(services, op_store, old)
         now = datetime.now(UTC)
         test = dataclasses.replace(
@@ -1085,7 +1121,7 @@ async def stop_traffic_mirror(
             raise
         if not written:
             continue
-        resolver.set_test(test, updated_at=now, updated_by=admin)
+        resolver.set_test(test, updated_at=now, updated_by=admin, token=token)
         await log_admin_action(
             op_store,
             action="routing.traffic_mirrors.stop",
@@ -1114,9 +1150,13 @@ async def delete_traffic_mirror(
     """
     _require_db(op_store)
     resolver, store = _require_mirrors(services)
-    if not _is_test_id(test_id):
+    if not _is_stored_id(test_id):
         raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
     previous = await _read_stored(op_store, test_id)
+    if previous is None and not _is_test_id(test_id):
+        # Only a row the list reported (one written by hand or by another
+        # release) is deleted under an id no save could have given it.
+        raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
     try:
         removed = await op_store.delete_setting(setting_key(test_id))
     except BaseException:
@@ -1175,7 +1215,7 @@ def _cached_summary(key: tuple[Any, ...]) -> TrafficMirrorSummaryResponse | None
 
 def _window_start(test: TrafficMirrorTest, now: datetime, hours: int | None) -> datetime:
     """Where a test's window starts: *hours* ago, but never before the test was created."""
-    created = test.created_at or _EPOCH
+    created = test.results_since(now)
     if hours is None:
         return created
     return max(now - timedelta(hours=hours), created)
@@ -1248,8 +1288,13 @@ def _decode_cursor(cursor: str | None) -> tuple[datetime, int] | None:
         created_at = datetime.fromisoformat(moment)
         if created_at.tzinfo is None:
             raise ValueError("naive")
-        return created_at, int(row_id)
-    except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
+        number = int(row_id)
+        if not 0 < number <= _MAX_ROW_ID:
+            raise ValueError("row id out of range")
+        # Converted here, where an offset past the range of datetime is a bad
+        # cursor, rather than where asyncpg binds it.
+        return created_at.astimezone(UTC), number
+    except (ValueError, OverflowError, binascii.Error, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
 
@@ -1344,8 +1389,10 @@ async def get_traffic_mirror_pair(
     """One sample of a test, by the primary's request id, with its text if any was kept."""
     _require_db(op_store)
     _resolver, store = _require_mirrors(services)
+    if "\x00" in request_id:
+        raise HTTPException(status_code=400, detail="Invalid request id")
     test = await _require_test(op_store, test_id)
-    row = await store.get_sample(test_id, request_id, since=test.created_at or _EPOCH)
+    row = await store.get_sample(test_id, request_id, since=test.results_since(datetime.now(UTC)))
     if row is None:
         raise HTTPException(status_code=404, detail=f"No sample of {test_id} for {request_id}")
     return _sample_item(row, with_text=True)

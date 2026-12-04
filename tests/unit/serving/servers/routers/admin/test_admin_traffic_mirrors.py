@@ -14,6 +14,7 @@ stand-in hash, its attempts counted against the real sign-in limits.
 
 from __future__ import annotations
 
+import base64
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,6 +33,7 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.runtime_settings import RuntimeSettings
 from serving.config.settings import settings
 from serving.config.traffic_mirrors import (
+    MAX_IN_FLIGHT_KEY,
     MAX_RUNNING_PER_SOURCE,
     MAX_TESTS,
     MIRRORING_ENABLED_KEY,
@@ -705,6 +707,24 @@ async def test_an_invalid_save_is_refused_before_anything_is_asked(
     assert mirrors.rows == {}
 
 
+async def test_an_expiry_past_the_range_of_dates_is_refused_and_changes_nothing(mirrors):
+    running = _test(state="running")
+    mirrors.seed(running)
+    await mirrors.resolver.load_all()
+
+    # A stopped save needs no confirmation, so the admin token may send it.
+    response = await mirrors.client.put(
+        f"{PATH}/cand",
+        headers=ADMIN_TOKEN,
+        json=_body(expected_version=1, expires_at="9999-12-31T23:00:00-05:00"),
+    )
+
+    assert response.status_code == 400, response.text
+    assert "expires_at is out of range" in response.json()["detail"]
+    assert mirrors.stored() == running
+    assert mirrors.resolver.get_record("cand").test == running
+
+
 async def test_the_number_of_tests_is_bounded(mirrors):
     for index in range(MAX_TESTS):
         mirrors.seed(_test(f"t-{index}"))
@@ -840,6 +860,29 @@ async def test_a_model_opened_to_users_is_no_router_target(mirrors):
     assert "only administrators may use" in response.json()["detail"]
 
 
+async def test_a_model_reserved_for_an_application_serves_users(mirrors, monkeypatch):
+    # An application's requests are not held to a reserved model's role, so the
+    # administrators' model serves that application's users.
+    monkeypatch.setattr(traffic_mirrors, "reserved_models", lambda: {LAB: frozenset({"agent"})})
+
+    router_target = await mirrors.client.put(
+        f"{PATH}/cand",
+        headers=ADMIN_TOKEN,
+        json=_body(state="running", target={"mode": "router", "model": LAB}),
+    )
+    route_target = await mirrors.client.put(
+        f"{PATH}/cand",
+        headers=ADMIN_TOKEN,
+        json=_body(state="running", target={"mode": "route", "model": LAB, "route_id": "lab"}),
+    )
+
+    assert router_target.status_code == 422
+    assert "not one reserved for an application" in router_target.json()["detail"]
+    assert route_target.status_code == 422
+    assert "already serves users' requests" in route_target.json()["detail"]
+    assert mirrors.rows == {}
+
+
 async def test_shared_capacity_is_accepted_when_asked_for_and_caps_the_copies(console_admin):
     item = await _start(
         console_admin,
@@ -955,6 +998,33 @@ async def test_unreadable_tests_are_listed_never_run_and_can_be_deleted(mirrors)
     assert setting_key("broken") not in mirrors.rows
 
 
+async def test_a_row_no_save_could_have_written_can_still_be_deleted(mirrors):
+    # Written by hand, or by another release: listed as unreadable, so the
+    # advice to delete it must work.
+    for test_id in ("settings", "Not_An_Id"):
+        mirrors.rows[setting_key(test_id)] = {
+            "key": setting_key(test_id),
+            "value": '{"v": 9}',
+            "value_type": "json",
+        }
+
+    listed = await mirrors.client.get(PATH, headers=ADMIN_TOKEN)
+    deleted = [
+        await mirrors.client.delete(f"{PATH}/{test_id}", headers=ADMIN_TOKEN)
+        for test_id in ("settings", "Not_An_Id")
+    ]
+    again = await mirrors.client.delete(f"{PATH}/Not_An_Id", headers=ADMIN_TOKEN)
+
+    assert [entry["test_id"] for entry in listed.json()["unreadable"]] == [
+        "Not_An_Id",
+        "settings",
+    ]
+    assert [response.json()["deleted"] for response in deleted] == [True, True]
+    assert mirrors.rows == {}
+    # With its row gone, an id no save could give is unknown again.
+    assert again.status_code == 404
+
+
 async def test_an_unknown_test_is_not_found(mirrors):
     for response in (
         await mirrors.client.get(f"{PATH}/ghost", headers=ADMIN_TOKEN),
@@ -1049,11 +1119,37 @@ async def test_the_admin_token_lowers_a_limit_and_cannot_raise_one(mirrors):
     assert (await mirrors.client.get(f"{PATH}/settings", headers=ADMIN_TOKEN)).json() == (
         lowered.json()
     )
-    assert mirrors.op_store.set_settings.await_count == 1
+    assert mirrors.op_store.compare_and_set_setting.await_count == 2
     assert [call.kwargs["details"]["key"] for call in mirrors.audit.await_args_list] == [
         "traffic_mirror_max_in_flight",
         "traffic_mirror_retention_days",
     ]
+
+
+async def test_a_setting_lowered_by_someone_else_meanwhile_is_not_raised_back(mirrors):
+    mirrors.rows[MAX_IN_FLIGHT_KEY] = {
+        "key": MAX_IN_FLIGHT_KEY,
+        "value": "16",
+        "value_type": "int",
+    }
+    write = mirrors.op_store.compare_and_set_setting.side_effect
+
+    async def lowered_to_two_first(key, expected, value, value_type, updated_by):
+        mirrors.rows[MAX_IN_FLIGHT_KEY] = {**mirrors.rows[MAX_IN_FLIGHT_KEY], "value": "2"}
+        return await write(key, expected, value, value_type, updated_by)
+
+    mirrors.op_store.compare_and_set_setting.side_effect = lowered_to_two_first
+
+    # The admin token lowers 16 to 8, which needs no confirmation; written over
+    # the 2 another administrator stored meanwhile, it would raise the limit.
+    response = await mirrors.client.patch(
+        f"{PATH}/settings", headers=ADMIN_TOKEN, json={"max_in_flight": 8}
+    )
+
+    assert response.status_code == 409, response.text
+    assert "reload" in response.json()["detail"]
+    assert mirrors.rows[MAX_IN_FLIGHT_KEY]["value"] == "2"
+    mirrors.audit.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1237,11 +1333,19 @@ async def test_pairs_are_paged_by_an_opaque_cursor_and_carry_no_text(mirrors):
     assert kwargs["since"] == test.created_at
 
 
+def _cursor(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+
+
 @pytest.mark.parametrize(
     "query",
     [
         {"outcome": "sideways"},
         {"cursor": "not-a-cursor"},
+        # Cursors that decode, but that PostgreSQL could not take.
+        {"cursor": _cursor("2026-12-03T12:00:00+00:00|9223372036854775808")},
+        {"cursor": _cursor("2026-12-03T12:00:00+00:00|0")},
+        {"cursor": _cursor("9999-12-31T23:00:00-05:00|7")},
         {"limit": 0},
         {"limit": 201},
     ],
@@ -1253,6 +1357,17 @@ async def test_a_bad_page_request_is_refused(mirrors, query):
 
     assert response.status_code in (400, 422), response.text
     mirrors.store.list_samples.assert_not_awaited()
+
+
+async def test_a_request_id_with_a_null_byte_is_refused(mirrors):
+    mirrors.seed(_test())
+
+    response = await mirrors.client.get(
+        f"{PATH}/cand/pair", headers=ADMIN_TOKEN, params={"request_id": "req\x00-7"}
+    )
+
+    assert response.status_code == 400
+    mirrors.store.get_sample.assert_not_awaited()
 
 
 async def test_one_pair_comes_with_its_text(mirrors):

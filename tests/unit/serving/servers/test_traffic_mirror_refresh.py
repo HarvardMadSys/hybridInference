@@ -57,11 +57,12 @@ async def test_the_refresh_loop_survives_a_failed_reload_and_keeps_polling():
     [
         ({RETENTION_DAYS_KEY: 8}, 8),
         ({RETENTION_DAYS_KEY: "12"}, 12),
-        # Not loaded yet, unreadable, or below a day: the default, or a day.
-        ({}, 30),
-        ({RETENTION_DAYS_KEY: None}, 30),
-        ({RETENTION_DAYS_KEY: "soon"}, 30),
         ({RETENTION_DAYS_KEY: 0}, 1),
+        # Not loaded yet, or unreadable: no answer, so nothing is deleted by
+        # age. The default would delete what a longer stored retention keeps.
+        ({}, None),
+        ({RETENTION_DAYS_KEY: None}, None),
+        ({RETENTION_DAYS_KEY: "soon"}, None),
     ],
 )
 def test_the_retention_job_reads_the_days_each_time_it_runs(cache, days):
@@ -74,5 +75,5 @@ def test_the_retention_job_reads_the_days_each_time_it_runs(cache, days):
 
 
 @pytest.mark.unit
-def test_the_retention_job_keeps_the_default_without_runtime_settings():
-    assert _traffic_mirror_retention_days(None)() == 30
+def test_the_retention_job_has_no_days_without_runtime_settings():
+    assert _traffic_mirror_retention_days(None)() is None

@@ -25,7 +25,9 @@ A test copies to one of four kinds of target:
 
 A router target must be a model only administrators may use (required role
 `admin`), with its own routes and router: its router learns from the copies,
-and must not route anyone's requests on that.
+and must not route anyone's requests on that. A model reserved for an
+application (`API_KEY_AUTHORIZATION_RESERVED_MODELS`) serves that
+application's users whatever role it requires, so it is never a router target.
 
 ## A test
 
@@ -122,7 +124,8 @@ Saves, stops, deletions and setting changes are audited as
 limits are reported as
 [dangerous administrator actions](deployment.md#administrator-activity). The
 tests and the three settings are in the configuration backup, and restoring
-them is a security-relevant change.
+them is a security-relevant change. A restored test that would run must end
+within 30 days, as a save requires.
 
 ## Results
 
@@ -164,10 +167,10 @@ All behind admin authentication, under `/admin/routing/traffic-mirrors`:
 | Endpoint | Purpose |
 |---|---|
 | `GET` | Every test, whether it copies now (`active`, `inactive_reason`), its warnings, its spend today, and whether this process applied the stored version (`applied_here`); the global settings; unreadable rows |
-| `GET` / `PATCH .../settings` | The three global settings |
+| `GET` / `PATCH .../settings` | The three global settings; a `PATCH` answers `409` if a setting it changes was changed since it was read |
 | `GET` / `PUT .../{test_id}` | Read, create or replace a test |
 | `POST .../{test_id}/stop` | Stop a test |
-| `DELETE .../{test_id}` | Delete a test and its results; deleting again answers `deleted: false` |
+| `DELETE .../{test_id}` | Delete a test and its results, or a row listed as unreadable; deleting again answers `deleted: false` |
 | `GET .../{test_id}/summary` | The comparison; `hours` (default `24`) and `refresh` |
 | `GET .../{test_id}/pairs` | Samples, newest first, without text: `outcome` (`all`, `both_ok`, `mirror_failed`, `primary_failed`, `both_failed`, `declined`, `aborted`, `incomplete`, `answers_differ`), `hours`, `limit` (up to 200) and the `next_cursor` of the previous page |
 | `GET .../{test_id}/pair?request_id=` | One sample, by the user's request id, with its text if any was kept |

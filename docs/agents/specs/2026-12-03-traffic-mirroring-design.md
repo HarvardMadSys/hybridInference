@@ -76,20 +76,24 @@ state of its own, so running one directly duplicates nothing. The data plane
 adds its own backoff (section 6) because no circuit protects such a target.
 
 **Router mode changes B's state on purpose**: circuits, RouteWise learning,
-quota. That is why B must be a model only administrators may use.
+quota. That is why B must be a model only administrators may use, and not
+one reserved for an application: an application's requests are not held to a
+reserved model's role (`serving.model_access`), so such a model serves users.
 
 At save time a running test is refused (`422`) when the target cannot take
 copies: a missing or ambiguous route, a route or provider an administrator
 disabled (`FixedRouter.route_admin_exclusion`), a composite (hedged) route, a
 router target users may use, and, unless the test sets
 `allow_shared_capacity`, a target that serves users or shares a provider key
-or a self-hosted engine (host and port) with a route that does. An open circuit
-(`EndpointHealthRegistry.circuit_state`) and a missing price are warnings,
-since the first is one process's transient state and a self-hosted engine
-legitimately costs nothing.
+or a self-hosted engine (host and port) with a route that does. A model serves
+users unless only administrators may use it and no application reserves it.
+An open circuit (`EndpointHealthRegistry.circuit_state`) and a missing price
+are warnings, since the first is one process's transient state and a
+self-hosted engine legitimately costs nothing.
 
 At copy time (stage 2) the same checks decide each copy, declined as
-`target_unavailable` when they fail, because routes change after a save. Each
+`target_unavailable` when they fail, because routes change after a save, and
+because a restored test is not checked against routes when it is restored. Each
 copy also needs every capability the request uses: tools, structured output,
 modalities and the context window (`capability`). A target behind a Nimbus
 admission process takes its admission terms from the target model's
@@ -181,21 +185,34 @@ a `decline_reason`.
   writes a partial row when one arm never arrives. The store merges arms with
   `COALESCE` upserts, so their order does not matter.
 - **Writer**: a bounded queue of its own, never competing with the `api_logs`
-  queue, writing under the erasure-fence protocol.
+  queue, writing under the erasure-fence protocol. Every write of a sample
+  carries its account (`user_id`, `credential_owner_id`), the later arm's too:
+  a write naming no account skips the fence, so once a hard delete purged the
+  row, it would insert a new one that no longer names the account.
 - **Text**: only with `store_text` and `DB_STORE_FULL_CONTENT`, bounded like
   `api_logs`; otherwise a length and a keyed hash, which still gives an
   identical-answer rate.
 - **Deletion**: an account hard delete purges its rows in the tombstone
   transaction; an hourly job applies the retention and removes rows of deleted
-  tests after a one-hour grace.
+  tests after a one-hour grace. Until the retention setting has loaded, the job
+  deletes nothing by age: the default could delete what a longer stored
+  retention keeps.
 
-Reads are bounded below by the test's creation time, so a test recreated under
-an old id never shows the old results.
+Reads are bounded below by the test's creation time (`results_since`, which
+ignores one after now), so a test recreated under an old id never shows the
+old results. For that to hold for copies still in flight when a test is
+deleted and created again, the stage 2 writer stamps a row's `created_at` with
+the fork time, not the write time.
 
 ## 8. Control
 
 A save applies in the writing process at once and in every process within
-about 10 seconds; a stale `version` answers `409`. A save that widens what is
+about 10 seconds; a stale `version` answers `409`. Two writes in one process
+can finish in another order than they committed, so the resolver never
+replaces a newer version of a test with an older one, and drops a save that
+began before a delete of the test. The settings `PATCH` writes each value only
+over the one it read, so a lowering judged against a value someone has since
+replaced is never written (`409`). A save that widens what is
 copied asks the signed-in administrator to confirm (`widens()`): starting,
 another target or source, other sampling, a higher rate or cap, looser
 filters, a later expiry, `faithful` priority, text, shared capacity, and
@@ -203,7 +220,8 @@ turning the kill switch on or raising a global limit. Stop, delete, narrow and
 switch off never ask, so `ADMIN_TOKEN` automation can always stop mirroring
 and never start it. Audit actions are `routing.traffic_mirrors.*`; widening is
 a dangerous administrator action. Backup restore validates each row as the
-gateway reads it and treats the rows and settings as security-relevant.
+gateway reads it, refuses a test that would run for longer than a save allows,
+and treats the rows and settings as security-relevant.
 
 Save warnings: `new_upstream`, `staging_target` (staging keeps what it
 receives under its own account, beyond production's account erasure),

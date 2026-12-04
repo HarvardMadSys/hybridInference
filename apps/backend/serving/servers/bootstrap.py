@@ -426,20 +426,23 @@ async def _refresh_traffic_mirror_snapshots(
             logger.warning("Traffic mirror snapshot refresh failed", exc_info=True)
 
 
-def _traffic_mirror_retention_days(runtime_settings: Any) -> Callable[[], int]:
-    """Read ``traffic_mirror_retention_days`` for the retention job, as last loaded."""
-    from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
+def _traffic_mirror_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
+    """Read ``traffic_mirror_retention_days`` for the retention job, as last loaded.
 
-    default = int(RUNTIME_SETTINGS_REGISTRY[RETENTION_DAYS_KEY]["default"])
+    None until the setting has loaded: the job then deletes nothing by age,
+    rather than apply the default to rows a longer stored retention keeps.
+    """
 
-    def read() -> int:
+    def read() -> int | None:
         if runtime_settings is None:
-            return default
+            return None
         found, value = runtime_settings.get_cached(RETENTION_DAYS_KEY)
+        if not found or value is None:
+            return None
         try:
-            days = int(value) if found and value is not None else default
+            days = int(value)
         except (TypeError, ValueError):
-            days = default
+            return None
         return max(1, days)
 
     return read
