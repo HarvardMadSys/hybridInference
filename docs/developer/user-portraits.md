@@ -1,9 +1,9 @@
 # User portraits
 
-The gateway can write a short, model-written **portrait** of each account that spends more than a set amount in a UTC day: who the account appears to be, what it did that day, its topics, and a risk level. Administrators read them in **Admin → Users → Portraits**, and an account's recent days in its detail panel under **Daily portraits**.
+The gateway can write a short, model-written **portrait** of each account that spends more than a set amount in a UTC day: who the account appears to be, what it did that day, its topics, and a risk level. Administrators read them in **Admin → Users → Portraits**, and an account's days in its detail panel under **Daily portraits**: its [past month](#past-month) (the numbers and a model-written summary), every day in brief (risk, spend, requests, topics), then the full portraits of the latest N days. The administrator picks N (3 by default, at most 90) and the browser keeps it; picking a day in the list opens it in full. Portraits are kept until their account is deleted.
 
 ```{note}
-Portraits are for administrators only. Every route that reads them requires an administrator, and no user-facing page, route or export reads them, so an account never sees its own portrait. The portraits are built from the text of the account's requests. A random sample of its user turns goes to an analysis model. The feature is **off** until an administrator turns it on. A deployment that runs it on real traffic should say so in its privacy policy, and should use a portrait as input to a human decision, not as grounds for automated enforcement. Portraits are deleted with their account.
+Portraits are for administrators only. Every route that reads them requires an administrator, and no user-facing page, route or export reads them, so an account never sees its own portrait. The portraits are built from the text of the account's requests. A random sample of its user turns goes to an analysis model. The feature is **off** until an administrator turns it on. A deployment that runs it on real traffic should say so in its privacy policy, and should use a portrait as input to a human decision, not as grounds for automated enforcement. Portraits, and an account's month summary, are deleted with their account.
 ```
 
 ## When an account is portrayed
@@ -33,6 +33,15 @@ Labels are not user tags. They carry no limits, nothing reads them to decide any
 
 **Portray this day now** on the portraits page sweeps any of the last 31 days in the background. It also retries accounts that ran out of attempts, and with **Rewrite existing portraits** it writes every account over the line again. Only one sweep runs at a time. Settings changes and manual runs are recorded in the audit log.
 
+## Past month
+
+At the top of an account's **Daily portraits**, **Past 30 days** sums up the latest 30 UTC days, today included:
+
+- **The numbers.** Active days, spend and requests come from `user_daily_cost`, so they count every day, including those under the portrait line. The days with a portrait give the rest: how many there are, the days at each risk level, the topics with the number of days each came up, and the top models.
+- **A model-written summary.** **Summarize** sends the period's daily portraits to the analysis model and shows its answer: an overview of the period, a few bullets on its main projects and changes, an overall risk level and the concerns behind it. Each portrait contributes its day's stats, summary, topics, risk and concerns, with the latest portrait of who the account is. The model never reads the account's requests here, only what the daily portraits already say.
+
+A summary is written only when an administrator asks for one, and the administrator waits for it, so the call gets the same 55-second limit as **Usage Insights → Analyze**. It goes through the same analysis model and key as the daily portraits, and works whether or not the sweep is on. An account keeps one summary (`user_portrait_summaries`), and **Rewrite summary** replaces it. A failed call keeps the earlier one. When portraits are written after the summary, the block says how many, so you can tell it is out of date. An account with no portrait with content in the period cannot be summarized. Each written summary is recorded in the audit log (`user_portraits_month_summary`). Like the portraits, a summary is deleted with its account.
+
 ## Settings
 
 All of these are `site_settings` rows, edited on the portraits page:
@@ -49,6 +58,7 @@ All of these are `site_settings` rows, edited on the portraits page:
 | What | Where |
 |---|---|
 | The sweep | `apps/backend/serving/admin/user_portraits.py` |
-| Admin endpoints | `GET/PUT /admin/user-portraits/settings`, `GET /admin/user-portraits/runs`, `GET /admin/user-portraits?day=`, `GET /admin/user-portraits/users/{user_id}`, `GET /admin/user-portraits/labels?user_ids=`, `POST /admin/user-portraits/run` (`apps/backend/serving/servers/routers/admin/user_portraits.py`) |
-| Tables | `user_portraits`, `user_portrait_runs` (revision `0034_user_portraits`) |
-| Dashboard | `apps/frontend/src/components/features/admin/UserPortraitsTab.tsx` |
+| The past month | `apps/backend/serving/admin/user_portrait_summaries.py` |
+| Admin endpoints | `GET/PUT /admin/user-portraits/settings`, `GET /admin/user-portraits/runs`, `GET /admin/user-portraits?day=`, `GET /admin/user-portraits/users/{user_id}`, `GET /admin/user-portraits/users/{user_id}/days`, `GET/POST /admin/user-portraits/users/{user_id}/month`, `GET /admin/user-portraits/labels?user_ids=`, `POST /admin/user-portraits/run` (`apps/backend/serving/servers/routers/admin/user_portraits.py`) |
+| Tables | `user_portraits`, `user_portrait_runs` (revision `0034_user_portraits`); `user_portrait_summaries` (revision `0035_user_portrait_summaries`) |
+| Dashboard | `apps/frontend/src/components/features/admin/UserPortraitsTab.tsx`; an account's panel: `apps/frontend/src/app/dashboard/admin/users/UserPortraitsPanel.tsx`, `UserPortraitMonth.tsx` |
