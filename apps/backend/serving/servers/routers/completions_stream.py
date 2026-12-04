@@ -872,6 +872,9 @@ class StreamSession:
         ctx = req_ctx.get()
         if ctx and "provider" in ctx:
             self._provider_from_ctx = ctx["provider"]
+            # Bind it into the routing every billing path prices from. Without
+            # this, each path needs its own provider fallback and they drift.
+            self._routing = dataclasses.replace(self._routing, provider=self._provider_from_ctx)
             logger.debug(f"Extracted provider from context: {self._provider_from_ctx}")
 
     def _record_ttft_from_delta(self, chunk_json: dict[str, Any]) -> None:
@@ -1007,7 +1010,7 @@ class StreamSession:
         """
         try:
             usage = self._usage_for_db()
-            if not self._adapter_routing or usage is None:
+            if usage is None or not (self._adapter_routing or self._provider_from_ctx):
                 return None
             return self._cost_tracker.quote(routing=self._routing, usage=usage)
         except Exception:
@@ -1084,9 +1087,10 @@ class StreamSession:
 
         provider = "router"
         pricing: dict[str, str] | None = None
-        if self._adapter_routing:
+        if self._adapter_routing or self._provider_from_ctx:
             provider = self._routing.provider or "router"
             pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
+        if self._adapter_routing:
             # Strip upstream_cost_usd from metadata JSONB; the dedicated column
             # api_logs.upstream_cost_usd is the canonical store. Avoids leaking the
             # internal cost into any future admin route that returns raw metadata.
@@ -1097,10 +1101,6 @@ class StreamSession:
                 {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
             )
         elif self._provider_from_ctx:
-            provider = self._provider_from_ctx
-            pricing = self._pricing_lookup.raw_dict_for_routing(
-                dataclasses.replace(self._routing, provider=provider)
-            )
             logger.debug(f"Using provider from context for DB logging: {provider}")
 
         # Increment daily cost counter for billed requests via the
@@ -1111,7 +1111,7 @@ class StreamSession:
         # affect log noise but never cost/quota (mirrors embeddings.py).
         # The usage chunk already told the client this charge
         # (``_quoted_charge``): the same usage, on the same routing.
-        if self._adapter_routing:
+        if self._adapter_routing or self._provider_from_ctx:
             self._routing = await self._cost_tracker.schedule_increment(
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
@@ -1298,14 +1298,14 @@ class StreamSession:
         """Charge a cut-off stream for what it used; return ``(usage, estimated)``.
 
         Billed only once the router chose the endpoint and began the attempt
-        -- the same condition the success path bills on (``_adapter_routing``,
-        which carries the price) -- and only while that attempt has left the
-        gateway (``DispatchRecord.sent``). Before that the client was waiting
-        on the gateway (a remote image, an outbound slot, a local engine's
-        queue) and no upstream was asked for anything. Never raises: billing
-        must not cost the request its log row.
+        -- the same condition the success path bills on: an adapter routing
+        block, or a provider published into the request context -- and only
+        while that attempt has left the gateway (``DispatchRecord.sent``).
+        Before that the client was waiting on the gateway (a remote image, an
+        outbound slot, a local engine's queue) and no upstream was asked for
+        anything. Never raises: billing must not cost the request its log row.
         """
-        if not self._adapter_routing or not self._dispatch.sent:
+        if not (self._adapter_routing or self._provider_from_ctx) or not self._dispatch.sent:
             return None, False
         try:
             usage, estimated = self._cancelled_usage()
@@ -1376,18 +1376,18 @@ class StreamSession:
         if not self._log_store or self._suppress_synthetic_logging:
             return
 
-        provider = self._provider_from_ctx or self._routing.provider or "router"
+        provider = self._routing.provider or "router"
         metadata_for_log: dict[str, Any] = dict(self._metadata)
         pricing: dict[str, str] | None = None
+        if billed_usage is not None:
+            # The price billed above, so the row's cost_usd matches the charge.
+            pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         if self._adapter_routing:
             metadata_for_log.update(
                 json_safe(
                     {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
                 )
             )
-            # The price billed above, so the row's cost_usd matches the charge.
-            if billed_usage is not None:
-                pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         metadata_for_log["terminal_state"] = terminal_state
         self._ttft.annotate(metadata_for_log)
         if usage_estimated:
