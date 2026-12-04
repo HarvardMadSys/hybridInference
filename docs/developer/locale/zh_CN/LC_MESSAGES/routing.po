@@ -1762,6 +1762,17 @@ msgstr ""
 "](#queue-wait-offload)。"
 
 #: ../developer/routing.md
+msgid "`/admin/routing/traffic-mirrors`"
+msgstr ""
+
+#: ../developer/routing.md
+msgid ""
+"Mirror tests, which copy a sampled share of a model's requests to another"
+" target and compare the outcomes — see [Traffic mirroring](traffic-"
+"mirroring.md)."
+msgstr "镜像测试：把一个模型的一部分抽样请求复制到另一个目标，并比较两边的结果——见[流量镜像](traffic-mirroring.md)。"
+
+#: ../developer/routing.md
 msgid "`/admin/routewise/model-settings`"
 msgstr ""
 

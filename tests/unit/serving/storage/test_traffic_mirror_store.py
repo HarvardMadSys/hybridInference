@@ -1,0 +1,293 @@
+"""What a mirror sample's row carries, and how a write of it checks the erasure fence.
+
+``tests/integration/serving/storage/test_traffic_mirror_store_postgres.py``
+runs the writes, reads and purges against PostgreSQL.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+from decimal import Decimal
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from serving.storage import traffic_mirror_store as tms
+from serving.storage.bounded_log import LOGGED_CONTENT_MAX_CHARS
+from serving.storage.erasure_fence import fence_account_advisory_key, fence_account_digest
+from serving.storage.traffic_mirror_store import (
+    COLUMNS,
+    ERROR_MAX_CHARS,
+    ArmOutcome,
+    MirrorOutcome,
+    MirrorSample,
+    TrafficMirrorStore,
+    answer_hash,
+    mean_interval,
+    response_hash_key,
+    t_critical_95,
+)
+
+SECRET = "fence-secret-for-unit-tests"
+
+
+class _Conn:
+    def __init__(self, *, fenced: bool = False) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.fenced = fenced
+        self.transactions = 0
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.calls.append((sql, args))
+        return "INSERT 0 1"
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        self.calls.append((sql, args))
+        return self.fenced
+
+    @contextlib.asynccontextmanager
+    async def _transaction(self) -> Any:
+        self.transactions += 1
+        yield
+
+    def transaction(self) -> Any:
+        return self._transaction()
+
+
+def _pool(conn: _Conn | None = None, *, error: Exception | None = None) -> Any:
+    pool = MagicMock()
+
+    @contextlib.asynccontextmanager
+    async def acquire() -> Any:
+        if error is not None:
+            raise error
+        yield conn
+
+    pool.acquire = acquire
+    return pool
+
+
+def _sample(**fields: Any) -> MirrorSample:
+    defaults: dict[str, Any] = {
+        "test_id": "t-1",
+        "primary_request_id": "req-1",
+        "source_model": "model-a",
+        "surface": "chat",
+        "mirror_mode": "route",
+        "mirror_target_model": "model-a",
+    }
+    return MirrorSample(**{**defaults, **fields})
+
+
+# -- the row ------------------------------------------------------------------
+
+
+def test_a_row_carries_every_column_and_nothing_else():
+    store = TrafficMirrorStore(_pool(), fence_secret=SECRET)
+    values = store.row_values(
+        _sample(primary=ArmOutcome(status_code=200), mirror=MirrorOutcome(status="ok"))
+    )
+    assert set(values) == set(COLUMNS)
+    assert set(store.row_values(_sample())) == set(COLUMNS)
+
+
+def test_a_missing_arm_leaves_its_columns_empty():
+    store = TrafficMirrorStore(_pool(), fence_secret=SECRET)
+    values = store.row_values(_sample(decline_reason="cap_full", primary=ArmOutcome(200)))
+    assert values["decline_reason"] == "cap_full"
+    assert values["primary_status_code"] == 200
+    assert all(values[name] is None for name in COLUMNS if name.startswith("mirror_status"))
+    assert values["mirror_latency_ms"] is None and values["mirror_response_hash"] is None
+
+
+@pytest.mark.parametrize(
+    ("persist", "wanted", "kept"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+)
+def test_text_needs_the_test_and_the_deployment(persist, wanted, kept):
+    store = TrafficMirrorStore(_pool(), persist_text=persist, fence_secret=SECRET)
+    values = store.row_values(
+        _sample(
+            store_text=wanted,
+            prompt_text="the prompt",
+            primary=ArmOutcome(status_code=200, response_text="answer one"),
+            mirror=MirrorOutcome(status="ok", response_text="answer two"),
+        )
+    )
+    texts = (values["prompt"], values["primary_response"], values["mirror_response"])
+    assert texts == (("the prompt", "answer one", "answer two") if kept else (None,) * 3)
+    assert (values["primary_response_chars"], values["mirror_response_chars"]) == (10, 10)
+    assert values["primary_response_hash"] != values["mirror_response_hash"]
+
+
+def test_text_and_errors_are_bounded_and_cleaned():
+    store = TrafficMirrorStore(_pool(), persist_text=True, fence_secret=SECRET)
+    long_answer = "x" * (LOGGED_CONTENT_MAX_CHARS + 10)
+    values = store.row_values(
+        _sample(
+            store_text=True,
+            prompt_text="nul\x00byte and a lone \ud800 surrogate",
+            primary=ArmOutcome(error="e" * (ERROR_MAX_CHARS * 2), response_text=long_answer),
+            metadata={"note": "nul\x00"},
+        )
+    )
+    assert len(values["primary_error"]) == ERROR_MAX_CHARS
+    assert len(values["primary_response"]) == LOGGED_CONTENT_MAX_CHARS
+    # The length is the answer's own, not the stored copy's.
+    assert values["primary_response_chars"] == len(long_answer)
+    assert values["prompt"] == "nulbyte and a lone ? surrogate"
+    assert values["metadata"] == '{"note":"nul"}'
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        (12, 12),
+        (12.9, 12),
+        (2**40, 2**31 - 1),
+        (-(2**40), -(2**31 - 1)),
+        (True, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        ("12", 12),
+        ("twelve", None),
+        (None, None),
+    ],
+)
+def test_counts_fit_an_integer_column(given, stored):
+    store = TrafficMirrorStore(_pool(), fence_secret=SECRET)
+    assert store.row_values(_sample(primary=ArmOutcome(latency_ms=given)))[
+        "primary_latency_ms"
+    ] == (stored)
+
+
+@pytest.mark.parametrize(
+    ("given", "stored"),
+    [
+        (Decimal("0.000123456789"), Decimal("0.00012346")),
+        (0.25, Decimal("0.25000000")),
+        ("1.5", Decimal("1.50000000")),
+        (10**6, Decimal("9999.99999999")),
+        (-1, None),
+        (float("nan"), None),
+        (True, None),
+        ("free", None),
+    ],
+)
+def test_costs_fit_their_numeric_column(given, stored):
+    store = TrafficMirrorStore(_pool(), fence_secret=SECRET)
+    assert store.row_values(_sample(mirror=MirrorOutcome(cost_usd=given)))["mirror_cost_usd"] == (
+        stored
+    )
+
+
+# -- hashing and intervals ----------------------------------------------------
+
+
+def test_answers_hash_alike_apart_from_their_outer_whitespace():
+    key = response_hash_key(SECRET)
+    assert answer_hash(" yes\n", key) == answer_hash("yes", key)
+    assert answer_hash("yes", key) != answer_hash("no", key)
+    assert -(2**63) <= answer_hash("yes", key) < 2**63
+    # The hash is keyed: without the key a short answer cannot be looked up.
+    assert answer_hash("yes", response_hash_key("another secret")) != answer_hash("yes", key)
+    assert response_hash_key(SECRET) == key
+    assert response_hash_key(None) != response_hash_key(None)
+    assert isinstance(answer_hash("\ud800", key), int)
+
+
+@pytest.mark.parametrize(
+    ("df", "value"),
+    [(1, 12.706), (2, 4.303), (10, 2.228), (11, 2.228), (59, 2.021), (120, 1.980), (121, 1.96)],
+)
+def test_t_critical_values_err_wide_between_entries(df, value):
+    assert t_critical_95(df) == value
+
+
+def test_t_critical_needs_a_degree_of_freedom():
+    with pytest.raises(ValueError):
+        t_critical_95(0)
+
+
+def test_an_interval_needs_two_samples():
+    assert mean_interval(5.0, 1.0, 1) is None
+    assert mean_interval(None, 1.0, 10) is None
+    low, high = mean_interval(5.0, 2.0, 4)
+    assert (low, high) == pytest.approx((5 - 3.182, 5 + 3.182))
+
+
+def test_every_outcome_filter_is_listed_with_all():
+    assert set(tms.OUTCOME_FILTERS) >= {"all", "both_ok", "mirror_failed", "declined"}
+    assert tms.OUTCOME_FILTERS["all"] == "TRUE"
+
+
+# -- writes -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_write_naming_accounts_locks_them_and_checks_the_fence():
+    conn = _Conn()
+    store = TrafficMirrorStore(_pool(conn), fence_secret=SECRET)
+
+    written = await store.record(_sample(user_id="u-1", credential_owner_id="u-2"))
+
+    assert written is True
+    (lock_sql, lock_args), (write_sql, write_args) = conn.calls
+    digests = sorted(fence_account_digest(user, SECRET) for user in ("u-1", "u-2"))
+    assert "pg_advisory_xact_lock_shared" in lock_sql
+    assert lock_args == ([fence_account_advisory_key(d) for d in digests],)
+    assert write_sql == tms._FENCED_UPSERT_SQL
+    assert "WHERE NOT fence.hit" in write_sql
+    assert write_args[-1] == digests
+    assert len(write_args) == len(COLUMNS) + 1
+    assert conn.transactions == 1
+
+
+@pytest.mark.asyncio
+async def test_a_write_for_an_erased_account_reports_it_was_not_written():
+    conn = _Conn(fenced=True)
+    store = TrafficMirrorStore(_pool(conn), fence_secret=SECRET)
+    assert await store.record(_sample(user_id="u-erased")) is False
+
+
+@pytest.mark.asyncio
+async def test_a_write_naming_no_account_is_one_statement():
+    conn = _Conn()
+    store = TrafficMirrorStore(_pool(conn), fence_secret=SECRET)
+
+    assert await store.record(_sample()) is True
+
+    ((sql, args),) = conn.calls
+    assert sql == tms._UPSERT_SQL
+    assert "ON CONFLICT (test_id, primary_request_id) DO UPDATE" in sql
+    assert len(args) == len(COLUMNS)
+    assert conn.transactions == 0
+
+
+def test_a_later_write_fills_in_only_what_is_empty():
+    merge = tms._CONFLICT
+    assert "primary_latency_ms = COALESCE(traffic_mirror_results.primary_latency_ms" in merge
+    assert "metadata = traffic_mirror_results.metadata || EXCLUDED.metadata" in merge
+    # The sample's identity is the first write's.
+    for column in ("test_id", "source_model", "stream", "mirror_mode"):
+        assert f" {column} = " not in merge
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_logged_once_a_minute_and_never_raises(caplog):
+    clock = iter([100.0, 110.0, 120.0, 161.0])
+    store = TrafficMirrorStore(
+        _pool(error=RuntimeError("database down")),
+        fence_secret=SECRET,
+        clock=lambda: next(clock),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=tms.logger.name):
+        results = [await store.record(_sample()) for _ in range(4)]
+
+    assert results == [False] * 4
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert "(2 earlier failures unlogged)" in warnings[1]

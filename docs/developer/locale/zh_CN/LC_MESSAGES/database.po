@@ -487,6 +487,23 @@ msgid "Stored `/v1/responses` state when content storage is on, kept 30 days"
 msgstr "开启内容存储时保存的 `/v1/responses` 状态，保留 30 天"
 
 #: ../developer/database.md
+msgid "Traffic mirroring"
+msgstr "流量镜像"
+
+#: ../developer/database.md
+msgid "`traffic_mirror_results`"
+msgstr ""
+
+#: ../developer/database.md
+msgid ""
+"The paired outcomes of mirror tests, with text only when a test asks for "
+"it and content storage is on, kept `traffic_mirror_retention_days`; see "
+"[Traffic mirroring](traffic-mirroring.md#results)"
+msgstr ""
+"镜像测试成对的结果；只有测试要求且开启了内容存储时才保存文本，保留 `traffic_mirror_retention_days` "
+"天；见[流量镜像](traffic-mirroring.md#results)"
+
+#: ../developer/database.md
 msgid "Batch inference"
 msgstr "批量推理"
 

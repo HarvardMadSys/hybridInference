@@ -1,0 +1,717 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-04 00:21+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../developer/traffic-mirroring.md:1
+msgid "Traffic mirroring"
+msgstr "流量镜像"
+
+#: ../developer/traffic-mirroring.md:3
+msgid ""
+"A **mirror test** compares a second target with what users are served "
+"now, on real traffic, without users seeing it. For a sampled share of one"
+" model's requests, the gateway also sends a copy to the test's target, "
+"throws the copy's answer away, and records both outcomes side by side. "
+"The user's answer, latency, bill and quota come from their own request "
+"alone."
+msgstr "**镜像测试**用真实流量把第二个目标与用户当前得到的服务相比较，而用户察觉不到。对一个模型的一部分抽样请求，网关会另外向测试的目标发送一份副本，丢弃副本的回答，并把两边的结果并排记录下来。用户的回答、延迟、账单和配额只取决于他们自己的请求。"
+
+#: ../developer/traffic-mirroring.md:10
+#, python-brace-format
+msgid ""
+"This release stores and manages mirror tests and reads their results; the"
+" gateway does not copy requests yet. The request path, the console page "
+"and `/v1/messages` follow in later releases, as the {download}`design "
+"record <../agents/specs/2026-12-03-traffic-mirroring-design.md>` lays "
+"out."
+msgstr ""
+"本版本可以保存和管理镜像测试并读取其结果，但网关还不会复制请求。请求路径、控制台页面和 `/v1/messages` 将在后续版本中加入，安排见 "
+"{download}`design record <../agents/specs/2026-12-03-traffic-mirroring-"
+"design.md>`。"
+
+#: ../developer/traffic-mirroring.md:17
+msgid "A test copies to one of four kinds of target:"
+msgstr "测试可以复制到以下四类目标之一："
+
+#: ../developer/traffic-mirroring.md:9
+msgid "To compare"
+msgstr "要比较的对象"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Target"
+msgstr "目标"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "A new engine or provider for a model"
+msgstr "模型的新引擎或新 provider"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid ""
+"`{\"mode\": \"route\", \"model\": <source>, \"route_id\": ...}` on a "
+"route given weight `0`, so users never reach it"
+msgstr ""
+"`{\"mode\": \"route\", \"model\": <source>, \"route_id\": ...}`，指向一条权重为 "
+"`0` 的路由，因此用户的请求不会到达它"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "A staging gateway"
+msgstr "staging 网关"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "The same, on the model's staging route at weight `0`"
+msgstr "同上，指向该模型权重为 `0` 的 staging 路由"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Another model"
+msgstr "另一个模型"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid ""
+"`{\"mode\": \"route\", \"model\": <other>}`, with a `route_id` or without"
+" one for a weighted pick among its routes with a weight above `0`"
+msgstr ""
+"`{\"mode\": \"route\", \"model\": <other>}`，可以带 `route_id`；不带时，在它权重大于 `0`"
+" 的路由中按权重挑选"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Another router"
+msgstr "另一个 router"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid ""
+"`{\"mode\": \"router\", \"model\": <other>}`: the other model's own "
+"router picks, as for its own traffic"
+msgstr ""
+"`{\"mode\": \"router\", \"model\": <other>}`：由另一个模型自己的 router "
+"挑选，与处理它自身的流量一样"
+
+#: ../developer/traffic-mirroring.md:26
+msgid ""
+"A router target must be a model only administrators may use (required "
+"role `admin`), with its own routes and router: its router learns from the"
+" copies, and must not route anyone's requests on that."
+msgstr ""
+"router 目标必须是只有管理员可以使用的模型（所需角色为 `admin`），并有自己的路由和 router：它的 router "
+"会从副本中学习，不能凭这些学习结果去路由任何人的请求。"
+
+#: ../developer/traffic-mirroring.md:30
+msgid "A test"
+msgstr "测试"
+
+#: ../developer/traffic-mirroring.md:32
+msgid ""
+"Each test is a `site_settings` row, `traffic_mirror:<test_id>`, holding "
+"JSON that the gateway reads strictly: a row it cannot read never runs, "
+"and Admin lists it so it can be deleted "
+"(`serving/config/traffic_mirrors.py`)."
+msgstr ""
+"每个测试是 `site_settings` 中的一行 `traffic_mirror:<test_id>`，其中的 JSON "
+"由网关严格读取：无法读取的行永远不会运行，Admin "
+"会把它列出来，以便删除（`serving/config/traffic_mirrors.py`）。"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Field"
+msgstr "字段"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Default"
+msgstr "默认值"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Meaning"
+msgstr "含义"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`test_id`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"1–48 lowercase letters, digits or hyphens, starting and ending with a "
+"letter or digit; not `settings`"
+msgstr "1–48 个小写字母、数字或连字符，以字母或数字开头和结尾；不能是 `settings`"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`name`, `notes`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "A label, and free text"
+msgstr "标签，以及自由文本"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`source_model`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"The model whose requests are sampled, by its canonical id: an alias is "
+"refused"
+msgstr "被抽样请求的模型，使用其规范 ID：别名会被拒绝"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`target`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Where copies go, as above"
+msgstr "副本发往何处，见上文"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`rate`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "The share of the source's requests sampled, above `0` and at most `1`"
+msgstr "源模型请求的抽样比例，大于 `0` 且不超过 `1`"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`sample_by`, `salt`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`conversation`, a new salt"
+msgstr "`conversation`，新生成的盐值"
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"What a sample is: a whole `conversation`, every request of a `caller`, or"
+" each `request`. Lowering the rate keeps a subset of the samples, and "
+"tests sharing a salt sample the same requests"
+msgstr ""
+"样本的单位：整个 `conversation`、一个 `caller` 的所有请求，或每个 "
+"`request`。降低比例时保留的是原有样本的一个子集，共用盐值的测试会抽中相同的请求"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`filters`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "every role, `interactive` only"
+msgstr "所有角色，仅 `interactive`"
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"`include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, "
+"`exclude_organizations`, `research_consent_only`, `stream` (`any`, "
+"`stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and "
+"`max_prompt_chars`"
+msgstr ""
+"`include_roles`、`exclude_roles`、`exclude_users`、`exclude_projects`、`exclude_organizations`、`research_consent_only`、`stream`（`any`、`stream`、`non_stream`）、`source`（`interactive`、`batch`、`any`）和"
+" `max_prompt_chars`"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`caps`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "4, USD 10, none, 300 s"
+msgstr "4、10 美元、无、300 秒"
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"`max_in_flight` copies at once per process (at most 64), "
+"`daily_budget_usd` and `daily_requests` per UTC day across processes, "
+"`timeout_s` per copy (at most 900). `null` lifts a daily cap"
+msgstr ""
+"`max_in_flight`：每个进程同时运行的副本数（最多 64）；`daily_budget_usd` 和 "
+"`daily_requests`：所有进程合计，按 UTC 自然日计算；`timeout_s`：每个副本的超时（最多 900）。`null` "
+"表示取消每日上限"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`priority`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`lowest`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"`lowest` sends copies at the lowest upstream priority, `faithful` at the "
+"user's"
+msgstr "`lowest` 以最低的上游优先级发送副本，`faithful` 使用用户请求的优先级"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`store_text`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`false`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Keep the prompt and both answers; see [Results](#results)"
+msgstr "保存提示词和两边的回答；见[结果](#results)"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`state`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`stopped`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`running` or `stopped`"
+msgstr "`running` 或 `stopped`"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`expires_at`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "7 days after creation"
+msgstr "创建后 7 天"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "A running test stops copying at this time, at most 30 days ahead"
+msgstr "运行中的测试到此时间停止复制，最多可设在 30 天之后"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`allow_shared_capacity`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"Accept a target that competes with users' requests; see "
+"[Targets](#targets). Copies are then capped at 2 at once per process"
+msgstr "接受会与用户请求争用资源的目标；见[目标](#targets)。此时每个进程最多同时运行 2 个副本"
+
+#: ../developer/traffic-mirroring.md:52
+msgid ""
+"Three settings apply to every test. Only the endpoints below change them;"
+" they are not on the Settings page."
+msgstr "有三个设置项作用于所有测试。只有下文的端点能修改它们；它们不在设置页面上。"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Setting"
+msgstr "设置项"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`traffic_mirroring_enabled`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "off"
+msgstr "关闭"
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"The kill switch. Off, nothing is copied; the tests and their results are "
+"kept"
+msgstr "总开关。关闭时不复制任何请求；测试及其结果都会保留"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`traffic_mirror_max_in_flight`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`8`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Copies one process runs at once, across every test (at most 256)"
+msgstr "一个进程同时运行的副本数，所有测试合计（最多 256）"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`traffic_mirror_retention_days`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`30`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Days a result is kept (at most 365)"
+msgstr "结果保留的天数（最多 365）"
+
+#: ../developer/traffic-mirroring.md:61
+msgid ""
+"In-flight caps count per process, so N processes run up to N times as "
+"many copies. A save applies in the process that made it at once and in "
+"the others within about ten seconds. A process that cannot reload the "
+"tests for a minute treats all of them as stopped."
+msgstr ""
+"并发上限按进程计算，所以 N 个进程最多会运行 N "
+"倍的副本。保存会立即在执行保存的进程中生效，并在约十秒内在其他进程中生效。一个进程如果一分钟内都无法重新加载测试，会把所有测试都视为已停止。"
+
+#: ../developer/traffic-mirroring.md:66
+msgid "Targets"
+msgstr "目标"
+
+#: ../developer/traffic-mirroring.md:68
+msgid ""
+"A running test is saved only if its target can take copies without "
+"competing with users. The save answers `422`, naming the reason, when:"
+msgstr "只有当目标能够接收副本而不与用户争用资源时，运行中的测试才会被保存。出现以下情况时，保存会返回 `422` 并说明原因："
+
+#: ../developer/traffic-mirroring.md:71
+msgid ""
+"the source or target model, or the named route, does not exist, or "
+"several of the model's routes share the `route_id`;"
+msgstr "源模型、目标模型或指定的路由不存在，或者该模型有多条路由使用同一个 `route_id`；"
+
+#: ../developer/traffic-mirroring.md:73
+msgid "an administrator disabled the route or its provider;"
+msgstr "管理员禁用了该路由或它的 provider；"
+
+#: ../developer/traffic-mirroring.md:74
+msgid ""
+"the route sends each request to several endpoints (a hedged route): copy "
+"to one of them instead;"
+msgstr "该路由会把每个请求发往多个端点（对冲路由）：请改为复制到其中一个端点；"
+
+#: ../developer/traffic-mirroring.md:76
+msgid ""
+"the route already serves users' requests (a weight above `0` on a model "
+"users may use), or shares a provider key, or a self-hosted engine (by "
+"host and port), with a route that does;"
+msgstr ""
+"该路由已经在服务用户的请求（在用户可以使用的模型上权重大于 `0`），或者与这样的路由共用 provider key "
+"或自托管引擎（按主机和端口判断）；"
+
+#: ../developer/traffic-mirroring.md:79
+msgid ""
+"a router target is a model users may use, or the target names no route "
+"and its model has none with a weight above `0`."
+msgstr "router 目标是用户可以使用的模型，或者目标没有指定路由，而它的模型没有权重大于 `0` 的路由。"
+
+#: ../developer/traffic-mirroring.md:82
+msgid ""
+"`allow_shared_capacity` accepts a target that serves users or shares "
+"their key or engine, for a test that must run on production's own "
+"capacity: a copy then holds one of the key's outbound slots, or adds load"
+" to the engine, for as long as it runs. A stopped test may name any "
+"target; the list reports what is wrong with it in `target_problem`, and a"
+" running test whose target stops qualifying (say, the route is given "
+"weight) is listed as inactive, `target_unavailable`."
+msgstr ""
+"`allow_shared_capacity` 允许测试使用正在服务用户、或与用户共用 key "
+"或引擎的目标，适用于必须在生产容量上运行的测试：此时每个副本在运行期间会占用该 key "
+"的一个出站名额，或给引擎增加负载。已停止的测试可以指定任何目标；列表会在 `target_problem` "
+"中报告目标的问题。运行中的测试如果目标不再符合条件（比如该路由被赋予了权重），会被列为未生效，原因为 `target_unavailable`。"
+
+#: ../developer/traffic-mirroring.md:90
+msgid "A saved test also carries `warnings`:"
+msgstr "保存后的测试还带有 `warnings`："
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Warning"
+msgstr "警告"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`new_upstream`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "The target reaches a host none of the source's live routes uses"
+msgstr "目标访问的主机不是源模型任何生效路由所用的主机"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`staging_target`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"The target is a staging route: the staging gateway keeps what it receives"
+" under its own retention, beyond this gateway's account deletion"
+msgstr "目标是 staging 路由：staging 网关按自己的保留策略保存收到的内容，不受本网关删除账户的影响"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`text_not_stored`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`store_text` is set, but this deployment does not store full content"
+msgstr "设置了 `store_text`，但本部署不保存完整内容"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`circuit_open`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "The target's circuit is open in this process"
+msgstr "目标的熔断器在本进程中处于打开状态"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`unpriced_target`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"A daily budget is set, but the target has no price, so its copies count "
+"as free"
+msgstr "设置了每日预算，但目标没有价格，所以它的副本按免费计算"
+
+#: ../developer/traffic-mirroring.md:100
+msgid "Starting and stopping"
+msgstr "启动与停止"
+
+#: ../developer/traffic-mirroring.md:102
+msgid ""
+"A save that copies more, or elsewhere, than the stored test asks the "
+"signed-in administrator to confirm: it answers `403` with `error_code` "
+"`ADMIN_CONFIRMATION_REQUIRED` until the body carries their `password`, or"
+" `\"\"` when the account confirms with an authenticator code or a fresh "
+"single sign-on. That is starting a test, or running a stopped or expired "
+"one again, and for a running test: another target or source, another "
+"sampling unit or salt, a higher rate, looser filters, a higher or lifted "
+"cap, a later expiry, `faithful` priority, text storage or shared "
+"capacity. Turning `traffic_mirroring_enabled` on and raising either limit"
+" ask too. Stopping, deleting, narrowing, editing a stopped test, "
+"switching off and lowering a limit never ask, so `ADMIN_TOKEN` can always"
+" stop mirroring and never start it. Every other check runs first, so a "
+"save that would be refused spends no password attempt."
+msgstr ""
+"如果一次保存比已存储的测试复制得更多或复制到别处，就会要求已登录的管理员确认：在请求体带上其 `password` 之前，它会返回 "
+"`403`，`error_code` 为 "
+"`ADMIN_CONFIRMATION_REQUIRED`；如果账户通过身份验证器验证码或重新单点登录来确认，则传 "
+"`\"\"`。这类保存包括：启动测试，或让已停止、已过期的测试重新运行；对于运行中的测试，还包括更换目标或源模型、更换抽样单位或盐值、提高比例、放宽过滤条件、提高或取消上限、推迟过期时间、使用"
+" `faithful` 优先级、保存文本或共享容量。开启 `traffic_mirroring_enabled` "
+"和提高任一上限同样需要确认。停止、删除、收窄、编辑已停止的测试、关闭开关和降低上限都不需要确认，因此 `ADMIN_TOKEN` "
+"总能停止镜像，但永远不能启动镜像。其他检查都会先运行，所以会被拒绝的保存不会消耗密码尝试次数。"
+
+#: ../developer/traffic-mirroring.md:115
+msgid ""
+"Saves are optimistic. A save names the `version` it edits in "
+"`expected_version`, or `null` to create a test, and answers `409` if the "
+"stored test changed since. Stopping retries a stop that raced another "
+"save."
+msgstr ""
+"保存采用乐观并发控制。保存时在 `expected_version` 中给出所编辑的 `version`，创建测试时给 "
+"`null`；如果已存储的测试在此之后发生了变化，就返回 `409`。停止操作如果与另一次保存发生竞争，会自动重试。"
+
+#: ../developer/traffic-mirroring.md:119
+msgid ""
+"Saves, stops, deletions and setting changes are audited as "
+"`routing.traffic_mirrors.create`, `.update`, `.stop`, `.delete` and "
+"`.settings`; starting or widening a test, turning mirroring on and "
+"raising its limits are reported as [dangerous administrator "
+"actions](deployment.md#administrator-activity). The tests and the three "
+"settings are in the configuration backup, and restoring them is a "
+"security-relevant change."
+msgstr ""
+"保存、停止、删除和设置项修改都会写入审计日志，动作为 "
+"`routing.traffic_mirrors.create`、`.update`、`.stop`、`.delete` 和 "
+"`.settings`；启动或扩大测试、开启镜像以及提高其上限，会作为[危险的管理员操作](deployment.md"
+"#administrator-activity)上报。测试和这三个设置项都包含在配置备份中，恢复它们属于与安全相关的变更。"
+
+#: ../developer/traffic-mirroring.md:127
+msgid "Results"
+msgstr "结果"
+
+#: ../developer/traffic-mirroring.md:129
+msgid ""
+"Each sample leaves one row in `traffic_mirror_results`, never in "
+"`api_logs`, so nothing that bills, rolls up or alerts on requests counts "
+"a copy. The row holds the user's outcome (the *primary* arm) beside the "
+"copy's: status, endpoint, latency, time to first token, tokens, cost, "
+"finish reason and error. A sample the gateway declined to copy (a full "
+"cap, a spent budget, a target backing off) keeps a row too, with a "
+"`decline_reason`, so what was dropped under load stays visible."
+msgstr ""
+"每个样本在 `traffic_mirror_results` 中留下一行，绝不写入 "
+"`api_logs`，因此计费、汇总或针对请求告警的功能都不会把副本算进去。这一行把用户的结果（*primary* "
+"一侧）与副本的结果并排保存：状态、端点、延迟、首 token 时间、token "
+"数、费用、结束原因和错误。网关拒绝复制的样本（上限已满、预算用尽、目标处于退避中）同样会留下一行，带有 "
+"`decline_reason`，这样负载下被丢弃的样本仍然可见。"
+
+#: ../developer/traffic-mirroring.md:137
+msgid ""
+"The prompt and both answers are kept only when the test sets `store_text`"
+" and the deployment stores full content (`DB_STORE_FULL_CONTENT`), "
+"bounded as request logs are. Otherwise each answer keeps its length and a"
+" keyed hash, enough to count identical answers. Rows are deleted after "
+"`traffic_mirror_retention_days`; deleting a test deletes its results, and"
+" an hourly job removes any left behind an hour later. An account's "
+"permanent deletion removes the rows that name it."
+msgstr ""
+"只有测试设置了 `store_text` "
+"且部署保存完整内容（`DB_STORE_FULL_CONTENT`）时，才会保存提示词和两边的回答，长度上限与请求日志相同。否则每个回答只保存其长度和一个带密钥的哈希，足以统计相同回答的数量。行在"
+" `traffic_mirror_retention_days` "
+"天后删除；删除测试会删除其结果，每小时运行的任务会在一小时后清除遗留的结果。永久删除账户会删除提及该账户的行。"
+
+#: ../developer/traffic-mirroring.md:145
+msgid ""
+"The summary compares the arms over the last 1, 6, 24, 168 or 720 hours, "
+"from the test's creation at the earliest:"
+msgstr "汇总会在最近 1、6、24、168 或 720 小时内比较两侧，最早从测试创建时算起："
+
+#: ../developer/traffic-mirroring.md:148
+#, python-format
+msgid ""
+"a 2×2 table of outcomes and each arm's success rate, with the paired "
+"difference and its 95% confidence interval;"
+msgstr "结果的 2×2 表格和每一侧的成功率，以及配对差值和它的 95% 置信区间；"
+
+#: ../developer/traffic-mirroring.md:150
+#, python-format
+msgid ""
+"for latency, time to first token, completion tokens, answer length and "
+"cost: each arm's mean, median, 90th and 99th percentiles, over the "
+"samples both arms answered, and the paired difference with its 95% "
+"confidence interval;"
+msgstr ""
+"延迟、首 token 时间、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
+"百分位数，以及配对差值和它的 95% 置信区间；"
+
+#: ../developer/traffic-mirroring.md:153
+msgid ""
+"how many answers were identical, the copies' cost, the declines by "
+"reason, the copies' statuses, breakdowns by stream mode and endpoint, and"
+" a time series."
+msgstr "有多少回答完全相同、副本的费用、按原因统计的拒绝、副本的状态、按流式模式和端点的细分，以及时间序列。"
+
+#: ../developer/traffic-mirroring.md:157
+msgid ""
+"A summary is reused for 20 seconds, one is computed at a time per "
+"process, and one whose query runs past 15 seconds answers `503`."
+msgstr "汇总会复用 20 秒，每个进程同一时间只计算一个，查询超过 15 秒的汇总返回 `503`。"
+
+#: ../developer/traffic-mirroring.md:160
+msgid "Admin API"
+msgstr "管理 API"
+
+#: ../developer/traffic-mirroring.md:162
+msgid "All behind admin authentication, under `/admin/routing/traffic-mirrors`:"
+msgstr "都需要管理员认证，位于 `/admin/routing/traffic-mirrors` 下："
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Endpoint"
+msgstr "端点"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Purpose"
+msgstr "用途"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`GET`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"Every test, whether it copies now (`active`, `inactive_reason`), its "
+"warnings, its spend today, and whether this process applied the stored "
+"version (`applied_here`); the global settings; unreadable rows"
+msgstr "所有测试，以及每个测试当前是否在复制（`active`、`inactive_reason`）、它的警告、今日花费，和本进程是否已应用存储的版本（`applied_here`）；全局设置项；无法读取的行"
+
+#: ../developer/traffic-mirroring.md:9
+msgid "`GET` / `PATCH .../settings`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "The three global settings"
+msgstr "三个全局设置项"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid "`GET` / `PUT .../{test_id}`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Read, create or replace a test"
+msgstr "读取、创建或替换测试"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid "`POST .../{test_id}/stop`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Stop a test"
+msgstr "停止测试"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid "`DELETE .../{test_id}`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "Delete a test and its results; deleting again answers `deleted: false`"
+msgstr "删除测试及其结果；再次删除返回 `deleted: false`"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid "`GET .../{test_id}/summary`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "The comparison; `hours` (default `24`) and `refresh`"
+msgstr "比较结果；参数为 `hours`（默认 `24`）和 `refresh`"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid "`GET .../{test_id}/pairs`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid ""
+"Samples, newest first, without text: `outcome` (`all`, `both_ok`, "
+"`mirror_failed`, `primary_failed`, `both_failed`, `declined`, `aborted`, "
+"`incomplete`, `answers_differ`), `hours`, `limit` (up to 200) and the "
+"`next_cursor` of the previous page"
+msgstr ""
+"样本，最新的在前，不含文本：参数为 "
+"`outcome`（`all`、`both_ok`、`mirror_failed`、`primary_failed`、`both_failed`、`declined`、`aborted`、`incomplete`、`answers_differ`）、`hours`、`limit`（最多"
+" 200）和上一页的 `next_cursor`"
+
+#: ../developer/traffic-mirroring.md:9
+#, python-brace-format
+msgid "`GET .../{test_id}/pair?request_id=`"
+msgstr ""
+
+#: ../developer/traffic-mirroring.md:9
+msgid "One sample, by the user's request id, with its text if any was kept"
+msgstr "按用户的请求 ID 读取一个样本，如果保存了文本则一并返回"
+
+#: ../developer/traffic-mirroring.md:175
+msgid ""
+"An `inactive_reason` is `stopped`, `expired`, `mirroring_disabled`, "
+"`target_unavailable` or `snapshot_stale` (this process has not reloaded "
+"the tests for a minute)."
+msgstr ""
+"`inactive_reason` 取值为 "
+"`stopped`、`expired`、`mirroring_disabled`、`target_unavailable` 或 "
+"`snapshot_stale`（本进程已有一分钟没有重新加载测试）。"
+
+#~ msgid ""
+#~ "a router target is a model users"
+#~ " may use, or has no route with"
+#~ " a weight above `0`."
+#~ msgstr ""
+
+#~ msgid ""
+#~ "Saves, stops, deletions and setting "
+#~ "changes are audited as "
+#~ "`routing.traffic_mirrors.create`, `.update`, `.stop`, "
+#~ "`.delete` and `.settings`; starting or "
+#~ "widening a test and turning mirroring"
+#~ " on are reported as [dangerous "
+#~ "administrator actions](deployment.md#administrator-"
+#~ "activity). The tests and the three "
+#~ "settings are in the configuration "
+#~ "backup, and restoring them is a "
+#~ "security-relevant change."
+#~ msgstr ""

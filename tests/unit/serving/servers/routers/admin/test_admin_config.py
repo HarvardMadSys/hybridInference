@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,6 +17,12 @@ from httpx import ASGITransport, AsyncClient
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
 from serving.config.settings import get_settings, settings
+from serving.config.traffic_mirrors import (
+    MirrorTarget,
+    TrafficMirrorTest,
+    encode_test,
+    setting_key,
+)
 from serving.servers import restart
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
@@ -1047,6 +1054,85 @@ async def test_a_restore_confirms_every_guarded_runtime_setting(
 
     assert preview.status_code == 200
     assert f"site_settings:{key}" in preview.json()["security_changes"]
+
+
+def _mirror_test_row(test_id: str = "cand", *, key: str | None = None) -> dict[str, Any]:
+    """A running mirror test of ``chat``, as a backup holds its ``site_settings`` row."""
+    test = TrafficMirrorTest(
+        test_id=test_id,
+        name="Candidate",
+        source_model="chat",
+        target=MirrorTarget(mode="route", model="chat", route_id="candidate"),
+        rate=0.1,
+        salt="salt-1",
+        expires_at=datetime.now(UTC) + timedelta(days=3),
+        state="running",
+    )
+    return {"key": key or setting_key(test_id), "value": encode_test(test), "value_type": "json"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"key": "traffic_mirroring_enabled", "value": "true", "value_type": "bool"},
+        {"key": "traffic_mirror_max_in_flight", "value": "256", "value_type": "int"},
+        {"key": "traffic_mirror_retention_days", "value": "365", "value_type": "int"},
+        _mirror_test_row(),
+    ],
+)
+async def test_a_restore_confirms_mirror_tests_and_their_settings(console_admin, setting) -> None:
+    """A backup may not start copying users' requests unless the administrator confirms."""
+    client, _store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_settings = AsyncMock(return_value=[])
+    bundle = {**_security_bundle(), "site_settings": [setting]}
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.status_code == 200, preview.text
+    assert f"site_settings:{setting['key']}" in preview.json()["security_changes"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "detail"),
+    [
+        ({**_mirror_test_row(), "value": '{"v": 9}'}, "traffic_mirror:cand"),
+        (_mirror_test_row("elsewhere", key="traffic_mirror:cand"), "holds test 'elsewhere'"),
+        (_mirror_test_row(key="traffic_mirror:"), "holds test 'cand'"),
+    ],
+)
+def test_a_restored_mirror_test_is_read_as_the_gateway_reads_it(setting, detail) -> None:
+    """A row the gateway could not run is refused, not restored as a test that does nothing."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    readable = _mirror_test_row()
+    assert _validate_site_setting(ConfigBackupSiteSetting(**readable)) == (
+        readable["key"],
+        readable["value"],
+        "json",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(**setting))
+    assert exc_info.value.status_code == 400
+    assert detail in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_a_restore_reloads_the_mirror_tests() -> None:
+    """What a restore wrote is what every test runs, not what this process held before."""
+    from serving.servers.routers.admin.config_backup import _refresh_live_caches
+
+    resolver = MagicMock()
+    resolver.load_all = AsyncMock(return_value=True)
+
+    await _refresh_live_caches(AppServices(router=None, traffic_mirror_resolver=resolver), None)
+
+    resolver.load_all.assert_awaited_once_with()
 
 
 def refused_detail(response) -> str:

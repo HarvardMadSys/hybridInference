@@ -49,7 +49,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # service accounts (create, rotate-key), organizations (with suspend, restore and delete, and the 16
     # routes of the organization console for one organization:
     # organizations/{organization_id}/overview, /members, ...)
-    expected = 216
+    expected = 226
     # (incl. disable/enable/enable-env and the by-ref disable/enable pair used
     # by the quota dashboard), visibility, concurrency,
     # global + per-model routewise settings/probes/decisions, routing-weight,
@@ -127,6 +127,8 @@ def test_admin_router_has_expected_route_count() -> None:
     # 209 -> 215: user-portraits (settings GET/PUT, runs, a day, an account's
     # history, run), the daily model-written portraits of active accounts.
     # 215 -> 216: user-portraits/labels, the portraits' labels for the Users list.
+    # 216 -> 226: routing/traffic-mirrors (the list, settings GET/PATCH, a test's
+    # GET/PUT/DELETE, stop, summary, pairs and pair), the mirror tests.
     routes = [r for r in _admin_api_routes() if r.path.startswith("/admin")]
     assert len(routes) == expected, (
         f"admin route count drifted: expected {expected}, got {len(routes)}"

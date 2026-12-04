@@ -15,7 +15,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from routing.offload import OffloadPolicy
-from routing.routers import EXCLUSION_ROUTE_DISABLED, AllCircuitsOpenError, FixedRouter
+from routing.routers import (
+    EXCLUSION_PROVIDER_DISABLED,
+    EXCLUSION_ROUTE_DISABLED,
+    AllCircuitsOpenError,
+    FixedRouter,
+)
 from routing.routewise.candidates import build_provider_candidates
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.config.route_states import ENABLED, RouteState, RouteStateResolver
@@ -169,6 +174,35 @@ def test_a_disabled_route_is_reported_as_an_exclusion():
 
     assert fact["endpoint_id"] == "m:second-api"
     assert fact["reasons"] == [EXCLUSION_ROUTE_DISABLED]
+
+
+class _DisabledProviders:
+    def __init__(self, *providers: str) -> None:
+        self.providers = set(providers)
+
+    def is_disabled(self, provider: str) -> bool:
+        return provider in self.providers
+
+
+def test_the_exclusion_says_why_a_route_is_out_and_matches_its_weight():
+    """A weight of 0 alone cannot tell a disabled route from one given no share."""
+    kept, idle, disabled, off = (_Adapter(name) for name in ("kept", "idle", "disabled", "off"))
+    router = FixedRouter(
+        route_state_resolver=_states("route-disabled"),
+        disabled_provider_resolver=_DisabledProviders("off"),
+    )
+    router.register_route(MODEL, [(kept, 1.0), (idle, 0.0), (disabled, 1.0), (off, 1.0)])
+
+    reasons = [router.route_admin_exclusion(MODEL, a) for a in (kept, idle, disabled, off)]
+
+    assert reasons == [None, None, EXCLUSION_ROUTE_DISABLED, EXCLUSION_PROVIDER_DISABLED]
+    (effective,) = router.iter_effective_routes()
+    for (adapter, weight), reason in zip(effective.adapters, reasons, strict=True):
+        assert (weight == 0.0) == (reason is not None or adapter is idle)
+    # A route is disabled per model; a provider for every model.
+    assert router.route_admin_exclusion("another-model", disabled) is None
+    assert router.route_admin_exclusion("another-model", off) == EXCLUSION_PROVIDER_DISABLED
+    assert router.route_admin_exclusion(None, disabled) is None
 
 
 async def test_the_resolver_loads_disabled_and_removed_routes():

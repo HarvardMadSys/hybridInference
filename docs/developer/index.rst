@@ -128,6 +128,7 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    provider-adapters
    claude-code-setup
    batches
+   traffic-mirroring
    rag-chat
    sso
    api-key-authorization

@@ -77,6 +77,11 @@ UNGUARDED = {
     "routewise_latency_slo_sec",
     "routewise_probe_enabled",
     "routewise_probe_interval_sec",
+    # So do traffic mirroring's, and that endpoint asks for confirmation before
+    # mirroring is turned on (never before it is turned off).
+    "traffic_mirroring_enabled",
+    "traffic_mirror_max_in_flight",
+    "traffic_mirror_retention_days",
 }
 
 

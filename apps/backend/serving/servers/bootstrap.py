@@ -37,6 +37,7 @@ from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
 from serving.config.route_states import RouteStateResolver
 from serving.config.settings import get_settings
+from serving.config.traffic_mirrors import RETENTION_DAYS_KEY, TrafficMirrorResolver
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.extensions import load_backend_extensions
 from serving.http import AsyncHTTPClient
@@ -63,6 +64,10 @@ from serving.storage.erasure_fence import ErasureFenceUnavailable
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
+from serving.storage.traffic_mirror_store import (
+    TrafficMirrorStore,
+    register_retention_job as register_traffic_mirror_retention_job,
+)
 from serving.utils import email_scheduler
 from serving.utils.logging import get_logger, setup_logging
 
@@ -400,6 +405,44 @@ async def _refresh_offload_route_snapshots(
             await resolver.load_all()
         except Exception:
             logger.warning("Offload route snapshot refresh failed", exc_info=True)
+
+
+async def _refresh_traffic_mirror_snapshots(
+    resolver: TrafficMirrorResolver,
+    *,
+    interval_seconds: float = 10.0,
+) -> None:
+    """Periodically reload the mirror tests so workers converge after admin edits.
+
+    A process whose reloads keep failing copies nothing once its snapshot is a
+    minute old (``TrafficMirrorResolver.ready``), so a test stopped through
+    another process is not left running here.
+    """
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await resolver.load_all()
+        except Exception:
+            logger.warning("Traffic mirror snapshot refresh failed", exc_info=True)
+
+
+def _traffic_mirror_retention_days(runtime_settings: Any) -> Callable[[], int]:
+    """Read ``traffic_mirror_retention_days`` for the retention job, as last loaded."""
+    from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
+
+    default = int(RUNTIME_SETTINGS_REGISTRY[RETENTION_DAYS_KEY]["default"])
+
+    def read() -> int:
+        if runtime_settings is None:
+            return default
+        found, value = runtime_settings.get_cached(RETENTION_DAYS_KEY)
+        try:
+            days = int(value) if found and value is not None else default
+        except (TypeError, ValueError):
+            days = default
+        return max(1, days)
+
+    return read
 
 
 async def _apply_cached_routewise_model_settings(
@@ -1431,6 +1474,7 @@ async def initialize() -> AppServices:
     operational_store = None
     log_store = None
     responses_store = None
+    traffic_mirror_store = None
     batch_store = None
     batch_model_limits = None
 
@@ -1505,6 +1549,15 @@ async def initialize() -> AppServices:
         logger.info(
             "Responses store initialized (Postgres; persist_enabled=%s)",
             settings.db_store_full_content,
+        )
+        # Mirror test results, built whenever there is a database so the Admin
+        # API can read and delete them, and the hard-delete purge and retention
+        # reach them, whatever is being mirrored. Text follows the same privacy
+        # switch as the request log; its writes check the erasure fence.
+        traffic_mirror_store = TrafficMirrorStore(
+            db_logger.pool,
+            persist_text=settings.db_store_full_content,
+            fence_secret=fence_secret,
         )
         # The batch store is built whenever there is a database, whatever
         # BATCH_ENABLED says, so the surface can be turned on at runtime and the
@@ -1797,6 +1850,8 @@ async def initialize() -> AppServices:
     offload_route_resolver = None
     batch_route_resolver: BatchRouteResolver | None = None
     offload_route_refresh_task = None
+    traffic_mirror_resolver: TrafficMirrorResolver | None = None
+    traffic_mirror_refresh_task = None
     if operational_store is not None:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
@@ -1915,6 +1970,38 @@ async def initialize() -> AppServices:
         _BACKGROUND_TASKS.add(offload_route_refresh_task)
         offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
+
+        # Mirror tests (serving/config/traffic_mirrors.py). Attached even when the
+        # first load fails: the resolver offers no test until a load succeeds,
+        # and the refresh loop keeps trying.
+        traffic_mirror_resolver = TrafficMirrorResolver(operational_store)
+        try:
+            await traffic_mirror_resolver.load_all()
+        except Exception:
+            logger.warning(
+                "Traffic mirror snapshot load failed; retrying in the background",
+                exc_info=True,
+            )
+        traffic_mirror_refresh_task = asyncio.create_task(
+            _refresh_traffic_mirror_snapshots(traffic_mirror_resolver)
+        )
+        _BACKGROUND_TASKS.add(traffic_mirror_refresh_task)
+        traffic_mirror_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        # Their results past the retention, and those of deleted tests, hourly.
+        mirror_scheduler = email_scheduler.get_scheduler()
+        if (
+            traffic_mirror_store is not None
+            and db_logger is not None
+            and db_logger.pool is not None
+            and mirror_scheduler is not None
+        ):
+            register_traffic_mirror_retention_job(
+                mirror_scheduler,
+                db_logger.pool,
+                retention_days=_traffic_mirror_retention_days(runtime_settings),
+                live_test_ids=traffic_mirror_resolver.stored_test_ids,
+            )
+        logger.info("Traffic mirror resolver initialized")
 
         # Which routes batch work may use (serving/config/batch_routes.py).
         batch_route_resolver = await _attach_batch_routes(router, operational_store)
@@ -2064,6 +2151,8 @@ async def initialize() -> AppServices:
         disabled_provider_resolver=disabled_provider_resolver,
         route_state_resolver=route_state_resolver,
         offload_route_resolver=offload_route_resolver,
+        traffic_mirror_resolver=traffic_mirror_resolver,
+        traffic_mirror_store=traffic_mirror_store,
         batch_route_resolver=batch_route_resolver,
         user_concurrency_limiter=user_concurrency_limiter,
         alert_engine=alert_engine,
@@ -2085,6 +2174,7 @@ async def initialize() -> AppServices:
         disabled_provider_refresh_task=disabled_provider_refresh_task,
         route_state_refresh_task=route_state_refresh_task,
         offload_route_refresh_task=offload_route_refresh_task,
+        traffic_mirror_refresh_task=traffic_mirror_refresh_task,
     )
     if operational_store is not None and db_logger is not None and db_logger.pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
@@ -2288,6 +2378,11 @@ async def shutdown(services: AppServices) -> None:
         services.offload_route_refresh_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await services.offload_route_refresh_task
+
+    if services.traffic_mirror_refresh_task is not None:
+        services.traffic_mirror_refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await services.traffic_mirror_refresh_task
 
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the
