@@ -215,7 +215,7 @@ request counts as consented only if consent came at or before it.
 ## 9. Delivery
 
 1. **Storage and control plane** (implemented): migration
-   `0035_traffic_mirrors`, `TrafficMirrorStore`, hard-delete purge, the config
+   `0036_traffic_mirrors`, `TrafficMirrorStore`, hard-delete purge, the config
    module and resolver, the three runtime settings,
    `FixedRouter.route_admin_exclusion`, `EndpointHealthRegistry.circuit_state`,
    the Admin endpoints, backup and audit wiring, and the refresh and retention

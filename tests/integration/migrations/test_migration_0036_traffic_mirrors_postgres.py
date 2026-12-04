@@ -1,4 +1,4 @@
-"""``0035_traffic_mirrors``: the paired outcomes of mirror tests."""
+"""``0036_traffic_mirrors``: the paired outcomes of mirror tests."""
 
 from __future__ import annotations
 
@@ -84,8 +84,8 @@ async def test_the_revision_can_run_twice(scratch):
     async with mig.connected(scratch) as conn:
         await conn.execute(_MINIMAL_ROW, "t-1", "req-1")
         await conn.execute(
-            f"UPDATE {VERSION_TABLE} SET version_num = '0034_user_portraits' "
-            "WHERE version_num = '0035_traffic_mirrors'"
+            f"UPDATE {VERSION_TABLE} SET version_num = '0035_user_portrait_summaries' "
+            "WHERE version_num = '0036_traffic_mirrors'"
         )
 
     await mig.upgrade(scratch)

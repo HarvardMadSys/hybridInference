@@ -18,8 +18,8 @@
 
 Expand only: a new table that earlier code never reads.
 
-Revision ID: 0035_traffic_mirrors
-Revises: 0034_user_portraits
+Revision ID: 0036_traffic_mirrors
+Revises: 0035_user_portrait_summaries
 Create Date: 2026-12-03
 """
 
@@ -27,8 +27,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0035_traffic_mirrors"
-down_revision = "0034_user_portraits"
+revision = "0036_traffic_mirrors"
+down_revision = "0035_user_portrait_summaries"
 branch_labels = None
 depends_on = None
 compatibility = "expand"
