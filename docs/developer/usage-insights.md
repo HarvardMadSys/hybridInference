@@ -23,14 +23,11 @@ The portraits page's own model applies only to the gateway. Each result records 
 
 ## External agents
 
-The backend cannot run the host's CLIs itself, so an agent bridge on the host does; freeInference's `ops/agent_bridge` is one. It runs each agent headless, in a fresh private directory, with every tool disabled, and returns only the answer, so a sampled prompt cannot make an agent run commands or read files. The gateway finds the bridge through two variables in its environment, never through a request:
+The backend cannot run the host's CLIs itself, so an agent bridge on the host does; freeInference's `ops/agent_bridge` is one. It runs each agent headless, in a fresh private directory, with every tool disabled, and returns only the answer, so a sampled prompt cannot make an agent run commands or read files.
 
-| Variable | Meaning |
-|---|---|
-| `USAGE_INSIGHTS_AGENTS_URL` | The bridge's address as the backend sees it, such as `http://host.docker.internal:8791` |
-| `USAGE_INSIGHTS_AGENTS_TOKEN` | The bearer token the bridge expects |
+The bridge leaves its address and token for the backend in the deployment's data directory: the files `url` and `token` in `var/data/agent-bridge/`, which is `/app/var/data/agent-bridge/` in the container. The backend reads them on every call, so it finds a bridge by itself, and nothing goes in the deployment's configuration. A deployment without that directory can set `USAGE_INSIGHTS_AGENTS_URL` and `USAGE_INSIGHTS_AGENTS_TOKEN` instead. Neither ever comes from a request.
 
-Without both, the section offers only the gateway. With them, it lists the agents the bridge detects on the host, with each one's version and whether it is signed in. **Re-detect** asks the bridge to look again. **Test all agents** sends every detected agent a one-word prompt with no user data, using its default model, or the configured model for the agent in use, and shows each answer and how long it took. An agent that is not installed or not signed in is reported without a call.
+Until it finds a bridge, the section offers only the gateway. Once it does, it lists the agents the bridge detects on the host, with each one's version and whether it is signed in. **Re-detect** asks the bridge to look again. **Test all agents** sends every detected agent a one-word prompt with no user data, using its default model, or the configured model for the agent in use, and shows each answer and how long it took. An agent that is not installed or not signed in is reported without a call.
 
 An agent is slower than an API call. An analysis an administrator waits for (Analyze usage, a month summary) gives an agent 100 seconds, against 55 for the gateway; the daily portrait sweep gives it 10 minutes.
 
