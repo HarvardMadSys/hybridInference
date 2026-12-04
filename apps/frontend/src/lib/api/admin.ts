@@ -1076,11 +1076,16 @@ export interface AdminRecentRequestsResponse {
 // included, which is what the backend's older `errors_only` flag has always
 // meant. The other two split that set so a burst of disconnects can be read on
 // its own, or kept out of the way while triaging real failures.
+// `model_queued` is an on-demand model's upstream answering that the model waits
+// for capacity (a 503 whose error starts `UpstreamModelQueued:`). Nothing ran and
+// the batch worker retries it with the attempt unspent, so it is in neither
+// error class; this lists those rows on their own.
 export type RequestOutcome =
   | 'all'
   | 'errors'
   | 'errors_excluding_disconnects'
-  | 'client_disconnect';
+  | 'client_disconnect'
+  | 'model_queued';
 
 // Who ran a logged request. `interactive` is every request a caller made
 // directly (API, console, Playground) and is what Recent Requests lists;
