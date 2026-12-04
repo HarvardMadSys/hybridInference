@@ -588,6 +588,50 @@ describe('RequestsTab client disconnect classification', () => {
     expect(unmarked[0].className).toContain('red');
     expect(unmarked[0].className).not.toContain('amber');
   });
+
+  it('badges a model-queued 503 as a wait, and any other 503 as an error', async () => {
+    // An on-demand model waiting for a GPU answers 503 "model queued": nothing
+    // ran and the batch worker retries it with the attempt unspent. A batch
+    // waiting an hour logged a red row per try and read as a failing batch.
+    vi.mocked(listRecentRequests).mockResolvedValue({
+      requests: [
+        makeRequest({
+          request_id: 'req_queued',
+          status_code: 503,
+          error:
+            'UpstreamModelQueued: 503, message=\'Service Unavailable\' | upstream_body={"error": {}}',
+        }),
+        makeRequest({
+          request_id: 'req_other_503',
+          status_code: 503,
+          error: "ClientResponseError: 503, message='Service Unavailable'",
+        }),
+      ],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    });
+    render(<RequestsTab />);
+
+    const queued = await screen.findByTitle(/^Model queued for capacity/);
+    expect(queued).toHaveTextContent('503 · queued');
+    expect(queued.className).toContain('violet');
+    expect(queued.className).not.toContain('red');
+
+    const other = screen.getByText('503');
+    expect(other.className).toContain('red');
+    expect(other.getAttribute('title')).toBeNull();
+  });
+
+  it('lists the model-queued rows on their own', async () => {
+    render(<RequestsTab />);
+    await screen.findAllByText('gpt-4o-mini');
+
+    chooseOption('Filter by outcome', 'Model queued');
+    await waitFor(() =>
+      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
+    );
+  });
 });
 
 describe('RequestsTab credential state', () => {

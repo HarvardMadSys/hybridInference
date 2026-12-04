@@ -1157,8 +1157,10 @@ class PostgresLogStore(LogStore):
         The error predicate mirrors the admin Recent Requests ``outcome=errors``
         filter (``admin_list_recent_requests``) so this clears exactly the rows
         that filter surfaces — client disconnects (status 499) included, since
-        that outcome class carries them. *batch* narrows it as the list's
-        ``source`` filter does (see :meth:`LogStore.delete_recent_error_requests`).
+        that outcome class carries them, and "model queued" answers left out,
+        as it leaves them (``_common.MODEL_QUEUED_ERROR_PREFIX``). *batch*
+        narrows it as the list's ``source`` filter does (see
+        :meth:`LogStore.delete_recent_error_requests`).
         Returns the deleted row count.
 
         The days of ``user_usage_daily`` and ``daily_activity`` the deleted rows
@@ -1185,6 +1187,7 @@ class PostgresLogStore(LogStore):
                     WHERE timestamp >= NOW() - make_interval(hours => $1::int)
                       AND (error IS NOT NULL OR status_code IS NULL
                            OR status_code < 200 OR status_code >= 400)
+                      AND (error IS NULL OR error NOT LIKE 'UpstreamModelQueued:%')
                       {source_sql}
                     RETURNING timestamp
                 )

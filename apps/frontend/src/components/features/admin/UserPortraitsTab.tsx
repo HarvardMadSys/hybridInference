@@ -115,6 +115,8 @@ function ScheduleSettings({
   const [minCost, setMinCost] = useState(String(settings.min_daily_cost));
   const [maxUsers, setMaxUsers] = useState(String(settings.max_users));
   const [model, setModel] = useState(settings.model_override ?? '');
+  // An external agent writes the portraits: the gateway model does not apply.
+  const viaAgent = settings.engine === 'agent';
   const [error, setError] = useState<string | null>(null);
 
   const costNumber = Number(minCost);
@@ -196,7 +198,16 @@ function ScheduleSettings({
           <input
             id="portrait-model"
             className={`${CONTROL} w-full`}
-            placeholder={`Usage Insights model (${settings.effective_model})`}
+            placeholder={
+              viaAgent
+                ? 'Not used: an agent writes the portraits'
+                : `Usage Insights model (${settings.effective_model})`
+            }
+            title={
+              viaAgent
+                ? 'The portraits model applies only when Usage Insights runs through this gateway'
+                : undefined
+            }
             value={model}
             onChange={(e) => setModel(e.target.value)}
           />
@@ -213,10 +224,17 @@ function ScheduleSettings({
       <p className={FIELD_HINT}>
         When an account&apos;s spend for the UTC day reaches the line, the next sweep (every 10
         minutes) portrays it once for that day: a random sample of its user turns so far is sent to{' '}
-        {settings.effective_model} through this gateway, using the Usage Insights API key. Accounts
-        cross at different times, so the calls spread out over the day. Portraits are shown only to
-        administrators, never to the account. Settings changes and manual runs are recorded in the
-        audit log.
+        {viaAgent ? (
+          <>
+            the agent <span className="font-mono">{settings.effective_model}</span> on this host,
+            under the account it is signed in with
+          </>
+        ) : (
+          <>{settings.effective_model} through this gateway, using the Usage Insights API key</>
+        )}{' '}
+        (Admin → Settings → Usage Insights chooses which). Accounts cross at different times, so the
+        calls spread out over the day. Portraits are shown only to administrators, never to the
+        account. Settings changes and manual runs are recorded in the audit log.
       </p>
       {invalid && changed && <p className="mt-2 text-[12px] text-red-600">{invalid}</p>}
       {error && (
@@ -227,8 +245,9 @@ function ScheduleSettings({
       {!settings.api_key_configured && (
         <div className="mt-2">
           <AdminNotice tone="warning">
-            No analysis API key is set, so no portrait can be written. Add one in Admin → Settings →
-            Usage Insights.
+            {settings.engine_problem
+              ? `No portrait can be written: ${settings.engine_problem}`
+              : 'No analysis API key is set, so no portrait can be written. Add one in Admin → Settings → Usage Insights.'}
           </AdminNotice>
         </div>
       )}

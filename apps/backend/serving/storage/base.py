@@ -3087,7 +3087,9 @@ class LogStore(ABC):
         An "error" row matches the same predicate the admin Recent Requests
         ``outcome=errors`` filter uses: ``error IS NOT NULL`` OR a status code
         that is missing or outside the 2xx/3xx success range — which includes
-        client disconnects (status 499). Returns the number of deleted rows.
+        client disconnects (status 499) — less the upstream's "model queued"
+        answers (``error`` starting ``UpstreamModelQueued:``), which are a wait,
+        not an error. Returns the number of deleted rows.
 
         *batch* narrows it by who ran the request, as the list's ``source``
         filter does: None deletes every source's errors, False only those of

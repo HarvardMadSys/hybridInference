@@ -263,7 +263,7 @@ class TestWriteSummary:
         monkeypatch.setattr(usage_insights, "_call_analysis_model", _fake)
         rows = [_row(date(2026, 12, 1)), _row(TODAY, "no_content")]
         request = await ups.prepare_summary(_conn(rows), "u-1", TODAY)
-        assert (request.days, request.period_end, request.api_key) == (2, TODAY, "sk-x")
+        assert (request.days, request.period_end, request.engine.api_key) == (2, TODAY, "sk-x")
 
         store = _conn([])
         pool = MagicMock()

@@ -1521,12 +1521,23 @@ class UsageInsightsSettings(BaseModel):
     """Stored analysis-provider configuration (GET /admin/usage-insights/settings).
 
     The raw API key is never returned; ``api_key_hint`` is a masked tail shown for
-    recognition only and ``configured`` reports whether a key is set.
+    recognition only and ``configured`` reports whether a key is set. ``engine``
+    says what runs every Usage Insights analysis: ``gateway`` (this gateway's API,
+    with the key and ``model``) or ``agent`` (``agent`` with ``agent_model``,
+    '' for its default, through the host's agent bridge). ``effective`` names the
+    engine as results record it; ``problem`` says why it cannot run, if it cannot.
     """
 
     configured: bool
     api_key_hint: str | None = None
     model: str
+    engine: Literal["gateway", "agent"] = "gateway"
+    agent: str | None = None
+    agent_model: str | None = None
+    #: Whether this deployment has an agent bridge (its URL and token are set).
+    agents_configured: bool = False
+    effective: str = ""
+    problem: str | None = None
 
 
 class UsageInsightsSettingsUpdate(BaseModel):
@@ -1539,6 +1550,59 @@ class UsageInsightsSettingsUpdate(BaseModel):
 
     api_key: str | None = Field(None, description="New API key; '' clears it, omit to keep current")
     model: str | None = Field(None, min_length=1, max_length=200, description="Analysis model id")
+    engine: Literal["gateway", "agent"] | None = Field(
+        None, description="What runs the analyses: this gateway's API or an external agent"
+    )
+    agent: str | None = Field(None, max_length=32, description="Agent id; '' clears it")
+    agent_model: str | None = Field(
+        None, max_length=200, description="The agent's model; '' uses its default"
+    )
+
+
+class UsageInsightsAgent(BaseModel):
+    """An agent CLI the host's agent bridge knows, and whether it can run."""
+
+    id: str
+    label: str | None = None
+    installed: bool = False
+    signed_in: bool = False
+    version: str | None = None
+    models: list[str] = Field(default_factory=list)
+    default_model: str | None = None
+    #: Why it cannot run, when it cannot.
+    detail: str | None = None
+
+
+class UsageInsightsAgents(BaseModel):
+    """GET /admin/usage-insights/agents: the agents detected on the host.
+
+    ``configured`` is false when this deployment has no agent bridge.
+    """
+
+    configured: bool
+    agents: list[UsageInsightsAgent] = Field(default_factory=list)
+    checked_at: str | None = None
+
+
+class UsageInsightsAgentTestRequest(BaseModel):
+    """Body for POST /admin/usage-insights/agents/test: the agents to test, else all."""
+
+    agents: list[str] | None = Field(None, max_length=20)
+
+
+class UsageInsightsAgentTestResult(BaseModel):
+    """One agent's connectivity test: a one-word prompt through the bridge."""
+
+    agent: str
+    model: str | None = None
+    ok: bool
+    latency_ms: int | None = None
+    reply: str | None = None
+    error: str | None = None
+
+
+class UsageInsightsAgentTestResponse(BaseModel):
+    results: list[UsageInsightsAgentTestResult]
 
 
 class UsageInsightsResponse(BaseModel):
@@ -1580,10 +1644,15 @@ class UserPortraitSettings(BaseModel):
     #: The most accounts portrayed per day.
     max_users: int
     model_override: str | None = None
-    #: The model the scan uses: the override, else the Usage Insights model.
+    #: What writes the portraits, as results record it: the override, else the
+    #: Usage Insights model, or ``agent:model`` when an external agent does.
     effective_model: str
-    #: Whether the Usage Insights API key the scan calls with is set.
+    #: Whether the Usage Insights engine can run (its key, or its agent, is set).
     api_key_configured: bool
+    #: The Usage Insights engine: this gateway's API or an external agent.
+    engine: Literal["gateway", "agent"] = "gateway"
+    #: Why the engine cannot run, when it cannot.
+    engine_problem: str | None = None
 
 
 class UserPortraitSettingsUpdate(BaseModel):
