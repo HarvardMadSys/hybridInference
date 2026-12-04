@@ -652,6 +652,28 @@ accepts an email address. From a source checkout, run
 root. It works on a database whose migrations are not yet applied; name the
 account by email there.
 
+### Rotating every user's API keys
+
+After a leak, give every end user's active key a new secret where the backend
+runs. Without `--apply` it only counts what it would rotate:
+
+```bash
+docker exec -it hybridinference-backend python -m serving.auth.rotate_user_keys
+docker exec -it hybridinference-backend python -m serving.auth.rotate_user_keys --apply
+```
+
+Each key is rotated as the console's Regenerate does: it keeps its name, limits,
+quota and history, and its old secret is refused within the 30 seconds the
+backend caches an authenticated key. New secrets are never printed; owners see
+theirs under API keys → Reveal, so tell them before you run it. `--apply` asks
+you to type the number of keys (`--yes` skips that). Service accounts and
+`internal` and `admin` accounts are skipped, because the deployment's monitors
+and workers use those keys; `--include-internal` rotates them too, after which
+their configuration needs the new keys. Every rotation is audited as
+`regenerate_key` with `bulk_rotation`. A key that fails is listed, still on its
+old secret; rotate it with `--only-prefix <prefix>`. A plain re-run rotates
+every key again.
+
 ### Undoing a setting that breaks sign-in
 
 A setting that stops sign-in cannot be fixed in `.env` or from the console.
