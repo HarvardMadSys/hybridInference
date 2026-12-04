@@ -20,7 +20,7 @@ SELF_HOSTED_X64 = (
     "${{ (github.event_name == 'pull_request' && "
     "(github.event.pull_request.head.repo.full_name != github.repository || "
     "github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || "
-    'fromJSON(\'["self-hosted", "Linux", "X64", "hybridInference"]\') }}'
+    'fromJSON(\'["self-hosted", "Linux", "X64", "chameleon"]\') }}'
 )
 #: The triggers a workflow with a self-hosted job may have. Of these a fork can
 #: start only ``pull_request``, which ``SELF_HOSTED_X64`` keeps on a hosted

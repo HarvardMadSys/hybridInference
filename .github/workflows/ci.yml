@@ -67,7 +67,7 @@ jobs:
     # A deleted fork has a null head.repo, which compares unequal and so
     # stays hosted; the PR's author, unlike github.actor, does not change
     # when a maintainer re-runs a Dependabot PR's jobs.
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     outputs:
       backend: ${{ steps.validate.outputs.backend }}
       frontend: ${{ steps.validate.outputs.frontend }}
@@ -132,7 +132,7 @@ jobs:
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
       needs.changes.outputs.backend == 'true')
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -213,7 +213,7 @@ jobs:
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
       needs.changes.outputs.frontend == 'true')
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     defaults:
       run:
         working-directory: ./apps/frontend
@@ -284,7 +284,7 @@ jobs:
       needs.changes.outputs.full == 'true' ||
       needs.changes.outputs.site_ui == 'true')
     # A daemon is the point of this job, so it needs a runner that has one.
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     env:
       # Image tags and container names belong to one run: on a self-hosted
       # runner a second run of this job can overlap this one, and a fixed name
@@ -439,7 +439,7 @@ jobs:
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
       needs.changes.outputs.docs == 'true')
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -516,7 +516,7 @@ jobs:
       needs.changes.outputs.python_tests == 'true')
     # Service containers need Docker socket access; keep these jobs off the
     # generic-pool hosts that lack that access.
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -776,7 +776,7 @@ jobs:
 
   security:
     name: Security Scan
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -1515,7 +1515,7 @@ jobs:
   ci-gate:
     name: CI Gate
     if: always()
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     needs:
       - changes
       - backend-quality
@@ -1612,7 +1612,7 @@ jobs:
     # publish.
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' }}
     needs: [ci-gate]
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     timeout-minutes: 5
     # The Packages API lookup below reads this repository's container images.
     permissions:
@@ -1716,7 +1716,7 @@ jobs:
     # Native twin of the arm64 half, on a hosted x86_64 runner.
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' }}
     needs: [ci-gate, publish-backend-precheck]
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1788,7 +1788,7 @@ jobs:
     # the precheck's single query, the same one the arch jobs obeyed.
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && needs.publish-backend-arm64.result == 'success' && needs.publish-backend-amd64.result == 'success' }}
     needs: [ci-gate, publish-backend-precheck, publish-backend-arm64, publish-backend-amd64]
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1891,7 +1891,7 @@ jobs:
     name: Publish console candidate (precheck)
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' }}
     needs: [ci-gate]
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     timeout-minutes: 5
     # The Packages API lookup below reads this repository's container images.
     permissions:
@@ -2008,7 +2008,7 @@ jobs:
     name: Publish console candidate (amd64)
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' }}
     needs: [ci-gate, publish-console-precheck]
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -2092,7 +2092,7 @@ jobs:
     name: Publish console candidate
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && needs.publish-console-arm64.result == 'success' && needs.publish-console-amd64.result == 'success' }}
     needs: [ci-gate, publish-console-precheck, publish-console-arm64, publish-console-amd64]
-    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "hybridInference"]') }}
+    runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     timeout-minutes: 15
     permissions:
       contents: read
