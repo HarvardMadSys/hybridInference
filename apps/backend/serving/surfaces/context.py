@@ -196,7 +196,8 @@ class ExecutionContext:
     origin: ClientOrigin
     admission: Admission
     batch: BatchAttribution | None
-    #: Online: whether ``TimeoutMiddleware``'s deadline has fired. None in Batch.
+    #: Whether the request's own deadline has fired: ``TimeoutMiddleware``'s
+    #: online, the item's in Batch. None when nothing reports one.
     timeout_probe: Callable[[], bool] | None
 
     def batch_log_metadata(self) -> dict[str, Any]:

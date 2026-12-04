@@ -291,7 +291,9 @@ async def _dispatch(
                 # owner's batch quota, the model's capacity, the lease) holds it.
                 admission=UNTRACKED,
                 batch=BatchAttribution(batch_id, item_id, attempt),
-                timeout_probe=None,
+                # Whether the item's own deadline cut it off: what an online
+                # request's probe says of ``TimeoutMiddleware``'s.
+                timeout_probe=lambda: deadline.cancel_called,
             )
             with deadline:
                 result = await executor(

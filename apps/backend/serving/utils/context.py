@@ -68,6 +68,14 @@ UPSTREAM_PRIORITY = "upstream_priority"
 # entry in REQUEST_SCOPED_KEYS.
 UPSTREAM_QUEUE_DEADLINE = "upstream_queue_deadline"
 
+# req_ctx key set (True) for a dispatch that takes an outbound slot only if one
+# is free at once and never waits for one: a traffic mirror copy
+# (``serving.mirroring.context``). No router sets it, so unlike
+# UPSTREAM_QUEUE_DEADLINE, which FixedRouter pushes around each attempt, it holds
+# under whatever deadline a router pushes. ``upstream_limiter`` reads it for the
+# outbound queue and an engine hold alike.
+UPSTREAM_NO_WAIT = "upstream_no_wait"
+
 # When this gateway received the request, as a ``time.monotonic()`` time. Seeded
 # by ``RequestIdMiddleware``, the outermost one, so it counts everything the
 # gateway does before a dispatch. An adapter whose route is answered by an
@@ -181,6 +189,9 @@ REQUEST_SCOPED_KEYS = (
     # mandatory: a leftover value would rank the next request, which is a
     # different prompt on a possibly different endpoint.
     UPSTREAM_PRIORITY,
+    # Only a traffic mirror copy's own context sets it; a leftover True would make
+    # the next request on the task give up its place in every outbound queue.
+    UPSTREAM_NO_WAIT,
     # A leftover value would rewrite the next request's error messages, for a
     # model it did not ask for.
     CONCEALED_MODEL,

@@ -7,9 +7,9 @@ answer away, and records both outcomes side by side. The user's answer,
 latency, bill and quota come from their own request alone.
 
 ```{note}
-This release stores and manages mirror tests and reads their results; the
-gateway does not copy requests yet. The request path, the console page and
-`/v1/messages` follow in later releases, as the
+The gateway copies requests to `/v1/chat/completions`, `/v1/completions`,
+`/completion` and `/v1/responses`. The console page and `/v1/messages` follow
+in later releases, as the
 {download}`design record <../agents/specs/2026-12-03-traffic-mirroring-design.md>`
 lays out.
 ```
@@ -22,6 +22,10 @@ A test copies to one of four kinds of target:
 | A staging gateway | The same, on the model's staging route at weight `0` |
 | Another model | `{"mode": "route", "model": <other>}`, with a `route_id` or without one for a weighted pick among its routes with a weight above `0` |
 | Another router | `{"mode": "router", "model": <other>}`: the other model's own router picks, as for its own traffic |
+
+A `route_id` names a route as the provider routes API lists it
+(`GET /admin/routing/provider-routes`): the id the route was given there, or
+otherwise its endpoint id, such as `glm-4.6:local-12003`.
 
 A router target must be a model only administrators may use (required role
 `admin`), with its own routes and router: its router learns from the copies,
@@ -61,9 +65,11 @@ are not on the Settings page.
 | `traffic_mirror_retention_days` | `30` | Days a result is kept (at most 365) |
 
 In-flight caps count per process, so N processes run up to N times as many
-copies. A save applies in the process that made it at once and in the others
-within about ten seconds. A process that cannot reload the tests for a minute
-treats all of them as stopped.
+copies. The daily caps add up every process's copies through the results
+table, which each process reads every minute, so a test can run over them by
+what the other processes copy in between. A save applies in the process that
+made it at once and in the others within about ten seconds. A process that
+cannot reload the tests for a minute treats all of them as stopped.
 
 ## Targets
 
@@ -127,15 +133,114 @@ tests and the three settings are in the configuration backup, and restoring
 them is a security-relevant change. A restored test that would run must end
 within 30 days, as a save requires.
 
+## How a request is copied
+
+Each request is offered to the tests of its model once every check it had to
+pass is done (authentication, model access, pricing), just before it is sent.
+Synthetic probes, requests pinned with `X-Route-Pin`, the playground and a
+gateway that logs no requests are never copied. The first running test, in
+`test_id` order, whose sampling picks the request and whose filters let it
+through takes it; no other test copies it. A request no test takes leaves no
+row. Nor is one taken while the process has not read the route table for a
+minute, or holds 4,096 samples waiting for an arm.
+
+The copy runs in a task of its own, apart from the user's request: their
+answer never waits for it, and neither a disconnect nor the gateway's timeout
+ends it, only the test's `timeout_s`. It sends the same messages and
+parameters in the same stream mode, and it runs:
+
+- under a request id of its own, `mir_` and 24 hex digits, which the user's
+  `api_logs` row records in `metadata.traffic_mirror` beside the `test_id`;
+- as user `traffic_mirror:<test_id>`, with the caller's role (`free` when there
+  is none), and with the conversation's affinity key and session id in the
+  test's own namespace, so a conversation stays on one route of the target
+  without moving the user's own;
+- without the user's key, project, spend reservation or quota: nothing is
+  billed, and its would-be cost is worked out from the target's price;
+- at the lowest upstream priority, or with `faithful` at the user's, and
+  without waiting for an upstream slot: a copy that finds none free ends as
+  `no_capacity`.
+
+A route target runs on exactly that route, whatever its weight, outside every
+router: it records no endpoint health and changes no routing state. A route
+behind a Nimbus admission process is sent the terms the target model's router
+plans for it. A router target goes through that model's live router, which
+learns from the copies as from any request and is told how each one ended,
+unless it was cancelled or ran past `timeout_s`. That router may set the
+upstream priority itself, as a Fixed router does, so a row's
+`metadata.upstream_priority` is what the copy asked for.
+
+A sample the gateway does not copy is declined, and its row says why; the
+user's `api_logs` row records `declined` and the reason in place of a request
+id:
+
+| `decline_reason` | Why |
+|---|---|
+| `target_unavailable` | The target no longer qualifies (see [Targets](#targets)), or a router target's router is not running in this process |
+| `capability` | The target lacks what the request uses: tools, structured output, an input modality, or a context window as long as the prompt. A target naming no route picks among the routes that have it |
+| `backoff` | The target is backing off: a copy to it timed out, failed to connect or lost its connection, reported an error in its stream, answered 429 or 5xx, or found no capacity. The wait is 30 seconds, doubling to 15 minutes; a copy that succeeds ends it |
+| `daily_budget`, `daily_requests` | The test reached a daily cap |
+| `global_cap`, `test_cap`, `target_cap` | Enough copies are running already: in this process, of this test, or to this shared-capacity target |
+
+A copy that was sent ends with one of these statuses:
+
+| `status` | Meaning |
+|---|---|
+| `ok` | It answered |
+| `error` | It failed: with an HTTP status (`error_class` `http_<code>`), a broken connection, or an error in its stream |
+| `timeout` | It ran past `timeout_s`, or its upstream timed out |
+| `no_capacity` | Nothing reached the target: no free upstream slot or key, an engine declining it, every circuit open |
+| `not_sent` | The gateway would not send it, for a reason of the request's own: its media, or keys kept for roles above its caller's. The target is not backed off |
+| `cancelled` | The gateway stopped it; `error_class` says why: `test_stopped`, `test_expired`, `test_deleted`, `mirroring_off`, `config_stale`, `draining` or `shutdown` |
+
+Copies stop within about a second when their test is stopped, expires or is
+deleted, when mirroring is switched off, and when the process has not reloaded
+the tests for a minute. A process draining for a release copies nothing more
+and cancels the copies still running five seconds later; one shutting down
+gives them two. The release waits until every copy has ended and every row is
+written (`traffic_mirror_unwritten`), but never for a row that was dropped.
+
+### What a copy can change for users
+
+Nothing, unless its test shares capacity with them. The user's answer, status
+and timing come from their own request alone. A copy that fails becomes its
+row. A slow or hanging target holds one upstream connection per copy until the
+test's timeout, and once the in-flight caps are reached new samples are
+declined, never queued, so the load does not grow with the slowness. A route
+target records no health, so users' routes keep their circuits and weights,
+and a copy writes no `api_logs` row, so billing, dashboards and request alerts
+never see it.
+
+A test that sets `allow_shared_capacity` accepts two effects. On a shared
+provider key, a copy holds one of the key's outbound slots while it runs, and
+a 429 it receives lowers the key's shared limit. On a shared engine, a copy
+adds load, bounded by the cap of two copies per process and by the lowest
+priority where the engine schedules by priority.
+
 ## Results
 
 Each sample leaves one row in `traffic_mirror_results`, never in `api_logs`,
 so nothing that bills, rolls up or alerts on requests counts a copy. The row
 holds the user's outcome (the *primary* arm) beside the copy's: status,
 endpoint, latency, time to first token, tokens, cost, finish reason and error. A
-sample the gateway declined to copy (a full cap, a spent budget, a target
-backing off) keeps a row too, with a `decline_reason`, so what was dropped
-under load stays visible.
+declined sample keeps a row too, with its
+[`decline_reason`](#how-a-request-is-copied), so what was dropped under load
+stays visible.
+
+The user's arm is read from the row their request logs; a request that ends
+without logging one reports its status instead: a `503` when no route could
+take it, and for a batch item cut short, which its batch settles, a `504` at
+the item's deadline or a `499` otherwise. The copy's arm is written as soon as the copy ends, and the user's
+completes the row when it comes. A sample waits for its user's arm as long as
+their request may run, plus a minute: `REQUEST_TIMEOUT_SECONDS` and
+`STREAM_REQUEST_TIMEOUT_SECONDS` together, or the hour a batch item may take if
+that is longer, and six hours when the stream cap is removed. It is then
+written as it stands, and an arm that comes later is lost. Latency counts from
+the start of the user's request for their arm, as `api_logs` does, and from the
+copy's send for the copy, which also records how long after the fork it was
+sent (`mirror_started_after_ms`). Rows are written one at a time by a queue of
+2,048; when the database cannot keep up the oldest is dropped, never a
+request's own row.
 
 The prompt and both answers are kept only when the test sets `store_text` and
 the deployment stores full content (`DB_STORE_FULL_CONTENT`), bounded as

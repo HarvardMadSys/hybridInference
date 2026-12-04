@@ -44,6 +44,7 @@ from serving.config.traffic_mirrors import (
     encode_test,
     setting_key,
 )
+from serving.mirroring import targets as mirror_targets
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
@@ -863,7 +864,7 @@ async def test_a_model_opened_to_users_is_no_router_target(mirrors):
 async def test_a_model_reserved_for_an_application_serves_users(mirrors, monkeypatch):
     # An application's requests are not held to a reserved model's role, so the
     # administrators' model serves that application's users.
-    monkeypatch.setattr(traffic_mirrors, "reserved_models", lambda: {LAB: frozenset({"agent"})})
+    monkeypatch.setattr(mirror_targets, "reserved_models", lambda: {LAB: frozenset({"agent"})})
 
     router_target = await mirrors.client.put(
         f"{PATH}/cand",

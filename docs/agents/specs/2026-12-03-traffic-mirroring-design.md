@@ -1,8 +1,10 @@
 # Traffic mirroring for A/B tests
 
-Status: accepted, being built in four stages (section 9). Stage 1, storage and
-the Admin control plane, is implemented: tests can be saved, started, stopped
-and read, but nothing copies a request yet. For what exists now, see
+Status: accepted, being built in four stages (section 9). Stages 1 and 2,
+storage with the Admin control plane and the data plane, are implemented:
+running tests copy requests to `/v1/chat/completions`, `/v1/completions`,
+`/completion` and `/v1/responses`. The console and `/v1/messages` are stages 3
+and 4. For what exists now, see
 [Traffic mirroring](../../developer/traffic-mirroring.md).
 
 ## 1. Purpose
@@ -91,12 +93,16 @@ An open circuit (`EndpointHealthRegistry.circuit_state`) and a missing price
 are warnings, since the first is one process's transient state and a
 self-hosted engine legitimately costs nothing.
 
-At copy time (stage 2) the same checks decide each copy, declined as
+At copy time the same checks decide each copy, declined as
 `target_unavailable` when they fail, because routes change after a save, and
-because a restored test is not checked against routes when it is restored. Each
-copy also needs every capability the request uses: tools, structured output,
-modalities and the context window (`capability`). A target behind a Nimbus
-admission process takes its admission terms from the target model's
+because a restored test is not checked against routes when it is restored. Both
+use `serving/mirroring/targets.py`, against a route inventory: the save reads
+it fresh, and each process re-reads it every 10 seconds while a test runs,
+judging each test version against it once. An inventory older than 60 seconds
+is not trusted, and nothing is sampled until the next read. Each copy also
+needs every capability the request uses: tools, structured output, modalities
+and the context window (`capability`). A target behind a Nimbus admission
+process takes its admission terms from the target model's
 `NimbusRouter.surface_plan`.
 
 ## 4. Fork point and what is never copied
@@ -107,12 +113,17 @@ The fork is in `execute_chat` (`serving/servers/routers/completions.py`), after
 after authentication, model access, auto mode, pricing and pin checks, and
 after the admission-buffering decision.
 
-`maybe_fork` costs about two dictionary lookups when no test matches. It never
-copies synthetic probes, pinned requests (`X-Route-Pin`), `/internal/` paths
-(the playground), requests without a log store, batch items unless the test's
-`source` allows them, or structured-output conform retries (they re-enter only
-`_send`). At most one test copies a request. The primary's `api_logs` metadata
-gets `traffic_mirror: {test_id, mirror_request_id}`.
+`watches(model)` costs a dictionary lookup, and only when a running test copies
+the model is a `ForkRequest` built for `maybe_fork`. It never copies synthetic
+probes, pinned requests (`X-Route-Pin`), `/internal/` paths (the playground),
+requests without a log store, batch items unless the test's `source` allows
+them, or structured-output conform retries (they re-enter only `_send`). The
+first running test, in `test_id` order, whose sampling and filters take the
+request copies it; no other test does. A request no test takes leaves no row,
+and neither does one taken while the process has no fresh inventory or holds
+4,096 open samples (counted as `no_inventory` and `registry_full`). The
+primary's `api_logs` metadata gets `traffic_mirror: {test_id,
+mirror_request_id}`, or `{test_id, declined}` with the decline reason.
 
 ## 5. Sampling
 
@@ -124,35 +135,53 @@ conversations reach the target and its prefix cache behaves as in production.
 
 ## 6. Isolation
 
-The copy runs as `asyncio.create_task(..., context=contextvars.Context())`,
-tracked by `detached_tasks.track(name="traffic_mirror")`, outside the
-request's cancel scopes: neither a client disconnect nor the gateway timeout
-ends it, only the test's own `timeout_s`.
+The copy runs as a task of the runner's own (`serving/mirroring/runner.py`),
+created in a context seeded for it alone, outside the request's cancel scopes:
+neither a client disconnect nor the gateway timeout ends it, only the test's
+own `timeout_s`. The runner holds its copies rather than
+`detached_tasks.track`, so a release waits for them through a blocker of their
+own (`traffic_mirror_unwritten`) instead of `background_writes`, and the
+runner cancels them at a drain or shutdown.
 
-It carries a seeded context: request id `mir_<hex>`; the caller's role
-(default `free`, since a missing role reads as unrestricted and could spend
-reserved keys); a namespaced affinity key and session id,
-`mirror:<test>:<hash>`; `user_id="traffic_mirror:<test>"`, so circuit alerts
-name the test; the primary's pricing time and snapshot; the lowest
-`UPSTREAM_PRIORITY` unless the test says `faithful`; and
-`UPSTREAM_QUEUE_DEADLINE=now`, so on a remote upstream it takes only a slot
-that is free at once and otherwise ends as `no_capacity`.
+It carries a seeded context (`serving/mirroring/context.py`): request id `mir_`
+and 24 hex digits; the caller's role (default `free`, since a missing role
+reads as unrestricted and could spend reserved keys); the affinity key and
+session id in the test's namespace, `mirror:<test>:<digest>`;
+`user_id="traffic_mirror:<test>"`, so circuit alerts name the test; the
+primary's pricing time and snapshot; the lowest `UPSTREAM_PRIORITY` unless the
+test says `faithful`; and `UPSTREAM_NO_WAIT`, so it takes an outbound slot or
+engine hold only if one is free at once and otherwise ends as `no_capacity`.
+That is not a queue deadline, which a Fixed router replaces with its own around
+each attempt; nothing replaces this one. In router mode a Fixed router sets the upstream priority itself
+(`_dispatch_priority`), replacing the seeded one, and RouteWise sets none; a
+row's `metadata.upstream_priority` is what the copy asked for.
 
 It never carries a spend reservation, a project id, an engine hold, or the
 dispatch watch and record keys. It never bills, touches quota or the spend
-ledger (its would-be cost comes from `CostTracker.quote`), never writes an
-`api_logs` row and never writes into the primary's context. It uses the
-primary's effective stream mode, reads and discards every chunk, calls
-`close_body`, and is never retried.
+ledger, never writes an `api_logs` row and never writes into the primary's
+context. Its would-be cost is `calculate_cost` at the target's price, in the
+accounting policy's currency (`observe.would_be_cost`). It uses the primary's
+effective stream mode, reads and discards every chunk with a stream observer of
+its own (`serving/mirroring/observe.py`; the request path's stream helpers are
+not shared), calls `close_body`, and is never retried.
 
 **Drop, never queue**, when the global, per-test or per-target in-flight cap is
-full; when the target is backing off (consecutive failures, 429s or
-no-capacity: 30 seconds, doubling to 15 minutes); when the daily budget is
-spent (a database total refreshed every 60 seconds plus local additions
-since); or when the daily request cap is reached. **Stop** when the kill switch
-or the test's state changes (checked on each chunk while streaming), when the
-snapshot is stale, when a release handoff drains, and at shutdown, cancelling
-copies still running after 5 seconds.
+full; when the target is backing off (a timeout, a failed or broken
+connection, an error in the stream, a 429 or 5xx, or no capacity: 30 seconds,
+doubling to 15 minutes; another 4xx, a request the gateway would not send
+(`not_sent`) and a failure of the gateway's own leave it, a success ends it);
+or when the daily budget or request cap is reached. The daily caps count the
+table's totals, read every 60 seconds and at the first 10-second tick after a
+test starts running, plus this process's copies that read did not hold: a copy
+counts from its start until a read that began after its row was written, and
+one whose row is never written counts all day. A stopped test keeps its last
+read (`caps.DailyUsage`). **Stop**: a watch loop checks the copies every second and cancels
+those whose test stopped, expired or was deleted, and every copy when mirroring
+is switched off or the tests have not reloaded for 60 seconds. A draining
+process forks nothing and cancels the copies still running 5 seconds into the
+drain; at shutdown they get 2 seconds, and the writer 5 more to store what is
+queued. A router-mode copy that was cancelled, or that its timeout cut short,
+sends its router no observation, as a cancelled user request sends none.
 
 ### What a failed or slow target does to users
 
@@ -179,13 +208,25 @@ One row per sampled, eligible request in `traffic_mirror_results`, never in
 a `decline_reason`.
 
 - **Primary arm**: an observer on `CompletionsLogger.schedule_log`, which every
-  primary finalize path passes through except the non-streaming 503 branch;
-  that branch reports explicitly.
-- **Pairing**: a bounded registry keyed by mirror id, with a sweeper that
-  writes a partial row when one arm never arrives. The store merges arms with
-  `COALESCE` upserts, so their order does not matter.
-- **Writer**: a bounded queue of its own, never competing with the `api_logs`
-  queue, writing under the erasure-fence protocol. Every write of a sample
+  primary finalize path passes through except two, which report explicitly
+  (`note_primary_unlogged`): the non-streaming 503 branch, and a batch attempt
+  cancelled, which its batch worker settles without a row (504 at the item's
+  deadline, read through `ExecutionContext.timeout_probe`, otherwise 499). The observer runs
+  before the row is queued and can never stop it being written. A user's arm
+  counts latency from the start of their request, as `api_logs` does; the
+  copy's from its send, with the time from fork to send kept as
+  `mirror_started_after_ms`.
+- **Pairing**: a registry of at most 4,096 open samples, keyed by the user's
+  request id, since one test at most samples a request. The copy's arm is
+  written as soon as the copy ends, and the user's completes the row. A sample
+  waits for the user's arm as long as their request may run
+  (`REQUEST_TIMEOUT_SECONDS` plus `STREAM_REQUEST_TIMEOUT_SECONDS`, at least the
+  hour a batch attempt has, six hours with no stream cap) plus a minute, and is
+  then written as it stands; at shutdown every open sample is. The store merges
+  arms with `COALESCE` upserts, so their order does not matter.
+- **Writer**: a queue of its own of 2,048 rows that drops the oldest when full,
+  never competing with the `api_logs` queue, writing one row at a time under
+  the erasure-fence protocol. Every write of a sample
   carries its account (`user_id`, `credential_owner_id`), the later arm's too:
   a write naming no account skips the fence, so once a hard delete purged the
   row, it would insert a new one that no longer names the account.
@@ -201,8 +242,8 @@ a `decline_reason`.
 Reads are bounded below by the test's creation time (`results_since`, which
 ignores one after now), so a test recreated under an old id never shows the
 old results. For that to hold for copies still in flight when a test is
-deleted and created again, the stage 2 writer stamps a row's `created_at` with
-the fork time, not the write time.
+deleted and created again, the writer stamps a row's `created_at` with the
+fork time, not the write time.
 
 ## 8. Control
 
@@ -227,8 +268,11 @@ Save warnings: `new_upstream`, `staging_target` (staging keeps what it
 receives under its own account, beyond production's account erasure),
 `text_not_stored`, `circuit_open` and `unpriced_target`.
 
-The research-consent filter needs `research_consent_at` in the auth context; a
-request counts as consented only if consent came at or before it.
+The research-consent filter reads `research_consent_at`, which the auth
+context of an API key and of a console session carries. A request made on
+another account's behalf and an inference grant carry none, so they never count
+as consented. A request counts as consented only if consent came at or before
+it.
 
 ## 9. Delivery
 
@@ -238,19 +282,22 @@ request counts as consented only if consent came at or before it.
    `FixedRouter.route_admin_exclusion`, `EndpointHealthRegistry.circuit_state`,
    the Admin endpoints, backup and audit wiring, and the refresh and retention
    jobs. Nothing forks.
-2. **Data plane**: a package `serving/mirroring/` (sampler, filters, caps and
-   backoff, targets, context seed, stream observation, pair registry, writer,
-   runner); the fork and tag in `execute_chat` and the 503 note; a log observer
-   on `CompletionsLogger`; public names for the stream helpers the runner
-   reuses; start after routing sync and stop right after the batch scheduler,
-   before pricing sync stops; `set_draining` from the release handoff, with a
+2. **Data plane** (implemented): a package `serving/mirroring/` (sampler,
+   filters, caps and backoff, targets, context seed, stream observation, pair
+   registry, writer, runner), which now also holds the target checks the Admin
+   endpoints use; the fork and tag in `execute_chat` and the notes for a 503
+   and a cancelled batch attempt; a log observer on `CompletionsLogger`; start
+   once routing is complete and stop right after the batch scheduler, before
+   pricing sync stops; `set_draining` from the release handoff, with a
    `traffic_mirror_unwritten` blocker; `research_consent_at` in the auth
-   context. The kill switch is read from the mirror's own `RuntimeSettings`,
-   because the Responses API has none in its options. Its tests include a
-   user-isolation suite against a target that hangs and one that fails at once:
-   the primary's bytes and timing unchanged, the user's slot released when the
-   primary ends, no health records, no `api_logs` rows, declines once caps
-   fill, backoff on failure.
+   context. The kill switch is read from the gateway's `RuntimeSettings`, which
+   the runner holds, because the Responses API has none in its options. The
+   runner's tests are in `tests/unit/serving/mirroring/`; the request path's,
+   including a target that hangs and one that fails at once, are in
+   `tests/unit/serving/servers/routers/test_completions_mirror_fork.py`: the
+   user gets the primary's answer while the copy still runs, one `api_logs` row
+   per request, no health recorded for the target, backoff after a failure and
+   declines while it lasts.
 3. **Console**: Admin → Routing → Mirrors, with the kill switch, the test
    editor (weight-0 and staging routes offered, disabled ones flagged, the
    confirmation flow of the provider routes tab, drafts kept on `409`), the
@@ -280,3 +327,7 @@ responses and timing as with mirroring off.
 - A staging gateway keeps copied prompts under its own account.
 - Responses API requests are copied as their translated chat body;
   `/v1/messages` waits for stage 4.
+- In router mode the target's router may set the upstream priority itself, so
+  the copy's may differ from what the test asked for (section 6).
+- With the stream cap removed, a sample waits six hours for its user's arm; a
+  longer request's arm is lost, and its row keeps the copy's arm alone.

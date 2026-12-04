@@ -221,6 +221,44 @@ def test_answers_hash_alike_apart_from_their_outer_whitespace():
     assert isinstance(answer_hash("\ud800", key), int)
 
 
+def test_a_digest_stands_in_for_the_text_it_was_taken_from():
+    store = TrafficMirrorStore(_pool(), fence_secret=SECRET)
+    chars, digest = store.digest(" yes\n")
+    assert (chars, digest) == (5, answer_hash("yes", response_hash_key(SECRET)))
+    assert store.digest(None) == (None, None)
+    from_text = store.row_values(_sample(mirror=MirrorOutcome(response_text=" yes\n")))
+    from_digest = store.row_values(
+        _sample(mirror=MirrorOutcome(response_chars=chars, response_hash=digest))
+    )
+    for column in ("mirror_response_chars", "mirror_response_hash"):
+        assert from_digest[column] == from_text[column]
+    # A digest does not keep text, whatever the test asks.
+    keeping = TrafficMirrorStore(_pool(), persist_text=True, fence_secret=SECRET)
+    row = keeping.row_values(
+        _sample(store_text=True, mirror=MirrorOutcome(response_chars=1, response_hash=7))
+    )
+    assert row["mirror_response"] is None
+    assert (row["mirror_response_chars"], row["mirror_response_hash"]) == (1, 7)
+
+
+def test_only_the_compared_start_of_an_answer_is_hashed(monkeypatch):
+    key = response_hash_key(SECRET)
+    monkeypatch.setattr(tms, "ANSWER_COMPARED_CHARS", 4)
+    assert answer_hash("abcdX", key) == answer_hash("abcdY", key)
+    assert answer_hash("abcX", key) != answer_hash("abcY", key)
+
+
+@pytest.mark.asyncio
+async def test_a_write_carries_the_samples_time():
+    conn = _Conn()
+    store = TrafficMirrorStore(_pool(conn), fence_secret=SECRET)
+    at = tms.datetime(2026, 12, 3, 12, 0, tzinfo=tms.UTC)
+    assert await store.record(_sample(created_at=at)) is True
+    ((sql, args),) = conn.calls
+    assert args[-1] == at
+    assert "COALESCE($" in sql and "created_at" in sql
+
+
 @pytest.mark.parametrize(
     ("df", "value"),
     [(1, 12.706), (2, 4.303), (10, 2.228), (11, 2.228), (59, 2.021), (120, 1.980), (121, 1.96)],
@@ -264,7 +302,8 @@ async def test_a_write_naming_accounts_locks_them_and_checks_the_fence():
     assert write_sql == tms._FENCED_UPSERT_SQL
     assert "WHERE NOT fence.hit" in write_sql
     assert write_args[-1] == digests
-    assert len(write_args) == len(COLUMNS) + 1
+    # The columns, the row's time, then the fence keys.
+    assert len(write_args) == len(COLUMNS) + 2
     assert conn.transactions == 1
 
 
@@ -285,7 +324,8 @@ async def test_a_write_naming_no_account_is_one_statement():
     ((sql, args),) = conn.calls
     assert sql == tms._UPSERT_SQL
     assert "ON CONFLICT (test_id, primary_request_id) DO UPDATE" in sql
-    assert len(args) == len(COLUMNS)
+    assert len(args) == len(COLUMNS) + 1
+    assert args[-1] is None
     assert conn.transactions == 0
 
 

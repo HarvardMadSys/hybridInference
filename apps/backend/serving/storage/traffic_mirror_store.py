@@ -84,6 +84,9 @@ _PURGE_MINUTE = 50
 
 #: Characters an arm's error message keeps.
 ERROR_MAX_CHARS = 2000
+#: The characters of an answer, from its start, that its hash covers: a copy
+#: collects its answer only this far.
+ANSWER_COMPARED_CHARS = LOGGED_CONTENT_MAX_CHARS
 #: The longest finish reason, model id, endpoint id or error class kept.
 LABEL_MAX_CHARS = 256
 
@@ -187,7 +190,14 @@ _MERGE = ", ".join(
 )
 _CONFLICT = f"ON CONFLICT (test_id, primary_request_id) DO UPDATE SET {_MERGE}"
 
-_UPSERT_SQL = f"INSERT INTO {TABLE} ({_INSERT_COLUMNS}) VALUES ({_INSERT_VALUES}) {_CONFLICT}"
+# A write also sets the row's time, after the columns: the sample's own (when
+# the request was forked) or, without one, the time of the write. A later write
+# leaves it as the first set it, as it does the identity columns.
+_CREATED_AT_PARAM = len(COLUMNS) + 1
+_WRITE_COLUMNS = f"{_INSERT_COLUMNS}, created_at"
+_WRITE_VALUES = f"{_INSERT_VALUES}, COALESCE(${_CREATED_AT_PARAM}::timestamptz, now())"
+
+_UPSERT_SQL = f"INSERT INTO {TABLE} ({_WRITE_COLUMNS}) VALUES ({_WRITE_VALUES}) {_CONFLICT}"
 
 # The write and its erasure-fence check in one statement, as an api_logs row is
 # written (serving.storage.erasure_fence): the row goes in, or is completed,
@@ -197,12 +207,12 @@ _UPSERT_SQL = f"INSERT INTO {TABLE} ({_INSERT_COLUMNS}) VALUES ({_INSERT_VALUES}
 _FENCED_UPSERT_SQL = f"""
 WITH fence AS (
     SELECT EXISTS (
-        SELECT 1 FROM erasure_fence WHERE account_digest = ANY(${len(COLUMNS) + 1}::text[])
+        SELECT 1 FROM erasure_fence WHERE account_digest = ANY(${_CREATED_AT_PARAM + 1}::text[])
     ) AS hit
 ),
 saved AS (
-    INSERT INTO {TABLE} ({_INSERT_COLUMNS})
-    SELECT {_INSERT_VALUES} FROM fence WHERE NOT fence.hit
+    INSERT INTO {TABLE} ({_WRITE_COLUMNS})
+    SELECT {_WRITE_VALUES} FROM fence WHERE NOT fence.hit
     {_CONFLICT}
 )
 SELECT hit FROM fence
@@ -471,6 +481,10 @@ class ArmOutcome:
     #: The answer's text. Its length and keyed hash are always kept; the text
     #: itself only when the test and the deployment allow it.
     response_text: str | None = None
+    #: The answer's length and keyed hash, from :meth:`TrafficMirrorStore.digest`,
+    #: when the text itself is not kept: they take the place of the text's own.
+    response_chars: int | None = None
+    response_hash: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,6 +533,10 @@ class MirrorSample:
     #: Whether the test asked for the text to be kept.
     store_text: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: When the request was sampled, which every write of it carries alike so
+    #: the row is dated by its request, not by whichever arm finished first.
+    #: None dates it by its first write.
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,9 +563,15 @@ def response_hash_key(secret: str | None) -> bytes:
 
 
 def answer_hash(text: str, key: bytes) -> int:
-    """A keyed 64-bit hash of *text* without its outer whitespace, as a signed BIGINT."""
+    """A keyed 64-bit hash of *text* without its outer whitespace, as a signed BIGINT.
+
+    Only the first :data:`ANSWER_COMPARED_CHARS` characters count, so an answer
+    kept only that far hashes as the whole of it does.
+    """
     digest = hashlib.blake2b(
-        text.strip().encode("utf-8", "surrogatepass"), key=key, digest_size=8
+        text[:ANSWER_COMPARED_CHARS].strip().encode("utf-8", "surrogatepass"),
+        key=key,
+        digest_size=8,
     ).digest()
     return int.from_bytes(digest, "big", signed=True)
 
@@ -685,9 +709,19 @@ class TrafficMirrorStore:
 
     # -- writes ---------------------------------------------------------------
 
+    def keeps_text(self, sample: MirrorSample) -> bool:
+        """Whether a write of *sample* stores its prompt and answers."""
+        return self.persist_text and sample.store_text
+
+    def digest(self, text: str | None) -> tuple[int | None, int | None]:
+        """An answer's length and keyed hash, as a write of its text would store them."""
+        if text is None:
+            return None, None
+        return len(text), answer_hash(text, self._hash_key)
+
     def row_values(self, sample: MirrorSample) -> dict[str, Any]:
         """The column values a write of *sample* carries, bounded and cleaned."""
-        keep_text = self.persist_text and sample.store_text
+        keep_text = self.keeps_text(sample)
         values: dict[str, Any] = {
             "test_id": sample.test_id,
             "primary_request_id": sample.primary_request_id,
@@ -727,9 +761,15 @@ class TrafficMirrorStore:
                     f"{arm}_cost_usd": _cost(outcome.cost_usd),
                     f"{arm}_finish_reason": _label(outcome.finish_reason),
                     f"{arm}_error": _bounded(outcome.error, ERROR_MAX_CHARS),
-                    f"{arm}_response_chars": None if text is None else _int32(len(text)),
+                    f"{arm}_response_chars": _int32(
+                        outcome.response_chars
+                        if outcome.response_chars is not None or text is None
+                        else len(text)
+                    ),
                     f"{arm}_response_hash": (
-                        None if text is None else answer_hash(text, self._hash_key)
+                        outcome.response_hash
+                        if outcome.response_hash is not None or text is None
+                        else answer_hash(text, self._hash_key)
                     ),
                     f"{arm}_response": (
                         _bounded(text, LOGGED_CONTENT_MAX_CHARS) if keep_text else None
@@ -757,7 +797,7 @@ class TrafficMirrorStore:
         """
         try:
             values = self.row_values(sample)
-            args = tuple(values[name] for name in COLUMNS)
+            args = (*(values[name] for name in COLUMNS), sample.created_at)
             fence_keys = api_logs_fence_keys(
                 fence_secret=self._fence_secret,
                 user_id=sample.user_id,

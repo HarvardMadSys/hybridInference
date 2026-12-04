@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from serving.config.routewise_model_settings import RouteWiseSettingsResolver
     from serving.config.traffic_mirrors import TrafficMirrorResolver
     from serving.config.weight_overrides import WeightOverrideResolver
+    from serving.mirroring.runner import TrafficMirror
     from serving.observability.alert_rules import AlertEngine
     from serving.pricing_sources.sync import PricingSyncService
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
@@ -124,6 +125,9 @@ class AppServices:
     # (serving/storage/traffic_mirror_store.py); both absent without a database.
     traffic_mirror_resolver: TrafficMirrorResolver | None = None
     traffic_mirror_store: TrafficMirrorStore | None = None
+    # The copies of this process's sampled requests (serving/mirroring/),
+    # started once the services are built; absent without a database.
+    traffic_mirror: TrafficMirror | None = None
     batch_route_resolver: BatchRouteResolver | None = None
     user_concurrency_limiter: UserConcurrencyLimiter | None = None
     alert_engine: AlertEngine | None = None
@@ -527,6 +531,8 @@ async def _session_account(
         "status": user_row["status"],
         # Per-user override of the role's concurrency cap (None: the role's).
         "max_concurrent_requests": user_row.get("max_concurrent_requests"),
+        # When the account consented to research use, or None.
+        "research_consent_at": user_row.get("research_consent_at"),
         # The auth session this token was issued for; ``auth_sessions.sid``.
         "sid": payload.get("sid"),
         # The account's user tags, with the concurrency cap and model

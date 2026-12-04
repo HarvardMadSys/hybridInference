@@ -26,7 +26,7 @@ import contextlib
 import contextvars
 import enum
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from routing.completion_outcome import CompletionOutcome, classify_completion_outcome
 from routing.response_text import response_text
@@ -36,6 +36,9 @@ from serving.servers.routers.routing_info import RoutingInfo, merge_strategy_met
 from serving.storage.bounded_log import bound_log_payload
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = get_logger(__name__)
 
@@ -169,8 +172,20 @@ class CompletionsLogger:
         self._failed_count = 0
         self._last_drop_warn_at: float | None = None
         self._lifecycle: _Lifecycle = _Lifecycle.RUNNING
+        self._log_observer: Callable[[str, dict[str, Any]], None] | None = None
 
     # -- DB log scheduling ---------------------------------------------------
+
+    def set_log_observer(self, observer: Callable[[str, dict[str, Any]], None] | None) -> None:
+        """Hand every payload :meth:`schedule_log` is given to *observer* first; None stops it.
+
+        The traffic mirror (``serving.mirroring.runner``) reads the user's side
+        of a sampled request from it. The observer is called before anything
+        else, with the payload as the handler built it, and must neither block
+        nor change it; an observer that raises is ignored, so it can never
+        cost a row.
+        """
+        self._log_observer = observer
 
     def schedule_log(self, request_id: str, log_data: dict[str, Any]) -> None:
         """Schedule a fire-and-forget write of ``log_data`` to the log store.
@@ -208,6 +223,12 @@ class CompletionsLogger:
         unexpectedly the pending payloads are preserved and consumption is
         restarted over the same queue rather than left unconsumed.
         """
+        observer = self._log_observer
+        if observer is not None:
+            try:
+                observer(request_id, log_data)
+            except Exception:
+                logger.debug("Request-log observer failed for %s", request_id, exc_info=True)
         if self._log_store is None:
             return
         if self._lifecycle is not _Lifecycle.RUNNING:

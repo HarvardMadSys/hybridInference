@@ -2184,7 +2184,55 @@ async def initialize() -> AppServices:
 
         services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
         await services.routing_sync.start()
+    await _start_traffic_mirror(services)
     return services
+
+
+async def _start_traffic_mirror(services: AppServices) -> None:
+    """Start copying the requests of running mirror tests (serving/mirroring/).
+
+    Last, once routing is complete: a copy goes through the same routers and
+    adapters as the user's request. Without the results store and the tests
+    there is nothing to copy for. A mirror that fails to start is logged and
+    left out; it never holds the gateway up.
+    """
+    resolver = services.traffic_mirror_resolver
+    store = services.traffic_mirror_store
+    if resolver is None or store is None:
+        return
+    from serving.mirroring.runner import TrafficMirror
+
+    mirror = TrafficMirror(
+        resolver=resolver,
+        store=store,
+        runtime_settings=services.runtime_settings,
+        router=services.router,
+        model_router_registry=services.model_router_registry,
+        op_store=services.operational_store,
+        completions_logger=services.completions_logger,
+    )
+    try:
+        await mirror.start()
+    except Exception:
+        logger.exception("Traffic mirror failed to start; requests will not be copied")
+        return
+    services.traffic_mirror = mirror
+    if services.completions_logger is not None:
+        services.completions_logger.set_log_observer(mirror.observe_log)
+
+
+async def _stop_traffic_mirror(services: AppServices) -> None:
+    """Stop copying, let the copies in flight end or cancel them, and store their rows."""
+    mirror = services.traffic_mirror
+    if mirror is None:
+        return
+    if services.completions_logger is not None:
+        services.completions_logger.set_log_observer(None)
+    try:
+        await mirror.stop()
+    except Exception:
+        logger.exception("Traffic mirror shutdown failed")
+    services.traffic_mirror = None
 
 
 def start_batch_scheduler(app: Any, services: AppServices) -> None:
@@ -2266,6 +2314,9 @@ async def shutdown(services: AppServices) -> None:
     if services.routing_sync is not None:
         await services.routing_sync.stop()
     await _stop_batch_scheduler(services)
+    # The copies next, for the same reason; their rows are written while the
+    # results store can still take them.
+    await _stop_traffic_mirror(services)
 
     if services.pricing_sync is not None:
         await services.pricing_sync.stop()

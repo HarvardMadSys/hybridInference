@@ -197,6 +197,7 @@ def leftovers(services: Any, handoff: Handoff | None = None) -> dict[str, Any]:
     # ``rejected_lost``: rows of refused requests, written apart from the queue.
     logger_report = {**_request_log(services), "rejected_lost": rejected_lost()}
     batch = _batch(services)
+    mirror = _traffic_mirror(services)
     spend = spend_report()
     scheduled = email_scheduler.running_jobs()
     return {
@@ -208,6 +209,7 @@ def leftovers(services: Any, handoff: Handoff | None = None) -> dict[str, Any]:
         "request_log": logger_report,
         "streams": {"close_abandoned": streaming_response.abandoned_closes()},
         "batch": batch,
+        "traffic_mirror": mirror,
         "scheduled_jobs": scheduled,
         "spend": spend,
     }
@@ -236,6 +238,10 @@ def _blockers(report: dict[str, Any]) -> list[str]:
         found.append("stream_close_abandoned")
     if not report["batch"]["finished"]:
         found.append("batch_work_running")
+    # Copies still running, or result rows not yet written. A dropped row is
+    # a lost measurement, never a request, and does not hold a release up.
+    if not report["traffic_mirror"]["finished"]:
+        found.append("traffic_mirror_unwritten")
     if report["scheduled_jobs"]:
         found.append("scheduled_jobs_running")
     if not all(ledger["finished"] for ledger in report["spend"]):
@@ -258,6 +264,20 @@ def _batch(services: Any) -> dict[str, Any]:
     if scheduler is None:
         return {"running": False, "paused": False, "items": 0, "jobs": 0, "finished": True}
     return scheduler.handoff_report()
+
+
+def _traffic_mirror(services: Any) -> dict[str, Any]:
+    mirror = getattr(services, "traffic_mirror", None)
+    if mirror is None:
+        return {
+            "running": 0,
+            "pending_pairs": 0,
+            "unwritten": 0,
+            "written": 0,
+            "dropped": 0,
+            "finished": True,
+        }
+    return mirror.handoff_report()
 
 
 # -- the transitions ----------------------------------------------------------
@@ -334,6 +354,11 @@ def _quiet(services: Any, draining: bool) -> None:
             scheduler.pause_claims()
         else:
             scheduler.resume_claims()
+    # No new copies while draining, and those in flight cancelled after a
+    # short grace, so a copy never holds a release up.
+    mirror = getattr(services, "traffic_mirror", None)
+    if mirror is not None:
+        mirror.set_draining(draining)
     if draining:
         email_scheduler.pause_jobs()
     else:
