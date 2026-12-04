@@ -19,9 +19,10 @@ days of one account at once:
 
 The model reads only what the daily portraits already hold (the model's own
 words about each day, and the measured stats), never the account's requests.
-It is called the way the daily portraits call it: through this gateway's own
-API, with the Usage Insights key, as a synthetic probe. An administrator waits
-for the answer, so the call gets the interactive analysis's timeout.
+It is called the way the daily portraits call it, through the Usage Insights
+engine: this gateway's own API with the Usage Insights key, as a synthetic
+probe, or the external agent an administrator picked. An administrator waits
+for the answer, so the call gets the interactive timeout.
 
 **Administrators only**, like the daily portraits: only the admin routes in
 :mod:`serving.servers.routers.admin.user_portraits` read these rows.
@@ -35,7 +36,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
-from serving.admin import user_portraits as up
+from serving.admin import usage_insights_engine as engines, user_portraits as up
 
 #: The period a summary covers: the latest this many UTC days, today included.
 PERIOD_DAYS = 30
@@ -87,8 +88,7 @@ class SummaryRequest:
     #: The daily portraits the model reads.
     days: int
     content: str
-    api_key: str
-    model: str
+    engine: engines.AnalysisEngine
 
 
 def period(today: date) -> tuple[date, date]:
@@ -297,16 +297,14 @@ def parse_summary(text: str) -> dict[str, Any]:
 async def prepare_summary(conn: Any, user_id: str, today: date) -> SummaryRequest:
     """Read what a summary of the month ending *today* needs.
 
-    Raises :class:`~serving.admin.user_portraits.PortraitsUnavailable` without
-    an analysis API key, and :class:`NothingToSummarize` when no portrait of
-    the period has content. Neither sends anything to the model.
+    Raises :class:`~serving.admin.user_portraits.PortraitsUnavailable` when
+    the Usage Insights engine cannot run, and :class:`NothingToSummarize` when
+    no portrait of the period has content. Neither sends anything to the model.
     """
     config = await up.load_config(conn)
-    api_key, model = await up._analysis_provider(conn, config)
-    if not api_key:
-        raise up.PortraitsUnavailable(
-            "No analysis API key: set one in Admin → Settings → Usage Insights."
-        )
+    engine = await up.analysis_engine(conn, config)
+    if engine.problem:
+        raise up.PortraitsUnavailable(engine.problem)
     start, end = period(today)
     rows, spend = await _read_period(conn, user_id, start, end)
     if not any(row["status"] == "ok" for row in rows):
@@ -320,29 +318,25 @@ async def prepare_summary(conn: Any, user_id: str, today: date) -> SummaryReques
         period_end=end,
         days=len(rows),
         content=content,
-        api_key=api_key,
-        model=model,
+        engine=engine,
     )
 
 
 async def write_summary(pool: Any, request: SummaryRequest, *, generated_by: str) -> None:
-    """Ask the analysis model for the summary and store it as the account's.
+    """Ask the Usage Insights engine for the summary and store it as the account's.
 
-    A failed call raises the analysis call's ``HTTPException``, and an
-    unusable answer ``ValueError``; the earlier summary is then kept.
+    A failed call raises the engine's ``HTTPException``, and an unusable
+    answer ``ValueError``; the earlier summary is then kept.
     """
-    from serving.servers.routers.admin.usage_insights import (
-        _ANALYSIS_TIMEOUT_SEC,
-        _call_analysis_model,
-    )
+    from serving.servers.routers.admin.usage_insights import _ANALYSIS_TIMEOUT_SEC
 
-    text = await _call_analysis_model(
-        request.api_key,
-        request.model,
+    text = await engines.call(
+        request.engine,
         request.content,
         system_prompt=SYSTEM_PROMPT,
         max_tokens=MAX_OUTPUT_TOKENS,
         timeout_sec=_ANALYSIS_TIMEOUT_SEC,
+        interactive=True,
         user_agent="hybridinference-user-portraits/1.0",
     )
     result = parse_summary(text)
@@ -357,6 +351,6 @@ async def write_summary(pool: Any, request: SummaryRequest, *, generated_by: str
             result["summary"],
             result["risk"],
             result["concerns"],
-            request.model,
+            request.engine.label,
             generated_by,
         )

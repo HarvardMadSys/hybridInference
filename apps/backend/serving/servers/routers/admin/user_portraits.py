@@ -100,14 +100,16 @@ def _portrait(row: Any) -> UserPortrait:
 
 async def _settings(conn) -> UserPortraitSettings:
     config = await portraits.load_config(conn)
-    api_key, model = await portraits._analysis_provider(conn, config)
+    engine = await portraits.analysis_engine(conn, config)
     return UserPortraitSettings(
         enabled=config.enabled,
         min_daily_cost=config.min_daily_cost,
         max_users=config.max_users,
         model_override=config.model_override,
-        effective_model=model,
-        api_key_configured=bool(api_key),
+        effective_model=engine.label,
+        api_key_configured=engine.problem is None,
+        engine="agent" if engine.kind == "agent" else "gateway",
+        engine_problem=engine.problem,
     )
 
 
@@ -282,11 +284,7 @@ async def write_user_portrait_month(
         try:
             request = await summaries.prepare_summary(conn, user_id, today)
         except portraits.PortraitsUnavailable as exc:
-            raise HTTPException(
-                400,
-                "No analysis API key configured. Portraits are written through this gateway, "
-                "so add one of its own API keys in Admin → Settings → Usage Insights.",
-            ) from exc
+            raise HTTPException(400, str(exc)) from exc
         except summaries.NothingToSummarize as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -299,7 +297,7 @@ async def write_user_portrait_month(
             "period_start": request.period_start.isoformat(),
             "period_end": request.period_end.isoformat(),
             "days": request.days,
-            "model": request.model,
+            "model": request.engine.label,
         },
         actor=actor,
     )
@@ -375,13 +373,9 @@ async def run_user_portraits(
 
     async with pool.acquire() as conn:
         config = await portraits.load_config(conn)
-        api_key, _model = await portraits._analysis_provider(conn, config)
-        if not api_key:
-            raise HTTPException(
-                400,
-                "No analysis API key configured. Portraits are written through this gateway, "
-                "so add one of its own API keys in Admin → Settings → Usage Insights.",
-            )
+        engine = await portraits.analysis_engine(conn, config)
+        if engine.problem:
+            raise HTTPException(400, engine.problem)
         running = await conn.fetchval(
             "SELECT day FROM user_portrait_runs WHERE finished_at IS NULL "
             "AND started_at > NOW() - $1::interval ORDER BY started_at DESC LIMIT 1",
