@@ -17,15 +17,23 @@ BRIDGE = "http://host.docker.internal:8791"
 
 
 @pytest.fixture
-def bridge_env(monkeypatch):
-    monkeypatch.setenv(engines.ENV_AGENTS_URL, BRIDGE + "/")
-    monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "bridge-token")
+def dropin(monkeypatch, tmp_path):
+    """The directory the bridge copies its url and token into, empty, with no overrides."""
+    monkeypatch.setenv(engines.ENV_AGENTS_DIR, str(tmp_path))
+    monkeypatch.delenv(engines.ENV_AGENTS_URL, raising=False)
+    monkeypatch.delenv(engines.ENV_AGENTS_TOKEN, raising=False)
+    return tmp_path
 
 
 @pytest.fixture
-def no_bridge(monkeypatch):
-    monkeypatch.delenv(engines.ENV_AGENTS_URL, raising=False)
-    monkeypatch.delenv(engines.ENV_AGENTS_TOKEN, raising=False)
+def bridge_env(dropin):
+    (dropin / "url").write_text(BRIDGE + "/\n")
+    (dropin / "token").write_text("bridge-token\n")
+
+
+@pytest.fixture
+def no_bridge(dropin):
+    return dropin
 
 
 @pytest.fixture
@@ -73,7 +81,7 @@ class TestResolve:
 
     def test_an_agent_needs_the_bridge_and_a_choice(self, no_bridge, monkeypatch):
         values = {engines.SETTING_ENGINE: "agent", engines.SETTING_AGENT: "claude"}
-        assert engines.ENV_AGENTS_URL in engines.resolve(values).problem
+        assert engines.DEFAULT_AGENTS_DIR in engines.resolve(values).problem
         monkeypatch.setenv(engines.ENV_AGENTS_URL, BRIDGE)
         monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "t")
         assert engines.resolve(values).problem is None
@@ -93,6 +101,42 @@ class TestResolve:
         engine = await engines.from_conn(conn)
         assert (engine.kind, engine.model) == ("gateway", "minimax-m3")
         assert set(conn.fetch.await_args.args[1]) == set(engines.setting_keys())
+
+
+class TestFindingTheBridge:
+    def test_the_bridge_is_found_from_the_files_it_leaves(self, dropin):
+        assert (engines.agents_url(), engines.agents_token()) == (None, None)
+        assert not engines.agents_configured()
+        (dropin / "url").write_text("http://host.docker.internal:8791/\n")
+        assert not engines.agents_configured()  # a URL alone is not enough
+        (dropin / "token").write_text("  secret-token\n")
+        assert (engines.agents_url(), engines.agents_token()) == (
+            "http://host.docker.internal:8791",
+            "secret-token",
+        )
+        assert engines.agents_configured()
+
+    def test_the_environment_overrides_the_files(self, dropin, monkeypatch):
+        (dropin / "url").write_text("http://host.docker.internal:8791")
+        (dropin / "token").write_text("file-token")
+        monkeypatch.setenv(engines.ENV_AGENTS_URL, "http://10.0.0.5:9000/")
+        monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "env-token")
+        assert (engines.agents_url(), engines.agents_token()) == (
+            "http://10.0.0.5:9000",
+            "env-token",
+        )
+
+    def test_the_default_directory_is_the_deployments_data_directory(self, monkeypatch):
+        monkeypatch.delenv(engines.ENV_AGENTS_DIR, raising=False)
+        assert str(engines.agents_dir()) == "var/data/agent-bridge"
+
+    def test_an_empty_or_unreadable_file_counts_as_missing(self, dropin):
+        (dropin / "url").write_text("http://host.docker.internal:8791")
+        (dropin / "token").write_text("   \n")
+        assert engines.agents_token() is None
+        (dropin / "token").unlink()
+        (dropin / "token").mkdir()  # a directory where the file should be
+        assert engines.agents_token() is None
 
 
 class TestCall:
@@ -187,7 +231,7 @@ class TestCall:
         ("bridge_status", "status", "text"),
         [
             (409, 400, "Agent claude: claude is not signed in on the host"),
-            (401, 502, engines.ENV_AGENTS_TOKEN),
+            (401, 502, "out of date"),
             (404, 400, "no such agent"),
             (429, 429, "Agent claude: out of quota"),
             (502, 502, "Agent claude: tool use detected"),

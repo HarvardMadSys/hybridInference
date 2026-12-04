@@ -282,9 +282,9 @@ export function UsageInsightsSettingsSection({
             </div>
             {!agentsConfigured && (
               <p className="text-[11px] text-gray-500">
-                No agent bridge: set <code>USAGE_INSIGHTS_AGENTS_URL</code> and{' '}
-                <code>USAGE_INSIGHTS_AGENTS_TOKEN</code> to run Usage Insights through an agent CLI
-                on the host.
+                No agent bridge found. Once the host&apos;s agent bridge runs, it leaves its address
+                and token in <code>var/data/agent-bridge/</code>, and the agents it finds appear
+                here.
               </p>
             )}
             <p className="text-[12px] text-gray-600">

@@ -531,11 +531,7 @@ async def update_usage_insights_settings(
 async def _check_agent_choice(op_store, agent: str | None) -> None:
     """Refuse to switch to an agent this deployment cannot reach or does not have."""
     if not engines.agents_configured():
-        raise HTTPException(
-            400,
-            "This deployment has no agent bridge: set "
-            f"{engines.ENV_AGENTS_URL} and {engines.ENV_AGENTS_TOKEN} first.",
-        )
+        raise HTTPException(400, engines.NO_BRIDGE)
     if not agent:
         raise HTTPException(400, "Choose the agent to run Usage Insights with.")
     listing = await engines.list_agents()
