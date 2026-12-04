@@ -27,6 +27,9 @@ vi.mock('@/lib/api/admin', () => ({
   // The projects panel loads on its own; these tests are about the rest.
   getUserProjects: vi.fn(() => new Promise(() => {})),
   getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
+  getUserPortraitDays: vi.fn(() => new Promise(() => {})),
+  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
+  writeUserPortraitMonth: vi.fn(),
   listModelVisibility: vi.fn(),
   // A deployment with no organization: the list has no organization column.
   listAdminOrganizations: vi.fn(async () => []),

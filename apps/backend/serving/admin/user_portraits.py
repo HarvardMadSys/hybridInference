@@ -402,8 +402,11 @@ def build_content(
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
-def parse_result(text: str) -> dict[str, Any]:
-    """The model's JSON answer, validated and bounded; ValueError when unusable."""
+def json_object(text: str) -> dict[str, Any]:
+    """The JSON object in the model's answer (fences and text around it ignored).
+
+    ValueError when there is none or it does not parse.
+    """
     cleaned = _FENCE.sub("", text.strip())
     start, end = cleaned.find("{"), cleaned.rfind("}")
     if start < 0 or end <= start:
@@ -414,6 +417,12 @@ def parse_result(text: str) -> dict[str, Any]:
         raise ValueError(f"the analysis model's JSON did not parse: {exc.msg}") from exc
     if not isinstance(data, dict):
         raise ValueError("the analysis model did not answer with a JSON object")
+    return data
+
+
+def parse_result(text: str) -> dict[str, Any]:
+    """The model's JSON answer, validated and bounded; ValueError when unusable."""
+    data = json_object(text)
     portrait = data.get("portrait")
     if not isinstance(portrait, str) or not portrait.strip():
         raise ValueError("the analysis model's answer has no portrait")

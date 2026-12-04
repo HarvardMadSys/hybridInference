@@ -115,14 +115,15 @@ class TestSchedule:
         assert "Earlier labels: student, rust" in again
 
 
-#: SQL that reads or writes either table.
+#: SQL that reads or writes any of the portrait tables.
 _READS_PORTRAITS = re.compile(
-    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+user_portrait(?:s|_runs)\b", re.IGNORECASE
+    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+user_portrait(?:s|_runs|_summaries)\b",
+    re.IGNORECASE,
 )
 
 
 def test_only_the_admin_modules_read_portraits():
-    """Portraits are for administrators: no other backend module may read the table.
+    """Portraits are for administrators: no other backend module may read their tables.
 
     A user-facing route, export or account page that read ``user_portraits``
     would show an account the model's portrait of it.
@@ -130,6 +131,7 @@ def test_only_the_admin_modules_read_portraits():
     root = Path(__file__).resolve().parents[4] / "apps" / "backend" / "serving"
     allowed = {
         root / "admin" / "user_portraits.py",
+        root / "admin" / "user_portrait_summaries.py",
         root / "servers" / "routers" / "admin" / "user_portraits.py",
     }
     readers = sorted(

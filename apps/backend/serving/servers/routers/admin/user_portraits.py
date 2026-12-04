@@ -7,14 +7,21 @@
 - ``GET /admin/user-portraits?day=``: every portrait written for one day,
   riskiest and biggest spenders first.
 - ``GET /admin/user-portraits/users/{user_id}``: one account's recent days.
+- ``GET /admin/user-portraits/users/{user_id}/days``: every day the account
+  has a portrait, in brief: risk, topics, requests and spend.
+- ``GET /admin/user-portraits/users/{user_id}/month``: the account's past 30
+  days: its numbers and its stored model-written summary
+  (:mod:`serving.admin.user_portrait_summaries`).
+- ``POST /admin/user-portraits/users/{user_id}/month``: write that summary
+  now, from the period's daily portraits; the administrator waits for it.
 - ``GET /admin/user-portraits/labels?user_ids=``: the current labels (those of
   the latest portrait) of up to 200 accounts, for the Users list. Labels are
   the model's and separate from user tags.
 - ``POST /admin/user-portraits/run``: sweep a day now, in the background.
 
 These are the only routes that read portraits, and every one requires an
-administrator: an account never sees its own portrait. Settings changes and
-manual runs are recorded in the audit log.
+administrator: an account never sees its own portrait. Settings changes,
+manual runs and written month summaries are recorded in the audit log.
 """
 
 from __future__ import annotations
@@ -26,13 +33,15 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from serving.admin import user_portraits as portraits
+from serving.admin import user_portrait_summaries as summaries, user_portraits as portraits
 from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
 from serving.schemas_admin import (
     UserLabels,
     UserLabelsResponse,
     UserPortrait,
     UserPortraitDay,
+    UserPortraitDaySummary,
+    UserPortraitMonth,
     UserPortraitRun,
     UserPortraitRunRequest,
     UserPortraitRunStarted,
@@ -214,6 +223,93 @@ async def list_user_portrait_history(
             limit,
         )
     return [_portrait(row) for row in rows]
+
+
+#: The most days the brief day list returns: years of daily portraits.
+MAX_SUMMARY_DAYS = 1000
+
+
+@router.get("/user-portraits/users/{user_id}/days", response_model=list[UserPortraitDaySummary])
+async def list_user_portrait_days(
+    user_id: str,
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> list[UserPortraitDaySummary]:
+    """Every day the account has a portrait, newest first, without the texts."""
+    async with _pool(db_logger).acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT day, status, risk, topics, "
+            "COALESCE((stats->>'requests')::bigint, 0) AS requests, "
+            "COALESCE((stats->>'cost_usd')::float8, 0) AS cost_usd "
+            "FROM user_portraits WHERE user_id = $1 ORDER BY day DESC LIMIT $2",
+            user_id,
+            MAX_SUMMARY_DAYS,
+        )
+    return [
+        UserPortraitDaySummary.model_validate({**dict(row), "topics": list(row["topics"] or [])})
+        for row in rows
+    ]
+
+
+@router.get("/user-portraits/users/{user_id}/month", response_model=UserPortraitMonth)
+async def get_user_portrait_month(
+    user_id: str,
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> UserPortraitMonth:
+    """The account's past 30 UTC days: its numbers, and its summary if one was written."""
+    async with _pool(db_logger).acquire() as conn:
+        view = await summaries.month_view(conn, user_id, datetime.now(UTC).date())
+    return UserPortraitMonth.model_validate(view)
+
+
+@router.post("/user-portraits/users/{user_id}/month", response_model=UserPortraitMonth)
+async def write_user_portrait_month(
+    user_id: str,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    db_logger=Depends(get_db_logger),
+) -> UserPortraitMonth:
+    """Write the account's month summary now, from the period's daily portraits.
+
+    Works whether or not the sweep is on. The analysis model reads the daily
+    portraits (not the account's requests); its answer replaces the earlier
+    summary. A failed call keeps the earlier one.
+    """
+    pool = _pool(db_logger)
+    today = datetime.now(UTC).date()
+    async with pool.acquire() as conn:
+        try:
+            request = await summaries.prepare_summary(conn, user_id, today)
+        except portraits.PortraitsUnavailable as exc:
+            raise HTTPException(
+                400,
+                "No analysis API key configured. Portraits are written through this gateway, "
+                "so add one of its own API keys in Admin → Settings → Usage Insights.",
+            ) from exc
+        except summaries.NothingToSummarize as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    # Recorded before the call: the portraits go to the model whatever it answers.
+    await log_admin_action(
+        db_logger,
+        action="user_portraits_month_summary",
+        target_user_id=user_id,
+        details={
+            "period_start": request.period_start.isoformat(),
+            "period_end": request.period_end.isoformat(),
+            "days": request.days,
+            "model": request.model,
+        },
+        actor=actor,
+    )
+    try:
+        await summaries.write_summary(pool, request, generated_by=admin_id)
+    except ValueError as exc:
+        raise HTTPException(502, f"The summary could not be written: {exc}.") from exc
+    async with pool.acquire() as conn:
+        view = await summaries.month_view(conn, user_id, today)
+    return UserPortraitMonth.model_validate(view)
 
 
 #: Accounts one labels request may ask for, as the other bulk Users endpoints.

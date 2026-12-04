@@ -1638,6 +1638,79 @@ class UserPortrait(BaseModel):
     generated_at: datetime | None = None
 
 
+class UserPortraitDaySummary(BaseModel):
+    """One day of an account's portraits, in brief (its detail panel's day list)."""
+
+    day: date
+    status: str  # ok | no_content | error
+    risk: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    requests: int = 0
+    cost_usd: float = 0.0
+
+
+class UserPortraitTopicDays(BaseModel):
+    """A topic of an account's daily portraits, and on how many days it came up."""
+
+    topic: str
+    days: int
+
+
+class UserPortraitModelRequests(BaseModel):
+    """A model an account used on its portrayed days, and how many requests."""
+
+    model: str
+    requests: int
+
+
+class UserPortraitMonthStats(BaseModel):
+    """An account's numbers for the past 30 UTC days.
+
+    ``active_days``, ``cost_usd`` and ``requests`` cover every day (from
+    ``user_daily_cost``); the rest come from the days with a portrait.
+    ``risk_days`` counts the portraits with content at each risk level.
+    """
+
+    active_days: int = 0
+    cost_usd: float = 0.0
+    requests: int = 0
+    portrayed_days: int = 0
+    risk_days: dict[str, int] = Field(default_factory=dict)
+    topics: list[UserPortraitTopicDays] = Field(default_factory=list)
+    models: list[UserPortraitModelRequests] = Field(default_factory=list)
+
+
+class UserPortraitMonthSummary(BaseModel):
+    """The model-written summary of an account's month, as last written."""
+
+    period_start: date
+    period_end: date
+    #: The daily portraits the model read.
+    days: int
+    overview: str
+    summary: str | None = None
+    risk: str | None = None
+    concerns: str | None = None
+    model: str | None = None
+    #: The administrator who asked for it.
+    generated_by: str | None = None
+    generated_at: datetime
+
+
+class UserPortraitMonth(BaseModel):
+    """GET/POST /admin/user-portraits/users/{user_id}/month.
+
+    ``newer_days``: the period's portraits written after the summary, so an
+    administrator can tell when it is out of date.
+    """
+
+    period_start: date
+    period_end: date
+    stats: UserPortraitMonthStats
+    summary: UserPortraitMonthSummary | None = None
+    newer_days: int = 0
+
+
 class UserLabels(BaseModel):
     """One account's current labels: those of its latest portrait."""
 
