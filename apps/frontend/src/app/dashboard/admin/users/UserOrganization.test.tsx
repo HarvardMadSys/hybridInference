@@ -10,6 +10,7 @@ vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   getUserProjects: vi.fn(() => new Promise(() => {})),
   getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
+  getUserPortraitDays: vi.fn(() => new Promise(() => {})),
   getUserFilterProviders: vi.fn(async () => ({ providers: [] })),
   listModelVisibility: vi.fn(async () => ({ models: [] })),
   listAdminOrganizations: vi.fn(),

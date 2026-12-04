@@ -165,6 +165,7 @@ async def test_an_account_that_is_not_an_administrator_cannot_read_portraits(adm
         "/admin/user-portraits/runs",
         "/admin/user-portraits/settings",
         "/admin/user-portraits/users/u-1",
+        "/admin/user-portraits/users/u-1/days",
         "/admin/user-portraits/labels?user_ids=u-1",
     ):
         assert (await _call(app, "GET", path)).status_code == 403
@@ -184,3 +185,52 @@ async def test_labels_are_asked_for_at_most_200_accounts(admin_app):
 
     many = "&".join(f"user_ids=u-{i}" for i in range(201))
     assert (await _call(app, "GET", f"/admin/user-portraits/labels?{many}")).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_an_account_s_days_are_listed_in_brief(admin_app):
+    app, conn, _store = admin_app
+    conn.fetch = AsyncMock(
+        return_value=[
+            {
+                "day": date(2026, 12, 2),
+                "status": "ok",
+                "risk": "low",
+                "topics": ["rust", "ci"],
+                "requests": 412,
+                "cost_usd": 3.5,
+            },
+            {
+                "day": date(2026, 11, 20),
+                "status": "no_content",
+                "risk": None,
+                "topics": None,
+                "requests": 9,
+                "cost_usd": 1.25,
+            },
+        ]
+    )
+    resp = await _call(app, "GET", "/admin/user-portraits/users/u-1/days")
+    assert resp.status_code == 200
+    assert resp.json() == [
+        {
+            "day": "2026-12-02",
+            "status": "ok",
+            "risk": "low",
+            "topics": ["rust", "ci"],
+            "requests": 412,
+            "cost_usd": 3.5,
+        },
+        {
+            "day": "2026-11-20",
+            "status": "no_content",
+            "risk": None,
+            "topics": [],
+            "requests": 9,
+            "cost_usd": 1.25,
+        },
+    ]
+    # Only that account's rows, and no portrait texts.
+    sql, user_id, _limit = conn.fetch.await_args.args
+    assert user_id == "u-1"
+    assert "summary" not in sql and "portrait," not in sql

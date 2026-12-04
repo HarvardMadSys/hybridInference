@@ -1856,6 +1856,25 @@ export async function getUserPortraitHistory(userId: string, limit = 14): Promis
   return jsonOrThrow<UserPortrait[]>(resp);
 }
 
+/** One day of an account's portraits, in brief: no texts. */
+export interface UserPortraitDaySummary {
+  day: string;
+  status: UserPortrait['status'];
+  risk: UserPortraitRisk | null;
+  topics: string[];
+  requests: number;
+  cost_usd: number;
+}
+
+/** Every day the account has a portrait, newest first. */
+export async function getUserPortraitDays(userId: string): Promise<UserPortraitDaySummary[]> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}/days`,
+  );
+  return jsonOrThrow<UserPortraitDaySummary[]>(resp);
+}
+
 export interface UserLabels {
   labels: string[];
   /** The day of the portrait the labels come from. */

@@ -7,6 +7,8 @@
 - ``GET /admin/user-portraits?day=``: every portrait written for one day,
   riskiest and biggest spenders first.
 - ``GET /admin/user-portraits/users/{user_id}``: one account's recent days.
+- ``GET /admin/user-portraits/users/{user_id}/days``: every day the account
+  has a portrait, in brief: risk, topics, requests and spend.
 - ``GET /admin/user-portraits/labels?user_ids=``: the current labels (those of
   the latest portrait) of up to 200 accounts, for the Users list. Labels are
   the model's and separate from user tags.
@@ -33,6 +35,7 @@ from serving.schemas_admin import (
     UserLabelsResponse,
     UserPortrait,
     UserPortraitDay,
+    UserPortraitDaySummary,
     UserPortraitRun,
     UserPortraitRunRequest,
     UserPortraitRunStarted,
@@ -214,6 +217,32 @@ async def list_user_portrait_history(
             limit,
         )
     return [_portrait(row) for row in rows]
+
+
+#: The most days the brief day list returns: years of daily portraits.
+MAX_SUMMARY_DAYS = 1000
+
+
+@router.get("/user-portraits/users/{user_id}/days", response_model=list[UserPortraitDaySummary])
+async def list_user_portrait_days(
+    user_id: str,
+    _admin_id: str = Depends(verify_admin_access),
+    db_logger=Depends(get_db_logger),
+) -> list[UserPortraitDaySummary]:
+    """Every day the account has a portrait, newest first, without the texts."""
+    async with _pool(db_logger).acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT day, status, risk, topics, "
+            "COALESCE((stats->>'requests')::bigint, 0) AS requests, "
+            "COALESCE((stats->>'cost_usd')::float8, 0) AS cost_usd "
+            "FROM user_portraits WHERE user_id = $1 ORDER BY day DESC LIMIT $2",
+            user_id,
+            MAX_SUMMARY_DAYS,
+        )
+    return [
+        UserPortraitDaySummary.model_validate({**dict(row), "topics": list(row["topics"] or [])})
+        for row in rows
+    ]
 
 
 #: Accounts one labels request may ask for, as the other bulk Users endpoints.

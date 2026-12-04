@@ -1637,6 +1637,17 @@ class UserPortrait(BaseModel):
     generated_at: datetime | None = None
 
 
+class UserPortraitDaySummary(BaseModel):
+    """One day of an account's portraits, in brief (its detail panel's day list)."""
+
+    day: date
+    status: str  # ok | no_content | error
+    risk: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    requests: int = 0
+    cost_usd: float = 0.0
+
+
 class UserLabels(BaseModel):
     """One account's current labels: those of its latest portrait."""
 

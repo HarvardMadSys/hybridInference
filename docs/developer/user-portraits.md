@@ -1,6 +1,6 @@
 # User portraits
 
-The gateway can write a short, model-written **portrait** of each account that spends more than a set amount in a UTC day: who the account appears to be, what it did that day, its topics, and a risk level. Administrators read them in **Admin → Users → Portraits**, and an account's recent days in its detail panel under **Daily portraits**.
+The gateway can write a short, model-written **portrait** of each account that spends more than a set amount in a UTC day: who the account appears to be, what it did that day, its topics, and a risk level. Administrators read them in **Admin → Users → Portraits**, and an account's days in its detail panel under **Daily portraits**: every day in brief (risk, spend, requests, topics), then the full portraits of the latest N days. The administrator picks N (3 by default, at most 90) and the browser keeps it; picking a day in the list opens it in full. Portraits are kept until their account is deleted.
 
 ```{note}
 Portraits are for administrators only. Every route that reads them requires an administrator, and no user-facing page, route or export reads them, so an account never sees its own portrait. The portraits are built from the text of the account's requests. A random sample of its user turns goes to an analysis model. The feature is **off** until an administrator turns it on. A deployment that runs it on real traffic should say so in its privacy policy, and should use a portrait as input to a human decision, not as grounds for automated enforcement. Portraits are deleted with their account.
