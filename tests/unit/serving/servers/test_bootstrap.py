@@ -1532,6 +1532,109 @@ async def test_shutdown_carries_on_when_the_batch_scheduler_fails_to_stop():
 
 
 @pytest.mark.asyncio
+async def test_the_traffic_mirror_starts_with_its_tests_and_results_and_reads_the_request_log():
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from tests.fixtures.traffic_mirror import FakeResolver, FakeResultStore, FakeSettings
+
+    logger = CompletionsLogger(log_store=None)
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=MagicMock(),
+        runtime_settings=FakeSettings(),
+        completions_logger=logger,
+        traffic_mirror_resolver=FakeResolver(),
+        traffic_mirror_store=FakeResultStore(),
+    )
+
+    await bootstrap._start_traffic_mirror(services)
+    try:
+        mirror = services.traffic_mirror
+        assert mirror is not None
+        assert logger._log_observer == mirror.observe_log
+    finally:
+        await bootstrap._stop_traffic_mirror(services)
+    assert services.traffic_mirror is None
+    assert logger._log_observer is None
+
+
+@pytest.mark.asyncio
+async def test_without_its_tests_or_results_store_there_is_no_traffic_mirror():
+    from tests.fixtures.traffic_mirror import FakeResolver, FakeResultStore
+
+    for resolver, store in ((None, FakeResultStore()), (FakeResolver(), None)):
+        services = AppServices(
+            router=FixedRouter(),
+            db_logger=MagicMock(),
+            traffic_mirror_resolver=resolver,
+            traffic_mirror_store=store,
+        )
+        await bootstrap._start_traffic_mirror(services)
+        assert services.traffic_mirror is None
+
+
+@pytest.mark.asyncio
+async def test_a_traffic_mirror_that_fails_to_start_leaves_the_gateway_up(monkeypatch):
+    from serving.mirroring import runner
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from tests.fixtures.traffic_mirror import FakeResolver, FakeResultStore
+
+    monkeypatch.setattr(runner.TrafficMirror, "start", AsyncMock(side_effect=RuntimeError("no")))
+    logger = CompletionsLogger(log_store=None)
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=MagicMock(),
+        completions_logger=logger,
+        traffic_mirror_resolver=FakeResolver(),
+        traffic_mirror_store=FakeResultStore(),
+    )
+    await bootstrap._start_traffic_mirror(services)
+    assert services.traffic_mirror is None
+    assert logger._log_observer is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_the_traffic_mirror_after_the_batch_scheduler_and_before_the_stores():
+    order: list[str] = []
+    scheduler = MagicMock()
+    scheduler.stop = AsyncMock(side_effect=lambda: order.append("batch scheduler"))
+    mirror = MagicMock()
+    mirror.stop = AsyncMock(side_effect=lambda: order.append("traffic mirror"))
+    log_store = MagicMock()
+    log_store.cleanup = AsyncMock(side_effect=lambda: order.append("log store"))
+    db_logger = MagicMock()
+    db_logger.cleanup = AsyncMock(side_effect=lambda: order.append("db logger"))
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=db_logger,
+        log_store=log_store,
+        batch_scheduler=scheduler,
+        traffic_mirror=mirror,
+    )
+
+    await bootstrap.shutdown(services)
+
+    mirror.stop.assert_awaited_once()
+    assert order[:2] == ["batch scheduler", "traffic mirror"]
+    assert services.traffic_mirror is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_carries_on_when_the_traffic_mirror_fails_to_stop():
+    mirror = MagicMock()
+    mirror.stop = AsyncMock(side_effect=RuntimeError("stuck"))
+    db_logger = MagicMock()
+    db_logger.cleanup = AsyncMock()
+    services = AppServices(router=FixedRouter(), db_logger=db_logger, traffic_mirror=mirror)
+
+    with patch("serving.servers.bootstrap.logger") as mock_logger:
+        await bootstrap.shutdown(services)
+
+    mock_logger.exception.assert_any_call("Traffic mirror shutdown failed")
+    db_logger.cleanup.assert_awaited_once()
+    assert services.traffic_mirror is None
+
+
+@pytest.mark.asyncio
 async def test_the_lifespan_starts_the_batch_scheduler_once_services_are_set(monkeypatch):
     from fastapi import FastAPI
 

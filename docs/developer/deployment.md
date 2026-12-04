@@ -266,7 +266,9 @@ A draining process still serves every request that reaches it. Its
 `/health/ready` answers 503 with `"reason": "draining"` (`/health` stays 200),
 every response carries `Connection: close`, and idle connections are closed
 after five seconds. It claims no new batch items and runs no scheduled jobs;
-the other process does.
+the other process does. It copies no request for a
+[traffic mirror test](traffic-mirroring.md), and cancels the copies still
+running five seconds into the drain.
 
 `blocking` lists what is left:
 
@@ -279,6 +281,7 @@ the other process does.
 | `request_log_lost` | A request-log row that was dropped or failed to write since the process started. Never clears |
 | `stream_close_abandoned` | A stream whose close took more than ten seconds and was cut short, so its billing or logging may be incomplete. Never clears |
 | `batch_work_running` | A batch item, validation, sealing, delivery or sweep still running here |
+| `traffic_mirror_unwritten` | A traffic mirror copy still running here, or a result row not yet written. A row that was dropped does not count |
 | `scheduled_jobs_running` | A scheduled job, or a broadcast still sending |
 | `spend_unwritten` | A cost not yet added to the counters, or, in the shared spend mode, a reservation not yet settled |
 | `spend_unconfirmed` | A cost that waiting will not confirm: one the counters refused, a write with an unknown outcome, or, in the shared spend mode, a quarantined reservation or refused increment. Never clears |

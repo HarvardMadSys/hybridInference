@@ -843,6 +843,9 @@ def _user_context(
         "is_admin": user_role == "admin",
         "disabled_models": disabled_models_of(identity),
         "max_concurrent_requests": identity.get("max_concurrent_requests"),
+        # When the account consented to research use, or None: a mirror test
+        # may copy only the requests of accounts that had (serving/mirroring/).
+        "research_consent_at": identity.get("research_consent_at"),
         # key_hash identifies the specific hyi-xxx key in use (a user may
         # have multiple). Used as the affinity key for multi-key API rotation;
         # stays the presented key even when acting on behalf of another user.

@@ -91,6 +91,45 @@ def test_schedule_log_noop_when_log_store_is_none():
     # Nothing to assert beyond "did not raise".
 
 
+# -- the log observer (serving/mirroring/runner.py) ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_observer_sees_each_payload_before_it_is_queued(cl_logger, log_store):
+    seen: list[tuple[str, dict, int]] = []
+    cl_logger.set_log_observer(
+        lambda request_id, data: seen.append((request_id, data, log_store.log_request.await_count))
+    )
+    log_data = {"request_id": "rid-1", "status_code": 200}
+    cl_logger.schedule_log("rid-1", log_data)
+    await cl_logger.stop()
+
+    # Handed the payload as built, before its row was written.
+    assert seen == [("rid-1", log_data, 0)]
+    log_store.log_request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_observer_that_fails_never_keeps_a_row_from_being_written(cl_logger, log_store):
+    def _broken(request_id, data):
+        raise RuntimeError("observer broke")
+
+    cl_logger.set_log_observer(_broken)
+    cl_logger.schedule_log("rid-1", {"request_id": "rid-1"})
+    await cl_logger.stop()
+    log_store.log_request.assert_awaited_once()
+
+
+def test_the_observer_sees_payloads_even_without_a_log_store():
+    seen: list[str] = []
+    cl_logger = CompletionsLogger(log_store=None)
+    cl_logger.set_log_observer(lambda request_id, data: seen.append(request_id))
+    cl_logger.schedule_log("rid-1", {"request_id": "rid-1"})
+    cl_logger.set_log_observer(None)
+    cl_logger.schedule_log("rid-2", {"request_id": "rid-2"})
+    assert seen == ["rid-1"]
+
+
 # -- record_routing_observation --------------------------------------------
 
 

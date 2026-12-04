@@ -1,0 +1,285 @@
+"""The safety rails that drop a copy rather than queue it.
+
+Three counters, all of this process:
+
+- :class:`InFlight` counts copies running now: overall, per test and per
+  target. A full cap declines a sample; it never waits.
+- :class:`TargetBackoff` keeps copies away from a target that keeps failing,
+  answering 429 or having no capacity: 30 seconds, doubling to 15 minutes. A
+  route a copy runs on has no circuit of its own (no router chose it), so this
+  is what spares a dead target.
+- :class:`DailyUsage` counts each test's copies and their would-be cost since
+  the start of the UTC day: the total the results table held at the last
+  read, plus this process's copies that read did not include.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import Counter
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping
+
+    from serving.config.traffic_mirrors import TrafficMirrorTest
+    from serving.storage.traffic_mirror_store import DailySpend
+
+#: The first wait after a failure, in seconds.
+BACKOFF_BASE_SECONDS = 30.0
+#: The longest wait, in seconds.
+BACKOFF_MAX_SECONDS = 900.0
+
+
+class InFlight:
+    """The copies running in this process, overall, per test and per target."""
+
+    def __init__(self) -> None:
+        self._total = 0
+        self._by_test: Counter[str] = Counter()
+        self._by_target: Counter[str] = Counter()
+
+    @property
+    def total(self) -> int:
+        """How many copies are running."""
+        return self._total
+
+    def for_test(self, test_id: str) -> int:
+        """How many copies of *test_id* are running."""
+        return self._by_test[test_id]
+
+    def try_acquire(
+        self,
+        test_id: str,
+        target: str,
+        *,
+        total_limit: int,
+        test_limit: int,
+        target_limit: int | None,
+    ) -> str | None:
+        """Count one more copy, or say which cap is full.
+
+        Args:
+            test_id: The test the copy belongs to.
+            target: A key naming the target, such as its endpoint id.
+            total_limit: The cap on every copy of this process.
+            test_limit: The test's own cap.
+            target_limit: The cap on copies to *target*, or None for none.
+
+        Returns:
+            None when the copy was counted, otherwise the decline reason:
+            ``global_cap``, ``test_cap`` or ``target_cap``.
+        """
+        if self._total >= total_limit:
+            return "global_cap"
+        if self._by_test[test_id] >= test_limit:
+            return "test_cap"
+        if target_limit is not None and self._by_target[target] >= target_limit:
+            return "target_cap"
+        self._total += 1
+        self._by_test[test_id] += 1
+        self._by_target[target] += 1
+        return None
+
+    def release(self, test_id: str, target: str) -> None:
+        """Count one copy fewer."""
+        self._total = max(0, self._total - 1)
+        for counter, key in ((self._by_test, test_id), (self._by_target, target)):
+            counter[key] -= 1
+            if counter[key] <= 0:
+                del counter[key]
+
+
+@dataclass(slots=True)
+class _Backoff:
+    failures: int
+    until: float
+
+
+class TargetBackoff:
+    """Which targets copies stay away from, and until when."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._targets: dict[str, _Backoff] = {}
+
+    def remaining(self, target: str) -> float:
+        """Seconds until copies may go to *target* again; 0 when they may now."""
+        state = self._targets.get(target)
+        if state is None:
+            return 0.0
+        return max(0.0, state.until - self._clock())
+
+    def record(self, target: str, *, failed: bool) -> None:
+        """Note how a copy to *target* ended: a failure doubles the wait, a success clears it."""
+        if not failed:
+            self._targets.pop(target, None)
+            return
+        state = self._targets.get(target)
+        failures = 1 if state is None else state.failures + 1
+        wait = min(BACKOFF_BASE_SECONDS * 2 ** min(failures - 1, 16), BACKOFF_MAX_SECONDS)
+        self._targets[target] = _Backoff(failures=failures, until=self._clock() + wait)
+
+    def backing_off(self) -> dict[str, float]:
+        """Each target copies stay away from, with the seconds left."""
+        now = self._clock()
+        return {
+            target: round(state.until - now, 3)
+            for target, state in self._targets.items()
+            if state.until > now
+        }
+
+
+@dataclass(slots=True)
+class _Tally:
+    """Copies and their would-be cost."""
+
+    cost_usd: Decimal = Decimal(0)
+    copies: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class UsageMark:
+    """Where a read of the results table's totals began (:meth:`DailyUsage.mark`)."""
+
+    #: When the read began: the day its totals are for.
+    at: datetime
+    #: Each test's rows this process had written by then: copies, cost.
+    written: Mapping[str, tuple[int, Decimal]]
+
+
+def _utc_day(moment: datetime) -> date:
+    return moment.astimezone(UTC).date() if moment.tzinfo is not None else moment.date()
+
+
+class DailyUsage:
+    """Each test's copies since the start of the UTC day, across processes, roughly.
+
+    A test's count is what the results table held at the last read of it
+    (:meth:`set_totals`: every minute while it runs, and once it starts
+    running), plus this process's copies that read did not include. A test
+    that stops keeps its last read. A copy counts from the moment it starts
+    (:meth:`add_copy`; its cost once it ends, :meth:`add_cost`) until its row
+    is written (:meth:`add_written`) and a read that began after that has it:
+    which can be long after the copy ends, as its row waits for the user's
+    arm, then for the writer. A copy whose row is never written (dropped by the
+    writer, or refused by the store) counts until the day ends: it ran all the
+    same.
+
+    A copy counts toward the UTC day its row is dated, as the table's totals
+    do. The caps lag other processes by up to a minute.
+    """
+
+    def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._day: date = _utc_day(self._clock())
+        self._stored: dict[str, _Tally] = {}
+        #: This process's copies today, and of those the ones whose rows are written.
+        self._started: dict[str, _Tally] = {}
+        self._written: dict[str, _Tally] = {}
+        #: ``_written`` as it stood when the last read of the table began.
+        self._read_written: dict[str, _Tally] = {}
+
+    def _roll(self, now: datetime | None = None) -> date:
+        today = _utc_day(now or self._clock())
+        if today != self._day:
+            self._day = today
+            self._stored = {}
+            self._started = {}
+            self._written = {}
+            self._read_written = {}
+        return today
+
+    def _tally(self, tallies: dict[str, _Tally], test_id: str, day: date | None) -> _Tally | None:
+        """*test_id*'s tally in *tallies*, or None for a copy dated another day."""
+        today = self._roll()
+        if day is not None and day != today:
+            return None
+        return tallies.setdefault(test_id, _Tally())
+
+    def mark(self) -> UsageMark:
+        """Mark where a read of the table's totals begins; give the mark to :meth:`set_totals`.
+
+        Taken before the read: a row written while the read runs then counts
+        twice until the next read, never not at all.
+        """
+        now = self._clock()
+        self._roll(now)
+        return UsageMark(
+            at=now,
+            written={test_id: (t.copies, t.cost_usd) for test_id, t in self._written.items()},
+        )
+
+    def set_totals(
+        self, totals: Mapping[str, DailySpend], mark: UsageMark, *, tests: Iterable[str]
+    ) -> None:
+        """Take the results table's totals for *tests*, read since *mark*.
+
+        A test of *tests* missing from *totals* has no rows today. Every other
+        test keeps what an earlier read found, so a test's total and this
+        process's rows that total holds always come from the same read. Totals
+        read on a day that has since ended are ignored.
+        """
+        if self._roll() != _utc_day(mark.at):
+            return
+        for test_id in tests:
+            spend = totals.get(test_id)
+            self._stored[test_id] = (
+                _Tally()
+                if spend is None
+                else _Tally(cost_usd=Decimal(spend.cost_usd), copies=int(spend.mirrored))
+            )
+            copies, cost = mark.written.get(test_id, (0, Decimal(0)))
+            self._read_written[test_id] = _Tally(cost_usd=cost, copies=copies)
+
+    def add_copy(self, test_id: str, *, day: date | None = None) -> None:
+        """Count one copy this process started, its row dated *day* (None: today)."""
+        tally = self._tally(self._started, test_id, day)
+        if tally is not None:
+            tally.copies += 1
+
+    def add_cost(
+        self, test_id: str, cost_usd: Decimal | float | None, *, day: date | None = None
+    ) -> None:
+        """Add the would-be cost of one of this process's copies, once it ends."""
+        if not cost_usd:
+            return
+        tally = self._tally(self._started, test_id, day)
+        if tally is not None:
+            tally.cost_usd += Decimal(str(cost_usd))
+
+    def add_written(
+        self, test_id: str, cost_usd: Decimal | float | None, *, day: date | None = None
+    ) -> None:
+        """Count one of this process's copies whose row is now written, with its cost."""
+        tally = self._tally(self._written, test_id, day)
+        if tally is None:
+            return
+        tally.copies += 1
+        if cost_usd:
+            tally.cost_usd += Decimal(str(cost_usd))
+
+    def spent(self, test_id: str) -> tuple[Decimal, int]:
+        """The cost and number of *test_id*'s copies today, as far as this process knows."""
+        self._roll()
+        stored = self._stored.get(test_id) or _Tally()
+        started = self._started.get(test_id) or _Tally()
+        read = self._read_written.get(test_id) or _Tally()
+        # Never below the table's totals: a row is written only after its copy starts.
+        cost = stored.cost_usd + max(Decimal(0), started.cost_usd - read.cost_usd)
+        copies = stored.copies + max(0, started.copies - read.copies)
+        return cost, copies
+
+    def exhausted(self, test: TrafficMirrorTest) -> str | None:
+        """Which daily cap *test* has reached: ``daily_budget``, ``daily_requests``, or None."""
+        cost, copies = self.spent(test.test_id)
+        budget = test.caps.daily_budget_usd
+        if budget is not None and cost >= Decimal(str(budget)):
+            return "daily_budget"
+        limit = test.caps.daily_requests
+        if limit is not None and copies >= limit:
+            return "daily_requests"
+        return None

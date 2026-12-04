@@ -113,3 +113,23 @@ async def test_matches_the_two_query_answers_exactly(
     for key in identity:
         assert merged[key] == identity[key], f"{key} differs from the identity lookup"
     assert float(merged["cost_usd"]) == pytest.approx(spend)
+
+
+async def test_both_key_lookups_carry_the_accounts_research_consent(
+    postgres_op_store: PostgresOperationalStore,
+):
+    """A mirror test limited to consenting accounts reads it (serving/mirroring/filters.py)."""
+    await _seed_user_with_key(postgres_op_store, user_id="u-aspend-consent", email="ac@x.com")
+
+    before = await postgres_op_store.get_auth_context_with_spend("hash-u-aspend-consent")
+    assert before["research_consent_at"] is None
+    assert (await postgres_op_store.get_auth_context_by_key_hash("hash-u-aspend-consent"))[
+        "research_consent_at"
+    ] is None
+
+    consented = await postgres_op_store.record_research_consent("u-aspend-consent")
+
+    merged = await postgres_op_store.get_auth_context_with_spend("hash-u-aspend-consent")
+    plain = await postgres_op_store.get_auth_context_by_key_hash("hash-u-aspend-consent")
+    assert merged["research_consent_at"] == consented
+    assert plain["research_consent_at"] == consented

@@ -157,6 +157,10 @@ _PINNED_REQUEST_SCOPED_KEYS = frozenset(
         # reader task. A leftover value would rank the next request -- a
         # different prompt, possibly on a different endpoint.
         "upstream_priority",
+        # Set only in a traffic mirror copy's own context. A leftover True would
+        # make the next request on the task give up its place in every
+        # outbound queue.
+        "upstream_no_wait",
         # The model an auto request's errors must not name. A leftover value
         # would rewrite the next request's error messages.
         "concealed_model",

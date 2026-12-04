@@ -390,6 +390,19 @@ async def test_a_spent_deadline_still_takes_a_free_place():
     assert _line(limiter)["pending"] == 1
 
 
+async def test_a_dispatch_that_may_not_wait_leaves_the_line_at_once():
+    """A traffic mirror copy neither waits for a place nor is sent over the limit."""
+    limiter = _limiter()
+    await _send(limiter, EngineHold(1))
+
+    started = time.monotonic()
+    with req_ctx.push(**{req_ctx.UPSTREAM_NO_WAIT: True}), pytest.raises(UpstreamQueueWaitExpired):
+        await _send(limiter, EngineHold(1))
+
+    assert time.monotonic() - started < 1.0
+    assert _line(limiter) == {"pending": 1, "waiting": 0}
+
+
 async def test_a_cancelled_dispatch_leaves_the_line_holding_nothing():
     limiter = _limiter()
     ahead = EngineHold(1)

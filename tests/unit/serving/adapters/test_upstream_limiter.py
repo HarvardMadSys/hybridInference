@@ -263,6 +263,29 @@ async def test_an_explicit_none_deadline_keeps_the_acquire_timeout():
     assert not isinstance(excinfo.value, UpstreamQueueWaitExpired)
 
 
+async def test_a_dispatch_that_may_not_wait_leaves_at_once_whatever_its_deadline():
+    """A traffic mirror copy: the None deadline FixedRouter pushes must not make it queue."""
+    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
+    held = await _acquire(limiter)
+
+    started = time.monotonic()
+    with (
+        req_ctx.push(**{req_ctx.UPSTREAM_NO_WAIT: True}),
+        _queue_deadline(None),
+        pytest.raises(UpstreamQueueWaitExpired),
+    ):
+        await _acquire(limiter)
+
+    assert time.monotonic() - started < 1.0
+    assert _state(limiter)["waiting"] == 0
+    held.release(status_code=200)
+    # It still takes a slot that is free.
+    with req_ctx.push(**{req_ctx.UPSTREAM_NO_WAIT: True}):
+        slot = await _acquire(limiter)
+    assert _state(limiter)["in_flight"] == 1
+    slot.release(status_code=200)
+
+
 async def test_a_spent_deadline_leaves_without_taking_a_place_in_line():
     limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
     held = await _acquire(limiter)
