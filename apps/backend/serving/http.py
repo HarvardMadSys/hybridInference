@@ -597,6 +597,33 @@ class AsyncHTTPClient:
             body = await read_body(resp, max_body_bytes)
             return cast("dict[str, Any]", await _json_from_body(resp, body))
 
+    async def json_get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: aiohttp.ClientTimeout | None = None,
+        max_body_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Send a GET request and return its JSON body; errors as in :meth:`json_post`."""
+        session = await self._ensure_session()
+        async with session.get(
+            url,
+            headers=headers,
+            timeout=connect_bounded(timeout) if timeout is not None else _aiohttp_sentinel,
+        ) as resp:
+            if resp.status >= 400:
+                from contextlib import suppress
+
+                error_body = ""
+                with suppress(Exception):
+                    error_body = await read_error_text(resp)
+                raise _upstream_status_error(resp, error_body)
+            from typing import cast
+
+            body = await read_body(resp, max_body_bytes)
+            return cast("dict[str, Any]", await _json_from_body(resp, body))
+
     async def json_post_with_retry(
         self,
         url: str,

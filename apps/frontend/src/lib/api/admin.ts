@@ -1720,16 +1720,84 @@ export async function sampleUsageInsights(
 
 // Stored analysis-provider config. The raw key is never returned — only whether
 // one is set and a masked tail hint.
+/** What runs every Usage Insights analysis: this gateway's API or an agent on the host. */
+export type UsageInsightsEngine = 'gateway' | 'agent';
+
 export interface UsageInsightsSettings {
   configured: boolean;
   api_key_hint: string | null;
   model: string;
+  engine: UsageInsightsEngine;
+  agent: string | null;
+  /** The agent's model; null for its default. */
+  agent_model: string | null;
+  /** Whether this deployment has an agent bridge to reach the host's agents. */
+  agents_configured: boolean;
+  /** The engine as results record it: the model, or `agent:model`. */
+  effective: string;
+  /** Why the engine cannot run, when it cannot. */
+  problem: string | null;
 }
 
 interface UsageInsightsSettingsUpdate {
   // Omit api_key to keep the current one; '' clears it; any other value replaces it.
   api_key?: string;
   model?: string;
+  engine?: UsageInsightsEngine;
+  /** '' clears it. */
+  agent?: string;
+  /** '' uses the agent's default model. */
+  agent_model?: string;
+}
+
+/** An agent CLI the host's agent bridge knows about. */
+export interface UsageInsightsAgent {
+  id: string;
+  label: string | null;
+  installed: boolean;
+  signed_in: boolean;
+  version: string | null;
+  models: string[];
+  default_model: string | null;
+  /** Why it cannot run, when it cannot. */
+  detail: string | null;
+}
+
+export interface UsageInsightsAgents {
+  /** False when this deployment has no agent bridge. */
+  configured: boolean;
+  agents: UsageInsightsAgent[];
+  checked_at: string | null;
+}
+
+export interface UsageInsightsAgentTestResult {
+  agent: string;
+  model: string | null;
+  ok: boolean;
+  latency_ms: number | null;
+  reply: string | null;
+  error: string | null;
+}
+
+/** The agents the host's agent bridge detects; `refresh` re-detects them. */
+export async function getUsageInsightsAgents(refresh = false): Promise<UsageInsightsAgents> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/usage-insights/agents${refresh ? '?refresh=true' : ''}`,
+  );
+  return jsonOrThrow<UsageInsightsAgents>(resp);
+}
+
+/** Send each detected agent (or those named) a one-word prompt; no user data. */
+export async function testUsageInsightsAgents(
+  agents?: string[],
+): Promise<UsageInsightsAgentTestResult[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/usage-insights/agents/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(agents ? { agents } : {}),
+  });
+  return (await jsonOrThrow<{ results: UsageInsightsAgentTestResult[] }>(resp)).results;
 }
 
 export async function getUsageInsightsSettings(): Promise<UsageInsightsSettings> {
@@ -1813,8 +1881,13 @@ export interface UserPortraitSettings {
   min_daily_cost: number;
   max_users: number;
   model_override: string | null;
+  /** What writes the portraits: the model, or `agent:model`. */
   effective_model: string;
+  /** Whether the Usage Insights engine can run. */
   api_key_configured: boolean;
+  engine?: UsageInsightsEngine;
+  /** Why the engine cannot run, when it cannot. */
+  engine_problem?: string | null;
 }
 
 export interface UserPortraitSettingsUpdate {

@@ -142,7 +142,7 @@ class TestAdminUsageInsightsAnalyze:
     def _patch_llm(self, monkeypatch):
         called = {}
 
-        async def _fake(api_key, model, content):
+        async def _fake(api_key, model, content, **_kwargs):
             called["api_key"] = api_key
             called["model"] = model
             called["content"] = content
