@@ -6,11 +6,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('@/lib/api/admin', () => ({
   getUserPortraitDays: vi.fn(),
   getUserPortraitHistory: vi.fn(),
+  getUserPortraitMonth: vi.fn(),
+  writeUserPortraitMonth: vi.fn(),
 }));
 
 import {
   getUserPortraitDays,
   getUserPortraitHistory,
+  getUserPortraitMonth,
   type UserPortrait,
   type UserPortraitDaySummary,
 } from '@/lib/api/admin';
@@ -48,6 +51,21 @@ function portrait(day: string): UserPortrait {
 
 beforeEach(() => {
   window.localStorage.clear();
+  vi.mocked(getUserPortraitMonth).mockResolvedValue({
+    period_start: '2026-11-01',
+    period_end: '2026-11-30',
+    stats: {
+      active_days: 9,
+      cost_usd: 85.2,
+      requests: 23_400,
+      portrayed_days: 6,
+      risk_days: { none: 4, low: 0, medium: 0, high: 1 },
+      topics: [],
+      models: [],
+    },
+    summary: null,
+    newer_days: 0,
+  });
   vi.mocked(getUserPortraitDays).mockResolvedValue(DAYS);
   vi.mocked(getUserPortraitHistory).mockImplementation(async (_id, limit = 14) =>
     DAYS.slice(0, limit).map((d) => portrait(d.day)),
@@ -67,6 +85,9 @@ it('lists every day in brief and the latest three in full', async () => {
   expect(within(list).getByText('2026-11-26').closest('button')).toHaveTextContent('no prompts');
   expect(screen.getByText('$3.50')).toBeInTheDocument();
   expect(screen.getByText('6 days')).toBeInTheDocument();
+  // The month above the list.
+  const month = screen.getByRole('region', { name: 'Past 30 days' });
+  expect(await within(month).findByText(/9 active days · \$85\.20/)).toBeInTheDocument();
 
   expect(await screen.findByText('Portrait of 2026-11-28')).toBeInTheDocument();
   expect(screen.queryByText('Portrait of 2026-11-27')).not.toBeInTheDocument();

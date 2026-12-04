@@ -6,7 +6,8 @@ and against PostgreSQL in ``tests/integration/serving/admin/``.
 
 from __future__ import annotations
 
-from datetime import date
+import json
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -55,6 +56,8 @@ async def test_the_api_requires_an_administrator(mock_db_logger):
         ("GET", "/admin/user-portraits"),
         ("GET", "/admin/user-portraits/settings"),
         ("POST", "/admin/user-portraits/run"),
+        ("GET", "/admin/user-portraits/users/u-1/month"),
+        ("POST", "/admin/user-portraits/users/u-1/month"),
     ):
         assert (await _call(app, method, path, json={})).status_code == 401
 
@@ -166,6 +169,7 @@ async def test_an_account_that_is_not_an_administrator_cannot_read_portraits(adm
         "/admin/user-portraits/settings",
         "/admin/user-portraits/users/u-1",
         "/admin/user-portraits/users/u-1/days",
+        "/admin/user-portraits/users/u-1/month",
         "/admin/user-portraits/labels?user_ids=u-1",
     ):
         assert (await _call(app, "GET", path)).status_code == 403
@@ -234,3 +238,141 @@ async def test_an_account_s_days_are_listed_in_brief(admin_app):
     sql, user_id, _limit = conn.fetch.await_args.args
     assert user_id == "u-1"
     assert "summary" not in sql and "portrait," not in sql
+
+
+def _month_conn(conn, *, rows, api_key=None, summary=None):
+    """Answer the month routes' queries by the table they read."""
+
+    async def _fetch(sql, *args):
+        if "site_settings" in sql:
+            return [{"key": "usage_insights_api_key", "value": api_key}] if api_key else []
+        return rows
+
+    async def _fetchrow(sql, *args):
+        if "user_daily_cost" in sql:
+            return {"active_days": 4, "cost_usd": 12.5, "requests": 900}
+        if "user_portrait_summaries" in sql:
+            return summary
+        raise AssertionError(sql)
+
+    conn.fetch = AsyncMock(side_effect=_fetch)
+    conn.fetchrow = AsyncMock(side_effect=_fetchrow)
+
+
+def _portrait_row(day: date, status: str = "ok") -> dict:
+    return {
+        "day": day,
+        "status": status,
+        "stats": {"requests": 10, "cost_usd": 1.5},
+        "portrait": "A student.",
+        "summary": "- a",
+        "topics": ["rust"],
+        "labels": ["student"],
+        "risk": "low" if status == "ok" else None,
+        "concerns": None,
+        "generated_at": datetime(day.year, day.month, day.day, 1, tzinfo=UTC),
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_account_s_month_has_its_numbers_and_no_summary_yet(admin_app):
+    app, conn, _store = admin_app
+    today = datetime.now(UTC).date()
+    _month_conn(conn, rows=[_portrait_row(today)])
+    resp = await _call(app, "GET", "/admin/user-portraits/users/u-1/month")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert date.fromisoformat(body["period_end"]) - date.fromisoformat(
+        body["period_start"]
+    ) == timedelta(days=29)
+    assert body["summary"] is None
+    assert body["newer_days"] == 0
+    assert body["stats"] == {
+        "active_days": 4,
+        "cost_usd": 12.5,
+        "requests": 900,
+        "portrayed_days": 1,
+        "risk_days": {"none": 0, "low": 1, "medium": 0, "high": 0},
+        "topics": [{"topic": "rust", "days": 1}],
+        "models": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_month_summary_needs_the_key_and_a_portrait_with_content(admin_app):
+    app, conn, _store = admin_app
+    today = datetime.now(UTC).date()
+    _month_conn(conn, rows=[_portrait_row(today)])
+    resp = await _call(app, "POST", "/admin/user-portraits/users/u-1/month")
+    assert resp.status_code == 400
+    assert "Usage Insights" in resp.json()["detail"]
+
+    _month_conn(conn, rows=[_portrait_row(today, "no_content")], api_key="sk-x")
+    resp = await _call(app, "POST", "/admin/user-portraits/users/u-1/month")
+    assert resp.status_code == 400
+    assert "No portrait with content" in resp.json()["detail"]
+    # Nothing was sent, so nothing is audited.
+    assert conn.execute.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_month_summary_is_written_audited_and_returned(admin_app, monkeypatch):
+    from serving.servers.routers.admin import usage_insights
+
+    app, conn, _store = admin_app
+    today = datetime.now(UTC).date()
+    written = {
+        "period_start": today - timedelta(days=29),
+        "period_end": today,
+        "days": 1,
+        "overview": "A student building a Rust CLI.",
+        "summary": "- parser work",
+        "risk": "low",
+        "concerns": None,
+        "model": "glm-5.1",
+        "generated_by": "admin-1",
+        "generated_at": datetime.now(UTC),
+    }
+    _month_conn(conn, rows=[_portrait_row(today)], api_key="sk-x", summary=written)
+
+    async def _fake(api_key, model, content, **kwargs):
+        assert "A student." in content
+        return json.dumps(
+            {
+                "overview": "A student building a Rust CLI.",
+                "summary": "- parser work",
+                "risk": "low",
+            }
+        )
+
+    monkeypatch.setattr(usage_insights, "_call_analysis_model", _fake)
+    resp = await _call(app, "POST", "/admin/user-portraits/users/u-1/month")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["summary"]["overview"] == "A student building a Rust CLI."
+    assert body["summary"]["generated_by"] == "admin-1"
+    stored = [c for c in conn.execute.await_args_list if "user_portrait_summaries" in c.args[0]]
+    assert len(stored) == 1
+    assert stored[0].args[1] == "u-1"
+    assert stored[0].args[10] == "admin-1"
+    audited = [c for c in conn.execute.await_args_list if "user_portraits_month_summary" in repr(c)]
+    assert len(audited) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_month_summary_is_a_bad_gateway_and_keeps_the_old_one(
+    admin_app, monkeypatch
+):
+    from serving.servers.routers.admin import usage_insights
+
+    app, conn, _store = admin_app
+    _month_conn(conn, rows=[_portrait_row(datetime.now(UTC).date())], api_key="sk-x")
+
+    async def _fake(*args, **kwargs):
+        return "Sorry, no."
+
+    monkeypatch.setattr(usage_insights, "_call_analysis_model", _fake)
+    resp = await _call(app, "POST", "/admin/user-portraits/users/u-1/month")
+    assert resp.status_code == 502
+    assert "could not be written" in resp.json()["detail"]
+    assert not [c for c in conn.execute.await_args_list if "user_portrait_summaries" in c.args[0]]

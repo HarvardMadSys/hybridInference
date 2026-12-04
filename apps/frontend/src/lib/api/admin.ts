@@ -1875,6 +1875,64 @@ export async function getUserPortraitDays(userId: string): Promise<UserPortraitD
   return jsonOrThrow<UserPortraitDaySummary[]>(resp);
 }
 
+/**
+ * An account's numbers for the past 30 UTC days. `active_days`, `cost_usd`
+ * and `requests` cover every day; the rest come from the days with a portrait.
+ * `risk_days` counts the portraits with content at each risk level.
+ */
+export interface UserPortraitMonthStats {
+  active_days: number;
+  cost_usd: number;
+  requests: number;
+  portrayed_days: number;
+  risk_days: Partial<Record<UserPortraitRisk, number>>;
+  topics: { topic: string; days: number }[];
+  models: { model: string; requests: number }[];
+}
+
+/** The model-written summary of an account's month, as last written. */
+export interface UserPortraitMonthSummary {
+  period_start: string;
+  period_end: string;
+  /** The daily portraits the model read. */
+  days: number;
+  overview: string;
+  summary: string | null;
+  risk: UserPortraitRisk | null;
+  concerns: string | null;
+  model: string | null;
+  generated_by: string | null;
+  generated_at: string;
+}
+
+export interface UserPortraitMonth {
+  period_start: string;
+  period_end: string;
+  stats: UserPortraitMonthStats;
+  summary: UserPortraitMonthSummary | null;
+  /** The period's portraits written after the summary. */
+  newer_days: number;
+}
+
+/** The account's past 30 days: its numbers, and its summary if one was written. */
+export async function getUserPortraitMonth(userId: string): Promise<UserPortraitMonth> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}/month`,
+  );
+  return jsonOrThrow<UserPortraitMonth>(resp);
+}
+
+/** Write the account's month summary now (the analysis model reads its daily portraits). */
+export async function writeUserPortraitMonth(userId: string): Promise<UserPortraitMonth> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}/month`,
+    { method: 'POST' },
+  );
+  return jsonOrThrow<UserPortraitMonth>(resp);
+}
+
 export interface UserLabels {
   labels: string[];
   /** The day of the portrait the labels come from. */

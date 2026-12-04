@@ -63,6 +63,8 @@ vi.mock('@/lib/api/admin', () => ({
   getUserProjects: vi.fn(() => new Promise(() => {})),
   getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
   getUserPortraitDays: vi.fn(() => new Promise(() => {})),
+  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
+  writeUserPortraitMonth: vi.fn(),
   listModelVisibility: vi.fn(),
   resetUserTwoFactor: vi.fn(),
   rotateServiceAccountKey: vi.fn(),

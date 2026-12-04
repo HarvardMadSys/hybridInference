@@ -13,6 +13,8 @@ import {
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
 
+import { UserPortraitMonth } from './UserPortraitMonth';
+
 /** Full portraits shown until an administrator picks another number. */
 export const DEFAULT_FULL_DAYS = 3;
 /** The most full portraits the history route returns. */
@@ -49,9 +51,10 @@ function DayStatus({ day }: { day: UserPortraitDaySummary }) {
 }
 
 /**
- * The account's portraits in its admin detail panel: every day in brief, then
- * the full portraits of the latest N days (N chosen by the administrator and
- * kept in this browser). Written on the days its spend crossed the line
+ * The account's portraits in its admin detail panel: the past 30 days (their
+ * numbers and a model-written summary), every day in brief, then the full
+ * portraits of the latest N days (N chosen by the administrator and kept in
+ * this browser). Written on the days its spend crossed the line
  * (Users → Portraits). Administrators only: the account never sees them.
  */
 export function UserPortraitsPanel({ userId }: { userId: string }) {
@@ -132,6 +135,7 @@ export function UserPortraitsPanel({ userId }: { userId: string }) {
 
       {days && days.length > 0 && (
         <>
+          <UserPortraitMonth userId={userId} />
           <ul
             aria-label="Every day in brief"
             className="max-h-60 divide-y divide-gray-100 overflow-y-auto rounded-md border border-gray-100"

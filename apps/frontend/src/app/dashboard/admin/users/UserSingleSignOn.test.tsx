@@ -71,6 +71,8 @@ vi.mock('@/lib/api/admin', () => ({
   unlinkUserSsoIdentity: vi.fn(),
   getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
   getUserPortraitDays: vi.fn(() => new Promise(() => {})),
+  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
+  writeUserPortraitMonth: vi.fn(),
 }));
 
 import { getUserDetail, listModelVisibility, unlinkUserSsoIdentity } from '@/lib/api/admin';
