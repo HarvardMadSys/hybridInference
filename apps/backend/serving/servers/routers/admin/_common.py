@@ -154,10 +154,33 @@ def client_disconnect_sql(column_prefix: str = "l.") -> str:
     )
 
 
-# ``error`` set, or a status outside 2xx/3xx. Unchanged from the predicate the
-# ``errors_only`` flag has always applied — client disconnects included.
-_OUTCOME_ANY_ERROR_SQL = (
+# ``error`` set, or a status outside 2xx/3xx: every row that did not succeed,
+# client disconnects and "model queued" answers included.
+_OUTCOME_NOT_SUCCEEDED_SQL = (
     "(l.error IS NOT NULL OR l.status_code IS NULL OR l.status_code < 200 OR l.status_code >= 400)"
+)
+
+#: Errors less client disconnects, "model queued" answers still in. The request
+#: volume cards count errors with it: they leave the queued rows out of every
+#: count already, and their stored hours are keyed on this text, so it stays as
+#: it was written (see ``request_volume.DEFINITION``).
+NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL = (
+    f"({_OUTCOME_NOT_SUCCEEDED_SQL} AND {client_disconnect_sql()} IS NOT TRUE)"
+)
+
+# An on-demand upstream's "model queued" 503: the model's deployment is waiting
+# for capacity (a cluster job queued for a node) and nothing ran. The batch
+# worker puts its item back without spending the attempt, the failed-request
+# alerter and the request volume cards leave the row out, and so do the error
+# outcomes here: a model queued for an hour would otherwise fill the error list
+# with a batch's waits. ``format_exception_for_db`` prefixes the class name, so
+# the anchored match is exactly ``serving.exceptions.UpstreamModelQueued``; any
+# other 503 is still an error. ``IS NOT TRUE`` because the match is NULL on a
+# row with no ``error``.
+MODEL_QUEUED_ERROR_PREFIX = "UpstreamModelQueued:"
+_OUTCOME_MODEL_QUEUED_SQL = f"(l.error LIKE '{MODEL_QUEUED_ERROR_PREFIX}%')"
+_OUTCOME_ANY_ERROR_SQL = (
+    f"({_OUTCOME_NOT_SUCCEEDED_SQL} AND {_OUTCOME_MODEL_QUEUED_SQL} IS NOT TRUE)"
 )
 
 # Outcome filters for the Recent Requests list and its JSONL export. Predicates
@@ -173,9 +196,10 @@ REQUEST_OUTCOME_FILTERS: dict[str, str] = {
     "all": "",
     "errors": _OUTCOME_ANY_ERROR_SQL,
     "errors_excluding_disconnects": (
-        f"({_OUTCOME_ANY_ERROR_SQL} AND {client_disconnect_sql()} IS NOT TRUE)"
+        f"({NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL} AND {_OUTCOME_MODEL_QUEUED_SQL} IS NOT TRUE)"
     ),
     "client_disconnect": client_disconnect_sql(),
+    "model_queued": _OUTCOME_MODEL_QUEUED_SQL,
 }
 
 

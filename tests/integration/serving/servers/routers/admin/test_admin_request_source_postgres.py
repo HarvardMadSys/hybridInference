@@ -186,3 +186,29 @@ async def test_clearing_errors_deletes_only_the_given_sources(pool, batch, delet
     assert await _remaining(pool) == {
         request_id for name, request_id in named.items() if name not in deleted
     }
+
+
+async def test_clearing_errors_leaves_model_queued_rows(pool):
+    """Clearing errors deletes what ``outcome=errors`` lists; a wait is not in it.
+
+    A "model queued" 503 is the upstream saying the model waits for capacity;
+    the batch worker puts the item back with its attempt unspent. Any other 503
+    is an error and goes.
+    """
+    ids = await _seed(
+        pool,
+        [
+            _row(
+                batch="batch_a",
+                status=503,
+                error="UpstreamModelQueued: 503, message='Service Unavailable'",
+            ),
+            _row(batch="batch_a", status=503, error="upstream 503"),
+        ],
+    )
+    queued, other = ids
+    store = PostgresLogStore(pool, fence_secret=postgres.FENCE_SECRET)
+
+    assert await store.delete_recent_error_requests(hours=1) == 1
+    assert await _remaining(pool) == {queued}
+    assert other != queued

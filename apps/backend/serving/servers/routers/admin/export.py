@@ -214,8 +214,8 @@ def export_filters(
     - errors_only: If true, only include requests with errors. Equivalent to
       ``outcome=errors``; kept for existing callers
     - outcome: Outcome class to export, as on ``/admin/recent-requests``
-      (``"all"``, ``"errors"``, ``"errors_excluding_disconnects"`` or
-      ``"client_disconnect"``). Wins over ``errors_only``
+      (``"all"``, ``"errors"``, ``"errors_excluding_disconnects"``,
+      ``"client_disconnect"`` or ``"model_queued"``). Wins over ``errors_only``
     - request_type: ``"embedding"`` to export only embedding requests,
       ``"chat"`` to exclude them; any other value (or omission) applies no filter
     - source: ``"interactive"``, ``"batch"`` or ``"all"``, as on
