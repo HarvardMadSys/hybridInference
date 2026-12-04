@@ -10,6 +10,7 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 VERSION_TABLE = "hybridinference_alembic_version"
+REVISION = "0036_traffic_mirrors"
 
 _MINIMAL_ROW = (
     "INSERT INTO traffic_mirror_results "
@@ -80,15 +81,18 @@ async def test_the_lookups_have_indexes(scratch):
 
 async def test_the_revision_can_run_twice(scratch):
     """A downgrade keeps the table; the next upgrade finds it and goes on."""
-    await mig.upgrade(scratch)
+    # Pinned to this revision: past a later head, the rewind below would match
+    # no row and the second upgrade would run nothing.
+    await mig.upgrade(scratch, REVISION)
     async with mig.connected(scratch) as conn:
         await conn.execute(_MINIMAL_ROW, "t-1", "req-1")
-        await conn.execute(
+        rewound = await conn.execute(
             f"UPDATE {VERSION_TABLE} SET version_num = '0035_user_portrait_summaries' "
-            "WHERE version_num = '0036_traffic_mirrors'"
+            f"WHERE version_num = '{REVISION}'"
         )
+    assert rewound == "UPDATE 1"
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, REVISION)
 
     async with mig.connected(scratch) as conn:
         kept = await conn.fetchval("SELECT COUNT(*) FROM traffic_mirror_results")
