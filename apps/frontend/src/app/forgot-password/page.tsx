@@ -91,7 +91,7 @@ export default function ForgotPasswordPage() {
         </>
       }
     >
-      <form onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
+      <form method="post" onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
         {error && <AuthNotice tone="error">{error}</AuthNotice>}
 
         <AuthField

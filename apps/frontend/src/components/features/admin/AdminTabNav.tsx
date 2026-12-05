@@ -52,7 +52,7 @@ export function AdminTabNav() {
                 href={href}
                 prefetch={false}
                 aria-current={isActive ? 'page' : undefined}
-                className={`whitespace-nowrap rounded-md px-3 py-1.5 text-[13px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2 ${
+                className={`whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2 ${
                   isActive
                     ? 'bg-gray-900 text-white'
                     : 'text-gray-500 hover:bg-gray-100 hover:text-gray-900'
@@ -67,7 +67,10 @@ export function AdminTabNav() {
       {/* Edge fade: hints that the row scrolls on a narrow screen. */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-white to-transparent sm:hidden"
+        className="pointer-events-none absolute inset-y-0 right-0 w-8 sm:hidden"
+        style={{
+          backgroundImage: 'linear-gradient(to left, var(--console-canvas, #f9fafb), transparent)',
+        }}
       />
     </div>
   );

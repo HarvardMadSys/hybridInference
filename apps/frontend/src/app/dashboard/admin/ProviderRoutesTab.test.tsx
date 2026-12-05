@@ -821,7 +821,7 @@ describe('ProviderRoutesTab', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
 
-    expect(screen.getByLabelText('Routing policy')).toHaveTextContent('routewise');
+    expect(screen.getByLabelText('Routing policy')).toHaveTextContent('RouteWise');
     expect(screen.queryByLabelText('Fixed weight')).not.toBeInTheDocument();
   });
 
@@ -1033,11 +1033,11 @@ describe('ProviderRoutesTab', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
 
-    expect(screen.getByLabelText('Routing policy')).toHaveTextContent('fixed');
+    expect(screen.getByLabelText('Routing policy')).toHaveTextContent('Fixed');
     // Fixed routing takes on_demand routes alone, so there is no choice to offer.
     const routeType = screen.getByLabelText('Route type');
     expect(routeType.tagName).toBe('OUTPUT');
-    expect(routeType).toHaveTextContent('on_demand');
+    expect(routeType).toHaveTextContent('On-demand');
     expect(routeType).toHaveAccessibleDescription(
       'Quota and concurrency routes require the routewise routing policy.',
     );
@@ -2349,7 +2349,7 @@ describe('ProviderRoutesTab', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create model' }));
     // A new model starts on fixed routing, which takes on_demand routes alone,
     // and its only route takes every request whatever its weight.
-    expect(screen.getByLabelText('Route type')).toHaveTextContent('on_demand');
+    expect(screen.getByLabelText('Route type')).toHaveTextContent('On-demand');
     expect(screen.queryByRole('combobox', { name: 'Route type' })).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Fixed weight')).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Model ID'), {
@@ -2518,12 +2518,12 @@ describe('ProviderRoutesTab', () => {
       within(openOptions(routeTypeSelect))
         .getAllByRole('option')
         .map((option) => option.textContent),
-    ).toEqual(['on_demand', 'quota', 'concurrency']);
+    ).toEqual(['On-demand', 'Quota', 'Concurrency']);
     chooseValue(routeTypeSelect, 'quota');
 
     chooseValue(screen.getByLabelText('Initial routing policy'), 'fixed');
     expect(screen.queryByRole('combobox', { name: 'Route type' })).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Route type')).toHaveTextContent('on_demand');
+    expect(screen.getByLabelText('Route type')).toHaveTextContent('On-demand');
   });
 
   it('verifies a runtime model without creating it', async () => {
@@ -3502,7 +3502,7 @@ describe('ProviderRoutesTab', () => {
     // Chosen in place: no Edit step, and no save bar until the policy differs.
     const select = await screen.findByLabelText('Routing policy');
     await waitFor(() => expect(select).toHaveAttribute('data-value', 'routewise'));
-    expect(select).toHaveTextContent('routewise');
+    expect(select).toHaveTextContent('RouteWise');
     expect(
       screen.queryByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
     ).not.toBeInTheDocument();
@@ -3518,7 +3518,7 @@ describe('ProviderRoutesTab', () => {
     });
     expect(updateProviderRouteStrategy).toHaveBeenCalledTimes(1);
     await waitFor(() => {
-      expect(screen.getByLabelText('Routing policy')).toHaveTextContent('fixed');
+      expect(screen.getByLabelText('Routing policy')).toHaveTextContent('Fixed');
     });
     expect(
       screen.queryByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
@@ -3769,7 +3769,7 @@ describe('ProviderRoutesTab', () => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Discard changes to minimax-fast routing policy' }),
       );
-      expect(screen.getByLabelText('Routing policy')).toHaveTextContent('routewise');
+      expect(screen.getByLabelText('Routing policy')).toHaveTextContent('RouteWise');
       expect(selector).toBeEnabled();
       expect(createModel).toBeEnabled();
       chooseValue(selector, 'other-model');
@@ -4195,12 +4195,12 @@ describe('ProviderRoutesTab', () => {
       const policy = await screen.findByLabelText('Routing policy');
       await waitFor(() => expect(policy).toHaveAttribute('data-value', 'routewise'));
       chooseValue(policy, 'fixed');
-      expect(policy).toHaveTextContent('fixed');
+      expect(policy).toHaveTextContent('Fixed');
       fireEvent.click(
         screen.getByRole('button', { name: 'Discard changes to minimax-fast routing policy' }),
       );
 
-      expect(policy).toHaveTextContent('routewise');
+      expect(policy).toHaveTextContent('RouteWise');
       expect(
         screen.queryByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
       ).not.toBeInTheDocument();

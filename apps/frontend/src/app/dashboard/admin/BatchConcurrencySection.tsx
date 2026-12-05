@@ -16,6 +16,7 @@ import {
   TABLE_HEAD_CELL,
 } from '@/components/features/admin/adminStyles';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
+import { useNarrow } from '@/components/features/admin/useNarrow';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import type { AdminBatchModelLimit } from '@/lib/api/admin';
@@ -69,6 +70,7 @@ export function BatchConcurrencySection({
   onToast,
   onUnsavedChange,
 }: BatchConcurrencySectionProps) {
+  const narrow = useNarrow();
   const writes = useConfirmAction();
   const [models, setModels] = useState<AdminBatchModelLimit[]>([]);
   const [defaultCap, setDefaultCap] = useState(0);
@@ -184,6 +186,63 @@ export function BatchConcurrencySection({
         <AdminLoading size="sm" />
       ) : models.length === 0 ? (
         <AdminEmptyState title="No models available." />
+      ) : narrow ? (
+        <ul
+          className={`${PANEL} divide-y divide-gray-100 ${unsaved > 0 ? 'border-gray-400 shadow-sm' : ''}`}
+        >
+          {models.map((model) => {
+            const label = `Max concurrent batch requests for ${model.model_id}`;
+            const draft = drafts[model.model_id] ?? savedText(model);
+            const parsed = parseCap(draft);
+            const changed = model.model_id in drafts;
+            return (
+              <li key={model.model_id} className="bg-white p-3">
+                <p className="font-mono text-[12px] text-gray-900">{model.model_id}</p>
+                <div className="mt-2 flex items-end justify-between gap-3">
+                  <label className="block text-[12px] text-gray-500">
+                    Max concurrent
+                    <input
+                      type="number"
+                      min={0}
+                      max={MAX_BATCH_MODEL_CONCURRENCY}
+                      step={1}
+                      aria-label={label}
+                      aria-invalid={!parsed.ok || undefined}
+                      placeholder={capLabel(null, defaultCap)}
+                      className={`${CONTROL} mt-1 w-28 text-right ${
+                        !parsed.ok ? FIELD_INVALID : changed ? 'border-amber-400' : ''
+                      }`}
+                      disabled={writes.busy}
+                      value={draft}
+                      onChange={(e) => changeDraft(model, e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void save();
+                        }
+                      }}
+                    />
+                  </label>
+                  <dl className="flex gap-4 text-[12px]">
+                    <div className="text-right">
+                      <dt className="text-gray-500">Running</dt>
+                      <dd className="tabular-nums text-gray-700">{model.running}</dd>
+                    </div>
+                    <div className="text-right">
+                      <dt className="text-gray-500">Queued</dt>
+                      <dd className="tabular-nums text-gray-700">{model.queued}</dd>
+                    </div>
+                  </dl>
+                </div>
+                {!parsed.ok && (
+                  <p className="mt-0.5 text-[11px] text-red-600" role="alert">
+                    {parsed.error}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       ) : (
         <div
           className={`${PANEL} relative overflow-x-auto ${unsaved > 0 ? 'border-gray-400 shadow-sm' : ''}`}

@@ -92,7 +92,7 @@ export function ReauthPassword({
           valueRef.current = event.target.value;
         }}
         autoComplete="current-password"
-        className="mt-1 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-[13px] text-gray-900 focus:border-gray-500 focus:outline-none"
+        className="mt-1 w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-[13px] text-gray-900 focus:border-gray-500 focus:outline-none"
       />
     </label>
   );

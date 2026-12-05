@@ -59,7 +59,7 @@ export const BUTTON_GHOST =
  * counterpart: visible, but lighter than the page's one primary button.
  */
 const ROW_ACTION_BASE =
-  'inline-flex items-center rounded-md px-2 py-1 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50';
 export const ROW_ACTION = `${ROW_ACTION_BASE} text-gray-600 hover:bg-gray-100 hover:text-gray-900`;
 export const ROW_ACTION_DANGER = `${ROW_ACTION_BASE} text-red-600 hover:bg-red-50 hover:text-red-700`;
 

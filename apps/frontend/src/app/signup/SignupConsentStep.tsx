@@ -271,7 +271,10 @@ export function ConsentChecklist({
         role="region"
         aria-label={t('auth.consent.terms_title', 'Terms of Service')}
         tabIndex={0}
-        className={`max-h-64 overflow-y-auto rounded-md border bg-white px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${skin.consentBlock}`}
+        className={`max-h-64 scroll-mb-24 overflow-y-auto rounded-md border bg-white px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${skin.consentBlock}`}
+        // Focusing the pane (Tab, click) brings it clear of the sticky bar
+        // below, so its last lines are readable before the confirmations.
+        onFocus={(event) => event.currentTarget.scrollIntoView({ block: 'center' })}
         onScroll={(event) => {
           if (!termsRead && isScrolledToEnd(event.currentTarget)) markTermsRead();
         }}

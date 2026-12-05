@@ -27,6 +27,8 @@ import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoRe
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
+import { useNarrow } from '@/components/features/admin/useNarrow';
+import { BUTTON_PRIMARY, BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
 
 function slugify(value: string): string {
@@ -409,7 +411,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
               aria-busy={saving || undefined}
               className="rounded-md bg-gray-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {saving ? 'Adding…' : 'Add provider'}
+              {saving ? 'Adding…' : 'Add'}
             </button>
           </div>
         </form>
@@ -778,6 +780,8 @@ export function ProviderOverviewTab({
   onRegistryChange,
 }: ProviderOverviewTabProps) {
   const toast = useAccountToast();
+  // The table needs ~980px plus the page gutters; narrower windows get cards.
+  const narrow = useNarrow(1099);
   const confirmation = useConfirmAction();
   const [providers, setProviders] = useState<ProviderDefinitionItem[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -902,16 +906,16 @@ export function ProviderOverviewTab({
               routing?.reload();
             }}
             disabled={loading}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+            className={`${BUTTON_SECONDARY} whitespace-nowrap`}
           >
             Refresh
           </button>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="rounded-lg bg-gray-900 px-4 py-2 text-[13px] font-medium text-white hover:bg-gray-700"
+            className={`${BUTTON_PRIMARY} whitespace-nowrap`}
           >
-            Add Provider
+            Add provider
           </button>
         </div>
       </div>
@@ -924,6 +928,86 @@ export function ProviderOverviewTab({
         <div className="py-24 text-center">
           <p className="text-[13px] text-gray-500">No provider data.</p>
         </div>
+      ) : narrow ? (
+        <ul className="divide-y divide-gray-100 overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
+          {providers.map((provider) => {
+            const custom = provider.source === 'custom';
+            const hasLinkedModels = provider.models_count > 0;
+            const deleteReasonId = `provider-delete-reason-m-${provider.provider}`;
+            const route = routable.get(provider.provider);
+            return (
+              <li
+                key={provider.provider}
+                className={`space-y-2 p-4 text-[13px] ${
+                  route?.disabled ? 'bg-gray-50' : 'bg-white'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-gray-900">{provider.display_name}</p>
+                    <p className="mt-1 truncate font-mono text-[12px] text-gray-500">
+                      {provider.provider}
+                    </p>
+                  </div>
+                  {routing && (
+                    <RoutingCell
+                      entry={route}
+                      loaded={routing.providers !== null}
+                      busy={routing.busy}
+                      onToggle={routing.onToggle}
+                    />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p
+                    className="truncate font-mono text-[12px] text-gray-700"
+                    title={provider.default_base_url || undefined}
+                  >
+                    {formatBaseUrl(provider.default_base_url)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-gray-500">
+                    {provider.adapter_kind === 'openai_compat'
+                      ? 'OpenAI-compatible'
+                      : provider.adapter_kind}
+                  </p>
+                </div>
+                <ProviderUsageCell keys={provider.keys_count} models={provider.models_count} />
+                <div className="flex flex-wrap justify-end gap-2 border-t border-gray-100 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onManageKeys(provider.provider)}
+                    className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-gray-700 hover:bg-gray-100"
+                  >
+                    Manage keys
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditTarget(provider)}
+                    aria-label={`Edit ${provider.display_name}`}
+                    className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-gray-700 hover:bg-gray-100"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={custom && hasLinkedModels}
+                    aria-describedby={custom && hasLinkedModels ? deleteReasonId : undefined}
+                    onClick={() => requestDelete(provider)}
+                    aria-label={`Delete ${provider.display_name}`}
+                    className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-500 disabled:hover:bg-transparent"
+                  >
+                    Delete
+                  </button>
+                </div>
+                {custom && hasLinkedModels && (
+                  <p id={deleteReasonId} className="text-[11px] text-gray-500">
+                    Remove linked model routes before deleting.
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       ) : (
         <div className="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
           <div className="overflow-x-auto">

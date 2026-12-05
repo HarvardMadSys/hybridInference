@@ -75,7 +75,12 @@ export function ModelPicker({
               })}
             </span>
             <div className="flex gap-2">
-              <Button type="button" size="sm" variant="secondary" onClick={() => onChange(null)}>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => onChange(choices.map((choice) => choice.id))}
+              >
                 {t('dashboard.model_picker.select_all', 'Select all')}
               </Button>
               <Button type="button" size="sm" variant="secondary" onClick={() => onChange([])}>
@@ -111,7 +116,7 @@ export function ModelPicker({
           </div>
         </>
       )}
-      {noModels && (
+      {noModels && !isLoading && (
         <p className="mt-2 text-xs text-red-600">
           {emptyMessage ??
             t(

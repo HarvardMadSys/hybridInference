@@ -12,11 +12,14 @@
  */
 
 import { Suspense, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/components/providers';
+import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { switchAccount as accountToken, type AccountSummary } from '@/lib/api/auth';
 import { createAuthorizationCode } from '@/lib/api/identity';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { fill } from '@/lib/utils/interpolate';
 import { navigateTo } from '@/lib/utils/navigation';
 import { userAccountLabel } from '@/lib/utils/userLabel';
 import { AuthorizeAccountPicker } from '@/components/auth/AuthorizeAccountPicker';
@@ -91,6 +94,7 @@ function parseRequest(searchParams: URLSearchParams, t: Translate): AuthorizeReq
 
 function AuthorizeContent() {
   const t = useT();
+  const branding = useBranding();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -144,6 +148,14 @@ function AuthorizeContent() {
             <p className="mt-4 text-sm text-red-700" role="alert">
               {request}
             </p>
+            <Link
+              href="/"
+              className="mt-6 inline-flex h-10 items-center justify-center rounded-md border border-gray-300 px-4 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-50"
+            >
+              {fill(t('auth.authorize.back_home', 'Back to {app_name}'), {
+                app_name: branding.appName,
+              })}
+            </Link>
           </div>
         </Card>
       </div>

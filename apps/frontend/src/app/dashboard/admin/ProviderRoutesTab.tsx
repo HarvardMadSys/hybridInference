@@ -161,11 +161,21 @@ const OPENROUTER_CUSTOM_OPTION: OpenRouterProviderOption = {
   provider: OPENROUTER_PROVIDER_CUSTOM,
   label: 'Custom...',
 };
-const ROUTE_TYPE_OPTIONS: Array<{ value: ProviderRouteType; label: string }> = [
-  { value: 'on_demand', label: 'on_demand' },
-  { value: 'quota', label: 'quota' },
-  { value: 'concurrency', label: 'concurrency' },
-];
+const ROUTE_TYPE_LABELS: Record<ProviderRouteType, string> = {
+  on_demand: 'On-demand',
+  quota: 'Quota',
+  concurrency: 'Concurrency',
+};
+const ROUTE_TYPE_OPTIONS: Array<{ value: ProviderRouteType; label: string }> = (
+  Object.keys(ROUTE_TYPE_LABELS) as ProviderRouteType[]
+).map((value) => ({ value, label: ROUTE_TYPE_LABELS[value] }));
+
+const routeTypeLabel = (value: string) => ROUTE_TYPE_LABELS[value as ProviderRouteType] ?? value;
+
+const STRATEGY_LABELS: Record<ProviderRouteStrategy, string> = {
+  fixed: 'Fixed',
+  routewise: 'RouteWise',
+};
 const OPENROUTER_PROVIDER_SLUG_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/;
 const OPENROUTER_SORT_ROUTING_OPTIONS: Array<{
   value: `${typeof OPENROUTER_ROUTING_SORT_PREFIX}${OpenRouterSortPolicy}`;
@@ -1827,6 +1837,25 @@ export function ProviderRoutesTab() {
     setEditingRoute(null);
   };
 
+  const closeCreateForm = () => {
+    if (confirmation.busy) return;
+    setAddingRoute(false);
+    setCreatingModel(false);
+  };
+
+  // Both route dialogs stay open on a backdrop click, but Escape dismisses them
+  // like the confirmation dialog that can sit on top.
+  useEffect(() => {
+    if (!createFormOpen && !editingRoute) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || confirmation.busy) return;
+      if (createFormOpen) closeCreateForm();
+      else closeRouteEdit();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   /**
    * Save a route, with `save(password)` making the write. When the gateway asks
    * the administrator to confirm -- the route would send the provider's stored
@@ -2491,7 +2520,7 @@ export function ProviderRoutesTab() {
     return (
       <div
         key={key}
-        className={`grid gap-3 px-4 py-4 ${options.columns} ${
+        className={`grid gap-3 px-4 py-4 md:grid-cols-2 ${options.columns} ${
           isEditing ? 'bg-gray-50' : 'bg-white'
         }`}
       >
@@ -2500,7 +2529,7 @@ export function ProviderRoutesTab() {
             <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
               Candidate
             </div>
-            <div className="font-medium text-gray-900">{route.route_type}</div>
+            <div className="font-medium text-gray-900">{routeTypeLabel(route.route_type)}</div>
             <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-500">
               {route.endpoint_id}
             </div>
@@ -2559,7 +2588,7 @@ export function ProviderRoutesTab() {
                 <div>
                   <input
                     aria-label={`Concurrency limit for ${route.endpoint_id}`}
-                    className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
+                    className={`h-8 w-20 rounded-md border bg-white px-2 text-right text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none ${
                       concurrencyLimitChanged ? 'border-amber-400' : 'border-gray-300'
                     }`}
                     disabled={confirmation.busy}
@@ -2606,7 +2635,7 @@ export function ProviderRoutesTab() {
                     <input
                       aria-label={`Runtime weight for ${route.endpoint_id}`}
                       aria-invalid={draftWeightInvalid || undefined}
-                      className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
+                      className={`h-8 w-20 rounded-md border bg-white px-2 text-right text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none ${
                         draftWeightInvalid
                           ? 'border-red-400'
                           : weightChanged
@@ -2744,7 +2773,7 @@ export function ProviderRoutesTab() {
               type="button"
               onClick={() => void restoreRoute(route)}
               disabled={confirmation.busy}
-              className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+              className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
             >
               {deletingKey === key ? 'Restoring…' : 'Restore'}
             </button>
@@ -2755,7 +2784,7 @@ export function ProviderRoutesTab() {
                   type="button"
                   onClick={() => confirmResetYaml(route)}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
                 >
                   {resettingKey === key ? 'Resetting...' : 'Reset config'}
                 </button>
@@ -2769,7 +2798,7 @@ export function ProviderRoutesTab() {
                   setCreatingModel(false);
                 }}
                 disabled={confirmation.busy}
-                className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
               >
                 Edit
               </button>
@@ -2780,7 +2809,7 @@ export function ProviderRoutesTab() {
                   disabled={confirmation.busy}
                   title={batchTitle(route)}
                   aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
                 >
                   {batchKey === key
                     ? 'Saving…'
@@ -2800,7 +2829,7 @@ export function ProviderRoutesTab() {
                       : "it is not one of the gateway's own servers, so batch work may not use it"
                   }.`}
                   aria-label={`Batch default for ${route.route_id}`}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
                 >
                   Batch default
                 </button>
@@ -2810,7 +2839,7 @@ export function ProviderRoutesTab() {
                   type="button"
                   onClick={() => void setRouteDisabled(route, true)}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
                 >
                   {isToggling ? 'Disabling...' : 'Disable'}
                 </button>
@@ -2820,7 +2849,7 @@ export function ProviderRoutesTab() {
                   type="button"
                   onClick={() => void setRouteDisabled(route, false)}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
                 >
                   {isToggling ? 'Enabling...' : 'Enable'}
                 </button>
@@ -2829,7 +2858,7 @@ export function ProviderRoutesTab() {
                 type="button"
                 onClick={() => confirmDeleteRoute(route)}
                 disabled={confirmation.busy}
-                className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
               >
                 {deletingKey === key ? 'Deleting…' : 'Delete'}
               </button>
@@ -2870,53 +2899,58 @@ export function ProviderRoutesTab() {
             className="mt-1 w-full min-w-[240px] max-w-sm"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-end gap-2">
           {loading && (
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           )}
-          <label className="text-[13px] text-gray-500" htmlFor="provider-route-strategy">
-            Routing policy
-          </label>
-          <Select
-            id="provider-route-strategy"
-            value={draftStrategy ?? strategy}
-            // A draft only; Save changes writes it.
-            onValueChange={(next) => {
-              if (catalogRouter || !isSwitchableRouteStrategy(next, canSelectNimbus)) return;
-              setDraftStrategy(next === strategy ? null : next);
-              setStrategyError(null);
-            }}
-            // Held while another routing draft is unsaved, since a switch would
-            // drop it. A policy chosen first stays changeable; its Save waits.
-            // An unknown catalog-set router is never switched from here.
-            disabled={
-              !selectedModel ||
-              loading ||
-              confirmation.busy ||
-              catalogRouter !== null ||
-              (!strategyChanged && policyHeld)
-            }
-            title={
-              catalogRouter
-                ? catalogRouterHeld(catalogRouter)
-                : !strategyChanged && policyHeld
-                  ? HELD_FOR_DRAFTS
-                  : undefined
-            }
-            options={
-              catalogRouter
-                ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
-                : [
-                    ...(canSelectNimbus ? [{ value: 'nimbus', label: 'nimbus (catalog)' }] : []),
-                    { value: 'routewise', label: 'routewise' },
-                    { value: 'fixed', label: 'fixed' },
-                  ]
-            }
-            size="md"
-            className={`${catalogRouter || canSelectNimbus ? 'w-44' : 'w-32'} font-medium ${
-              strategyChanged ? '!border-amber-400' : ''
-            }`}
-          />
+          <div>
+            <label
+              className="text-[12px] font-medium text-gray-500"
+              htmlFor="provider-route-strategy"
+            >
+              Routing policy
+            </label>
+            <Select
+              id="provider-route-strategy"
+              value={draftStrategy ?? strategy}
+              // A draft only; Save changes writes it.
+              onValueChange={(next) => {
+                if (catalogRouter || !isSwitchableRouteStrategy(next, canSelectNimbus)) return;
+                setDraftStrategy(next === strategy ? null : next);
+                setStrategyError(null);
+              }}
+              // Held while another routing draft is unsaved, since a switch would
+              // drop it. A policy chosen first stays changeable; its Save waits.
+              // An unknown catalog-set router is never switched from here.
+              disabled={
+                !selectedModel ||
+                loading ||
+                confirmation.busy ||
+                catalogRouter !== null ||
+                (!strategyChanged && policyHeld)
+              }
+              title={
+                catalogRouter
+                  ? catalogRouterHeld(catalogRouter)
+                  : !strategyChanged && policyHeld
+                    ? HELD_FOR_DRAFTS
+                    : undefined
+              }
+              options={
+                catalogRouter
+                  ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
+                  : [
+                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'Nimbus (catalog)' }] : []),
+                      { value: 'routewise', label: STRATEGY_LABELS.routewise },
+                      { value: 'fixed', label: STRATEGY_LABELS.fixed },
+                    ]
+              }
+              size="lg"
+              className={`mt-1 ${catalogRouter || canSelectNimbus ? 'w-44' : 'w-32'} font-medium ${
+                strategyChanged ? '!border-amber-400' : ''
+              }`}
+            />
+          </div>
           {!isNimbus && (
             <button
               type="button"
@@ -2924,7 +2958,7 @@ export function ProviderRoutesTab() {
               disabled={
                 !selectedModel || loading || providerOptions.length === 0 || confirmation.busy
               }
-              className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-2 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex h-9 items-center rounded-lg border border-gray-900 bg-gray-900 px-3 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Add provider
             </button>
@@ -2934,7 +2968,7 @@ export function ProviderRoutesTab() {
             onClick={openCreateModelForm}
             disabled={loading || providerOptions.length === 0 || modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-9 items-center rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Create model
           </button>
@@ -3180,7 +3214,7 @@ export function ProviderRoutesTab() {
       )}
 
       {createFormOpen && (
-        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-gray-900/30 px-4 py-8">
+        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
           <div
             role="dialog"
             aria-modal="true"
@@ -3196,18 +3230,17 @@ export function ProviderRoutesTab() {
                   >
                     {creatingModel ? 'Create model' : 'Add provider route'}
                   </h3>
-                  <p className="mt-1 font-mono text-[12px] text-gray-500">
-                    {creatingModel ? 'New runtime model' : selectedModel}
-                  </p>
+                  {creatingModel ? (
+                    <p className="mt-1 text-[12px] text-gray-500">New runtime model</p>
+                  ) : (
+                    <p className="mt-1 font-mono text-[12px] text-gray-500">{selectedModel}</p>
+                  )}
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setAddingRoute(false);
-                    setCreatingModel(false);
-                  }}
+                  onClick={closeCreateForm}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
                 >
                   Close
                 </button>
@@ -3253,8 +3286,8 @@ export function ProviderRoutesTab() {
                         setVerifiedCreateSignature(null);
                       }}
                       options={[
-                        { value: 'fixed', label: 'fixed' },
-                        { value: 'routewise', label: 'routewise' },
+                        { value: 'fixed', label: STRATEGY_LABELS.fixed },
+                        { value: 'routewise', label: STRATEGY_LABELS.routewise },
                       ]}
                       size="lg"
                       className="mt-1 w-full"
@@ -3438,9 +3471,9 @@ export function ProviderRoutesTab() {
                       <output
                         id="new-route-type"
                         aria-describedby="new-route-type-help"
-                        className="mt-1 flex h-9 items-center text-[13px] text-gray-900"
+                        className="mt-1 flex h-9 items-center rounded-lg border border-gray-200 bg-gray-50 px-3 text-[13px] text-gray-900"
                       >
-                        {createForm.routeType}
+                        {ROUTE_TYPE_LABELS[createForm.routeType]}
                       </output>
                       <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-500">
                         Quota and concurrency routes require the routewise routing policy.
@@ -3723,7 +3756,15 @@ export function ProviderRoutesTab() {
                   {createError}
                 </p>
               ) : null}
-              <div className="mt-4 flex justify-end gap-2">
+              <div className="mt-4 flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={closeCreateForm}
+                  disabled={confirmation.busy}
+                  className="rounded-md border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Cancel
+                </button>
                 <button
                   type="button"
                   onClick={onCreateVerify}
@@ -3760,7 +3801,7 @@ export function ProviderRoutesTab() {
       )}
 
       {editingRoute && (
-        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-gray-900/30 px-4 py-8">
+        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
           <div
             role="dialog"
             aria-modal="true"
@@ -3777,14 +3818,15 @@ export function ProviderRoutesTab() {
                     Edit provider route
                   </h3>
                   <p className="mt-1 font-mono text-[12px] text-gray-500">
-                    {editingRoute.model_id} / {editingRoute.provider} / {editingRoute.route_type}
+                    {editingRoute.model_id} / {editingRoute.provider} /{' '}
+                    {routeTypeLabel(editingRoute.route_type)}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={closeRouteEdit}
                   disabled={confirmation.busy}
-                  className="rounded-md px-2 py-1 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] text-gray-500 hover:bg-gray-100 disabled:opacity-40"
                 >
                   Close
                 </button>
@@ -4067,30 +4109,30 @@ export function ProviderRoutesTab() {
                 </div>
               )}
 
-              <div className="mt-4 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={onVerify}
-                  disabled={
-                    verifyingKey === routeKey(editingRoute) || confirmation.busy || !editFormValid
-                  }
-                  className={
-                    editRouteVerified
-                      ? 'rounded-md border border-emerald-600 bg-emerald-600 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40'
-                      : 'rounded-md border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40'
-                  }
-                >
-                  {verifyingKey === routeKey(editingRoute)
-                    ? 'Verifying…'
-                    : editRouteVerified
-                      ? 'Verified'
-                      : 'Verify'}
-                </button>
-              </div>
               <EditBar
                 target={`${editingRoute.model_id} / ${editingRoute.provider}`}
                 changeCount={editChangeCount}
                 onCancel={closeRouteEdit}
+                leading={
+                  <button
+                    type="button"
+                    onClick={onVerify}
+                    disabled={
+                      verifyingKey === routeKey(editingRoute) || confirmation.busy || !editFormValid
+                    }
+                    className={
+                      editRouteVerified
+                        ? 'rounded-md border border-emerald-600 bg-emerald-600 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40'
+                        : 'rounded-md border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40'
+                    }
+                  >
+                    {verifyingKey === routeKey(editingRoute)
+                      ? 'Verifying…'
+                      : editRouteVerified
+                        ? 'Verified'
+                        : 'Verify'}
+                  </button>
+                }
                 busy={confirmation.busy}
                 error={routeEditError}
                 blocked={editCapabilitiesInvalid ? CAPABILITY_FIELDS_INVALID : null}

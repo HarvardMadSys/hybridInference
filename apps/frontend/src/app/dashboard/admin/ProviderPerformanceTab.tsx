@@ -306,7 +306,7 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
             <button
               type="button"
               onClick={reset}
-              className="rounded border border-gray-200 px-1.5 py-0.5 text-[10px] text-gray-600 hover:bg-gray-50"
+              className="inline-flex min-h-8 min-w-8 items-center justify-center rounded border border-gray-200 px-1.5 text-[10px] text-gray-600 hover:bg-gray-50"
             >
               Reset zoom
             </button>
@@ -315,12 +315,12 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
             type="button"
             onClick={exportCsv}
             disabled={safePoints.length === 0}
-            className="rounded border border-gray-200 px-1.5 py-0.5 text-[10px] text-gray-600 hover:bg-gray-50 disabled:opacity-50 disabled:hover:bg-white"
+            className="inline-flex min-h-8 min-w-8 items-center justify-center rounded border border-gray-200 px-1.5 text-[10px] text-gray-600 hover:bg-gray-50 disabled:opacity-50 disabled:hover:bg-white"
           >
             Export CSV
           </button>
           <div className="shrink-0 text-[11px] text-gray-500 tabular-nums">
-            {safePoints.length.toLocaleString()} pts
+            {safePoints.length.toLocaleString()} {safePoints.length === 1 ? 'pt' : 'pts'}
           </div>
         </div>
       </div>
@@ -490,7 +490,10 @@ function ModelPerformanceSection({ modelId, rows }: { modelId: string; rows: Pro
         data-testid="provider-performance-chart-row"
         className="grid grid-cols-1 gap-3 lg:grid-cols-2"
       >
-        <div data-testid="provider-performance-ttft-card" className="rounded-xl border p-3">
+        <div
+          data-testid="provider-performance-ttft-card"
+          className="rounded-xl border border-gray-200 p-3"
+        >
           <p className="mb-1 text-[13px] font-semibold">TTFT (ms)</p>
           <div className="h-48">
             <ResponsiveContainer width="100%" height="100%">
@@ -507,7 +510,10 @@ function ModelPerformanceSection({ modelId, rows }: { modelId: string; rows: Pro
           </div>
         </div>
 
-        <div data-testid="provider-performance-throughput-card" className="rounded-xl border p-3">
+        <div
+          data-testid="provider-performance-throughput-card"
+          className="rounded-xl border border-gray-200 p-3"
+        >
           <p className="mb-1 text-[13px] font-semibold">Throughput (tokens/sec)</p>
           <div className="h-48">
             <ResponsiveContainer width="100%" height="100%">
@@ -554,11 +560,11 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
     <div className="space-y-6">
       <section className="space-y-3">
         <div>
-          <h2 className="text-[15px] font-semibold text-gray-900">Errors</h2>
+          <h2 className="text-[14px] font-semibold text-gray-900">Errors</h2>
           <p className="text-[11px] text-gray-500">{providerLabel}</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border px-3 py-2 text-[13px]">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border border-gray-200 px-3 py-2 text-[13px]">
           <Kpi label="Error rate" value={fmtPctValue(errorRate)} />
           <Kpi label="Errors" value={fmtCompactCount(totals.error_count)} />
           <Kpi label="Rate limit" value={fmtPct(totals.rate_limited_count, totals.request_count)} />
@@ -567,7 +573,7 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
         </div>
 
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          <div className="rounded-xl border p-3">
+          <div className="rounded-xl border border-gray-200 p-3">
             <p className="mb-1 text-[13px] font-semibold">Error rate</p>
             <div className="h-48">
               <ResponsiveContainer width="100%" height="100%">
@@ -594,7 +600,7 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
             </div>
           </div>
 
-          <div className="rounded-xl border p-3">
+          <div className="rounded-xl border border-gray-200 p-3">
             <p className="mb-2 text-[13px] font-semibold">Error breakdown</p>
             {data.error_types.length === 0 ? (
               <p className="text-[12px] text-gray-500">No errors in this range.</p>
@@ -627,10 +633,10 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
 
       <section className="space-y-3">
         <div>
-          <h2 className="text-[15px] font-semibold text-gray-900">Cache</h2>
+          <h2 className="text-[14px] font-semibold text-gray-900">Cache</h2>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border px-3 py-2 text-[13px]">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border border-gray-200 px-3 py-2 text-[13px]">
           <Kpi label="Cache hit" value={fmtPctValue(cacheHitRate)} />
           <Kpi label="Hits" value={fmtCompactCount(totals.cache_hit_count)} />
           <Kpi label="Eligible reqs" value={fmtCompactCount(totals.cache_eligible_count)} />
@@ -639,7 +645,7 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
           <Kpi label="Write tokens" value={fmtCompactCount(totals.cache_write_tokens)} />
         </div>
 
-        <div className="rounded-xl border p-3">
+        <div className="rounded-xl border border-gray-200 p-3">
           <p className="mb-1 text-[13px] font-semibold">Cache hit rate</p>
           <div className="h-48">
             <ResponsiveContainer width="100%" height="100%">
@@ -839,7 +845,7 @@ export function ProviderPerformanceTab() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap gap-3 items-end">
-        <label className="text-sm">
+        <label className="w-full text-sm sm:w-auto">
           <span className="block text-gray-500 mb-1">Provider</span>
           <Select
             value={provider}
@@ -852,11 +858,15 @@ export function ProviderPerformanceTab() {
               value: p,
               label: providerOptionLabel(p, providerDisplayNames[p]),
             }))}
+            placeholder={
+              allProviders.length === 0 ? 'No providers with performance data' : 'Choose a provider'
+            }
             aria-label="Provider"
-            className="w-56"
+            title={providerOptionLabel(provider, providerDisplayNames[provider])}
+            className="w-full sm:w-56"
           />
         </label>
-        <label className="text-sm">
+        <label className="w-full text-sm sm:w-auto">
           <span className="block text-gray-500 mb-1">Model</span>
           <Select
             value={model}
@@ -867,17 +877,17 @@ export function ProviderPerformanceTab() {
             ]}
             aria-label="Model"
             searchPlaceholder="Search models…"
-            className="w-56"
+            className="w-full sm:w-56"
           />
         </label>
-        <label className="text-sm">
+        <label className="w-full text-sm sm:w-auto">
           <span className="block text-gray-500 mb-1">Range</span>
           <Select<RangeKey>
             value={range}
             onValueChange={setRange}
             options={RANGES.map((r) => ({ value: r.key, label: r.label }))}
             aria-label="Range"
-            className="w-40"
+            className="w-full sm:w-40"
           />
         </label>
       </div>
@@ -886,7 +896,7 @@ export function ProviderPerformanceTab() {
       {loading || initializing ? <div className="text-gray-500 text-sm">Loading…</div> : null}
 
       {!initializing && !loading && (
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border px-3 py-2 text-[13px]">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border border-gray-200 px-3 py-2 text-[13px]">
           <Kpi label="Total requests" value={overallTotals.requests.toLocaleString()} />
           <Kpi label="Error rate" value={`${(overallTotals.errorRate * 100).toFixed(2)}%`} />
           <Kpi label="Prefill" value={overallTotals.prefill.toLocaleString()} />
@@ -902,9 +912,9 @@ export function ProviderPerformanceTab() {
       ))}
 
       <div>
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
           <div>
-            <h2 className="text-[15px] font-semibold text-gray-900">
+            <h2 className="text-[14px] font-semibold text-gray-900">
               TTFT vs input length (last 1000 per model and cache class)
             </h2>
             <p className="text-[12px] text-gray-500">
@@ -912,13 +922,13 @@ export function ProviderPerformanceTab() {
               hit.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <ComputedAt
               at={ttftScatterView?.generated_at}
               refreshing={ttftScatterView?.refreshing}
             />
             {ttftScatterLoading && (
-              <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
+              <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
             )}
           </div>
         </div>
@@ -965,8 +975,8 @@ function ScaleToggle({
             onClick={() => onChange(s)}
             className={
               value === s
-                ? 'bg-gray-900 px-1.5 py-0.5 text-[10px] text-white'
-                : 'px-1.5 py-0.5 text-[10px] text-gray-600 hover:bg-gray-50'
+                ? 'inline-flex min-h-8 min-w-8 items-center justify-center bg-gray-900 px-1.5 text-[10px] text-white'
+                : 'inline-flex min-h-8 min-w-8 items-center justify-center px-1.5 text-[10px] text-gray-600 hover:bg-gray-50'
             }
           >
             {s}

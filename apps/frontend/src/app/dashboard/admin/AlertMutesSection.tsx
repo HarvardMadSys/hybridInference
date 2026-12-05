@@ -2,6 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 
+import { useNarrow } from '@/components/features/admin/useNarrow';
 import {
   ReauthPassword,
   useConfirmsWithoutPassword,
@@ -82,6 +83,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
+  const narrow = useNarrow(767);
   const writes = useConfirmAction();
   const password = useRef('');
   const withoutPassword = useConfirmsWithoutPassword();
@@ -238,6 +240,66 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
         <AdminLoading size="sm" />
       ) : types.length === 0 ? (
         !error && <AdminEmptyState title="No alert types available." />
+      ) : narrow ? (
+        <div className={`${PANEL} divide-y divide-gray-100`}>
+          {groupTypes(types).map(([group, members]) => (
+            <div key={group} className="bg-white">
+              <p className="bg-gray-50 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                {group}
+              </p>
+              <ul className="divide-y divide-gray-100">
+                {members.map((type) => {
+                  const isSaving = writes.busy;
+                  return (
+                    <li key={type.alert_type} className="p-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-medium text-gray-900">{type.label}</p>
+                          <p className="mt-0.5 text-[12px] text-gray-500">{type.description}</p>
+                          <code className="mt-0.5 inline-block text-[11px] text-gray-500">
+                            {type.key_pattern}
+                          </code>
+                        </div>
+                        <span className="inline-flex shrink-0 items-center gap-2">
+                          <span
+                            className={`inline-block h-2 w-2 rounded-full ${
+                              type.muted ? 'bg-amber-500' : 'bg-emerald-500'
+                            }`}
+                          />
+                          <span className="text-[12px] text-gray-900">{statusText(type)}</span>
+                        </span>
+                      </div>
+                      {type.muted && type.muted_by && (
+                        <p className="mt-1 text-[11px] text-gray-500">by {type.muted_by}</p>
+                      )}
+                      <div className="mt-2 flex items-center gap-2">
+                        <Select
+                          aria-label={`Mute ${type.label}`}
+                          value=""
+                          placeholder={type.muted ? 'Change…' : 'Mute for…'}
+                          options={MUTE_OPTIONS}
+                          disabled={isSaving}
+                          onValueChange={(value) => onMute(type, value)}
+                          className="w-36"
+                        />
+                        {type.muted && (
+                          <button
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => onUnmute(type)}
+                            className={BUTTON_PRIMARY}
+                          >
+                            Unmute
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className={`${PANEL} relative overflow-x-auto`}>
           <table className="w-full min-w-[40rem] text-[13px]">

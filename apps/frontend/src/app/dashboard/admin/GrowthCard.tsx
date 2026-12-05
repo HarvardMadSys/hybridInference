@@ -19,9 +19,9 @@ import {
   CHART_AXIS_LINE,
   CHART_AXIS_TICK,
   CHART_GRID_STROKE,
-  CHART_TOOLTIP_STYLE,
 } from '@/components/features/console-shared/chartTheme';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { ChartTooltipCard } from './ChartTooltip';
 
 const RANGES: GrowthRange[] = [30, 60, 90];
 
@@ -199,16 +199,20 @@ function GrowthChart({
               cursor={{ fill: 'rgba(59,130,246,0.06)' }}
               // The last bar is dimmed because today is still filling. Nothing
               // else on the card says so, so the tooltip has to.
-              labelFormatter={(label, payload) =>
-                payload?.[0]?.payload?.partial
-                  ? `${fmtDay(label as string)} · partial`
-                  : fmtDay(label as string)
-              }
-              formatter={(value, name) => {
-                if (value == null) return ['—', name as string];
-                return [fmtCount(value as number), name as string];
+              content={({ active, payload, label }) => {
+                if (!active || !payload?.length) return null;
+                const partial = Boolean(payload[0]?.payload?.partial);
+                return (
+                  <ChartTooltipCard
+                    title={`${fmtDay(label as string)}${partial ? ' · partial' : ''}`}
+                    rows={payload.map((entry) => ({
+                      label: String(entry.name ?? ''),
+                      value: entry.value == null ? '—' : fmtCount(entry.value as number),
+                      color: entry.color as string | undefined,
+                    }))}
+                  />
+                );
               }}
-              contentStyle={CHART_TOOLTIP_STYLE}
             />
             <Bar
               yAxisId="daily"

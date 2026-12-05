@@ -12,7 +12,7 @@ export function InlineErrorText({
   tone?: 'error' | 'queued';
 }) {
   const textSize = size === 'xs' ? 'text-[11px]' : 'text-xs';
-  const color = tone === 'queued' ? 'text-violet-700' : 'text-red-500';
+  const color = tone === 'queued' ? 'text-violet-700' : 'text-red-600';
   return (
     <p className={`mt-0.5 max-w-[280px] truncate ${color} ${textSize}`} title={message}>
       {message}
