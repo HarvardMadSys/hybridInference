@@ -267,7 +267,11 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
   it; `grain_ms` gives the spacing, from 5 seconds over 15 minutes to an hour
-  over 2 days or more. A `node` that has never reported answers `404`.
+  over 2 days or more. An engine's point also has `ttft_n`, the seconds in it
+  in which a request began answering: the page weighs the point's
+  `ttft_avg_s` by it when it averages time to first token over a range, so a
+  quiet minute with one slow prompt counts for less than a busy minute of
+  fast ones. A `node` that has never reported answers `404`.
 
   `grain` chooses the spacing instead, in seconds: 1, 5, 10, 20, 60, 300, 1200
   or 3600 (`auto` or nothing keeps the window's own; anything else answers

@@ -337,7 +337,7 @@ export function kpisFromHist(view: DashboardView, hist: HistoryRows): RangeKpis 
     cached_prefill_tps: avgF(sg, 'cached_prefill_tps') ?? k.cached_prefill_tps,
     req_per_min: avgF(sg, 'req_per_min') ?? k.req_per_min,
     cache_hit_rate: avgHit ?? k.cache_hit_rate,
-    ttft_avg_s: avgF(sg, 'ttft_avg_s') ?? k.ttft_avg_s,
+    ttft_avg_s: meanTtft(sg) ?? k.ttft_avg_s,
     used_tokens: avgF(sg, 'used_tokens') ?? k.used_tokens,
     max_tokens: avgF(sg, 'max_tokens') ?? k.max_tokens,
     token_usage: avgF(sg, 'token_usage') ?? k.token_usage,
@@ -386,12 +386,42 @@ export interface DeploySummary {
 }
 
 /**
+ * The mean time to the first token of engine history rows. A row's
+ * `ttft_avg_s` is the mean over the seconds in it in which a request began
+ * answering, and its `ttft_n` counts those seconds, so each row weighs as much
+ * as the requests behind it: a quiet minute with one slow prompt no longer
+ * counts as much as a busy minute of fast ones, and the result follows the
+ * engine's own mean. Rows from before there was a count (an older gateway, or
+ * a rollup it wrote) leave every row weighing the same, as the mean did.
+ */
+export function meanTtft(rows: readonly OpenInfraHistoryRow[]): number | null {
+  const values: number[] = [];
+  let weighted = 0;
+  let weight = 0;
+  let counted = true;
+  for (const row of rows) {
+    const value = toNum(row.ttft_avg_s);
+    if (value === null) continue;
+    values.push(value);
+    const n = toNum(row.ttft_n);
+    if (n === null || n <= 0) {
+      counted = false;
+      continue;
+    }
+    weighted += value * n;
+    weight += n;
+  }
+  if (!values.length) return null;
+  return counted ? weighted / weight : mean(values);
+}
+
+/**
  * The request rate and time to the first token of the engines in *ids* over the
  * history's range, from their rows (an engine that moved leaves rows under each
  * id); null without rows. A snapshot covers only the engine's last second, so
  * its rate is a multiple of 60 and its TTFT is blank in any second no request
- * began answering. The rates of rows at one time add up; the TTFT is the
- * points' mean, as the tiles and the TTFT chart take it.
+ * began answering. The rates of rows at one time add up; the TTFT is weighed
+ * by the requests behind each row ({@link meanTtft}), as the tiles take it.
  */
 export function rangeRates(
   rows: readonly OpenInfraHistoryRow[],
@@ -406,7 +436,7 @@ export function rangeRates(
   }
   return {
     reqPerMin: mean([...perTime.values()]),
-    ttftS: mean(own.map((row) => toNum(row.ttft_avg_s))),
+    ttftS: meanTtft(own),
   };
 }
 
