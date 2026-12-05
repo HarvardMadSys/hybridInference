@@ -2,8 +2,8 @@
 
 The site is plain MyST Markdown -- no page uses autodoc, so nothing here
 imports the application. That keeps the build hermetic: `sphinx-build` needs
-only Sphinx, myst-parser and the theme, and makes no network requests, so an
-offline contributor gets the same result as CI.
+only Sphinx, myst-parser, sphinx-llm and the theme, and makes no network
+requests, so an offline contributor gets the same result as CI.
 """
 
 # Configuration file for the Sphinx documentation builder.
@@ -30,6 +30,7 @@ release = "0.1.0"
 
 extensions = [
     "myst_parser",  # Support for Markdown files
+    "sphinx_llm.txt",  # llms.txt, llms-full.txt and per-page Markdown
 ]
 
 # MyST parser configuration
@@ -132,13 +133,27 @@ html_css_files = [
 # whether the page it is rendering sits at the site root or one level down.
 _root_language = _languages[0]["code"] if _languages else language
 
+# Set in the child processes below so a nested build does not nest again.
+_NESTED_ENV = "DOCS_NESTED_BUILD"
+
+# Translated trees would only repeat the English Markdown, so the nested
+# language builds below publish no llms.txt.
+llms_txt_enabled = os.environ.get(_NESTED_ENV) != "1"
+llms_txt_full_build = True
+llms_txt_suffix_mode = "replace"
+# Files the pages offer through {download} (configs, READMEs, design records)
+# are copied under _downloads/ but are not pages.
+llms_txt_exclude = ["_downloads/**"]
+llms_txt_description = (
+    "HybridInference is an open-source LLM inference gateway: one OpenAI-compatible "
+    "HTTP API in front of self-hosted inference servers (vLLM, SGLang, Ollama) and "
+    "hosted provider APIs, routing each request to the endpoint that serves it."
+)
+
 html_context = {
     "doc_languages": _languages,
     "doc_root_language": _root_language,
 }
-
-# Set in the child processes below so a nested build does not nest again.
-_NESTED_ENV = "DOCS_NESTED_BUILD"
 
 
 def _build_nested_languages(app, exception):
@@ -157,6 +172,10 @@ def _build_nested_languages(app, exception):
     if exception is not None:
         return
     if os.environ.get(_NESTED_ENV) == "1":
+        return
+    # sphinx-llm reruns this configuration with its Markdown builder; only the
+    # HTML build publishes the translated trees.
+    if app.builder.name != "html":
         return
     # Only the root-language build nests. A `-D language=zh_CN` build is either
     # a translator iterating on one language or the child process below.
