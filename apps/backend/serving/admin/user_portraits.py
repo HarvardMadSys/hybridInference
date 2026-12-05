@@ -56,6 +56,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from serving.admin import usage_insights_engine as engines
+from serving.exceptions import not_model_queued_log_sql
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -109,6 +110,8 @@ _UNLOCK_SQL = f"SELECT pg_advisory_unlock({_LOCK_KEY})"
 
 #: Rows that are real traffic: not this or any monitor's synthetic probes.
 _REAL = "(metadata->>'synthetic_probe') IS DISTINCT FROM 'true'"
+# A "model queued" 503 waited for capacity and nothing ran: not an error.
+_NOT_MODEL_QUEUED = not_model_queued_log_sql()
 
 SYSTEM_PROMPT = (
     "You are an analyst for an LLM inference gateway. For ONE account you are "
@@ -256,7 +259,9 @@ async def day_stats(conn: Any, user_id: str, day: date) -> dict[str, Any]:
     totals = await conn.fetchrow(
         f"""
         SELECT COUNT(*) AS requests,
-               COUNT(*) FILTER (WHERE status_code >= 400 OR error IS NOT NULL) AS errors,
+               COUNT(*) FILTER (
+                   WHERE (status_code >= 400 OR error IS NOT NULL) AND {_NOT_MODEL_QUEUED}
+               ) AS errors,
                COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
                COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
                COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd,

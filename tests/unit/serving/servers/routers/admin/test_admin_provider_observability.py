@@ -254,3 +254,8 @@ async def test_provider_observability_happy_path_from_api_logs():
     assert fake_pool.conn.fetch_calls[0][1][4] == 5
     assert fake_pool.conn.fetch_calls[1][1][3] == "gpt-4o-mini"
     assert len(fake_pool.conn.fetch_calls) == 2
+    # A "model queued" 503 waited for capacity and nothing ran: the totals, the
+    # buckets and the error types all leave it out.
+    queued_out = "(error IS NULL OR error NOT LIKE 'UpstreamModelQueued:%')"
+    assert queued_out in fake_pool.conn.fetchrow_calls[0][0]
+    assert all(queued_out in query for query, _ in fake_pool.conn.fetch_calls)

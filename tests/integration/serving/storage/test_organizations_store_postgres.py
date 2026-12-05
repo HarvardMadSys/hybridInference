@@ -1267,6 +1267,61 @@ async def _day_cost(pool, user_id: str, at: datetime, cost: str) -> None:
         )
 
 
+async def test_a_model_queued_answer_is_not_a_failed_request(store):
+    """A "model queued" 503 waited for capacity and nothing ran: no error, no failure.
+
+    Any other 503 is still a failed request.
+    """
+    op_store, pool = store
+    member = await _account(op_store, "mq1")
+    await _organization(op_store, "mq", ("itest-mq", [member]))
+    now = datetime.now(UTC)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE org_memberships SET joined_at = $1 WHERE user_id = $2",
+            now - timedelta(days=1),
+            member,
+        )
+        for minutes, status, error in (
+            (3, 200, None),
+            (2, 503, "UpstreamModelQueued: 503, message='Service Unavailable'"),
+            (1, 503, "ClientResponseError: 503, message='Service Unavailable'"),
+        ):
+            await conn.execute(
+                "INSERT INTO api_logs (request_id, timestamp, model_id, provider, user_id, "
+                "status_code, error) VALUES ($1, $2, 'on-demand-model', 'test', $3, $4, $5)",
+                f"org-store-{secrets.token_hex(6)}",
+                now - timedelta(minutes=minutes),
+                member,
+                status,
+                error,
+            )
+    first_day, last_day = (now - timedelta(days=1)).date(), now.date()
+
+    usage = await op_store.get_organization_usage(
+        "o-itest-mq", first_day=first_day, last_day=last_day
+    )
+    volume = await op_store.get_organization_request_volume("o-itest-mq")
+
+    async def listed(errors: bool | None) -> list[tuple[int, bool]]:
+        rows = await op_store.list_organization_requests(
+            "o-itest-mq", first_day=first_day, last_day=last_day, errors=errors
+        )
+        return [(row["status_code"], row["model_queued"]) for row in rows]
+
+    assert [(row["requests"], row["errors"]) for row in usage["models"]] == [(3, 1)]
+    # The windows leave the wait out of every count, so ok + failed is still all.
+    assert volume["hour"] == {
+        "requests": 2,
+        "ok": 1,
+        "failed": 1,
+        "avg_latency_ms": None,
+    }
+    assert await listed(None) == [(503, False), (503, True), (200, False)]
+    assert await listed(True) == [(503, False)]
+    assert await listed(False) == [(200, False)]
+
+
 async def test_the_figures_of_a_member_start_when_its_account_became_a_member(store):
     """An attach enrolls accounts that did nothing for it: their earlier use stays theirs."""
     op_store, pool = store
