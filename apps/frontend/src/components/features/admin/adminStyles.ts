@@ -7,7 +7,7 @@
 // dark counterpart and would show a light patch or vanish on a dark canvas.
 
 const FIELD_BASE =
-  'rounded-md border border-gray-200 bg-white px-2.5 text-[13px] text-gray-900 placeholder:text-gray-400 transition focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-400/30 disabled:cursor-not-allowed disabled:opacity-60';
+  'rounded-md border border-gray-200 bg-white px-2.5 text-[13px] text-gray-900 placeholder:text-gray-500 transition focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-400/30 disabled:cursor-not-allowed disabled:opacity-60';
 
 /** Text inputs and selects in toolbars and forms, at the toolbar's height. */
 export const CONTROL = `h-8 ${FIELD_BASE}`;
@@ -46,7 +46,7 @@ export const TABLE_CELL = 'px-4 py-2.5 text-[13px] text-gray-700';
 
 /** Primary (dark), secondary (outlined), danger and quiet text buttons. */
 export const BUTTON_PRIMARY =
-  'inline-flex items-center gap-1.5 rounded-md bg-gray-900 px-3 py-1.5 text-[12px] font-semibold text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex items-center gap-1.5 rounded-md border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-semibold text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50';
 export const BUTTON_SECONDARY =
   'inline-flex items-center gap-1.5 rounded-md border border-gray-200 bg-white px-3 py-1.5 text-[12px] font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50';
 export const BUTTON_DANGER =
@@ -59,7 +59,7 @@ export const BUTTON_GHOST =
  * counterpart: visible, but lighter than the page's one primary button.
  */
 const ROW_ACTION_BASE =
-  'inline-flex items-center rounded-md px-2 py-1 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50';
+  'inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50';
 export const ROW_ACTION = `${ROW_ACTION_BASE} text-gray-600 hover:bg-gray-100 hover:text-gray-900`;
 export const ROW_ACTION_DANGER = `${ROW_ACTION_BASE} text-red-600 hover:bg-red-50 hover:text-red-700`;
 

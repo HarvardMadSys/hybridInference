@@ -63,7 +63,7 @@ describe('RecentRequests', () => {
     // so touch users can read it even though the row tooltip is hover-only.
     expect(screen.getAllByText('claude-sonnet')).toHaveLength(2);
     expect(screen.getByText('req_1234567890abcdefghijklmnop')).toBeInTheDocument();
-    expect(screen.getByText('anthropic')).toBeInTheDocument();
+    expect(screen.getByText('Anthropic')).toBeInTheDocument();
     expect(screen.getByText('Latency')).toBeInTheDocument();
     expect(screen.getByText('2.2s')).toBeInTheDocument();
     expect(screen.getByText('TTFT')).toBeInTheDocument();
@@ -238,7 +238,8 @@ describe('RecentRequests with several keys', () => {
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
 
     expect(screen.getByText('API Key')).toBeInTheDocument();
-    expect(screen.getByText('laptop (hyi-lapt****)')).toBeInTheDocument();
+    expect(screen.getByText('laptop')).toBeInTheDocument();
+    expect(screen.getByText('hyi-lapt****')).toBeInTheDocument();
   });
 
   it('filters the list to the key picked', async () => {

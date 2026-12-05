@@ -43,11 +43,11 @@ export function RequestVolumeCard({
           <div className="mt-1 text-[24px] font-bold tabular-nums text-gray-900">
             {total.toLocaleString()}
           </div>
-          <div className="text-[11px] text-gray-400">
+          <div className="text-[11px] text-gray-500">
             {t('console.volume.requests', 'requests')}
           </div>
         </div>
-        <div className="text-right text-[11px] text-gray-400">
+        <div className="text-right text-[11px] text-gray-500">
           <div>
             <span className="text-emerald-600">{ok.toLocaleString()}</span>{' '}
             {t('console.volume.ok', 'ok')}

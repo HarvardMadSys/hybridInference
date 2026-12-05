@@ -12,12 +12,20 @@ export const SERVICE_ACCOUNT_TIER = 'service_account';
 
 export type TierValue = UserRole | typeof SERVICE_ACCOUNT_TIER;
 
+/** Title-case labels for the tiers; the account Role control reuses them. */
+export const TIER_LABELS: Record<UserRole, string> = {
+  free: 'Free',
+  pro: 'Pro',
+  internal: 'Internal',
+  admin: 'Admin',
+};
+
 const TIERS: ReadonlyArray<{ role: TierValue; label: string }> = [
-  { role: 'free', label: 'Free' },
-  { role: 'pro', label: 'Pro' },
+  { role: 'free', label: TIER_LABELS.free },
+  { role: 'pro', label: TIER_LABELS.pro },
   { role: SERVICE_ACCOUNT_TIER, label: 'Service' },
-  { role: 'internal', label: 'Internal' },
-  { role: 'admin', label: 'Admin' },
+  { role: 'internal', label: TIER_LABELS.internal },
+  { role: 'admin', label: TIER_LABELS.admin },
 ];
 
 interface TierFilterProps {

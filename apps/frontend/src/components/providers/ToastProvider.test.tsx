@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import toast from 'react-hot-toast';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider, clearToasts } from './ToastProvider';
+import { ThemeProvider, useTheme } from './ThemeProvider';
 
 // jsdom has no matchMedia. react-hot-toast asks it about reduced motion, and
 // the provider asks it how wide the screen is; this answers as a screen of
@@ -46,6 +47,7 @@ afterEach(() => {
   cleanup();
   // The toasts live in react-hot-toast's module store, not in the unmounted toaster.
   toast.remove();
+  delete document.documentElement.dataset.consoleTheme;
   vi.unstubAllGlobals();
 });
 
@@ -107,5 +109,31 @@ describe('ToastProvider toasts', () => {
 
     // Gone, not fading out: an exiting toast is still readable.
     expect(screen.queryAllByRole('status')).toHaveLength(0);
+  });
+
+  it('follows the dark console theme when resolvedTheme is dark', () => {
+    screenOf(1280);
+    function Toggle() {
+      const { setTheme } = useTheme();
+      return (
+        <button type="button" onClick={() => setTheme('dark')}>
+          Dark
+        </button>
+      );
+    }
+    render(
+      <ThemeProvider>
+        <Toggle />
+        <ToastProvider />
+      </ThemeProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Dark' }));
+    act(() => {
+      toast.success('Dark mode toast');
+    });
+
+    const bar = screen.getByText('Dark mode toast').closest<HTMLElement>('[style*="background"]');
+    expect(bar).not.toBeNull();
+    expect(bar).toHaveStyle({ background: '#182230', color: '#eef2f7' });
   });
 });

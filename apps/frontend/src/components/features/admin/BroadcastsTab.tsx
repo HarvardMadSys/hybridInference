@@ -53,6 +53,20 @@ import {
 /** Every account role, lowest first. A new broadcast targets all of them. */
 const BROADCAST_ROLES: readonly Role[] = ['free', 'pro', 'internal', 'admin'];
 
+const ROLE_LABELS: Record<string, string> = {
+  free: 'Free',
+  pro: 'Pro',
+  internal: 'Internal',
+  admin: 'Admin',
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  active: 'Active',
+  suspended: 'Suspended',
+  pending_approval: 'Pending approval',
+  rejected: 'Rejected',
+};
+
 function relTime(s: string | null): string {
   if (!s) return 'Never';
   const ms = Date.now() - new Date(s).getTime();
@@ -73,8 +87,8 @@ type CountedPreview = BroadcastPreviewResponse & { key: string };
 const TEST_SEND = 'test send';
 
 /**
- * Email broadcasts. Preview & Count is a direct read, and Send Test to Me sends
- * at once, to the signed-in administrator only. Send Now / Schedule and
+ * Email broadcasts. Preview and count is a direct read, and Send test to me sends
+ * at once, to the signed-in administrator only. Send now / Schedule and
  * cancelling a scheduled broadcast each open a confirmation first, and only its
  * Confirm sends or cancels anything.
  */
@@ -564,7 +578,7 @@ export function BroadcastsTab() {
                               )
                             }
                           />
-                          {role}
+                          {ROLE_LABELS[role] ?? role}
                         </label>
                       ))}
                     </div>
@@ -589,7 +603,7 @@ export function BroadcastsTab() {
                               )
                             }
                           />
-                          {status.replace('_', ' ')}
+                          {STATUS_LABELS[status] ?? status}
                         </label>
                       ))}
                     </div>
@@ -607,7 +621,7 @@ export function BroadcastsTab() {
                     min="0"
                     step="0.01"
                     className={isSpendInvalid ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD}
-                    placeholder={`e.g. 5 — only users who spent more than ${money.symbol}5 today`}
+                    placeholder="e.g. 5"
                     value={bcMinSpendToday}
                     aria-invalid={isSpendInvalid || undefined}
                     aria-describedby={`${isSpendInvalid ? `${fieldId('min-spend-error')} ` : ''}${fieldId('min-spend-hint')}`}
@@ -629,7 +643,7 @@ export function BroadcastsTab() {
 
                 {/* Schedule toggle */}
                 <fieldset>
-                  <legend className={FORM_LABEL}>Send Timing</legend>
+                  <legend className={FORM_LABEL}>Send timing</legend>
                   <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
                     <label className="flex items-center gap-2 text-[13px] text-gray-700">
                       <input
@@ -685,7 +699,7 @@ export function BroadcastsTab() {
                   onClick={() => void countRecipients(previewRequest, previewKey)}
                   className={BUTTON_SECONDARY}
                 >
-                  {bcPreviewLoading ? 'Loading…' : 'Preview & Count'}
+                  {bcPreviewLoading ? 'Loading…' : 'Preview and count'}
                 </button>
 
                 <button
@@ -700,7 +714,7 @@ export function BroadcastsTab() {
                   }
                   className={BUTTON_SECONDARY}
                 >
-                  {testSending ? 'Sending…' : 'Send Test to Me'}
+                  {testSending ? 'Sending…' : 'Send test to me'}
                 </button>
 
                 <button
@@ -709,7 +723,7 @@ export function BroadcastsTab() {
                   disabled={busy || bcPreviewLoading || isSpendInvalid || isScheduleMissing}
                   className={`${BUTTON_PRIMARY} sm:ml-auto`}
                 >
-                  {bcScheduleMode === 'later' ? 'Schedule' : 'Send Now'}
+                  {bcScheduleMode === 'later' ? 'Schedule' : 'Send now'}
                 </button>
               </div>
 
@@ -839,7 +853,7 @@ export function BroadcastsTab() {
                                   e.stopPropagation();
                                   void toggleDetail(bc.id);
                                 }}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-400 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-500 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                               >
                                 <svg
                                   viewBox="0 0 20 20"
@@ -915,7 +929,7 @@ export function BroadcastsTab() {
                                                       ? 'text-green-600'
                                                       : r.status === 'failed'
                                                         ? 'text-red-600'
-                                                        : 'text-gray-400'
+                                                        : 'text-gray-500'
                                                   }
                                                 >
                                                   {r.status}
@@ -924,7 +938,7 @@ export function BroadcastsTab() {
                                               <td className="px-3 py-1.5 text-red-600 [overflow-wrap:anywhere]">
                                                 {r.error ?? '—'}
                                               </td>
-                                              <td className="whitespace-nowrap px-3 py-1.5 text-gray-400">
+                                              <td className="whitespace-nowrap px-3 py-1.5 text-gray-500">
                                                 {r.sent_at ? relTime(r.sent_at) : '—'}
                                               </td>
                                             </tr>

@@ -7,6 +7,7 @@ import { SiteFooter } from './SiteFooter';
 
 vi.mock('@/components/ui/BuildInfo', () => ({
   BuildInfo: () => <span>Build info</span>,
+  hasBuildInfo: () => true,
 }));
 
 // The footer renders whatever the active distribution supplies; these tests

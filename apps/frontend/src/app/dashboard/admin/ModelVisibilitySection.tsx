@@ -18,18 +18,27 @@ import type { AdminModelVisibilityItem, Role } from '@/lib/api/admin';
 import { listModelVisibility, updateModelVisibility } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
 
+import { useNarrow } from '@/components/features/admin/useNarrow';
+
 import { useReportUnsaved } from './useReportUnsaved';
 
 const DEFAULT_VALUE = '__default__';
 const SECTION = 'Model Visibility';
 
+const ROLE_LABELS: Record<string, string> = {
+  free: 'Free',
+  pro: 'Pro',
+  internal: 'Internal',
+  admin: 'Admin',
+};
+
 const ROLE_OPTIONS: SelectOption[] = [
   { value: DEFAULT_VALUE, label: 'Use default' },
-  { value: 'free', label: 'free' },
-  { value: 'pro', label: 'pro' },
-  { value: 'internal', label: 'internal' },
-  { value: 'admin', label: 'admin' },
+  ...Object.entries(ROLE_LABELS).map(([value, label]) => ({ value, label })),
 ];
+
+const roleLabel = (role: string | null | undefined): string =>
+  role ? (ROLE_LABELS[role] ?? role) : 'Use default';
 
 interface ModelVisibilitySectionProps {
   onToast: (msg: string) => void;
@@ -43,6 +52,7 @@ interface ModelVisibilitySectionProps {
  */
 export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibilitySectionProps) {
   const queryClient = useQueryClient();
+  const narrow = useNarrow();
   const writes = useConfirmAction();
   const [models, setModels] = useState<AdminModelVisibilityItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -150,6 +160,41 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
         <AdminLoading size="sm" />
       ) : models.length === 0 ? (
         <AdminEmptyState title="No models available." />
+      ) : narrow ? (
+        <ul
+          className={`${PANEL} divide-y divide-gray-100 ${changed.length > 0 ? 'border-gray-400 shadow-sm' : ''}`}
+        >
+          {models.map((model) => {
+            const selected = drafts[model.model_id] ?? savedValue(model);
+            return (
+              <li key={model.model_id} className="bg-white p-3">
+                <p className="font-mono text-[12px] text-gray-900">{model.model_id}</p>
+                <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-gray-500">Baseline</dt>
+                    <dd className="text-gray-700">{roleLabel(model.baseline_required_role)}</dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-gray-500">Effective</dt>
+                    <dd className="text-gray-900">{roleLabel(model.effective_required_role)}</dd>
+                  </div>
+                </dl>
+                <div className="mt-2 flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-gray-500">Runtime override</span>
+                  {/* A choice only changes the draft; nothing is written before Save. */}
+                  <Select
+                    aria-label={`Runtime override for ${model.model_id}`}
+                    className={`w-36 ${model.model_id in drafts ? 'border-amber-400' : ''}`}
+                    disabled={writes.busy}
+                    value={selected}
+                    options={ROLE_OPTIONS}
+                    onValueChange={(value) => changeDraft(model, value)}
+                  />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
       ) : (
         <div
           className={`${PANEL} relative overflow-x-auto ${changed.length > 0 ? 'border-gray-400 shadow-sm' : ''}`}
@@ -172,13 +217,16 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
                     <td className="px-4 py-2 font-mono text-[12px] text-gray-900">
                       {model.model_id}
                     </td>
-                    <td className="px-4 py-2 text-gray-500">{model.baseline_required_role}</td>
                     <td className="px-4 py-2 text-gray-500">
-                      {model.override_required_role ?? 'Use default'}
+                      {roleLabel(model.baseline_required_role)}
                     </td>
-                    <td className="px-4 py-2 text-gray-900">{model.effective_required_role}</td>
+                    <td className="px-4 py-2 text-gray-500">
+                      {roleLabel(model.override_required_role)}
+                    </td>
+                    <td className="px-4 py-2 text-gray-900">
+                      {roleLabel(model.effective_required_role)}
+                    </td>
                     <td className="px-4 py-2 text-right">
-                      {/* A choice only changes the draft; nothing is written before Save. */}
                       <Select
                         aria-label={`Runtime override for ${model.model_id}`}
                         className={`w-32 ${model.model_id in drafts ? 'border-amber-400' : ''}`}

@@ -87,13 +87,13 @@ const TONES = {
     trigger:
       'border-gray-200 bg-white text-gray-900 hover:border-gray-300 focus-visible:border-gray-400 focus-visible:ring-gray-400/30 disabled:hover:border-gray-200',
     triggerOpen: 'border-gray-400 ring-2 ring-gray-400/30',
-    placeholder: 'text-gray-400',
-    chevron: 'text-gray-400',
+    placeholder: 'text-gray-500',
+    chevron: 'text-gray-500',
     panel: 'border-gray-200 bg-white shadow-lg',
     search:
-      'border-gray-200 bg-white text-gray-900 placeholder:text-gray-400 focus:border-gray-400 focus:ring-gray-400/30',
+      'border-gray-200 bg-white text-gray-900 placeholder:text-gray-500 focus:border-gray-400 focus:ring-gray-400/30',
     divider: 'border-gray-100',
-    group: 'text-gray-400',
+    group: 'text-gray-500',
     option: 'text-gray-800',
     active: 'bg-gray-100',
     description: 'text-gray-500',

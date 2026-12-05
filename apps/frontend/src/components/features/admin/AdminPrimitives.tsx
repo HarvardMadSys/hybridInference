@@ -94,7 +94,9 @@ export function AdminSection({
       aria-labelledby={headingId}
       className={`scroll-mt-4 focus:outline-none ${className}`}
     >
-      <div className="mb-3 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+      <div
+        className={`mb-3 flex flex-wrap justify-between gap-x-4 gap-y-2 ${description ? 'items-end' : 'items-center'}`}
+      >
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 id={headingId} className="text-[14px] font-semibold text-gray-900">
@@ -142,7 +144,7 @@ export function AdminLoading({
       className={`flex flex-col items-center justify-center gap-2 ${size === 'sm' ? 'py-8' : 'py-16'}`}
     >
       <AdminSpinner />
-      <p className="text-[12px] text-gray-400">{label}</p>
+      <p className="text-[12px] text-gray-500">{label}</p>
     </div>
   );
 }
@@ -169,7 +171,9 @@ export function AdminEmptyState({
       }
     >
       <p className="text-[13px] text-gray-500">{title}</p>
-      {children ? <div className="mt-1 text-[12px] text-gray-400">{children}</div> : null}
+      {children ? (
+        <div className="mx-auto mt-1 max-w-2xl text-[12px] text-gray-500">{children}</div>
+      ) : null}
     </div>
   );
 }

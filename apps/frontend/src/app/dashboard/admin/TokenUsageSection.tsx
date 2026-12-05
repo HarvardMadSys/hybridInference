@@ -10,6 +10,7 @@ import {
   getProviderTokenUsage,
   getPerformanceMetrics,
 } from '@/lib/api/admin';
+import { formatWindowMinutes } from '@/components/features/admin/PerformanceTab';
 import { ComputedAt } from '@/components/features/admin/ComputedAt';
 import { ModelTokenTable } from '@/components/features/console-shared/ModelTokenTable';
 import { useRefreshedAdminView } from '@/components/features/admin/useRefreshedAdminView';
@@ -104,10 +105,10 @@ export function TokenUsageSection({ range }: { range: TokenUsageRange }) {
       <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">Token usage</h2>
-          <p className="text-[11px] text-gray-400">Tokens and cost per provider and model.</p>
+          <p className="text-[11px] text-gray-500">Tokens and cost per provider and model.</p>
         </div>
         {shown ? (
-          <div className="text-[11px] text-gray-400 sm:text-right">
+          <div className="text-[11px] text-gray-500 sm:text-right">
             <div>Updated at {fmtUtcHour(shown.refreshed_at)} (hourly refresh)</div>
             {shown.range === '1h' ? (
               <div>showing hour {fmtUtcRange(shown.window.from, shown.window.to)}</div>
@@ -135,8 +136,12 @@ export function TokenUsageSection({ range }: { range: TokenUsageRange }) {
           </div>
 
           {groups.length === 0 ? (
-            <div className="rounded-xl border p-6 text-center text-[13px] text-gray-400">
+            <div className="rounded-xl border border-gray-200 bg-white p-6 text-center text-[13px] text-gray-500">
               No token usage recorded in this window.
+              <div className="mt-1 text-[11px]">
+                Totals come from an hourly rollup, so the current hour appears after the next
+                refresh.
+              </div>
             </div>
           ) : (
             <div className="space-y-4">
@@ -168,8 +173,8 @@ function KpiSkeleton() {
 
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-xl border p-3">
-      <p className="text-[11px] uppercase tracking-wide text-gray-400">{label}</p>
+    <div className="rounded-xl border border-gray-200 bg-white p-3">
+      <p className="text-[11px] uppercase tracking-wide text-gray-500">{label}</p>
       <p className="mt-1 text-lg font-bold text-gray-900 tabular-nums">{value}</p>
     </div>
   );
@@ -188,7 +193,7 @@ function ProviderTable({ provider, rows }: { provider: string; rows: ProviderTok
 
 const FORMAT_FUNCTIONS: Record<string, (v: number) => string> = {
   tokens: (v: number) =>
-    v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : v.toLocaleString(),
+    v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : Math.round(v).toLocaleString(),
   ms: (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}s` : `${v}ms`),
   tps: (v: number) =>
     v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k tok/s` : `${v.toFixed(1)} tok/s`,
@@ -202,8 +207,8 @@ function formatValue(v: number | null | undefined, kind: string): string {
 
 function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWindow }) {
   const rows: Array<{ title: string; dist: AdminMetricDistribution; kind: string }> = [
-    { title: 'Prompt tokens', dist: metric.prompt_tokens, kind: 'tokens' },
-    { title: 'Response tokens', dist: metric.completion_tokens, kind: 'tokens' },
+    { title: 'Input tokens', dist: metric.prompt_tokens, kind: 'tokens' },
+    { title: 'Output tokens', dist: metric.completion_tokens, kind: 'tokens' },
     { title: 'TTFT', dist: metric.ttft_ms, kind: 'ms' },
     { title: 'Throughput', dist: metric.throughput_tps, kind: 'tps' },
   ];
@@ -211,11 +216,13 @@ function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWin
     <div className="rounded-xl border border-gray-200 bg-white px-3 py-2.5 shadow-sm">
       <div className="flex items-center justify-between">
         <div className="text-[12px] font-semibold text-gray-900">{metric.label}</div>
-        <div className="text-[10px] text-gray-400">{metric.window_minutes}m window</div>
+        <div className="text-[10px] text-gray-500">
+          {formatWindowMinutes(metric.window_minutes)} window
+        </div>
       </div>
       <table className="mt-2 w-full">
         <thead>
-          <tr className="text-[10px] uppercase tracking-wider text-gray-400 font-medium">
+          <tr className="text-[10px] uppercase tracking-wider text-gray-500 font-medium">
             <th className="py-1 text-left">Metric</th>
             <th className="py-1 text-right">n</th>
             <th className="py-1 text-right">p50</th>
@@ -264,14 +271,14 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
 
   return (
     <div>
-      <div className="mb-2 flex items-center justify-between">
+      <div className="mb-2 flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">Performance metrics</h2>
-          <p className="text-[11px] text-gray-400">
-            Prompt/response length, time-to-first-token, and inter-token latency distributions.
+          <p className="text-[11px] text-gray-500">
+            Prompt/response length, time-to-first-token, and decode throughput distributions.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
           <ComputedAt at={data?.generated_at} refreshing={data?.refreshing} />
           {perfMetricsLoading && (
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
@@ -279,14 +286,14 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
         </div>
       </div>
       {perfMetrics.length > 0 ? (
-        <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-2">
           {perfMetrics.map((metric) => (
             <PerformanceMetricsCard key={metric.key} metric={metric} />
           ))}
         </div>
       ) : !perfMetricsLoading ? (
         <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
-          <p className="text-[13px] text-gray-400">No performance metrics available.</p>
+          <p className="text-[13px] text-gray-500">No performance metrics available.</p>
         </div>
       ) : null}
     </div>

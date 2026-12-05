@@ -36,6 +36,29 @@ export const ADAPTER_KINDS = [
   'cliproxy',
 ] as const;
 
+/** What an adapter is called in the console, while its ID stays the stored value. */
+export const ADAPTER_LABELS: Record<string, string> = {
+  openai_compat: 'OpenAI-compatible',
+  vllm: 'vLLM',
+  sglang: 'SGLang',
+  ollama: 'Ollama',
+  anthropic: 'Anthropic',
+  claude: 'Claude',
+  gemini: 'Gemini',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  zai: 'Z.ai',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  chutes: 'Chutes',
+  featherless: 'Featherless',
+  cliproxy: 'CLIProxy',
+};
+
+export function adapterLabel(kind: string): string {
+  return ADAPTER_LABELS[kind] ?? kind;
+}
+
 export const DEPLOYMENT_TYPES = ['auto', 'self_hosted', 'provider_api'] as const;
 export const ROUTERS = ['fixed', 'routewise'] as const;
 export const MODEL_TYPES = ['chat', 'embedding'] as const;

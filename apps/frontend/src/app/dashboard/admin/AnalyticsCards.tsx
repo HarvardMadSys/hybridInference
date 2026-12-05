@@ -2,7 +2,7 @@
 
 // Loaded via next/dynamic from AnalyticsTab — do not import statically, or the
 // recharts bundle lands back in the tab's initial chunk.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -17,8 +17,8 @@ import {
 } from 'recharts';
 import { AdminAnalyticsResponse, AnalyticsPeriod } from '@/lib/api/admin';
 import { userAccountLabel } from '@/lib/utils/userLabel';
-import { CHART_TOOLTIP_STYLE } from '@/components/features/console-shared/chartTheme';
 import { Select } from '@/components/ui/Select';
+import { ChartTooltipCard } from './ChartTooltip';
 
 const CHART_COLORS = [
   '#3b82f6',
@@ -47,6 +47,20 @@ function colorFor(name: string, index: number): string {
 
 function pct(fraction: number): string {
   return `${(fraction * 100).toFixed(1)}%`;
+}
+
+/** The Top Users labels take less of a phone's width. */
+function useNarrowChart(): boolean {
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia('(max-width: 639px)');
+    const update = () => setNarrow(query.matches);
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  return narrow;
 }
 
 function fmtBucketTime(iso: string): string {
@@ -87,9 +101,11 @@ function ActiveUsersCard({
     v: b.request_count,
   }));
   return (
-    <div className="rounded-xl border border-gray-200 bg-white p-5">
+    <div className="flex flex-col rounded-xl border border-gray-200 bg-white p-5">
       <CardTitle>Active Users</CardTitle>
-      <p className="mt-1.5 text-[40px] font-bold leading-none text-gray-900">{data.active_users}</p>
+      <p className="mt-1.5 text-[40px] font-bold leading-none tabular-nums text-gray-900">
+        {fmtCount(data.active_users)}
+      </p>
       <p className="mt-1.5 text-xs text-gray-500">unique users · past {period}</p>
       <div className="mt-4 h-12">
         <ResponsiveContainer width="100%" height="100%">
@@ -97,16 +113,26 @@ function ActiveUsersCard({
             <XAxis dataKey="t" hide />
             <Tooltip
               cursor={{ fill: 'rgba(59,130,246,0.08)' }}
-              separator=""
-              formatter={(value) => [`${fmtCount(value as number)} requests`, '']}
-              labelFormatter={(label) => fmtBucketTime(label as string)}
-              contentStyle={CHART_TOOLTIP_STYLE}
+              content={({ active, payload, label }) => {
+                if (!active || !payload?.length) return null;
+                return (
+                  <ChartTooltipCard
+                    title={fmtBucketTime(label as string)}
+                    rows={[
+                      {
+                        label: 'Requests',
+                        value: fmtCount(payload[0].value as number),
+                      },
+                    ]}
+                  />
+                );
+              }}
             />
             <Bar dataKey="v" fill="#60a5fa" radius={[2, 2, 0, 0]} isAnimationActive={false} />
           </BarChart>
         </ResponsiveContainer>
       </div>
-      <p className="mt-1.5 text-[11px] text-gray-400">total requests over time</p>
+      <p className="mt-auto pt-4 text-[11px] text-gray-500">total requests over time</p>
     </div>
   );
 }
@@ -123,7 +149,7 @@ function ConversationDepthCard({
   period: AnalyticsPeriod;
 }) {
   return (
-    <div className="rounded-xl border border-gray-200 bg-white p-5">
+    <div className="flex flex-col rounded-xl border border-gray-200 bg-white p-5">
       <CardTitle>Avg Conversation Depth</CardTitle>
       <div className="mt-1.5 flex gap-8">
         <div>
@@ -139,7 +165,7 @@ function ConversationDepthCard({
           <p className="mt-1.5 text-xs text-gray-500">user turns / request</p>
         </div>
       </div>
-      <p className="mt-4 text-[11px] text-gray-400">
+      <p className="mt-auto pt-4 text-[11px] text-gray-500">
         mean messages per chat request · past {period}
       </p>
     </div>
@@ -163,7 +189,7 @@ function DonutCard({
     <div className="rounded-xl border border-gray-200 bg-white p-5">
       <CardTitle className="mb-4">{title}</CardTitle>
       {data.length === 0 ? (
-        <p className="text-sm text-gray-400">No data</p>
+        <p className="text-sm text-gray-500">No data</p>
       ) : (
         <div className="flex items-center gap-5">
           <div className="h-[104px] w-[104px] shrink-0">
@@ -184,8 +210,25 @@ function DonutCard({
                   ))}
                 </Pie>
                 <Tooltip
-                  formatter={(value, name) => [`${fmtCount(value as number)} requests`, name]}
-                  contentStyle={CHART_TOOLTIP_STYLE}
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null;
+                    const point = payload[0].payload as {
+                      name: string;
+                      value: number;
+                      fraction: number;
+                    };
+                    return (
+                      <ChartTooltipCard
+                        title={point.name}
+                        rows={[
+                          {
+                            label: 'Requests',
+                            value: `${fmtCount(point.value)} · ${pct(point.fraction)}`,
+                          },
+                        ]}
+                      />
+                    );
+                  }}
                 />
               </PieChart>
             </ResponsiveContainer>
@@ -200,7 +243,7 @@ function DonutCard({
                 <span className="min-w-0 flex-1 truncate text-gray-700" title={entry.name}>
                   {entry.name}
                 </span>
-                <span className="shrink-0 tabular-nums text-gray-400">{fmtCount(entry.value)}</span>
+                <span className="shrink-0 tabular-nums text-gray-500">{fmtCount(entry.value)}</span>
                 <span className="w-12 shrink-0 text-right font-medium tabular-nums text-gray-700">
                   {pct(entry.fraction)}
                 </span>
@@ -214,12 +257,14 @@ function DonutCard({
 }
 
 function TopUsersCard({ entries }: { entries: AdminAnalyticsResponse['top_users'] }) {
+  const narrow = useNarrowChart();
+  const maxLabel = narrow ? 16 : 30;
   const chartData = entries.map((e) => {
     // Named `email` for the chart's data key; an account without one shows
     // its login name (or id) instead.
     const email = userAccountLabel(e);
     return {
-      email: email.length > 32 ? `${email.slice(0, 30)}…` : email,
+      email: email.length > maxLabel ? `${email.slice(0, maxLabel - 2)}…` : email,
       fullEmail: email,
       requests: e.requests,
       pct: parseFloat((e.fraction * 100).toFixed(1)),
@@ -229,30 +274,44 @@ function TopUsersCard({ entries }: { entries: AdminAnalyticsResponse['top_users'
     <div className="rounded-xl border border-gray-200 bg-white p-5 sm:col-span-2">
       <CardTitle className="mb-4">Top Users by Requests</CardTitle>
       {entries.length === 0 ? (
-        <p className="text-sm text-gray-400">No data</p>
+        <p className="text-sm text-gray-500">No data</p>
       ) : (
         <div style={{ height: Math.max(160, entries.length * 30 + 16) }}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               layout="vertical"
               data={chartData}
-              margin={{ top: 0, right: 52, left: 0, bottom: 0 }}
+              margin={{ top: 0, right: narrow ? 40 : 52, left: 0, bottom: 0 }}
               barCategoryGap="20%"
             >
               <XAxis type="number" hide />
               <YAxis
                 type="category"
                 dataKey="email"
-                width={190}
+                width={narrow ? 118 : 190}
                 tick={{ fontSize: 12, fill: '#4b5563' }}
               />
               <Tooltip
                 cursor={{ fill: 'rgba(59,130,246,0.06)' }}
-                formatter={(v, _n, item) => [
-                  `${fmtCount(v as number)} requests · ${item?.payload?.pct ?? 0}%`,
-                  item?.payload?.fullEmail ?? 'User',
-                ]}
-                contentStyle={CHART_TOOLTIP_STYLE}
+                content={({ active, payload }) => {
+                  if (!active || !payload?.length) return null;
+                  const point = payload[0].payload as {
+                    fullEmail: string;
+                    requests: number;
+                    pct: number;
+                  };
+                  return (
+                    <ChartTooltipCard
+                      title={point.fullEmail}
+                      rows={[
+                        {
+                          label: 'Requests',
+                          value: `${fmtCount(point.requests)} · ${point.pct}%`,
+                        },
+                      ]}
+                    />
+                  );
+                }}
               />
               <Bar dataKey="requests" radius={[0, 3, 3, 0]} isAnimationActive={false}>
                 {entries.map((_, i) => (
@@ -289,7 +348,7 @@ function TopUsersByModelCard({
     return (
       <div className="rounded-xl border border-gray-200 bg-white p-5 sm:col-span-2">
         <CardTitle className="mb-4">Top Users by Model</CardTitle>
-        <p className="text-sm text-gray-400">No data</p>
+        <p className="text-sm text-gray-500">No data</p>
       </div>
     );
   }
@@ -307,9 +366,9 @@ function TopUsersByModelCard({
           className="w-56 max-w-full"
         />
       </div>
-      <p className="mb-3 text-[11px] text-gray-400">
+      <p className="mb-3 text-[11px] text-gray-500">
         {fmtCount(active.requests)} requests · {fmtCount(active.tokens)} tokens ·{' '}
-        {fmtCount(active.prompt_tokens)} prefill ({fmtCount(active.cache_read_tokens)} cached) ·{' '}
+        {fmtCount(active.prompt_tokens)} input ({fmtCount(active.cache_read_tokens)} cached) ·{' '}
         {fmtCount(active.completion_tokens)} output · signed-in users
       </p>
       <div className="overflow-x-auto">
@@ -324,7 +383,7 @@ function TopUsersByModelCard({
                 className="py-2 pr-3 text-right font-semibold"
                 title="Prompt tokens, cached ones included"
               >
-                Prefill
+                Input
               </th>
               <th
                 className="py-2 pr-3 text-right font-semibold"
@@ -346,7 +405,7 @@ function TopUsersByModelCard({
           <tbody>
             {active.users.map((u, i) => (
               <tr key={u.user_id} className="border-b border-gray-100 last:border-0">
-                <td className="py-2 pr-3 tabular-nums text-gray-400">{i + 1}</td>
+                <td className="py-2 pr-3 tabular-nums text-gray-500">{i + 1}</td>
                 <td className="py-2 pr-3 text-gray-700">
                   <span className="block max-w-[280px] truncate" title={userAccountLabel(u)}>
                     {userAccountLabel(u)}

@@ -42,7 +42,7 @@ export function TagChip({
   children?: ReactNode;
 }) {
   const dismissed = source === 'dismissed';
-  const tone = dismissed ? 'bg-gray-50 text-gray-400 ring-gray-300/50' : tagTone(name);
+  const tone = dismissed ? 'bg-gray-50 text-gray-500 ring-gray-300/50' : tagTone(name);
   return (
     <span
       className={`inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${tone}`}

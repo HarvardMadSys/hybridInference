@@ -25,7 +25,7 @@ describe('revealHorizontally', () => {
 
     revealHorizontally(scroller, item);
 
-    expect(scroller.scrollLeft).toBe(700 + 80 - 300 + 16);
+    expect(scroller.scrollLeft).toBe(700 + 80 - 300 + 40);
     expect(scrollTo).not.toHaveBeenCalled();
     scrollTo.mockRestore();
   });
@@ -36,7 +36,7 @@ describe('revealHorizontally', () => {
     // On screen at -350, i.e. 50px into the row.
     item.getBoundingClientRect = () => box(-350, 60);
     revealHorizontally(scroller, item);
-    expect(scroller.scrollLeft).toBe(34);
+    expect(scroller.scrollLeft).toBe(10);
 
     const visible = scrollerWith(100);
     item.getBoundingClientRect = () => box(20, 60);

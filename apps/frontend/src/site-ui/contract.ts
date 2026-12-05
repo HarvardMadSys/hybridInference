@@ -492,7 +492,6 @@ export const AUTH_MESSAGE_KEYS = [
   'auth.verify.kicker',
   'auth.verify.loading_body',
   'auth.verify.loading_title',
-  'auth.verify.missing_token',
   'auth.verify.resend_button',
   'auth.verify.resend_prompt',
   'auth.verify.resent_notice',

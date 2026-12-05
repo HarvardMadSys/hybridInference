@@ -317,7 +317,7 @@ function MessageBlock({ message }: { message: ChatMessage }) {
                     tool_call
                   </span>
                   {name && <span className="font-mono text-gray-700">{name}</span>}
-                  {id && <span className="font-mono text-gray-400">{id}</span>}
+                  {id && <span className="font-mono text-gray-500">{id}</span>}
                 </div>
                 {args.length > 0 && (
                   <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] text-gray-700">
@@ -345,7 +345,7 @@ function MessageBlock({ message }: { message: ChatMessage }) {
                     tool_use
                   </span>
                   {name && <span className="font-mono text-gray-700">{name}</span>}
-                  {id && <span className="font-mono text-gray-400">{id}</span>}
+                  {id && <span className="font-mono text-gray-500">{id}</span>}
                 </div>
                 {input.length > 0 && (
                   <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] text-gray-700">
@@ -378,7 +378,7 @@ function MessageBlock({ message }: { message: ChatMessage }) {
                   >
                     tool_result{isError ? ' (error)' : ''}
                   </span>
-                  {id && <span className="font-mono text-gray-400">{id}</span>}
+                  {id && <span className="font-mono text-gray-500">{id}</span>}
                 </div>
                 {out.length > 0 && (
                   <pre
@@ -394,7 +394,7 @@ function MessageBlock({ message }: { message: ChatMessage }) {
           })}
         </div>
       )}
-      {!rendered && <div className="text-[11px] italic text-gray-400">(no content)</div>}
+      {!rendered && <div className="text-[11px] italic text-gray-500">(no content)</div>}
     </div>
   );
 }
@@ -561,8 +561,8 @@ export function FoldedText({ label, value }: { label: string; value?: string | n
       <summary className="cursor-pointer list-none text-gray-500 flex items-center gap-2">
         <span>{label}:</span>
         <span className="text-gray-700 whitespace-pre-wrap break-words">{preview}</span>
-        <span className="text-[10px] text-gray-400 group-open:hidden">(show more)</span>
-        <span className="text-[10px] text-gray-400 hidden group-open:inline">(show less)</span>
+        <span className="text-[10px] text-gray-500 group-open:hidden">(show more)</span>
+        <span className="text-[10px] text-gray-500 hidden group-open:inline">(show less)</span>
       </summary>
       {open &&
         (parsed.ok ? (

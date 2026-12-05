@@ -92,7 +92,7 @@ export function OwnerPhoneCode({
           onClick={send}
           disabled={disabled || sending || seconds > 0}
           aria-busy={sending || undefined}
-          className="text-[13px] font-medium text-blue-600 hover:text-blue-700 disabled:text-gray-400"
+          className="text-[13px] font-medium text-blue-600 hover:text-blue-700 disabled:text-gray-500"
         >
           {sending
             ? t('auth.phone.sending', 'Sending…')

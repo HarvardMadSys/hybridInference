@@ -141,6 +141,7 @@ const LABELS: Readonly<Record<string, string>> = {
   BATCH_RETENTION_DAYS: 'Keep finished batches (days)',
   BATCH_SHARED_INTERACTIVE_LOAD: 'Count interactive load on every process',
   BATCH_MAX_QUEUED_REQUESTS_PER_USER: 'Unfinished batch requests per user',
+  BATCH_MAX_CREATES_PER_HOUR: 'Batches created per user (per hour)',
   BATCH_ROLE_CONCURRENCY_FREE: 'Running batch requests per free user',
   BATCH_ROLE_CONCURRENCY_PRO: 'Running batch requests per pro user',
   BATCH_ROLE_CONCURRENCY_INTERNAL: 'Running batch requests per internal user',

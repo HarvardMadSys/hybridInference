@@ -230,7 +230,7 @@ const CELL_LABEL = 'block truncate text-[12px] leading-5';
 
 function ActorCell({ entry }: { entry: AuditLogEntry }) {
   if (!entry.actor_type) {
-    return <span className={`${CELL_LABEL} text-gray-400`}>Not recorded</span>;
+    return <span className={`${CELL_LABEL} text-gray-500`}>Not recorded</span>;
   }
   const label = actorLabel(entry);
   return (
@@ -243,7 +243,7 @@ function ActorCell({ entry }: { entry: AuditLogEntry }) {
           {entry.actor_id}
         </span>
       ) : entry.actor_type === 'admin_token' ? (
-        <span className="block truncate text-[11px] leading-4 text-gray-400">No account</span>
+        <span className="block truncate text-[11px] leading-4 text-gray-500">No account</span>
       ) : null}
     </>
   );
@@ -262,7 +262,7 @@ function TargetCell({
     // user, so it does not set the user filter.
     return entry.target_user_id ? (
       <>
-        <span className={`${CELL_LABEL} text-gray-400`}>Type not recorded</span>
+        <span className={`${CELL_LABEL} text-gray-500`}>Type not recorded</span>
         <span className={CELL_ID} title={entry.target_user_id}>
           {entry.target_user_id}
         </span>
@@ -308,7 +308,7 @@ function SourceCell({ entry }: { entry: AuditLogEntry }) {
     return (
       <span
         className={`block truncate font-mono text-[12px] leading-5 ${
-          source === 'unknown' ? 'text-gray-400' : 'text-gray-500'
+          source === 'unknown' ? 'text-gray-500' : 'text-gray-500'
         }`}
         title={source}
       >
@@ -325,11 +325,11 @@ function SourceCell({ entry }: { entry: AuditLogEntry }) {
         >
           {entry.admin_ip}
         </span>
-        <span className="block text-[11px] leading-4 text-gray-400">Legacy record</span>
+        <span className="block text-[11px] leading-4 text-gray-500">Legacy record</span>
       </>
     );
   }
-  return <span className={`${CELL_LABEL} text-gray-400`}>Not recorded</span>;
+  return <span className={`${CELL_LABEL} text-gray-500`}>Not recorded</span>;
 }
 
 export function AuditTab() {
@@ -554,32 +554,32 @@ export function AuditTab() {
             // inside its box instead of widening the page. While a new page or
             // filter loads, the current rows stay (dimmed) instead of blanking.
             <div
-              className={`relative overflow-x-auto rounded-lg transition-opacity duration-150 ${
+              className={`relative overflow-x-auto rounded-lg transition-opacity duration-150 [container-type:inline-size] ${
                 pending ? 'opacity-60' : ''
               }`}
               aria-busy={pending || undefined}
             >
               <table className="w-full min-w-[66rem] table-fixed text-[13px]">
                 <colgroup>
+                  <col className="w-9" />
                   <col className="w-[8.5rem]" />
                   <col className="w-[11.5rem]" />
                   <col />
                   <col className="w-[10.5rem]" />
                   <col className="w-[10.5rem]" />
                   <col className="w-[8.5rem]" />
-                  <col className="w-12" />
                 </colgroup>
                 <thead className="bg-gray-50/80">
                   <tr className="border-b border-gray-200">
+                    <th className={TABLE_HEAD_CELL}>
+                      <span className="sr-only">Details</span>
+                    </th>
                     <th className={TABLE_HEAD_CELL}>Time</th>
                     <th className={TABLE_HEAD_CELL}>Action</th>
                     <th className={TABLE_HEAD_CELL}>Change</th>
                     <th className={TABLE_HEAD_CELL}>Actor</th>
                     <th className={TABLE_HEAD_CELL}>Target</th>
                     <th className={`${TABLE_HEAD_CELL} text-right`}>Source</th>
-                    <th className={TABLE_HEAD_CELL}>
-                      <span className="sr-only">Details</span>
-                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -598,6 +598,18 @@ export function AuditTab() {
                             entry.success ? 'hover:bg-gray-50/60' : 'bg-red-50/50'
                           } ${isOpen ? 'border-b-0 bg-gray-50/60' : ''}`}
                         >
+                          <td className="py-2 pl-3 pr-1 align-top">
+                            <button
+                              type="button"
+                              onClick={() => toggle(entry.id)}
+                              aria-expanded={isOpen}
+                              aria-controls={isOpen ? detailsId : undefined}
+                              aria-label={`${isOpen ? 'Hide' : 'Show'} details of ${actionLabel(entry.action)}, ${absoluteTs}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                            >
+                              <DisclosureChevron open={isOpen} />
+                            </button>
+                          </td>
                           <td className="px-4 py-2.5 align-top">
                             <time
                               dateTime={entry.timestamp}
@@ -609,7 +621,7 @@ export function AuditTab() {
                             </time>
                             <span
                               aria-hidden="true"
-                              className="block whitespace-nowrap text-[11px] tabular-nums text-gray-400"
+                              className="block whitespace-nowrap text-[11px] tabular-nums text-gray-500"
                             >
                               {formatShortDate(entry.timestamp)}
                             </span>
@@ -643,18 +655,6 @@ export function AuditTab() {
                           <td className="px-4 py-2.5 text-right align-top">
                             <SourceCell entry={entry} />
                           </td>
-                          <td className="py-2 pr-3 text-right align-top">
-                            <button
-                              type="button"
-                              onClick={() => toggle(entry.id)}
-                              aria-expanded={isOpen}
-                              aria-controls={isOpen ? detailsId : undefined}
-                              aria-label={`${isOpen ? 'Hide' : 'Show'} details of ${actionLabel(entry.action)}, ${absoluteTs}`}
-                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-400 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
-                            >
-                              <DisclosureChevron open={isOpen} />
-                            </button>
-                          </td>
                         </tr>
                         {isOpen ? (
                           <tr
@@ -663,8 +663,10 @@ export function AuditTab() {
                               entry.success ? 'bg-gray-50/60' : 'bg-red-50/50'
                             }`}
                           >
-                            <td colSpan={7} className="px-4 pb-4 pt-1">
-                              <EntryDetails entry={entry} />
+                            <td colSpan={7} className="p-0">
+                              <div className="sticky left-0 w-[100cqw] px-4 pb-4 pt-1">
+                                <EntryDetails entry={entry} />
+                              </div>
                             </td>
                           </tr>
                         ) : null}

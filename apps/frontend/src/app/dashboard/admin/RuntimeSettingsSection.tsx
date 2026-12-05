@@ -9,6 +9,7 @@ import {
 } from '@/lib/api/admin';
 import { AdminLoading, AdminSection } from '@/components/features/admin/AdminPrimitives';
 import { CONTROL, PANEL } from '@/components/features/admin/adminStyles';
+import { Switch } from '@/components/ui/Switch';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
   ReauthPassword,
@@ -381,9 +382,9 @@ export function RuntimeSettingsSection({
                   </div>
                   <p className="mt-0.5 max-w-3xl text-[12px] text-gray-500">
                     {setting.description}
-                    {hint && <span className="ml-1 text-gray-400">(range: {hint})</span>}
+                    {hint && <span className="ml-1 text-gray-500">(range: {hint})</span>}
                     {!flag ? (
-                      <span className="ml-1 text-gray-400">
+                      <span className="ml-1 text-gray-500">
                         Default: {String(settingDefault(setting) ?? '—')}
                       </span>
                     ) : null}
@@ -396,23 +397,17 @@ export function RuntimeSettingsSection({
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   {flag ? (
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={draft === true}
-                      aria-label={name}
-                      disabled={writes.busy}
-                      onClick={() => changeDraft(setting, !(draft === true))}
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:opacity-40 ${
-                        draft === true ? 'bg-gray-900' : 'bg-gray-200'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          draft === true ? 'translate-x-5' : 'translate-x-0'
-                        }`}
+                    <>
+                      <span className="text-[12px] text-gray-500" aria-hidden>
+                        {draft === true ? 'On' : 'Off'}
+                      </span>
+                      <Switch
+                        checked={draft === true}
+                        aria-label={name}
+                        disabled={writes.busy}
+                        onCheckedChange={(next) => changeDraft(setting, next)}
                       />
-                    </button>
+                    </>
                   ) : (
                     <input
                       type="number"

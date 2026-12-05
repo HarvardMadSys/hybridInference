@@ -6,6 +6,7 @@ import {
   AdminEmptyState,
   AdminLoading,
   AdminNotice,
+  AdminSection,
 } from '@/components/features/admin/AdminPrimitives';
 import { NOTICE_ACTION } from '@/components/features/admin/adminStyles';
 import { Select } from '@/components/ui/Select';
@@ -109,64 +110,77 @@ export function RoutewiseSettingsSection({
   const onEditingChange = useCallback((activePanel: boolean) => setEditing(activePanel), []);
 
   if (!started) return null;
-  if (loading) return <AdminLoading size="sm" />;
+  if (loading)
+    return (
+      <AdminSection
+        title="RouteWise parameters"
+        description="Per-model routing policy tuning for models whose routing policy is RouteWise."
+      >
+        <AdminLoading size="sm" />
+      </AdminSection>
+    );
 
   return (
-    <div className="space-y-4">
-      {error ? (
-        <AdminNotice
-          action={
-            <button type="button" onClick={() => void load()} className={NOTICE_ACTION}>
-              Retry
-            </button>
-          }
-        >
-          {error}
-        </AdminNotice>
-      ) : null}
+    <AdminSection
+      title="RouteWise parameters"
+      description="Per-model routing policy tuning for models whose routing policy is RouteWise."
+    >
+      <div className="space-y-4">
+        {error ? (
+          <AdminNotice
+            action={
+              <button type="button" onClick={() => void load()} className={NOTICE_ACTION}>
+                Retry
+              </button>
+            }
+          >
+            {error}
+          </AdminNotice>
+        ) : null}
 
-      {!error && models.length === 0 ? (
-        <AdminEmptyState title="No RouteWise models available.">
-          A model appears here once its routing policy on Admin → Routing is RouteWise.
-        </AdminEmptyState>
-      ) : null}
+        {!error && models.length === 0 ? (
+          <AdminEmptyState title="No RouteWise models available.">
+            A model appears here once its routing policy on Admin → Routing is RouteWise.
+          </AdminEmptyState>
+        ) : null}
 
-      {models.length > 0 ? (
-        <>
-          <div>
-            <label
-              className="text-[12px] font-medium text-gray-500"
-              htmlFor="routewise-settings-model"
-            >
-              Selected model
-            </label>
-            <Select
-              id="routewise-settings-model"
-              value={selectedModel}
-              onValueChange={setSelectedModel}
-              options={models.map((model) => ({ value: model, label: model }))}
-              placeholder="Choose a model"
-              searchable
-              searchPlaceholder="Search models…"
-              emptyText="No models match"
-              // The panel's drafts belong to this model; save or discard them first.
-              disabled={editing}
-              title={editing ? HELD_FOR_DRAFTS : undefined}
-              size="lg"
-              className="mt-1 w-full min-w-[240px] max-w-sm"
+        {models.length > 0 ? (
+          <>
+            <div>
+              <label
+                className="text-[12px] font-medium text-gray-500"
+                htmlFor="routewise-settings-model"
+              >
+                Selected model
+              </label>
+              <Select
+                id="routewise-settings-model"
+                value={selectedModel}
+                onValueChange={setSelectedModel}
+                options={models.map((model) => ({ value: model, label: model }))}
+                placeholder="Choose a model"
+                searchable
+                searchPlaceholder="Search models…"
+                emptyText="No models match"
+                // The panel's drafts belong to this model; save or discard them first.
+                disabled={editing}
+                title={editing ? HELD_FOR_DRAFTS : undefined}
+                size="lg"
+                className="mt-1 w-full min-w-[240px] max-w-sm"
+              />
+            </div>
+
+            <RoutewiseSettingsPanel
+              modelId={selectedModel}
+              endpoints={selectedRoutes.map((route) => ({
+                endpointId: route.endpoint_id,
+                label: `${route.route_type} · ${routeTargetLabel(route, providerOptions, openRouterOptions)}`,
+              }))}
+              onEditingChange={onEditingChange}
             />
-          </div>
-
-          <RoutewiseSettingsPanel
-            modelId={selectedModel}
-            endpoints={selectedRoutes.map((route) => ({
-              endpointId: route.endpoint_id,
-              label: `${route.route_type} · ${routeTargetLabel(route, providerOptions, openRouterOptions)}`,
-            }))}
-            onEditingChange={onEditingChange}
-          />
-        </>
-      ) : null}
-    </div>
+          </>
+        ) : null}
+      </div>
+    </AdminSection>
   );
 }

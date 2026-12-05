@@ -15,6 +15,7 @@ import { FoldedText } from '@/components/features/admin/requestContent';
 import { formatLatency } from '@/components/features/console-shared/format';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { relTime } from './UserDetailPanel';
+import { BUTTON_SECONDARY } from './ui';
 
 const PAGE_SIZE = 25;
 
@@ -29,7 +30,7 @@ function CacheHitCell({ req }: { req: AdminRecentRequestItem }) {
   const ratio = cacheHitRatio(hit, input);
   return (
     <td
-      className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600"
+      className="whitespace-nowrap px-2 py-2 text-right text-[12px] tabular-nums text-gray-600"
       title={
         hit == null
           ? input != null
@@ -41,14 +42,14 @@ function CacheHitCell({ req }: { req: AdminRecentRequestItem }) {
       }
     >
       {hit == null ? (
-        <span className="text-gray-300">—</span>
+        <span className="text-gray-500">—</span>
       ) : (
         <>
-          <span className={hit > 0 ? 'text-gray-700' : 'text-gray-400'}>
+          <span className={hit > 0 ? 'text-gray-700' : 'text-gray-500'}>
             {hit.toLocaleString()}
           </span>
           {ratio != null && (
-            <span className="ml-1 text-[11px] text-gray-400">{formatHitRatio(ratio)}</span>
+            <span className="ml-1 text-[11px] text-gray-500">{formatHitRatio(ratio)}</span>
           )}
         </>
       )}
@@ -189,7 +190,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
             type="button"
             onClick={() => load(true)}
             disabled={loading}
-            className="rounded-md border border-gray-200 bg-white px-2 py-1 text-[11px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+            className={`${BUTTON_SECONDARY} whitespace-nowrap`}
           >
             Refresh
           </button>
@@ -206,9 +207,9 @@ export function UserRecentRequests({ userId }: { userId: string }) {
             Failed to load requests: {error}
           </div>
         ) : entries.length === 0 ? (
-          <div className="py-8 text-center text-[12px] text-gray-400">No requests yet.</div>
+          <div className="py-8 text-center text-[12px] text-gray-500">No requests yet.</div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto" style={{ containerType: 'inline-size' }}>
             <table className="min-w-full">
               <thead className="bg-gray-50/80">
                 <tr className="border-b border-gray-200">
@@ -218,19 +219,19 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                   <th className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500">
                     Status
                   </th>
-                  <th className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500">
+                  <th className="px-2 py-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500">
                     Latency
                   </th>
-                  <th className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500">
+                  <th className="px-2 py-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500">
                     Tokens
                   </th>
                   <th
-                    className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500"
+                    className="px-2 py-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500"
                     title="Input tokens the provider read from its prompt cache, and their share of the request's input"
                   >
                     Cache hit
                   </th>
-                  <th className="px-2 py-2 text-left text-[10px] font-medium uppercase tracking-wider text-gray-500">
+                  <th className="px-2 py-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500">
                     Cost
                   </th>
                   <th className="px-2 py-2 pr-3 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500">
@@ -251,16 +252,47 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                         onClick={() => toggleRow(req.request_id)}
                       >
                         <td className="py-2 pl-3 pr-2 text-[12px]">
-                          <div className="flex items-center gap-1.5 font-medium text-gray-900">
-                            <span className="whitespace-nowrap">{req.model_id}</span>
-                            {req.request_type === 'embedding' && (
-                              <span className="inline-flex items-center rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 ring-1 ring-inset ring-violet-600/20">
-                                embedding
-                              </span>
-                            )}
+                          <div className="flex items-start gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                toggleRow(req.request_id);
+                              }}
+                              aria-expanded={isExpanded}
+                              aria-label={`${isExpanded ? 'Hide' : 'Show'} details of request ${req.request_id}`}
+                              className="-ml-1 mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                            >
+                              <svg
+                                viewBox="0 0 20 20"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.8"
+                                aria-hidden="true"
+                                className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                                  isExpanded ? 'rotate-90' : ''
+                                }`}
+                              >
+                                <path
+                                  d="m7.5 5 5 5-5 5"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              </svg>
+                            </button>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 font-medium text-gray-900">
+                                <span className="whitespace-nowrap">{req.model_id}</span>
+                                {req.request_type === 'embedding' && (
+                                  <span className="inline-flex items-center rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 ring-1 ring-inset ring-violet-600/20">
+                                    embedding
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-gray-500">{req.provider}</div>
+                              {req.error && <InlineErrorText message={req.error} size="xs" />}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-gray-400">{req.provider}</div>
-                          {req.error && <InlineErrorText message={req.error} size="xs" />}
                         </td>
                         <td className="whitespace-nowrap px-2 py-2 text-[12px]">
                           {req.status_code != null ? (
@@ -274,19 +306,19 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                               {req.status_code}
                             </span>
                           ) : (
-                            <span className="text-gray-300">—</span>
+                            <span className="text-gray-500">—</span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600">
+                        <td className="whitespace-nowrap px-2 py-2 text-right text-[12px] tabular-nums text-gray-600">
                           {formatLatency(req.latency_ms)}
                         </td>
-                        <td className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600">
+                        <td className="whitespace-nowrap px-2 py-2 text-right text-[12px] tabular-nums text-gray-600">
                           {req.prompt_tokens != null || req.completion_tokens != null ? (
                             <>
-                              <span className="text-gray-400">↑</span>
+                              <span className="text-gray-500">↑</span>
                               {(req.prompt_tokens ?? 0).toLocaleString()}
                               <span className="mx-0.5 text-gray-300">/</span>
-                              <span className="text-gray-400">↓</span>
+                              <span className="text-gray-500">↓</span>
                               {(req.completion_tokens ?? 0).toLocaleString()}
                             </>
                           ) : (
@@ -294,10 +326,10 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                           )}
                         </td>
                         <CacheHitCell req={req} />
-                        <td className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600">
+                        <td className="whitespace-nowrap px-2 py-2 text-right text-[12px] tabular-nums text-gray-600">
                           {money.requestCost(req)}
                         </td>
-                        <td className="whitespace-nowrap px-2 py-2 pr-3 text-right text-[12px] text-gray-400">
+                        <td className="whitespace-nowrap px-2 py-2 pr-3 text-right text-[12px] text-gray-500">
                           <span title={new Date(req.timestamp).toLocaleString('en-US')}>
                             {relTime(req.timestamp)}
                           </span>
@@ -306,81 +338,83 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                       {isExpanded && (
                         <tr className="border-b border-gray-100 bg-gray-50/40">
                           <td colSpan={7} className="px-3 py-3">
-                            <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-[11px] sm:grid-cols-4">
-                              <div>
-                                <span className="text-gray-500">Request ID:</span>{' '}
-                                <span className="font-mono text-gray-700">
-                                  {req.request_id.length > 24
-                                    ? `${req.request_id.slice(0, 24)}…`
-                                    : req.request_id}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="text-gray-500">TTFT:</span>{' '}
-                                <span className="text-gray-700">
-                                  {req.ttft_ms != null ? `${req.ttft_ms}ms` : '—'}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="text-gray-500">Stream:</span>{' '}
-                                <span className="text-gray-700">
-                                  {req.stream != null ? (req.stream ? 'Yes' : 'No') : '—'}
-                                </span>
-                              </div>
-                              <div>
-                                <span className="text-gray-500">Client:</span>{' '}
-                                <span className="font-mono text-gray-700 break-all">
-                                  {req.user_agent || '—'}
-                                </span>
-                              </div>
-                              <div className="col-span-full">
-                                <span className="text-gray-500">Referer:</span>{' '}
-                                <span className="font-mono text-gray-700 break-all">
-                                  {req.referer || '—'}
-                                </span>
-                              </div>
-                              {routewiseDecision && (
-                                <div className="col-span-full">
-                                  <span className="text-gray-500">RouteWise:</span>{' '}
-                                  <span className="font-mono text-gray-700 break-all">
-                                    {routewiseDecision}
+                            <div className="sticky left-0 w-[calc(100cqw-1.5rem)]">
+                              <div className="grid grid-cols-2 gap-x-6 gap-y-1 text-[11px] sm:grid-cols-4">
+                                <div>
+                                  <span className="text-gray-500">Request ID:</span>{' '}
+                                  <span className="font-mono text-gray-700" title={req.request_id}>
+                                    {req.request_id.length > 24
+                                      ? `${req.request_id.slice(0, 24)}…`
+                                      : req.request_id}
                                   </span>
                                 </div>
-                              )}
-                              {(() => {
-                                const content = contentCache.get(req.request_id);
-                                if (!content || content.loading) {
-                                  return (
-                                    <div className="col-span-full text-gray-400">
-                                      Loading prompt and response…
-                                    </div>
-                                  );
-                                }
-                                if (content.error) {
-                                  return (
-                                    <div className="col-span-full text-red-600">
-                                      Failed to load content: {content.error}
-                                    </div>
-                                  );
-                                }
-                                return (
-                                  <>
-                                    {content.reasoning_content && (
-                                      <FoldedText
-                                        label="Reasoning"
-                                        value={content.reasoning_content}
-                                      />
-                                    )}
-                                    <FoldedText label="Prompt" value={content.prompt} />
-                                    <FoldedText label="Response" value={content.response} />
-                                  </>
-                                );
-                              })()}
-                              {req.error && (
-                                <div className="col-span-full mt-1">
-                                  <span className="text-red-600">Error: {req.error}</span>
+                                <div>
+                                  <span className="text-gray-500">TTFT:</span>{' '}
+                                  <span className="text-gray-700">
+                                    {req.ttft_ms != null ? `${req.ttft_ms}ms` : '—'}
+                                  </span>
                                 </div>
-                              )}
+                                <div>
+                                  <span className="text-gray-500">Stream:</span>{' '}
+                                  <span className="text-gray-700">
+                                    {req.stream != null ? (req.stream ? 'Yes' : 'No') : '—'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-gray-500">Client:</span>{' '}
+                                  <span className="font-mono text-gray-700 break-all">
+                                    {req.user_agent || '—'}
+                                  </span>
+                                </div>
+                                <div className="col-span-full">
+                                  <span className="text-gray-500">Referer:</span>{' '}
+                                  <span className="font-mono text-gray-700 break-all">
+                                    {req.referer || '—'}
+                                  </span>
+                                </div>
+                                {routewiseDecision && (
+                                  <div className="col-span-full">
+                                    <span className="text-gray-500">RouteWise:</span>{' '}
+                                    <span className="font-mono text-gray-700 break-all">
+                                      {routewiseDecision}
+                                    </span>
+                                  </div>
+                                )}
+                                {(() => {
+                                  const content = contentCache.get(req.request_id);
+                                  if (!content || content.loading) {
+                                    return (
+                                      <div className="col-span-full text-gray-500">
+                                        Loading prompt and response…
+                                      </div>
+                                    );
+                                  }
+                                  if (content.error) {
+                                    return (
+                                      <div className="col-span-full text-red-600">
+                                        Failed to load content: {content.error}
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <>
+                                      {content.reasoning_content && (
+                                        <FoldedText
+                                          label="Reasoning"
+                                          value={content.reasoning_content}
+                                        />
+                                      )}
+                                      <FoldedText label="Prompt" value={content.prompt} />
+                                      <FoldedText label="Response" value={content.response} />
+                                    </>
+                                  );
+                                })()}
+                                {req.error && (
+                                  <div className="col-span-full mt-1">
+                                    <span className="text-red-600">Error: {req.error}</span>
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           </td>
                         </tr>
@@ -395,7 +429,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
 
         {(offset > 0 || hasMore) && (
           <div className="flex items-center justify-between border-t border-gray-100 bg-gray-50/40 px-3 py-2">
-            <span className="text-[11px] tabular-nums text-gray-400">
+            <span className="text-[11px] tabular-nums text-gray-500">
               {offset + 1}&ndash;{offset + entries.length}
               {totalExact && <> of {total.toLocaleString()}</>}
             </span>

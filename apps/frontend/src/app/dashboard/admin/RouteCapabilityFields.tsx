@@ -392,7 +392,7 @@ function ReasoningEffortFields({
               disabled={disabled}
               className={`${FIELD_CLASS} mt-0`}
             />
-            <span aria-hidden className="text-gray-400">
+            <span aria-hidden className="text-gray-500">
               →
             </span>
             <input
@@ -559,7 +559,7 @@ export function RouteCapabilityFields({
           declared.
         </p>
       )}
-      <p className="mt-1 text-[11px] leading-5 text-gray-400">{help}</p>
+      <p className="mt-1 text-[11px] leading-5 text-gray-500">{help}</p>
       <ReasoningEffortFields
         idPrefix={idPrefix}
         rows={draft.effortRows}

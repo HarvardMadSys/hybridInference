@@ -179,7 +179,7 @@ export function WindowTimeline({
   return (
     <section className="border-t border-white/[0.07] px-5 pb-4 pt-4 sm:px-8">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-500">
+        <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-400">
           {metric === 'tout' ? 'Output tokens' : 'Requests'} per hour (UTC)
           {selectedCountryName && (
             <span className="ml-3 text-xs normal-case tracking-normal text-white">
@@ -215,13 +215,13 @@ export function WindowTimeline({
           >
             1h →
           </button>
-          {/* Always laid out so entering or leaving an hour never reflows the
-              toolbar; hidden from sight and assistive tech on the total. */}
+          {/* On the total there is nothing to return to, so the button takes no
+              room and leaves no dead gap in the toolbar. */}
           <button
             type="button"
             aria-hidden={!isHourDetail}
             className={`ml-1 rounded-md px-2 py-1 text-xs font-medium text-sky-300 transition hover:text-sky-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/80 ${
-              isHourDetail ? '' : 'invisible'
+              isHourDetail ? '' : 'hidden'
             }`}
             disabled={!isHourDetail}
             onClick={onReturnToTotal}
@@ -232,7 +232,7 @@ export function WindowTimeline({
           {/* First on a phone, so the reserved button above trails the row
               instead of indenting the readout. */}
           <p className="order-first w-full text-[13px] tabular-nums text-slate-300 sm:order-none sm:w-auto sm:min-w-[9.5rem] sm:text-right">
-            <span className="text-slate-500">Showing </span>
+            <span className="text-slate-400">Showing </span>
             <span className="font-medium text-white">{readout}</span>
           </p>
         </div>
@@ -266,14 +266,14 @@ export function WindowTimeline({
               y1={y(tick)}
               y2={y(tick)}
             />
-            <text fill="#64748b" fontSize={11} textAnchor="end" x={width} y={y(tick) + 4}>
+            <text fill="#94a3b8" fontSize={11} textAnchor="end" x={width} y={y(tick) + 4}>
               {formatTick(tick)}
             </text>
           </g>
         ))}
         {midnights.map(({ index, timestamp }, position) =>
           position % labelEvery === 0 ? (
-            <text key={index} fill="#64748b" fontSize={11} x={x(index)} y={HEIGHT - 5}>
+            <text key={index} fill="#94a3b8" fontSize={11} x={x(index)} y={HEIGHT - 5}>
               {dayLabel(timestamp)}
             </text>
           ) : null,

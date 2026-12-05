@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   organization: vi.fn(),
   // What the layout asks to be told of a refused read, and whether it listens.
   refused: vi.fn(),
+  features: { organizations: true },
 }));
 
 vi.mock('next/navigation', () => ({
@@ -28,6 +29,9 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('@/components/providers', () => ({
   useAuth: () => ({ state: state.auth, refreshUser: state.refreshUser }),
+}));
+vi.mock('@/components/providers/SiteConfigProvider', () => ({
+  useSiteConfig: () => ({ features: state.features }),
 }));
 vi.mock('@/lib/hooks', () => ({
   useOrganization: (enabled?: boolean) => state.organization(enabled),
@@ -55,6 +59,7 @@ beforeEach(() => {
   state.refreshUser.mockReset().mockResolvedValue(undefined);
   state.organization.mockReset().mockReturnValue({ data: undefined });
   state.refused.mockReset();
+  state.features.organizations = true;
 });
 afterEach(cleanup);
 
@@ -183,7 +188,7 @@ describe('the organization console', () => {
     ['an account in no organization', { organization: null }],
     // The deployment's administrator has no role in an organization.
     ['a platform administrator', { role: 'admin', is_admin: true, organization: null }],
-  ])('sends %s back to the dashboard and shows nothing of the page', (_who, user) => {
+  ])('shows the guard to %s instead of sending it away', (_who, user) => {
     signedIn(user);
 
     render(
@@ -192,13 +197,35 @@ describe('the organization console', () => {
       </OrganizationLayout>,
     );
 
-    expect(state.replace).toHaveBeenCalledWith('/dashboard');
+    // A direct link stays put, so it does not look like a broken link.
+    expect(state.replace).not.toHaveBeenCalled();
     expect(screen.queryByText('the page')).not.toBeInTheDocument();
     // No organization route is called for an account that is not an administrator of one.
     expect(state.organization).toHaveBeenLastCalledWith(false);
     expect(state.refreshUser).not.toHaveBeenCalled();
     expect(
       screen.getByRole('heading', { name: 'Organization administrator access required' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Back to Dashboard' })).toHaveAttribute(
+      'href',
+      '/dashboard',
+    );
+  });
+
+  it('explains that organizations are off, and keeps a direct link', () => {
+    state.features.organizations = false;
+    signedIn({ organization: null });
+
+    render(
+      <OrganizationLayout>
+        <p>the page</p>
+      </OrganizationLayout>,
+    );
+
+    expect(state.replace).not.toHaveBeenCalled();
+    expect(screen.queryByText('the page')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Organizations are not available' }),
     ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Back to Dashboard' })).toHaveAttribute(
       'href',

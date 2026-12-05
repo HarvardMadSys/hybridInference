@@ -115,17 +115,25 @@ export function DataDetailsDialog({
           <dt className="text-gray-500">Window</dt>
           <dd className="text-gray-800">{windowLabel(data)}</dd>
           <dt className="text-gray-500">Requests</dt>
-          <dd className="text-gray-800">{data.meta.rows_total.toLocaleString('en-US')}</dd>
+          <dd className="tabular-nums text-gray-800">
+            {data.meta.rows_total.toLocaleString('en-US')}
+          </dd>
           <dt className="text-gray-500">Output tokens</dt>
-          <dd className="text-gray-800">{totals.outputTokens.toLocaleString('en-US')}</dd>
+          <dd className="tabular-nums text-gray-800">
+            {totals.outputTokens.toLocaleString('en-US')}
+          </dd>
           <dt className="text-gray-500">Located</dt>
           <dd className="text-gray-800">{locatedShare}% of requests resolved to a country</dd>
           <dt className="text-gray-500">Updated</dt>
           <dd className="text-gray-800">{generatedLabel}</dd>
           <dt className="text-gray-500">Scale</dt>
           <dd className="text-gray-800">
-            fixed across the window · values above the 99th percentile ({cap}{' '}
-            {metricUnit(metricModel.metric)}/country·hour) are capped
+            fixed across the window ·{' '}
+            {metricModel.countryHourP99 <= 0
+              ? 'not applicable — no located origins in this window'
+              : `values above the 99th percentile (${cap} ${metricUnit(
+                  metricModel.metric,
+                )}/country·hour) are capped`}
           </dd>
           <dt className="text-gray-500">Geolocation</dt>
           <dd className="text-gray-800">

@@ -119,7 +119,7 @@ export function UserPortraitsPanel({ userId }: { userId: string }) {
       <div className="flex items-baseline gap-2 text-[11px] font-medium uppercase tracking-wide text-gray-500">
         Daily portraits
         {days && days.length > 0 && (
-          <span className="normal-case tracking-normal text-gray-400">
+          <span className="normal-case tracking-normal text-gray-500">
             {days.length} {days.length === 1 ? 'day' : 'days'}
           </span>
         )}

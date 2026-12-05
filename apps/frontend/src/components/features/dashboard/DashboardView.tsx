@@ -27,7 +27,9 @@ export function DashboardView() {
       <div className="flex items-center gap-3.5">
         <UserAvatar user={state.user} size="lg" />
         <div>
-          <h1 className="text-3xl font-bold text-gray-900">{t('dashboard.title', 'Dashboard')}</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-gray-900">
+            {t('dashboard.title', 'Dashboard')}
+          </h1>
           <p className="mt-1 text-sm text-gray-600">
             {fill(t('dashboard.welcome', 'Welcome back, {name}'), { name: displayName })}
           </p>

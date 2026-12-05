@@ -372,7 +372,7 @@ export function SiteUpdatesTab() {
         <form
           aria-labelledby={fieldId('composer-title')}
           onSubmit={(e) => e.preventDefault()}
-          className={`${PANEL} animate-admin-reveal mb-4 max-w-5xl`}
+          className={`${PANEL} animate-admin-reveal mb-4`}
         >
           <div className="flex items-start justify-between gap-3 border-b border-gray-100 px-4 py-3">
             <div className="min-w-0">
@@ -477,7 +477,7 @@ export function SiteUpdatesTab() {
                 </div>
                 <div className="min-w-0">
                   <label htmlFor={fieldId('link-label')} className={FORM_LABEL}>
-                    Link Label (optional)
+                    Link label (optional)
                   </label>
                   <input
                     id={fieldId('link-label')}
@@ -500,7 +500,7 @@ export function SiteUpdatesTab() {
               </h4>
               {form.title.trim() || form.body.trim() ? (
                 <div className="mt-2 min-w-0 rounded-md border border-gray-200 bg-white px-3 py-2.5">
-                  <div className="mb-1 text-[11px] font-medium uppercase tracking-wide text-gray-400">
+                  <div className="mb-1 text-[11px] font-medium uppercase tracking-wide text-gray-500">
                     {form.placement === 'banner' ? 'Banner' : 'Feed entry'}
                   </div>
                   {form.title.trim() ? (
@@ -520,7 +520,7 @@ export function SiteUpdatesTab() {
                   ) : null}
                 </div>
               ) : (
-                <p className="mt-2 text-[12px] text-gray-400">
+                <p className="mt-2 text-[12px] text-gray-500">
                   The title and body appear here as you type.
                 </p>
               )}

@@ -1,6 +1,7 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
 import { BUILTIN_VIEWS } from './lib/views';
 import { useSavedViews } from './hooks/useSavedViews';
 import type { FilterState, SavedView } from './types';
@@ -19,7 +20,7 @@ export function SavedViews({ current, onApply }: SavedViewsProps) {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <span className="mr-1 text-[11px] font-medium uppercase tracking-wide text-gray-400">
+      <span className="mr-1 text-[11px] font-medium uppercase tracking-wide text-gray-500">
         Views
       </span>
       {all.map((v) => (
@@ -54,8 +55,8 @@ export function SavedViews({ current, onApply }: SavedViewsProps) {
               onClick={() => remove(v.id)}
               className={`rounded-r-full border border-l-0 px-2 text-xs transition-colors ${
                 activeId === v.id
-                  ? 'border-gray-900 bg-gray-900 text-gray-400 hover:text-white'
-                  : 'border-gray-200 bg-white text-gray-400 hover:bg-red-50 hover:text-red-500'
+                  ? 'border-gray-900 bg-gray-900 text-white'
+                  : 'border-gray-200 bg-white text-gray-500 hover:bg-red-50 hover:text-red-500'
               }`}
             >
               ×
@@ -109,37 +110,29 @@ function SaveDialog({
   onCancel: () => void;
 }) {
   const [name, setName] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-[2px]">
-      <div className="mx-4 w-full max-w-sm rounded-xl border border-gray-200 bg-white p-5 shadow-2xl">
-        <h3 className="mb-3 text-[15px] font-semibold text-gray-900">
-          Save current filter as a view
-        </h3>
+    <ConfirmDialog
+      title="Save current filter as a view"
+      confirmLabel="Save"
+      confirmDisabled={!name.trim()}
+      initialFocusRef={inputRef}
+      onConfirm={() => {
+        if (name.trim()) onSave(name);
+      }}
+      onCancel={onCancel}
+    >
+      <label className="block text-[12px] font-medium text-gray-700">
+        View name
         <input
-          autoFocus
+          ref={inputRef}
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="e.g. High-cost free users"
-          className="h-9 w-full rounded-md border border-gray-200 px-3 text-[13px] placeholder:text-gray-400 focus:border-gray-400 focus:outline-none"
+          aria-label="View name"
+          className="mt-1 h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-[13px] text-gray-900 placeholder:text-gray-500 focus:border-gray-400 focus:outline-none"
         />
-        <div className="mt-4 flex justify-end gap-2 text-[13px]">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-md px-3 py-1.5 text-gray-500 transition hover:text-gray-900"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={() => name.trim() && onSave(name)}
-            disabled={!name.trim()}
-            className="rounded-md bg-gray-900 px-3 py-1.5 font-semibold text-white transition hover:bg-gray-800 disabled:opacity-40"
-          >
-            Save
-          </button>
-        </div>
-      </div>
-    </div>
+      </label>
+    </ConfirmDialog>
   );
 }

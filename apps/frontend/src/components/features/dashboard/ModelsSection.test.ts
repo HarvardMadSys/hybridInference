@@ -79,7 +79,7 @@ describe('ModelsSection pricing', () => {
 
   it('keeps explicitly configured zero rates and cache-write prices visible', () => {
     const cell = renderPricing({ prompt: '0', completion: '0', input_cache_writes: '0.25' });
-    expect(within(cell).getAllByText('$0')).toHaveLength(2);
+    expect(within(cell).getAllByText('$0.00')).toHaveLength(2);
     expect(within(cell).getByText('Cache write').parentElement).toHaveTextContent('$0.25');
   });
 
@@ -140,7 +140,7 @@ describe('ModelsSection on a phone', () => {
     expect(within(modelCell).getByText('Ctx / out 262K / 33K')).toHaveClass('sm:hidden');
     expect(limitsCell).toHaveClass('hidden', 'sm:table-cell');
     expect(limitsCell).toHaveTextContent('262K / 33K');
-    expect(within(priceCell).getByText('$8.8')).toBeInTheDocument();
+    expect(within(priceCell).getByText('$8.80')).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Ctx / out' })).toHaveClass(
       'hidden',
       'sm:table-cell',

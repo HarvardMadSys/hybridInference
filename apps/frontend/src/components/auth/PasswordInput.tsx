@@ -48,7 +48,7 @@ export const PasswordInput = forwardRef<
       />
       <button
         type="button"
-        className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-lg text-gray-400 transition-colors hover:text-gray-700 focus:outline-none focus-visible:text-gray-900 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40"
+        className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-lg text-gray-500 transition-colors hover:text-gray-700 focus:outline-none focus-visible:text-gray-900 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/40"
         aria-label={t('auth.signup.show_password', 'Show password')}
         aria-controls={id}
         aria-pressed={visible}
@@ -84,7 +84,7 @@ export function PasswordRules({ value, hint }: { value: string; hint: string }):
   return (
     <>
       <span className="sr-only">{hint}</span>
-      <span aria-hidden="true" className="flex flex-wrap gap-x-4 gap-y-1">
+      <span aria-hidden="true" className="grid grid-cols-2 gap-x-4 gap-y-1 sm:flex sm:flex-wrap">
         {rules.map((rule) => (
           <span
             key={rule.label}

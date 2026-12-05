@@ -145,7 +145,7 @@ export function ModelConcurrencySection({
         <div
           className={`${PANEL} relative overflow-x-auto ${changed.length > 0 ? 'border-gray-400 shadow-sm' : ''}`}
         >
-          <table className="w-full min-w-[28rem] text-[13px]">
+          <table className="w-full text-[13px]">
             <thead className="bg-gray-50/80">
               <tr className="border-b border-gray-200">
                 <th className={TABLE_HEAD_CELL}>Model</th>

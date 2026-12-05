@@ -95,7 +95,7 @@ function TrendChart({
             <LineChart data={points} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
               <CartesianGrid stroke="#f1f5f9" strokeDasharray="3 3" />
               <XAxis dataKey="label" minTickGap={28} tick={{ fontSize: 10 }} stroke="#94a3b8" />
-              <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" width={44} />
+              <YAxis allowDecimals={false} tick={{ fontSize: 10 }} stroke="#94a3b8" width={44} />
               <Tooltip
                 formatter={(value, name) => [`${String(value)} ${unit}`, String(name)]}
                 labelFormatter={(label) => `Bucket starting ${String(label)}`}
@@ -128,7 +128,7 @@ function TrendChart({
           </ResponsiveContainer>
         </div>
       ) : (
-        <p className="py-10 text-center text-[12px] text-gray-400">
+        <p className="py-10 text-center text-[12px] text-gray-500">
           No measurable samples in this window.
         </p>
       )}

@@ -255,7 +255,7 @@ export function UsageInsightsSettingsSection({
       {loading ? (
         <AdminLoading size="sm" />
       ) : settings ? (
-        <div className={`${PANEL} max-w-3xl space-y-4 p-4`}>
+        <div className={`${PANEL} space-y-4 p-4`}>
           <fieldset className="space-y-1.5">
             <legend className={FORM_LABEL}>Runs on</legend>
             <div className="flex flex-wrap gap-4 text-[13px] text-gray-900">
@@ -467,7 +467,7 @@ export function UsageInsightsSettingsSection({
                         className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-[12px]"
                       >
                         <span className="font-medium text-gray-900">{agentLabel(a)}</span>
-                        {a.version && <span className="text-gray-400">{a.version}</span>}
+                        {a.version && <span className="text-gray-500">{a.version}</span>}
                         <span
                           className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                             a.installed && a.signed_in
