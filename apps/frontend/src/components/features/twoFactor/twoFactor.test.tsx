@@ -262,7 +262,7 @@ describe('the settings section', () => {
     expect(await screen.findByText(/Administrator access is off for this account/)).toBeVisible();
     const add = screen.getByRole('button', { name: 'Add authenticator app' });
     expect(add).toBeDisabled();
-    type(screen.getByLabelText('Your password'), 'Hunter2hunter2');
+    type(screen.getByLabelText('Current password'), 'Hunter2hunter2');
     fireEvent.click(add);
 
     expect(await screen.findByTitle('QR code for your authenticator app')).toBeInTheDocument();
@@ -287,7 +287,7 @@ describe('the settings section', () => {
     api.setup.mockRejectedValue(new Error('Current password is incorrect'));
     mount(<Section />);
 
-    type(await screen.findByLabelText('Your password'), 'wrong');
+    type(await screen.findByLabelText('Current password'), 'wrong');
     fireEvent.click(screen.getByRole('button', { name: 'Add authenticator app' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Current password is incorrect');
@@ -297,7 +297,7 @@ describe('the settings section', () => {
   it('tells the gateway when a shown secret is not going to be used', async () => {
     api.setup.mockResolvedValue(SETUP);
     mount(<Section />);
-    type(await screen.findByLabelText('Your password'), 'Hunter2hunter2');
+    type(await screen.findByLabelText('Current password'), 'Hunter2hunter2');
     fireEvent.click(screen.getByRole('button', { name: 'Add authenticator app' }));
     await screen.findByText(SECRET);
 
@@ -316,7 +316,7 @@ describe('the settings section', () => {
       new APIError('HTTP_409', 'It ran out of time or of tries. Start again.', 409),
     );
     mount(<Section />);
-    type(await screen.findByLabelText('Your password'), 'Hunter2hunter2');
+    type(await screen.findByLabelText('Current password'), 'Hunter2hunter2');
     fireEvent.click(screen.getByRole('button', { name: 'Add authenticator app' }));
     type(await screen.findByLabelText(/Authentication code/), '123456');
     fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
@@ -324,7 +324,7 @@ describe('the settings section', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Start again.');
     // The old secret is worthless now, so it is not left on the page.
     expect(screen.queryByText(SECRET)).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Your password')).toBeInTheDocument();
+    expect(screen.getByLabelText('Current password')).toBeInTheDocument();
     // Nothing to cancel: the gateway already dropped it.
     expect(api.cancel).not.toHaveBeenCalled();
   });
@@ -382,7 +382,7 @@ describe('the settings section', () => {
     user = { id: 'admin-1', is_admin: true, has_password: false };
     mount(<Section />);
     expect(await screen.findByText(/Set a password first/)).toBeInTheDocument();
-    expect(screen.queryByLabelText('Your password')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Current password')).not.toBeInTheDocument();
   });
 
   it('does not send a member of an organization to set a password, which it cannot', async () => {
@@ -397,7 +397,7 @@ describe('the settings section', () => {
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/Set a password first/)).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('Your password')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Current password')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Add authenticator app' })).not.toBeInTheDocument();
   });
 });

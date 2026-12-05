@@ -114,7 +114,7 @@ export function FormatExample() {
                 type="button"
                 aria-pressed={type === value}
                 onClick={() => setType(value)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                className={`inline-flex min-h-8 items-center rounded-md px-2.5 py-1 text-xs font-medium ${
                   type === value ? 'bg-gray-900 text-white' : 'text-gray-600 hover:bg-gray-100'
                 }`}
               >
@@ -147,7 +147,7 @@ export function FormatExample() {
           aria-label={fill(t('batches.create.example.lines', 'Example file: {type}'), {
             type: typeLabel(type),
           })}
-          className="list-decimal divide-y divide-dashed divide-gray-200 bg-white py-1 pl-10 pr-3 font-mono text-xs leading-relaxed text-gray-800 marker:text-gray-500"
+          className="list-decimal divide-y divide-dashed divide-gray-200 bg-white py-1 pl-10 pr-3 font-mono text-xs leading-relaxed text-gray-800"
         >
           {sample.lines.map((line) => {
             const json = JSON.stringify(line);

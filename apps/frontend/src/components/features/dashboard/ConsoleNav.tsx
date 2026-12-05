@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useAuth } from '@/components/providers';
@@ -59,6 +59,32 @@ export function ConsoleNav() {
   const t = useT();
   const { capabilities: batch, error: batchError } = useBatchCapabilities();
   const scrollerRef = useRef<HTMLElement>(null);
+  const [edges, setEdges] = useState({ moreLeft: false, moreRight: false });
+
+  // The row scrolls sideways on a phone. A fade at an edge that has more
+  // entries is the only lasting cue that the row continues, since the
+  // scrollbar is thin and often invisible. It goes away at that boundary.
+  const readEdges = useCallback(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    setEdges({
+      moreLeft: scroller.scrollLeft > 1,
+      moreRight: scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1,
+    });
+  }, []);
+
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    readEdges();
+    scroller.addEventListener('scroll', readEdges, { passive: true });
+    const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(readEdges) : null;
+    resize?.observe(scroller);
+    return () => {
+      scroller.removeEventListener('scroll', readEdges);
+      resize?.disconnect();
+    };
+  }, [readEdges]);
 
   // Each entry is offered on its own condition; Batch history never grants
   // access to Chat, Agents or administration.
@@ -116,7 +142,8 @@ export function ConsoleNav() {
     const scroller = scrollerRef.current;
     const active = scroller?.querySelector<HTMLElement>('[aria-current="page"]');
     if (scroller && active) revealHorizontally(scroller, active);
-  }, [pathname, entries]);
+    readEdges();
+  }, [pathname, entries, readEdges]);
 
   function renderItem(item: NavItem) {
     if (item.external) {
@@ -153,33 +180,71 @@ export function ConsoleNav() {
   }
 
   return (
-    <nav
-      ref={scrollerRef}
-      aria-label={t('console.nav.label', 'Console')}
-      className="shrink-0 overflow-x-auto border-b border-gray-200 px-3 py-2 [scrollbar-width:thin] md:w-60 md:overflow-visible md:border-b-0 md:border-r md:p-0"
-    >
-      <div className="flex w-max items-center gap-1 md:sticky md:top-14 md:max-h-[calc(100dvh-3.5rem)] md:w-auto md:flex-col md:items-stretch md:gap-5 md:overflow-y-auto md:px-4 md:py-5">
-        <ul className="flex items-center gap-1 md:flex-col md:items-stretch">
-          {pages.map(renderItem)}
-        </ul>
-        {groups.map((group) => (
-          <div
-            key={group.id}
-            className="flex items-center gap-1 border-gray-200 md:flex-col md:items-stretch md:border-t md:pt-5"
-          >
-            <span aria-hidden="true" className="mx-1 h-5 w-px bg-gray-200 md:hidden" />
-            <h2 className="hidden px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-gray-500 md:block">
-              {group.name}
-            </h2>
-            <ul
-              aria-label={group.name}
-              className="flex items-center gap-1 md:flex-col md:items-stretch"
+    <div className="relative shrink-0 md:w-60">
+      <nav
+        ref={scrollerRef}
+        aria-label={t('console.nav.label', 'Console')}
+        className="w-full overflow-x-auto border-b border-gray-200 px-3 py-2 [scrollbar-width:thin] md:h-full md:overflow-visible md:border-b-0 md:border-r md:p-0"
+      >
+        <div className="flex w-max items-center gap-1 md:sticky md:top-14 md:max-h-[calc(100dvh-3.5rem)] md:w-auto md:flex-col md:items-stretch md:gap-5 md:overflow-y-auto md:px-4 md:py-5">
+          <ul className="flex items-center gap-1 md:flex-col md:items-stretch">
+            {pages.map(renderItem)}
+          </ul>
+          {groups.map((group) => (
+            <div
+              key={group.id}
+              className="flex items-center gap-1 border-gray-200 md:flex-col md:items-stretch md:border-t md:pt-5"
             >
-              {group.items.map(renderItem)}
-            </ul>
-          </div>
-        ))}
-      </div>
-    </nav>
+              <span aria-hidden="true" className="mx-1 h-5 w-px bg-gray-200 md:hidden" />
+              <h2 className="hidden px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-gray-500 md:block">
+                {group.name}
+              </h2>
+              <ul
+                aria-label={group.name}
+                className="flex items-center gap-1 md:flex-col md:items-stretch"
+              >
+                {group.items.map(renderItem)}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </nav>
+      {edges.moreLeft && (
+        <span
+          aria-hidden="true"
+          data-nav-edge="left"
+          className="pointer-events-none absolute inset-y-0 left-0 flex w-10 items-center pl-1.5 md:hidden"
+        >
+          <span className="absolute inset-0 bg-gray-50 [mask-image:linear-gradient(to_right,black_60%,transparent)]" />
+          <svg
+            className="relative h-4 w-4 text-gray-500"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2}
+          >
+            <path strokeLinecap="round" strokeLinejoin="round" d="m15 6-6 6 6 6" />
+          </svg>
+        </span>
+      )}
+      {edges.moreRight && (
+        <span
+          aria-hidden="true"
+          data-nav-edge="right"
+          className="pointer-events-none absolute inset-y-0 right-0 flex w-10 items-center justify-end pr-1.5 md:hidden"
+        >
+          <span className="absolute inset-0 bg-gray-50 [mask-image:linear-gradient(to_left,black_60%,transparent)]" />
+          <svg
+            className="relative h-4 w-4 text-gray-500"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2}
+          >
+            <path strokeLinecap="round" strokeLinejoin="round" d="m9 6 6 6-6 6" />
+          </svg>
+        </span>
+      )}
+    </div>
   );
 }

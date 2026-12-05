@@ -468,7 +468,7 @@ export function DeveloperHome({
             <button
               type="button"
               onClick={handleCopy}
-              className="rounded-md border border-gray-700 px-3 py-1.5 text-xs font-medium text-gray-300 transition-colors hover:border-gray-600 hover:bg-gray-900 hover:text-white focus:outline-none focus:ring-2 focus:ring-gray-500"
+              className="inline-flex min-h-8 min-w-[6.5rem] items-center justify-center rounded-md border border-gray-700 px-3 py-1.5 text-xs font-medium text-gray-300 transition-colors hover:border-gray-600 hover:bg-gray-900 hover:text-white focus:outline-none focus:ring-2 focus:ring-gray-500"
               aria-live="polite"
             >
               {copied
@@ -476,9 +476,21 @@ export function DeveloperHome({
                 : t('landing.home.copy_curl', 'Copy curl')}
             </button>
           </div>
-          <pre className="overflow-x-auto px-5 py-5 text-sm leading-6 text-gray-200">
-            <code>{curlExample}</code>
-          </pre>
+          {/* The panel scrolls horizontally on a phone; the fade and the focus
+              ring say the line continues past the edge. */}
+          <div className="relative">
+            <pre
+              tabIndex={0}
+              aria-label={t('landing.home.curl_label', 'Example curl request')}
+              className="overflow-x-auto px-5 py-5 text-sm leading-6 text-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-gray-500"
+            >
+              <code>{curlExample}</code>
+            </pre>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-gray-950 to-transparent"
+            />
+          </div>
         </section>
       ) : null}
     </div>

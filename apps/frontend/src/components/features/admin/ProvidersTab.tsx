@@ -20,6 +20,8 @@ import {
   setProviderQuotaKeyDisabled,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { AdminEmptyState } from '@/components/features/admin/AdminPrimitives';
+import { BUTTON_SECONDARY } from '@/components/features/admin/adminStyles';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
 import {
@@ -352,7 +354,7 @@ export function ProviderQuotasSection({
             type="button"
             onClick={() => loadProviderQuotas()}
             disabled={providerQuotasLoading}
-            className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+            className={BUTTON_SECONDARY}
           >
             Refresh
           </button>
@@ -363,20 +365,17 @@ export function ProviderQuotasSection({
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
         </div>
       ) : shown.length === 0 ? (
-        <div className="py-24 text-center">
-          <p className="text-[13px] text-gray-500">No quota data to display.</p>
-          <p className="mt-2 text-[12px] text-gray-500">
-            Quota reporting requires a configured backend extension and data source.
-          </p>
+        <AdminEmptyState title="No quota data to display.">
+          <p>Quota reporting requires a configured backend extension and data source.</p>
           <a
             href={quotaDocsUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="mt-2 inline-block text-[12px] text-gray-600 underline hover:text-gray-900"
+            className="mt-2 inline-flex min-h-8 items-center text-[12px] text-gray-600 underline hover:text-gray-900"
           >
             Quota reporting documentation
           </a>
-        </div>
+        </AdminEmptyState>
       ) : (
         <div className="grid gap-3 sm:grid-cols-2">
           {shown.map((p, index) => (

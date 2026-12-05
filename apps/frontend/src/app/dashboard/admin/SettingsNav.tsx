@@ -85,59 +85,76 @@ export function SettingsNav<K extends string>({
   };
 
   // Only the row scrolls sideways: as a column the list is as wide as it is.
+  // Re-reveal after a resize too, since narrowing the window can push the
+  // chosen tab and its unsaved-change dot out of view.
   useEffect(() => {
     const scroller = ref.current;
-    const current = scroller?.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (scroller && current && scroller.scrollWidth > scroller.clientWidth) {
-      revealHorizontally(scroller, current);
-    }
+    if (!scroller) return undefined;
+    const reveal = () => {
+      const current = scroller.querySelector<HTMLElement>('[aria-selected="true"]');
+      if (current && scroller.scrollWidth > scroller.clientWidth) {
+        revealHorizontally(scroller, current);
+      }
+    };
+    reveal();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(scroller);
+    return () => observer.disconnect();
   }, [active]);
 
   return (
-    // The padding keeps focus rings inside the scroller.
-    <div
-      ref={ref}
-      role="tablist"
-      aria-label={label}
-      aria-orientation={column ? 'vertical' : 'horizontal'}
-      onKeyDown={moveFocus}
-      className="-mx-1 flex gap-1 overflow-x-auto px-1 py-1 [scrollbar-width:thin] lg:mx-0 lg:flex-col lg:gap-0.5 lg:overflow-visible lg:p-0"
-    >
-      {tabs.map((tab, index) => {
-        const heading = tab.group && tab.group !== tabs[index - 1]?.group ? tab.group : null;
-        const isActive = tab.key === active;
-        return (
-          <Fragment key={tab.key}>
-            {heading ? (
-              <p
-                aria-hidden="true"
-                className="hidden px-3 pb-1 pt-4 text-[11px] font-medium uppercase tracking-wide text-gray-500 lg:block"
+    <div className="relative lg:static">
+      {/* The padding keeps focus rings inside the scroller. */}
+      <div
+        ref={ref}
+        role="tablist"
+        aria-label={label}
+        aria-orientation={column ? 'vertical' : 'horizontal'}
+        onKeyDown={moveFocus}
+        className="-mx-1 flex gap-1 overflow-x-auto px-1 py-1 [scrollbar-width:thin] lg:mx-0 lg:flex-col lg:gap-0.5 lg:overflow-visible lg:p-0"
+      >
+        {tabs.map((tab, index) => {
+          const heading = tab.group && tab.group !== tabs[index - 1]?.group ? tab.group : null;
+          const isActive = tab.key === active;
+          return (
+            <Fragment key={tab.key}>
+              {heading ? (
+                <p
+                  aria-hidden="true"
+                  className="hidden px-3 pb-1 pt-4 text-[11px] font-medium uppercase tracking-wide text-gray-500 lg:block"
+                >
+                  {heading}
+                </p>
+              ) : null}
+              <button
+                type="button"
+                id={tab.tabId}
+                role="tab"
+                aria-selected={isActive}
+                aria-controls={tab.panelId}
+                aria-label={tab.status ? `${tab.label}${tab.status}` : undefined}
+                // One stop in the page's tab order: the chosen tab.
+                tabIndex={isActive ? 0 : -1}
+                onClick={() => onSelect(tab.key)}
+                className={`flex shrink-0 items-center justify-between gap-2 whitespace-nowrap rounded-md px-3 py-1.5 text-left text-[13px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 ${
+                  isActive
+                    ? 'bg-gray-900 text-white'
+                    : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
+                }`}
               >
-                {heading}
-              </p>
-            ) : null}
-            <button
-              type="button"
-              id={tab.tabId}
-              role="tab"
-              aria-selected={isActive}
-              aria-controls={tab.panelId}
-              aria-label={tab.status ? `${tab.label}${tab.status}` : undefined}
-              // One stop in the page's tab order: the chosen tab.
-              tabIndex={isActive ? 0 : -1}
-              onClick={() => onSelect(tab.key)}
-              className={`flex shrink-0 items-center justify-between gap-2 whitespace-nowrap rounded-md px-3 py-1.5 text-left text-[13px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 ${
-                isActive
-                  ? 'bg-gray-900 text-white'
-                  : 'text-gray-600 hover:bg-gray-100 hover:text-gray-900'
-              }`}
-            >
-              <span className="truncate">{tab.label}</span>
-              {tab.meta ? <span aria-hidden="true">{tab.meta}</span> : null}
-            </button>
-          </Fragment>
-        );
-      })}
+                <span className="truncate">{tab.label}</span>
+                {tab.meta ? <span aria-hidden="true">{tab.meta}</span> : null}
+              </button>
+            </Fragment>
+          );
+        })}
+      </div>
+      {/* Edge fade: hints that the tab row scrolls on a narrow screen. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-white to-transparent lg:hidden"
+      />
     </div>
   );
 }

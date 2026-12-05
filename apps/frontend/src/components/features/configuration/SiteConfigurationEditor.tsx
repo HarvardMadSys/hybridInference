@@ -3,6 +3,7 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
 
 import { FIELD_INVALID, TEXT_FIELD } from '@/components/features/admin/adminStyles';
+import { Select } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import type { ConfigEntry } from '@/lib/api/config';
 
@@ -84,7 +85,7 @@ export function SiteConfigurationEditor({
   }
 
   return (
-    <div className="max-w-4xl">
+    <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -99,7 +100,7 @@ export function SiteConfigurationEditor({
               aria-pressed={shown === option}
               disabled={option === 'form' && form === null}
               onClick={() => choose(option)}
-              className={`rounded px-2.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex min-h-8 items-center rounded px-2.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 shown === option
                   ? 'bg-white text-gray-900 shadow-sm'
                   : 'text-gray-500 hover:text-gray-900'
@@ -312,21 +313,18 @@ function SiteCard({
             Ledger currency
             <span className={VARIABLE}>accounting.currency</span>
           </label>
-          <select
+          <Select<Currency>
             id={fid(FIELD_IDS.currency)}
             value={form.currency}
             disabled={disabled}
-            onChange={(event) => set('currency', event.target.value as Currency)}
+            onValueChange={(next) => set('currency', next)}
             aria-invalid={currencyFlagged || undefined}
             aria-describedby={`${fid(FIELD_IDS.currency)}-hint`}
-            className={`${TEXT_FIELD} max-w-[12rem] ${currencyFlagged ? FIELD_INVALID : ''}`}
-          >
-            {CURRENCIES.map((currency) => (
-              <option key={currency} value={currency}>
-                {currency}
-              </option>
-            ))}
-          </select>
+            options={CURRENCIES.map((currency) => ({ value: currency, label: currency }))}
+            searchable={false}
+            size="lg"
+            className={`max-w-[12rem] ${currencyFlagged ? '!border-red-300' : ''}`}
+          />
           <p id={`${fid(FIELD_IDS.currency)}-hint`} className={HINT}>
             Changing it needs an offline ledger migration first; Save is refused until the ledger
             matches.

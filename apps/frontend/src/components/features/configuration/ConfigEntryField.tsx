@@ -84,7 +84,7 @@ function relativeTime(iso: string): string {
 const INPUT_CLASS = TEXT_FIELD;
 const INPUT_ERROR_CLASS = `${TEXT_FIELD} ${FIELD_INVALID}`;
 const LINK_BUTTON_CLASS =
-  'rounded-md px-2 py-1 text-[12px] font-medium text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 disabled:opacity-40';
+  'inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 disabled:opacity-40';
 
 /**
  * One setting: its name and badges, what it is for, and an editor for its type.
@@ -236,6 +236,9 @@ export function ConfigEntryField({
     const on = currentInput(entry, draft) === true;
     control = (
       <div className="flex items-center gap-2">
+        <span className="text-[12px] text-gray-500" aria-hidden>
+          {on ? 'On' : 'Off'}
+        </span>
         <Switch
           id={controlId}
           checked={on}
@@ -243,9 +246,6 @@ export function ConfigEntryField({
           disabled={disabled}
           onCheckedChange={(next) => setValue(next)}
         />
-        <span className="text-[12px] text-gray-500" aria-hidden>
-          {on ? 'On' : 'Off'}
-        </span>
       </div>
     );
   } else if (entry.type === 'text') {
@@ -313,7 +313,9 @@ export function ConfigEntryField({
         aria-describedby={describedBy}
         aria-invalid={error ? true : undefined}
         onChange={(event) => setValue(event.target.value)}
-        className={`${error ? INPUT_ERROR_CLASS : INPUT_CLASS} ${numeric ? 'max-w-[12rem]' : ''}`}
+        className={`${error ? INPUT_ERROR_CLASS : INPUT_CLASS} ${
+          numeric ? 'max-w-[12rem] text-right tabular-nums' : ''
+        }`}
       />
     );
   }
@@ -347,12 +349,14 @@ export function ConfigEntryField({
               // its JSON view name themselves after this label instead.
               htmlFor={documentEditor ? undefined : controlId}
               // A variable's name is set in mono; a friendly label is not.
-              className={`break-all text-[13px] font-medium text-gray-900 ${compact || label !== entry.key ? '' : 'font-mono'}`}
+              className={`[overflow-wrap:anywhere] text-[13px] font-medium text-gray-900 ${compact || label !== entry.key ? '' : 'font-mono'}`}
             >
               {label}
             </label>
             {showKey && label !== entry.key ? (
-              <span className="break-all font-mono text-[11px] text-gray-500">{entry.key}</span>
+              <span className="font-mono text-[11px] text-gray-500 [overflow-wrap:anywhere]">
+                {entry.key}
+              </span>
             ) : null}
             {badges.map((badge) => (
               <span

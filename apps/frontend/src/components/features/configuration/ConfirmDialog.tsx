@@ -87,8 +87,8 @@ export function ConfirmDialog({
 
   const confirmClass =
     tone === 'danger'
-      ? 'bg-red-600 hover:bg-red-700 focus:ring-red-600'
-      : 'bg-gray-900 hover:bg-gray-700 focus:ring-gray-900';
+      ? 'bg-red-600 hover:bg-red-700 focus:ring-red-600 disabled:bg-red-300 disabled:text-red-900'
+      : 'bg-gray-900 hover:bg-gray-700 focus:ring-gray-900 disabled:opacity-40';
 
   // Portaled out of the page: an ancestor with a transform (the admin tabs'
   // reveal animation) would otherwise become the backdrop's containing block
@@ -97,7 +97,7 @@ export function ConfirmDialog({
   return createPortal(
     <div className="console-theme">
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
         onClick={() => {
           if (!busy) onCancel();
         }}
@@ -108,7 +108,7 @@ export function ConfirmDialog({
           aria-modal="true"
           aria-labelledby={titleId}
           aria-describedby={bodyId}
-          className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-xl bg-white p-5 shadow-lg"
+          className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-xl bg-white p-5 shadow-lg ring-1 ring-gray-200"
           onClick={(event) => event.stopPropagation()}
         >
           <h3 id={titleId} className="shrink-0 break-words text-[15px] font-semibold text-gray-900">
@@ -118,7 +118,7 @@ export function ConfirmDialog({
             role="region"
             aria-label="Confirmation details"
             tabIndex={0}
-            className="min-h-0 overflow-y-auto overscroll-contain"
+            className="min-h-0 -mx-1 overflow-y-auto overscroll-contain px-1 py-0.5"
           >
             <div id={bodyId} className="mt-2 space-y-2 break-words text-[13px] text-gray-600">
               {children}
@@ -138,7 +138,7 @@ export function ConfirmDialog({
               type="button"
               onClick={onCancel}
               disabled={busy}
-              className="rounded-md px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-40"
+              className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-40"
             >
               {cancelLabel}
             </button>
@@ -147,7 +147,7 @@ export function ConfirmDialog({
               onClick={onConfirm}
               disabled={busy || confirmDisabled}
               aria-busy={busy || undefined}
-              className={`rounded-md px-3 py-1.5 text-[13px] font-medium text-white focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-40 ${confirmClass}`}
+              className={`rounded-md px-3 py-1.5 text-[13px] font-medium text-white focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:cursor-not-allowed ${confirmClass}`}
             >
               {busy ? (busyLabel ?? confirmLabel) : confirmLabel}
             </button>

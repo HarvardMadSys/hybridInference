@@ -136,7 +136,7 @@ export function TokenUsageSection({ range }: { range: TokenUsageRange }) {
           </div>
 
           {groups.length === 0 ? (
-            <div className="rounded-xl border p-6 text-center text-[13px] text-gray-500">
+            <div className="rounded-xl border border-gray-200 bg-white p-6 text-center text-[13px] text-gray-500">
               No token usage recorded in this window.
               <div className="mt-1 text-[11px]">
                 Totals come from an hourly rollup, so the current hour appears after the next
@@ -173,7 +173,7 @@ function KpiSkeleton() {
 
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-xl border p-3">
+    <div className="rounded-xl border border-gray-200 bg-white p-3">
       <p className="text-[11px] uppercase tracking-wide text-gray-500">{label}</p>
       <p className="mt-1 text-lg font-bold text-gray-900 tabular-nums">{value}</p>
     </div>
@@ -193,7 +193,7 @@ function ProviderTable({ provider, rows }: { provider: string; rows: ProviderTok
 
 const FORMAT_FUNCTIONS: Record<string, (v: number) => string> = {
   tokens: (v: number) =>
-    v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : v.toLocaleString(),
+    v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : Math.round(v).toLocaleString(),
   ms: (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}s` : `${v}ms`),
   tps: (v: number) =>
     v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k tok/s` : `${v.toFixed(1)} tok/s`,
@@ -207,8 +207,8 @@ function formatValue(v: number | null | undefined, kind: string): string {
 
 function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWindow }) {
   const rows: Array<{ title: string; dist: AdminMetricDistribution; kind: string }> = [
-    { title: 'Prompt tokens', dist: metric.prompt_tokens, kind: 'tokens' },
-    { title: 'Response tokens', dist: metric.completion_tokens, kind: 'tokens' },
+    { title: 'Input tokens', dist: metric.prompt_tokens, kind: 'tokens' },
+    { title: 'Output tokens', dist: metric.completion_tokens, kind: 'tokens' },
     { title: 'TTFT', dist: metric.ttft_ms, kind: 'ms' },
     { title: 'Throughput', dist: metric.throughput_tps, kind: 'tps' },
   ];
@@ -271,14 +271,14 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
 
   return (
     <div>
-      <div className="mb-2 flex items-center justify-between">
+      <div className="mb-2 flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">Performance metrics</h2>
           <p className="text-[11px] text-gray-500">
-            Prompt/response length, time-to-first-token, and inter-token latency distributions.
+            Prompt/response length, time-to-first-token, and decode throughput distributions.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
           <ComputedAt at={data?.generated_at} refreshing={data?.refreshing} />
           {perfMetricsLoading && (
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
@@ -286,7 +286,7 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
         </div>
       </div>
       {perfMetrics.length > 0 ? (
-        <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-2">
           {perfMetrics.map((metric) => (
             <PerformanceMetricsCard key={metric.key} metric={metric} />
           ))}

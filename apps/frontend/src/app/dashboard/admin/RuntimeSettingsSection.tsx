@@ -397,12 +397,17 @@ export function RuntimeSettingsSection({
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   {flag ? (
-                    <Switch
-                      checked={draft === true}
-                      aria-label={name}
-                      disabled={writes.busy}
-                      onCheckedChange={(next) => changeDraft(setting, next)}
-                    />
+                    <>
+                      <span className="text-[12px] text-gray-500" aria-hidden>
+                        {draft === true ? 'On' : 'Off'}
+                      </span>
+                      <Switch
+                        checked={draft === true}
+                        aria-label={name}
+                        disabled={writes.busy}
+                        onCheckedChange={(next) => changeDraft(setting, next)}
+                      />
+                    </>
                   ) : (
                     <input
                       type="number"

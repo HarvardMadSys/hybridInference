@@ -42,12 +42,18 @@ describe('the password reset page', () => {
     await waitFor(() => expect(resetPassword).toHaveBeenCalledWith('reset-token', 'Valid1234'));
   });
 
-  it('says so when the link carried no token', async () => {
+  it('offers a fresh link when the address carried no token', async () => {
     window.history.replaceState(null, '', '/reset-password');
 
     render(<ResetPasswordPage />);
 
-    expect(await screen.findByText('Invalid or missing reset token')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Reset Password' })).toBeDisabled();
+    expect(
+      await screen.findByText('This reset link is invalid or has expired'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Request a new reset link' })).toHaveAttribute(
+      'href',
+      '/forgot-password',
+    );
+    expect(screen.queryByRole('button', { name: 'Reset Password' })).toBeNull();
   });
 });

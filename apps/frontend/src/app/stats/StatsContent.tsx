@@ -675,10 +675,16 @@ export function StatsContent(): JSX.Element {
           {fill(t('stats.title', '{app_name} usage stats'), { app_name: branding.appName })}
         </h1>
         <p className="max-w-3xl text-gray-600">
-          {t(
-            'stats.subtitle',
-            'Who has access, how much we serve, where requests come from, which languages people write in, and which agents send them. Aggregates only, refreshed daily.',
-          )}
+          {stats
+            ? t(
+                'stats.subtitle',
+                'Who has access, how much we serve, where requests come from, which languages people write in, and which agents send them. Aggregates only, refreshed daily.',
+              )
+            : result?.status === 'unavailable'
+              ? t('stats.unavailable', 'Usage stats are not published for this site yet.')
+              : result?.status === 'error'
+                ? t('stats.error', 'Usage stats could not be loaded. Try again in a few minutes.')
+                : t('stats.loading', 'Loading usage stats…')}
         </p>
         {stats && (
           <p className="text-sm text-gray-500">
@@ -692,19 +698,6 @@ export function StatsContent(): JSX.Element {
         )}
       </header>
 
-      {result === null && (
-        <p className="text-sm text-gray-500">{t('stats.loading', 'Loading usage stats…')}</p>
-      )}
-      {result?.status === 'unavailable' && (
-        <p className="text-sm text-gray-600">
-          {t('stats.unavailable', 'Usage stats are not published for this site yet.')}
-        </p>
-      )}
-      {result?.status === 'error' && (
-        <p className="text-sm text-gray-600">
-          {t('stats.error', 'Usage stats could not be loaded. Try again in a few minutes.')}
-        </p>
-      )}
       {stats && <StatsBody stats={stats} />}
     </div>
   );

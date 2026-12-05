@@ -39,7 +39,7 @@ function SpendMeter({
   const money = useMoney();
   const share = budget == null ? null : budget === 0 ? 1 : Math.min(spent / budget, 1);
   return (
-    <div>
+    <div className="rounded-lg bg-gray-50 p-3.5 ring-1 ring-inset ring-gray-200">
       <div className="flex items-baseline justify-between gap-3">
         <span className="text-sm text-gray-600">{label}</span>
         <span className="text-sm font-medium text-gray-900">
@@ -61,7 +61,7 @@ function SpendMeter({
           aria-valuenow={Math.min(spent, budget ?? spent)}
         >
           <div
-            className={`h-full rounded-full ${share >= 1 ? 'bg-red-500' : share >= 0.8 ? 'bg-amber-500' : 'bg-gray-900'}`}
+            className={`h-full rounded-full ${share >= 1 ? 'bg-red-500' : share >= 0.8 ? 'bg-amber-500' : 'bg-gray-900 console-ink'}`}
             style={{ width: `${share * 100}%` }}
           />
         </div>
@@ -82,7 +82,10 @@ export function ApiKeyDetail({ keyPrefix }: { keyPrefix: string }): JSX.Element 
   const key = data?.keys.find((candidate) => candidate.key_prefix === keyPrefix);
 
   const back = (
-    <Link href="/dashboard/keys" className="text-sm text-gray-500 hover:text-gray-900">
+    <Link
+      href="/dashboard/keys"
+      className="inline-flex min-h-8 items-center text-sm text-gray-500 hover:text-gray-900"
+    >
       ← {t('dashboard.key_detail.back', 'API Keys')}
     </Link>
   );
@@ -131,6 +134,9 @@ export function ApiKeyDetail({ keyPrefix }: { keyPrefix: string }): JSX.Element 
             {fill(t('dashboard.key_detail.created', 'Created {date}'), {
               date: formatDate(key.created_at),
             })}
+          </span>
+          <span aria-hidden="true" className="text-gray-300">
+            ·
           </span>
           <span>
             {fill(t('dashboard.key_detail.last_used', 'Last used {date}'), {

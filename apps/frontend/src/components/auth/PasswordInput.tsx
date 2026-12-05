@@ -84,7 +84,7 @@ export function PasswordRules({ value, hint }: { value: string; hint: string }):
   return (
     <>
       <span className="sr-only">{hint}</span>
-      <span aria-hidden="true" className="flex flex-wrap gap-x-4 gap-y-1">
+      <span aria-hidden="true" className="grid grid-cols-2 gap-x-4 gap-y-1 sm:flex sm:flex-wrap">
         {rules.map((rule) => (
           <span
             key={rule.label}

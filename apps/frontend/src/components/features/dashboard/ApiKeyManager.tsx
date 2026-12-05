@@ -20,7 +20,6 @@ import { Button } from '@/components/ui/Button';
 import { InputField } from '@/components/ui/InputField';
 import { KeyActionsMenu } from './KeyActionsMenu';
 import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
-import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
@@ -101,7 +100,7 @@ function cleanName(value: string): string | null {
 }
 
 const GRID_COLUMNS =
-  'md:grid md:grid-cols-[minmax(0,2.6fr)_auto_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)_auto]';
+  'lg:grid lg:grid-cols-[minmax(0,2.6fr)_auto_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)_auto]';
 
 type KeyAction =
   | { type: 'create'; projectId?: string }
@@ -119,7 +118,6 @@ export function ApiKeyManager(): JSX.Element {
   const money = useMoney();
   const toast = useAccountToast();
   const router = useRouter();
-  const branding = useBranding();
   const t = useT();
   const fmt = useFormatter();
   const formatDate = (value?: string | null): string =>
@@ -248,7 +246,7 @@ export function ApiKeyManager(): JSX.Element {
   const editingName = action?.type === 'create' || action?.type === 'rename';
   const actionLabel =
     action?.type === 'create'
-      ? t('dashboard.keys.create', 'Create API Key')
+      ? t('dashboard.keys.create', 'Create API key')
       : action?.type === 'rename'
         ? t('dashboard.keys.rename', 'Rename')
         : action?.type === 'regenerate'
@@ -333,9 +331,9 @@ export function ApiKeyManager(): JSX.Element {
     return (
       <div
         key={apiKey.key_prefix}
-        className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-3 px-4 py-4 md:col-span-full md:grid-cols-subgrid md:items-center"
+        className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-3 px-4 py-4 lg:col-span-full lg:grid-cols-subgrid lg:items-center"
       >
-        <div className="col-span-full min-w-0 md:col-span-1">
+        <div className="col-span-full min-w-0 lg:col-span-1">
           <p className="mb-1.5 flex min-w-0 flex-wrap items-baseline gap-x-2 text-sm">
             <Link
               href={keyDetailHref(apiKey.key_prefix)}
@@ -346,6 +344,15 @@ export function ApiKeyManager(): JSX.Element {
             >
               {apiKey.name ?? t('dashboard.keys.unnamed', 'Unnamed key')}
             </Link>
+            <svg
+              aria-hidden="true"
+              className="h-3 w-3 shrink-0 self-center text-gray-400"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+            </svg>
             {grouped && !projectIds.has(apiKey.project_id ?? '') && apiKey.project_name && (
               <span className="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
                 {apiKey.project_name}
@@ -355,7 +362,7 @@ export function ApiKeyManager(): JSX.Element {
               <span className="text-xs text-gray-500">{limitsSummary(apiKey, t, money.value)}</span>
             )}
           </p>
-          <div className="grid grid-cols-[minmax(0,1fr)_1.75rem_1.75rem] items-center gap-2">
+          <div className="grid grid-cols-[minmax(0,1fr)_2rem_2rem] items-center gap-2">
             <code
               className={`min-w-0 flex-1 rounded-md bg-gray-50 px-3 py-2 text-sm text-gray-800 ring-1 ring-inset ring-gray-200 ${revealed ? 'break-all' : 'truncate'}`}
             >
@@ -376,7 +383,7 @@ export function ApiKeyManager(): JSX.Element {
                       ? t('dashboard.keys.hide', 'Hide key')
                       : t('dashboard.keys.show', 'Show key')
                   }
-                  className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100 hover:text-gray-700"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                 >
                   {revealed ? <EyeOffIcon /> : <EyeIcon />}
                 </button>
@@ -385,7 +392,7 @@ export function ApiKeyManager(): JSX.Element {
                   onClick={() => copyKey(apiKey)}
                   title={t('dashboard.keys.copy', 'Copy key')}
                   aria-label={t('dashboard.keys.copy', 'Copy key')}
-                  className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100 hover:text-gray-700"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                 >
                   <CopyIcon />
                 </button>
@@ -402,32 +409,32 @@ export function ApiKeyManager(): JSX.Element {
           )}
         </div>
         <span
-          className={`col-start-1 row-start-2 inline-flex h-6 w-fit items-center self-center whitespace-nowrap rounded-full md:col-start-auto md:row-start-auto px-2.5 text-xs font-medium capitalize ring-1 ring-inset ${statusClassName(
+          className={`col-start-1 row-start-2 inline-flex h-6 w-fit items-center self-center whitespace-nowrap rounded-full lg:col-start-auto lg:row-start-auto px-2.5 text-xs font-medium capitalize ring-1 ring-inset ${statusClassName(
             apiKey.status,
           )}`}
         >
           {statusLabel(apiKey.status)}
         </span>
         <div
-          className="col-span-full text-sm text-gray-600 md:col-span-1"
+          className="col-span-full whitespace-nowrap text-sm text-gray-600 lg:col-span-1"
           title={apiKey.created_at ? fmt.dateTime(apiKey.created_at) : undefined}
         >
-          <span className="md:hidden font-medium text-gray-500">
+          <span className="lg:hidden font-medium text-gray-500">
             {t('dashboard.keys.created_inline', 'Created: ')}
           </span>
           {formatDate(apiKey.created_at)}
         </div>
         <div
-          className="col-span-full text-sm text-gray-600 md:col-span-1"
+          className="col-span-full whitespace-nowrap text-sm text-gray-600 lg:col-span-1"
           title={apiKey.last_used_at ? fmt.dateTime(apiKey.last_used_at) : undefined}
         >
-          <span className="md:hidden font-medium text-gray-500">
+          <span className="lg:hidden font-medium text-gray-500">
             {t('dashboard.keys.last_used_inline', 'Last used: ')}
           </span>
           {formatDate(apiKey.last_used_at)}
         </div>
-        <div className="col-span-full text-sm text-gray-600 md:col-span-1">
-          <span className="md:hidden font-medium text-gray-500">
+        <div className="col-span-full text-sm text-gray-600 lg:col-span-1">
+          <span className="lg:hidden font-medium text-gray-500">
             {t('dashboard.keys.spend_inline', 'Spend: ')}
           </span>
           <span className="whitespace-nowrap">
@@ -439,7 +446,10 @@ export function ApiKeyManager(): JSX.Element {
               ),
             })}
           </span>{' '}
-          <span className="whitespace-nowrap text-gray-500 md:block">
+          <span aria-hidden="true" className="text-gray-400 lg:hidden">
+            ·
+          </span>{' '}
+          <span className="whitespace-nowrap text-gray-500 lg:block">
             {fill(t('dashboard.keys.spent_month', '{amount} this month'), {
               amount: money.format(
                 money.amount(apiKey, 'spent_month') ?? 0,
@@ -449,7 +459,7 @@ export function ApiKeyManager(): JSX.Element {
             })}
           </span>
         </div>
-        <div className="col-start-2 row-start-2 flex justify-end md:col-start-auto md:row-start-auto">
+        <div className="col-start-2 row-start-2 flex justify-end lg:col-start-auto lg:row-start-auto">
           {apiKey.status === 'active' || apiKey.status === 'revoked' ? (
             <KeyActionsMenu
               label={fill(t('dashboard.keys.more_actions', 'Actions for {name}'), {
@@ -499,7 +509,7 @@ export function ApiKeyManager(): JSX.Element {
   function renderTable(keys: ApiKeyListItem[]): JSX.Element {
     return (
       <div className={`rounded-lg ring-1 ring-gray-200 ${GRID_COLUMNS}`}>
-        <div className="hidden gap-4 rounded-t-lg bg-gray-50 px-4 py-3 text-xs font-medium uppercase tracking-wide text-gray-500 md:col-span-full md:grid md:grid-cols-subgrid md:items-center">
+        <div className="hidden gap-4 whitespace-nowrap rounded-t-lg bg-gray-50 px-4 py-3 text-xs font-medium uppercase tracking-wide text-gray-500 lg:col-span-full lg:grid lg:grid-cols-subgrid lg:items-center">
           <span>{t('dashboard.keys.col_key', 'API Key')}</span>
           <span>{t('dashboard.keys.col_status', 'Status')}</span>
           <span>{t('dashboard.keys.col_created', 'Created')}</span>
@@ -507,7 +517,7 @@ export function ApiKeyManager(): JSX.Element {
           <span>{t('dashboard.keys.col_spend', 'Spend (UTC)')}</span>
           <span className="text-right">{t('dashboard.keys.col_actions', 'Actions')}</span>
         </div>
-        <div className="divide-y divide-gray-200 md:contents">{keys.map(renderRow)}</div>
+        <div className="divide-y divide-gray-200 lg:contents">{keys.map(renderRow)}</div>
       </div>
     );
   }
@@ -574,21 +584,7 @@ export function ApiKeyManager(): JSX.Element {
 
   return (
     <div className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-200 sm:p-6">
-      <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-base sm:text-lg font-semibold tracking-tight text-gray-900">
-            {t('dashboard.keys.title', 'API Keys')}
-          </h2>
-          <p className="mt-1 text-sm text-gray-500">
-            {fill(
-              t(
-                'dashboard.keys.subtitle',
-                'Manage keys used to authenticate requests to the {app_name} API.',
-              ),
-              { app_name: branding.appName },
-            )}
-          </p>
-        </div>
+      <div className="mb-4 flex flex-wrap justify-end gap-2">
         {!isLoadingKeys && (
           <div className="flex shrink-0 gap-2">
             <Button
@@ -603,7 +599,7 @@ export function ApiKeyManager(): JSX.Element {
               disabled={isLoading}
               isLoading={createMutation.isPending}
             >
-              {t('dashboard.keys.create', 'Create API Key')}
+              {t('dashboard.keys.create', 'Create API key')}
             </Button>
           </div>
         )}
@@ -754,7 +750,8 @@ export function ApiKeyManager(): JSX.Element {
                 placeholder={t('dashboard.keys.project_placeholder', 'Account default')}
                 aria-label={t('dashboard.keys.project_label', 'Project')}
                 disabled={isLoading}
-                className="mt-1.5 w-full"
+                size="lg"
+                className="mt-1.5 h-[42px] w-full"
               />
             </label>
           )}

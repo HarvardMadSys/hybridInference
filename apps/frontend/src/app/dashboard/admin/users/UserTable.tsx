@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { CHECKBOX } from '@/components/features/admin/adminStyles';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
+import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
 import { useMoney } from '@/lib/hooks/useMoney';
 import type {
   AdminModelVisibilityItem,
@@ -109,7 +110,7 @@ function DialogTextField({
         rows={rows}
         maxLength={maxLength}
         placeholder={placeholder}
-        className="mt-1 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
+        className="mt-1 w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
       />
     </label>
   );
@@ -154,6 +155,11 @@ export function UserTable(props: UserTableProps) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [availableModels, setAvailableModels] = useState<AdminModelVisibilityItem[]>([]);
   const confirmation = useConfirmAction();
+  const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const deleteReasonRef = useRef<HTMLTextAreaElement>(null);
   const toast = useAccountToast();
   // The rows on screen now, for a confirmation opened before a refetch.
   const usersRef = useRef(users);
@@ -540,33 +546,39 @@ export function UserTable(props: UserTableProps) {
     });
 
   const requestDelete = (user: AdminUser) => {
-    const label = labelOf(user);
-    const reason = { value: '' };
-    confirmation.request({
-      title: `Delete ${label}?`,
-      body: (
-        <>
-          <p>This will revoke API keys, purge sessions, and set the account to deleted.</p>
-          <DialogTextField
-            label="Reason for deletion (required)"
-            placeholder="Reason for deletion..."
-            onChange={(value) => {
-              reason.value = value;
-            }}
-          />
-        </>
-      ),
-      confirmLabel: 'Delete',
-      busyLabel: 'Deleting…',
-      tone: 'danger',
-      run: async () => {
-        const text = reason.value.trim();
-        if (!text) throw new Error('Enter a reason for the deletion.');
-        ensureListed(user.id, label);
-        await props.onDelete(user.id, text);
-        collapse();
-      },
-    });
+    if (confirmation.busy) return;
+    setDeleteReason('');
+    setDeleteError(null);
+    setDeleteTarget(user);
+  };
+
+  // Delete is confirmed in its own dialog so the reason can gate the button:
+  // the shared confirmation fixes its body when it opens.
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleteBusy) return;
+    const text = deleteReason.trim();
+    if (!text) return;
+    const label = labelOf(deleteTarget);
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      ensureListed(deleteTarget.id, label);
+      await props.onDelete(deleteTarget.id, text);
+      setDeleteTarget(null);
+      setDeleteReason('');
+      collapse();
+    } catch (error) {
+      setDeleteError(getErrorMessage(error));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const cancelDelete = () => {
+    if (deleteBusy) return;
+    setDeleteTarget(null);
+    setDeleteReason('');
+    setDeleteError(null);
   };
 
   const requestHardDelete = (user: AdminUser) => {
@@ -883,6 +895,36 @@ export function UserTable(props: UserTableProps) {
       </div>
 
       <ConfirmBusy.Provider value={confirmation.busy}>{confirmation.dialog}</ConfirmBusy.Provider>
+
+      {deleteTarget && (
+        <ConfirmDialog
+          title={`Delete ${labelOf(deleteTarget)}?`}
+          confirmLabel="Delete"
+          busyLabel="Deleting…"
+          tone="danger"
+          busy={deleteBusy}
+          confirmDisabled={!deleteReason.trim()}
+          error={deleteError}
+          initialFocusRef={deleteReasonRef}
+          onConfirm={() => void confirmDelete()}
+          onCancel={cancelDelete}
+        >
+          <p>This will revoke API keys, purge sessions, and set the account to deleted.</p>
+          <label className="block text-[12px] font-medium text-gray-700">
+            Reason for deletion (required)
+            <textarea
+              ref={deleteReasonRef}
+              value={deleteReason}
+              onChange={(event) => setDeleteReason(event.target.value)}
+              disabled={deleteBusy}
+              required
+              rows={3}
+              placeholder="Reason for deletion..."
+              className="mt-1 w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
+            />
+          </label>
+        </ConfirmDialog>
+      )}
     </>
   );
 }

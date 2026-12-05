@@ -216,7 +216,7 @@ describe('RequestsTab row expansion', () => {
     // Going to the account neither opens the request nor narrows this list.
     expect(screen.queryByText('Request ID:')).not.toBeInTheDocument();
     expect(getRecentRequestContent).not.toHaveBeenCalled();
-    expect(screen.getByRole('textbox', { name: 'Filter by user ID, name, or email…' })).toHaveValue(
+    expect(screen.getByRole('textbox', { name: 'Search user ID, name, or email…' })).toHaveValue(
       '',
     );
     expect(listRecentRequests).toHaveBeenCalledTimes(1);

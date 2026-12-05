@@ -8,6 +8,7 @@ import {
   FIELD_INVALID,
   TEXT_FIELD,
 } from '@/components/features/admin/adminStyles';
+import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { currentInput, settleDraft, type ConfigDraft } from './configDrafts';
@@ -97,7 +98,7 @@ export function RoutingPolicyEditor({
   }
 
   return (
-    <div className="max-w-4xl">
+    <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -112,7 +113,7 @@ export function RoutingPolicyEditor({
               aria-pressed={shown === option}
               disabled={option === 'policy' && form === null}
               onClick={() => choose(option)}
-              className={`rounded px-2.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex min-h-8 items-center rounded px-2.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 shown === option
                   ? 'bg-white text-gray-900 shadow-sm'
                   : 'text-gray-500 hover:text-gray-900'
@@ -249,21 +250,20 @@ function PolicyCard({
             Router
             <span className={VARIABLE}>default_router</span>
           </label>
-          <select
+          <Select
             id={fid(FIELD_IDS.defaultRouter)}
             value={router}
             disabled={disabled}
-            onChange={(event) => set('defaultRouter', event.target.value)}
+            onValueChange={(next) => set('defaultRouter', next)}
             aria-invalid={routerFlagged || undefined}
-            className={`${TEXT_FIELD} ${routerFlagged ? FIELD_INVALID : ''}`}
-          >
-            <option value="">Default ({routerLabel(POLICY_DEFAULTS.default_router)})</option>
-            {routerOptions(router).map((name) => (
-              <option key={name} value={name}>
-                {routerLabel(name)}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: '', label: `Default (${routerLabel(POLICY_DEFAULTS.default_router)})` },
+              ...routerOptions(router).map((name) => ({ value: name, label: routerLabel(name) })),
+            ]}
+            searchable={false}
+            size="lg"
+            className={`w-full ${routerFlagged ? '!border-red-300' : ''}`}
+          />
           <p className={HINT}>
             Used by every model whose catalog entry names no router. ENABLE_ROUTEWISE turns a Fixed
             default into RouteWise.

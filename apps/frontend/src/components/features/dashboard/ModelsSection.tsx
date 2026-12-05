@@ -8,6 +8,24 @@ import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
+function CopyIcon(): JSX.Element {
+  return (
+    <svg
+      className="h-4 w-4"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
 function formatTokenLimit(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${Math.round(value / 1_000)}K`;
@@ -45,7 +63,7 @@ function ModelPricing({ model }: { model: ModelCatalogItem }): JSX.Element {
                     Number(effectiveValue),
                     {
                       minimumFractionDigits: Math.min(
-                        effectiveValue.split('.')[1]?.length ?? 0,
+                        Math.max(2, effectiveValue.split('.')[1]?.length ?? 0),
                         20,
                       ),
                       maximumFractionDigits: 20,
@@ -82,17 +100,9 @@ export function ModelsSection(): JSX.Element {
   };
 
   return (
-    <div className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-200 sm:p-5">
-      <div className="mb-2 flex flex-wrap items-end justify-between gap-2">
-        <div>
-          <h2 className="text-sm font-semibold tracking-tight text-gray-900 sm:text-base">
-            {t('dashboard.models.title', 'Models')}
-          </h2>
-          <p className="text-xs text-gray-500">
-            {t('dashboard.models.subtitle', 'Model IDs and token limits for API requests.')}
-          </p>
-        </div>
-        {models.length > 0 && (
+    <div className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-200 sm:p-6">
+      {models.length > 0 && (
+        <div className="mb-2 flex justify-end">
           <span className="text-xs text-gray-500">
             {fill(
               models.length === 1
@@ -101,8 +111,8 @@ export function ModelsSection(): JSX.Element {
               { count: fmt.number(models.length) },
             )}
           </span>
-        )}
-      </div>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700 ring-1 ring-inset ring-red-200">
@@ -145,27 +155,33 @@ export function ModelsSection(): JSX.Element {
             <tbody className="text-gray-800">
               {models.map((model) => (
                 <tr key={model.id} className="border-b border-gray-100 last:border-0">
-                  <td className="py-1 pr-2 align-top sm:max-w-[14rem]">
-                    <button
-                      type="button"
-                      onClick={() => copyModelId(model.id)}
-                      className="block max-w-full break-all text-left font-mono text-[11px] text-blue-700 hover:text-blue-900 sm:truncate"
-                      title={t('dashboard.models.copy', 'Copy model ID')}
-                    >
-                      {model.id}
-                    </button>
-                    <div className="text-[11px] text-gray-500 sm:truncate">{model.name}</div>
-                    <div className="text-[11px] tabular-nums text-gray-700 sm:hidden">
+                  <td className="py-2 pr-2 align-top sm:max-w-[14rem]">
+                    <span className="flex min-w-0 items-center gap-1">
+                      <span className="min-w-0 truncate font-mono text-xs text-gray-800">
+                        {model.id}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyModelId(model.id)}
+                        aria-label={t('dashboard.models.copy', 'Copy model ID')}
+                        title={t('dashboard.models.copy', 'Copy model ID')}
+                        className="-my-1.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                      >
+                        <CopyIcon />
+                      </button>
+                    </span>
+                    <div className="text-xs text-gray-500 sm:truncate">{model.name}</div>
+                    <div className="text-xs tabular-nums text-gray-700 sm:hidden">
                       {t('dashboard.models.col_limits', 'Ctx / out')}{' '}
                       {formatTokenLimit(model.context_length)} /{' '}
                       {formatTokenLimit(model.max_output_length)}
                     </div>
                   </td>
-                  <td className="hidden whitespace-nowrap py-1 pr-2 align-top tabular-nums text-gray-700 sm:table-cell">
+                  <td className="hidden whitespace-nowrap py-2 pr-2 align-top tabular-nums text-gray-700 sm:table-cell">
                     {formatTokenLimit(model.context_length)} /{' '}
                     {formatTokenLimit(model.max_output_length)}
                   </td>
-                  <td className="py-1 align-top text-right text-[11px] text-gray-600">
+                  <td className="py-2 align-top text-right text-xs text-gray-600">
                     <ModelPricing model={model} />
                   </td>
                 </tr>

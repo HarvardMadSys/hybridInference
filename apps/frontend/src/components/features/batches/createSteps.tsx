@@ -68,10 +68,15 @@ function ErrorList({ report }: { report: PreflightReport }) {
     <div role="alert" className="space-y-2">
       <p className="text-sm font-medium text-red-700">
         {fill(
-          t(
-            'batches.create.errors.count',
-            '{count} problem(s): nothing can be submitted until every one is fixed.',
-          ),
+          report.error_count === 1
+            ? t(
+                'batches.create.errors.count_one',
+                '{count} problem: nothing can be submitted until it is fixed.',
+              )
+            : t(
+                'batches.create.errors.count_other',
+                '{count} problems: nothing can be submitted until every one is fixed.',
+              ),
           { count: report.error_count.toLocaleString() },
         )}
       </p>
@@ -101,7 +106,9 @@ function ErrorList({ report }: { report: PreflightReport }) {
           <thead className="bg-gray-50 text-gray-500">
             <tr>
               <th className="px-3 py-2 font-medium">{t('batches.create.errors.line', 'Line')}</th>
-              <th className="px-3 py-2 font-medium">custom_id</th>
+              <th className="px-3 py-2 font-medium">
+                {t('batches.create.errors.custom_id', 'Custom ID')}
+              </th>
               <th className="px-3 py-2 font-medium">{t('batches.create.errors.field', 'Field')}</th>
               <th className="px-3 py-2 font-medium">
                 {t('batches.create.errors.problem', 'Problem')}
@@ -119,8 +126,10 @@ function ErrorList({ report }: { report: PreflightReport }) {
                   <code>{error.field ?? '—'}</code>
                 </td>
                 <td className="px-3 py-1.5 align-top">
-                  <span className="mr-1 text-gray-500">{error.code}</span>
-                  {error.message}
+                  <span className="mb-0.5 block w-fit rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[10px] text-gray-600">
+                    {error.code}
+                  </span>
+                  <span>{error.message}</span>
                 </td>
               </tr>
             ))}
@@ -305,9 +314,12 @@ export function UploadStep({
         <div className="space-y-3 rounded-lg bg-gray-50 p-4 text-sm" data-testid="identified">
           <p className="font-medium text-gray-900">
             {draft.source.filename ?? draft.source.id} · {formatBytes(identified.source.bytes)} ·{' '}
-            {fill(t('batches.create.rows', '{count} lines'), {
-              count: identified.source.lines.toLocaleString(),
-            })}
+            {fill(
+              identified.source.lines === 1
+                ? t('batches.create.rows_one', '{count} line')
+                : t('batches.create.rows_other', '{count} lines'),
+              { count: identified.source.lines.toLocaleString() },
+            )}
             {identified.source.sha256 && (
               <span className="ml-1 font-normal text-gray-500">
                 · SHA-256 <code>{identified.source.sha256.slice(0, 12)}…</code>
@@ -326,10 +338,17 @@ export function UploadStep({
           )}
           {detected?.type && (
             <p data-testid="recognized-type">
-              {fill(t('batches.create.recognized', 'Recognized: {type} · {count} requests'), {
-                type: consoleTypeLabel(detected.type, t),
-                count: (detected.rows[detected.type] + detected.rows.undetermined).toLocaleString(),
-              })}
+              {fill(
+                detected.rows[detected.type] + detected.rows.undetermined === 1
+                  ? t('batches.create.recognized_one', 'Recognized: {type} · {count} request')
+                  : t('batches.create.recognized_other', 'Recognized: {type} · {count} requests'),
+                {
+                  type: consoleTypeLabel(detected.type, t),
+                  count: (
+                    detected.rows[detected.type] + detected.rows.undetermined
+                  ).toLocaleString(),
+                },
+              )}
             </p>
           )}
           {detected?.needs_type_choice && (
@@ -411,7 +430,12 @@ export function UploadStep({
       <FormatExample />
       <div className="flex flex-wrap justify-between gap-2">
         {children}
-        <Button onClick={onNext} disabled={!target || checking || Boolean(progress)}>
+        <Button
+          onClick={onNext}
+          disabled={
+            !target || checking || Boolean(progress) || (identified?.errors.length ?? 0) > 0
+          }
+        >
           {t('batches.create.next', 'Next')}
         </Button>
       </div>
@@ -424,7 +448,9 @@ export function UploadStep({
 function Distribution({ values }: { values: ParamDistribution | undefined }) {
   const t = useT();
   if (!values) return null;
-  const parts = Object.entries(values.values).map(([value, count]) => `${value}: ${count}`);
+  const parts = Object.entries(values.values).map(
+    ([value, count]) => `${value} (${count} ${count === 1 ? 'line' : 'lines'})`,
+  );
   if (values.other) parts.push(`${t('batches.create.other_values', 'other')}: ${values.other}`);
   if (values.unset) parts.push(`${t('batches.create.unset', 'not set')}: ${values.unset}`);
   return <span className="text-xs text-gray-500">{parts.join(' · ')}</span>;
@@ -491,7 +517,7 @@ export function ConfigureStep({
         <label className="block text-sm">
           <span className="font-medium text-gray-700">{t('batches.create.name', 'Name')} *</span>
           <input
-            className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             value={draft.name}
             maxLength={128}
             required
@@ -504,7 +530,7 @@ export function ConfigureStep({
             {t('batches.create.description', 'Description (optional)')}
           </span>
           <input
-            className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             value={draft.description}
             maxLength={1000}
             onChange={(event) => update({ description: event.target.value })}
@@ -512,20 +538,26 @@ export function ConfigureStep({
         </label>
       </div>
       <p className="text-sm text-gray-700" data-testid="configure-type">
-        {fill(t('batches.create.recognized', 'Recognized: {type} · {count} requests'), {
-          type: consoleTypeLabel(target, t),
-          count: identified.source.lines.toLocaleString(),
-        })}
+        {fill(
+          identified.source.lines === 1
+            ? t('batches.create.recognized_one', 'Recognized: {type} · {count} request')
+            : t('batches.create.recognized_other', 'Recognized: {type} · {count} requests'),
+          {
+            type: consoleTypeLabel(target, t),
+            count: identified.source.lines.toLocaleString(),
+          },
+        )}
       </p>
       <fieldset className="space-y-2 text-sm">
         <legend className="font-medium text-gray-700">{t('batches.create.model', 'Model')}</legend>
-        <label className="flex items-center gap-2">
+        <label className="flex items-start gap-2">
           <input
             type="radio"
             name={`${base}-model`}
             checked={draft.modelMode === 'file'}
             disabled={!fileModelUsable}
             onChange={() => update({ modelMode: 'file' })}
+            className="mt-0.5"
           />
           {fileModelUsable
             ? fill(t('batches.create.model_file', "Use the file's model ({model})"), {
@@ -537,12 +569,13 @@ export function ConfigureStep({
               )}
         </label>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-2">
+          <label className="flex items-start gap-2">
             <input
               type="radio"
               name={`${base}-model`}
               checked={draft.modelMode === 'override'}
               onChange={() => update({ modelMode: 'override' })}
+              className="mt-0.5"
             />
             {t('batches.create.model_override', 'Use one model for every request:')}
           </label>
@@ -551,6 +584,7 @@ export function ConfigureStep({
             value={draft.model}
             onValueChange={(value) => update({ model: value, modelMode: 'override' })}
             placeholder={t('batches.create.model_placeholder', 'Choose a model')}
+            size="lg"
             options={models.map((model) => ({
               value: model.id,
               label:
@@ -569,7 +603,9 @@ export function ConfigureStep({
         <>
           {temperatureAllowed && (
             <fieldset className="space-y-1 text-sm">
-              <legend className="font-medium text-gray-700">temperature</legend>
+              <legend className="font-medium text-gray-700">
+                {t('batches.create.temperature', 'Temperature')}
+              </legend>
               <div className="flex flex-wrap items-center gap-4">
                 <label className="flex items-center gap-2">
                   <input
@@ -582,7 +618,7 @@ export function ConfigureStep({
                 </label>
                 <Distribution values={identified.params.temperature} />
               </div>
-              <label className="flex items-center gap-2">
+              <label className="flex flex-wrap items-center gap-2">
                 <input
                   type="radio"
                   name={`${base}-temperature`}
@@ -599,7 +635,7 @@ export function ConfigureStep({
                     'batches.create.temperature_value',
                     'temperature for every request',
                   )}
-                  className="w-24 rounded-lg border border-gray-300 px-2 py-1 text-sm"
+                  className="w-24 rounded-lg border border-gray-300 bg-white px-2 py-2 text-sm text-gray-900"
                   value={draft.temperature}
                   onChange={(event) =>
                     update({ temperature: event.target.value, temperatureMode: 'set' })
@@ -622,7 +658,9 @@ export function ConfigureStep({
           )}
           {maxTokensAllowed && (
             <fieldset className="space-y-1 text-sm">
-              <legend className="font-medium text-gray-700">max_tokens</legend>
+              <legend className="font-medium text-gray-700">
+                {t('batches.create.max_tokens', 'Max tokens')}
+              </legend>
               <div className="flex flex-wrap items-center gap-4">
                 <label className="flex items-center gap-2">
                   <input
@@ -635,7 +673,7 @@ export function ConfigureStep({
                 </label>
                 <Distribution values={identified.params.max_tokens} />
               </div>
-              <label className="flex items-center gap-2">
+              <label className="flex flex-wrap items-center gap-2">
                 <input
                   type="radio"
                   name={`${base}-max-tokens`}
@@ -649,7 +687,7 @@ export function ConfigureStep({
                   max={maxOutput > 0 ? maxOutput : undefined}
                   step={1}
                   aria-label={t('batches.create.max_tokens_value', 'max_tokens for every request')}
-                  className="w-28 rounded-lg border border-gray-300 px-2 py-1 text-sm"
+                  className="w-28 rounded-lg border border-gray-300 bg-white px-2 py-2 text-sm text-gray-900"
                   value={draft.maxTokens}
                   onChange={(event) =>
                     update({ maxTokens: event.target.value, maxTokensMode: 'set' })

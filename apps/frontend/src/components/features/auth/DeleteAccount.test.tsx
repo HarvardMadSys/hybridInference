@@ -160,7 +160,7 @@ describe('DangerZone', () => {
     fireEvent.change(confirmBox(), { target: { value: 'owner@example.test' } });
     expect(deleteButton()).toBeDisabled();
 
-    fireEvent.change(screen.getByLabelText('Your password'), { target: { value: 'secret' } });
+    fireEvent.change(screen.getByLabelText('Current password'), { target: { value: 'secret' } });
     expect(deleteButton()).toBeEnabled();
 
     fireEvent.click(deleteButton());
@@ -184,7 +184,7 @@ describe('DangerZone', () => {
     deleteAccount.mockRejectedValue(new Error('Current password is incorrect.'));
     openDialog();
     fireEvent.change(confirmBox(), { target: { value: 'owner@example.test' } });
-    fireEvent.change(screen.getByLabelText('Your password'), { target: { value: 'wrong' } });
+    fireEvent.change(screen.getByLabelText('Current password'), { target: { value: 'wrong' } });
     fireEvent.click(deleteButton());
     expect(await screen.findByRole('alert')).toHaveTextContent('Current password is incorrect.');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -195,7 +195,7 @@ describe('DangerZone', () => {
     user = phoneUser();
     features = { phoneAuth: true };
     openDialog();
-    expect(screen.queryByLabelText('Your password')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Current password')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Send verification code' }));
     await waitFor(() =>
@@ -270,7 +270,7 @@ describe('DangerZone, confirming through the identity provider', () => {
   it('offers the provider in place of a password, and deletes nothing before it confirms', () => {
     openDialog();
 
-    expect(screen.queryByLabelText('Your password')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Current password')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Verification code')).not.toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Confirm with Example University' }),
