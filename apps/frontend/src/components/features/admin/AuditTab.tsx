@@ -230,7 +230,7 @@ const CELL_LABEL = 'block truncate text-[12px] leading-5';
 
 function ActorCell({ entry }: { entry: AuditLogEntry }) {
   if (!entry.actor_type) {
-    return <span className={`${CELL_LABEL} text-gray-400`}>Not recorded</span>;
+    return <span className={`${CELL_LABEL} text-gray-500`}>Not recorded</span>;
   }
   const label = actorLabel(entry);
   return (
@@ -243,7 +243,7 @@ function ActorCell({ entry }: { entry: AuditLogEntry }) {
           {entry.actor_id}
         </span>
       ) : entry.actor_type === 'admin_token' ? (
-        <span className="block truncate text-[11px] leading-4 text-gray-400">No account</span>
+        <span className="block truncate text-[11px] leading-4 text-gray-500">No account</span>
       ) : null}
     </>
   );
@@ -262,7 +262,7 @@ function TargetCell({
     // user, so it does not set the user filter.
     return entry.target_user_id ? (
       <>
-        <span className={`${CELL_LABEL} text-gray-400`}>Type not recorded</span>
+        <span className={`${CELL_LABEL} text-gray-500`}>Type not recorded</span>
         <span className={CELL_ID} title={entry.target_user_id}>
           {entry.target_user_id}
         </span>
@@ -308,7 +308,7 @@ function SourceCell({ entry }: { entry: AuditLogEntry }) {
     return (
       <span
         className={`block truncate font-mono text-[12px] leading-5 ${
-          source === 'unknown' ? 'text-gray-400' : 'text-gray-500'
+          source === 'unknown' ? 'text-gray-500' : 'text-gray-500'
         }`}
         title={source}
       >
@@ -325,11 +325,11 @@ function SourceCell({ entry }: { entry: AuditLogEntry }) {
         >
           {entry.admin_ip}
         </span>
-        <span className="block text-[11px] leading-4 text-gray-400">Legacy record</span>
+        <span className="block text-[11px] leading-4 text-gray-500">Legacy record</span>
       </>
     );
   }
-  return <span className={`${CELL_LABEL} text-gray-400`}>Not recorded</span>;
+  return <span className={`${CELL_LABEL} text-gray-500`}>Not recorded</span>;
 }
 
 export function AuditTab() {
@@ -609,7 +609,7 @@ export function AuditTab() {
                             </time>
                             <span
                               aria-hidden="true"
-                              className="block whitespace-nowrap text-[11px] tabular-nums text-gray-400"
+                              className="block whitespace-nowrap text-[11px] tabular-nums text-gray-500"
                             >
                               {formatShortDate(entry.timestamp)}
                             </span>
@@ -650,7 +650,7 @@ export function AuditTab() {
                               aria-expanded={isOpen}
                               aria-controls={isOpen ? detailsId : undefined}
                               aria-label={`${isOpen ? 'Hide' : 'Show'} details of ${actionLabel(entry.action)}, ${absoluteTs}`}
-                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-400 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-500 transition-colors duration-150 hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                             >
                               <DisclosureChevron open={isOpen} />
                             </button>

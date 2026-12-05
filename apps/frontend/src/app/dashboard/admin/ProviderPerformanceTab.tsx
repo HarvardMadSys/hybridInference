@@ -319,7 +319,7 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
           >
             Export CSV
           </button>
-          <div className="shrink-0 text-[11px] text-gray-400 tabular-nums">
+          <div className="shrink-0 text-[11px] text-gray-500 tabular-nums">
             {safePoints.length.toLocaleString()} pts
           </div>
         </div>
@@ -337,7 +337,7 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
           <span className="h-2 w-2 rounded-full bg-amber-500 opacity-50" aria-hidden="true" />
           Unknown ({unknownCache.length.toLocaleString()})
         </span>
-        <span className="text-gray-400">· drag to zoom</span>
+        <span className="text-gray-500">· drag to zoom</span>
         <ScaleToggle label="X" value={xScale} onChange={setXScale} />
         <ScaleToggle label="Y" value={yScale} onChange={setYScale} />
       </div>
@@ -555,7 +555,7 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
       <section className="space-y-3">
         <div>
           <h2 className="text-[15px] font-semibold text-gray-900">Errors</h2>
-          <p className="text-[11px] text-gray-400">{providerLabel}</p>
+          <p className="text-[11px] text-gray-500">{providerLabel}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-lg border px-3 py-2 text-[13px]">
@@ -597,7 +597,7 @@ function ProviderObservabilitySection({ data }: { data: ProviderObservabilityRes
           <div className="rounded-xl border p-3">
             <p className="mb-2 text-[13px] font-semibold">Error breakdown</p>
             {data.error_types.length === 0 ? (
-              <p className="text-[12px] text-gray-400">No errors in this range.</p>
+              <p className="text-[12px] text-gray-500">No errors in this range.</p>
             ) : (
               <div className="space-y-2">
                 {errorBreakdownRows.map((row) => (
@@ -907,7 +907,7 @@ export function ProviderPerformanceTab() {
             <h2 className="text-[15px] font-semibold text-gray-900">
               TTFT vs input length (last 1000 per model and cache class)
             </h2>
-            <p className="text-[12px] text-gray-400">
+            <p className="text-[12px] text-gray-500">
               Per-model scatter of time-to-first-token against prompt length, split by prompt-cache
               hit.
             </p>
@@ -937,7 +937,7 @@ export function ProviderPerformanceTab() {
           </div>
         ) : !ttftScatterLoading && !ttftScatterError ? (
           <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
-            <p className="text-[13px] text-gray-400">No scatter data available.</p>
+            <p className="text-[13px] text-gray-500">No scatter data available.</p>
           </div>
         ) : null}
       </div>
@@ -956,7 +956,7 @@ function ScaleToggle({
 }) {
   return (
     <span className="inline-flex items-center gap-1">
-      <span className="text-gray-400">{label}:</span>
+      <span className="text-gray-500">{label}:</span>
       <span className="inline-flex overflow-hidden rounded border border-gray-200">
         {(['linear', 'log'] as Scale[]).map((s) => (
           <button
@@ -980,7 +980,7 @@ function ScaleToggle({
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
     <div className="inline-flex items-baseline gap-1.5">
-      <span className="text-[11px] uppercase tracking-wide text-gray-400">{label}</span>
+      <span className="text-[11px] uppercase tracking-wide text-gray-500">{label}</span>
       <span className="text-sm font-semibold tabular-nums text-gray-900">{value}</span>
     </div>
   );

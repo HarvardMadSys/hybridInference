@@ -272,7 +272,6 @@ function LoginContent() {
           : undefined;
       const errorMsg = suspensionMessage || getErrorMessage(err);
       setError(errorMsg);
-      toast.error(errorMsg);
       // The gateway says so for the domain of the address, whatever account
       // has it, so the line tells nothing that the address does not.
       // Not while an identity waits for its owner: that account still has its

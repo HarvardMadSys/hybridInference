@@ -68,7 +68,7 @@ export function ColumnPicker({ hidden, onChange }: ColumnPickerProps) {
               key={group.label === 'Spend (USD)' ? `Spend (${money.currency})` : group.label}
               className="py-1"
             >
-              <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+              <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
                 {group.label === 'Spend (USD)' ? `Spend (${money.currency})` : group.label}
               </div>
               {group.columns.map((col) => (

@@ -455,7 +455,7 @@ export function DeveloperHome({
           )}
         </section>
       ) : curlBase ? (
-        <section className="overflow-hidden rounded-2xl border border-gray-200 bg-gray-950 shadow-sm">
+        <section className="console-dark-island overflow-hidden rounded-2xl border border-gray-200 bg-gray-950 shadow-sm">
           <div className="flex items-center justify-between border-b border-gray-800 px-5 py-3">
             <div>
               <p className="text-sm font-medium text-white">

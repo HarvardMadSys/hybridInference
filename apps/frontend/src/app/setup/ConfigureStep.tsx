@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
 import { ConfigEntryField } from '@/components/features/configuration/ConfigEntryField';
+import { Switch } from '@/components/ui/Switch';
 import { EmailDeliveryFields } from '@/components/features/configuration/EmailDeliveryFields';
 import {
   EMAIL_CATEGORY,
@@ -236,7 +237,7 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
 
   if (!config) {
     return (
-      <p className="py-6 text-center text-sm text-gray-400" role="status">
+      <p className="py-6 text-center text-sm text-gray-500" role="status">
         Loading the configuration…
       </p>
     );
@@ -285,24 +286,13 @@ export function ConfigureStep({ onSaved }: { onSaved: (config: ConfigResponse) =
                       {signupDescriptions[key] || fallbackDescription}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={on}
+                  <Switch
+                    checked={on}
                     aria-label={label}
                     aria-describedby={descriptionId}
                     disabled={saving}
-                    onClick={() => setSignupDraft((prev) => ({ ...prev, [key]: !on }))}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:opacity-40 ${
-                      on ? 'bg-gray-900' : 'bg-gray-200'
-                    }`}
-                  >
-                    <span
-                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                        on ? 'translate-x-5' : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
+                    onCheckedChange={(next) => setSignupDraft((prev) => ({ ...prev, [key]: next }))}
+                  />
                 </div>
               );
             })}

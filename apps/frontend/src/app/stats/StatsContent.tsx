@@ -444,7 +444,7 @@ function StatsBody({ stats }: { stats: PublicStats }) {
                     label: (
                       <>
                         {name}
-                        {native && <span className="ml-2 text-gray-400">{native}</span>}
+                        {native && <span className="ml-2 text-gray-500">{native}</span>}
                       </>
                     ),
                     value: item.accounts ?? 1,

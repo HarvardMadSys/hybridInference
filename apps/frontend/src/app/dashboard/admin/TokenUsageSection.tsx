@@ -10,6 +10,7 @@ import {
   getProviderTokenUsage,
   getPerformanceMetrics,
 } from '@/lib/api/admin';
+import { formatWindowMinutes } from '@/components/features/admin/PerformanceTab';
 import { ComputedAt } from '@/components/features/admin/ComputedAt';
 import { ModelTokenTable } from '@/components/features/console-shared/ModelTokenTable';
 import { useRefreshedAdminView } from '@/components/features/admin/useRefreshedAdminView';
@@ -104,10 +105,10 @@ export function TokenUsageSection({ range }: { range: TokenUsageRange }) {
       <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">Token usage</h2>
-          <p className="text-[11px] text-gray-400">Tokens and cost per provider and model.</p>
+          <p className="text-[11px] text-gray-500">Tokens and cost per provider and model.</p>
         </div>
         {shown ? (
-          <div className="text-[11px] text-gray-400 sm:text-right">
+          <div className="text-[11px] text-gray-500 sm:text-right">
             <div>Updated at {fmtUtcHour(shown.refreshed_at)} (hourly refresh)</div>
             {shown.range === '1h' ? (
               <div>showing hour {fmtUtcRange(shown.window.from, shown.window.to)}</div>
@@ -135,8 +136,12 @@ export function TokenUsageSection({ range }: { range: TokenUsageRange }) {
           </div>
 
           {groups.length === 0 ? (
-            <div className="rounded-xl border p-6 text-center text-[13px] text-gray-400">
+            <div className="rounded-xl border p-6 text-center text-[13px] text-gray-500">
               No token usage recorded in this window.
+              <div className="mt-1 text-[11px]">
+                Totals come from an hourly rollup, so the current hour appears after the next
+                refresh.
+              </div>
             </div>
           ) : (
             <div className="space-y-4">
@@ -169,7 +174,7 @@ function KpiSkeleton() {
 function Kpi({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-xl border p-3">
-      <p className="text-[11px] uppercase tracking-wide text-gray-400">{label}</p>
+      <p className="text-[11px] uppercase tracking-wide text-gray-500">{label}</p>
       <p className="mt-1 text-lg font-bold text-gray-900 tabular-nums">{value}</p>
     </div>
   );
@@ -211,11 +216,13 @@ function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWin
     <div className="rounded-xl border border-gray-200 bg-white px-3 py-2.5 shadow-sm">
       <div className="flex items-center justify-between">
         <div className="text-[12px] font-semibold text-gray-900">{metric.label}</div>
-        <div className="text-[10px] text-gray-400">{metric.window_minutes}m window</div>
+        <div className="text-[10px] text-gray-500">
+          {formatWindowMinutes(metric.window_minutes)} window
+        </div>
       </div>
       <table className="mt-2 w-full">
         <thead>
-          <tr className="text-[10px] uppercase tracking-wider text-gray-400 font-medium">
+          <tr className="text-[10px] uppercase tracking-wider text-gray-500 font-medium">
             <th className="py-1 text-left">Metric</th>
             <th className="py-1 text-right">n</th>
             <th className="py-1 text-right">p50</th>
@@ -267,7 +274,7 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
       <div className="mb-2 flex items-center justify-between">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">Performance metrics</h2>
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             Prompt/response length, time-to-first-token, and inter-token latency distributions.
           </p>
         </div>
@@ -286,7 +293,7 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
         </div>
       ) : !perfMetricsLoading ? (
         <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
-          <p className="text-[13px] text-gray-400">No performance metrics available.</p>
+          <p className="text-[13px] text-gray-500">No performance metrics available.</p>
         </div>
       ) : null}
     </div>

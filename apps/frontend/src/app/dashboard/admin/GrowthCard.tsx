@@ -94,7 +94,7 @@ function ChangeBadge({ trend }: { trend: GrowthTrend }) {
     // Growth from a flat zero has no percentage, so this is the only place the
     // recent level shows as a number.
     return (
-      <span className="text-[11px] text-gray-400">
+      <span className="text-[11px] text-gray-500">
         no baseline · recent {trend.compare_days}d avg {fmtCount(trend.recent_avg)}
       </span>
     );
@@ -112,7 +112,7 @@ function ChangeBadge({ trend }: { trend: GrowthTrend }) {
       <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${tone}`}>
         {arrow} {Math.abs(pct).toFixed(pct >= 100 ? 0 : 1)}%
       </span>
-      <span className="text-[11px] text-gray-400">vs previous {trend.compare_days}d</span>
+      <span className="text-[11px] text-gray-500">vs previous {trend.compare_days}d</span>
     </span>
   );
 }

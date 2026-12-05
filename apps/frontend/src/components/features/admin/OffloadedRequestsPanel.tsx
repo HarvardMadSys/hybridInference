@@ -54,7 +54,7 @@ function CountCell({ value, emphasis = false }: { value: number; emphasis?: bool
   return (
     <td
       className={`whitespace-nowrap px-2 py-2 text-right text-[11px] tabular-nums ${
-        value === 0 ? 'text-gray-300' : emphasis ? 'font-medium text-gray-900' : 'text-gray-700'
+        value === 0 ? 'text-gray-500' : emphasis ? 'font-medium text-gray-900' : 'text-gray-700'
       }`}
     >
       {value === 0 ? '—' : value.toLocaleString()}
@@ -153,7 +153,7 @@ export function OffloadedRequestsPanel({
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 px-4 py-3">
         <div>
           <h2 className="text-[14px] font-semibold text-gray-900">Offloaded requests</h2>
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             Requests sent to a model&apos;s offload route over the last {WINDOW_LABEL}, by route and
             reason
             {outcome !== 'all' ? ' (not narrowed by the outcome filter)' : ''}.
@@ -180,7 +180,7 @@ export function OffloadedRequestsPanel({
         </p>
       ) : groups.length === 0 ? (
         !loading && (
-          <p className="px-4 py-6 text-center text-[13px] text-gray-400">
+          <p className="px-4 py-6 text-center text-[13px] text-gray-500">
             No requests were offloaded in the last {WINDOW_LABEL}.
           </p>
         )
@@ -263,7 +263,7 @@ export function OffloadedRequestsPanel({
                     </td>
                     <td
                       className={`whitespace-nowrap py-2 pl-2 pr-4 text-right text-[11px] tabular-nums ${
-                        group.failed_count > 0 ? 'font-medium text-red-600' : 'text-gray-300'
+                        group.failed_count > 0 ? 'font-medium text-red-600' : 'text-gray-500'
                       }`}
                     >
                       {group.failed_count > 0 ? group.failed_count.toLocaleString() : '—'}
@@ -274,7 +274,7 @@ export function OffloadedRequestsPanel({
             </table>
           </div>
           {truncated && (
-            <p className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-400">
+            <p className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-500">
               Showing the {groups.length.toLocaleString()} routes with the most offloaded requests;
               the total above counts them all.
             </p>

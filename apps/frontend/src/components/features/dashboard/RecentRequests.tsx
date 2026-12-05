@@ -25,7 +25,7 @@ function StatusBadge({
   queued: boolean;
   t: Translate;
 }) {
-  if (code == null) return <span className="text-gray-400">—</span>;
+  if (code == null) return <span className="text-gray-500">—</span>;
   const isSuccess = code >= 200 && code < 400;
   return (
     <span
@@ -153,10 +153,10 @@ function RequestRow({
         </td>
         <td className="whitespace-nowrap px-3 py-3 text-sm text-gray-600">
           <div className="flex items-center gap-1">
-            <span className="text-gray-400">↑</span>
+            <span className="text-gray-500">↑</span>
             {formatTokens(req.prompt_tokens)}
             <span className="mx-0.5 text-gray-300">/</span>
-            <span className="text-gray-400">↓</span>
+            <span className="text-gray-500">↓</span>
             {formatTokens(req.completion_tokens)}
             {req.reasoning_tokens != null && req.reasoning_tokens > 0 && (
               <>

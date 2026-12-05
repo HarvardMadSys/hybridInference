@@ -32,10 +32,10 @@ export const NEUTRAL_AUTH_APPEARANCE: AuthAppearance = {
   label: 'text-sm font-medium text-gray-700',
   labelRow: 'mt-5 flex items-center justify-end',
   input:
-    'mt-1.5 w-full rounded-lg border bg-white px-4 py-2.5 text-sm shadow-sm transition-all duration-200 placeholder:text-gray-400 hover:border-gray-400 border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20',
+    'mt-1.5 w-full rounded-lg border bg-white px-4 py-2.5 text-sm shadow-sm transition-all duration-200 placeholder:text-gray-500 hover:border-gray-400 border-gray-300 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20',
   // Match the shared input's invalid border and focus styles.
   inputError:
-    'mt-1.5 w-full rounded-lg border bg-white px-4 py-2.5 text-sm shadow-sm transition-all duration-200 placeholder:text-gray-400 hover:border-red-400 border-red-300 focus:border-red-500 focus:ring-2 focus:ring-red-500/20',
+    'mt-1.5 w-full rounded-lg border bg-white px-4 py-2.5 text-sm shadow-sm transition-all duration-200 placeholder:text-gray-500 hover:border-red-400 border-red-300 focus:border-red-500 focus:ring-2 focus:ring-red-500/20',
   hint: 'mt-1.5 block text-xs text-gray-500',
   error: 'mt-1.5 block text-xs text-red-600',
   linkButton: 'text-sm font-medium text-blue-600 hover:text-blue-700',

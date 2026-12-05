@@ -247,7 +247,7 @@ export function LimitMeter({
   const use = limitUse(spent, limit);
   if (!use) {
     return (
-      <span className="text-[12px] text-gray-400">{t('organization.limit.none', 'No limit')}</span>
+      <span className="text-[12px] text-gray-500">{t('organization.limit.none', 'No limit')}</span>
     );
   }
   const tone =
@@ -268,7 +268,7 @@ export function LimitMeter({
       {tag ? (
         <span
           title={tag.title}
-          className="absolute right-0 top-full mt-px text-[11px] leading-none text-gray-400"
+          className="absolute right-0 top-full mt-px text-[11px] leading-none text-gray-500"
         >
           {tag.word}
         </span>

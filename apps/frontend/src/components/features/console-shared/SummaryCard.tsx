@@ -57,13 +57,16 @@ export function SummaryCard({
         active ? `border-transparent ring-2 ${a.ring}` : 'border-gray-200'
       }`}
     >
-      <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-wide text-gray-500">
-        <span className={`h-2 w-2 rounded-full ${a.dot}`} aria-hidden="true" />
+      <div className="flex min-h-8 items-start gap-2 text-[11px] font-medium uppercase leading-4 tracking-wide text-gray-500 sm:min-h-0 sm:items-center">
+        <span
+          className={`mt-1 h-2 w-2 shrink-0 rounded-full sm:mt-0 ${a.dot}`}
+          aria-hidden="true"
+        />
         {title}
       </div>
       <div
         className={`mt-1 text-[26px] font-semibold leading-tight tabular-nums ${
-          !loading && count > 0 ? a.count : 'text-gray-300'
+          !loading && count > 0 ? a.count : 'text-gray-400'
         }`}
       >
         {loading ? '—' : count}
@@ -80,7 +83,7 @@ export function SummaryCard({
           ))}
         </ul>
       ) : (
-        !loading && <div className="mt-1.5 text-[12px] text-gray-400">{empty}</div>
+        !loading && <div className="mt-1.5 text-[12px] text-gray-500">{empty}</div>
       )}
     </button>
   );

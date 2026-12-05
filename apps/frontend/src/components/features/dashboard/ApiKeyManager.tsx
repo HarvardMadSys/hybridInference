@@ -341,7 +341,7 @@ export function ApiKeyManager(): JSX.Element {
               href={keyDetailHref(apiKey.key_prefix)}
               title={apiKey.name ?? undefined}
               className={`truncate hover:underline ${
-                apiKey.name ? 'font-medium text-gray-900' : 'italic text-gray-400'
+                apiKey.name ? 'font-medium text-gray-900' : 'italic text-gray-500'
               }`}
             >
               {apiKey.name ?? t('dashboard.keys.unnamed', 'Unnamed key')}
@@ -487,7 +487,7 @@ export function ApiKeyManager(): JSX.Element {
               }
             />
           ) : (
-            <span className="text-sm text-gray-400">
+            <span className="text-sm text-gray-500">
               {t('dashboard.keys.no_actions', 'No actions')}
             </span>
           )}

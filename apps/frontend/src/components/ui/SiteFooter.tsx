@@ -141,13 +141,21 @@ export function SiteFooter(): JSX.Element {
 
   return (
     <footer
-      className={`mx-auto w-full ${consoleWidth} px-4 py-6 text-center text-sm text-gray-400 sm:px-6`}
+      className={`mx-auto w-full ${consoleWidth} px-4 py-6 text-center text-sm text-gray-500 sm:px-6`}
     >
-      <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
+      <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 sm:gap-x-3 sm:gap-y-1">
         {entries.map((entry, index) => (
           <Fragment key={entry.key}>
-            {index > 0 && <span aria-hidden="true">·</span>}
-            {entry.node}
+            {index > 0 && (
+              <span aria-hidden="true" className="hidden sm:inline">
+                ·
+              </span>
+            )}
+            {entry.key === 'build' ? (
+              <div className="basis-full sm:basis-auto">{entry.node}</div>
+            ) : (
+              entry.node
+            )}
           </Fragment>
         ))}
       </div>

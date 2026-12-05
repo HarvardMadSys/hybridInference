@@ -37,7 +37,7 @@ const LABEL = 'mb-1 block text-[12px] font-medium text-gray-700';
 const HINT = 'mt-1 text-[11px] text-gray-500';
 const ERROR = 'mt-0.5 text-[11px] text-red-600';
 const SECTION_TITLE = 'mb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-500';
-const VARIABLE = 'ml-1.5 font-mono text-[11px] font-normal text-gray-400';
+const VARIABLE = 'ml-1.5 font-mono text-[11px] font-normal text-gray-500';
 
 const SECTION_NAMES: Record<DeploymentSection, { title: string; one: string }> = {
   local_deployment: { title: 'Local deployments', one: 'local deployment' },
