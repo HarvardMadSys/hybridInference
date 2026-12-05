@@ -78,7 +78,7 @@ function todayCostBucket(cost: number, median: number): string {
 // Numeric cells: right-aligned tabular figures; a zero is dimmed so the eye
 // lands on the users that actually have activity.
 const NUM = 'whitespace-nowrap px-2.5 text-right text-[13px] tabular-nums';
-const numTone = (n: number) => (n > 0 ? 'text-gray-900' : 'text-gray-300');
+const numTone = (n: number) => (n > 0 ? 'text-gray-900' : 'text-gray-400');
 
 export function UserRow({
   user,
