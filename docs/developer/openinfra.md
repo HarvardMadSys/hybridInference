@@ -225,6 +225,10 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
   `<id>:<model>`.
 - An engine whose proxy has stopped it sends `"state": "idle"` in `server` and
   needs no figures. It is stored as idle, with none, and keeps no sample.
+- Beside `ttft_avg_s`, the mean time to first token since the last snapshot,
+  `metrics` may carry `ttft_n`, how many requests that mean is over. The
+  gateway weighs the mean by it wherever it averages samples, and a mean sent
+  without it as one request.
 - Unknown fields and values of the wrong type are ignored, so older reporters
   keep working. A body of the wrong shape is refused whole.
 - A body may carry up to 64 GPUs and 16 engines, and up to 2 MiB. Only the
@@ -267,8 +271,9 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
   it; `grain_ms` gives the spacing, from 5 seconds over 15 minutes to an hour
-  over 2 days or more. An engine's point also has `ttft_n`, the seconds in it
-  in which a request began answering: the page weighs the point's
+  over 2 days or more. An engine's point also has `ttft_n`, how many requests
+  began answering in it, and its `ttft_avg_s` is the mean over them; a sample
+  sent without a count counts as one. The page weighs the point's
   `ttft_avg_s` by it when it averages time to first token over a range, so a
   quiet minute with one slow prompt counts for less than a busy minute of
   fast ones. A `node` that has never reported answers `404`.

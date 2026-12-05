@@ -28,9 +28,11 @@ fallen behind, starts from its backfill horizon instead, and an hour older
 than the 20-minute horizon is computed from its samples. A rollup keeps the
 means of its bucket's samples, the number of samples, and for engines the
 sums of the request, cached-prefill, uncached-prefill and decode rates and
-``ttft_n``, how many of the samples have a time to first token: an hour
-weighs its 20-minute rollups' ``ttft_avg_s`` by it, as the page weighs
-history points. A bucket whose samples have been deleted
+``ttft_n``, how many requests began answering in its samples. A sample's
+``ttft_avg_s`` is the mean over the requests its own ``ttft_n`` counts, so a
+bucket's mean weighs each sample by them (one for a sample sent without a
+count), an hour weighs its 20-minute rollups by theirs, and the page weighs
+history points the same way. A bucket whose samples have been deleted
 (:func:`serving.openinfra.archive.prune`) is never recomputed, so its rollup
 stays as it was.
 
@@ -829,13 +831,24 @@ _GPU_MEANS = (
     "AVG(CASE WHEN s.memory_total_mb > 0 THEN 100.0 * s.memory_used_mb / s.memory_total_mb END)",
     *(f"AVG(s.{name})" for name in GPU_ROLLUP_FIELDS[2:]),
 )
-_ENGINE_MEANS = tuple(f"AVG(s.{source})" for _, source in ENGINE_HISTORY)
+#: An engine sample's weight in its bucket's time to first token (alias ``s``):
+#: the requests that began answering in it, whose mean its ``ttft_avg_s`` is.
+#: A sample sent without that count (by an older reporter, or with a time read
+#: from the engine's logs) counts once, as every sample did before.
+_TTFT_WEIGHT = "GREATEST(s.ttft_n, 1)"
+#: How many requests began answering in a bucket's engine samples: the weight
+#: of the bucket's ``ttft_avg_s`` in a mean over buckets, so a quiet bucket of
+#: one slow request counts as one request rather than as much as a busy one.
+_TTFT_COUNT = f"COALESCE(SUM({_TTFT_WEIGHT}) FILTER (WHERE s.ttft_avg_s IS NOT NULL), 0)::int"
+#: A bucket's ``ttft_avg_s``: its samples' means, each weighed by its requests.
+_TTFT_MEAN = (
+    f"SUM(s.ttft_avg_s * {_TTFT_WEIGHT}) "
+    f"/ NULLIF(SUM({_TTFT_WEIGHT}) FILTER (WHERE s.ttft_avg_s IS NOT NULL), 0)"
+)
+_ENGINE_MEANS = tuple(
+    _TTFT_MEAN if source == "ttft_avg_s" else f"AVG(s.{source})" for _, source in ENGINE_HISTORY
+)
 _CPU_MEANS = tuple(f"AVG(s.{name})" for name in CPU_HISTORY)
-#: How many of a bucket's engine samples (alias ``s``) have a time to first
-#: token: the seconds in which a request began answering. The bucket's
-#: ``ttft_avg_s`` is their mean, so a mean over buckets weighs each by this
-#: rather than counting a quiet bucket of one slow request as a busy one.
-_TTFT_COUNT = "COUNT(s.ttft_avg_s)::int"
 
 
 def _named(expressions: Iterable[str], names: Iterable[str]) -> str:
@@ -850,7 +863,8 @@ async def _history_from_samples(
     """One point per GPU, engine and host and *bucket_ms* bucket: the means of its samples.
 
     A point's ``ts`` is its bucket's start. An engine's point also has
-    ``ttft_n``, how many of its samples have a time to first token.
+    ``ttft_n``, how many requests began answering in it, which its
+    ``ttft_avg_s`` is the mean over.
     """
     lower = since // SAMPLE_MS
     gpu = await conn.fetch(
@@ -998,7 +1012,7 @@ async def load_history(
     """The time series of the last *hours*, with ``grain_ms``, the spacing of their points.
 
     Each point is the mean of the samples in it; an engine's ``ttft_n`` says
-    how many of them have a time to first token, the weight of its
+    how many requests began answering in them, the weight of its
     ``ttft_avg_s`` in a mean over points. The spacing is *grain* (one
     of :data:`HISTORY_GRAIN_CHOICES`) when given, else the window's own
     (:func:`history_grain`). Points 20 minutes or an hour apart come from the
