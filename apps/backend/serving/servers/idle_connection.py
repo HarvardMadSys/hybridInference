@@ -57,20 +57,41 @@ DRAIN_IDLE_SECONDS = 5.0
 
 _draining = False
 
+#: The setting as last read, or ``None`` when it is to be read again. Every
+#: frame a stream sends rearms the clock, which asks for the setting; resolving
+#: it through the configuration each time cost about a tenth of a stream's CPU.
+#: Forgotten on every configuration change (:func:`_forget_idle_timeout`).
+_idle_timeout_s: float | None = None
+_listening = False
+
 
 def idle_timeout_seconds() -> float:
     """Return the accepted-connection idle timeout, or 0 when it is disabled.
 
     A missing or unreadable setting keeps the default. Zero and negative
-    values disable the clock.
+    values disable the clock. Read once, and again after each configuration
+    change.
     """
+    global _idle_timeout_s, _listening
+    if _idle_timeout_s is not None:
+        return _idle_timeout_s
     try:
-        from serving.config.app_config import config_value
+        from serving.config.app_config import config_value, on_change
 
+        if not _listening:
+            on_change(_forget_idle_timeout)
+            _listening = True
         raw = config_value("HTTP_IDLE_TIMEOUT_SECONDS", str(_DEFAULT_IDLE_TIMEOUT_S))
     except Exception:
         return _DEFAULT_IDLE_TIMEOUT_S
-    return parse_idle_timeout_seconds(raw)
+    _idle_timeout_s = parse_idle_timeout_seconds(raw)
+    return _idle_timeout_s
+
+
+def _forget_idle_timeout() -> None:
+    """Read the setting again on the next ask: the configuration changed."""
+    global _idle_timeout_s
+    _idle_timeout_s = None
 
 
 def parse_idle_timeout_seconds(raw: object) -> float:

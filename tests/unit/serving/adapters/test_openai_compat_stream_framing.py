@@ -308,3 +308,38 @@ async def test_a_429_error_frame_releases_the_outbound_slot_as_a_429(monkeypatch
             pass
 
     assert released[0] == 429
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_the_chunks_a_stream_builds_share_one_id(monkeypatch):
+    """One id per completion, minted once: not a uuid4 for every frame."""
+
+    def content_ids(chunks: list[str]) -> list[str]:
+        ids = []
+        for chunk in chunks:
+            if not chunk.startswith("data: {"):
+                continue
+            payload = json.loads(chunk[6:])
+            choices = payload.get("choices") or [{}]
+            if (choices[0].get("delta") or {}).get("content"):
+                ids.append(payload["id"])
+        return ids
+
+    frames = [
+        _frame({"content": "a"}),
+        _frame({"content": "b"}),
+        _frame({"content": "c"}),
+        _frame({}, finish_reason="stop"),
+        b"data: [DONE]\n\n",
+    ]
+    _serve(monkeypatch, frames)
+    first = content_ids(await _stream(_adapter()))
+    _serve(monkeypatch, frames)
+    second = content_ids(await _stream(_adapter()))
+
+    assert len(first) == 3
+    assert len(set(first)) == 1
+    assert first[0].startswith("chatcmpl-")
+    assert len(set(second)) == 1
+    assert first[0] != second[0]
