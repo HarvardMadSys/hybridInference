@@ -149,7 +149,7 @@ export function SignupPolicySection({
   return (
     <AdminSection
       id={id}
-      title="Signup Policy"
+      title="Sign-up policy"
       description="Signups from listed domains auto-approve. Other domains require admin approval. Empty list = all signups auto-approve."
       actions={
         addingDomain ? null : (

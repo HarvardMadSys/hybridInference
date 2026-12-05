@@ -62,7 +62,7 @@ function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWin
             <th className="py-1 text-right">p99</th>
           </tr>
         </thead>
-        <tbody className="[&>tr+tr>td]:border-t [&>tr+tr>td]:border-gray-100">
+        <tbody className="divide-y divide-gray-100">
           {rows.map((row) => (
             <tr key={row.title}>
               <td className="py-1.5 text-[11px] text-gray-600">{row.title}</td>
@@ -115,17 +115,17 @@ export function PerformanceTab() {
     <div className="mt-5 space-y-6">
       <ProviderPerformanceTab />
       <div>
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
           <div>
             <h2 className="text-[14px] font-semibold text-gray-900">Performance metrics</h2>
             <p className="text-[11px] text-gray-500">
               Prompt/response length, time-to-first-token, and inter-token latency distributions.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <ComputedAt at={data?.generated_at} refreshing={data?.refreshing} />
             {perfMetricsLoading && (
-              <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
+              <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
             )}
             <button
               type="button"
@@ -138,7 +138,7 @@ export function PerformanceTab() {
           </div>
         </div>
         {perfMetrics.length > 0 ? (
-          <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-2">
+          <div className="grid gap-3 md:grid-cols-2">
             {perfMetrics.map((metric) => (
               <PerformanceMetricsCard key={metric.key} metric={metric} />
             ))}

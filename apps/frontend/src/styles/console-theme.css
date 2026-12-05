@@ -161,7 +161,10 @@
 }
 
 /* Opacity alone leaves a pale fill under near-white text. */
-:root[data-console-theme='dark'] .console-theme :is(.bg-black, .bg-gray-900).text-white:disabled {
+:root[data-console-theme='dark']
+  .console-theme
+  :is(.bg-black, .bg-gray-900, .bg-gray-950).text-white:disabled {
+  border-color: var(--console-border);
   background-color: var(--console-border);
   color: #93a3b8;
   opacity: 1;

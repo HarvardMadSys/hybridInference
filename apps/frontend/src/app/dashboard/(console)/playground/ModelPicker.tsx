@@ -53,6 +53,7 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [container, setContainer] = useState<HTMLElement | null>(null);
+  const [popoverWidth, setPopoverWidth] = useState(320);
   const [activeId, setActiveId] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -102,6 +103,9 @@ export function ModelPicker({
     // Inside the console's theme wrapper, so the dark appearance's rules reach
     // the popup just as they do the Provider select's.
     setContainer(popoverContainer(triggerRef.current));
+    // Match the popup to its trigger: inside the narrow Configuration rail a
+    // fixed width would spill past the rail and over the scrim.
+    setPopoverWidth(triggerRef.current?.getBoundingClientRect().width ?? 320);
     setOpen(true);
   };
 
@@ -119,7 +123,7 @@ export function ModelPicker({
   // scroll and resize) is the shared one every selection popup uses.
   const position = useAnchoredPopover(isOpen, triggerRef, popoverRef, {
     gap: 6,
-    width: 400,
+    width: popoverWidth,
     maxHeight: 420,
     preferredHeight: 280,
   });

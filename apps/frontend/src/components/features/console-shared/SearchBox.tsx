@@ -23,7 +23,7 @@ export function SearchBox({
   maxLength?: number;
 }) {
   return (
-    <div className="relative w-full min-w-0 flex-1 sm:w-auto sm:min-w-[14rem]">
+    <div className="relative basis-full min-w-0 sm:basis-auto sm:flex-1 sm:min-w-[14rem]">
       <svg
         className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-gray-500"
         viewBox="0 0 20 20"

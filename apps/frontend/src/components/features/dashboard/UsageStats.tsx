@@ -78,7 +78,7 @@ function HelpTip({ label, children }: { label: string; children: React.ReactNode
         aria-controls={open ? id : undefined}
         aria-describedby={open ? id : undefined}
         onClick={() => setOpen((current) => !current)}
-        className="-m-1 rounded-full p-1 text-gray-500 transition-colors hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+        className="-m-2 inline-flex h-8 w-8 items-center justify-center rounded-full text-gray-500 transition-colors hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path
@@ -96,7 +96,7 @@ function HelpTip({ label, children }: { label: string; children: React.ReactNode
               id={id}
               role="tooltip"
               style={position}
-              className="z-50 overflow-y-auto rounded-md bg-gray-900 px-3 py-2 text-xs leading-relaxed text-white shadow-lg"
+              className="z-50 overflow-y-auto rounded-md bg-gray-900 px-3 py-2 text-xs leading-relaxed text-gray-100 shadow-lg"
             >
               {children}
             </div>,
@@ -204,8 +204,8 @@ export function UsageStats(): JSX.Element {
 
   const costLabel = t('dashboard.usage.cost', 'Estimated cost');
   const requestsLabel = t('dashboard.usage.requests', 'Requests');
-  const inputLabel = t('dashboard.usage.input_tokens', 'Input Tokens');
-  const outputLabel = t('dashboard.usage.output_tokens', 'Output Tokens');
+  const inputLabel = t('dashboard.usage.input_tokens', 'Input tokens');
+  const outputLabel = t('dashboard.usage.output_tokens', 'Output tokens');
 
   return (
     <div className="rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-200 sm:p-6">

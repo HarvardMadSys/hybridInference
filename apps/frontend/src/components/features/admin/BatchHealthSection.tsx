@@ -313,24 +313,26 @@ function WorkersTable({ health }: { health: BatchHealth }) {
       <table className="min-w-full divide-y divide-gray-200">
         <thead>
           <tr>
-            <th className={TABLE_HEAD_CELL}>Worker</th>
-            <th className={TABLE_HEAD_CELL}>Running</th>
-            <th className={TABLE_HEAD_CELL}>Next lease end</th>
-            <th className={TABLE_HEAD_CELL}>Last seen</th>
+            <th className={`${TABLE_HEAD_CELL} whitespace-nowrap`}>Worker</th>
+            <th className={`${TABLE_HEAD_CELL} whitespace-nowrap text-right`}>Running</th>
+            <th className={`${TABLE_HEAD_CELL} whitespace-nowrap`}>Next lease end</th>
+            <th className={`${TABLE_HEAD_CELL} whitespace-nowrap`}>Last seen</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100">
           {health.workers.map((worker) => (
             <tr key={worker.worker_id} data-testid={`health-worker-${worker.worker_id}`}>
               <td className={TABLE_CELL}>
-                <span className="break-all font-mono text-[12px]">{worker.worker_id}</span>
-                {own?.worker_id === worker.worker_id && (
-                  <span className={`${PILL} ml-2 bg-blue-50 text-blue-700`}>
-                    {own.draining ? 'this process · draining' : 'this process'}
-                  </span>
-                )}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="break-all font-mono text-[12px]">{worker.worker_id}</span>
+                  {own?.worker_id === worker.worker_id && (
+                    <span className={`${PILL} whitespace-nowrap bg-blue-50 text-blue-700`}>
+                      {own.draining ? 'this process · draining' : 'this process'}
+                    </span>
+                  )}
+                </div>
               </td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}>
+              <td className={`${TABLE_CELL} whitespace-nowrap text-right`}>
                 {worker.running.toLocaleString('en-US')}
                 {worker.stalled > 0 && (
                   <Sub warn>{worker.stalled.toLocaleString('en-US')} lease(s) ran out</Sub>
@@ -571,11 +573,11 @@ export function BatchHealthSection() {
             <ModelsTable health={health} />
           )}
           <div className="grid gap-4 lg:grid-cols-2">
-            <div>
+            <div className="min-w-0">
               <h3 className={`${FIELD_LABEL} mb-2`}>Workers</h3>
               <WorkersTable health={health} />
             </div>
-            <div className="space-y-4">
+            <div className="min-w-0 space-y-4">
               <div>
                 <h3 className={`${FIELD_LABEL} mb-2`}>Paused batches</h3>
                 <PausedList health={health} />

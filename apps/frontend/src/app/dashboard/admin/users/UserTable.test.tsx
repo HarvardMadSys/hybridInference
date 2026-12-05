@@ -1130,18 +1130,17 @@ describe('UserTable account settings: in place, written by Save', () => {
     const quota = screen.getByRole('spinbutton', { name: 'Daily quota (USD)' });
     fireEvent.change(quota, { target: { value: '' } });
 
-    // The change is visible and explained, but Save sends nothing.
+    // The change is visible and explained, and Save waits until it is fixed.
     expect(screen.getByText('Enter a daily quota in USD. Use 0 to allow no spend.')).toBeVisible();
     expect(quota).toHaveAttribute('aria-invalid', 'true');
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    saveAccount();
-    expect(screen.getByRole('alert')).toHaveTextContent('Correct the daily quota before saving');
+    expect(screen.getByText('Fix the daily quota before saving.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeDisabled();
     expect(quota).toHaveValue(null);
     expect(onUpdate).not.toHaveBeenCalled();
 
     // Fixing it clears the error, and Save sends the real value.
     fireEvent.change(quota, { target: { value: '25' } });
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Fix the daily quota before saving.')).toBeNull();
     saveAccount();
     await waitFor(() =>
       expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
@@ -1157,8 +1156,7 @@ describe('UserTable account settings: in place, written by Save', () => {
       target: { value: '-5' },
     });
     expect(screen.getByText('Enter a daily quota of 0 or more.')).toBeVisible();
-    saveAccount();
-    expect(screen.getByRole('alert')).toHaveTextContent('Correct the daily quota before saving');
+    expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeDisabled();
     expect(onUpdate).not.toHaveBeenCalled();
   });
 
@@ -1180,7 +1178,7 @@ describe('UserTable account settings: in place, written by Save', () => {
       detailFixture({ role: 'internal', quota_daily_usd: null, max_concurrent_requests: null }),
     );
     const onUpdate = await renderAccountSettings();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     saveAccount();
     await waitFor(() =>
@@ -1193,14 +1191,14 @@ describe('UserTable account settings: in place, written by Save', () => {
 
     // No Edit step, and no save bar until something changes.
     expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('free');
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Free');
     expect(screen.getByRole('spinbutton', { name: 'Daily quota (USD)' })).toHaveValue(100);
     const maxConcurrent = screen.getByRole('spinbutton', { name: 'Max concurrent' });
     expect(maxConcurrent).toHaveValue(null);
     expect(maxConcurrent).toHaveAttribute('placeholder', 'Role default');
     expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
 
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeEnabled();
     expect(onUpdate).not.toHaveBeenCalled();
@@ -1208,11 +1206,11 @@ describe('UserTable account settings: in place, written by Save', () => {
 
   it('Discard drops the drafts and writes nothing', async () => {
     const onUpdate = await renderAccountSettings();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard changes to account settings' }));
-    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('free');
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Free');
     expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
     expect(onUpdate).not.toHaveBeenCalled();
   });
@@ -1237,7 +1235,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     fireEvent.change(note, { target: { value: '' } });
     expect(screen.queryByRole('button', { name: 'Save changes to admin note' })).toBeNull();
 
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     saveAccount();
     await waitFor(() => expect(getUserDetail).toHaveBeenCalledTimes(2));
 
@@ -1250,7 +1248,7 @@ describe('UserTable account settings: in place, written by Save', () => {
       detailFixture({ role: 'internal', quota_daily_usd: 100, max_concurrent_requests: null }),
     );
     const onUpdate = await renderAccountSettings();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     fireEvent.change(screen.getByRole('spinbutton', { name: 'Max concurrent' }), {
       target: { value: '4' },
     });
@@ -1265,7 +1263,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull());
     expect(onUpdate).toHaveBeenCalledTimes(1);
     expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro', max_concurrent_requests: 4 });
-    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('pro');
+    expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Pro');
     expect(screen.getByRole('spinbutton', { name: 'Max concurrent' })).toHaveValue(4);
   });
 
@@ -1290,7 +1288,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     );
     renderTable(baseUser, { onUpdate, users: [baseUser, other] });
     await expand();
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     saveAccount();
     expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro' });
 
@@ -1323,7 +1321,7 @@ describe('UserTable account settings: in place, written by Save', () => {
         }),
     );
     await renderAccountSettings(onUpdate);
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     saveAccount();
 
     const saving = screen.getByRole('button', { name: 'Save changes to account settings' });
@@ -1489,7 +1487,7 @@ describe('UserTable account settings in a CNY runtime', () => {
     fireEvent.change(quota, { target: { value: '' } });
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
 
-    chooseOption('Role', 'pro');
+    chooseOption('Role', 'Pro');
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
     await waitFor(() => expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro' }));
   });
@@ -1913,15 +1911,14 @@ describe('UserTable account actions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
     expect(dialog()).toHaveAccessibleName('Delete user@example.com?');
     expect(dialog()).toHaveTextContent('revoke API keys, purge sessions');
-    clickInDialog('Delete');
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-      'Enter a reason for the deletion.',
-    );
+    const confirm = within(dialog()).getByRole('button', { name: 'Delete' });
+    expect(confirm).toBeDisabled();
     expect(onDelete).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText('Reason for deletion (required)'), {
-      target: { value: 'spam' },
-    });
+    const reason = screen.getByLabelText('Reason for deletion (required)');
+    expect(reason).toBeRequired();
+    fireEvent.change(reason, { target: { value: 'spam' } });
+    expect(confirm).toBeEnabled();
     clickInDialog('Delete');
     expect(await within(dialog()).findByText('backend unavailable')).toBeInTheDocument();
     expect(onDelete).toHaveBeenCalledTimes(1);

@@ -57,7 +57,9 @@ function VerifyEmailContent(): JSX.Element {
   useEffect(() => {
     if (!token) {
       setStatus('error');
-      setMessage(t('auth.verify.missing_token', 'Missing verification token'));
+      setMessage(
+        t('auth.verify.invalid_link', 'This verification link is invalid or has expired.'),
+      );
       return;
     }
 
@@ -80,7 +82,15 @@ function VerifyEmailContent(): JSX.Element {
           );
         } else {
           setStatus('error');
-          setMessage(getErrorMessage(err));
+          // Name the link, not an internal "token"; the gateway's code says
+          // the credential itself was refused.
+          const unusableLink =
+            err instanceof APIError && ['INVALID_TOKEN', 'TOKEN_EXPIRED'].includes(err.code);
+          setMessage(
+            unusableLink
+              ? t('auth.verify.invalid_link', 'This verification link is invalid or has expired.')
+              : getErrorMessage(err),
+          );
         }
       });
   }, [token, t]);
@@ -152,7 +162,7 @@ function VerifyEmailContent(): JSX.Element {
               </button>
             </AuthNotice>
           ) : (
-            <form onSubmit={handleResend} className={skin.form} data-auth="form">
+            <form method="post" onSubmit={handleResend} className={skin.form} data-auth="form">
               <p className="text-sm">
                 {t(
                   'auth.verify.resend_prompt',

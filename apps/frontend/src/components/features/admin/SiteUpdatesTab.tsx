@@ -372,7 +372,7 @@ export function SiteUpdatesTab() {
         <form
           aria-labelledby={fieldId('composer-title')}
           onSubmit={(e) => e.preventDefault()}
-          className={`${PANEL} animate-admin-reveal mb-4 max-w-5xl`}
+          className={`${PANEL} animate-admin-reveal mb-4`}
         >
           <div className="flex items-start justify-between gap-3 border-b border-gray-100 px-4 py-3">
             <div className="min-w-0">
@@ -477,7 +477,7 @@ export function SiteUpdatesTab() {
                 </div>
                 <div className="min-w-0">
                   <label htmlFor={fieldId('link-label')} className={FORM_LABEL}>
-                    Link Label (optional)
+                    Link label (optional)
                   </label>
                   <input
                     id={fieldId('link-label')}

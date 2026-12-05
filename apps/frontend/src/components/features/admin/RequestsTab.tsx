@@ -391,7 +391,7 @@ function SearchInput({
   // input shows, so actions like Refresh/Export never read a stale value. The
   // per-keystroke fetch is debounced in the parent instead (see loadRequests).
   return (
-    <div className="relative flex-1 min-w-[160px]">
+    <div className="relative min-w-[160px] flex-1 sm:min-w-[200px]">
       <svg
         className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500"
         fill="none"
@@ -415,7 +415,7 @@ function SearchInput({
         }}
         placeholder={placeholder}
         aria-label={placeholder}
-        className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-3 text-[13px] placeholder:text-gray-500 transition-shadow focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900/5"
+        className="h-8 w-full rounded-lg border border-gray-200 bg-white pl-9 pr-3 text-[13px] placeholder:text-gray-500 transition-shadow focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900/5"
       />
     </div>
   );
@@ -1015,7 +1015,7 @@ export function RequestsTab({
             setReqOffset(0);
           }}
           onSubmit={flushFilterSearch}
-          placeholder="Filter by user ID, name, or email…"
+          placeholder="Search user ID, name, or email…"
         />
         <SearchInput
           value={reqModelFilter}
@@ -1164,7 +1164,7 @@ export function RequestsTab({
             type="button"
             onClick={handleClearErrors}
             disabled={clearingErrors}
-            className="ml-auto rounded-lg border border-red-200 bg-white px-3 py-2 text-[13px] font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50"
+            className="ml-auto h-8 rounded-lg border border-red-200 bg-white px-3 text-[13px] font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50"
           >
             {clearingErrors ? 'Clearing…' : 'Clear errors…'}
           </button>
@@ -1173,7 +1173,7 @@ export function RequestsTab({
         <button
           type="button"
           onClick={() => setShowExportPanel((v) => !v)}
-          className={`${isBatch ? 'ml-auto ' : ''}rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] font-medium text-gray-600 transition-colors hover:bg-gray-50`}
+          className={`${isBatch ? 'ml-auto ' : ''}h-8 rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-600 transition-colors hover:bg-gray-50`}
         >
           Export JSONL
         </button>

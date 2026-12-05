@@ -92,7 +92,7 @@ export function ModelTokenTable({
   // The last column has the padding of the table's edge, as the first one has.
   const pad = (column: ModelTokenColumn) => (column === shown[shown.length - 1] ? 'px-4' : 'px-3');
   return (
-    <div className={look.frame ?? 'rounded-xl border overflow-hidden'}>
+    <div className={look.frame ?? 'rounded-xl border border-gray-200 bg-white overflow-hidden'}>
       {title !== undefined && (
         <div
           className={look.title ?? 'bg-gray-50 px-4 py-2 text-[13px] font-semibold text-gray-900'}
@@ -100,39 +100,41 @@ export function ModelTokenTable({
           {title}
         </div>
       )}
-      <table className={look.table ?? 'w-full text-[12px]'}>
-        <thead className={look.head ?? 'text-gray-500'}>
-          <tr className={look.headRow ?? 'border-t'}>
-            <th scope="col" className={look.modelHead ?? 'text-left px-4 py-2'}>
-              {t('console.tokens.model', 'Model')}
-            </th>
-            {shown.map((column) => (
-              <th
-                key={column}
-                scope="col"
-                className={look.numberHead ?? `text-right ${pad(column)} py-2`}
-              >
-                {header[column]}
+      <div className="overflow-x-auto">
+        <table className={look.table ?? 'w-full text-[12px]'}>
+          <thead className={look.head ?? 'text-gray-500'}>
+            <tr className={look.headRow ?? 'border-t border-gray-200'}>
+              <th scope="col" className={look.modelHead ?? 'text-left px-4 py-2'}>
+                {t('console.tokens.model', 'Model')}
               </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.model_id} className={look.row ?? 'border-t'}>
-              <td className={look.modelCell ?? 'px-4 py-2 text-gray-900'}>{row.model_id}</td>
               {shown.map((column) => (
-                <td
+                <th
                   key={column}
-                  className={look.numberCell ?? `${pad(column)} py-2 text-right tabular-nums`}
+                  scope="col"
+                  className={look.numberHead ?? `text-right ${pad(column)} py-2`}
                 >
-                  {cell(row, column)}
-                </td>
+                  {header[column]}
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.model_id} className={look.row ?? 'border-t border-gray-100'}>
+                <td className={look.modelCell ?? 'px-4 py-2 text-gray-900'}>{row.model_id}</td>
+                {shown.map((column) => (
+                  <td
+                    key={column}
+                    className={look.numberCell ?? `${pad(column)} py-2 text-right tabular-nums`}
+                  >
+                    {cell(row, column)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

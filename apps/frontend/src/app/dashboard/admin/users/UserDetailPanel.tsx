@@ -28,6 +28,7 @@ import { UserRecentRequests } from './UserRecentRequests';
 import { UserPortraitsPanel } from './UserPortraitsPanel';
 import { UserUsageInsights } from './UserUsageInsights';
 import { UserTagsSection } from './UserTagsSection';
+import { TIER_LABELS } from './filters/TierFilter';
 import {
   BUTTON_DANGER,
   BUTTON_PRIMARY,
@@ -37,9 +38,9 @@ import {
   SECTION,
 } from './ui';
 
-const ROLE_OPTIONS = ['free', 'pro', 'internal', 'admin'].map((role) => ({
+const ROLE_OPTIONS = (['free', 'pro', 'internal', 'admin'] as const).map((role) => ({
   value: role,
-  label: role,
+  label: TIER_LABELS[role],
 }));
 
 export function relTime(s: string | null): string {
@@ -87,7 +88,7 @@ export function NoteIcon({ className = '' }: { className?: string }) {
 /** One figure in a stat strip: label, value and an optional caption. */
 function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
-    <div className="min-w-0 px-4 py-3">
+    <div className="min-w-0 bg-white px-4 py-3">
       <div className="text-[11px] font-medium text-gray-500">{label}</div>
       <div className="mt-0.5 truncate text-[18px] font-semibold tabular-nums text-gray-900">
         {value}
@@ -149,7 +150,7 @@ function ActivityStats({ userId, initial }: { userId: string; initial: ActivityS
   }
 
   return (
-    <div className="grid grid-cols-2 divide-x divide-gray-100 border-t border-gray-100 sm:grid-cols-4">
+    <div className="grid grid-cols-3 gap-px border-t border-gray-100 bg-gray-100">
       <Stat
         label="Avg turns"
         value={data.avg_turns != null ? data.avg_turns.toFixed(1) : '—'}
@@ -371,7 +372,7 @@ function AccountSettings({
     >
       <div className={FIELD_LABEL}>Account settings</div>
 
-      <div className="flex flex-wrap items-end gap-3">
+      <div className="flex flex-wrap items-start gap-3">
         <label className="block">
           <div className="mb-1 text-[11px] font-medium text-gray-500">Role</div>
           {/* A choice only changes the draft. */}
@@ -498,6 +499,7 @@ function AccountSettings({
         busy={confirmation.savingKey === 'account settings'}
         held={confirmation.busy}
         error={saveError}
+        blocked={invalidQuota ? 'Fix the daily quota before saving.' : null}
         inPlace
       />
     </section>
@@ -764,7 +766,9 @@ function TwoFactorReset({
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
       <div>
-        <div className="text-[13px] font-medium text-gray-900">Two-factor authentication</div>
+        <div className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
+          Two-factor authentication
+        </div>
         <p className="text-[12px] text-gray-500">
           This account has an authenticator app. Remove it if they lost the device.
         </p>
@@ -961,7 +965,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             </div>
           ))}
         </div>
-        <div className="grid grid-cols-2 divide-x divide-gray-100 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-px bg-gray-100 sm:grid-cols-4">
           <Stat
             label="Today"
             value={money.value(detail, 'usage_today', { maximumFractionDigits: 2 })}
@@ -1108,7 +1112,9 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
           {u.status === 'active' && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
               <div>
-                <div className="text-[13px] font-medium text-gray-900">Account access</div>
+                <div className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
+                  Account access
+                </div>
                 <p className="text-[12px] text-gray-500">
                   Suspend blocks sign-in and API use; delete revokes keys and sessions.
                 </p>
@@ -1193,7 +1199,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             onSave={(next) => onUpdate({ admin_note: next })}
             header={
               <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-gray-900">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-gray-500">
                   <NoteIcon className="h-3.5 w-3.5 text-amber-500" />
                   Admin note
                 </div>

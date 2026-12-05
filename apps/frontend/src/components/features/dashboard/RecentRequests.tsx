@@ -1,7 +1,7 @@
 'use client';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { useApiKeys, useRecentRequests } from '@/lib/hooks';
 import { DragScrollArea } from '@/components/ui/DragScrollArea';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
@@ -11,6 +11,19 @@ import { useT, type Translate } from '@/components/providers/useT';
 import { useFormatter, type Formatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { Select } from '@/components/ui/Select';
+
+/** A human label for an internal provider/adapter key. */
+function adapterLabel(provider: string): string {
+  const labels: Record<string, string> = {
+    openai_compat: 'OpenAI-compatible',
+    router: 'Gateway router',
+    anthropic: 'Anthropic',
+    openrouter: 'OpenRouter',
+    gemini: 'Gemini',
+    claude: 'Claude',
+  };
+  return labels[provider] ?? provider;
+}
 
 const PAGE_SIZE = 20;
 
@@ -67,14 +80,64 @@ function formatLatency(latencyMs: number | null | undefined): string {
   return `${Math.round(latencyMs).toLocaleString()}ms`;
 }
 
-function DetailStat({ label, value }: { label: string; value: string }): JSX.Element {
+function DetailStat({ label, value }: { label: string; value: ReactNode }): JSX.Element {
   return (
-    <div className="rounded-xl bg-white/90 px-3 py-3 shadow-sm ring-1 ring-inset ring-gray-200">
+    <div className="rounded-xl bg-white/90 px-2.5 py-2 shadow-sm ring-1 ring-inset ring-gray-200 sm:px-3 sm:py-3">
       <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-gray-500">
         {label}
       </div>
       <div className="mt-1 break-words text-sm font-semibold text-gray-900">{value}</div>
     </div>
+  );
+}
+
+/** A compact Copy button for a value that overflows on a narrow screen. */
+function CopyButton({ value, label }: { value: string; label: string }): JSX.Element {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // No clipboard on a plain-http console: the id is still selectable.
+    }
+  };
+  return (
+    <button
+      type="button"
+      onClick={() => void copy()}
+      title={copied ? 'Copied' : label}
+      aria-label={copied ? 'Copied' : label}
+      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+    >
+      {copied ? (
+        <svg
+          aria-hidden="true"
+          className="h-3.5 w-3.5 text-green-600"
+          fill="none"
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+        >
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+        </svg>
+      ) : (
+        <svg
+          aria-hidden="true"
+          className="h-3.5 w-3.5"
+          fill="none"
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+        >
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeWidth={2}
+            d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+          />
+        </svg>
+      )}
+    </button>
   );
 }
 
@@ -107,11 +170,20 @@ function RequestRow({
   return (
     <>
       <tr
-        className="border-b border-gray-100 hover:bg-gray-50/60 cursor-pointer transition-colors"
+        className="border-b border-gray-100 hover:bg-gray-50/60 cursor-pointer transition-colors last:border-b-0"
         onClick={() => setExpanded(!expanded)}
       >
         <td className="py-3 pl-4 pr-3 text-sm sm:pl-6">
           <div className="flex items-center gap-2">
+            <svg
+              aria-hidden="true"
+              className={`h-3 w-3 shrink-0 text-gray-400 transition-transform ${expanded ? 'rotate-90' : ''}`}
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+            </svg>
             <span
               className="block max-w-[180px] truncate font-medium text-gray-900 sm:max-w-[260px]"
               title={req.model_id}
@@ -134,7 +206,7 @@ function RequestRow({
         <td className="whitespace-nowrap px-3 py-3 text-sm">
           <StatusBadge code={req.status_code} />
         </td>
-        <td className="whitespace-nowrap px-3 py-3 text-sm text-gray-600">
+        <td className="whitespace-nowrap px-3 py-3 text-sm tabular-nums text-gray-600">
           <div className="flex items-center gap-1">
             <span className="text-gray-500">↑</span>
             {formatTokens(req.prompt_tokens)}
@@ -175,7 +247,7 @@ function RequestRow({
             )}
           </div>
         </td>
-        <td className="whitespace-nowrap px-3 py-3 text-sm text-gray-600">
+        <td className="whitespace-nowrap px-3 py-3 text-right text-sm tabular-nums text-gray-600">
           {money.requestCost(req, true)}
         </td>
         <td className="whitespace-nowrap py-3 pl-3 pr-4 text-right text-xs text-gray-500 sm:pr-6">
@@ -183,7 +255,7 @@ function RequestRow({
         </td>
       </tr>
       {expanded && (
-        <tr className="border-b border-gray-100 bg-gray-50/40">
+        <tr className="border-b border-gray-100 bg-gray-50/40 last:border-b-0">
           <td colSpan={5} className="p-0">
             {/* As wide as the visible part of the table and pinned to its left
                 edge: on a phone the table scrolls sideways, and the details
@@ -195,16 +267,22 @@ function RequestRow({
                     <div className="text-[11px] font-medium uppercase tracking-[0.18em] text-gray-500">
                       {t('dashboard.requests.details', 'Request Details')}
                     </div>
-                    <div className="mt-2 break-all font-mono text-sm text-gray-700">
-                      {req.request_id}
+                    <div className="mt-2 flex items-center gap-1">
+                      <span className="min-w-0 break-all font-mono text-sm text-gray-700">
+                        {req.request_id}
+                      </span>
+                      <CopyButton
+                        value={req.request_id}
+                        label={t('dashboard.requests.copy_id', 'Copy request ID')}
+                      />
                     </div>
                   </div>
                   <div className="inline-flex w-fit items-center rounded-full bg-white px-2.5 py-1 text-[11px] font-medium text-gray-600 shadow-sm ring-1 ring-inset ring-gray-200">
-                    {req.provider}
+                    {adapterLabel(req.provider)}
                   </div>
                 </div>
 
-                <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-2 xl:grid-cols-4">
                   <DetailStat label={t('dashboard.requests.model', 'Model')} value={req.model_id} />
                   <DetailStat
                     label={t('dashboard.requests.latency', 'Latency')}
@@ -243,7 +321,21 @@ function RequestRow({
                   {keyLabel && (
                     <DetailStat
                       label={t('dashboard.requests.api_key', 'API Key')}
-                      value={keyLabel}
+                      value={(() => {
+                        const match = keyLabel.match(/^(.*) \((.+)\)$/);
+                        if (!match) return keyLabel;
+                        return (
+                          <>
+                            <span className="block break-words">{match[1]}</span>
+                            <span
+                              className="mt-0.5 block truncate font-mono text-xs font-normal text-gray-500"
+                              title={match[2]}
+                            >
+                              {match[2]}
+                            </span>
+                          </>
+                        );
+                      })()}
                     />
                   )}
                 </div>
@@ -387,41 +479,46 @@ export function RecentRequests(): JSX.Element {
 
       {!isLoading && data && data.requests.length > 0 && (
         <>
-          <DragScrollArea
-            className="-mx-4 [container-type:inline-size] sm:-mx-6"
-            ariaLabel={t('dashboard.requests.table_label', 'Recent requests table')}
-          >
-            <table className="min-w-full">
-              <thead>
-                <tr className="border-b border-gray-200">
-                  <th className="py-2.5 pl-4 pr-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 sm:pl-6">
-                    {t('dashboard.requests.model', 'Model')}
-                  </th>
-                  <th className="px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-gray-500">
-                    {t('dashboard.requests.status', 'Status')}
-                  </th>
-                  <th className="px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-gray-500">
-                    {t('dashboard.requests.tokens', 'Tokens')}
-                  </th>
-                  <th className="px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-gray-500">
-                    {t('dashboard.requests.cost', 'Cost')}
-                  </th>
-                  <th className="py-2.5 pl-3 pr-4 text-right text-xs font-medium uppercase tracking-wider text-gray-500 sm:pr-6">
-                    {t('dashboard.requests.time', 'Time')}
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.requests.map((req) => (
-                  <RequestRow
-                    key={req.request_id}
-                    req={req}
-                    keyLabel={req.key_prefix ? labelOf(req.key_prefix) : null}
-                  />
-                ))}
-              </tbody>
-            </table>
-          </DragScrollArea>
+          <div className="relative">
+            <DragScrollArea
+              className="-mx-4 [container-type:inline-size] sm:-mx-6"
+              ariaLabel={t('dashboard.requests.table_label', 'Recent requests table')}
+            >
+              <table className="min-w-full">
+                <thead>
+                  <tr className="border-b border-gray-200">
+                    <th className="py-2.5 pl-4 pr-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 sm:pl-6">
+                      {t('dashboard.requests.model', 'Model')}
+                    </th>
+                    <th className="px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-gray-500">
+                      {t('dashboard.requests.status', 'Status')}
+                    </th>
+                    <th className="px-3 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-gray-500">
+                      {t('dashboard.requests.tokens', 'Tokens')}
+                    </th>
+                    <th className="px-3 py-2.5 text-right text-xs font-medium uppercase tracking-wider text-gray-500">
+                      {t('dashboard.requests.cost', 'Cost')}
+                    </th>
+                    <th className="py-2.5 pl-3 pr-4 text-right text-xs font-medium uppercase tracking-wider text-gray-500 sm:pr-6">
+                      {t('dashboard.requests.time', 'Time')}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.requests.map((req) => (
+                    <RequestRow
+                      key={req.request_id}
+                      req={req}
+                      keyLabel={req.key_prefix ? labelOf(req.key_prefix) : null}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </DragScrollArea>
+            <p aria-hidden="true" className="mt-1 text-center text-[11px] text-gray-500 sm:hidden">
+              {t('dashboard.requests.scroll_hint', 'Swipe to see cost and time →')}
+            </p>
+          </div>
 
           {/* Pagination */}
           {totalPages > 1 && (

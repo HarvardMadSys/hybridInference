@@ -892,7 +892,7 @@ export function useConfigurationEditor({
       title: 'Download backup with secret values?',
       confirmLabel: 'Download',
       busyLabel: 'Downloading…',
-      tone: 'danger',
+      tone: 'default',
       body: (
         <div className="space-y-2">
           <p>
@@ -1380,7 +1380,13 @@ export function ConfigCategorySection({
       <div className="mb-3">
         <div className="flex flex-wrap items-center gap-2">
           <h2 id={headingId} className="text-[14px] font-semibold text-gray-900">
-            {group.label}
+            {tag ? group.label.replace(/ \(advanced\)$/, '') : group.label}
+            {tag && group.label !== group.label.replace(/ \(advanced\)$/, '') ? (
+              <>
+                {' '}
+                <span className="sr-only">(advanced)</span>
+              </>
+            ) : null}
           </h2>
           {tag ? (
             <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600">
@@ -1547,7 +1553,7 @@ export function AddVariableControl({ editor }: { editor: ConfigurationEditor }) 
     );
   }
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2">
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2">
       <p className="text-[12px] text-gray-600">
         A <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in a configuration
         file that is not listed here needs a variable of its own.
@@ -1572,7 +1578,7 @@ export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEd
   const busy = editor.backupConfirmation.busy;
   return (
     <AdminSection
-      title="Backup & Restore"
+      title="Backup & restore"
       description="A backup holds the configuration, custom providers and their API keys, routes and runtime settings. It names each secret without its value, and restoring it keeps this deployment's secrets; a backup with secret values holds them in plain text and asks for your password. Restoring replaces everything else, and lists any change to security settings for you to confirm with your password."
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -1756,7 +1762,7 @@ function AddVariableForm({
         For a <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in a
         configuration file that is not listed here.
       </p>
-      <div className="mt-4 grid max-w-3xl gap-3 sm:grid-cols-2">
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <div>
           <label htmlFor={`${baseId}-name`} className={FORM_LABEL}>
             Name
@@ -1834,7 +1840,7 @@ function AddVariableForm({
         </button>
         <button
           type="submit"
-          disabled={saving || reloading}
+          disabled={saving || reloading || !name.trim() || value.trim() === ''}
           aria-busy={saving || reloading || undefined}
           className={BUTTON_PRIMARY}
         >

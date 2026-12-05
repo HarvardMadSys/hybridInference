@@ -48,6 +48,7 @@ export function Header() {
   const menuId = useId();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLElement>(null);
 
   // Arriving on another page closes the list.
   useEffect(() => {
@@ -63,6 +64,19 @@ export function Header() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
+  }, [menuOpen]);
+
+  // One menu at a time on a phone: a press anywhere outside this list closes
+  // it, including on the account button, whose own popover opens next.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (navRef.current?.contains(target) || menuButtonRef.current?.contains(target)) return;
+      setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer);
+    return () => document.removeEventListener('pointerdown', onPointer);
   }, [menuOpen]);
 
   // The status page is linked from the footer only.
@@ -219,6 +233,7 @@ export function Header() {
       </div>
       {hasMenu && menuOpen && (
         <nav
+          ref={navRef}
           id={menuId}
           aria-label={t('chrome.header.menu', 'Menu')}
           className="basis-full border-t border-gray-200 pt-2 md:hidden"

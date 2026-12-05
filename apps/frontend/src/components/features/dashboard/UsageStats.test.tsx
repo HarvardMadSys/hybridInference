@@ -83,7 +83,7 @@ describe('UsageStats help', () => {
   it('opens on a press rather than only on hover, and closes on Escape', () => {
     mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
     render(<UsageStats />);
-    const button = screen.getByRole('button', { name: 'About Output Tokens' });
+    const button = screen.getByRole('button', { name: 'About Output tokens' });
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     expect(button).toHaveAttribute('aria-expanded', 'false');
 

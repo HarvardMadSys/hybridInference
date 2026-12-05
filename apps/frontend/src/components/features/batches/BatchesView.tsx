@@ -455,7 +455,7 @@ function BatchesManager({
           {!cannotSubmit && (
             <Link
               href="/dashboard/batches/new"
-              className="inline-flex items-center rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+              className="inline-flex items-center rounded-lg bg-black px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-gray-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2"
             >
               {t('batches.create.button', 'Create batch')}
             </Link>
@@ -503,6 +503,7 @@ function BatchesManager({
             aria-label={t('batches.filter.status', 'Status')}
             value={category}
             onValueChange={setCategory}
+            size="lg"
             options={[
               { value: '', label: t('batches.filter.all', 'All') },
               ...BATCH_CATEGORIES.map((value) => ({ value, label: categoryLabel(value, t) })),

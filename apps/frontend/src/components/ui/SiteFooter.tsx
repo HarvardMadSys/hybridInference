@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { Fragment } from 'react';
-import { BuildInfo } from '@/components/ui/BuildInfo';
+import { BuildInfo, hasBuildInfo } from '@/components/ui/BuildInfo';
 import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { useConsoleWidth } from '@/components/ui/consoleWidth';
@@ -137,13 +137,13 @@ export function SiteFooter(): JSX.Element {
     });
   }
 
-  entries.push({ key: 'build', node: <BuildInfo /> });
+  if (hasBuildInfo()) entries.push({ key: 'build', node: <BuildInfo /> });
 
   return (
     <footer
       className={`mx-auto w-full ${consoleWidth} px-4 py-6 text-center text-sm text-gray-500 sm:px-6`}
     >
-      <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 sm:gap-x-3 sm:gap-y-1">
+      <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 [&>a]:inline-flex [&>a]:min-h-8 [&>a]:items-center sm:gap-x-3 sm:gap-y-1">
         {entries.map((entry, index) => (
           <Fragment key={entry.key}>
             {index > 0 && (

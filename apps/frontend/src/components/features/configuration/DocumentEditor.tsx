@@ -100,7 +100,7 @@ export function DocumentEditor({
   }
 
   return (
-    <div className="max-w-4xl">
+    <div>
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -120,7 +120,7 @@ export function DocumentEditor({
                   : undefined
               }
               onClick={() => choose(option)}
-              className={`rounded px-2.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex min-h-8 items-center rounded px-2.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 shown === option
                   ? 'bg-white text-gray-900 shadow-sm'
                   : 'text-gray-500 hover:text-gray-900'

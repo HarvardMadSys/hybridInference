@@ -2371,6 +2371,7 @@ describe('reset and custom variables', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
     const form = screen.getByRole('form', { name: 'Add variable' });
     fireEvent.change(within(form).getByLabelText('Name'), { target: { value: '1BAD' } });
+    fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'x' } });
     fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
     expect(await within(form).findByRole('alert')).toHaveTextContent(/environment-variable name/);
 

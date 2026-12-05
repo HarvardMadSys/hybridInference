@@ -255,7 +255,7 @@ export function UsageInsightsSettingsSection({
       {loading ? (
         <AdminLoading size="sm" />
       ) : settings ? (
-        <div className={`${PANEL} max-w-3xl space-y-4 p-4`}>
+        <div className={`${PANEL} space-y-4 p-4`}>
           <fieldset className="space-y-1.5">
             <legend className={FORM_LABEL}>Runs on</legend>
             <div className="flex flex-wrap gap-4 text-[13px] text-gray-900">

@@ -38,7 +38,8 @@ export const NEUTRAL_AUTH_APPEARANCE: AuthAppearance = {
     'mt-1.5 w-full rounded-lg border bg-white px-4 py-2.5 text-sm shadow-sm transition-all duration-200 placeholder:text-gray-500 hover:border-red-400 border-red-300 focus:border-red-500 focus:ring-2 focus:ring-red-500/20',
   hint: 'mt-1.5 block text-xs text-gray-500',
   error: 'mt-1.5 block text-xs text-red-600',
-  linkButton: 'text-sm font-medium text-blue-600 hover:text-blue-700',
+  linkButton:
+    'inline-flex min-h-8 items-center text-sm font-medium text-blue-600 hover:text-blue-700',
   // Match the shared Button's default appearance at full form width.
   submit:
     'inline-flex h-10 w-full items-center justify-center rounded-md bg-black px-4 text-sm font-medium text-white shadow-sm transition-colors duration-200 hover:bg-gray-800 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-black focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50',

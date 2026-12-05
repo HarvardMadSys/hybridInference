@@ -21,6 +21,24 @@ export function CheckIcon({ className = 'h-3 w-3' }: { className?: string }): JS
   );
 }
 
+/** The return affordance on a completed step: this goes back, it is not a label. */
+function BackIcon({ className = 'h-3 w-3' }: { className?: string }): JSX.Element {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M11 5l-5 5 5 5M6 10h9" />
+    </svg>
+  );
+}
+
 /**
  * Where the visitor is in sign-up: the confirmations, then the account form.
  *
@@ -65,7 +83,7 @@ export function SignupSteps({
                 active ? 'text-gray-900' : done ? 'text-emerald-700' : 'text-gray-500'
               }`}
             >
-              {done ? <CheckIcon /> : null}
+              {done ? onBack ? <BackIcon /> : <CheckIcon /> : null}
               {step.label}
             </span>
           </>
@@ -76,7 +94,7 @@ export function SignupSteps({
               <button
                 type="button"
                 onClick={onBack}
-                className="block w-full rounded text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 [&:hover>span:last-child]:underline [&>span:last-child]:underline-offset-4"
+                className="flex min-h-8 w-full flex-col justify-center rounded text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 [&:hover>span:last-child]:underline [&>span:last-child]:underline-offset-4"
                 aria-label={t('auth.signup.review_agreements', 'Review agreements')}
               >
                 {content}

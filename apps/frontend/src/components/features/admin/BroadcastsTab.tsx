@@ -53,6 +53,20 @@ import {
 /** Every account role, lowest first. A new broadcast targets all of them. */
 const BROADCAST_ROLES: readonly Role[] = ['free', 'pro', 'internal', 'admin'];
 
+const ROLE_LABELS: Record<string, string> = {
+  free: 'Free',
+  pro: 'Pro',
+  internal: 'Internal',
+  admin: 'Admin',
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  active: 'Active',
+  suspended: 'Suspended',
+  pending_approval: 'Pending approval',
+  rejected: 'Rejected',
+};
+
 function relTime(s: string | null): string {
   if (!s) return 'Never';
   const ms = Date.now() - new Date(s).getTime();
@@ -564,7 +578,7 @@ export function BroadcastsTab() {
                               )
                             }
                           />
-                          {role}
+                          {ROLE_LABELS[role] ?? role}
                         </label>
                       ))}
                     </div>
@@ -589,7 +603,7 @@ export function BroadcastsTab() {
                               )
                             }
                           />
-                          {status.replace('_', ' ')}
+                          {STATUS_LABELS[status] ?? status}
                         </label>
                       ))}
                     </div>
@@ -607,7 +621,7 @@ export function BroadcastsTab() {
                     min="0"
                     step="0.01"
                     className={isSpendInvalid ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD}
-                    placeholder={`e.g. 5 — only users who spent more than ${money.symbol}5 today`}
+                    placeholder="e.g. 5"
                     value={bcMinSpendToday}
                     aria-invalid={isSpendInvalid || undefined}
                     aria-describedby={`${isSpendInvalid ? `${fieldId('min-spend-error')} ` : ''}${fieldId('min-spend-hint')}`}
@@ -629,7 +643,7 @@ export function BroadcastsTab() {
 
                 {/* Schedule toggle */}
                 <fieldset>
-                  <legend className={FORM_LABEL}>Send Timing</legend>
+                  <legend className={FORM_LABEL}>Send timing</legend>
                   <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
                     <label className="flex items-center gap-2 text-[13px] text-gray-700">
                       <input

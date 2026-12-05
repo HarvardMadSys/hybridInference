@@ -159,7 +159,7 @@ export function EmailBindForm({
       type="submit"
       className={isNeutral ? skin.submit.replace(/\bw-full\b/, '') : skin.submit}
       data-auth="submit"
-      disabled={loading}
+      disabled={loading || isUnchangedCurrent}
       aria-busy={loading}
     >
       {submitLabel}

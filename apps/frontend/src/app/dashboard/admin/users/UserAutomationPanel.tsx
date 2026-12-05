@@ -5,6 +5,7 @@ import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { getUserAutomationScore } from '@/lib/api/admin';
 import type { UserAutomationScore } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { BUTTON_SECONDARY } from './ui';
 import { bandStyle, DETAIL_LABELS, SIGNAL_LABELS } from './lib/automation';
 
 function fmtMetric(value: number | null): string {
@@ -118,7 +119,7 @@ export function UserAutomationPanel({ userId }: { userId: string }) {
           type="button"
           onClick={run}
           disabled={loading}
-          className="rounded-md border border-gray-200 bg-white px-2 py-1 text-[11px] text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+          className={`${BUTTON_SECONDARY} whitespace-nowrap`}
         >
           {loading ? 'Computing…' : score ? 'Recompute' : 'Compute automation score'}
         </button>

@@ -188,7 +188,7 @@ describe('BroadcastsTab', () => {
       expect(screen.getByLabelText('Minimum spend today (USD)')).toBeInTheDocument();
       const roles = screen.getByRole('group', { name: 'Roles' });
       // Every role, pro included, receives the broadcast unless it is unticked.
-      for (const role of ['free', 'pro', 'internal', 'admin']) {
+      for (const role of ['Free', 'Pro', 'Internal', 'Admin']) {
         expect(within(roles).getByRole('checkbox', { name: role })).toBeChecked();
       }
       expect(screen.getByRole('group', { name: 'Statuses' })).toBeInTheDocument();
@@ -375,7 +375,7 @@ describe('BroadcastsTab', () => {
       await screen.findByText(/match your filters/);
 
       // Changing the audience makes that count stale: it is hidden and recounted.
-      fireEvent.click(screen.getByLabelText('free'));
+      fireEvent.click(screen.getByLabelText('Free'));
       expect(screen.queryByText(/match your filters/)).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
 
