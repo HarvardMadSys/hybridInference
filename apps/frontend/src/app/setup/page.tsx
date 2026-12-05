@@ -142,7 +142,7 @@ export default function SetupPage() {
                     ? 'font-semibold text-gray-900'
                     : state === 'done'
                       ? 'text-gray-500'
-                      : 'text-gray-400'
+                      : 'text-gray-500'
                 }`}
               >
                 <span

@@ -395,6 +395,10 @@
     "source": "Send verification email",
     "text": "发送验证邮件"
   },
+  "auth.email_bind.sending": {
+    "source": "Sending…",
+    "text": "发送中…"
+  },
   "auth.email_bind.sent": {
     "source": "Verification email sent to {email}. Click the link in your inbox to finish verifying.",
     "text": "验证邮件已发送到 {email}，点开邮件里的链接就能完成验证。"

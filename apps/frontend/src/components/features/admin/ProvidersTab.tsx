@@ -140,13 +140,13 @@ function ProviderCard({
           </div>
           <div className="flex items-center gap-3">
             <span
-              className={`tabular-nums text-[11px] ${provider.key_configured ? 'text-gray-500' : 'text-gray-400'}`}
+              className={`tabular-nums text-[11px] ${provider.key_configured ? 'text-gray-500' : 'text-gray-500'}`}
             >
               {provider.key_masked ?? 'Not configured'}
             </span>
             {provider.key_ref && (
               <div className="flex items-center gap-1">
-                <span className="text-[10px] uppercase tracking-wide text-gray-400">Key</span>
+                <span className="text-[10px] uppercase tracking-wide text-gray-500">Key</span>
                 <ProviderToggle
                   disabled={provider.key_disabled}
                   busy={keyBusy}
@@ -157,7 +157,7 @@ function ProviderCard({
               </div>
             )}
             <div className="flex items-center gap-1">
-              <span className="text-[10px] uppercase tracking-wide text-gray-400">Provider</span>
+              <span className="text-[10px] uppercase tracking-wide text-gray-500">Provider</span>
               <ProviderToggle
                 disabled={provider.disabled}
                 busy={busy}
@@ -178,7 +178,7 @@ function ProviderCard({
               provider.ok
                 ? 'text-emerald-700'
                 : provider.error === 'not_configured' || provider.error === 'probe_unavailable'
-                  ? 'text-gray-400'
+                  ? 'text-gray-500'
                   : 'text-red-600'
             }`}
           >
@@ -186,7 +186,7 @@ function ProviderCard({
           </p>
         ) : provider.ok ? (
           provider.usages.length === 0 ? (
-            <p className="mt-3 text-[12px] text-gray-400">No usage data returned.</p>
+            <p className="mt-3 text-[12px] text-gray-500">No usage data returned.</p>
           ) : (
             <div className="mt-3 space-y-3">
               {provider.usages.map((u, i) => {
@@ -198,7 +198,7 @@ function ProviderCard({
                       <span className="tabular-nums text-gray-700">
                         {formatNum(u.used)}
                         {u.limit != null && ` / ${formatNum(u.limit)}`} {u.unit}
-                        {p != null && <span className="ml-1 text-gray-400">({p.toFixed(0)}%)</span>}
+                        {p != null && <span className="ml-1 text-gray-500">({p.toFixed(0)}%)</span>}
                       </span>
                     </div>
                     {p != null && (
@@ -212,7 +212,7 @@ function ProviderCard({
                       </div>
                     )}
                     {u.reset_at && (
-                      <p className="mt-1 text-[11px] text-gray-400">
+                      <p className="mt-1 text-[11px] text-gray-500">
                         Resets at{' '}
                         {new Date(u.reset_at).toLocaleString('en-US', {
                           year: 'numeric',
@@ -230,7 +230,7 @@ function ProviderCard({
             </div>
           )
         ) : (
-          <p className="mt-3 text-[12px] text-gray-400">{unavailableMessage(provider)}</p>
+          <p className="mt-3 text-[12px] text-gray-500">{unavailableMessage(provider)}</p>
         )}
       </div>
     </div>

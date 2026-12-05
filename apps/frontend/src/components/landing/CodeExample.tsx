@@ -47,7 +47,7 @@ export function CodeExample(): JSX.Element | null {
       />
 
       <div
-        className={`relative ${LANDING_SECTION_BODY} overflow-hidden rounded-2xl border border-gray-800 bg-gray-900 shadow-sm`}
+        className={`console-dark-island relative ${LANDING_SECTION_BODY} overflow-hidden rounded-2xl border border-gray-800 bg-gray-900 shadow-sm`}
       >
         <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
           <div className="flex items-center gap-3">

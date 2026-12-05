@@ -111,7 +111,7 @@ export function SettingsNav<K extends string>({
             {heading ? (
               <p
                 aria-hidden="true"
-                className="hidden px-3 pb-1 pt-4 text-[11px] font-medium uppercase tracking-wide text-gray-400 lg:block"
+                className="hidden px-3 pb-1 pt-4 text-[11px] font-medium uppercase tracking-wide text-gray-500 lg:block"
               >
                 {heading}
               </p>

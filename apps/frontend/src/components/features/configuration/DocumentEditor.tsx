@@ -348,7 +348,7 @@ function FieldRow({
         <span className="min-w-0 font-mono text-[12px] text-gray-800 [overflow-wrap:anywhere] sm:pt-1.5">
           <PathLabel field={field} />
         </span>
-        <p className="min-w-0 text-[12px] text-gray-400 sm:pt-1.5">
+        <p className="min-w-0 text-[12px] text-gray-500 sm:pt-1.5">
           {field.text === '[]'
             ? 'An empty list. Add its items in JSON.'
             : 'Empty. Add its keys in JSON.'}
@@ -366,7 +366,7 @@ function FieldRow({
           <PathLabel field={field} />
         </label>
         {hint ? (
-          <span id={hintId} className="ml-1.5 whitespace-nowrap text-[11px] text-gray-400">
+          <span id={hintId} className="ml-1.5 whitespace-nowrap text-[11px] text-gray-500">
             {hint}
           </span>
         ) : null}

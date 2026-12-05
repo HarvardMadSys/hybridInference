@@ -96,7 +96,7 @@ function StatusTabs({
           {tab.count === undefined ? null : (
             <>
               {' '}
-              <span className="ml-0.5 tabular-nums text-gray-400">{tab.count}</span>
+              <span className="ml-0.5 tabular-nums text-gray-500">{tab.count}</span>
             </>
           )}
         </button>
@@ -112,7 +112,7 @@ function StatusTabs({
  * column under its heading.
  */
 function ShareCell({ share }: { share: number | null }) {
-  if (share === null) return <span className="text-gray-400">—</span>;
+  if (share === null) return <span className="text-gray-500">—</span>;
   const percent = Math.round(share * 100);
   // Anything spent draws enough to be seen, also a share that rounds to 0%.
   const width = share > 0 ? Math.max(3, Math.min(100, share * 100)) : 0;
@@ -149,7 +149,7 @@ function MonthCell({ organization }: { organization: OrganizationListItem }) {
         <span aria-hidden="true" className="w-16 shrink-0" />
         <span className="min-w-[7.5rem] whitespace-nowrap text-right tabular-nums text-gray-700">
           {spentText}
-          <span className="text-gray-400"> / no limit</span>
+          <span className="text-gray-500"> / no limit</span>
         </span>
       </span>
     );

@@ -301,7 +301,7 @@ function ModelsDialog({ member, onClose }: { member: OrganizationMember; onClose
       ) : (
         <div className="max-h-72 space-y-1.5 overflow-y-auto">
           {available.length === 0 && platformOff.length === 0 ? (
-            <p className="text-[12px] text-gray-400">
+            <p className="text-[12px] text-gray-500">
               {t('organization.models_dialog.none', 'The platform offers this member no model.')}
             </p>
           ) : null}
@@ -334,7 +334,7 @@ function ModelsDialog({ member, onClose }: { member: OrganizationMember; onClose
             >
               <input type="checkbox" className={CHECKBOX} checked={false} disabled readOnly />
               <span className="truncate font-medium">{model}</span>
-              <span className="ml-auto shrink-0 text-[11px] text-gray-400">
+              <span className="ml-auto shrink-0 text-[11px] text-gray-500">
                 {t(
                   'organization.models_dialog.platform_off',
                   'disabled by the platform administrator',

@@ -249,7 +249,7 @@ export function SignupPolicySection({
               {addingNow ? 'Adding…' : 'Add domain'}
             </button>
           </div>
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             Enter <code className="rounded bg-gray-100 px-1">example.com</code> for an exact match
             or <code className="rounded bg-gray-100 px-1">*.example.com</code> to allow any
             subdomain. <code className="rounded bg-gray-100 px-1">*.example.com</code> does not

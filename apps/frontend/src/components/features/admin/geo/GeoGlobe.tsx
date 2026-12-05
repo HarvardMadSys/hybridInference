@@ -193,7 +193,7 @@ function EmptyState({
           value={days}
         />
       </div>
-      <p className="mt-2 text-xs text-gray-400">Try a longer range.</p>
+      <p className="mt-2 text-xs text-gray-500">Try a longer range.</p>
     </div>
   );
 }

@@ -147,7 +147,7 @@ export function FormatExample() {
           aria-label={fill(t('batches.create.example.lines', 'Example file: {type}'), {
             type: typeLabel(type),
           })}
-          className="list-decimal divide-y divide-dashed divide-gray-200 bg-white py-1 pl-10 pr-3 font-mono text-xs leading-relaxed text-gray-800 marker:text-gray-400"
+          className="list-decimal divide-y divide-dashed divide-gray-200 bg-white py-1 pl-10 pr-3 font-mono text-xs leading-relaxed text-gray-800 marker:text-gray-500"
         >
           {sample.lines.map((line) => {
             const json = JSON.stringify(line);

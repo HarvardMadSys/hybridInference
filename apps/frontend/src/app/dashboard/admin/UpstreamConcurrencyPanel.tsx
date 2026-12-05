@@ -118,7 +118,7 @@ export function UpstreamConcurrencyPanel() {
         // Buckets are created by traffic, so an idle gateway legitimately has
         // none. Say that, rather than showing an empty table that reads as a
         // failed load.
-        <div className="mt-3 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-400">
+        <div className="mt-3 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
           No remote traffic yet — a provider key gets a limit the first time the gateway calls it.
         </div>
       ) : (
@@ -162,7 +162,7 @@ export function UpstreamConcurrencyPanel() {
                   </td>
                   <td
                     className={`px-3 py-2 text-right tabular-nums ${
-                      bucket.waiting > 0 ? 'font-medium text-amber-600' : 'text-gray-400'
+                      bucket.waiting > 0 ? 'font-medium text-amber-600' : 'text-gray-500'
                     }`}
                   >
                     {bucket.waiting}

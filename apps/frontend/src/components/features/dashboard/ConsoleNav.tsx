@@ -168,7 +168,7 @@ export function ConsoleNav() {
             className="flex items-center gap-1 border-gray-200 md:flex-col md:items-stretch md:border-t md:pt-5"
           >
             <span aria-hidden="true" className="mx-1 h-5 w-px bg-gray-200 md:hidden" />
-            <h2 className="hidden px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-gray-400 md:block">
+            <h2 className="hidden px-4 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-gray-500 md:block">
               {group.name}
             </h2>
             <ul

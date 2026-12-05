@@ -142,7 +142,7 @@ export function AdminLoading({
       className={`flex flex-col items-center justify-center gap-2 ${size === 'sm' ? 'py-8' : 'py-16'}`}
     >
       <AdminSpinner />
-      <p className="text-[12px] text-gray-400">{label}</p>
+      <p className="text-[12px] text-gray-500">{label}</p>
     </div>
   );
 }
@@ -169,7 +169,7 @@ export function AdminEmptyState({
       }
     >
       <p className="text-[13px] text-gray-500">{title}</p>
-      {children ? <div className="mt-1 text-[12px] text-gray-400">{children}</div> : null}
+      {children ? <div className="mt-1 text-[12px] text-gray-500">{children}</div> : null}
     </div>
   );
 }

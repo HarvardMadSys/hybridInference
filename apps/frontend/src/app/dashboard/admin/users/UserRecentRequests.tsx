@@ -45,11 +45,11 @@ function CacheHitCell({ req }: { req: AdminRecentRequestItem }) {
         <span className="text-gray-300">—</span>
       ) : (
         <>
-          <span className={hit > 0 ? 'text-gray-700' : 'text-gray-400'}>
+          <span className={hit > 0 ? 'text-gray-700' : 'text-gray-500'}>
             {hit.toLocaleString()}
           </span>
           {ratio != null && (
-            <span className="ml-1 text-[11px] text-gray-400">{formatHitRatio(ratio)}</span>
+            <span className="ml-1 text-[11px] text-gray-500">{formatHitRatio(ratio)}</span>
           )}
         </>
       )}
@@ -207,7 +207,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
             Failed to load requests: {error}
           </div>
         ) : entries.length === 0 ? (
-          <div className="py-8 text-center text-[12px] text-gray-400">No requests yet.</div>
+          <div className="py-8 text-center text-[12px] text-gray-500">No requests yet.</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="min-w-full">
@@ -263,7 +263,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-gray-400">{req.provider}</div>
+                          <div className="text-[10px] text-gray-500">{req.provider}</div>
                           {req.error && (
                             <InlineErrorText
                               message={req.error}
@@ -301,10 +301,10 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                         <td className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600">
                           {req.prompt_tokens != null || req.completion_tokens != null ? (
                             <>
-                              <span className="text-gray-400">↑</span>
+                              <span className="text-gray-500">↑</span>
                               {(req.prompt_tokens ?? 0).toLocaleString()}
                               <span className="mx-0.5 text-gray-300">/</span>
-                              <span className="text-gray-400">↓</span>
+                              <span className="text-gray-500">↓</span>
                               {(req.completion_tokens ?? 0).toLocaleString()}
                             </>
                           ) : (
@@ -315,7 +315,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                         <td className="whitespace-nowrap px-2 py-2 text-[12px] tabular-nums text-gray-600">
                           {money.requestCost(req)}
                         </td>
-                        <td className="whitespace-nowrap px-2 py-2 pr-3 text-right text-[12px] text-gray-400">
+                        <td className="whitespace-nowrap px-2 py-2 pr-3 text-right text-[12px] text-gray-500">
                           <span title={new Date(req.timestamp).toLocaleString('en-US')}>
                             {relTime(req.timestamp)}
                           </span>
@@ -369,7 +369,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                                 const content = contentCache.get(req.request_id);
                                 if (!content || content.loading) {
                                   return (
-                                    <div className="col-span-full text-gray-400">
+                                    <div className="col-span-full text-gray-500">
                                       Loading prompt and response…
                                     </div>
                                   );
@@ -420,7 +420,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
 
         {(offset > 0 || hasMore) && (
           <div className="flex items-center justify-between border-t border-gray-100 bg-gray-50/40 px-3 py-2">
-            <span className="text-[11px] tabular-nums text-gray-400">
+            <span className="text-[11px] tabular-nums text-gray-500">
               {offset + 1}&ndash;{offset + entries.length}
               {totalExact && <> of {total.toLocaleString()}</>}
             </span>

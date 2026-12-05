@@ -121,7 +121,7 @@ export function ApiKeyDetail({ keyPrefix }: { keyPrefix: string }): JSX.Element 
       {back}
       <div>
         <h1
-          className={`text-2xl font-semibold tracking-tight ${key.name ? 'text-gray-900' : 'italic text-gray-400'}`}
+          className={`text-2xl font-semibold tracking-tight ${key.name ? 'text-gray-900' : 'italic text-gray-500'}`}
         >
           {key.name ?? t('dashboard.keys.unnamed', 'Unnamed key')}
         </h1>

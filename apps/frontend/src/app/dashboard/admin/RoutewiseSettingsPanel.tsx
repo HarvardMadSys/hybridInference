@@ -498,7 +498,7 @@ export function RoutewiseSettingsPanel({
       )}
 
       {loading ? (
-        <div className="rounded-lg border border-dashed border-gray-200 py-8 text-center text-sm text-gray-400">
+        <div className="rounded-lg border border-dashed border-gray-200 py-8 text-center text-sm text-gray-500">
           Loading RouteWise parameters...
         </div>
       ) : settings.length === 0 ? (
@@ -686,11 +686,11 @@ export function RoutewiseSettingsPanel({
               <div>Checked</div>
             </div>
             {probeLoading ? (
-              <div className="px-3 py-6 text-center text-[12px] text-gray-400">
+              <div className="px-3 py-6 text-center text-[12px] text-gray-500">
                 Loading probe samples...
               </div>
             ) : latestProbeSamples.length === 0 ? (
-              <div className="px-3 py-6 text-center text-[12px] text-gray-400">
+              <div className="px-3 py-6 text-center text-[12px] text-gray-500">
                 No probe samples in the last 24 hours.
               </div>
             ) : (
@@ -705,7 +705,7 @@ export function RoutewiseSettingsPanel({
                         {probeEndpointLabelById.get(sample.endpoint_id) ?? sample.endpoint_id}
                       </div>
                       {probeEndpointLabelById.has(sample.endpoint_id) && (
-                        <div className="mt-0.5 break-all font-mono text-[11px] leading-4 text-gray-400">
+                        <div className="mt-0.5 break-all font-mono text-[11px] leading-4 text-gray-500">
                           {sample.endpoint_id}
                         </div>
                       )}

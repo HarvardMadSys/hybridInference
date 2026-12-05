@@ -365,7 +365,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
     return (
       <div>
         <div>{routeLimitLabel(route)}</div>
-        <div className="mt-1 text-[11px] leading-4 text-gray-400">Snapshot pending</div>
+        <div className="mt-1 text-[11px] leading-4 text-gray-500">Snapshot pending</div>
       </div>
     );
   }
@@ -375,7 +375,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
       <div className="tabular-nums text-gray-900">
         {formatRouteQuotaValue(route.quota_remaining)} left
       </div>
-      <div className="text-[11px] leading-4 text-gray-400">
+      <div className="text-[11px] leading-4 text-gray-500">
         of {formatRouteQuotaValue(limit)} today
       </div>
       {usedPct != null && (
@@ -392,7 +392,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
           />
         </div>
       )}
-      {resetLabel && <div className="text-[11px] leading-4 text-gray-400">Resets {resetLabel}</div>}
+      {resetLabel && <div className="text-[11px] leading-4 text-gray-500">Resets {resetLabel}</div>}
     </div>
   );
 }
@@ -2497,17 +2497,17 @@ export function ProviderRoutesTab() {
       >
         {options.showCandidate && (
           <div className="min-w-0">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
               Candidate
             </div>
             <div className="font-medium text-gray-900">{route.route_type}</div>
-            <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-400">
+            <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-500">
               {route.endpoint_id}
             </div>
           </div>
         )}
         <div className="min-w-0">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
             Target
           </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-gray-800">
@@ -2520,7 +2520,7 @@ export function ProviderRoutesTab() {
             )}
           </div>
           {!options.showCandidate && (
-            <div className="mt-0.5 break-all font-mono text-[11px] leading-5 text-gray-400">
+            <div className="mt-0.5 break-all font-mono text-[11px] leading-5 text-gray-500">
               {route.endpoint_id}
             </div>
           )}
@@ -2536,20 +2536,20 @@ export function ProviderRoutesTab() {
               {route.openrouter_sort ? `Sort by ${route.openrouter_sort}` : 'Auto'}
             </div>
           )}
-          <div className="mt-1 break-all text-[11px] leading-5 text-gray-400">{route.base_url}</div>
+          <div className="mt-1 break-all text-[11px] leading-5 text-gray-500">{route.base_url}</div>
           <div className="mt-1 break-all font-mono text-[12px] leading-5 text-gray-600">
             {route.provider_model_id ?? '—'}
           </div>
         </div>
         <div className="min-w-0 text-gray-600">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
             API key
           </div>
           <div className="break-words leading-5">{keyLabel(route)}</div>
         </div>
         {options.metricColumn !== 'none' && (
           <div className="text-gray-600">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
               {options.metricColumn === 'limit' ? 'Limit' : 'Weight'}
             </div>
             {routeRemoved ? (
@@ -2598,7 +2598,7 @@ export function ProviderRoutesTab() {
               )
             ) : (
               <div className="space-y-2">
-                <div className="text-[11px] leading-4 text-gray-400">
+                <div className="text-[11px] leading-4 text-gray-500">
                   Catalog {formatWeight(yamlWeight)} · Effective {formatWeight(effectiveWeight)}
                 </div>
                 <div>
@@ -2663,7 +2663,7 @@ export function ProviderRoutesTab() {
           </div>
         )}
         <div>
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
             Status
           </div>
           <div className="flex flex-wrap gap-1">
@@ -2999,7 +2999,7 @@ export function ProviderRoutesTab() {
         </div>
       ) : selectedRoutes.length === 0 ? (
         <div className="py-24 text-center">
-          <p className="text-[13px] text-gray-400">No provider routes available.</p>
+          <p className="text-[13px] text-gray-500">No provider routes available.</p>
         </div>
       ) : isNimbus ? (
         <div className="space-y-4">
@@ -3196,7 +3196,7 @@ export function ProviderRoutesTab() {
                   >
                     {creatingModel ? 'Create model' : 'Add provider route'}
                   </h3>
-                  <p className="mt-1 font-mono text-[12px] text-gray-400">
+                  <p className="mt-1 font-mono text-[12px] text-gray-500">
                     {creatingModel ? 'New runtime model' : selectedModel}
                   </p>
                 </div>
@@ -3442,7 +3442,7 @@ export function ProviderRoutesTab() {
                       >
                         {createForm.routeType}
                       </output>
-                      <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-400">
+                      <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-500">
                         Quota and concurrency routes require the routewise routing policy.
                       </p>
                     </>
@@ -3475,7 +3475,7 @@ export function ProviderRoutesTab() {
                     disabled={confirmation.busy}
                   />
                   {createProviderOptions.length === 0 && (
-                    <p className="mt-1 text-[11px] leading-5 text-gray-400">
+                    <p className="mt-1 text-[11px] leading-5 text-gray-500">
                       {noProviderHelpText(createForm.routeType)}
                     </p>
                   )}
@@ -3776,7 +3776,7 @@ export function ProviderRoutesTab() {
                   >
                     Edit provider route
                   </h3>
-                  <p className="mt-1 font-mono text-[12px] text-gray-400">
+                  <p className="mt-1 font-mono text-[12px] text-gray-500">
                     {editingRoute.model_id} / {editingRoute.provider} / {editingRoute.route_type}
                   </p>
                 </div>

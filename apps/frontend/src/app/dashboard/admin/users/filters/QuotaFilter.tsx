@@ -21,6 +21,7 @@ export function QuotaFilter({ value, onChange }: Props) {
   return (
     <Select
       aria-label="Filter by quota"
+      className="w-full sm:w-auto"
       value={value ?? ''}
       onValueChange={(v) => onChange((v as QuotaStateFilter) || null)}
       options={OPTIONS}

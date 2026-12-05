@@ -527,7 +527,7 @@ export function ProviderKeysTab({
             <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           </div>
         ) : sortedKeys.length === 0 ? (
-          <p className="mt-3 text-[13px] text-gray-400">No keys configured for this provider.</p>
+          <p className="mt-3 text-[13px] text-gray-500">No keys configured for this provider.</p>
         ) : (
           <div className="mt-3 overflow-x-auto rounded-lg border border-gray-200">
             <table className="min-w-[680px] w-full text-[13px]">
@@ -614,7 +614,7 @@ export function ProviderKeysTab({
                             )}
                           </div>
                         ) : (
-                          <span className="text-[12px] text-gray-400">
+                          <span className="text-[12px] text-gray-500">
                             {minRoleLabel(k.min_role)}
                           </span>
                         )}
@@ -629,7 +629,7 @@ export function ProviderKeysTab({
                             // while the key kept serving from that row, which the
                             // endpoint rejects — so offer no action here.
                             <span
-                              className="px-2 py-1 text-[12px] text-gray-400"
+                              className="px-2 py-1 text-[12px] text-gray-500"
                               title="A DB key holds this same credential — manage it on that row. This entry only carries the reservation."
                             >
                               reservation only
@@ -790,7 +790,7 @@ export function ProviderKeysTab({
                 size="lg"
                 className="mt-1 w-full max-w-xs"
               />
-              <p className="mt-1 text-[12px] text-gray-400">
+              <p className="mt-1 text-[12px] text-gray-500">
                 &quot;shared&quot; lets every tier spend this key. Anything higher hides it from
                 lower tiers, and entitled users spend it before the shared keys. Existing keys —
                 env-sourced ones included — can be re-tiered from the table above.
