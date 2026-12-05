@@ -24,7 +24,7 @@ describe('RoutingSectionNav', () => {
     cleanup();
   });
 
-  it('links to the routes and to the model catalog', () => {
+  it('links to the routes, the model catalog and the mirror tests', () => {
     render(<RoutingSectionNav />);
 
     const nav = screen.getByRole('navigation', { name: 'Routing sections' });
@@ -35,6 +35,7 @@ describe('RoutingSectionNav', () => {
     ).toEqual([
       ['Routes', '/dashboard/admin/routing'],
       ['Models', '/dashboard/admin/routing/models'],
+      ['Mirrors', '/dashboard/admin/routing/mirrors'],
     ]);
   });
 
@@ -44,6 +45,7 @@ describe('RoutingSectionNav', () => {
       ['/dashboard/admin/routing/models', 'Models'],
       // An address below Models is still Models.
       ['/dashboard/admin/routing/models/anything', 'Models'],
+      ['/dashboard/admin/routing/mirrors', 'Mirrors'],
     ]) {
       pathname = path;
       render(<RoutingSectionNav />);

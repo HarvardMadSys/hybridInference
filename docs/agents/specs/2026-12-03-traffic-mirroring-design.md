@@ -1,10 +1,10 @@
 # Traffic mirroring for A/B tests
 
-Status: accepted, being built in four stages (section 9). Stages 1 and 2,
-storage with the Admin control plane and the data plane, are implemented:
-running tests copy requests to `/v1/chat/completions`, `/v1/completions`,
-`/completion` and `/v1/responses`. The console and `/v1/messages` are stages 3
-and 4. For what exists now, see
+Status: accepted, being built in four stages (section 9). Stages 1 to 3,
+storage with the Admin control plane, the data plane and the console, are
+implemented: running tests copy requests to `/v1/chat/completions`,
+`/v1/completions`, `/completion` and `/v1/responses`, and Admin → Routing →
+Mirrors runs them. `/v1/messages` is stage 4. For what exists now, see
 [Traffic mirroring](../../developer/traffic-mirroring.md).
 
 ## 1. Purpose
@@ -298,10 +298,16 @@ it.
    user gets the primary's answer while the copy still runs, one `api_logs` row
    per request, no health recorded for the target, backoff after a failure and
    declines while it lasts.
-3. **Console**: Admin → Routing → Mirrors, with the kill switch, the test
-   editor (weight-0 and staging routes offered, disabled ones flagged, the
-   confirmation flow of the provider routes tab, drafts kept on `409`), the
-   summary and the pairs.
+3. **Console** (implemented): Admin → Routing → Mirrors, with the kill switch
+   and limits, the tests table, the test editor (weight-0 and staging routes
+   offered, disabled ones and those serving users flagged, the confirmation
+   flow of the provider routes tab, drafts kept on `409` with the stored test
+   one click away), the summary over five windows and the samples with their
+   outcome filter and text. English only, like the rest of Admin. An expiry
+   left as loaded is saved as stored, since the field shows minutes only. The
+   charts fill in the quiet buckets the summary leaves out, and split each
+   bucket's samples by what became of the copy, with the user's failures as a
+   line: the bucket counts overlap, so they cannot be stacked as they come.
 4. **`/v1/messages`**: fork in `execute_messages` after the small-reasoning
    reroute and before the primary's Nimbus planning and in-place body changes;
    never on the cloud second pass; an Anthropic event accumulator; router mode
