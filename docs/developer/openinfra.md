@@ -228,7 +228,7 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 - Beside `ttft_avg_s`, the mean time to first token since the last snapshot,
   `metrics` may carry `ttft_n`, how many requests that mean is over. The
   gateway weighs the mean by it wherever it averages samples, and a mean sent
-  without it as one request.
+  without it, or with a count outside 0 to 100,000, as one request.
 - Unknown fields and values of the wrong type are ignored, so older reporters
   keep working. A body of the wrong shape is refused whole.
 - A body may carry up to 64 GPUs and 16 engines, and up to 2 MiB. Only the
