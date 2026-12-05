@@ -17,6 +17,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from serving.exceptions import not_model_queued_log_sql
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -43,7 +44,7 @@ BACKFILL_CHUNK_HOURS = 6
 
 _HOUR = timedelta(hours=1)
 
-ROLLUP_SQL = """
+ROLLUP_SQL = f"""
 INSERT INTO provider_hourly_stats AS p (
     hour_bucket, provider, model_id,
     request_count, error_count, stream_count,
@@ -124,6 +125,10 @@ FROM (
       -- still surface there; provider billing spend uses
       -- query_provider_hourly_spend (also api_logs), so cost is unaffected.
       AND (metadata->>'request_type') IS DISTINCT FROM 'embedding'
+      -- A "model queued" 503 is a wait for capacity: nothing ran, and a batch
+      -- retries it without spending an attempt. Counted, it would read as an
+      -- error spike on the endpoint while its model waits for a GPU.
+      AND {not_model_queued_log_sql()}
 ) src
 GROUP BY hour_bucket, provider, model_id
 HAVING COUNT(*) > 0

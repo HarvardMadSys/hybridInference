@@ -7,6 +7,7 @@ import { DragScrollArea } from '@/components/ui/DragScrollArea';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import type { RecentRequestItem } from '@/lib/api/user';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
+import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { useT, type Translate } from '@/components/providers/useT';
 import { useFormatter, type Formatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
@@ -14,7 +15,16 @@ import { Select } from '@/components/ui/Select';
 
 const PAGE_SIZE = 20;
 
-function StatusBadge({ code }: { code: number | null | undefined }) {
+function StatusBadge({
+  code,
+  queued,
+  t,
+}: {
+  code: number | null | undefined;
+  /** A "model queued" answer: a wait for capacity, not a failed request. */
+  queued: boolean;
+  t: Translate;
+}) {
   if (code == null) return <span className="text-gray-400">—</span>;
   const isSuccess = code >= 200 && code < 400;
   return (
@@ -22,10 +32,13 @@ function StatusBadge({ code }: { code: number | null | undefined }) {
       className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${
         isSuccess
           ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20'
-          : 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20'
+          : queued
+            ? 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-600/20'
+            : 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20'
       }`}
     >
       {code}
+      {queued ? ` · ${t('dashboard.requests.badge_queued', 'queued')}` : ''}
     </span>
   );
 }
@@ -92,6 +105,8 @@ function RequestRow({
   const [expanded, setExpanded] = useState(false);
   const cachedTokens = req.cache_read_tokens ?? null;
   const isEmbedding = req.request_type === 'embedding';
+  // The model was waiting for capacity and nothing ran: not a failure.
+  const isModelQueued = isModelQueuedRequest(req);
   const routewiseDecision = formatRouteWiseDecision(req);
 
   const throughputTps =
@@ -129,10 +144,12 @@ function RequestRow({
               </span>
             )}
           </div>
-          {req.error && <InlineErrorText message={req.error} />}
+          {req.error && (
+            <InlineErrorText message={req.error} tone={isModelQueued ? 'queued' : 'error'} />
+          )}
         </td>
         <td className="whitespace-nowrap px-3 py-3 text-sm">
-          <StatusBadge code={req.status_code} />
+          <StatusBadge code={req.status_code} queued={isModelQueued} t={t} />
         </td>
         <td className="whitespace-nowrap px-3 py-3 text-sm text-gray-600">
           <div className="flex items-center gap-1">
@@ -248,7 +265,21 @@ function RequestRow({
                   )}
                 </div>
 
-                {req.error && (
+                {req.error && isModelQueued && (
+                  <div className="mt-4 rounded-xl bg-violet-50 px-4 py-3 text-sm text-violet-800 ring-1 ring-inset ring-violet-200">
+                    <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-violet-600">
+                      {t('dashboard.requests.model_queued', 'Model queued')}
+                    </div>
+                    <div className="mt-1 break-words">{req.error}</div>
+                    <div className="mt-1 text-[12px] text-violet-700">
+                      {t(
+                        'dashboard.requests.model_queued_help',
+                        'The model was waiting for a GPU, so nothing ran. Retry shortly; a batch retries it on its own.',
+                      )}
+                    </div>
+                  </div>
+                )}
+                {req.error && !isModelQueued && (
                   <div className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700 ring-1 ring-inset ring-red-200">
                     <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-red-500">
                       {t('dashboard.requests.error', 'Request Error')}

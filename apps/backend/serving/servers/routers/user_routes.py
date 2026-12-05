@@ -32,6 +32,7 @@ from serving.exceptions import (
     ProjectNotFoundError,
     UserNotFoundError,
     generic_message_for_status,
+    is_model_queued_log_error,
     user_safe_error_for_log,
 )
 from serving.model_access import route_canonical_model_id
@@ -1709,6 +1710,7 @@ async def get_recent_requests(
                 if row["is_auto"] and row["error"] and row["status_code"] is not None
                 else user_safe_error_for_log(row["error"], row["status_code"])
             ),
+            model_queued=is_model_queued_log_error(row["error"]),
             routewise=None if row["is_auto"] else coerce_json_object(row["routewise"]),
             request_type=row["request_type"],
             key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,

@@ -15,7 +15,7 @@ vi.mock('@/lib/api/admin', () => ({
   getRecentRequestContent: vi.fn(),
 }));
 
-import { listRecentRequests } from '@/lib/api/admin';
+import { getRecentRequestContent, listRecentRequests } from '@/lib/api/admin';
 
 function makeRequest(index: number): AdminRecentRequestItem {
   return {
@@ -136,5 +136,58 @@ describe('UserRecentRequests cache hit tokens', () => {
     const failedCacheCell = rows[4].querySelectorAll('td')[4];
     expect(failedCacheCell).toHaveTextContent('—');
     expect(failedCacheCell).not.toHaveAttribute('title');
+  });
+});
+
+describe('UserRecentRequests model-queued answers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(cleanup);
+
+  it('shows a model-queued 503 as a wait, and any other 503 as an error', async () => {
+    // An on-demand model waiting for a GPU answers 503 "model queued": nothing
+    // ran, and a batch retries it without spending an attempt.
+    vi.mocked(getRecentRequestContent).mockResolvedValue({
+      prompt: null,
+      response: null,
+      reasoning_content: null,
+    });
+    mockPage({
+      requests: [
+        {
+          ...makeRequest(0),
+          status_code: 503,
+          error: "UpstreamModelQueued: 503, message='Service Unavailable'",
+        },
+        {
+          ...makeRequest(1),
+          status_code: 503,
+          error: "ClientResponseError: 503, message='Service Unavailable'",
+        },
+      ],
+      total: 2,
+      has_more: false,
+    });
+
+    render(<UserRecentRequests userId="user_1" />);
+
+    const queued = await screen.findByTitle(/^Model queued for capacity/);
+    expect(queued).toHaveTextContent('503 · queued');
+    expect(queued.className).toContain('violet');
+    expect(queued.className).not.toContain('red');
+    expect(screen.getByText('503').className).toContain('red');
+
+    const queuedLine = screen.getByTitle(/^UpstreamModelQueued:/);
+    expect(queuedLine.className).toContain('violet');
+    expect(queuedLine.className).not.toContain('red');
+    expect(screen.getByTitle(/^ClientResponseError: 503/).className).toContain('red');
+
+    fireEvent.click(queuedLine);
+    expect(
+      await screen.findByText(/Model queued \(waiting for capacity, not a failure\)/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/^Error: UpstreamModelQueued/)).not.toBeInTheDocument();
   });
 });
