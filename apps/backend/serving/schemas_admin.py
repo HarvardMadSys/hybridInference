@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     EmailStr,
     Field,
     SecretStr,
@@ -2978,6 +2979,434 @@ class UpdateOffloadRouteRequest(BaseModel):
     max_input_tokens: StrictInt | None = Field(default=None, ge=1)
 
 
+# -- traffic mirroring (serving.config.traffic_mirrors) ---------------------------
+#
+# The models below carry types only. Each range, length and rule lives once, in
+# the test's own dataclasses, and a value they refuse answers 400 with their
+# reason.
+
+
+class TrafficMirrorTarget(BaseModel):
+    """Where a mirror test sends its copies.
+
+    ``route``: the route ``route_id`` of ``model``, whatever its weight. Without
+    a ``route_id`` (only for a model other than the source), each copy takes a
+    weighted pick among that model's routes with a weight above 0.
+    ``router``: ``model``'s own router picks, as for that model's own traffic;
+    ``model`` must then be another model, one only administrators may use.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["route", "router"]
+    model: str
+    route_id: str | None = None
+
+
+class TrafficMirrorFilters(BaseModel):
+    """Which sampled requests a test may copy.
+
+    An empty ``include_roles`` takes every role. ``research_consent_only``
+    takes only requests made after their user consented to research use.
+    ``source`` ``interactive`` leaves batch requests out.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    include_roles: list[str] = Field(default_factory=list)
+    exclude_roles: list[str] = Field(default_factory=list)
+    exclude_users: list[str] = Field(default_factory=list)
+    exclude_projects: list[str] = Field(default_factory=list)
+    exclude_organizations: list[str] = Field(default_factory=list)
+    research_consent_only: StrictBool = False
+    stream: Literal["any", "stream", "non_stream"] = "any"
+    source: Literal["interactive", "batch", "any"] = "interactive"
+    max_prompt_chars: StrictInt | None = None
+
+
+class TrafficMirrorCaps(BaseModel):
+    """How much a test may copy; ``null`` is no cap.
+
+    ``max_in_flight`` counts the copies one process runs at once. The daily
+    caps count the copies of the current UTC day across processes.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_in_flight: StrictInt = 4
+    daily_budget_usd: float | None = Field(default=10.0, allow_inf_nan=False)
+    daily_requests: StrictInt | None = None
+    timeout_s: float = Field(default=300.0, allow_inf_nan=False)
+
+
+class SaveTrafficMirrorRequest(BaseModel):
+    """Create or replace one mirror test.
+
+    ``expected_version`` is the version the edit started from, or ``null`` to
+    create a test that does not exist yet; a save that lost a race answers 409.
+    A ``null`` ``salt`` keeps the stored one (a new test gets a fresh one), and
+    so does a ``null`` ``expires_at`` (a new test runs for 7 days). A save that
+    copies more or elsewhere than the stored test asks the signed-in
+    administrator to confirm with ``password``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: StrictInt | None = None
+    name: str
+    notes: str = ""
+    source_model: str
+    target: TrafficMirrorTarget
+    rate: float = Field(..., allow_inf_nan=False)
+    sample_by: Literal["conversation", "caller", "request"] = "conversation"
+    salt: str | None = None
+    filters: TrafficMirrorFilters = Field(default_factory=TrafficMirrorFilters)
+    caps: TrafficMirrorCaps = Field(default_factory=TrafficMirrorCaps)
+    priority: Literal["lowest", "faithful"] = "lowest"
+    store_text: StrictBool = False
+    state: Literal["running", "stopped"] = "stopped"
+    expires_at: datetime | None = None
+    allow_shared_capacity: StrictBool = False
+    password: str | None = None
+
+
+class TrafficMirrorSpend(BaseModel):
+    """A test's copies since the start of the current UTC day."""
+
+    cost_usd: float
+    mirrored: int
+
+
+class TrafficMirrorTestItem(BaseModel):
+    """One mirror test as stored, and what routing does with it now.
+
+    ``active`` is whether this process copies the test's samples now; when it
+    does not, ``inactive_reason`` says why: ``stopped``, ``expired``,
+    ``mirroring_disabled`` (the kill switch is off), ``target_unavailable``
+    (``target_problem`` says what is wrong with the target) or
+    ``snapshot_stale`` (this process has not read the tests for a minute).
+    ``applied_here`` is whether this process runs the stored version: another
+    process's save reaches it within seconds. ``warnings`` name what an
+    administrator should know before running it: ``new_upstream``,
+    ``staging_target``, ``text_not_stored``, ``circuit_open`` and
+    ``unpriced_target``.
+    """
+
+    test_id: str
+    name: str
+    notes: str
+    source_model: str
+    target: TrafficMirrorTarget
+    rate: float
+    sample_by: str
+    salt: str
+    filters: TrafficMirrorFilters
+    caps: TrafficMirrorCaps
+    priority: str
+    store_text: bool
+    state: str
+    expires_at: datetime
+    allow_shared_capacity: bool
+    version: int
+    created_at: datetime | None = None
+    created_by: str | None = None
+    updated_at: datetime | None = None
+    updated_by: str | None = None
+    active: bool
+    inactive_reason: str | None = None
+    target_problem: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    target_endpoints: list[str] = Field(default_factory=list)
+    effective_max_in_flight: int
+    applied_here: bool
+    spend_today: TrafficMirrorSpend | None = None
+
+
+class UnreadableTrafficMirror(BaseModel):
+    """A stored test this release cannot read. It never runs; delete it."""
+
+    test_id: str
+    reason: str
+    updated_at: datetime | None = None
+    updated_by: str | None = None
+
+
+class TrafficMirrorSettings(BaseModel):
+    """The global mirroring settings: the kill switch and two limits."""
+
+    enabled: bool
+    max_in_flight: int
+    retention_days: int
+
+
+class UpdateTrafficMirrorSettingsRequest(BaseModel):
+    """Change some of the global mirroring settings; a ``null`` one is left as it is.
+
+    Turning mirroring on, or raising a limit, asks the signed-in administrator
+    to confirm with ``password``; turning it off or lowering one never does.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool | None = None
+    max_in_flight: StrictInt | None = None
+    retention_days: StrictInt | None = None
+    password: str | None = None
+
+
+class TrafficMirrorLimits(BaseModel):
+    """What a test may be set to, for the console's form."""
+
+    max_tests: int
+    max_running_per_source: int
+    default_expiry_days: int
+    max_expiry_days: int
+    max_in_flight: int
+    shared_capacity_max_in_flight: int
+    max_timeout_s: float
+    text_storage_available: bool
+
+
+class ListTrafficMirrorsResponse(BaseModel):
+    """Every mirror test, the global settings, and the tests that cannot be read."""
+
+    settings: TrafficMirrorSettings
+    snapshot_fresh: bool
+    tests: list[TrafficMirrorTestItem]
+    unreadable: list[UnreadableTrafficMirror] = Field(default_factory=list)
+    limits: TrafficMirrorLimits
+
+
+class DeleteTrafficMirrorResponse(BaseModel):
+    """What a delete removed.
+
+    ``results_deleted`` is false when the test had more results than one
+    request deletes in time; the hourly retention job removes the rest.
+    """
+
+    test_id: str
+    deleted: bool
+    results_deleted: bool
+
+
+class TrafficMirrorArmStats(BaseModel):
+    """One arm's distribution of a measurement."""
+
+    n: int
+    mean: float | None = None
+    p50: float | None = None
+    p90: float | None = None
+    p99: float | None = None
+
+
+class TrafficMirrorDeltaStats(BaseModel):
+    """The paired difference, mirror minus primary, over the samples both served."""
+
+    n: int
+    mean: float | None = None
+    median: float | None = None
+    ci95_low: float | None = None
+    ci95_high: float | None = None
+
+
+class TrafficMirrorMetric(BaseModel):
+    """One measurement compared arm against arm."""
+
+    primary: TrafficMirrorArmStats
+    mirror: TrafficMirrorArmStats
+    delta: TrafficMirrorDeltaStats
+
+
+class TrafficMirrorCounts(BaseModel):
+    """How many samples the window holds, and how many lack an arm."""
+
+    sampled: int
+    declined: int
+    mirrored: int
+    primary_missing: int
+    mirror_missing: int
+
+
+class TrafficMirrorOutcomes(BaseModel):
+    """The two-by-two table of the arms' outcomes, plus the aborted samples."""
+
+    both_ok: int
+    primary_ok_mirror_failed: int
+    primary_failed_mirror_ok: int
+    both_failed: int
+    aborted: int
+
+
+class TrafficMirrorSuccess(BaseModel):
+    """Each arm's success rate over the comparable samples, and the paired difference."""
+
+    n: int
+    primary_rate: float | None = None
+    mirror_rate: float | None = None
+    delta: float | None = None
+    ci95_low: float | None = None
+    ci95_high: float | None = None
+
+
+class TrafficMirrorAnswers(BaseModel):
+    """How often the two answers were the same text, of the samples both served."""
+
+    compared: int
+    identical: int
+    finish_reasons_differ: int
+
+
+class TrafficMirrorCost(BaseModel):
+    """What each arm cost over the window (the copies' cost was never charged)."""
+
+    mirror_usd: float
+    primary_usd: float
+
+
+class TrafficMirrorDeclineCount(BaseModel):
+    """How many samples were not copied for one reason."""
+
+    reason: str | None = None
+    count: int
+
+
+class TrafficMirrorStatusCount(BaseModel):
+    """How many copies ended one way."""
+
+    status: str | None = None
+    error_class: str | None = None
+    count: int
+
+
+class TrafficMirrorBreakdownRow(BaseModel):
+    """The samples of one value of a breakdown dimension."""
+
+    key: str | None = None
+    samples: int
+    both_ok: int
+    primary_failed: int
+    mirror_failed: int
+    declined: int
+    latency_delta_ms: float | None = None
+    ttft_delta_ms: float | None = None
+
+
+class TrafficMirrorBucket(BaseModel):
+    """The samples of one time bucket."""
+
+    start: datetime
+    samples: int
+    declined: int
+    mirror_ok: int
+    mirror_failed: int
+    primary_failed: int
+    both_ok: int
+    primary_latency_p50: float | None = None
+    mirror_latency_p50: float | None = None
+    primary_ttft_p50: float | None = None
+    mirror_ttft_p50: float | None = None
+
+
+class TrafficMirrorSummaryResponse(BaseModel):
+    """The comparison of one test's two arms over a window.
+
+    The window starts ``hours`` ago, or when the test was created if that is
+    later, so a test id used again never shows an earlier test's samples.
+    ``generated_at`` says how old a cached summary is.
+    """
+
+    test_id: str
+    hours: int
+    since: datetime
+    until: datetime
+    bucket_seconds: int
+    generated_at: datetime
+    counts: TrafficMirrorCounts
+    outcomes: TrafficMirrorOutcomes
+    success: TrafficMirrorSuccess
+    metrics: dict[str, TrafficMirrorMetric]
+    answers: TrafficMirrorAnswers
+    cost: TrafficMirrorCost
+    declines: list[TrafficMirrorDeclineCount]
+    mirror_statuses: list[TrafficMirrorStatusCount]
+    breakdowns: dict[str, list[TrafficMirrorBreakdownRow]]
+    buckets: list[TrafficMirrorBucket]
+
+
+class TrafficMirrorPrimaryArm(BaseModel):
+    """What the primary did for one sample: the answer the user got."""
+
+    status_code: int | None = None
+    endpoint_id: str | None = None
+    served_model_id: str | None = None
+    latency_ms: int | None = None
+    ttft_ms: int | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cost_usd: float | None = None
+    finish_reason: str | None = None
+    error: str | None = None
+    response_chars: int | None = None
+
+
+class TrafficMirrorCopyArm(TrafficMirrorPrimaryArm):
+    """What the copy did for one sample; ``status`` is how it ended."""
+
+    status: str | None = None
+    error_class: str | None = None
+    started_after_ms: int | None = None
+
+
+class TrafficMirrorSampleText(BaseModel):
+    """The prompt and both answers, where the test and the deployment kept them."""
+
+    prompt: str | None = None
+    primary_response: str | None = None
+    mirror_response: str | None = None
+
+
+class TrafficMirrorSample(BaseModel):
+    """One sampled request, both arms side by side.
+
+    ``answers_identical`` compares the two answers' keyed hashes; it is null
+    unless both arms answered. ``text`` is returned only by the single-sample
+    endpoint; ``has_text`` says whether there is any.
+    """
+
+    id: int
+    created_at: datetime
+    primary_request_id: str
+    mirror_request_id: str | None = None
+    source_model: str
+    surface: str
+    stream: bool
+    request_source: str | None = None
+    user_id: str | None = None
+    credential_owner_id: str | None = None
+    role: str | None = None
+    prompt_chars: int | None = None
+    decline_reason: str | None = None
+    mirror_mode: str
+    mirror_target_model: str
+    mirror_route_id: str | None = None
+    primary: TrafficMirrorPrimaryArm
+    mirror: TrafficMirrorCopyArm
+    answers_identical: bool | None = None
+    has_text: bool = False
+    text: TrafficMirrorSampleText | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TrafficMirrorSamplesResponse(BaseModel):
+    """A page of a test's samples, newest first; ``next_cursor`` fetches the next."""
+
+    test_id: str
+    samples: list[TrafficMirrorSample]
+    next_cursor: str | None = None
+
+
 # Rebuild models to ensure forward references are resolved when imported via FastAPI
 __all__ = [
     "APIKeyDetailResponse",
@@ -3023,6 +3452,7 @@ __all__ = [
     "CreateProviderRouteModelRequest",
     "CreateProviderRouteRequest",
     "DeleteProviderDefinitionResponse",
+    "DeleteTrafficMirrorResponse",
     "DeleteUserRequest",
     "DeleteUserResponse",
     "HardDeleteUserRequest",
@@ -3045,6 +3475,7 @@ __all__ = [
     "ListRoutewiseSettingsResponse",
     "ListSettingsResponse",
     "ListSignupAllowedDomainsResponse",
+    "ListTrafficMirrorsResponse",
     "ListUsersResponse",
     "ModelOffloadRouteResponse",
     "ModelVisibilityItem",
@@ -3080,10 +3511,36 @@ __all__ = [
     "RunRoutewiseProbeRequest",
     "RunRoutewiseProbeResponse",
     "RuntimeSettingItem",
+    "SaveTrafficMirrorRequest",
     "SparklineBucket",
     "StatusCounts",
     "SummaryCard",
     "SummaryUserItem",
+    "TrafficMirrorAnswers",
+    "TrafficMirrorArmStats",
+    "TrafficMirrorBreakdownRow",
+    "TrafficMirrorBucket",
+    "TrafficMirrorCaps",
+    "TrafficMirrorCopyArm",
+    "TrafficMirrorCost",
+    "TrafficMirrorCounts",
+    "TrafficMirrorDeclineCount",
+    "TrafficMirrorDeltaStats",
+    "TrafficMirrorFilters",
+    "TrafficMirrorLimits",
+    "TrafficMirrorMetric",
+    "TrafficMirrorOutcomes",
+    "TrafficMirrorPrimaryArm",
+    "TrafficMirrorSample",
+    "TrafficMirrorSampleText",
+    "TrafficMirrorSamplesResponse",
+    "TrafficMirrorSettings",
+    "TrafficMirrorSpend",
+    "TrafficMirrorStatusCount",
+    "TrafficMirrorSuccess",
+    "TrafficMirrorTarget",
+    "TrafficMirrorTestItem",
+    "UnreadableTrafficMirror",
     "UpdateAPIKeyRequest",
     "UpdateAPIKeyResponse",
     "UpdateBatchModelLimitRequest",
@@ -3094,6 +3551,7 @@ __all__ = [
     "UpdateProviderRouteStrategyRequest",
     "UpdateRouteWeightRequest",
     "UpdateSettingRequest",
+    "UpdateTrafficMirrorSettingsRequest",
     "UpdateUserRequest",
     "UpdateUserResponse",
     "UpstreamConcurrencyBucket",

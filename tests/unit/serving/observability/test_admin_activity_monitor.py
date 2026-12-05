@@ -206,6 +206,45 @@ def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, de
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "routing.traffic_mirrors.create",
+            {"widened": ["start"]},
+            "started a mirror test, which copies users' requests to another target",
+        ),
+        (
+            "routing.traffic_mirrors.update",
+            {"widened": ["rate", "text"]},
+            "widened what a mirror test copies",
+        ),
+        # Creating a stopped test, narrowing a running one: routine.
+        ("routing.traffic_mirrors.create", {"widened": []}, None),
+        ("routing.traffic_mirrors.update", {"widened": []}, None),
+        ("routing.traffic_mirrors.update", None, None),
+        ("routing.traffic_mirrors.stop", {"widened": ["start"]}, None),
+        (
+            "routing.traffic_mirrors.settings",
+            {"key": "traffic_mirroring_enabled", "new_value": True, "widened": True},
+            "turned traffic mirroring on",
+        ),
+        (
+            "routing.traffic_mirrors.settings",
+            {"key": "traffic_mirror_retention_days", "new_value": 90, "widened": True},
+            "raised the traffic mirroring setting traffic_mirror_retention_days",
+        ),
+        (
+            "routing.traffic_mirrors.settings",
+            {"key": "traffic_mirroring_enabled", "new_value": False, "widened": False},
+            None,
+        ),
+    ],
+)
+def test_copying_more_of_users_requests_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key", "site_update_create"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None

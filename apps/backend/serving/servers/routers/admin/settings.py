@@ -33,6 +33,7 @@ from serving.config.runtime_settings import (
     runtime_setting_security_relevant,
 )
 from serving.config.settings import get_settings
+from serving.config.traffic_mirrors import TRAFFIC_MIRROR_SETTINGS_KEYS
 from serving.schemas_admin import (
     ListSettingsResponse,
     RuntimeSettingItem,
@@ -75,14 +76,15 @@ async def list_runtime_settings_endpoint(
 ) -> ListSettingsResponse:
     """List the runtime settings with current values and defaults.
 
-    The RouteWise ones have a panel of their own, and the auto-mode switch is
-    left out while the model registry configures no auto models for it to serve.
+    The RouteWise and traffic mirroring ones have panels of their own, and the
+    auto-mode switch is left out while the model registry configures no auto
+    models for it to serve.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
     rt = _require_runtime_settings(rt)
     items = await rt.list_all()
-    hidden = set(ROUTEWISE_SETTINGS_KEYS)
+    hidden = set(ROUTEWISE_SETTINGS_KEYS) | TRAFFIC_MIRROR_SETTINGS_KEYS
     if auto_mode is None:
         hidden.add(AUTO_MODE_SETTING_KEY)
     return ListSettingsResponse(
@@ -125,7 +127,7 @@ def _checked_value(key: str, value: Any, currency: str | None = None) -> tuple[d
     entry = RUNTIME_SETTINGS_REGISTRY.get(key)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
-    if key in ROUTEWISE_SETTINGS_KEYS:
+    if key in ROUTEWISE_SETTINGS_KEYS or key in TRAFFIC_MIRROR_SETTINGS_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
 
     expected_type = entry["type"]

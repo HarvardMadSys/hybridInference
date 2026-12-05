@@ -35,6 +35,15 @@ from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     runtime_setting_security_relevant,
 )
+from serving.config.traffic_mirrors import (
+    TRAFFIC_MIRROR_SETTING_PREFIX,
+    TRAFFIC_MIRROR_SETTINGS_KEYS,
+    TRAFFIC_MIRROR_VALUE_TYPE,
+    decode_test,
+    id_from_setting_key,
+    inactive_reason,
+    validate_for_save,
+)
 
 try:
     from serving.config.routewise_model_settings import (
@@ -131,18 +140,21 @@ _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
 # ``site_settings``, every runtime setting its registry marks security-relevant
 # (:func:`runtime_setting_security_relevant`, which ``PATCH /admin/settings``
 # guards too), these keys and the keys under these prefixes: a runtime
-# model's required role, and an alert type's mute. The plan also lists a
+# model's required role, an alert type's mute, and the mirror tests and their
+# global settings, which copy users' requests to other targets. The plan also lists a
 # change to who may use a model or a provider key, and to where and how a
 # route sends requests and keys (:func:`_restore_plan`).
 _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         SNOOZE_SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
+        *TRAFFIC_MIRROR_SETTINGS_KEYS,
     }
 )
 _SECURITY_SITE_SETTING_PREFIXES: tuple[str, ...] = (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
     alert_mutes.MUTE_SETTING_PREFIX,
+    TRAFFIC_MIRROR_SETTING_PREFIX,
 )
 
 #: The longest a restored alert snooze may run: what ``POST /admin/alerts/snooze``
@@ -273,6 +285,25 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
         return key, value, OFFLOAD_ROUTE_VALUE_TYPE
+
+    if key.startswith(TRAFFIC_MIRROR_SETTING_PREFIX):
+        # Read as the gateway reads it: a row it could not read would never run,
+        # and is refused here rather than restored as a test that silently does
+        # nothing. A test that would run must end in time, as a save requires;
+        # one already expired runs nothing and restores as it was.
+        test_id = id_from_setting_key(key)
+        try:
+            test = decode_test(value)
+            now = datetime.now(UTC)
+            if inactive_reason(test, now) is None:
+                validate_for_save(test, now=now)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
+        if test.test_id != test_id:
+            raise HTTPException(
+                status_code=400, detail=f"{key}: the row holds test {test.test_id!r}"
+            )
+        return key, value, TRAFFIC_MIRROR_VALUE_TYPE
 
     if key.startswith(MODEL_ROUTER_STRATEGY_SETTING_PREFIX):
         model_id = key[len(MODEL_ROUTER_STRATEGY_SETTING_PREFIX) :]
@@ -1565,6 +1596,10 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     offload_resolver = getattr(services, "offload_route_resolver", None)
     if offload_resolver is not None:
         await _call_store(offload_resolver, "load_all")
+
+    mirror_resolver = getattr(services, "traffic_mirror_resolver", None)
+    if mirror_resolver is not None:
+        await _call_store(mirror_resolver, "load_all")
 
     if op_store is not None and getattr(services, "router", None) is not None:
         try:

@@ -691,6 +691,7 @@ Admin endpoints for routing, all behind admin authentication:
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one — see [Queue-wait offload](#queue-wait-offload). |
+| `/admin/routing/traffic-mirrors` | Mirror tests, which copy a sampled share of a model's requests to another target and compare the outcomes — see [Traffic mirroring](traffic-mirroring.md). |
 | `/admin/routewise/model-settings` | Per-model RouteWise tuning — see [RouteWise](#routewise). |
 
 Each `POST` or `PUT` that changes a route has a `...-verifications` twin that

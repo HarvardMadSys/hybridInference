@@ -214,6 +214,19 @@ msgid ""
 msgstr "为模型的其他路由无法及时开始处理的请求预留的路由。见[排队等待卸载](routing.md#queue-wait-offload)。"
 
 #: ../developer/glossary.md:78
+msgid "Mirror test"
+msgstr "镜像测试"
+
+#: ../developer/glossary.md:79
+msgid ""
+"A test that copies a sampled share of one model's requests to another "
+"target, throws the copies' answers away, and compares their outcomes with"
+" what users got. See [Traffic mirroring](traffic-mirroring.md)."
+msgstr ""
+"一种测试：把一个模型的一部分抽样请求复制到另一个目标，丢弃副本的回答，并把副本的结果与用户实际得到的结果相比较。见[流量镜像](traffic-"
+"mirroring.md)。"
+
+#: ../developer/glossary.md:78
 msgid "Routing file"
 msgstr "路由配置文件（routing file）"
 
@@ -532,4 +545,3 @@ msgstr ""
 #~ " account. An account can hold links"
 #~ " to several identity providers."
 #~ msgstr "一条记录，表示某个身份提供方上的身份登录到某个账号。一个账号可以关联多个身份提供方。"
-

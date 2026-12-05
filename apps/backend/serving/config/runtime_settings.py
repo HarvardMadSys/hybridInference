@@ -258,6 +258,31 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "min": 10.0,
         "description": "Seconds between RouteWise background probe cycles",
     },
+    # Traffic mirroring (serving.config.traffic_mirrors). Edited through the
+    # Mirrors API, which asks the administrator to confirm turning the switch
+    # on, and kept off the general Settings page.
+    "traffic_mirroring_enabled": {
+        "type": "bool",
+        "default": False,
+        "description": (
+            "Copy the sampled requests of running mirror tests to their targets. "
+            "Off stops every copy within seconds; the tests and their results are kept."
+        ),
+    },
+    "traffic_mirror_max_in_flight": {
+        "type": "int",
+        "default": 8,
+        "min": 1,
+        "max": 256,
+        "description": "Copies one process runs at once, across every mirror test",
+    },
+    "traffic_mirror_retention_days": {
+        "type": "int",
+        "default": 30,
+        "min": 1,
+        "max": 365,
+        "description": "Days a mirror test result is kept",
+    },
 }
 
 

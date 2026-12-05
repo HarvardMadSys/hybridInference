@@ -531,6 +531,16 @@ msgstr ""
 "会把提供方保存的密钥发送到该提供方的路由都未使用过的主机、端口或协议，控制台会先请你确认：用验证码、密码或重新单点登录，与其他受保护的修改相同。见[路由](routing.md"
 "#api-endpoints)。"
 
+#: ../developer/configuration.md:220
+msgid ""
+"Mirror tests, which copy a sampled share of a model's requests to another"
+" target to compare it with production, have no tab yet; use the API "
+"described in [Traffic mirroring](traffic-mirroring.md). Starting a test, "
+"or copying more, asks you to confirm in the same way."
+msgstr ""
+"镜像测试会把一个模型的一部分抽样请求复制到另一个目标，与生产环境相比较；它目前还没有标签页，请使用[流量镜像](traffic-"
+"mirroring.md)中描述的 API。启动测试或扩大复制范围时，同样会请你确认。"
+
 #: ../developer/configuration.md:212
 msgid ""
 "The **Reasoning effort levels** summary shows the route's client choices "

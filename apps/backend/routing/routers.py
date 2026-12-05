@@ -1894,25 +1894,40 @@ class FixedRouter:
             route = self.routes.get(model_id)
             return route.canonical_model_id if route and route.canonical_model_id else model_id
 
+    def route_admin_exclusion(self, model_id: str | None, adapter: BaseAdapter) -> str | None:
+        """Why an administrator took *adapter* out of *model_id*'s routing, or None.
+
+        ``provider_disabled``: its provider is disabled for every model.
+        ``route_disabled``: the route is disabled or removed for this model.
+        Either forces the route's weight to 0, so a weight of 0 alone does not
+        tell a route taken out of service from one simply given no share.
+        """
+        resolver = self.disabled_provider_resolver
+        if resolver is not None and resolver.is_disabled(adapter.config.provider):
+            return EXCLUSION_PROVIDER_DISABLED
+        route_states = self.route_state_resolver
+        if (
+            model_id is not None
+            and route_states is not None
+            and route_states.is_excluded(model_id, route_id_for_adapter(adapter))
+        ):
+            return EXCLUSION_ROUTE_DISABLED
+        return None
+
     def _apply_disabled_providers(
         self,
         adapters: list[tuple[BaseAdapter, float]],
         model_id: str | None = None,
     ) -> list[tuple[BaseAdapter, float]]:
         """Force weight 0 for adapters whose provider or route is admin-disabled."""
-        resolver = self.disabled_provider_resolver
-        route_states = self.route_state_resolver if model_id is not None else None
-        if resolver is None and route_states is None:
+        if self.disabled_provider_resolver is None and (
+            self.route_state_resolver is None or model_id is None
+        ):
             return adapters
-        result: list[tuple[BaseAdapter, float]] = []
-        for adapter, weight in adapters:
-            if (resolver is not None and resolver.is_disabled(adapter.config.provider)) or (
-                route_states is not None
-                and route_states.is_excluded(model_id, route_id_for_adapter(adapter))
-            ):
-                weight = 0.0
-            result.append((adapter, weight))
-        return result
+        return [
+            (adapter, 0.0 if self.route_admin_exclusion(model_id, adapter) else weight)
+            for adapter, weight in adapters
+        ]
 
     def _get_effective_adapters(
         self, model_id: str, route: RouteConfig
