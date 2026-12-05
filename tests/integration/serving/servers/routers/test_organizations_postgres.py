@@ -670,10 +670,12 @@ async def test_an_administrator_sees_the_usage_of_the_members_and_never_their_co
         "key_name",
         "model_id",
         "status_code",
+        "model_queued",
         "prompt_tokens",
         "completion_tokens",
         "cost_usd",
     }
+    assert one["model_queued"] is False
     rest = await alice.get(
         f"/user/organization/usage/requests?limit=4&before={page['next_before']}", headers=headers
     )
