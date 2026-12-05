@@ -98,7 +98,8 @@ async def lifespan(app: FastAPI):
         _sec_logger.warning("admin_token is empty — legacy admin-token access is disabled")
 
     try:
-        yield
+        async with rag.docs_mcp_transport(app):
+            yield
     finally:
         try:
             await bootstrap.shutdown(services)
