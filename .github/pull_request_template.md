@@ -1,4 +1,10 @@
 <!--
+Pull requests in this repository are authored by maintainers and invited
+contributors; unsolicited pull requests are closed without review (open an
+issue instead: https://doc.hybridinference.org/contributing.html). If a
+maintainer invited you to submit this PR, note the linked issue or inviting
+maintainer below.
+
 Title: a conventional commit, `type(scope): summary`. `dev` is squash-merged,
 so the title becomes the commit subject.
 -->

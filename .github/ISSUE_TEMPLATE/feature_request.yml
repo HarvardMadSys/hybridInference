@@ -30,3 +30,11 @@ body:
     attributes:
       label: What you tried or considered instead
       description: Existing configuration, a different adapter, doing it outside the gateway.
+
+  - type: textarea
+    id: approach
+    attributes:
+      label: Suggested design or agent specification
+      description: >-
+        Optional. If you have a concrete approach, affected modules, test cases,
+        or a detailed specification or prompt for a coding agent, share it here.
