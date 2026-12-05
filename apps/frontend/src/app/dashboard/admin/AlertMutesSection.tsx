@@ -213,7 +213,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                         <td className="px-4 py-2.5">
                           <div className="font-medium text-gray-900">{type.label}</div>
                           <div className="mt-0.5 text-[12px] text-gray-500">{type.description}</div>
-                          <code className="mt-0.5 inline-block text-[11px] text-gray-400">
+                          <code className="mt-0.5 inline-block text-[11px] text-gray-500">
                             {type.key_pattern}
                           </code>
                         </td>
@@ -227,7 +227,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                             <span className="text-gray-900">{statusText(type)}</span>
                           </span>
                           {type.muted && type.muted_by && (
-                            <div className="mt-0.5 text-[11px] text-gray-400">
+                            <div className="mt-0.5 text-[11px] text-gray-500">
                               by {type.muted_by}
                             </div>
                           )}

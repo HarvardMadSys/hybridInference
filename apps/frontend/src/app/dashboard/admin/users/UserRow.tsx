@@ -364,7 +364,7 @@ export function UserRow({
             <Dash />
           ) : (
             <>
-              <span className="text-gray-400">≈</span>
+              <span className="text-gray-500">≈</span>
               {formatHitRatio(hitRatio)}
             </>
           )}

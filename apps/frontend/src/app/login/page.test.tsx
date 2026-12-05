@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import LoginPage from './page';
+import toast from 'react-hot-toast';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import { APIError } from '@/lib/utils/errors';
@@ -309,6 +310,16 @@ describe('email or login name', () => {
 
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(loginMock).not.toHaveBeenCalled();
+  });
+
+  it('shows failed login errors inline without duplicating them as a toast', async () => {
+    loginMock.mockRejectedValueOnce(new Error('Invalid credentials'));
+    render(<LoginPage />);
+
+    signIn('user@example.test', 'wrong');
+
+    expect(await screen.findByText('Invalid credentials')).toBeInTheDocument();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 

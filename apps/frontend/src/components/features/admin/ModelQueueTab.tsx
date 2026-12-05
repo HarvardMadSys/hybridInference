@@ -115,7 +115,7 @@ function JobLine({ job, now }: { job: ModelQueueJob; now: number }) {
 
 function BatchRequests({ model }: { model: ModelQueueModel }) {
   if (model.batch_queued === null || model.batch_queued === undefined) {
-    return <span className="text-gray-400">—</span>;
+    return <span className="text-gray-500">—</span>;
   }
   return (
     <>
@@ -145,7 +145,7 @@ function ModelRow({ model, now }: { model: ModelQueueModel; now: number }) {
       </td>
       <td className={TABLE_CELL}>
         {model.jobs.length === 0 ? (
-          <span className="text-gray-400">—</span>
+          <span className="text-gray-500">—</span>
         ) : (
           <div className="space-y-1">
             {model.jobs.map((job, index) => (
@@ -169,7 +169,7 @@ function ModelRow({ model, now }: { model: ModelQueueModel; now: number }) {
         {model.last_request_at ? (
           <span title={when(model.last_request_at)}>{relative(model.last_request_at, now)}</span>
         ) : (
-          <span className="text-gray-400">—</span>
+          <span className="text-gray-500">—</span>
         )}
       </td>
     </tr>

@@ -379,7 +379,7 @@ export function RequestPerformancePanel({
           <h2 className="text-[14px] font-semibold text-gray-900">
             Per-endpoint TTFT, decode throughput &amp; request shape
           </h2>
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             Successful streaming requests over the last {perfWindow.label}, split by the model and
             endpoint that served them, with the tokens each request read and wrote. Select a route
             to see its timings over time
@@ -412,7 +412,7 @@ export function RequestPerformancePanel({
         </p>
       ) : groups.length === 0 ? (
         !loading && (
-          <p className="px-4 py-6 text-center text-[13px] text-gray-400">
+          <p className="px-4 py-6 text-center text-[13px] text-gray-500">
             No streaming requests matched these filters.
           </p>
         )
@@ -460,7 +460,7 @@ export function RequestPerformancePanel({
                     STAT_LABELS.map((label, index) => (
                       <th
                         key={`${metric.key}-${label}`}
-                        className={`px-2 pb-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-400 ${
+                        className={`px-2 pb-2 text-right text-[10px] font-medium uppercase tracking-wider text-gray-500 ${
                           index === 0 ? 'border-l border-gray-200' : ''
                         }`}
                       >
@@ -522,7 +522,7 @@ export function RequestPerformancePanel({
                         <tr className="border-b border-gray-100 bg-gray-50/40">
                           <td colSpan={COLUMN_COUNT} className="px-4 py-3">
                             {trendLoading.has(routeKey) && !routeTrend ? (
-                              <p className="py-6 text-center text-[12px] text-gray-400">
+                              <p className="py-6 text-center text-[12px] text-gray-500">
                                 Loading trend…
                               </p>
                             ) : routeError && !routeTrend ? (
@@ -536,7 +536,7 @@ export function RequestPerformancePanel({
                                 days={routeTrend.days}
                               />
                             ) : (
-                              <p className="py-6 text-center text-[12px] text-gray-400">
+                              <p className="py-6 text-center text-[12px] text-gray-500">
                                 No measurable traffic for this route in the window.
                               </p>
                             )}
@@ -550,7 +550,7 @@ export function RequestPerformancePanel({
             </table>
           </div>
           {truncated && (
-            <p className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-400">
+            <p className="border-t border-gray-100 px-4 py-2 text-[11px] text-gray-500">
               Showing the {groups.length.toLocaleString()} busiest model/endpoint pairs; quieter
               ones are omitted.
             </p>

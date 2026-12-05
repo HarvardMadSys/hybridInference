@@ -90,7 +90,7 @@ export function MemberCard({
           ))}
         </span>
       ) : (
-        <span className="mt-3 text-[12px] text-gray-400">{loading ? '—' : empty}</span>
+        <span className="mt-3 text-[12px] text-gray-500">{loading ? '—' : empty}</span>
       )}
       {/* At the foot, so that the cards of a row end alike whatever they list. */}
       <span

@@ -19,7 +19,7 @@ export function SavedViews({ current, onApply }: SavedViewsProps) {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <span className="mr-1 text-[11px] font-medium uppercase tracking-wide text-gray-400">
+      <span className="mr-1 text-[11px] font-medium uppercase tracking-wide text-gray-500">
         Views
       </span>
       {all.map((v) => (
@@ -54,8 +54,8 @@ export function SavedViews({ current, onApply }: SavedViewsProps) {
               onClick={() => remove(v.id)}
               className={`rounded-r-full border border-l-0 px-2 text-xs transition-colors ${
                 activeId === v.id
-                  ? 'border-gray-900 bg-gray-900 text-gray-400 hover:text-white'
-                  : 'border-gray-200 bg-white text-gray-400 hover:bg-red-50 hover:text-red-500'
+                  ? 'border-gray-900 bg-gray-900 text-white'
+                  : 'border-gray-200 bg-white text-gray-500 hover:bg-red-50 hover:text-red-500'
               }`}
             >
               ×
@@ -120,7 +120,7 @@ function SaveDialog({
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="e.g. High-cost free users"
-          className="h-9 w-full rounded-md border border-gray-200 px-3 text-[13px] placeholder:text-gray-400 focus:border-gray-400 focus:outline-none"
+          className="h-9 w-full rounded-md border border-gray-200 px-3 text-[13px] placeholder:text-gray-500 focus:border-gray-400 focus:outline-none"
         />
         <div className="mt-4 flex justify-end gap-2 text-[13px]">
           <button

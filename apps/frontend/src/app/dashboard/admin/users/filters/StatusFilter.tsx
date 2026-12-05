@@ -22,6 +22,7 @@ export function StatusFilter({ value, onChange }: Props) {
   return (
     <Select
       aria-label="Filter by status"
+      className="w-full sm:w-auto"
       value={value ?? ''}
       onValueChange={(v) => onChange((v as UserStatus) || null)}
       options={OPTIONS}

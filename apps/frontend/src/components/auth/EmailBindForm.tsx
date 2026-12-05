@@ -149,7 +149,7 @@ export function EmailBindForm({
       )
     : t('auth.email_bind.bind_hint', 'We will send a verification link to this address.');
   const submitLabel = loading
-    ? 'Sending…'
+    ? t('auth.email_bind.sending', 'Sending…')
     : currentEmail
       ? t('auth.email_bind.change', 'Change Email')
       : t('auth.email_bind.send', 'Send verification email');

@@ -78,7 +78,7 @@ function HelpTip({ label, children }: { label: string; children: React.ReactNode
         aria-controls={open ? id : undefined}
         aria-describedby={open ? id : undefined}
         onClick={() => setOpen((current) => !current)}
-        className="-m-1 rounded-full p-1 text-gray-400 transition-colors hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+        className="-m-1 rounded-full p-1 text-gray-500 transition-colors hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
           <path

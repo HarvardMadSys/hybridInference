@@ -46,6 +46,7 @@ export function ProviderFilter({ value, onChange }: Props) {
   return (
     <Select
       aria-label="Filter by provider"
+      className="w-full sm:w-auto"
       value={value ?? ''}
       onValueChange={(v) => onChange(v || null)}
       options={options}

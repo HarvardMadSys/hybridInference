@@ -119,7 +119,7 @@ function ErrorList({ report }: { report: PreflightReport }) {
                   <code>{error.field ?? '—'}</code>
                 </td>
                 <td className="px-3 py-1.5 align-top">
-                  <span className="mr-1 text-gray-400">{error.code}</span>
+                  <span className="mr-1 text-gray-500">{error.code}</span>
                   {error.message}
                 </td>
               </tr>
@@ -208,7 +208,7 @@ export function UploadStep({
           fill="none"
           stroke="currentColor"
           strokeWidth={1.6}
-          className="h-8 w-8 text-gray-400"
+          className="h-8 w-8 text-gray-500"
         >
           <path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15" />
         </svg>

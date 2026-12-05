@@ -85,12 +85,14 @@ export function FilterBar({
           })
         }
       />
-      <div className="flex flex-wrap items-center gap-2">
-        <SearchBox
-          value={searchInput}
-          onChange={setSearchInput}
-          placeholder="Search email, key prefix, id…"
-        />
+      <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+        <div className="col-span-2 sm:col-auto sm:flex-1">
+          <SearchBox
+            value={searchInput}
+            onChange={setSearchInput}
+            placeholder="Search email, key prefix, id…"
+          />
+        </div>
         <StatusFilter
           value={state.status}
           onChange={(status) => onChange({ ...stateRef.current, status })}
@@ -127,9 +129,9 @@ export function FilterBar({
             Clear filters
           </button>
         )}
-        <div className="ml-auto flex flex-wrap items-center gap-2 text-[12px] text-gray-500">
+        <div className="flex w-full flex-wrap items-center gap-2 text-[12px] text-gray-500 sm:ml-auto sm:w-auto">
           <ColumnPicker hidden={hiddenColumns} onChange={onHiddenColumnsChange} />
-          <span className="ml-1">Density</span>
+          <span className="ml-auto sm:ml-1">Density</span>
           <div className="inline-flex rounded-md border border-gray-200 bg-gray-50 p-0.5">
             {DENSITIES.map(([d, label]) => (
               <button

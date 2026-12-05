@@ -57,12 +57,12 @@ export function SignupSteps({
             <span
               aria-hidden="true"
               className={`block h-1 rounded-full ${
-                done ? 'bg-emerald-600' : active ? 'bg-gray-900' : 'bg-gray-200'
+                done ? 'bg-emerald-600' : active ? 'console-ink bg-gray-900' : 'bg-gray-200'
               }`}
             />
             <span
               className={`mt-2 flex items-center gap-1 ${
-                active ? 'text-gray-900' : done ? 'text-emerald-700' : 'text-gray-400'
+                active ? 'text-gray-900' : done ? 'text-emerald-700' : 'text-gray-500'
               }`}
             >
               {done ? <CheckIcon /> : null}

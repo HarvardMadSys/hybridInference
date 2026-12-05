@@ -58,11 +58,11 @@ function ProviderUsageCell({ keys, models }: { keys: number; models: number }) {
     <div className="flex justify-end gap-2">
       <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
         <div className="text-[13px] font-semibold tabular-nums text-gray-900">{keys}</div>
-        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Keys</div>
+        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-500">Keys</div>
       </div>
       <div className="min-w-[58px] rounded-md border border-gray-100 bg-gray-50 px-2 py-1 text-right">
         <div className="text-[13px] font-semibold tabular-nums text-gray-900">{models}</div>
-        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-400">Models</div>
+        <div className="text-[10px] font-medium uppercase tracking-wide text-gray-500">Models</div>
       </div>
     </div>
   );
@@ -85,7 +85,7 @@ function RoutingCell({
 }) {
   if (!loaded) return <div className="text-right text-[12px] text-gray-300">—</div>;
   if (!entry) {
-    return <div className="text-right text-[11px] text-gray-400">No routes</div>;
+    return <div className="text-right text-[11px] text-gray-500">No routes</div>;
   }
   return (
     <div className="flex items-center justify-end gap-2.5">
@@ -101,7 +101,7 @@ function RoutingCell({
         >
           {entry.disabled ? 'Disabled' : 'Active'}
         </div>
-        <div className="text-[11px] tabular-nums text-gray-400">
+        <div className="text-[11px] tabular-nums text-gray-500">
           {formatCount(entry.endpoint_count, 'endpoint')}
         </div>
       </div>
@@ -293,7 +293,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                 className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
                 required
               />
-              <p id="provider-base-url-help" className="mt-1 text-[11px] leading-5 text-gray-400">
+              <p id="provider-base-url-help" className="mt-1 text-[11px] leading-5 text-gray-500">
                 The provider&apos;s OpenAI-compatible API.
               </p>
             </div>
@@ -610,7 +610,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                   />
                   <p
                     id="edit-provider-base-url-help"
-                    className="mt-1 text-[11px] leading-5 text-gray-400"
+                    className="mt-1 text-[11px] leading-5 text-gray-500"
                   >
                     A built-in provider&apos;s routes each set their own Base URL. Change one on its
                     route in{' '}
@@ -672,7 +672,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                     />
                   </div>
                 </div>
-                <p className="text-[11px] leading-5 text-gray-400">
+                <p className="text-[11px] leading-5 text-gray-500">
                   The new Base URL is probed with this key and model; neither is stored.
                 </p>
                 <div className="flex justify-end">
@@ -894,7 +894,7 @@ export function ProviderOverviewTab({
         </div>
       ) : providers.length === 0 ? (
         <div className="py-24 text-center">
-          <p className="text-[13px] text-gray-400">No provider data.</p>
+          <p className="text-[13px] text-gray-500">No provider data.</p>
         </div>
       ) : (
         <div className="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
@@ -924,7 +924,7 @@ export function ProviderOverviewTab({
                     >
                       <td className="px-4 py-3.5">
                         <div className="font-medium text-gray-900">{provider.display_name}</div>
-                        <div className="mt-1 font-mono text-[12px] text-gray-400">
+                        <div className="mt-1 font-mono text-[12px] text-gray-500">
                           {provider.provider}
                         </div>
                       </td>
@@ -935,7 +935,7 @@ export function ProviderOverviewTab({
                         >
                           {formatBaseUrl(provider.default_base_url)}
                         </div>
-                        <div className="mt-1 text-[11px] text-gray-400">
+                        <div className="mt-1 text-[11px] text-gray-500">
                           {provider.adapter_kind === 'openai_compat'
                             ? 'OpenAI-compatible'
                             : provider.adapter_kind}
@@ -982,7 +982,7 @@ export function ProviderOverviewTab({
                             }
                             onClick={() => requestDelete(provider)}
                             aria-label={`Delete ${provider.display_name}`}
-                            className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-400 disabled:hover:bg-transparent"
+                            className="rounded-md px-2.5 py-1.5 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:text-gray-500 disabled:hover:bg-transparent"
                           >
                             Delete
                           </button>
@@ -1022,7 +1022,7 @@ export function ProviderOverviewTab({
                 <div className="min-w-0">
                   <span className="font-medium text-gray-900">{entry.display_name}</span>
                   {entry.display_name !== entry.provider && (
-                    <span className="ml-2 font-mono text-[12px] text-gray-400">
+                    <span className="ml-2 font-mono text-[12px] text-gray-500">
                       {entry.provider}
                     </span>
                   )}

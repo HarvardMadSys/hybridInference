@@ -495,7 +495,7 @@ function ModelCard({
         >
           <span
             aria-hidden
-            className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+            className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
           >
             ▶
           </span>
@@ -984,7 +984,7 @@ function AdvancedSection({
       >
         <span
           aria-hidden
-          className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+          className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
         >
           ▶
         </span>

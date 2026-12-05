@@ -104,7 +104,7 @@ function Tokens({
       </span>
       {cached === null ? (
         <span
-          className="block text-[11px] text-gray-400"
+          className="block text-[11px] text-gray-500"
           title="This batch ran before cached input was recorded."
         >
           Cached: not recorded

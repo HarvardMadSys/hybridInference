@@ -4,6 +4,12 @@
   color-scheme: light;
 }
 
+/* The viewport scrollbar and overscroll belong to the root, not the wrapper. */
+:root[data-console-theme='dark']:has(.console-theme) {
+  color-scheme: dark;
+  background-color: #101722;
+}
+
 :root[data-console-theme='dark'] .console-theme {
   color-scheme: dark;
   --console-canvas: #101722;
@@ -19,7 +25,15 @@
 
 :root[data-console-theme='dark']
   .console-theme
-  :is(.bg-white, .bg-white\/95, .bg-white\/90, .bg-white\/80, .bg-white\/70, .bg-white\/50) {
+  :is(
+    .bg-white,
+    .bg-white\/95,
+    .bg-white\/90,
+    .bg-white\/80,
+    .bg-white\/70,
+    .bg-white\/60,
+    .bg-white\/50
+  ) {
   background-color: var(--console-surface);
 }
 
@@ -52,8 +66,13 @@
   :is(
     .hover\:bg-white:hover,
     .hover\:bg-gray-50:hover,
+    .hover\:bg-gray-50\/60:hover,
+    .hover\:bg-gray-50\/70:hover,
     .hover\:bg-gray-100:hover,
+    .hover\:bg-gray-100\/80:hover,
     .hover\:bg-gray-200:hover,
+    .hover\:bg-gray-200\/70:hover,
+    .group:hover .group-hover\:bg-gray-50,
     .focus\:bg-gray-100:focus
   ) {
   background-color: var(--console-hover);
@@ -68,7 +87,9 @@
     .text-gray-800,
     .text-gray-700,
     .hover\:text-black:hover,
+    .hover\:text-gray-950:hover,
     .hover\:text-gray-900:hover,
+    .focus-visible\:text-gray-900:focus-visible,
     .hover\:text-gray-800:hover,
     .hover\:text-gray-700:hover
   ) {
@@ -81,6 +102,12 @@
 
 :root[data-console-theme='dark'] .console-theme .text-gray-400 {
   color: #93a3b8;
+}
+
+/* Faint separators, dashes and zeros stay fainter than muted text. The
+   Playground and landing code samples draw on their own dark surfaces. */
+:root[data-console-theme='dark'] .console-theme .text-gray-300:not(.console-dark-island *) {
+  color: #6f7f95;
 }
 
 :root[data-console-theme='dark']
@@ -133,6 +160,54 @@
   border-color: var(--console-text);
 }
 
+/* Opacity alone leaves a pale fill under near-white text. */
+:root[data-console-theme='dark'] .console-theme :is(.bg-black, .bg-gray-900).text-white:disabled {
+  background-color: var(--console-border);
+  color: #93a3b8;
+  opacity: 1;
+}
+
+/* A solid neutral mark (chart bar, step bar) opts in with console-ink. */
+:root[data-console-theme='dark'] .console-theme .console-ink {
+  background-color: #b0bdce;
+}
+
+/* Switch: the light track and white thumb would both sink into the surface. */
+:root[data-console-theme='dark'] .console-theme .console-switch {
+  background-color: var(--console-border);
+}
+
+:root[data-console-theme='dark'] .console-theme .console-switch > span {
+  background-color: #b0bdce;
+}
+
+:root[data-console-theme='dark'] .console-theme .console-switch[aria-checked='true'] {
+  background-color: var(--console-text);
+}
+
+:root[data-console-theme='dark'] .console-theme .console-switch[aria-checked='true'] > span {
+  background-color: var(--console-canvas);
+}
+
+/* Selected options and active markers drawn in near-black. */
+:root[data-console-theme='dark'] .console-theme .border-gray-900:not(.console-dark-island *) {
+  border-color: var(--console-text);
+}
+
+:root[data-console-theme='dark'] .console-theme .accent-gray-900 {
+  accent-color: var(--console-text);
+}
+
+:root[data-console-theme='dark']
+  .console-theme
+  :is(
+    .focus\:ring-black:focus,
+    .focus\:ring-gray-900:focus,
+    .focus-visible\:ring-gray-900:focus-visible
+  ) {
+  --tw-ring-color: var(--console-text);
+}
+
 :root[data-console-theme='dark'] .console-theme .focus\:ring-offset-2:focus,
 :root[data-console-theme='dark'] .console-theme .focus-visible\:ring-offset-2:focus-visible {
   --tw-ring-offset-color: var(--console-canvas);
@@ -145,7 +220,9 @@
   color: #111827;
 }
 
-:root[data-console-theme='dark'] .console-theme :is(.bg-black, .bg-gray-900).text-white:hover {
+:root[data-console-theme='dark']
+  .console-theme
+  :is(.bg-black, .bg-gray-900).text-white:is(:hover, .hover\:bg-gray-800:hover) {
   background-color: #d6dfeb;
 }
 
@@ -174,6 +251,16 @@
   color: #f4cc7c;
 }
 
+:root[data-console-theme='dark']
+  .console-theme
+  :is(.hover\:bg-amber-50:hover, .hover\:bg-amber-100:hover) {
+  background-color: #3d321f;
+}
+
+:root[data-console-theme='dark'] .console-theme :is(.ring-amber-200, .ring-yellow-200) {
+  --tw-ring-color: #6b512b;
+}
+
 :root[data-console-theme='dark'] .console-theme .border-amber-200 {
   border-color: #6b512b;
 }
@@ -186,8 +273,24 @@
 
 :root[data-console-theme='dark']
   .console-theme
-  :is(.text-red-600, .text-red-700, .text-red-800, .text-red-900, .text-rose-700) {
+  :is(
+    .text-red-500,
+    .text-red-600,
+    .text-red-700,
+    .text-red-800,
+    .text-red-900,
+    .text-rose-700,
+    .hover\:text-red-700:hover
+  ) {
   color: #fca5ad;
+}
+
+:root[data-console-theme='dark'] .console-theme .hover\:bg-red-50:hover {
+  background-color: #432630;
+}
+
+:root[data-console-theme='dark'] .console-theme :is(.ring-red-100, .ring-red-200) {
+  --tw-ring-color: #77404d;
 }
 
 :root[data-console-theme='dark']
@@ -202,8 +305,31 @@
 
 :root[data-console-theme='dark']
   .console-theme
-  :is(.text-blue-600, .text-blue-700, .text-blue-800, .text-blue-900, .text-blue-950) {
+  :is(
+    .text-blue-600,
+    .text-blue-700,
+    .text-blue-800,
+    .text-blue-900,
+    .text-blue-950,
+    .\[\&_a\]\:text-blue-600 a
+  ) {
   color: #9ac8ff;
+}
+
+/* Darker-on-hover links would sink into the dark surface. */
+:root[data-console-theme='dark']
+  .console-theme
+  :is(
+    .hover\:text-blue-700:hover,
+    .hover\:text-blue-800:hover,
+    .hover\:text-blue-900:hover,
+    .\[\&_a\:hover\]\:text-blue-700 a:hover
+  ) {
+  color: #c2ddff;
+}
+
+:root[data-console-theme='dark'] .console-theme :is(.ring-blue-100, .ring-blue-200) {
+  --tw-ring-color: #36597d;
 }
 
 :root[data-console-theme='dark'] .console-theme :is(.border-blue-100, .border-blue-200) {
@@ -222,6 +348,14 @@
 
 :root[data-console-theme='dark'] .console-theme :is(.border-green-200, .border-emerald-200) {
   border-color: #376b5c;
+}
+
+:root[data-console-theme='dark'] .console-theme :is(.ring-green-200, .ring-emerald-200) {
+  --tw-ring-color: #376b5c;
+}
+
+:root[data-console-theme='dark'] .console-theme .hover\:bg-green-50:hover {
+  background-color: #1f4238;
 }
 
 :root[data-console-theme='dark'] .console-theme :is(.text-crimson, .hover\:text-crimson:hover) {
