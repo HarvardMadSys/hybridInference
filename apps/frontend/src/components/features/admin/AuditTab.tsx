@@ -145,6 +145,7 @@ const TARGET_LABELS: Partial<Record<string, string>> = {
   signup_domain: 'Sign-up domain',
   site_update: 'Site update',
   broadcast: 'Broadcast',
+  traffic_mirror: 'Mirror test',
 };
 
 function targetTypeLabel(type: string): string {

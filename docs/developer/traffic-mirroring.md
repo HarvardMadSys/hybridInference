@@ -8,11 +8,15 @@ latency, bill and quota come from their own request alone.
 
 ```{note}
 The gateway copies requests to `/v1/chat/completions`, `/v1/completions`,
-`/completion` and `/v1/responses`. The console page and `/v1/messages` follow
-in later releases, as the
+`/completion` and `/v1/responses`. `/v1/messages` follows in a later release,
+as the
 {download}`design record <../agents/specs/2026-12-03-traffic-mirroring-design.md>`
 lays out.
 ```
+
+Administrators run tests from **Admin → Routing → Mirrors**
+([The Mirrors page](#the-mirrors-page)), or through the
+[Admin API](#admin-api).
 
 A test copies to one of four kinds of target:
 
@@ -55,8 +59,8 @@ lists it so it can be deleted (`serving/config/traffic_mirrors.py`).
 | `expires_at` | 7 days after creation | A running test stops copying at this time, at most 30 days ahead |
 | `allow_shared_capacity` | `false` | Accept a target that competes with users' requests; see [Targets](#targets). Copies are then capped at 2 at once per process |
 
-Three settings apply to every test. Only the endpoints below change them; they
-are not on the Settings page.
+Three settings apply to every test. The Mirrors page and the endpoints below
+change them; they are not on the Settings page.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -264,6 +268,32 @@ test's creation at the earliest:
 
 A summary is reused for 20 seconds, one is computed at a time per process, and
 one whose query runs past 15 seconds answers `503`.
+
+## The Mirrors page
+
+**Admin → Routing → Mirrors** shows the kill switch and the two limits, and
+warns when the process that answered has not reloaded the tests for a minute.
+Below them, each test shows what it copies and where, its warnings, whether it
+copies now or why not, its copies and their cost today against its caps, and
+its expiry, with **Results**, **Edit**, **Start** or **Stop**, and **Delete**.
+A stored test the gateway cannot read is listed above the tests, to be
+deleted.
+
+The editor offers every route of the target model, weight-`0` and staging
+routes included, and says which are disabled and which serve users. It checks
+what it can before saving, and shows the gateway's reason when a save is
+refused. A save that copies more or elsewhere asks for your password, or the
+code or single sign-on your account confirms with, as described under
+[Starting and stopping](#starting-and-stopping). When another administrator
+saved the test since you opened it, your changes are kept: saving again
+replaces their version, or **Load the stored test** starts again from it. A
+test deleted while you edit it is created again from your changes. Starting an
+expired test opens the editor, to set a new expiry first.
+
+**Results** compares the two arms over 1 hour, 6 hours, 24 hours, 7 days or 30
+days, as described under [Results](#results), and lists the samples, newest
+first, by outcome. A sample's **Details** show both arms in full, with the
+prompt and both answers when the test kept them.
 
 ## Admin API
 

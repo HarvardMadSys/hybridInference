@@ -73,8 +73,12 @@ describe('AdminTabNav', () => {
     }
   });
 
-  it('marks Routing as the tab shown on its routes and on its models', () => {
-    for (const path of ['/dashboard/admin/routing', '/dashboard/admin/routing/models']) {
+  it('marks Routing as the tab shown on its routes, its models and its mirrors', () => {
+    for (const path of [
+      '/dashboard/admin/routing',
+      '/dashboard/admin/routing/models',
+      '/dashboard/admin/routing/mirrors',
+    ]) {
       pathname = path;
       render(<AdminTabNav />);
       expect(screen.getByRole('link', { name: 'Routing' })).toHaveAttribute('aria-current', 'page');

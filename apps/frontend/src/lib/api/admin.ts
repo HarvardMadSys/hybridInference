@@ -3328,6 +3328,468 @@ export async function clearOffloadRoute(modelId: string): Promise<ModelOffloadRo
   return jsonOrThrow<ModelOffloadRouteResponse>(resp);
 }
 
+// ========================================
+// Traffic mirroring — copy a sampled share of a model's requests to a second
+// target, discard the copy's answer, and compare the two outcomes
+// ========================================
+
+const TRAFFIC_MIRRORS_PATH = '/admin/routing/traffic-mirrors';
+
+/**
+ * Where a mirror test sends its copies. `route`: the route `route_id` of
+ * `model`, whatever its weight; without a `route_id` (only for a model other
+ * than the source) each copy takes a weighted pick among the model's routes
+ * with a weight above 0. `router`: `model`'s own router picks, as for its own
+ * traffic; `model` must then be another model, one only administrators may use.
+ */
+export interface TrafficMirrorTarget {
+  mode: 'route' | 'router';
+  model: string;
+  route_id: string | null;
+}
+
+export type TrafficMirrorSampleBy = 'conversation' | 'caller' | 'request';
+export type TrafficMirrorStreamFilter = 'any' | 'stream' | 'non_stream';
+export type TrafficMirrorSourceFilter = 'interactive' | 'batch' | 'any';
+
+/** Which sampled requests a test may copy. An empty `include_roles` takes every role. */
+export interface TrafficMirrorFilters {
+  include_roles: Role[];
+  exclude_roles: Role[];
+  exclude_users: string[];
+  exclude_projects: string[];
+  exclude_organizations: string[];
+  research_consent_only: boolean;
+  stream: TrafficMirrorStreamFilter;
+  source: TrafficMirrorSourceFilter;
+  max_prompt_chars: number | null;
+}
+
+/**
+ * How much a test may copy; `null` is no cap. `max_in_flight` counts the copies
+ * one gateway process runs at once; the daily caps count the copies of the
+ * current UTC day across processes.
+ */
+export interface TrafficMirrorCaps {
+  max_in_flight: number;
+  daily_budget_usd: number | null;
+  daily_requests: number | null;
+  timeout_s: number;
+}
+
+/** A test's copies since the start of the current UTC day. */
+export interface TrafficMirrorSpend {
+  cost_usd: number;
+  mirrored: number;
+}
+
+/**
+ * Why a test copies nothing now: `stopped`, `expired`, `mirroring_disabled`
+ * (the kill switch is off), `target_unavailable` (`target_problem` says why)
+ * or `snapshot_stale` (the process has not read the tests for a minute).
+ */
+export type TrafficMirrorInactiveReason =
+  | 'stopped'
+  | 'expired'
+  | 'mirroring_disabled'
+  | 'target_unavailable'
+  | 'snapshot_stale';
+
+/** One mirror test as stored, and what the gateway does with it now. */
+export interface TrafficMirrorTest {
+  test_id: string;
+  name: string;
+  notes: string;
+  source_model: string;
+  target: TrafficMirrorTarget;
+  rate: number;
+  sample_by: TrafficMirrorSampleBy;
+  salt: string;
+  filters: TrafficMirrorFilters;
+  caps: TrafficMirrorCaps;
+  priority: 'lowest' | 'faithful';
+  store_text: boolean;
+  state: 'running' | 'stopped';
+  expires_at: string;
+  allow_shared_capacity: boolean;
+  version: number;
+  created_at: string | null;
+  created_by: string | null;
+  updated_at: string | null;
+  updated_by: string | null;
+  /** Whether the process that answered copies the test's samples now. */
+  active: boolean;
+  inactive_reason: TrafficMirrorInactiveReason | string | null;
+  target_problem: string | null;
+  /**
+   * What to know before running it: `new_upstream`, `staging_target`,
+   * `text_not_stored`, `circuit_open` and `unpriced_target`.
+   */
+  warnings: string[];
+  /** The endpoints the target reaches now. */
+  target_endpoints: string[];
+  /** The per-process in-flight cap the test runs with (2 at most with shared capacity). */
+  effective_max_in_flight: number;
+  /** Whether the process that answered runs the stored version. */
+  applied_here: boolean;
+  /** Null when the spend could not be read. */
+  spend_today: TrafficMirrorSpend | null;
+}
+
+/** A stored test this release cannot read. It never runs; delete it. */
+export interface UnreadableTrafficMirror {
+  test_id: string;
+  reason: string;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+/** The global mirroring settings: the kill switch and two limits. */
+export interface TrafficMirrorSettings {
+  enabled: boolean;
+  /** Copies one gateway process runs at once, over every test. */
+  max_in_flight: number;
+  /** How many days results are kept. */
+  retention_days: number;
+}
+
+/** What a test may be set to, for the form. */
+export interface TrafficMirrorLimits {
+  max_tests: number;
+  max_running_per_source: number;
+  default_expiry_days: number;
+  max_expiry_days: number;
+  max_in_flight: number;
+  shared_capacity_max_in_flight: number;
+  max_timeout_s: number;
+  /** Whether the deployment keeps full content, without which no text is stored. */
+  text_storage_available: boolean;
+}
+
+export interface ListTrafficMirrorsResponse {
+  settings: TrafficMirrorSettings;
+  /** False when the process that answered has not read the tests for a minute. */
+  snapshot_fresh: boolean;
+  tests: TrafficMirrorTest[];
+  unreadable: UnreadableTrafficMirror[];
+  limits: TrafficMirrorLimits;
+}
+
+/**
+ * Create or replace one test. `expected_version` is the version the edit
+ * started from, or `null` to create a test that does not exist yet. A `null`
+ * `salt` or `expires_at` keeps the stored one (a new test gets a fresh salt and
+ * runs for the default expiry).
+ */
+export interface SaveTrafficMirrorPayload {
+  expected_version: number | null;
+  name: string;
+  notes: string;
+  source_model: string;
+  target: TrafficMirrorTarget;
+  rate: number;
+  sample_by: TrafficMirrorSampleBy;
+  salt: string | null;
+  filters: TrafficMirrorFilters;
+  caps: TrafficMirrorCaps;
+  priority: 'lowest' | 'faithful';
+  store_text: boolean;
+  state: 'running' | 'stopped';
+  expires_at: string | null;
+  allow_shared_capacity: boolean;
+}
+
+export interface DeleteTrafficMirrorResponse {
+  test_id: string;
+  deleted: boolean;
+  /** False when the test had more results than one request deletes; the retention job removes the rest. */
+  results_deleted: boolean;
+}
+
+/** One arm's distribution of a measurement. */
+export interface TrafficMirrorArmStats {
+  n: number;
+  mean: number | null;
+  p50: number | null;
+  p90: number | null;
+  p99: number | null;
+}
+
+/** The paired difference, copy minus user's request, over the samples both served. */
+export interface TrafficMirrorDeltaStats {
+  n: number;
+  mean: number | null;
+  median: number | null;
+  ci95_low: number | null;
+  ci95_high: number | null;
+}
+
+export interface TrafficMirrorMetric {
+  primary: TrafficMirrorArmStats;
+  mirror: TrafficMirrorArmStats;
+  delta: TrafficMirrorDeltaStats;
+}
+
+export interface TrafficMirrorBreakdownRow {
+  key: string | null;
+  samples: number;
+  both_ok: number;
+  primary_failed: number;
+  mirror_failed: number;
+  declined: number;
+  latency_delta_ms: number | null;
+  ttft_delta_ms: number | null;
+}
+
+export interface TrafficMirrorBucket {
+  start: string;
+  samples: number;
+  declined: number;
+  mirror_ok: number;
+  mirror_failed: number;
+  primary_failed: number;
+  both_ok: number;
+  primary_latency_p50: number | null;
+  mirror_latency_p50: number | null;
+  primary_ttft_p50: number | null;
+  mirror_ttft_p50: number | null;
+}
+
+/** The windows a summary covers, in hours. */
+export const TRAFFIC_MIRROR_SUMMARY_HOURS = [1, 6, 24, 168, 720] as const;
+export type TrafficMirrorSummaryHours = (typeof TRAFFIC_MIRROR_SUMMARY_HOURS)[number];
+
+/**
+ * The comparison of one test's two arms over a window. The window starts
+ * `hours` ago, or when the test was created if that is later. `generated_at`
+ * says how old a cached summary is.
+ */
+export interface TrafficMirrorSummary {
+  test_id: string;
+  hours: number;
+  since: string;
+  until: string;
+  bucket_seconds: number;
+  generated_at: string;
+  counts: {
+    sampled: number;
+    declined: number;
+    mirrored: number;
+    primary_missing: number;
+    mirror_missing: number;
+  };
+  outcomes: {
+    both_ok: number;
+    primary_ok_mirror_failed: number;
+    primary_failed_mirror_ok: number;
+    both_failed: number;
+    aborted: number;
+  };
+  success: {
+    n: number;
+    primary_rate: number | null;
+    mirror_rate: number | null;
+    delta: number | null;
+    ci95_low: number | null;
+    ci95_high: number | null;
+  };
+  /** By measurement: `latency_ms`, `ttft_ms`, `completion_tokens`, `response_chars`, `cost_usd`. */
+  metrics: Record<string, TrafficMirrorMetric>;
+  answers: { compared: number; identical: number; finish_reasons_differ: number };
+  cost: { mirror_usd: number; primary_usd: number };
+  declines: Array<{ reason: string | null; count: number }>;
+  mirror_statuses: Array<{ status: string | null; error_class: string | null; count: number }>;
+  /** By dimension: `stream`, `primary_endpoint`, `mirror_endpoint`. */
+  breakdowns: Record<string, TrafficMirrorBreakdownRow[]>;
+  buckets: TrafficMirrorBucket[];
+}
+
+/** What a page of samples can be narrowed to. */
+export type TrafficMirrorOutcomeFilter =
+  | 'all'
+  | 'both_ok'
+  | 'mirror_failed'
+  | 'primary_failed'
+  | 'both_failed'
+  | 'declined'
+  | 'aborted'
+  | 'incomplete'
+  | 'answers_differ';
+
+/** What the user's request did for one sample: the answer the user got. */
+export interface TrafficMirrorPrimaryArm {
+  status_code: number | null;
+  endpoint_id: string | null;
+  served_model_id: string | null;
+  latency_ms: number | null;
+  ttft_ms: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  reasoning_tokens: number | null;
+  cache_read_tokens: number | null;
+  cost_usd: number | null;
+  finish_reason: string | null;
+  error: string | null;
+  response_chars: number | null;
+}
+
+/** What the copy did for one sample; `status` is how it ended. */
+export interface TrafficMirrorCopyArm extends TrafficMirrorPrimaryArm {
+  status: string | null;
+  error_class: string | null;
+  started_after_ms: number | null;
+}
+
+/** One sampled request, both arms side by side. */
+export interface TrafficMirrorSample {
+  id: number;
+  created_at: string;
+  primary_request_id: string;
+  mirror_request_id: string | null;
+  source_model: string;
+  surface: string;
+  stream: boolean;
+  request_source: string | null;
+  user_id: string | null;
+  credential_owner_id: string | null;
+  role: string | null;
+  prompt_chars: number | null;
+  decline_reason: string | null;
+  mirror_mode: string;
+  mirror_target_model: string;
+  mirror_route_id: string | null;
+  primary: TrafficMirrorPrimaryArm;
+  mirror: TrafficMirrorCopyArm;
+  /** Compares the two answers' keyed hashes; null unless both arms answered. */
+  answers_identical: boolean | null;
+  has_text: boolean;
+  /** Returned only by {@link getTrafficMirrorPair}, where any text was kept. */
+  text?: {
+    prompt: string | null;
+    primary_response: string | null;
+    mirror_response: string | null;
+  } | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface TrafficMirrorSamplesResponse {
+  test_id: string;
+  samples: TrafficMirrorSample[];
+  next_cursor: string | null;
+}
+
+function trafficMirrorPath(testId: string, rest = ''): string {
+  return `${TRAFFIC_MIRRORS_PATH}/${encodeURIComponent(testId)}${rest}`;
+}
+
+/** The password, only when one was given: an empty one says a code or a fresh single sign-on confirms. */
+function withPassword(password: string | undefined): { password?: string } {
+  return password !== undefined ? { password } : {};
+}
+
+/** Every mirror test, the global settings, the unreadable rows, and the form's limits. */
+export async function listTrafficMirrors(): Promise<ListTrafficMirrorsResponse> {
+  const resp = await fetchWithAuth(API_BASE, TRAFFIC_MIRRORS_PATH);
+  return jsonOrThrow<ListTrafficMirrorsResponse>(resp);
+}
+
+/**
+ * Change some of the global settings. Turning mirroring on, or raising a limit,
+ * answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
+ */
+export async function updateTrafficMirrorSettings(
+  changes: Partial<TrafficMirrorSettings>,
+  password?: string,
+): Promise<TrafficMirrorSettings> {
+  const resp = await fetchWithAuth(API_BASE, `${TRAFFIC_MIRRORS_PATH}/settings`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...changes, ...withPassword(password) }),
+  });
+  return jsonOrThrow<TrafficMirrorSettings>(resp);
+}
+
+export async function getTrafficMirror(testId: string): Promise<TrafficMirrorTest> {
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId));
+  return jsonOrThrow<TrafficMirrorTest>(resp);
+}
+
+/**
+ * Create a test, or replace the version `payload.expected_version` names (409
+ * when it changed). A save that starts the test, or copies more or elsewhere,
+ * answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
+ */
+export async function saveTrafficMirror(
+  testId: string,
+  payload: SaveTrafficMirrorPayload,
+  password?: string,
+): Promise<TrafficMirrorTest> {
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, ...withPassword(password) }),
+  });
+  return jsonOrThrow<TrafficMirrorTest>(resp);
+}
+
+/** Stop a test; never asks for confirmation. */
+export async function stopTrafficMirror(testId: string): Promise<TrafficMirrorTest> {
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, '/stop'), {
+    method: 'POST',
+  });
+  return jsonOrThrow<TrafficMirrorTest>(resp);
+}
+
+/** Delete a test (or an unreadable row) and its results; never asks for confirmation. */
+export async function deleteTrafficMirror(testId: string): Promise<DeleteTrafficMirrorResponse> {
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId), { method: 'DELETE' });
+  return jsonOrThrow<DeleteTrafficMirrorResponse>(resp);
+}
+
+/** Compare a test's two arms over the last `hours`; `refresh` skips the 20-second cache. */
+export async function getTrafficMirrorSummary(
+  testId: string,
+  { hours = 24, refresh = false }: { hours?: TrafficMirrorSummaryHours; refresh?: boolean } = {},
+): Promise<TrafficMirrorSummary> {
+  const params = new URLSearchParams({ hours: String(hours) });
+  if (refresh) params.set('refresh', 'true');
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, `/summary?${params}`));
+  return jsonOrThrow<TrafficMirrorSummary>(resp);
+}
+
+/** A page of a test's samples, newest first, without their text. */
+export async function listTrafficMirrorPairs(
+  testId: string,
+  {
+    outcome = 'all',
+    limit,
+    cursor,
+    hours,
+  }: {
+    outcome?: TrafficMirrorOutcomeFilter;
+    limit?: number;
+    cursor?: string | null;
+    hours?: number;
+  } = {},
+): Promise<TrafficMirrorSamplesResponse> {
+  const params = new URLSearchParams({ outcome });
+  if (limit !== undefined) params.set('limit', String(limit));
+  if (cursor) params.set('cursor', cursor);
+  if (hours !== undefined) params.set('hours', String(hours));
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, `/pairs?${params}`));
+  return jsonOrThrow<TrafficMirrorSamplesResponse>(resp);
+}
+
+/** One sample, by the user's request id, with its text if any was kept. */
+export async function getTrafficMirrorPair(
+  testId: string,
+  requestId: string,
+): Promise<TrafficMirrorSample> {
+  const params = new URLSearchParams({ request_id: requestId });
+  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, `/pair?${params}`));
+  return jsonOrThrow<TrafficMirrorSample>(resp);
+}
+
 export async function listRoutewiseSettings(
   modelId: string,
 ): Promise<ListRoutewiseSettingsResponse> {
