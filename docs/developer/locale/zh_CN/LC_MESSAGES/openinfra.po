@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-02 23:44+0000\n"
+"POT-Creation-Date: 2026-12-05 15:14+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -936,76 +936,22 @@ msgstr ""
 "1000。可以直接读取文件，也可以把文件加载到结构相同的表中："
 
 #: ../developer/openinfra.md:369
-msgid "Moving from the Cloudflare Worker"
-msgstr "从 Cloudflare Worker 迁移"
-
-#: ../developer/openinfra.md:371
-msgid ""
-"These steps move OpenInfra from a Cloudflare Worker with a D1 database "
-"into the gateway. The snapshot format is the same; only the address "
-"changes."
-msgstr "以下步骤把 OpenInfra 从使用 D1 数据库的 Cloudflare Worker 迁移到网关。快照格式不变，只是地址变了。"
-
-#: ../developer/openinfra.md:374
-msgid ""
-"Deploy a gateway release that has OpenInfra and set "
-"`OPENINFRA_INGEST_TOKEN`. If you reuse the Worker's `INGEST_TOKEN`, the "
-"hosts need only the new address."
-msgstr ""
-"部署一个包含 OpenInfra 的网关版本，并设置 `OPENINFRA_INGEST_TOKEN`。如果沿用 Worker 的 "
-"`INGEST_TOKEN`，主机只需要改用新地址。"
-
-#: ../developer/openinfra.md:377
-msgid ""
-"On each host, replace the reporter with `ops/openinfra/reporter.py` (it "
-"posts to `/internal/openinfra/ingest`, not `/api/ingest`) and point "
-"`OPENINFRA_URL` at the gateway. Before publishing, check that snapshots "
-"arrive with `GET /admin/openinfra/export?days=1`."
-msgstr ""
-"在每台主机上把 reporter 换成 `ops/openinfra/reporter.py`（它发往 "
-"`/internal/openinfra/ingest`，而不是 `/api/ingest`），并把 `OPENINFRA_URL` "
-"指向网关。发布之前，用 `GET /admin/openinfra/export?days=1` 确认快照已经到达。"
-
-#: ../developer/openinfra.md:381
-msgid ""
-"Export the D1 database and import it from an environment with the "
-"gateway's `DB_*` settings, such as the backend container:"
-msgstr "导出 D1 数据库，并在带有网关 `DB_*` 设置的环境中导入，例如 backend 容器："
-
-#: ../developer/openinfra.md:390
-msgid ""
-"The import never overwrites what the gateway already holds and never "
-"writes into an archived week, so you can run it after the switch, and "
-"again."
-msgstr "导入从不覆盖网关已有的数据，也从不写入已归档的周，因此可以在切换之后运行，也可以重复运行。"
-
-#: ../developer/openinfra.md:392
-msgid "List the engines the Worker had retired in `OPENINFRA_RETIRED_ENGINES`."
-msgstr "把 Worker 中已停用的引擎列入 `OPENINFRA_RETIRED_ENGINES`。"
-
-#: ../developer/openinfra.md:393
-msgid ""
-"Turn on `features.openinfra`, redirect the old dashboard's address to "
-"`/openinfra`, and retire the Worker."
-msgstr "开启 `features.openinfra`，把旧仪表盘的地址重定向到 `/openinfra`，然后停用 Worker。"
-
-#: ../developer/openinfra.md:396
 msgid "Limitations"
 msgstr "限制"
 
-#: ../developer/openinfra.md:398
+#: ../developer/openinfra.md:371
 msgid ""
 "A reporter keeps nothing while the gateway is unreachable: the snapshots "
 "from that time are lost."
 msgstr "网关不可达时，reporter 不保留任何数据：这段时间的快照会丢失。"
 
-#: ../developer/openinfra.md:400
+#: ../developer/openinfra.md:373
 msgid ""
 "The ingest endpoint has no rate limit of its own. The token is the only "
 "gate, so make it long and random."
 msgstr "采集端点没有自己的速率限制。令牌是唯一的门槛，所以请使用足够长的随机令牌。"
 
-#: ../developer/openinfra.md:402
+#: ../developer/openinfra.md:375
 msgid ""
 "The served totals are estimates. They add up sampled rates rather than "
 "count requests, and the last day is summed from 20-minute rollups. A "
@@ -1015,7 +961,7 @@ msgstr ""
 "服务总量是估算值。它们累加的是采样得到的速率，而不是统计请求数，最近一天的总量由 20 分钟汇总相加得出。reporter "
 "在某个时间桶内启动或停止时，该时间桶仍按全程上报计算。"
 
-#: ../developer/openinfra.md:405
+#: ../developer/openinfra.md:378
 msgid ""
 "The page's finest points are 5-second means. The per-second samples stay "
 "in the database for the retention period, and in the weekly archives."
@@ -1058,4 +1004,3 @@ msgstr "页面上最细的数据点是 5 秒平均值。每秒样本在保留期
 #~ "`/metrics` alone, and those three "
 #~ "figures stay empty on the page."
 #~ msgstr ""
-
