@@ -1,10 +1,11 @@
 """Accounts, keys and projects without the personal organizations of ``0015_projects``.
 
 Since ``0030_legacy_orgs_unused`` nothing writes ``organizations``,
-``org_members``, ``projects.org_id`` or ``api_keys.org_id``. The release that
-drops them (``0032``) may run while this code serves, and this code is the
-oldest a rollback may return to afterwards: it must run on that schema too.
-Here the drops are applied by hand to a database of the test's own.
+``org_members``, ``projects.org_id`` or ``api_keys.org_id``, and
+``0034_drop_legacy_orgs`` drops them. The store under test is this release's.
+It writes none of them on a database at ``BEFORE_THE_DROP``, and it runs on
+the head the real revisions migrate to, also with the plans it prepared before
+that migration.
 
 Accounts and keys are synthetic.
 """
@@ -26,14 +27,9 @@ from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
-#: What the contract revision after ``0030_legacy_orgs_unused`` drops.
-RELEASE_2_DROPS = (
-    "ALTER TABLE projects DROP COLUMN org_id",
-    "ALTER TABLE api_keys DROP COLUMN org_id",
-    "DROP TABLE org_members",
-    "DROP TABLE organizations",
-    "ALTER TABLE projects ALTER COLUMN user_id SET NOT NULL",
-)
+#: The last revision with the organizations, the one before ``0034_drop_legacy_orgs``.
+#: The code of this release needs every revision before it, ``0030`` included.
+BEFORE_THE_DROP = "0033_signup_consent"
 
 #: Every way an account comes to exist, and the one that holds the first key.
 ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
@@ -41,27 +37,27 @@ ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
 
 @pytest_asyncio.fixture
 async def database(request):
-    """A store on a scratch database at head; ``request.param`` "dropped" applies the drops.
+    """A store on a scratch database at ``request.param``, ``BEFORE_THE_DROP`` or ``"head"``.
 
-    The drops commit while the store is serving, as when the next release
-    migrates: its one pooled connection has run every project query before
-    them, so it holds their prepared statements.
+    For the head, where ``0034_drop_legacy_orgs`` dropped the organizations, the
+    store's one pooled connection first runs every project query at
+    ``BEFORE_THE_DROP``, so it holds their prepared statements when the real
+    revisions migrate the database on.
     """
     async with mig.scratch_database() as name:
-        await mig.upgrade(name)
+        await mig.upgrade(name, BEFORE_THE_DROP)
         pool = await postgres.create_pool(database=name, min_size=1, max_size=1)
         store = PostgresOperationalStore(pool)
         try:
-            if request.param == "dropped":
+            if request.param == "head":
                 await store.create_user(
                     user_id="u-warm", email="warm@example.edu", password_hash="synthetic"
                 )
                 await _run_the_project_queries(store, "u-warm", "proj_warm")
-                async with mig.connected(name) as migration, migration.transaction():
+                async with mig.connected(name) as conn:
                     # The first administrator needs a database without accounts.
-                    await migration.execute("DELETE FROM users WHERE id = 'u-warm'")
-                    for statement in RELEASE_2_DROPS:
-                        await migration.execute(statement)
+                    await conn.execute("DELETE FROM users WHERE id = 'u-warm'")
+                await mig.upgrade(name)
             yield store
         finally:
             await pool.close()
@@ -168,7 +164,7 @@ def _expected() -> tuple[dict, dict]:
     return projects, keys
 
 
-@pytest.mark.parametrize("database", ["release-1"], indirect=True)
+@pytest.mark.parametrize("database", [BEFORE_THE_DROP], indirect=True)
 async def test_no_account_path_writes_a_personal_organization(database):
     store = database
     await _create_every_kind_of_account(store)
@@ -188,8 +184,8 @@ async def test_no_account_path_writes_a_personal_organization(database):
     assert written == dict.fromkeys(written, 0)
 
 
-@pytest.mark.parametrize("database", ["dropped"], indirect=True)
-async def test_the_service_runs_where_the_next_release_dropped_the_organizations(database):
+@pytest.mark.parametrize("database", ["head"], indirect=True)
+async def test_the_service_runs_where_the_organizations_were_dropped(database):
     store = database
     # The startup checks.
     await require_schema(store._pool)
@@ -198,6 +194,14 @@ async def test_the_service_runs_where_the_next_release_dropped_the_organizations
     # in a transaction, where asyncpg cannot prepare it again. It names its
     # columns, none of them dropped, so the cached plan still holds.
     assert await store.get_default_project("u-warm") is None
+    # The revision did drop them.
+    async with store._pool.acquire() as conn:
+        dropped = await conn.fetchval(
+            "SELECT to_regclass('organizations') IS NULL AND to_regclass('org_members') IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE column_name = 'org_id' AND table_name IN ('projects', 'api_keys'))"
+        )
+    assert dropped
 
     await _create_every_kind_of_account(store)
     assert await _projects_and_keys(store) == _expected()
@@ -220,7 +224,7 @@ async def test_the_service_runs_where_the_next_release_dropped_the_organizations
         0.5
     )
 
-    # A hard delete, which names the placeholder organization only where its table exists.
+    # A hard delete.
     await store.delete_user("u-password")
     claim = await store.begin_hard_delete_user("u-password")
     counts = await store.hard_delete_user("u-password", claim_token=claim)
@@ -228,29 +232,3 @@ async def test_the_service_runs_where_the_next_release_dropped_the_organizations
     async with store._pool.acquire() as conn:
         assert not await conn.fetchval("SELECT 1 FROM projects WHERE user_id = 'u-password'")
         assert not await conn.fetchval("SELECT 1 FROM users WHERE id = 'u-password'")
-
-
-class _DroppedAfterTheCheck:
-    """A connection on which ``organizations`` still exists when asked, and is gone at once."""
-
-    def __init__(self, conn):
-        self._conn = conn
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-    async def fetchval(self, query, *args):
-        if "to_regclass('organizations')" in query:
-            return "organizations"
-        return await self._conn.fetchval(query, *args)
-
-
-@pytest.mark.parametrize("database", ["dropped"], indirect=True)
-async def test_a_table_dropped_after_the_check_costs_the_erasure_only_that_delete(database):
-    """The next release's revision may drop ``organizations`` between the check and the delete."""
-    from serving.storage.postgres_operational import _delete_legacy_organization
-
-    async with database._pool.acquire() as conn, conn.transaction():
-        await _delete_legacy_organization(_DroppedAfterTheCheck(conn), "u-gone")
-        # The savepoint kept the erasure's transaction usable.
-        assert await conn.fetchval("SELECT count(*) FROM users") == 0

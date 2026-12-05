@@ -10,12 +10,9 @@ migration, and checks them read-only at startup, so a database whose schema
 lacks them -- one only an older release migrated, say -- stops
 the gateway instead of serving with a ledger that keeps only USD.
 
-``organizations``, the personal organizations of ``0015_projects``, is not
-listed although ``0022_ledger_currency`` gave it native budgets and a trigger.
-This release does not write it, and ``0030_legacy_orgs_unused`` dropped the
-triggers that copied the account quota there, so nothing updates its rows; a
-later revision drops the table. The startup check does not require it, and the
-offline currency migration does not convert it.
+``0022_ledger_currency`` also gave ``organizations``, the personal
+organizations of ``0015_projects``, native budgets and a trigger.
+``0034_drop_legacy_orgs`` dropped that table, so it is not listed.
 """
 
 from __future__ import annotations

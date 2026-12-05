@@ -79,6 +79,27 @@ async def _lock_holders() -> list[str]:
     ]
 
 
+def _hint(exc: BaseException) -> str | None:
+    """The HINT of the database error in *exc*'s chain, if it carries one.
+
+    SQLAlchemy wraps the driver's error: asyncpg's has ``hint``, psycopg's
+    ``diag.message_hint``. A revision that refuses to run says there how to fix
+    the data. The traceback carries it too, but deep inside, about 150 lines
+    above its end; printed first, the operator reads it.
+    """
+    seen: BaseException | None = exc
+    visited: set[int] = set()
+    while seen is not None and id(seen) not in visited:
+        visited.add(id(seen))
+        hint = getattr(seen, "hint", None) or getattr(
+            getattr(seen, "diag", None), "message_hint", None
+        )
+        if isinstance(hint, str) and hint:
+            return hint
+        seen = seen.__cause__ or getattr(seen, "orig", None)
+    return None
+
+
 def _database_enabled() -> bool:
     """``DB_ENABLED``, read as ``serving.servers.deps.database_enabled`` reads it."""
     return os.getenv("DB_ENABLED", "true").lower() not in ("false", "0", "no")
@@ -122,6 +143,9 @@ def upgrade(target: str) -> int:
             )
             return EXIT_RETRY
         if sqlstate(exc) != LOCK_NOT_AVAILABLE:
+            hint = _hint(exc)
+            if hint:
+                print(f"migration failed; HINT: {hint}", file=sys.stderr)
             raise
         print(
             f"migration stopped: a table lock was not available in time ({exc}). Nothing "

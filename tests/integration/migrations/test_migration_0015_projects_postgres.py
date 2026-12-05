@@ -12,6 +12,8 @@ from tests.fixtures import migrations as mig
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
+REVISION = "0015_projects"
+
 
 @pytest.fixture
 async def scratch():
@@ -33,7 +35,7 @@ async def test_the_previous_release_keeps_working_while_it_runs(scratch, previou
             "VALUES ('h-old', 'hyi-old', 'u-old', 'u-old')"
         )
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, REVISION)
 
     async with mig.connected(scratch) as conn:
         key = await conn.fetchrow(

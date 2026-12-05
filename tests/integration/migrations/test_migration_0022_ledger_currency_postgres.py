@@ -43,6 +43,10 @@ PREVIOUS = "0021_sso_identities"
 #: The last revision before ``0030_legacy_orgs_unused``, the first that raises
 #: the compatibility floor and the one that dropped the bridges.
 BRIDGED = "0029_orgs"
+#: The release that stopped writing ``organizations``, whose bridge function this
+#: revision replaces; ``0034_drop_legacy_orgs`` drops the table. It leaves the floor at
+#: ``0018_projects_owned_by_accounts``, below this revision; ``0034`` raises it above.
+KEPT = "0030_legacy_orgs_unused"
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate")
 VERSION_TABLE = "hybridinference_alembic_version"
 
@@ -151,6 +155,16 @@ def _offline(monkeypatch) -> None:
     monkeypatch.setattr("ops.accounting_currency._require_offline", offline)
 
 
+def _chain_through(monkeypatch, revision: str) -> tuple[str, ...]:
+    """Make *revision* the head of this code's chain, as for the release that ran on it.
+
+    The offline currency migration runs only at the head of its own chain.
+    """
+    chain = code_chain()[: code_chain().index(revision) + 1]
+    monkeypatch.setattr("migrations.compat.code_chain", lambda: chain)
+    return chain
+
+
 async def test_a_usd_database_upgrades_without_changing_an_amount():
     async with database(PREVIOUS) as (name, conn):
         await _seed(conn, shared=True)
@@ -194,8 +208,9 @@ async def test_a_usd_database_upgrades_without_changing_an_amount():
 @pytest.mark.parametrize("ledger", ["USD", "CNY"])
 async def test_running_the_revision_again_on_its_own_objects_converts_nothing(ledger, monkeypatch):
     """The upgrade a distribution takes when its own revisions already built all of this."""
-    async with database("head") as (name, conn):
+    async with database(KEPT) as (name, conn):
         await _seed(conn)
+        _chain_through(monkeypatch, KEPT)
         if ledger == "CNY":
             _offline(monkeypatch)
             assert (await migrate_currency(conn, POLICY, apply=True))["applied"]
@@ -205,7 +220,7 @@ async def test_running_the_revision_again_on_its_own_objects_converts_nothing(le
         )
         for _ in range(2):
             await _rewind(conn)
-            await mig.upgrade(name)
+            await mig.upgrade(name, KEPT)
             assert await _amounts(conn) == before
         assert await accounting_schema_problems(conn) == []
         assert (
@@ -226,14 +241,10 @@ async def test_the_bridges_carry_exact_native_quotas_on_a_native_ledger(monkeypa
     async with database(BRIDGED) as (_name, conn):
         await _seed(conn)
         _offline(monkeypatch)
-        # The offline migration runs only at the head of its own chain: the
-        # release that ran on this revision. This release's no longer converts
-        # organizations, so the placeholder is made afterwards, as that release
-        # makes one for a new account.
-        chain = code_chain()
-        monkeypatch.setattr(
-            "migrations.compat.code_chain", lambda: chain[: chain.index(BRIDGED) + 1]
-        )
+        # This release's offline migration no longer converts organizations, so
+        # the placeholder is made afterwards, as the release that ran on this
+        # revision makes one for a new account.
+        _chain_through(monkeypatch, BRIDGED)
         await migrate_currency(conn, POLICY, apply=True)
         await conn.execute(
             "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u1', 'Personal', 'personal')"
@@ -276,14 +287,19 @@ async def test_the_bridges_behave_as_before_on_a_usd_ledger():
 
 
 async def test_an_applied_migration_shuts_out_code_that_keeps_only_usd(monkeypatch):
-    async with database("head") as (_name, conn):
+    """On a database whose floor is below this revision, as ``0030`` leaves it.
+
+    ``0034_drop_legacy_orgs`` raises the floor above this revision, so there the
+    migration has none to raise.
+    """
+    async with database(KEPT) as (_name, conn):
         await _seed(conn)
         _offline(monkeypatch)
+        chain = _chain_through(monkeypatch, KEPT)
         result = await migrate_currency(conn, POLICY, apply=True)
         assert result["compatibility_floor_raised"] is True
         state = await read_state(conn)
         assert state.floor == LEDGER_REVISION
-        chain = code_chain()
         assert judge(state, chain) is Verdict.CURRENT
         # Code whose chain ends before the revision meets a database it does
         # not know, whose floor it does not know either: it refuses to start.

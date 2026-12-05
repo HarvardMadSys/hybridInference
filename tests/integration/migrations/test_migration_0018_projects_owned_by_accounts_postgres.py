@@ -3,7 +3,8 @@
 The previous release keeps running on the result, so most of this is about
 what its writes do afterwards, written here as the SQL that release issues.
 Those tests stop at :data:`BRIDGED`: ``0030_legacy_orgs_unused`` dropped the
-triggers they exercise.
+triggers they exercise. The others stop at :data:`KEPT`, as they read the
+organizations.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 PREVIOUS = "0017_revoke_scoped_keys"
 #: The last revision with the triggers this revision added.
 BRIDGED = "0029_orgs"
+#: The release that stopped writing the organizations; ``0034_drop_legacy_orgs`` drops them.
+KEPT = "0030_legacy_orgs_unused"
 
 #: The lock the previous release's quota writers take, shared, per transaction.
 _WRITER_LOCK = (
@@ -120,7 +123,7 @@ async def test_the_account_quota_is_what_the_previous_release_enforced(scratch):
         await _key(conn, "h-plain", "u-plain", daily=7)
         await _personal_account(conn, "u-nothing")
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, KEPT)
 
     async with mig.connected(scratch) as conn:
         quotas = await _quotas(conn)
@@ -162,7 +165,7 @@ async def test_a_setting_no_account_can_take_over_stops_the_migration(scratch, s
         await _personal_account(conn, "u-odd", **setting)
 
     with pytest.raises(Exception, match=rf"org_p_u-odd \({reason}\)"):
-        await mig.upgrade(scratch)
+        await mig.upgrade(scratch, KEPT)
 
     async with mig.connected(scratch) as conn:
         # Nothing ran: the previous release goes on enforcing what it did.
@@ -183,7 +186,7 @@ async def test_the_migration_waits_for_a_quota_write_in_flight(scratch):
         await writer.execute(
             "UPDATE api_keys SET quota_daily_cost_usd = 2 WHERE user_id = 'u-edit'"
         )
-        migration = asyncio.create_task(mig.upgrade(scratch))
+        migration = asyncio.create_task(mig.upgrade(scratch, KEPT))
         await asyncio.sleep(0.5)
         assert not migration.done()
         await writer.execute(
@@ -294,7 +297,7 @@ async def test_an_account_quota_write_reaches_the_organization(scratch):
 
 async def test_backfill_gives_every_account_a_default_project(scratch):
     """The adoption it once did is ``0030_legacy_orgs_unused``'s; it writes no organization."""
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, KEPT)
     async with mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO users (id, email, password_hash) VALUES ('u-bare', 'bare@x.test', 'h')"
@@ -350,7 +353,7 @@ async def test_rows_whose_account_is_gone_are_left_as_they_are(scratch):
         await _personal_account(conn, "u-here")
         await _key(conn, "h-here", "u-here", daily=7)
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, KEPT)
 
     async with mig.connected(scratch) as conn:
         assert await backfill_projects(conn) == 0
