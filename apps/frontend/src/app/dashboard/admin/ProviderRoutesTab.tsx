@@ -2518,7 +2518,7 @@ export function ProviderRoutesTab() {
             weightsChanged || limitsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
           }`}
         >
-          <div className="hidden grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)] gap-3 rounded-t-lg bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid">
+          <div className="hidden grid-cols-[minmax(0,1.3fr)_minmax(0,1.4fr)_minmax(0,.9fr)_minmax(120px,.6fr)_minmax(80px,.5fr)_264px] gap-3 rounded-t-lg bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid">
             <div>Candidate</div>
             <div>Target</div>
             <div>API key</div>
@@ -2562,7 +2562,7 @@ export function ProviderRoutesTab() {
               return (
                 <div
                   key={key}
-                  className={`grid gap-3 px-4 py-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)] ${
+                  className={`grid gap-3 px-4 py-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1.4fr)_minmax(0,.9fr)_minmax(120px,.6fr)_minmax(80px,.5fr)_264px] ${
                     isEditing ? 'bg-gray-50' : 'bg-white'
                   }`}
                 >
@@ -2815,7 +2815,7 @@ export function ProviderRoutesTab() {
                       )}
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-start justify-end gap-1 justify-self-end">
+                  <div className="flex flex-wrap items-center justify-end gap-x-1 gap-y-1 justify-self-end lg:justify-self-stretch">
                     {routeRemoved ? (
                       <button
                         type="button"
