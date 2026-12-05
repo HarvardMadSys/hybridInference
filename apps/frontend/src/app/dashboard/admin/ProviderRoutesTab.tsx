@@ -974,7 +974,7 @@ export function ProviderRoutesTab() {
     [isNimbus, nimbusLocalRoutes, routeWeightByKey],
   );
   const gridColumns =
-    'lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)]';
+    'lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1.4fr)_minmax(0,.9fr)_minmax(120px,.6fr)_minmax(80px,.5fr)_264px]';
   const nimbusLocalGridColumns = nimbusShowLocalWeights
     ? 'lg:grid-cols-[minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(120px,.7fr)]'
     : 'lg:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)_minmax(96px,.6fr)_minmax(120px,.7fr)]';
@@ -2738,7 +2738,7 @@ export function ProviderRoutesTab() {
             )}
           </div>
         </div>
-        <div className="flex flex-wrap items-start justify-end gap-1 justify-self-end">
+        <div className="flex flex-wrap items-center justify-end gap-x-1 gap-y-1 justify-self-end lg:justify-self-stretch">
           {routeRemoved ? (
             <button
               type="button"
