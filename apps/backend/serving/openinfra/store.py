@@ -37,8 +37,8 @@ stays as it was.
 **Request events.** Each engine keeps only its newest :data:`REQUESTS_KEPT`
 request events: a snapshot that brings some deletes those of its engines past
 that, in the same transaction (:func:`trim_request_events`), and the
-scheduled maintenance trims every engine, for events written before the cap
-or by the D1 import. They are the page's recent requests, not a history.
+scheduled maintenance trims every engine, for events written before the cap.
+They are the page's recent requests, not a history.
 
 **Retired engines** (:func:`serving.openinfra.config.retired_engines`) stay
 out of every read: live rows, served totals, history and request events.
@@ -740,8 +740,8 @@ async def _served_from_rollups(
     last (or the bucket's end), and up to *now* for the bucket still filling.
     A reporter that started or stopped inside a bucket is counted for the time
     it reported, and no bucket is extrapolated past *now*. A rollup without a
-    recorded span (one imported from the dashboard's D1 database) covers its
-    whole bucket.
+    recorded span (the history imported from the old dashboard has none)
+    covers its whole bucket.
     """
     rows = await conn.fetch(
         "SELECT r.engine_id AS server_id, sv.name, "

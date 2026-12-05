@@ -370,33 +370,6 @@ one into a table of the same shape:
 gunzip -c openinfra_gpu_samples.csv.gz | psql -c "\copy openinfra_gpu_samples FROM STDIN CSV HEADER"
 ```
 
-## Moving from the Cloudflare Worker
-
-These steps move OpenInfra from a Cloudflare Worker with a D1 database into the
-gateway. The snapshot format is the same; only the address changes.
-
-1. Deploy a gateway release that has OpenInfra and set
-   `OPENINFRA_INGEST_TOKEN`. If you reuse the Worker's `INGEST_TOKEN`, the
-   hosts need only the new address.
-2. On each host, replace the reporter with `ops/openinfra/reporter.py` (it posts
-   to `/internal/openinfra/ingest`, not `/api/ingest`) and point
-   `OPENINFRA_URL` at the gateway. Before publishing, check that snapshots
-   arrive with `GET /admin/openinfra/export?days=1`.
-3. Export the D1 database and import it from an environment with the gateway's
-   `DB_*` settings, such as the backend container:
-
-   ```bash
-   npx wrangler d1 export <database> --remote --output openinfra.sql
-   python -m serving.openinfra.import_d1 openinfra.sql --dry-run
-   python -m serving.openinfra.import_d1 openinfra.sql
-   ```
-
-   The import never overwrites what the gateway already holds and never writes
-   into an archived week, so you can run it after the switch, and again.
-4. List the engines the Worker had retired in `OPENINFRA_RETIRED_ENGINES`.
-5. Turn on `features.openinfra`, redirect the old dashboard's address to
-   `/openinfra`, and retire the Worker.
-
 ## Limitations
 
 - A reporter keeps nothing while the gateway is unreachable: the snapshots from
