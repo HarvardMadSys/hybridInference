@@ -84,6 +84,7 @@ async def _request(
     text: str | None = "please fix my parser",
     probe: bool = False,
     status: int = 200,
+    error: str | None = None,
 ) -> None:
     global _seq
     _seq += 1
@@ -94,9 +95,9 @@ async def _request(
         await conn.execute(
             "INSERT INTO api_logs (request_id, timestamp, model_id, provider, user_id, "
             "status_code, prompt_tokens, completion_tokens, cost_usd, session_id, metadata, "
-            "request_payload, prompt) "
+            "request_payload, prompt, error) "
             "VALUES ($1, $2, 'glm-5.1', 'zhipu', $3, $4, 100, 10, 0.01, 's1', $5::jsonb, "
-            "$6::jsonb, $7)",
+            "$6::jsonb, $7, $8)",
             f"portrait-{_seq}",
             at,
             user_id,
@@ -104,6 +105,7 @@ async def _request(
             json.dumps(metadata),
             json.dumps({"model": "glm-5.1"}) if text else None,
             json.dumps([{"role": "user", "content": text}]) if text else None,
+            error,
         )
 
 
@@ -223,6 +225,31 @@ async def test_only_accounts_over_the_spend_line_are_portrayed(pool, model):
         run = await conn.fetchrow("SELECT * FROM user_portrait_runs WHERE day = $1", DAY)
     assert run["finished_at"] is not None
     assert (run["users_total"], run["users_done"], run["triggered_by"]) == (2, 2, "admin-1")
+
+
+async def test_a_model_queued_answer_is_not_an_error_of_the_day(pool):
+    """A "model queued" 503 waited for capacity and nothing ran; any other 503 failed."""
+    user = await _user(pool, "queued")
+    await _request(pool, user, _at(1))
+    await _request(
+        pool,
+        user,
+        _at(2),
+        status=503,
+        error="UpstreamModelQueued: 503, message='Service Unavailable'",
+    )
+    await _request(
+        pool,
+        user,
+        _at(3),
+        status=503,
+        error="ClientResponseError: 503, message='Service Unavailable'",
+    )
+
+    async with pool.acquire() as conn:
+        stats = await user_portraits.day_stats(conn, user, DAY)
+
+    assert (stats["requests"], stats["errors"]) == (3, 1)
 
 
 async def test_an_account_is_portrayed_once_when_it_crosses_the_line(pool, model):

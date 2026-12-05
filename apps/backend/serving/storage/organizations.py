@@ -23,6 +23,7 @@ import asyncpg
 
 from serving.accounting import get_accounting_policy
 from serving.audit import AuditTarget, audit_columns
+from serving.exceptions import not_model_queued_log_sql
 from serving.model_access import normalize_disabled_models
 from serving.storage import user_usage_rollup
 from serving.storage.audit_schema import insert_audit_row
@@ -303,6 +304,11 @@ _THIS_MONTH = "to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-D
 #: requests name models, projects and keys. A request has its instant. A cost
 #: counter is one row for a UTC day, so the day of the joining counts whole.
 _SINCE_JOINED_LOG = "l.timestamp >= s.joined_at"
+# A request the upstream answered "model queued" (a 503 while the model waited
+# for capacity): nothing ran, and a batch retries it without spending an
+# attempt. It is not a failed request, so no error count or filter here counts
+# it.
+_NOT_MODEL_QUEUED_LOG = not_model_queued_log_sql("l.")
 _SINCE_JOINED_DAY = "c.day >= to_char(s.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
 #: :data:`_SINCE_JOINED_DAY` for a row of the usage rollup (``r``), whose day is a
 #: ``date``: the same UTC day of the joining, which counts whole.
@@ -1896,7 +1902,8 @@ class PostgresOrganizationsMixin:
             models = await conn.fetch(
                 f"WITH {scope} "
                 "SELECT l.model_id, COUNT(*) AS requests, "
-                "       COUNT(*) FILTER (WHERE l.status_code >= 400) AS errors, "
+                "       COUNT(*) FILTER "
+                f"(WHERE l.status_code >= 400 AND {_NOT_MODEL_QUEUED_LOG}) AS errors, "
                 "       COALESCE(SUM(l.prompt_tokens), 0) AS prompt_tokens, "
                 "       COALESCE(SUM(l.completion_tokens), 0) AS completion_tokens, "
                 "       COALESCE(SUM(l.cost_usd), 0) AS cost_usd, "
@@ -1938,6 +1945,8 @@ class PostgresOrganizationsMixin:
         were OK and how many failed (a status of 400 or more, as the model
         table counts an error; a request without a status is OK, as in the
         request list), and the mean latency of those that recorded one. One read of the request log, bounded by the longest window.
+        A "model queued" answer is in none of them: the model waited for
+        capacity and nothing ran, so it is neither OK nor failed.
         """
         now = datetime.now(UTC)
         starts = [now - span for span in VOLUME_WINDOWS.values()]
@@ -1955,7 +1964,8 @@ class PostgresOrganizationsMixin:
             row = await conn.fetchrow(
                 f"WITH {_SCOPE} SELECT {', '.join(columns)} "
                 "FROM api_logs l JOIN scope s ON s.user_id = l.user_id "
-                f"WHERE l.timestamp >= ${len(starts) + 1} AND {_SINCE_JOINED_LOG}",
+                f"WHERE l.timestamp >= ${len(starts) + 1} AND {_SINCE_JOINED_LOG} "
+                f"AND {_NOT_MODEL_QUEUED_LOG}",
                 organization_id,
                 *starts,
             )
@@ -1988,8 +1998,9 @@ class PostgresOrganizationsMixin:
     ) -> list[dict]:
         """Requests of the organization's members, newest first, without their content.
 
-        *errors* keeps only the failed requests (True) or only the others
-        (False). *before* is the ``(timestamp, id)`` of the last row of the
+        *errors* keeps only the failed requests (True) or only the OK ones
+        (False); a "model queued" answer is neither, and ``model_queued`` marks
+        it in the rows. *before* is the ``(timestamp, id)`` of the last row of the
         page before; rows after it in the order are returned.
         """
         start, end = utc_bounds(first_day, last_day)
@@ -2002,7 +2013,11 @@ class PostgresOrganizationsMixin:
             params.append(model)
             where.append(f"l.model_id = ${len(params)}")
         if errors is not None:
-            where.append("l.status_code >= 400" if errors else "COALESCE(l.status_code, 0) < 400")
+            where.append(
+                f"(l.status_code >= 400 AND {_NOT_MODEL_QUEUED_LOG})"
+                if errors
+                else "COALESCE(l.status_code, 0) < 400"
+            )
         if search:
             params.append(contains_pattern(search))
             like = _LIKE.replace("${n}", f"${len(params)}")
@@ -2019,6 +2034,7 @@ class PostgresOrganizationsMixin:
                 "SELECT l.id, l.timestamp, l.user_id, u.email, u.user_name, "
                 "       l.project_id, p.name AS project_name, k.name AS key_name, "
                 "       l.model_id, l.status_code, "
+                f"       NOT {_NOT_MODEL_QUEUED_LOG} AS model_queued, "
                 "       COALESCE(l.prompt_tokens, 0) AS prompt_tokens, "
                 "       COALESCE(l.completion_tokens, 0) AS completion_tokens, "
                 "       COALESCE(l.cost_usd, 0) AS cost_usd, l.cost_amount "

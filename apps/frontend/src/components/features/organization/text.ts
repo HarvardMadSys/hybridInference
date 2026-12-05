@@ -135,13 +135,22 @@ export function memberStatus(
 
 /** A request's outcome: OK, or the status code with what it usually means. */
 export function requestStatus(
-  request: Pick<OrganizationRequest, 'status_code'>,
+  request: Pick<OrganizationRequest, 'status_code' | 'model_queued'>,
   t: Translate,
 ): StatusTone {
   const code = request.status_code;
   if (code == null) return { label: '—', ...TONE.gone };
   if (code >= 200 && code < 400) {
     return { label: t('organization.request.ok', 'OK'), ...TONE.ok };
+  }
+  // The model was waiting for capacity and nothing ran: a wait, not a failure.
+  if (request.model_queued) {
+    return {
+      label: fill(t('organization.request.model_queued', '{code} Model queued'), {
+        code: String(code),
+      }),
+      ...TONE.waiting,
+    };
   }
   if (code === 429) {
     return {

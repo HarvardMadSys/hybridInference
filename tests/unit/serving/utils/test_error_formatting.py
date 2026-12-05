@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import aiohttp
 import pytest
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from serving.exceptions import (
+    MODEL_QUEUED_ERROR_PREFIX,
+    UpstreamModelQueued,
+    is_model_queued_log_error,
+    not_model_queued_log_sql,
+)
 from serving.utils.errors import (
     categorize_exception,
     format_exception_for_db,
@@ -145,4 +154,26 @@ def test_validation_summary_does_not_merge_sibling_fields():
     """Two problems under one parent stay two, unlike a union's alternatives."""
     assert _summary({"name": "n", "size": 1, "items": [{}]}) == (
         "items.0.label: Field required (and 1 more)"
+    )
+
+
+@pytest.mark.unit
+def test_a_model_queued_answer_is_told_apart_by_the_class_its_log_starts_with():
+    """Log displays read a "model queued" 503 as a wait by its prefix; any other 503 fails."""
+    request_info = SimpleNamespace(real_url="http://upstream/v1/chat/completions")
+    queued = UpstreamModelQueued(
+        request_info=request_info, history=(), status=503, message="Service Unavailable"
+    )
+    queued.error_body = '{"error": {"type": "model_queued", "code": "model_queued"}}'
+    other = aiohttp.ClientResponseError(
+        request_info=request_info, history=(), status=503, message="Service Unavailable"
+    )
+
+    logged = format_exception_for_db(queued)
+    assert logged.startswith(MODEL_QUEUED_ERROR_PREFIX)
+    assert is_model_queued_log_error(logged)
+    assert not is_model_queued_log_error(format_exception_for_db(other))
+    assert not is_model_queued_log_error(None)
+    assert not_model_queued_log_sql("l.") == (
+        "(l.error IS NULL OR l.error NOT LIKE 'UpstreamModelQueued:%')"
     )
