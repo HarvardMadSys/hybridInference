@@ -12,7 +12,7 @@ The revision fills ``ttft_n`` for each rollup whose samples are still held,
 and gives it the mean of those samples' ``ttft_avg_s``: that changes only the
 hours computed from 20-minute rollups, which weighed them by sample count.
 Rollups whose samples the retention has deleted, and those imported from the
-dashboard's D1 database, keep ``ttft_n`` NULL and are weighed as before.
+old dashboard, keep ``ttft_n`` NULL and are weighed as before.
 
 Expand: a nullable column the previous release neither reads nor writes. Its
 rollup refresh rewrites the buckets it recomputes without touching ``ttft_n``,

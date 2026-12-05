@@ -14,11 +14,10 @@ is skipped.
 
 Nothing reaches an archived week afterwards: a snapshot's samples are stored
 within :data:`~serving.openinfra.store.MAX_CLOCK_SKEW_MS` of the gateway's
-clock, a request event older than
+clock and a request event older than
 :data:`~serving.openinfra.store.MAX_REQUEST_AGE_MS` is dropped, both well
-inside the grace period, and the D1 import holds the archive lock and leaves
-archived weeks alone. So each table is read in short transactions, a key at a
-time, rather than in one snapshot that would hold back vacuum for the whole
+inside the grace period. So each table is read in short transactions, a key at
+a time, rather than in one snapshot that would hold back vacuum for the whole
 week; only the host, GPU and engine rows, which every snapshot changes, are
 read together.
 
@@ -77,11 +76,10 @@ _EXPORT_WORK_MEM = "128MB"
 MANIFEST = "manifest.json"
 FORMAT = "openinfra-archive/1"
 
-#: The advisory lock an archive run holds, and the D1 import with it, so no
-#: week is archived while rows are being imported into it; session-scoped.
+#: The advisory lock an archive run holds, so two never run at once;
+#: session-scoped.
 _LOCK_KEY = "hashtextextended('hybridinference:openinfra-archive', 0)"
 TRY_LOCK_SQL = f"SELECT pg_try_advisory_lock({_LOCK_KEY})"
-LOCK_SQL = f"SELECT pg_advisory_lock({_LOCK_KEY})"
 UNLOCK_SQL = f"SELECT pg_advisory_unlock({_LOCK_KEY})"
 
 
@@ -155,17 +153,6 @@ async def table_keys(conn: Any, table: Table) -> list[str]:
     """The distinct keys of a keyed table."""
     rows = await conn.fetch(f"{_keys_cte(table)}SELECT id FROM k WHERE id IS NOT NULL")
     return [row["id"] for row in rows]
-
-
-async def first_times(conn: Any, table: Table) -> dict[str, int]:
-    """Each key's oldest row in a keyed table, in milliseconds: one index probe per key."""
-    rows = await conn.fetch(
-        f"{_keys_cte(table)}SELECT id, (SELECT MIN(t.{table.time}) FROM {table.name} t "
-        f"WHERE t.{table.key} = k.id) AS first FROM k WHERE k.id IS NOT NULL"
-    )
-    return {
-        row["id"]: int(row["first"]) * table.unit_ms for row in rows if row["first"] is not None
-    }
 
 
 async def next_time(conn: Any, at_or_after: int, tables: Sequence[Table] = PRUNED) -> int | None:

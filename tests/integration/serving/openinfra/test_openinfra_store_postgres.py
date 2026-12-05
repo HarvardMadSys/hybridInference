@@ -558,7 +558,7 @@ async def test_the_scheduled_trim_works_through_a_backlog(pool, monkeypatch):
     monkeypatch.setattr(store, "REQUESTS_KEPT", 3)
     monkeypatch.setattr(store, "TRIM_BATCH", 4)
     async with pool.acquire() as conn:
-        # Written before the cap, as a release without it did, or the D1 import does.
+        # Written before the cap, as a release without it did.
         await conn.executemany(
             "INSERT INTO openinfra_request_events (engine_id, ts, input_len) VALUES ($1, $2, $3)",
             [("chat-a", T0 + i, i) for i in range(12)] + [("code-a", T0 + i, i) for i in range(2)],
