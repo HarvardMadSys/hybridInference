@@ -417,7 +417,45 @@ async def test_rollups_keep_the_means_of_their_samples_and_the_rate_sums(pool):
     assert served["day"]["decode_tokens"] == 12_600
 
 
-async def test_ttft_is_weighed_by_the_seconds_a_request_began_answering_in(pool):
+async def test_ttft_is_weighed_by_the_requests_that_began_answering(pool):
+    """A sample's mean is over the requests its ``ttft_n`` counts, so a bucket weighs it by them."""
+    # In the first 20 minutes, three fast first tokens in one second, a slower
+    # one in the next, a slow one, and a second without any; in the next, a
+    # time sent without a count, which weighs one request.
+    for offset, ttft, n in (
+        (0, 0.2, 3),
+        (1_000, 0.4, 1),
+        (2_000, 20, 1),
+        (3_000, None, None),
+        (20 * MINUTE, 2.0, None),
+    ):
+        await ingest(pool, body(engines=[engine(ttft_avg_s=ttft, ttft_n=n)]), T0 + offset)
+    now = T0 + 21 * MINUTE
+    async with pool.acquire() as conn:
+        minutes = await store.load_history(conn, 2, now=now)
+        await store.refresh_rollups(conn, now)
+        # The second refresh computes the hour from its 20-minute rollups.
+        await store.refresh_rollups(conn, now)
+        twenty = await store.load_history(conn, 24, now=now)
+    samples = await fetch(pool, "SELECT ttft_n FROM openinfra_engine_samples ORDER BY ts")
+    assert [r["ttft_n"] for r in samples] == [3, 1, 1, None, None]
+    # (3 * 0.2 + 0.4 + 20) / 5, where weighing each second once gives (0.2 + 0.4 + 20) / 3.
+    for history in (minutes, twenty):
+        assert [(r["ts"], r["ttft_avg_s"], r["ttft_n"]) for r in history["sglang"]] == [
+            (T0, pytest.approx(4.2), 5),
+            (T0 + 20 * MINUTE, pytest.approx(2.0), 1),
+        ]
+    hour = await fetch(
+        pool,
+        "SELECT samples, ttft_avg_s, ttft_n FROM openinfra_engine_rollups WHERE grain = $1",
+        store.GRAIN_1H,
+    )
+    # (5 * 4.2 + 1 * 2) / 6.
+    assert hour == [{"samples": 5, "ttft_avg_s": pytest.approx(23 / 6), "ttft_n": 6}]
+
+
+async def test_a_ttft_sent_without_a_count_weighs_one_request(pool):
+    """As every sample did before reporters sent the count, and as one read from the logs does."""
     # Three fast first tokens and a second without one in the first 20 minutes,
     # one slow first token in the next.
     for offset, ttft in ((0, 0.2), (1_000, 0.2), (2_000, 0.2), (3_000, None), (20 * MINUTE, 20)):

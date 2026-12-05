@@ -80,6 +80,15 @@ def test_absent_free_form_fields_are_told_apart_from_null():
     assert snapshot.gpus[0].processes is ...
 
 
+@pytest.mark.parametrize(
+    ("sent", "kept"),
+    [(3, 3.0), ("2", 2.0), (100_000, 100_000.0), (100_001, None), (1e300, None), (-1, None)],
+)
+def test_a_first_token_count_past_what_a_rollup_can_sum_is_dropped(sent, kept):
+    """An hour's rollup sums the counts into an INTEGER: one absurd count must not overflow it."""
+    assert wire.parse_metrics({"ttft_avg_s": 0.5, "ttft_n": sent})["ttft_n"] == kept
+
+
 def test_an_empty_metrics_object_counts_as_sent():
     # As in the Worker's JavaScript, where {} is truthy.
     snapshot = parse_snapshot({"sglang": [{"server": {"id": "e"}, "metrics": {}}]})

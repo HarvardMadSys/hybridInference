@@ -279,7 +279,7 @@ describe('the overview', () => {
     });
   });
 
-  it("weighs each point's TTFT by the seconds a request began answering in it", () => {
+  it("weighs each point's TTFT by the requests that began answering in it", () => {
     const data = dashboard();
     const hist = historyRows(history());
     const [t0, t1, t2] = [...new Set(hist.sglang.map((r) => r.ts))];
