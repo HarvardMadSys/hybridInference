@@ -228,7 +228,7 @@ describe('RequestsTab row expansion', () => {
     await screen.findByText('gpt-4o-mini');
     expect(getRecentRequestsPerformance).toHaveBeenCalledWith({
       // The panel's own window, not the tab's 7d default.
-      days: 1,
+      hours: 1,
       userId: undefined,
       modelId: undefined,
       requestType: undefined,
@@ -238,7 +238,7 @@ describe('RequestsTab row expansion', () => {
     });
 
     // The lookback re-scopes the list but not the summary: TTFT and decode
-    // throughput are read over the panel's fixed day whatever the tab shows.
+    // throughput are read over the panel's own hour whatever the tab shows.
     chooseOption('Lookback window', '30d');
     await waitFor(() =>
       // days is the 7th positional argument of listRecentRequests.
@@ -250,7 +250,7 @@ describe('RequestsTab row expansion', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() =>
       expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
-        expect.objectContaining({ days: 1, refresh: true }),
+        expect.objectContaining({ hours: 1, refresh: true }),
       ),
     );
   });

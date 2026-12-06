@@ -1297,8 +1297,8 @@ export function RequestsTab({
       )}
 
       {/* Per-endpoint latency/throughput summary. Takes the filters below it but
-          not the lookback: it has its own window selector (24h by default, down
-          to 1h), since TTFT and decode throughput average away over a week. */}
+          not the lookback: it has its own window selector (1h by default, up
+          to 7d), since TTFT and decode throughput average away over a week. */}
       {isBatch ? null : (
         <RequestPerformancePanel
           userFilter={debouncedUserFilter}
