@@ -17,7 +17,7 @@ from urllib.parse import quote
 from tests.fixtures import postgres
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
 
 def url(database: str) -> str:
@@ -54,6 +54,70 @@ async def connected(database: str) -> AsyncIterator[Any]:
         yield conn
     finally:
         await conn.close()
+
+
+#: A backend of this database that waits for a lock it has not been granted:
+#: not one of ``$1``, ``$3`` when given; ``$2`` names the table, NULL an
+#: advisory lock.
+_WAITING = (
+    "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted "
+    "WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' "
+    "AND a.pid <> ALL($1::int[]) AND ($3::int IS NULL OR a.pid = $3::int) "
+    "AND CASE WHEN $2::text IS NULL THEN l.locktype = 'advisory' "
+    "ELSE l.relation = to_regclass($2::text) END "
+    "LIMIT 1"
+)
+
+#: A backend of this database, not one of ``$1``, that waits for a lock or
+#: sleeps in ``pg_sleep`` before it tries again.
+_BLOCKED = (
+    "SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+    "AND (wait_event_type = 'Lock' OR wait_event = 'PgSleep') AND pid <> ALL($1::int[]) "
+    "LIMIT 1"
+)
+
+
+async def _until(database: str, query: str, args: tuple, timeout: float, failure: str) -> int:
+    """The first value *query* returns on *database*, polled; the test fails after *timeout* s."""
+    import pytest
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    async with connected(database) as watch:
+        while (found := await watch.fetchval(query, *args)) is None:
+            if loop.time() >= deadline:
+                pytest.fail(failure)
+            await asyncio.sleep(0.02)
+    return found
+
+
+async def until_waiting(
+    database: str,
+    *,
+    besides: Sequence[int] = (),
+    pid: int | None = None,
+    table: str | None = None,
+    timeout: float = 10.0,
+) -> int:
+    """The pid of a backend, *pid* or any not of *besides*, once it waits for a lock on *table*.
+
+    *table* None: an advisory lock. Polled, never a fixed sleep: the test fails
+    after *timeout* seconds instead of going on before the wait began.
+    """
+    return await _until(
+        database,
+        _WAITING,
+        (list(besides), table, pid),
+        timeout,
+        f"nothing waited for a lock on {table or 'the advisory lock'}",
+    )
+
+
+async def until_blocked(
+    database: str, *, besides: Sequence[int] = (), timeout: float = 10.0
+) -> int:
+    """The pid of a backend not of *besides* once a lock stops it: it waits, or sleeps to try again."""
+    return await _until(database, _BLOCKED, (list(besides),), timeout, "nothing waited for a lock")
 
 
 @contextlib.asynccontextmanager

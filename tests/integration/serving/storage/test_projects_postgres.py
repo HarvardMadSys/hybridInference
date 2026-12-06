@@ -29,8 +29,6 @@ pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 _USER = "u-projects-test"
 _FOREIGN_USER = "u-projects-foreign"
 _PROJECT_IDS = ("proj_eval_test", "proj_archive_test", "proj_auth_test")
-#: The personal organization the release before ``0030_legacy_orgs_unused`` made.
-_PLACEHOLDER = f"org_p_{_USER}"
 
 
 @pytest_asyncio.fixture
@@ -48,7 +46,6 @@ async def store():
         await conn.execute(
             "DELETE FROM projects WHERE user_id = ANY($1::text[])", [_USER, _FOREIGN_USER]
         )
-        await conn.execute("DELETE FROM organizations WHERE id = $1", _PLACEHOLDER)
         await conn.execute("DELETE FROM users WHERE id = ANY($1::text[])", [_USER, _FOREIGN_USER])
 
     async with pool.acquire() as conn:
@@ -200,25 +197,13 @@ async def test_api_logs_carry_the_project_and_key(store):
 async def test_hard_delete_erases_personal_projects_and_their_counters(store):
     await store.create_key(key_hash="h-projects-erase", key_prefix="hyi-era", user_id=_USER)
     await store.increment_user_cost(_USER, 1, project_id=default_project_id(_USER))
-    async with store._pool.acquire() as conn:
-        # The first projects release named the account's organization after the account.
-        await conn.execute(
-            "INSERT INTO organizations (id, name, kind) VALUES ($1, 'Project Tester', 'personal')",
-            _PLACEHOLDER,
-        )
-        await conn.execute(
-            "INSERT INTO projects (id, user_id, org_id, name) "
-            "VALUES ('proj_eval_test', $1, $2, 'Written by release 0')",
-            _USER,
-            _PLACEHOLDER,
-        )
+    await store.create_project(project_id="proj_eval_test", user_id=_USER, name="Eval")
     await store.delete_user(_USER)
     claim = await store.begin_hard_delete_user(_USER)
 
     await store.hard_delete_user(_USER, claim_token=claim)
 
     async with store._pool.acquire() as conn:
-        assert not await conn.fetchval("SELECT 1 FROM organizations WHERE id = $1", _PLACEHOLDER)
         assert not await conn.fetchval("SELECT 1 FROM projects WHERE user_id = $1", _USER)
         assert not await conn.fetchval(
             "SELECT 1 FROM spend_counters WHERE scope_id = $1", default_project_id(_USER)
@@ -408,29 +393,6 @@ async def test_an_active_project_name_is_unique_per_account(store):
     assert _is_duplicate_name(caught.value)
 
 
-async def test_a_name_is_refused_against_a_project_an_older_release_wrote(store):
-    """That project carries its personal organization; the new one does not."""
-    import asyncpg
-
-    from serving.servers.routers.projects import _is_duplicate_name
-
-    async with store._pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')",
-            _PLACEHOLDER,
-            _USER,
-        )
-        await conn.execute(
-            "INSERT INTO projects (id, user_id, org_id, name) VALUES ('proj_eval_test', $1, $2, 'Eval')",
-            _USER,
-            _PLACEHOLDER,
-        )
-    with pytest.raises(asyncpg.UniqueViolationError) as caught:
-        await store.create_project(project_id="proj_archive_test", user_id=_USER, name="EVAL")
-    assert caught.value.constraint_name == "idx_projects_user_name"
-    assert _is_duplicate_name(caught.value)
-
-
 @pytest_asyncio.fixture
 async def console(store):
     """The console's projects API on the real store; ``signed_in`` says whose session it is."""
@@ -448,22 +410,12 @@ async def console(store):
             yield http, signed_in
 
 
-@pytest.mark.parametrize("existing_has_org_id", [False, True], ids=["release-1", "release-0"])
-async def test_the_console_refuses_a_name_in_use_on_create_and_rename(
-    store, console, existing_has_org_id
-):
+async def test_the_console_refuses_a_name_in_use_on_create_and_rename(store, console):
     http, signed_in = console
     async with store._pool.acquire() as conn:
-        if existing_has_org_id:
-            await conn.execute(
-                "INSERT INTO organizations (id, name, kind) VALUES ($1, $2, 'personal')",
-                _PLACEHOLDER,
-                _USER,
-            )
         await conn.execute(
-            "INSERT INTO projects (id, user_id, org_id, name) VALUES ('proj_eval_test', $1, $2, 'Eval')",
+            "INSERT INTO projects (id, user_id, name) VALUES ('proj_eval_test', $1, 'Eval')",
             _USER,
-            _PLACEHOLDER if existing_has_org_id else None,
         )
         await conn.execute(
             "INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'h')",

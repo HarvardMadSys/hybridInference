@@ -122,6 +122,15 @@ Going back past such a release means restoring the pre-upgrade backup, which
 loses later writes. There is no schema downgrade, and deleting a volume is a
 reset, not a rollback.
 
+From the release with `0034_drop_legacy_orgs`, the oldest release to roll back
+to is the one with `0030_legacy_orgs_unused`. Upgrade through that release too:
+from an older one, both revisions run while the older backend still serves, and
+it fails every sign-up, key and project creation and hard delete until the new
+backend starts. `0034_drop_legacy_orgs` refuses to run while a project has no
+owning account, and its error says how to correct the project. To know before
+the upgrade, run `SELECT id FROM projects WHERE user_id IS NULL`; an empty
+result means it will not refuse.
+
 `make rollback` returns to the images the last accepted `make deploy` replaced.
 Roll back only to a release with the database-backed configuration: Compose no
 longer passes the variables an earlier release read its files through.

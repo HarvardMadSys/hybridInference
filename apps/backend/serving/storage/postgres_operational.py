@@ -437,11 +437,12 @@ _KEY_INSERT_COLUMNS = (
 )
 _KEY_INSERT_VALUES = "$1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13"
 
-#: The columns of a project row the store returns, by name. ``SELECT *`` would
-#: return ``projects.org_id`` too, which a later revision drops while this
-#: release serves: a statement a pooled connection prepared before then would
-#: change its result columns, and PostgreSQL refuses it inside a transaction
-#: (asyncpg's ``InvalidCachedStatementError``).
+#: The columns of a project row the store returns, by name. With ``SELECT *``,
+#: a revision that drops a column while this code serves, as
+#: ``0034_drop_legacy_orgs`` dropped ``projects.org_id``, would change the
+#: result columns of a statement a pooled connection prepared before, and
+#: PostgreSQL refuses that inside a transaction (asyncpg's
+#: ``InvalidCachedStatementError``).
 PROJECT_COLUMNS = (
     "id, user_id, name, description, is_default, status, budget_daily_usd, "
     "budget_monthly_usd, budget_daily_amount, budget_monthly_amount, accounting_currency, "
@@ -1052,26 +1053,6 @@ async def _insert_key(
         quota_monthly_cost_amount=monthly_amount,
     )
     return dict(row)
-
-
-async def _delete_legacy_organization(conn: asyncpg.Connection, user_id: str) -> None:
-    """Delete the account's personal organization of ``0015_projects``, where it still exists.
-
-    Nothing writes or reads it any more, but the first projects release named
-    it after the account (``user_name``), so an erasure deletes it too. A
-    database the revision that drops ``organizations`` has reached has no such
-    table; one that revision reaches between the check and the delete loses only
-    this statement, in a savepoint of its own.
-    """
-    import asyncpg
-
-    if await conn.fetchval("SELECT to_regclass('organizations')") is None:
-        return
-    try:
-        async with conn.transaction():
-            await conn.execute("DELETE FROM organizations WHERE id = $1", f"org_p_{user_id}")
-    except asyncpg.UndefinedTableError:
-        pass
 
 
 def _coerce_user_row(row: Any) -> Row | None:
@@ -1805,7 +1786,6 @@ class PostgresOperationalStore(
             )
             await conn.execute("DELETE FROM projects WHERE user_id = $1", user_id)
             await conn.execute("DELETE FROM account_quotas WHERE user_id = $1", user_id)
-            await _delete_legacy_organization(conn, user_id)
 
             keys_status = await conn.execute(
                 "DELETE FROM api_keys WHERE account_id = $1 OR user_id = $1",
