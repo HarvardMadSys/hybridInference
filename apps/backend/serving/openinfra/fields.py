@@ -116,6 +116,8 @@ ENGINE_METRICS: tuple[str, ...] = (
     "generation_tokens_avg",
     "http_error_per_min",
     "retracts",
+    # How many requests began answering in the window ttft_avg_s averages.
+    "ttft_n",
 )
 
 #: The history document's name for each engine metric it plots, in its order.

@@ -1629,6 +1629,32 @@ async def test_a_switch_stored_as_a_word_reads_as_the_word_says(config_env) -> N
     assert app_config.config_value("COOKIE_SECURE") == "false"
 
 
+def test_an_extension_switch_spelled_as_a_word_reads_as_the_word_says(
+    config_env, extension_registry, monkeypatch
+) -> None:
+    from serving.config import app_config_registry as registry
+
+    registry.register_config_entries(
+        [
+            registry.ConfigEntry(
+                "SAMPLE_FEATURE_ENABLED",
+                "integrations",
+                "Extension switch.",
+                type="bool",
+                default="1",
+                flag=True,
+            ),
+            registry.ConfigEntry("SAMPLE_FEATURE_MODE", "integrations", "Extension text."),
+        ]
+    )
+    monkeypatch.setenv("SAMPLE_FEATURE_ENABLED", "off")
+    monkeypatch.setenv("SAMPLE_FEATURE_MODE", "off")
+
+    assert app_config.config_value("SAMPLE_FEATURE_ENABLED") == "0"
+    # A setting that is not a switch keeps the word as written.
+    assert app_config.config_value("SAMPLE_FEATURE_MODE") == "off"
+
+
 # --- environment names Settings matches case-insensitively -------------------
 
 

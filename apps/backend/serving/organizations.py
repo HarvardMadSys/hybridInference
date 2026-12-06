@@ -729,6 +729,7 @@ def request_view(row: dict[str, Any]) -> dict[str, Any]:
         "key_name": row.get("key_name"),
         "model_id": row["model_id"],
         "status_code": row.get("status_code"),
+        "model_queued": bool(row.get("model_queued")),
         "prompt_tokens": row.get("prompt_tokens") or 0,
         "completion_tokens": row.get("completion_tokens") or 0,
         "cost_usd": row.get("cost_usd") or 0,

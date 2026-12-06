@@ -11,6 +11,7 @@ import {
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
+import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { FoldedText } from '@/components/features/admin/requestContent';
 import { formatLatency } from '@/components/features/console-shared/format';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
@@ -242,6 +243,9 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                 {entries.map((req) => {
                   const isSuccess =
                     req.status_code != null && req.status_code >= 200 && req.status_code < 400;
+                  // An upstream "model queued" 503: the model was waiting for
+                  // capacity and nothing ran, so it is not a failure.
+                  const isModelQueued = isModelQueuedRequest(req);
                   const isExpanded = expandedId === req.request_id;
                   const routewiseDecision = formatRouteWiseDecision(req);
                   return (
@@ -260,18 +264,32 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                             )}
                           </div>
                           <div className="text-[10px] text-gray-400">{req.provider}</div>
-                          {req.error && <InlineErrorText message={req.error} size="xs" />}
+                          {req.error && (
+                            <InlineErrorText
+                              message={req.error}
+                              size="xs"
+                              tone={isModelQueued ? 'queued' : 'error'}
+                            />
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-2 py-2 text-[12px]">
                           {req.status_code != null ? (
                             <span
+                              title={
+                                isModelQueued
+                                  ? 'Model queued for capacity: nothing ran, and a batch retries it without spending an attempt'
+                                  : undefined
+                              }
                               className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${
                                 isSuccess
                                   ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20'
-                                  : 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20'
+                                  : isModelQueued
+                                    ? 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-600/20'
+                                    : 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20'
                               }`}
                             >
                               {req.status_code}
+                              {isModelQueued ? ' · queued' : ''}
                             </span>
                           ) : (
                             <span className="text-gray-300">—</span>
@@ -378,7 +396,14 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                               })()}
                               {req.error && (
                                 <div className="col-span-full mt-1">
-                                  <span className="text-red-600">Error: {req.error}</span>
+                                  {isModelQueued ? (
+                                    <span className="text-violet-700">
+                                      Model queued (waiting for capacity, not a failure):{' '}
+                                      <span className="text-gray-600">{req.error}</span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-red-600">Error: {req.error}</span>
+                                  )}
                                 </div>
                               )}
                             </div>

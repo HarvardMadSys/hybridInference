@@ -11,6 +11,7 @@ from routing.endpoints import endpoint_id_for_adapter
 from serving.admin.provider_quotas import gather_all
 from serving.audit import AuditActor, AuditTarget
 from serving.config.provider_labels import built_in_display_name_overrides, provider_display_names
+from serving.exceptions import not_model_queued_log_sql
 from serving.schemas_admin import (
     AdminProviderQuotasResponse,
     ListRoutableProvidersResponse,
@@ -49,7 +50,13 @@ _SYNTHETIC_PERFORMANCE_PROVIDERS = frozenset({"", "router"})
 _ERROR_CONDITION_SQL = (
     "(error IS NOT NULL OR status_code IS NULL OR status_code < 200 OR status_code >= 400)"
 )
-_OBSERVABILITY_LOG_SCOPE_SQL = "(metadata->>'request_type') IS DISTINCT FROM 'embedding'"
+# The rows the observability panel counts: chat requests, less "model queued"
+# 503s. Those waited for capacity and nothing ran (a batch retries them without
+# spending an attempt), so they are neither a request the endpoint served nor
+# an error; the hourly rollup leaves them out too.
+_OBSERVABILITY_LOG_SCOPE_SQL = (
+    f"((metadata->>'request_type') IS DISTINCT FROM 'embedding' AND {not_model_queued_log_sql()})"
+)
 _ERROR_TYPE_SQL = """
 CASE
     WHEN error = 'quota_exceeded' THEN 'quota_exceeded'

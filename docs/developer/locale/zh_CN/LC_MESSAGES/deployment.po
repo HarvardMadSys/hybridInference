@@ -1374,11 +1374,12 @@ msgstr "每日告警报告"
 
 #: ../developer/deployment.md:542
 msgid ""
-"Two kinds of alert name something you fix on a provider's side, when you "
-"get to it, and are no longer paged one by one. They are counted in one "
-"**Daily alert report** card (`daily_alert_report`) instead:"
+"Three kinds of alert name something you look at when you get to it, "
+"mostly on a provider's side or a caller's, and are no longer paged one by "
+"one. They are counted in one **Daily alert report** card "
+"(`daily_alert_report`) instead:"
 msgstr ""
-"有两类告警指向的问题需要在服务商那边、在你方便的时候去解决，它们不再逐条发送，而是统一计入一张 **Daily alert "
+"有三类告警指向的问题可以在你方便的时候再查看，大多出在服务商或调用方那边，它们不再逐条发送，而是统一计入一张 **Daily alert "
 "report**（每日告警报告）卡片（`daily_alert_report`）："
 
 #: ../developer/deployment.md:546
@@ -1401,6 +1402,14 @@ msgstr ""
 "**凭据（Credential）**：上游拒绝了网关的凭据（`upstream_auth`）；服务商熔断因密钥无效、过期或被吊销，或账户余额耗尽（\"Insufficient"
 " balance\"、\"Please "
 "recharge\"、`insufficient_quota`）而打开；以及密钥池耗尽突发（`key_pool_exhaustion_burst`）。"
+
+#: ../developer/deployment.md:554
+msgid ""
+"**Client error**: a burst of client errors relayed from upstreams "
+"(`client_error_burst`). They bypass the breaker and are mostly a caller "
+"sending malformed requests, so the day's summary is enough."
+msgstr ""
+"**客户端错误（Client error）**：上游转回的客户端错误突发（`client_error_burst`）。它们绕过熔断器，大多是某个调用方在发送格式错误的请求，看每日汇总就足够了。"
 
 #: ../developer/deployment.md:555
 msgid ""

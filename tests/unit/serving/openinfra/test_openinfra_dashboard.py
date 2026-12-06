@@ -119,10 +119,12 @@ def test_settings(monkeypatch):
     assert config.retired_engines() == ()
 
 
-def test_the_field_lists_match_the_tables_the_migration_created():
+def test_the_field_lists_match_the_tables_the_migrations_created():
     migration = importlib.import_module("migrations.versions.0026_openinfra")
+    added = importlib.import_module("migrations.versions.0037_openinfra_ttft_requests")
+    engine_columns = (*migration._ENGINE, *added._ENGINE)
     assert fields.CPU_FIELDS == migration._CPU
-    assert fields.ENGINE_METRICS == migration._ENGINE
+    assert engine_columns == fields.ENGINE_METRICS
     assert fields.GPU_SAMPLE_FIELDS == migration._GPU_SAMPLE
     assert fields.GPU_ROLLUP_FIELDS == migration._GPU_ROLLUP
     assert fields.CPU_HISTORY == migration._CPU_ROLLUP

@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-03 22:07-0500\n"
+"POT-Creation-Date: 2026-12-04 17:57-0500\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -110,54 +110,43 @@ msgid ""
 "host does; freeInference's `ops/agent_bridge` is one. It runs each agent "
 "headless, in a fresh private directory, with every tool disabled, and "
 "returns only the answer, so a sampled prompt cannot make an agent run "
-"commands or read files. The gateway finds the bridge through two "
-"variables in its environment, never through a request:"
+"commands or read files."
 msgstr ""
 "后端无法自己运行主机上的 CLI，因此由主机上的代理桥（agent bridge）来运行；freeInference 的 "
 "`ops/agent_bridge` "
-"就是一个。它以无界面方式运行每个代理，每次都在全新的私有目录中并禁用所有工具，只返回回答，因此抽样的提示词无法让代理执行命令或读取文件。网关通过其环境中的两个变量找到代理桥，而绝不通过请求："
+"就是一个。它以无界面方式运行每个代理，每次都在全新的私有目录中并禁用所有工具，只返回回答，因此抽样的提示词无法让代理执行命令或读取文件。"
 
-#: ../developer/usage-insights.md:9
-msgid "Variable"
-msgstr "变量"
-
-#: ../developer/usage-insights.md:9
-msgid "Meaning"
-msgstr "含义"
-
-#: ../developer/usage-insights.md:9
-msgid "`USAGE_INSIGHTS_AGENTS_URL`"
-msgstr ""
-
-#: ../developer/usage-insights.md:9
+#: ../developer/usage-insights.md:28
 msgid ""
-"The bridge's address as the backend sees it, such as "
-"`http://host.docker.internal:8791`"
-msgstr "后端看到的代理桥地址，例如 `http://host.docker.internal:8791`"
-
-#: ../developer/usage-insights.md:9
-msgid "`USAGE_INSIGHTS_AGENTS_TOKEN`"
+"The bridge leaves its address and token for the backend in the "
+"deployment's data directory: the files `url` and `token` in `var/data"
+"/agent-bridge/`, which is `/app/var/data/agent-bridge/` in the container."
+" The backend reads them on every call, so it finds a bridge by itself, "
+"and nothing goes in the deployment's configuration. A deployment without "
+"that directory can set `USAGE_INSIGHTS_AGENTS_URL` and "
+"`USAGE_INSIGHTS_AGENTS_TOKEN` instead. Neither ever comes from a request."
 msgstr ""
+"代理桥会把它的地址和令牌留在部署的数据目录中供后端读取：`var/data/agent-bridge/` 下的 `url` 和 `token` "
+"两个文件，在容器中即 `/app/var/data/agent-"
+"bridge/`。后端每次调用时都会读取它们，因此能自行找到代理桥，部署配置中无需添加任何内容。没有该目录的部署可以改为设置 "
+"`USAGE_INSIGHTS_AGENTS_URL` 和 `USAGE_INSIGHTS_AGENTS_TOKEN`。两者都绝不来自请求。"
 
-#: ../developer/usage-insights.md:9
-msgid "The bearer token the bridge expects"
-msgstr "代理桥要求的 Bearer 令牌"
-
-#: ../developer/usage-insights.md:33
+#: ../developer/usage-insights.md:30
 msgid ""
-"Without both, the section offers only the gateway. With them, it lists "
-"the agents the bridge detects on the host, with each one's version and "
-"whether it is signed in. **Re-detect** asks the bridge to look again. "
-"**Test all agents** sends every detected agent a one-word prompt with no "
-"user data, using its default model, or the configured model for the agent"
-" in use, and shows each answer and how long it took. An agent that is not"
-" installed or not signed in is reported without a call."
+"Until it finds a bridge, the section offers only the gateway. Once it "
+"does, it lists the agents the bridge detects on the host, with each one's"
+" version and whether it is signed in. **Re-detect** asks the bridge to "
+"look again. **Test all agents** sends every detected agent a one-word "
+"prompt with no user data, using its default model, or the configured "
+"model for the agent in use, and shows each answer and how long it took. "
+"An agent that is not installed or not signed in is reported without a "
+"call."
 msgstr ""
-"两者缺一时，该设置区只提供网关这一种引擎。两者都设置后，它会列出代理桥在主机上检测到的代理，以及每个代理的版本和是否已登录。**Re-"
+"在找到代理桥之前，该设置区只提供网关这一种引擎。找到之后，它会列出代理桥在主机上检测到的代理，以及每个代理的版本和是否已登录。**Re-"
 "detect** 让代理桥重新检测。**Test all agents** "
 "向每个检测到的代理发送一个只要求回答一个词、不含任何用户数据的提示，使用其默认模型（正在使用的代理则使用配置的模型），并显示每个回答及耗时。未安装或未登录的代理会直接报告，不发起调用。"
 
-#: ../developer/usage-insights.md:35
+#: ../developer/usage-insights.md:32
 msgid ""
 "An agent is slower than an API call. An analysis an administrator waits "
 "for (Analyze usage, a month summary) gives an agent 100 seconds, against "
@@ -166,7 +155,7 @@ msgstr ""
 "代理比 API 调用慢。管理员需要等待的分析（Analyze usage、月度总结）给代理 100 秒，而网关为 55 秒；每日画像扫描给代理 "
 "10 分钟。"
 
-#: ../developer/usage-insights.md:37
+#: ../developer/usage-insights.md:34
 msgid "Reference"
 msgstr "参考"
 
@@ -217,4 +206,25 @@ msgstr "仪表盘"
 #: ../developer/usage-insights.md:9
 msgid "`apps/frontend/src/app/dashboard/admin/UsageInsightsSettingsSection.tsx`"
 msgstr ""
+
+#~ msgid "Variable"
+#~ msgstr "变量"
+
+#~ msgid "Meaning"
+#~ msgstr "含义"
+
+#~ msgid "`USAGE_INSIGHTS_AGENTS_URL`"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "The bridge's address as the backend "
+#~ "sees it, such as "
+#~ "`http://host.docker.internal:8791`"
+#~ msgstr "后端看到的代理桥地址，例如 `http://host.docker.internal:8791`"
+
+#~ msgid "`USAGE_INSIGHTS_AGENTS_TOKEN`"
+#~ msgstr ""
+
+#~ msgid "The bearer token the bridge expects"
+#~ msgstr "代理桥要求的 Bearer 令牌"
 

@@ -4583,6 +4583,10 @@
     "source": "embedding",
     "text": "embedding"
   },
+  "dashboard.requests.badge_queued": {
+    "source": "queued",
+    "text": "排队中"
+  },
   "dashboard.requests.badge_stream": {
     "source": "stream",
     "text": "流式"
@@ -4666,6 +4670,14 @@
   "dashboard.requests.minutes_ago": {
     "source": "{n}m ago",
     "text": "{n} 分钟前"
+  },
+  "dashboard.requests.model_queued": {
+    "source": "Model queued",
+    "text": "模型排队中"
+  },
+  "dashboard.requests.model_queued_help": {
+    "source": "The model was waiting for a GPU, so nothing ran. Retry shortly; a batch retries it on its own.",
+    "text": "模型正在等待 GPU，请求未运行。请稍后重试；批量任务会自动重试。"
   },
   "dashboard.requests.model": {
     "source": "Model",
@@ -5992,6 +6004,10 @@
   "organization.request.ok": {
     "source": "OK",
     "text": "成功"
+  },
+  "organization.request.model_queued": {
+    "source": "{code} Model queued",
+    "text": "{code} 模型排队中"
   },
   "organization.request.rate_limited": {
     "source": "{code} Rate limited",

@@ -5,7 +5,10 @@ their own schedule, and that no amount of paging makes more urgent: an upstream
 refusing the gateway for too many concurrent requests, and an upstream refusing
 the gateway's credential or account (a wrong, expired or revoked key, a balance
 that ran out). Paged one by one, they were most of the channel: a dry account
-re-trips its circuit every few minutes for hours. They are now *report-only*:
+re-trips its circuit every few minutes for hours. A third is mostly the callers'
+doing: a burst of client errors an upstream relayed back (malformed requests,
+which bypass the breaker), worth a look in the day's summary but not a page.
+They are now *report-only*:
 :func:`serving.observability.alerts.alert_slack` records them in alert history
 with a ``report_only_<category>`` decision and posts nothing, and the daily
 report (:mod:`serving.admin.daily_alert_report`) summarizes them.
@@ -20,6 +23,8 @@ from the upstream error it carries:
   account ran out of balance.
 * ``concurrency``: a ``circuit_open`` page whose upstream error says the
   upstream refused the request for too many concurrent requests.
+* ``client_error``: every ``client_error_burst`` page (client errors relayed
+  from upstreams piled up within the window).
 
 Every other circuit page is paged as before, as is every other alert type.
 
@@ -38,16 +43,18 @@ from serving.observability.alert_types import alert_type_of
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-Category = Literal["concurrency", "credential"]
+Category = Literal["client_error", "concurrency", "credential"]
 
 #: The history decision reason each category is recorded under.
 DECISION_REASONS: dict[str, str] = {
+    "client_error": "report_only_client_error",
     "concurrency": "report_only_concurrency",
     "credential": "report_only_credential",
 }
 
 #: Alert types that are held whatever their context says.
 _CREDENTIAL_TYPES = frozenset({"upstream_auth", "key_pool_exhaustion_burst"})
+_CLIENT_ERROR_TYPES = frozenset({"client_error_burst"})
 
 #: Alert types whose category depends on the upstream error they carry.
 _CONTEXT_TYPES = frozenset({"circuit_open"})
@@ -103,6 +110,8 @@ def category_of(key: str, context: Mapping[str, Any] | None = None) -> Category 
     alert_type = alert_type_of(key)
     if alert_type in _CREDENTIAL_TYPES:
         return "credential"
+    if alert_type in _CLIENT_ERROR_TYPES:
+        return "client_error"
     if alert_type not in _CONTEXT_TYPES or not context:
         return None
     try:
