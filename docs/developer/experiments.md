@@ -11,11 +11,15 @@ users](#what-a-shadow-can-change-for-users)).
 
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
-`/v1/completions`, `/completion` and `/v1/responses`, and of batch items. The
-console's Experiments tab and `/v1/messages` follow in later releases, as the
+`/v1/completions`, `/completion` and `/v1/responses`, and of batch items.
+`/v1/messages` follows in a later release, as the
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
 lays out.
 ```
+
+Administrators run experiments from **Admin → Experiments**
+([The Experiments tab](#the-experiments-tab)), or through the
+[Admin API](#admin-api).
 
 ## Variants
 
@@ -73,8 +77,8 @@ and Admin lists it so it can be deleted (`serving/config/experiments.py`).
 | `allow_shared_capacity` | `false` | Accept a target that competes with users' requests; see [Engine targets](#engine-targets). Shadows are then capped at 2 at once per process |
 | `version` | | Raised by every save. Each result records the version it ran under |
 
-Three settings apply to every experiment. Only the endpoints below change
-them; they are not on the Settings page.
+Three settings apply to every experiment. The Experiments tab and the
+endpoints below change them; they are not on the Settings page.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -356,6 +360,52 @@ experiment's creation at the earliest, for every version or for one:
 
 A summary is reused for 20 seconds, one is computed at a time per process, and
 one whose query runs past 15 seconds answers `503`.
+
+## The Experiments tab
+
+**Admin → Experiments** has two sections, **Experiments** and **Results**.
+
+**Experiments** shows the kill switch and the two limits, and warns when the
+process that answered has not reloaded the experiments for a minute. Each
+experiment shows its name, id and version; the share of the source model's
+requests it samples and the APIs it copies; its kind and variant, with its
+warnings; whether it runs now or why not; its shadows and their cost today
+against its caps; and its expiry, with **Results**, **Edit**, **Start** or
+**Stop**, and **Delete**. An experiment whose shadows attempted a write the
+isolation guards stopped is marked **Isolation breach**, and a notice above
+the table names the writes, each a fault to report. A stored experiment the
+gateway cannot read is listed above the experiments, to be deleted.
+
+The editor groups the fields: the experiment; what is copied and what its
+shadow changes (the source model, the kind, where shadows go and the target);
+sampling; which requests, the APIs among them; caps; and running. **Engine**
+is the only kind so far. The route picker offers every route of the target
+model, weight-`0` and staging routes included, and says which are disabled and
+which serve users. For a router target, the editor names a route whose
+endpoint id a route of a model users reach also has, which the gateway refuses
+(see [Engine targets](#engine-targets)). An API the console does not know,
+saved through a newer gateway, is kept as it is. The editor checks what it can
+before saving, and shows the gateway's reason when a save is refused. A save
+that runs more, or elsewhere, asks for your password, or the code or single
+sign-on your account confirms with, as described under
+[Starting and stopping](#starting-and-stopping). When another administrator
+saved the experiment since you opened it, your changes are kept: saving again
+replaces their version, or **Load the stored experiment** starts again from
+it. An experiment deleted while you edit it is created again from your
+changes. Starting an expired experiment opens the editor, to set a new expiry
+first.
+
+**Results** shows one experiment at a time. Its picker lists every stored
+experiment, stopped and expired ones included: running ones first, then the
+most recently saved. It compares the two arms over 1 hour, 6 hours, 24 hours,
+7 days or 30 days, for every version or for one, as described under
+[Results](#results), and lists the samples, newest first, by outcome. A
+sample's **Details** show both arms in full, with the prompt and both answers
+when the experiment kept them. A version other than the current one is marked
+as such, since what the experiment runs may have changed since. The address
+keeps the experiment, the window and the version
+(`?experiment=<experiment_id>&window=7d&version=3`), so a link opens the same
+view; each experiment's **Results** opens its own.
 
 ## Known limits
 
