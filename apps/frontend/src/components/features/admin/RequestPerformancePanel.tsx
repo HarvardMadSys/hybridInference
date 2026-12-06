@@ -160,8 +160,9 @@ function sampleSummary(group: AdminRequestPerfGroup): string {
  * TTFT and decode throughput swing with load over hours, so the tab's default
  * week averages a bad afternoon away, and its 7/30/90d trends bucket six hours
  * to a day wide — too coarse to see the swing at all. The panel therefore
- * defaults to a day (an hourly trend), offers one or six hours for a spike
- * happening now (5- and 15-minute buckets), and a week to compare against.
+ * defaults to the last hour (5-minute buckets), so it opens on what is
+ * happening now, and offers six hours (15-minute buckets), a day (an hourly
+ * trend) and a week to compare against.
  *
  * No longer window: these scans hold the backend's one perf lock with no
  * statement budget, so a month-wide percentile scan would queue every other
@@ -174,7 +175,7 @@ const PERF_WINDOWS: readonly PerfWindow[] = [
   { value: '24h', label: '24h', days: 1 },
   { value: '7d', label: '7d', days: 7 },
 ];
-const DEFAULT_WINDOW = PERF_WINDOWS[2];
+const DEFAULT_WINDOW = PERF_WINDOWS[0];
 const WINDOW_OPTIONS = PERF_WINDOWS.map(({ value, label }) => ({ value, label }));
 
 /** The query a window sends: `hours` for a sub-day window, otherwise `days`. */
@@ -190,7 +191,7 @@ function windowParams(perfWindow: PerfWindow): { days?: number; hours?: number }
  *
  * Follows the tab's user / model / type filters so the summary describes the
  * rows below it, but not its lookback: this panel measures over its own window
- * (`PERF_WINDOWS`, a day by default). The outcome filter is not applied either: the backend always
+ * (`PERF_WINDOWS`, an hour by default). The outcome filter is not applied either: the backend always
  * scopes this view to successful streaming requests, since a failed, abandoned
  * or non-streamed request has no meaningful first-token or decode timing.
  */

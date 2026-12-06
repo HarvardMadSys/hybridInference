@@ -273,7 +273,7 @@ describe('RequestPerformancePanel', () => {
     await waitFor(() =>
       expect(getRecentRequestsPerformance).toHaveBeenCalledWith({
         // Its own window, not the tab's lookback — which the panel is not given.
-        days: 1,
+        hours: 1,
         userId: 'ada@example.com',
         // Without this the summary would keep averaging every other
         // conversation into the numbers beside a session-filtered table.
@@ -285,7 +285,7 @@ describe('RequestPerformancePanel', () => {
     );
   });
 
-  it('measures its own 24h window rather than the tab lookback', async () => {
+  it('measures its own 1h window rather than the tab lookback', async () => {
     render(<RequestPerformancePanel {...defaultProps} />);
 
     // The tab's selector runs to 90 days, and a mean that wide averages away the
@@ -293,30 +293,32 @@ describe('RequestPerformancePanel', () => {
     // and the copy says which one it is.
     await waitFor(() =>
       expect(getRecentRequestsPerformance).toHaveBeenCalledWith(
-        expect.objectContaining({ days: 1 }),
+        expect.objectContaining({ hours: 1 }),
       ),
     );
-    expect(screen.getByText(/over the last 24h/)).toBeInTheDocument();
+    expect(screen.getByText(/over the last 1h/)).toBeInTheDocument();
   });
 
   it('lets the admin choose the window, sending hours below a day', async () => {
     render(<RequestPerformancePanel {...defaultProps} />);
     await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(1));
-    // The default asks in days and never sends hours.
-    expect(vi.mocked(getRecentRequestsPerformance).mock.calls[0][0]).not.toHaveProperty('hours');
-
-    chooseOption('Performance window', '1h');
-    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(2));
-    const hourCall = vi.mocked(getRecentRequestsPerformance).mock.calls[1][0];
+    // The default hour asks in hours and never sends days.
+    const hourCall = vi.mocked(getRecentRequestsPerformance).mock.calls[0][0];
     expect(hourCall).toMatchObject({ hours: 1 });
     expect(hourCall).not.toHaveProperty('days');
-    expect(await screen.findByText(/over the last 1h/)).toBeInTheDocument();
 
-    // A route opened under the hour charts the same hour.
-    fireEvent.click(await screen.findByRole('button', { name: /last 1h trend for/ }));
+    chooseOption('Performance window', '24h');
+    await waitFor(() => expect(getRecentRequestsPerformance).toHaveBeenCalledTimes(2));
+    const dayCall = vi.mocked(getRecentRequestsPerformance).mock.calls[1][0];
+    expect(dayCall).toMatchObject({ days: 1 });
+    expect(dayCall).not.toHaveProperty('hours');
+    expect(await screen.findByText(/over the last 24h/)).toBeInTheDocument();
+
+    // A route opened under the day charts the same day.
+    fireEvent.click(await screen.findByRole('button', { name: /last 24h trend for/ }));
     await waitFor(() =>
       expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledWith(
-        expect.objectContaining({ hours: 1 }),
+        expect.objectContaining({ days: 1 }),
       ),
     );
 
@@ -325,7 +327,7 @@ describe('RequestPerformancePanel', () => {
     const weekCall = vi.mocked(getRecentRequestsPerformance).mock.calls[2][0];
     expect(weekCall).toMatchObject({ days: 7 });
     expect(weekCall).not.toHaveProperty('hours');
-    // Changing the window closes the open route: its chart described the hour.
+    // Changing the window closes the open route: its chart described the day.
     await waitFor(() => expect(screen.queryByTestId('endpoint-trend-ttft')).toBeNull());
   });
 
@@ -499,7 +501,7 @@ describe('RequestPerformancePanel trends', () => {
     await expandFirstRow();
     await waitFor(() =>
       expect(getRecentRequestsPerformanceTrend).toHaveBeenCalledWith({
-        days: 1,
+        hours: 1,
         userId: undefined,
         modelId: undefined,
         requestType: undefined,
