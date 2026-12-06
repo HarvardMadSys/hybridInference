@@ -4,8 +4,10 @@ An **experiment** tries a change to the gateway on real traffic without users
 seeing it. For a sampled share of one model's requests, the gateway runs the
 request a second time, **in shadow**, with one part of the gateway changed (the
 experiment's **variant**), throws the shadow's answer away, and records both
-outcomes side by side. The user's answer, latency, bill and quota come from
-their own request alone.
+outcomes side by side. The user's answer, bill and quota come from their own
+request alone, and the shadow adds to their latency only the work of handling
+it in the same process ([what a shadow can change for
+users](#what-a-shadow-can-change-for-users)).
 
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
@@ -248,12 +250,16 @@ was dropped.
 
 ### What a shadow can change for users
 
-Nothing, unless its experiment shares capacity with them. The user's answer,
-status and timing come from their own request alone, and a shadow that fails
-becomes its row. A slow or hanging target holds one upstream connection per
+Its answer, status and errors never reach the user: theirs come from their own
+request alone, and a shadow that fails becomes its row. A shadow is handled in
+the gateway's own process, so handling it, though not waiting for its target,
+adds about as much load as the request it copies; with every request of a
+model copied, users' requests took a millisecond or two longer at the median
+in a local test. A slow or hanging target holds one upstream connection per
 shadow until the experiment's timeout, and once the in-flight caps are reached
 new samples are declined, never queued, so the load does not grow with the
-slowness.
+slowness. Beyond that, a shadow reaches users only through capacity its
+experiment chooses to share, described at the end of this section.
 
 The replay is handed services built for the one shadow from the live ones
 (`serving/experiments/shadow.py`): they read what the user's request reads, and
@@ -355,6 +361,9 @@ one whose query runs past 15 seconds answers `503`.
 
 - A request naming an auto model is not copied, so an experiment does not see
   the requests auto mode sends to its source model.
+- A shadow is handled in the gateway's own process and adds about as much
+  load as the request it copies, so the rate decides what an experiment costs
+  users in latency.
 - In-flight caps count per process, and the daily caps learn of the other
   processes' shadows up to a minute late.
 - With `allow_shared_capacity`, shadows share the key's slots, shared limit

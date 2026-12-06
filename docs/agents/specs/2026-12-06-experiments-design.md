@@ -46,8 +46,9 @@ Decisions:
   per-experiment filters and caps.
 
 The invariant everything below serves: **a shadow never changes the user's
-answer, latency, bill or quota, their `api_logs` row or stored state, or the
-routing state of the routers that serve them.**
+answer, bill or quota, their `api_logs` row or stored state, or the routing
+state of the routers that serve them, and adds to their latency only the work
+of handling it in the same process.**
 
 ```text
 client ─► authentication ─► admission (slot, spend) ─► capture_for(surface) ─► handler ─► user's answer
@@ -297,8 +298,11 @@ drains (cancelling shadows still running after 5 seconds), and at shutdown
 | Belongs to a process that drains or shuts down | None: shadows are cancelled 5 seconds into the drain |
 | Has its results read by an administrator | Bounded: own table, indexes, a 15-second statement timeout, a 20-second cache, one summary at a time; the results writer holds at most one database connection and drops result rows, never `api_logs` rows, when the database is slow |
 
-The only way a shadow can reach users is shared capacity, which an experiment
-must ask for (`allow_shared_capacity`, which counts as widening and caps the
+Handling a shadow takes about as much work in the process as the request it
+copies, though its wait for the target takes none: with every request of a
+model copied, users' requests took 1–2 ms longer at the median in the stage 2
+live check. Beyond that, the only way a shadow can reach users is shared
+capacity, which an experiment must ask for (`allow_shared_capacity`, which counts as widening and caps the
 experiment at 2 shadows in flight per process). On a shared provider key a
 shadow holds one of the key's outbound slots for its whole generation and
 never queues for one; a 429 it receives lowers the key's shared limit or can
@@ -463,14 +467,18 @@ price, spend moves by the primary's cost only, users' routes keep their
 health, no auto mode session or stored response comes from a shadow, a request
 refused at admission is not copied, a stop takes effect within about 10
 seconds, a client disconnect still finishes the shadow, and a killed or
-hanging target leaves the client's responses and timing as with experiments
-off.
+hanging target leaves the client's responses as with experiments off, adding
+to their time only the work of handling the shadow.
 
 ## 11. Known limits
 
 - A request naming an auto model is not copied, so an experiment does not see
   the requests auto mode sends to its source model. An `auto_mode` kind
   (section 8) would copy them.
+- A shadow is handled in the gateway's own process: handling it adds about as
+  much load as the request it copies, so the sampling rate decides what an
+  experiment costs users in latency (1–2 ms at the median at rate 1.0 in the
+  stage 2 live check).
 - Caps are per process: N processes allow N times the in-flight cap, and the
   daily budget lags by up to 60 seconds.
 - With shared capacity, a shadow is coupled to users through the key's slots,
