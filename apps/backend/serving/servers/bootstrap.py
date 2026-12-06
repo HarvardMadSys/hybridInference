@@ -32,6 +32,7 @@ from serving.config.app_config_store import AppConfigStore, connect as connect_a
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.documents import check as check_document, get as get_document
+from serving.config.lab_machines import LabMachineResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
@@ -365,14 +366,48 @@ async def _refresh_batch_route_snapshots(
             logger.warning("Batch route snapshot refresh failed", exc_info=True)
 
 
-async def _attach_batch_routes(router: Any, store: Any) -> BatchRouteResolver:
+async def _refresh_lab_machine_snapshots(
+    resolver: LabMachineResolver,
+    *,
+    interval_seconds: float = 10.0,
+) -> None:
+    """Periodically reload the lab machine switches so workers converge after admin edits."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await resolver.load_all()
+        except Exception:
+            logger.warning("Lab machine switch refresh failed", exc_info=True)
+
+
+async def _load_lab_machines(store: Any) -> LabMachineResolver:
+    """Return the lab machine switches, loaded if they can be.
+
+    Returned even when the first load fails: until the refresh loop's read
+    lands, every lab machine is off and the admin view reports ``ready`` false.
+    """
+    resolver = LabMachineResolver(store)
+    try:
+        await resolver.load_all()
+    except Exception:
+        logger.warning(
+            "Lab machine switch load failed; every lab machine is off until a reload succeeds",
+            exc_info=True,
+        )
+    return resolver
+
+
+async def _attach_batch_routes(
+    router: Any, store: Any, lab_machines: LabMachineResolver | None = None
+) -> BatchRouteResolver:
     """Attach the per-route batch choices to the shared router, loaded if they can be.
 
     Attached even when the first load fails: until the refresh loop's read
     lands, every route follows its locality, and the admin batch endpoint
-    refuses to write (``ready``).
+    refuses to write (``ready``). *lab_machines* holds the switches lab routes
+    need; without them every lab route is off.
     """
-    resolver = BatchRouteResolver(store)
+    resolver = BatchRouteResolver(store, lab_machines=lab_machines)
     try:
         await resolver.load_all()
     except Exception:
@@ -1796,6 +1831,7 @@ async def initialize() -> AppServices:
     route_state_refresh_task = None
     offload_route_resolver = None
     batch_route_resolver: BatchRouteResolver | None = None
+    lab_machine_resolver: LabMachineResolver | None = None
     offload_route_refresh_task = None
     if operational_store is not None:
         try:
@@ -1916,8 +1952,17 @@ async def initialize() -> AppServices:
         offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
 
-        # Which routes batch work may use (serving/config/batch_routes.py).
-        batch_route_resolver = await _attach_batch_routes(router, operational_store)
+        # Which routes batch work may use (serving/config/batch_routes.py), and
+        # the switches lab routes need (serving/config/lab_machines.py).
+        lab_machine_resolver = await _load_lab_machines(operational_store)
+        lab_machine_refresh_task = asyncio.create_task(
+            _refresh_lab_machine_snapshots(lab_machine_resolver)
+        )
+        _BACKGROUND_TASKS.add(lab_machine_refresh_task)
+        lab_machine_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        batch_route_resolver = await _attach_batch_routes(
+            router, operational_store, lab_machine_resolver
+        )
         batch_route_refresh_task = asyncio.create_task(
             _refresh_batch_route_snapshots(batch_route_resolver)
         )
@@ -2065,6 +2110,7 @@ async def initialize() -> AppServices:
         route_state_resolver=route_state_resolver,
         offload_route_resolver=offload_route_resolver,
         batch_route_resolver=batch_route_resolver,
+        lab_machine_resolver=lab_machine_resolver,
         user_concurrency_limiter=user_concurrency_limiter,
         alert_engine=alert_engine,
         runtime_settings=runtime_settings,

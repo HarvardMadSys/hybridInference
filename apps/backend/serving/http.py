@@ -241,6 +241,26 @@ async def read_body(resp: Any, limit: int | None = None) -> bytes:
     return b"".join(chunks)
 
 
+async def read_at_most(resp: Any, limit: int) -> bytes:
+    """Read a response body to its end, but no more than ``limit + 1`` bytes.
+
+    For a caller that refuses a body longer than ``limit`` itself, after it has
+    looked at the status: a result longer than ``limit`` says the body was.
+    ``StreamReader.read(n)`` alone is not enough, because it returns what has
+    arrived so far, which is only the start of a body that arrives in several
+    reads.
+    """
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in resp.content.iter_chunked(_READ_CHUNK_BYTES):
+        piece = chunk[: limit + 1 - size]
+        chunks.append(piece)
+        size += len(piece)
+        if size > limit:
+            break
+    return b"".join(chunks)
+
+
 async def read_error_text(resp: Any, limit: int | None = None) -> str:
     """Return the start of an error response's body as text: at most ``limit`` bytes.
 

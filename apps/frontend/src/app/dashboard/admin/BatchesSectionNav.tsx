@@ -6,6 +6,7 @@ import { usePathname } from 'next/navigation';
 import {
   BATCHES_PATH,
   BATCH_REQUESTS_PATH,
+  LAB_MACHINES_PATH,
   MODEL_QUEUE_PATH,
 } from '@/components/features/admin/batchRoutes';
 
@@ -14,6 +15,7 @@ const SECTIONS = [
   { href: BATCHES_PATH, label: 'Batches' },
   { href: BATCH_REQUESTS_PATH, label: 'Requests' },
   { href: MODEL_QUEUE_PATH, label: 'Model queue' },
+  { href: LAB_MACHINES_PATH, label: 'Lab machines' },
 ] as const;
 
 /** The segmented control above every Batches page. */

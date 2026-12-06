@@ -21,6 +21,7 @@ from serving.auth.signup_policy import (
     invalidate_signup_policy_cache,
 )
 from serving.config import app_config
+from serving.config.lab_machines import LAB_MACHINES_SETTING_KEY
 from serving.config.offload_routes import (
     MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
     OFFLOAD_ROUTE_VALUE_TYPE,
@@ -137,6 +138,8 @@ _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
 _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         SNOOZE_SETTING_KEY,
+        # Whether batch work goes to lab machines, and their proxies' addresses.
+        LAB_MACHINES_SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
     }
 )
@@ -1553,6 +1556,10 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     batch_route_resolver = getattr(services, "batch_route_resolver", None)
     if batch_route_resolver is not None:
         await _call_store(batch_route_resolver, "load_all")
+
+    lab_machine_resolver = getattr(services, "lab_machine_resolver", None)
+    if lab_machine_resolver is not None:
+        await _call_store(lab_machine_resolver, "load_all")
 
     weight_resolver = getattr(services, "weight_override_resolver", None)
     if weight_resolver is not None:

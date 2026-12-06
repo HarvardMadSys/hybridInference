@@ -61,6 +61,13 @@ class RoutingRequestOptions:
             the routes batch work may use it would otherwise re-pin the owner's
             interactive requests to those routes. Load accounting by caller is
             unaffected.
+        batch: Whether this dispatch is batch work that may use lab routes
+            (``routing.endpoints.is_lab_route``). A lab route serves batch work
+            only, so ``FixedRouter`` weighs it 0 for every other dispatch and
+            for every reader of its route table that is not a dispatch. The
+            batch surfaces set it only for a model the shared ``FixedRouter``
+            routes: under any other strategy a lab route serves nothing, batch
+            work included.
     """
 
     pin_provider: str | None = None
@@ -71,6 +78,7 @@ class RoutingRequestOptions:
     require_target: bool = False
     required_modalities: frozenset[str] = frozenset()
     affinity: bool = True
+    batch: bool = False
 
 
 @runtime_checkable
