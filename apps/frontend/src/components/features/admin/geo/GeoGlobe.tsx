@@ -149,7 +149,7 @@ function LoadingState() {
     >
       <div className="flex flex-col items-center gap-4">
         <div className="h-48 w-48 animate-pulse rounded-full bg-white/[0.05] ring-1 ring-sky-300/10" />
-        <p className="text-sm text-slate-500">Loading request origins…</p>
+        <p className="text-sm text-slate-400">Loading request origins…</p>
       </div>
     </div>
   );
@@ -193,7 +193,7 @@ function EmptyState({
           value={days}
         />
       </div>
-      <p className="mt-2 text-xs text-gray-400">Try a longer range.</p>
+      <p className="mt-2 text-xs text-gray-500">Try a longer range.</p>
     </div>
   );
 }
@@ -450,7 +450,7 @@ function GeoDashboard({
           totalLabel={`${days}-day total`}
         />
 
-        <footer className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/[0.07] px-5 py-3 text-xs text-slate-500 sm:px-8">
+        <footer className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/[0.07] px-5 py-3 text-xs text-slate-400 sm:px-8">
           <span>Locations are estimated from request IPs.</span>
           <button
             type="button"

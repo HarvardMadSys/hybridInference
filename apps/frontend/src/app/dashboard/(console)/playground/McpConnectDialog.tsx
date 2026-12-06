@@ -207,8 +207,8 @@ export function McpConnectDialog({
         className="w-full max-w-md rounded-2xl border border-gray-200 bg-white shadow-2xl"
       >
         <form onSubmit={(event) => void submit(event)}>
-          <div className="flex flex-col items-center px-6 pt-6">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-gray-200 text-gray-700">
+          <div className="flex items-center gap-3 px-6 pt-6">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-gray-200 text-gray-700">
               <svg
                 aria-hidden="true"
                 className="h-5 w-5"
@@ -222,7 +222,7 @@ export function McpConnectDialog({
                 <path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0V7zM12 17v4" />
               </svg>
             </div>
-            <h2 id={`${ids}-title`} className="mt-3 text-base font-semibold text-gray-900">
+            <h2 id={`${ids}-title`} className="text-base font-semibold text-gray-900">
               Connect to MCP Server
             </h2>
           </div>
@@ -362,12 +362,12 @@ export function McpConnectDialog({
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-3 border-t border-gray-100 px-6 py-4">
+          <div className="flex items-center justify-end gap-2 border-t border-gray-100 px-6 py-4">
             <button
               type="button"
               onClick={close}
               disabled={busy}
-              className="rounded-lg bg-gray-100 px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-200 disabled:opacity-40"
+              className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
             >
               Cancel
             </button>

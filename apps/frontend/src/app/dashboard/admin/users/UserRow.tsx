@@ -78,7 +78,7 @@ function todayCostBucket(cost: number, median: number): string {
 // Numeric cells: right-aligned tabular figures; a zero is dimmed so the eye
 // lands on the users that actually have activity.
 const NUM = 'whitespace-nowrap px-2.5 text-right text-[13px] tabular-nums';
-const numTone = (n: number) => (n > 0 ? 'text-gray-900' : 'text-gray-300');
+const numTone = (n: number) => (n > 0 ? 'text-gray-900' : 'text-gray-400');
 
 export function UserRow({
   user,
@@ -151,18 +151,29 @@ export function UserRow({
             ) : (
               <span className="h-4 w-4 shrink-0" aria-hidden="true" />
             ))}
-          <svg
-            className={`h-3.5 w-3.5 shrink-0 text-gray-300 transition-transform group-hover:text-gray-500 ${expanded ? 'rotate-90 text-gray-500' : ''}`}
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            aria-hidden="true"
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleExpanded();
+            }}
+            aria-expanded={expanded}
+            aria-label={`${expanded ? 'Hide' : 'Show'} details of ${label || user.id}`}
+            className="-m-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-gray-400 transition hover:bg-gray-200/70 hover:text-gray-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
           >
-            <path
-              fillRule="evenodd"
-              d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
-              clipRule="evenodd"
-            />
-          </svg>
+            <svg
+              className={`h-3.5 w-3.5 transition-transform ${expanded ? 'rotate-90' : ''}`}
+              viewBox="0 0 20 20"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                fillRule="evenodd"
+                d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+                clipRule="evenodd"
+              />
+            </svg>
+          </button>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               {/* The chips beside it do not shrink, so the name keeps a floor
@@ -364,7 +375,7 @@ export function UserRow({
             <Dash />
           ) : (
             <>
-              <span className="text-gray-400">≈</span>
+              <span className="text-gray-500">≈</span>
               {formatHitRatio(hitRatio)}
             </>
           )}

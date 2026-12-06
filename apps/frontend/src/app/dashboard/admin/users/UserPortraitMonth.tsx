@@ -97,7 +97,7 @@ export function UserPortraitMonth({ userId }: { userId: string }) {
           Past 30 days
         </span>
         {month && (
-          <span className="text-[11px] text-gray-400">
+          <span className="text-[11px] text-gray-500">
             {month.period_start} – {month.period_end}
           </span>
         )}
@@ -138,7 +138,7 @@ export function UserPortraitMonth({ userId }: { userId: string }) {
             </p>
           )}
           {stats.models.length > 0 && (
-            <p className="text-[11px] text-gray-400">
+            <p className="text-[11px] text-gray-500">
               Models:{' '}
               {stats.models.map((m) => `${m.model} (${COMPACT.format(m.requests)})`).join(' · ')}
             </p>
@@ -168,7 +168,7 @@ export function UserPortraitMonth({ userId }: { userId: string }) {
             </div>
           )}
           {summary.concerns && <p className="text-[12px] text-orange-700">{summary.concerns}</p>}
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             Written {new Date(summary.generated_at).toLocaleString('en-US')}
             {summary.model ? ` by ${summary.model}` : ''} from{' '}
             {count(summary.days, 'daily portrait')}

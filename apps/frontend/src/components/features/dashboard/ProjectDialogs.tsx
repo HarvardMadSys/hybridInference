@@ -325,7 +325,7 @@ function ProjectArchiveDialog({
 
   return (
     <ConfirmDialog
-      title={t('dashboard.projects.archive', 'Archive')}
+      title={t('dashboard.projects.archive_title', 'Archive Project')}
       confirmLabel={t('dashboard.projects.archive', 'Archive')}
       cancelLabel={t('common.cancel', 'Cancel')}
       busyLabel={t('common.loading', 'Loading...')}
@@ -343,7 +343,7 @@ function ProjectArchiveDialog({
             'dashboard.projects.archive_prompt',
             'Archive {name}? Its keys stop working immediately. Its usage history stays available.',
           ),
-          { name: project.name },
+          { name: `"${project.name}"` },
         )}
       </p>
     </ConfirmDialog>

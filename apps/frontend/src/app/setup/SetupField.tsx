@@ -41,7 +41,7 @@ export function SetupField({
     <div>
       <label htmlFor={id} className="text-sm font-medium text-gray-700">
         {label}
-        {optional ? <span className="ml-1 font-normal text-gray-400">(optional)</span> : null}
+        {optional ? <span className="ml-1 font-normal text-gray-500">(optional)</span> : null}
       </label>
       {children({
         'aria-describedby': describedBy,

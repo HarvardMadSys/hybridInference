@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 
 import {
   getUserPortraitDay,
@@ -23,13 +24,17 @@ import {
   CONTROL,
   FIELD_HINT,
   FORM_LABEL,
+  NOTICE_ACTION,
   SECTION,
 } from './adminStyles';
+import { Select } from '@/components/ui/Select';
 import { useConfirmAction } from './confirm/useConfirmAction';
 import { UserPortraitCard } from './UserPortraitCard';
 
 /** How often a running scan's progress is read again. */
 const POLL_MS = 5000;
+
+const USAGE_INSIGHTS_SETTINGS = '/dashboard/admin/settings?tab=analytics';
 
 type RiskFilter = 'all' | 'flagged' | 'high';
 
@@ -232,9 +237,13 @@ function ScheduleSettings({
         ) : (
           <>{settings.effective_model} through this gateway, using the Usage Insights API key</>
         )}{' '}
-        (Admin → Settings → Usage Insights chooses which). Accounts cross at different times, so the
-        calls spread out over the day. Portraits are shown only to administrators, never to the
-        account. Settings changes and manual runs are recorded in the audit log.
+        {'('}
+        <Link href={USAGE_INSIGHTS_SETTINGS} className={NOTICE_ACTION}>
+          Admin → Settings → Usage Insights
+        </Link>{' '}
+        chooses which). Accounts cross at different times, so the calls spread out over the day.
+        Portraits are shown only to administrators, never to the account. Settings changes and
+        manual runs are recorded in the audit log.
       </p>
       {invalid && changed && <p className="mt-2 text-[12px] text-red-600">{invalid}</p>}
       {error && (
@@ -245,9 +254,17 @@ function ScheduleSettings({
       {!settings.api_key_configured && (
         <div className="mt-2">
           <AdminNotice tone="warning">
-            {settings.engine_problem
-              ? `No portrait can be written: ${settings.engine_problem}`
-              : 'No analysis API key is set, so no portrait can be written. Add one in Admin → Settings → Usage Insights.'}
+            {settings.engine_problem ? (
+              `No portrait can be written: ${settings.engine_problem}`
+            ) : (
+              <>
+                No analysis API key is set, so no portrait can be written. Add one in{' '}
+                <Link href={USAGE_INSIGHTS_SETTINGS} className={NOTICE_ACTION}>
+                  Admin → Settings → Usage Insights
+                </Link>
+                .
+              </>
+            )}
           </AdminNotice>
         </div>
       )}
@@ -377,28 +394,30 @@ export function UserPortraitsTab() {
             <label className={FORM_LABEL} htmlFor="portrait-day">
               Day (UTC)
             </label>
-            <select
+            <Select
               id="portrait-day"
-              className={`${CONTROL} w-40`}
+              aria-label="Day (UTC)"
+              className="w-40"
               value={day ?? ''}
-              onChange={(e) => void load(e.target.value)}
-            >
-              {dayOptions.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-          </div>
-          <label className="flex items-center gap-2 pb-1.5 text-[12px] text-gray-600">
-            <input
-              type="checkbox"
-              className={CHECKBOX}
-              checked={force}
-              onChange={(e) => setForce(e.target.checked)}
+              onValueChange={(value) => void load(value)}
+              options={dayOptions.map((d) => ({ value: d, label: d }))}
             />
-            Rewrite existing portraits
-          </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pb-1.5">
+            <label className="flex items-center gap-2 text-[12px] text-gray-600">
+              <input
+                type="checkbox"
+                className={CHECKBOX}
+                checked={force}
+                disabled={!settings?.api_key_configured}
+                onChange={(e) => setForce(e.target.checked)}
+              />
+              Rewrite existing portraits
+            </label>
+            {!settings?.api_key_configured && (
+              <span className="text-[12px] text-amber-700">No analysis API key is configured.</span>
+            )}
+          </div>
           <button
             type="button"
             className={BUTTON_SECONDARY}
@@ -415,63 +434,66 @@ export function UserPortraitsTab() {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        {(
-          [
-            ['all', `All (${data?.portraits.length ?? 0})`],
-            ['flagged', `Flagged (${counts.flagged})`],
-            ['high', `High risk (${counts.high})`],
-          ] as const
-        ).map(([value, label]) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              ['all', `All (${data?.portraits.length ?? 0})`],
+              ['flagged', `Flagged (${counts.flagged})`],
+              ['high', `High risk (${counts.high})`],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={risk === value}
+              onClick={() => setRisk(value)}
+              className={`h-8 rounded-md border border-gray-200 px-3 text-[12px] font-medium transition ${
+                risk === value
+                  ? 'bg-gray-900 text-white'
+                  : 'bg-white text-gray-600 hover:bg-gray-50'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-2 sm:ml-auto">
+          <label className="flex items-center gap-1.5 whitespace-nowrap text-[12px] text-gray-600">
+            Sort by
+            <Select
+              aria-label="Sort portraits by"
+              className="w-48"
+              value={sort}
+              onValueChange={(next) => {
+                setSort(next);
+                // Text reads best A→Z; every number, largest first.
+                setDirection(next === 'account' ? 'asc' : 'desc');
+              }}
+              options={(Object.keys(SORTS) as PortraitSort[]).map((key) => ({
+                value: key,
+                label: SORTS[key].label,
+              }))}
+            />
+          </label>
           <button
-            key={value}
             type="button"
-            aria-pressed={risk === value}
-            onClick={() => setRisk(value)}
-            className={`rounded-md px-3 py-1 text-[12px] font-medium transition ${
-              risk === value ? 'bg-gray-900 text-white' : 'bg-white text-gray-600 hover:bg-gray-50'
-            } border border-gray-200`}
+            className={BUTTON_SECONDARY}
+            aria-label={
+              direction === 'desc'
+                ? 'Descending: click for ascending'
+                : 'Ascending: click for descending'
+            }
+            title={direction === 'desc' ? 'Descending' : 'Ascending'}
+            onClick={() => setDirection((d) => (d === 'desc' ? 'asc' : 'desc'))}
           >
-            {label}
+            {direction === 'desc' ? '↓' : '↑'}
           </button>
-        ))}
-        <label className="ml-auto flex items-center gap-1.5 text-[12px] text-gray-600">
-          Sort by
-          <select
-            aria-label="Sort portraits by"
-            className={`${CONTROL} w-48`}
-            value={sort}
-            onChange={(e) => {
-              const next = e.target.value as PortraitSort;
-              setSort(next);
-              // Text reads best A→Z; every number, largest first.
-              setDirection(next === 'account' ? 'asc' : 'desc');
-            }}
-          >
-            {(Object.keys(SORTS) as PortraitSort[]).map((key) => (
-              <option key={key} value={key}>
-                {SORTS[key].label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button
-          type="button"
-          className={BUTTON_SECONDARY}
-          aria-label={
-            direction === 'desc'
-              ? 'Descending: click for ascending'
-              : 'Ascending: click for descending'
-          }
-          title={direction === 'desc' ? 'Descending' : 'Ascending'}
-          onClick={() => setDirection((d) => (d === 'desc' ? 'asc' : 'desc'))}
-        >
-          {direction === 'desc' ? '↓' : '↑'}
-        </button>
+        </div>
         <input
           type="search"
           aria-label="Search portraits"
           placeholder="Search account, label, topic or text"
-          className={`${CONTROL} w-64`}
+          className={`${CONTROL} w-full sm:w-64`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />

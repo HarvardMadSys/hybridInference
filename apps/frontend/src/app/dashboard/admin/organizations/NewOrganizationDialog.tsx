@@ -1,12 +1,12 @@
 'use client';
 
 import { useId, useRef, useState } from 'react';
+import Link from 'next/link';
 import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
-import { FORM_LABEL } from '@/components/features/admin/adminStyles';
+import { CONTROL, FORM_LABEL, NOTICE_ACTION } from '@/components/features/admin/adminStyles';
 import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
 import { ORGANIZATION_LIMIT_MAX_USD, readLimit } from '@/components/features/organization/limits';
 import { RetryButton } from '@/components/features/organization/parts';
-import { InputField } from '@/components/ui/InputField';
 import { Select } from '@/components/ui/Select';
 import { connectionChoice, type AvailableConnection } from '@/lib/api/adminOrganizations';
 import { useCreateOrganization } from '@/lib/hooks/queries/useAdminOrganizations';
@@ -43,6 +43,8 @@ export function NewOrganizationDialog({
   const [error, setError] = useState<string | null>(null);
   const submitting = useRef(false);
   const nameRef = useRef<HTMLInputElement>(null);
+  const nameId = useId();
+  const limitId = useId();
   const selectId = useId();
   const currency = money.currency;
   const choices = connections ?? [];
@@ -104,15 +106,21 @@ export function NewOrganizationDialog({
           void confirm();
         }}
       >
-        <InputField
-          ref={nameRef}
-          label="Name"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          maxLength={80}
-          disabled={create.isPending}
-          autoComplete="off"
-        />
+        <div>
+          <label htmlFor={nameId} className={FORM_LABEL}>
+            Name
+          </label>
+          <input
+            ref={nameRef}
+            id={nameId}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            maxLength={80}
+            disabled={create.isPending}
+            autoComplete="off"
+            className={`${CONTROL} w-full`}
+          />
+        </div>
         <div>
           <label htmlFor={selectId} className={FORM_LABEL}>
             SSO connection
@@ -131,15 +139,21 @@ export function NewOrganizationDialog({
             className="w-full"
           />
         </div>
-        <InputField
-          label={`Monthly limit (${currency})`}
-          value={limit}
-          onChange={(event) => setLimit(event.target.value)}
-          inputMode="decimal"
-          placeholder="No limit"
-          disabled={create.isPending}
-          autoComplete="off"
-        />
+        <div>
+          <label htmlFor={limitId} className={FORM_LABEL}>
+            Monthly limit ({currency})
+          </label>
+          <input
+            id={limitId}
+            value={limit}
+            onChange={(event) => setLimit(event.target.value)}
+            inputMode="decimal"
+            placeholder="No limit"
+            disabled={create.isPending}
+            autoComplete="off"
+            className={`${CONTROL} w-full`}
+          />
+        </div>
         <p className="text-[12px] text-gray-500">
           The accounts that match the member rule become members. Give the administrator role on the
           Settings page of the organization.
@@ -154,7 +168,13 @@ export function NewOrganizationDialog({
         </AdminNotice>
       ) : connections !== undefined && connections.length === 0 ? (
         <AdminNotice tone="warning">
-          Each SSO_PROVIDERS entry belongs to an organization. Add an entry in Admin → Settings
+          Each SSO provider entry belongs to an organization. Add one in{' '}
+          <Link
+            href="/dashboard/admin/settings?tab=security#SSO_PROVIDERS"
+            className={NOTICE_ACTION}
+          >
+            Admin → Settings
+          </Link>{' '}
           first.
         </AdminNotice>
       ) : null}

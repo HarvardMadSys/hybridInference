@@ -20,7 +20,7 @@ interface Props {
 export function UsageFilter({ minCostToday, minCostMonth, activeWithinHours, onChange }: Props) {
   const money = useMoney();
   return (
-    <div className="flex flex-wrap items-center gap-2 text-[13px]">
+    <div className="grid w-full grid-cols-2 gap-2 text-[13px] sm:flex sm:w-auto sm:flex-wrap sm:items-center">
       <ThresholdInput
         label={`Today ≥ ${money.symbol}`}
         value={minCostToday}
@@ -38,6 +38,7 @@ export function UsageFilter({ minCostToday, minCostMonth, activeWithinHours, onC
         value={activeWithinHours}
         onChange={(next) => onChange({ activeWithinHours: next })}
         min={1}
+        className="col-span-2 sm:col-span-1"
       />
     </div>
   );

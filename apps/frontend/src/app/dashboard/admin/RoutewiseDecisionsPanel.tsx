@@ -279,7 +279,7 @@ function DistributionTooltip(props: {
               }}
             />
             <span className="truncate">{meta.short}</span>
-            <span className="text-gray-400">{meta.tier ? tierLabel(meta.tier) : 'unknown'}</span>
+            <span className="text-gray-500">{meta.tier ? tierLabel(meta.tier) : 'unknown'}</span>
             <span className="text-right font-medium tabular-nums text-gray-900">
               {Math.round(value).toLocaleString()}
             </span>
@@ -469,7 +469,7 @@ export function RoutewiseDecisionsPanel({
                     />
                   </div>
                 )}
-                {resetAt && <div className="mt-1 text-[11px] text-gray-400">Resets {resetAt}</div>}
+                {resetAt && <div className="mt-1 text-[11px] text-gray-500">Resets {resetAt}</div>}
               </div>
             );
           })}
@@ -479,7 +479,7 @@ export function RoutewiseDecisionsPanel({
       <div className="mt-6">
         <h3 className="text-[13px] font-semibold text-gray-900">Selection distribution</h3>
         {!hasDistribution ? (
-          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-400">
+          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
             No RouteWise decisions in this window.
           </div>
         ) : (
@@ -537,7 +537,7 @@ export function RoutewiseDecisionsPanel({
           </span>
         </div>
         {!hasHedgeChart ? (
-          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-400">
+          <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
             No hedging activity in this window.
           </div>
         ) : (

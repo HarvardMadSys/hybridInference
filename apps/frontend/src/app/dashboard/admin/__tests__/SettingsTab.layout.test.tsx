@@ -533,13 +533,13 @@ describe('Admin → Settings sub-tabs', () => {
     [
       'Sign-up',
       // The switches sit with the sign-up configuration of the same topic.
-      ['Sign-up Controls', 'Signup Policy', 'Sign-up'],
+      ['Sign-up Controls', 'Sign-up policy', 'Sign-up'],
       ['Sign-up (advanced)'],
     ],
     ['Sign-in & security', ['Security'], ['Security (advanced)']],
     ['Providers', ['Providers'], ['Providers (advanced)']],
     // RouteWise, with no RouteWise model, shows its empty state: no section of its own.
-    ['Routing', ['Routing', 'Request Handling'], ['Routing (advanced)']],
+    ['Routing', ['Routing', 'Request Handling'], ['Routing (advanced)', 'RouteWise parameters']],
     ['Batches', ['Batch inference', 'Batch Concurrency'], ['Batch inference (advanced)']],
     [
       'Alerts',
@@ -567,7 +567,7 @@ describe('Admin → Settings sub-tabs', () => {
     ['Analytics', ['Analytics', 'Usage Insights']],
     ['Email', ['Email']],
     ['Network', ['Network']],
-    ['Backup & restore', ['Backup & Restore']],
+    ['Backup & restore', ['Backup & restore']],
     // A category no tab names, and a runtime setting no group takes.
     ['Other', ['Future things', 'Other Runtime Settings']],
   ])('shows all of %s at once, with nothing under Advanced', async (tab, sections) => {
@@ -1193,7 +1193,7 @@ describe('Admin → Settings sub-tabs', () => {
 
     // A tab whose Advanced holds only configuration has nothing to open.
     await openSettingsTab('Sign-up');
-    expect(sectionsShown()).toEqual(['Sign-up Controls', 'Signup Policy']);
+    expect(sectionsShown()).toEqual(['Sign-up Controls', 'Sign-up policy']);
     expect(screen.queryByRole('button', { name: 'Advanced settings' })).not.toBeInTheDocument();
   });
 });

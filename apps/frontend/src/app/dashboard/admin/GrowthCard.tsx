@@ -19,9 +19,9 @@ import {
   CHART_AXIS_LINE,
   CHART_AXIS_TICK,
   CHART_GRID_STROKE,
-  CHART_TOOLTIP_STYLE,
 } from '@/components/features/console-shared/chartTheme';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { ChartTooltipCard } from './ChartTooltip';
 
 const RANGES: GrowthRange[] = [30, 60, 90];
 
@@ -94,7 +94,7 @@ function ChangeBadge({ trend }: { trend: GrowthTrend }) {
     // Growth from a flat zero has no percentage, so this is the only place the
     // recent level shows as a number.
     return (
-      <span className="text-[11px] text-gray-400">
+      <span className="text-[11px] text-gray-500">
         no baseline · recent {trend.compare_days}d avg {fmtCount(trend.recent_avg)}
       </span>
     );
@@ -112,7 +112,7 @@ function ChangeBadge({ trend }: { trend: GrowthTrend }) {
       <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${tone}`}>
         {arrow} {Math.abs(pct).toFixed(pct >= 100 ? 0 : 1)}%
       </span>
-      <span className="text-[11px] text-gray-400">vs previous {trend.compare_days}d</span>
+      <span className="text-[11px] text-gray-500">vs previous {trend.compare_days}d</span>
     </span>
   );
 }
@@ -199,16 +199,20 @@ function GrowthChart({
               cursor={{ fill: 'rgba(59,130,246,0.06)' }}
               // The last bar is dimmed because today is still filling. Nothing
               // else on the card says so, so the tooltip has to.
-              labelFormatter={(label, payload) =>
-                payload?.[0]?.payload?.partial
-                  ? `${fmtDay(label as string)} · partial`
-                  : fmtDay(label as string)
-              }
-              formatter={(value, name) => {
-                if (value == null) return ['—', name as string];
-                return [fmtCount(value as number), name as string];
+              content={({ active, payload, label }) => {
+                if (!active || !payload?.length) return null;
+                const partial = Boolean(payload[0]?.payload?.partial);
+                return (
+                  <ChartTooltipCard
+                    title={`${fmtDay(label as string)}${partial ? ' · partial' : ''}`}
+                    rows={payload.map((entry) => ({
+                      label: String(entry.name ?? ''),
+                      value: entry.value == null ? '—' : fmtCount(entry.value as number),
+                      color: entry.color as string | undefined,
+                    }))}
+                  />
+                );
               }}
-              contentStyle={CHART_TOOLTIP_STYLE}
             />
             <Bar
               yAxisId="daily"

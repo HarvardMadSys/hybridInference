@@ -273,7 +273,7 @@ export function TwoFactorSettings() {
       )}
       <ErrorText>{error}</ErrorText>
       <InputField
-        label={t('two_factor.settings.password', 'Your password')}
+        label={t('two_factor.settings.password', 'Current password')}
         type="password"
         autoComplete="current-password"
         value={password}

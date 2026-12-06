@@ -354,7 +354,7 @@ describe('ProviderOverviewTab', () => {
     async function fillAddForm() {
       render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
       await screen.findByText('Acme');
-      fireEvent.click(screen.getByRole('button', { name: 'Add Provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
       fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'New Co' } });
       fireEvent.change(screen.getByLabelText('Probe model ID'), { target: { value: 'm-1' } });
       fireEvent.change(screen.getByLabelText('Base URL'), {
@@ -368,7 +368,7 @@ describe('ProviderOverviewTab', () => {
       vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'new_co' });
       await fillAddForm();
       // Nothing is added before the probe has checked the form.
-      expect(screen.getByRole('button', { name: 'Add provider' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled();
       // Every added provider is OpenAI-compatible: said once, not offered as a choice.
       expect(screen.queryByLabelText('Adapter')).toBeNull();
       expect(screen.getByLabelText('Base URL')).toHaveAccessibleDescription(
@@ -387,7 +387,7 @@ describe('ProviderOverviewTab', () => {
 
       expect(createProviderDefinition).not.toHaveBeenCalled();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
       expect(screen.queryByRole('dialog')).toBeNull();
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
       expect(vi.mocked(createProviderDefinition).mock.calls).toEqual([
@@ -418,7 +418,7 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const adding = screen.getByRole('button', { name: 'Adding…' });
       expect(adding).toBeDisabled();
@@ -441,7 +441,7 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent('upstream refused ••••');
@@ -450,7 +450,7 @@ describe('ProviderOverviewTab', () => {
       expect(screen.getByLabelText('Display name')).toHaveValue('New Co');
       expect(createProviderDefinition).toHaveBeenCalledTimes(1);
 
-      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
       expect(createProviderDefinition).toHaveBeenCalledTimes(2);
       expect(toast.success).toHaveBeenCalledWith('Provider added');

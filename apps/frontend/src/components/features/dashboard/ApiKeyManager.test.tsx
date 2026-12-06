@@ -233,7 +233,7 @@ describe('ApiKeyManager with several keys', () => {
     ]);
     render(<ApiKeyManager />);
 
-    expect(screen.getByRole('button', { name: 'Create API Key' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Create API key' })).toBeEnabled();
     expect(screen.getByText('laptop')).toBeInTheDocument();
     expect(screen.getByText('Unnamed key')).toBeInTheDocument();
     // No limit is presented: the server's ceiling is a safety net, not a quota.
@@ -259,9 +259,9 @@ describe('ApiKeyManager with several keys', () => {
     mockKeys([]);
     render(<ApiKeyManager />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create API Key' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create API key' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create API Key' });
+    const dialog = screen.getByRole('dialog', { name: 'Create API key' });
     const input = within(dialog).getByRole('textbox', { name: 'Name (optional)' });
     expect(input).toHaveFocus();
     fireEvent.change(input, { target: { value: '  ci  ' } });
@@ -277,13 +277,13 @@ describe('ApiKeyManager with several keys', () => {
     mockKeys([]);
     render(<ApiKeyManager />);
 
-    const trigger = screen.getByRole('button', { name: 'Create API Key' });
+    const trigger = screen.getByRole('button', { name: 'Create API key' });
     trigger.focus();
     fireEvent.click(trigger);
 
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Create API Key' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: 'Create API key' })).toHaveFocus();
     expect(mutations.create.mutateAsync).not.toHaveBeenCalled();
   });
 
@@ -352,14 +352,14 @@ describe('ApiKeyManager with several keys', () => {
     mockKeys([]);
     mutations.create.mutateAsync.mockRejectedValueOnce(new Error('Could not create this key'));
     render(<ApiKeyManager />);
-    fireEvent.click(screen.getByRole('button', { name: 'Create API Key' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create API key' }));
     const dialog = screen.getByRole('dialog');
     const input = within(dialog).getByRole('textbox');
     fireEvent.change(input, { target: { value: 'my laptop' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Create API Key' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create API key' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not create this key');
     expect(input).toHaveValue('my laptop');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Create API Key' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create API key' }));
     expect(await screen.findByText('hyi-new')).toBeInTheDocument();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
@@ -479,7 +479,7 @@ describe('ApiKeyManager and projects', () => {
     expect(screen.queryByText('Default')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New project' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create API Key' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create API key' }));
     expect(within(screen.getByRole('dialog')).queryByText('Project')).not.toBeInTheDocument();
   });
 
@@ -516,7 +516,7 @@ describe('ApiKeyManager and projects', () => {
     expect(within(ci).getByText('No keys in this project yet.')).toBeInTheDocument();
     fireEvent.click(within(ci).getByRole('button', { name: 'Add key' }));
     fireEvent.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Create API Key' }),
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Create API key' }),
     );
 
     await waitFor(() =>
@@ -538,7 +538,7 @@ describe('ApiKeyManager and projects', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Actions for CI' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Archive' }));
-    expect(within(screen.getByRole('dialog')).getByText(/Archive CI\?/)).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog')).getByText(/Archive "CI"\?/)).toBeInTheDocument();
   });
 
   it("reaches Default's limits from the plain list", () => {

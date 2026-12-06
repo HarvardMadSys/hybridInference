@@ -16,6 +16,7 @@ import { BuildInfo } from './BuildInfo';
 describe('BuildInfo', () => {
   afterEach(() => {
     cleanup();
+    config.buildSha = 'abcdef1234567890';
     config.buildTimestamp = '';
   });
 
@@ -49,5 +50,12 @@ describe('BuildInfo', () => {
     render(<BuildInfo />);
 
     expect(screen.getByText(/local build/)).toBeInTheDocument();
+  });
+
+  it('renders nothing for a local checkout with no build identity', () => {
+    config.buildSha = '';
+    render(<BuildInfo />);
+
+    expect(screen.queryByText(/build/)).not.toBeInTheDocument();
   });
 });

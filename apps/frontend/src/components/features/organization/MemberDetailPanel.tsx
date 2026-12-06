@@ -230,7 +230,7 @@ function MemberModelsOff({ detail }: { detail: MemberDetail }) {
     <section className={`${PANEL} p-4`} aria-label={title}>
       <h3 className={PANEL_HEADING}>{title}</h3>
       {models.length === 0 ? (
-        <p className="mt-1.5 text-[12px] text-gray-400">
+        <p className="mt-1.5 text-[12px] text-gray-500">
           {t('organization.member.models_off_none', 'No model is disabled for this member.')}
         </p>
       ) : (
@@ -239,7 +239,7 @@ function MemberModelsOff({ detail }: { detail: MemberDetail }) {
             <li key={model} className="flex items-baseline justify-between gap-3 py-1.5">
               <span className="truncate font-medium text-gray-900">{model}</span>
               {platform.includes(model) ? (
-                <span className="shrink-0 text-[12px] text-gray-400">
+                <span className="shrink-0 text-[12px] text-gray-500">
                   {t(
                     'organization.models_dialog.platform_off',
                     'disabled by the platform administrator',

@@ -180,10 +180,23 @@ function applyToolDeltas(current: ToolCall[] | undefined, deltas: ToolCallDelta[
   return calls;
 }
 
+/** A human label for an internal provider/adapter key. */
+function adapterLabel(provider: string): string {
+  const labels: Record<string, string> = {
+    openai_compat: 'OpenAI-compatible',
+    router: 'Gateway router',
+    anthropic: 'Anthropic',
+    openrouter: 'OpenRouter',
+    gemini: 'Gemini',
+    claude: 'Claude',
+  };
+  return labels[provider] ?? provider;
+}
+
 function routingLines(routing: RoutingInfo): string[] {
   const lines = [`endpoint: ${routing.endpointId}`];
   if (routing.provider && routing.provider !== routing.endpointId) {
-    lines.push(`provider: ${routing.provider}`);
+    lines.push(`provider: ${adapterLabel(routing.provider)}`);
   }
   if (routing.host) lines.push(`host: ${routing.host}`);
   if (routing.fallback) lines.push('served by fallback');
@@ -220,7 +233,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
 }
 
 /** From this width Configuration is a panel beside the conversation; below it, a drawer. */
-const PANEL_QUERY = '(min-width: 1024px)';
+const PANEL_QUERY = '(min-width: 1280px)';
 
 function subscribeToPanelQuery(onChange: () => void): () => void {
   if (typeof window.matchMedia !== 'function') return () => {};
@@ -1109,7 +1122,10 @@ export default function PlaygroundPage() {
         <div className="flex h-full flex-col items-center justify-center gap-4 text-gray-900">
           <h1 className="text-2xl font-semibold">Access Required</h1>
           <p className="text-sm text-gray-500">Chat is only available to internal users.</p>
-          <Link href="/dashboard" className="text-sm font-medium text-crimson hover:opacity-80">
+          <Link
+            href="/dashboard"
+            className="inline-flex h-9 items-center rounded-md bg-white px-3.5 text-sm font-medium text-gray-700 shadow-sm ring-1 ring-inset ring-gray-300 transition hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
+          >
             Back to Dashboard
           </Link>
         </div>
@@ -1127,7 +1143,7 @@ export default function PlaygroundPage() {
   const toolButton =
     'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400';
   const iconButton =
-    'rounded-md p-1.5 text-gray-500 transition hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400';
+    'inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400';
   const railLabel = 'text-[13px] font-medium text-gray-900';
   const railBlock = 'border-b border-gray-100 px-4 py-5 last:border-b-0';
   const fieldLabel = 'block text-xs font-medium text-gray-600';
@@ -1139,9 +1155,15 @@ export default function PlaygroundPage() {
   const codeBase =
     branding.exampleApiBase || (isAbsoluteUrl(config.apiBase) ? config.apiBase : pageOrigin);
   const showCode = !branding.exampleHidden;
-  const codeHistory = input.trim()
+  const typedHistory = input.trim()
     ? [...requestHistory(msgs), { role: 'user' as const, content: input.trim() }]
     : requestHistory(msgs);
+  // Nothing to send yet: the snippet shows a sample question and says so,
+  // rather than an empty `messages` list described as your own request.
+  const codeIsSample = typedHistory.length === 0;
+  const codeHistory = codeIsSample
+    ? [{ role: 'user' as const, content: 'Hello! What can you help me with?' }]
+    : typedHistory;
   const codeText = buildCode(
     codeLang,
     sessionApi,
@@ -1319,7 +1341,7 @@ export default function PlaygroundPage() {
             }
           >
             {!widePanel && (
-              <div className="flex h-12 shrink-0 items-center justify-between border-b border-gray-100 pl-4 pr-2">
+              <div className="flex h-14 shrink-0 items-center justify-between border-b border-gray-100 pl-4 pr-2">
                 <span className="text-sm font-semibold text-gray-900">Configuration</span>
                 <button
                   ref={settingsCloseRef}
@@ -1345,7 +1367,7 @@ export default function PlaygroundPage() {
                 </button>
               </div>
             )}
-            <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="min-h-0 flex-1 overflow-y-auto pb-6">
               <section className={railBlock}>
                 <label htmlFor="playground-system" className={railLabel}>
                   System prompt
@@ -1416,7 +1438,7 @@ export default function PlaygroundPage() {
                     disabled={activeStreaming}
                     options={API_OPTIONS}
                   />
-                  <p className="mt-1.5 text-[11px] leading-4 text-gray-400">
+                  <p className="mt-1.5 text-[11px] leading-4 text-gray-500">
                     Request format. View code shows the same call.
                   </p>
                 </div>
@@ -1460,7 +1482,7 @@ export default function PlaygroundPage() {
                           {server.url}
                         </span>
                         {server.description && (
-                          <span className="block break-words text-[11px] leading-4 text-gray-400">
+                          <span className="block break-words text-[11px] leading-4 text-gray-500">
                             {server.description}
                           </span>
                         )}
@@ -1476,7 +1498,7 @@ export default function PlaygroundPage() {
                       </button>
                     </div>
                     {server.tools.length === 0 ? (
-                      <p className="mt-1 text-[11px] text-gray-400">No tools published.</p>
+                      <p className="mt-1 text-[11px] text-gray-500">No tools published.</p>
                     ) : (
                       <ul className="mt-1.5 space-y-1">
                         {server.tools.map((tool) => {
@@ -1496,7 +1518,7 @@ export default function PlaygroundPage() {
                                 <span className="min-w-0">
                                   <span className="font-medium">{tool.name}</span>
                                   {tool.description && (
-                                    <span className="block break-words text-[11px] leading-4 text-gray-400">
+                                    <span className="block break-words text-[11px] leading-4 text-gray-500">
                                       {tool.description}
                                     </span>
                                   )}
@@ -1519,7 +1541,7 @@ export default function PlaygroundPage() {
                 >
                   + Add MCP server
                 </button>
-                <p className="mt-1.5 text-[11px] leading-4 text-gray-400">
+                <p className="mt-1.5 text-[11px] leading-4 text-gray-500">
                   Selected tools are sent with each turn. Run a tool call in the transcript to add
                   its result.
                 </p>
@@ -1681,14 +1703,19 @@ export default function PlaygroundPage() {
 
                     return (
                       <div key={msg.id} className="group">
-                        <div className="mb-1.5 flex items-center justify-between gap-3">
+                        <div
+                          className={`mb-1.5 flex items-center gap-3 ${isUser ? 'justify-end' : 'justify-between'}`}
+                        >
                           <div className="flex min-w-0 items-center gap-2">
                             {!isUser && (
                               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-gray-900 text-[10px] font-semibold text-white">
                                 AI
                               </span>
                             )}
-                            <span className="truncate text-[13px] font-medium text-gray-700">
+                            <span
+                              className="truncate text-[13px] font-medium text-gray-700"
+                              title={isUser ? 'You' : msg.modelName || model?.name || 'Assistant'}
+                            >
                               {isUser ? 'You' : msg.modelName || model?.name || 'Assistant'}
                             </span>
                             {!isUser && msg.routing && (
@@ -1710,98 +1737,11 @@ export default function PlaygroundPage() {
                           </div>
                           <div className="flex shrink-0 items-center gap-1.5">
                             {!isUser && msg.durationMs != null && !isStreamingThis && (
-                              <span className="hidden text-[11px] tabular-nums text-gray-400 sm:inline">
+                              <span className="hidden text-[11px] tabular-nums text-gray-500 sm:inline">
                                 {msg.ttftMs != null && `${msg.ttftMs}ms TTFT · `}
                                 {rate != null && `${rate.toFixed(1)} tok/s · `}
                                 {formatDuration(msg.durationMs)}
                               </span>
-                            )}
-                            {canEdit && (
-                              <button
-                                type="button"
-                                onClick={editLast}
-                                className={`rounded px-1.5 py-0.5 text-[11px] text-gray-500 transition hover:bg-gray-100 hover:text-gray-900 ${REVEAL_ON_HOVER}`}
-                              >
-                                Edit
-                              </button>
-                            )}
-                            {canRetry && (
-                              <button
-                                type="button"
-                                onClick={regenerate}
-                                disabled={!modelId}
-                                className={`rounded px-1.5 py-0.5 text-[11px] transition hover:bg-gray-100 disabled:opacity-40 ${
-                                  msg.status || note
-                                    ? 'text-gray-700 hover:text-gray-900'
-                                    : `text-gray-500 hover:text-gray-900 ${REVEAL_ON_HOVER}`
-                                }`}
-                              >
-                                {msg.status ? 'Retry' : 'Regenerate'}
-                              </button>
-                            )}
-                            {msg.content && !isStreamingThis && (
-                              <button
-                                type="button"
-                                onClick={() => void handleCopy(msg.content, msg.id)}
-                                className={`rounded p-1 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
-                                title={
-                                  copied
-                                    ? copied.ok
-                                      ? 'Copied'
-                                      : 'Copy failed'
-                                    : 'Copy to clipboard'
-                                }
-                                aria-label={
-                                  copied ? (copied.ok ? 'Copied' : 'Copy failed') : 'Copy message'
-                                }
-                              >
-                                {copied?.ok ? (
-                                  <svg
-                                    aria-hidden="true"
-                                    className="h-3.5 w-3.5 text-green-600"
-                                    fill="none"
-                                    viewBox="0 0 24 24"
-                                    stroke="currentColor"
-                                  >
-                                    <path
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      strokeWidth={2}
-                                      d="M5 13l4 4L19 7"
-                                    />
-                                  </svg>
-                                ) : copied ? (
-                                  <svg
-                                    aria-hidden="true"
-                                    className="h-3.5 w-3.5 text-red-500"
-                                    fill="none"
-                                    viewBox="0 0 24 24"
-                                    stroke="currentColor"
-                                  >
-                                    <path
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      strokeWidth={2}
-                                      d="M6 18L18 6M6 6l12 12"
-                                    />
-                                  </svg>
-                                ) : (
-                                  <svg
-                                    aria-hidden="true"
-                                    className="h-3.5 w-3.5"
-                                    fill="none"
-                                    viewBox="0 0 24 24"
-                                    stroke="currentColor"
-                                  >
-                                    <path
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      strokeWidth={2}
-                                      d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                                    />
-                                  </svg>
-                                )}
-                              </button>
                             )}
                           </div>
                         </div>
@@ -1913,11 +1853,11 @@ export default function PlaygroundPage() {
                                             Run
                                           </button>
                                         ) : call.serverUrl ? (
-                                          <span className="text-[11px] text-gray-400">
+                                          <span className="text-[11px] text-gray-500">
                                             Incomplete
                                           </span>
                                         ) : (
-                                          <span className="text-[11px] text-gray-400">
+                                          <span className="text-[11px] text-gray-500">
                                             No matching MCP server
                                           </span>
                                         )}
@@ -1977,6 +1917,97 @@ export default function PlaygroundPage() {
                             </>
                           )}
                         </div>
+                        <div
+                          className={`mt-1 flex items-center gap-1 ${isUser ? 'justify-end' : 'justify-start'}`}
+                        >
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={editLast}
+                              className={`inline-flex h-8 items-center rounded px-2 text-[11px] text-gray-500 transition hover:bg-gray-100 hover:text-gray-900 ${REVEAL_ON_HOVER}`}
+                            >
+                              Edit
+                            </button>
+                          )}
+                          {canRetry && (
+                            <button
+                              type="button"
+                              onClick={regenerate}
+                              disabled={!modelId}
+                              className={`inline-flex h-8 items-center rounded px-2 text-[11px] transition hover:bg-gray-100 disabled:opacity-40 ${
+                                msg.status || note
+                                  ? 'text-gray-700 hover:text-gray-900'
+                                  : `text-gray-500 hover:text-gray-900 ${REVEAL_ON_HOVER}`
+                              }`}
+                            >
+                              {msg.status ? 'Retry' : 'Regenerate'}
+                            </button>
+                          )}
+                          {msg.content && !isStreamingThis && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopy(msg.content, msg.id)}
+                              className={`inline-flex h-8 w-8 items-center justify-center rounded text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
+                              title={
+                                copied
+                                  ? copied.ok
+                                    ? 'Copied'
+                                    : 'Copy failed'
+                                  : 'Copy to clipboard'
+                              }
+                              aria-label={
+                                copied ? (copied.ok ? 'Copied' : 'Copy failed') : 'Copy message'
+                              }
+                            >
+                              {copied?.ok ? (
+                                <svg
+                                  aria-hidden="true"
+                                  className="h-3.5 w-3.5 text-green-600"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    strokeWidth={2}
+                                    d="M5 13l4 4L19 7"
+                                  />
+                                </svg>
+                              ) : copied ? (
+                                <svg
+                                  aria-hidden="true"
+                                  className="h-3.5 w-3.5 text-red-500"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    strokeWidth={2}
+                                    d="M6 18L18 6M6 6l12 12"
+                                  />
+                                </svg>
+                              ) : (
+                                <svg
+                                  aria-hidden="true"
+                                  className="h-3.5 w-3.5"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    strokeWidth={2}
+                                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                                  />
+                                </svg>
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1989,7 +2020,7 @@ export default function PlaygroundPage() {
                 <button
                   type="button"
                   onClick={() => scrollDown('smooth', true)}
-                  className="absolute bottom-full left-1/2 mb-3 -translate-x-1/2 rounded-full border border-gray-200 bg-white/95 px-3 py-1.5 text-xs font-medium text-gray-700 shadow-lg transition hover:border-gray-300 hover:text-gray-900"
+                  className="absolute bottom-full right-4 mb-3 rounded-full border border-gray-200 bg-white/95 px-3 py-1.5 text-xs font-medium text-gray-700 shadow-lg transition hover:border-gray-300 hover:text-gray-900 sm:right-6"
                 >
                   ↓ Jump to latest
                 </button>
@@ -2094,7 +2125,7 @@ export default function PlaygroundPage() {
                     </div>
                   </div>
                 </div>
-                <p className="mt-2 text-center text-[11px] text-gray-400">
+                <p className="mt-2 text-center text-[11px] text-gray-500">
                   Responses are generated by the selected model and may be inaccurate.
                 </p>
               </div>
@@ -2106,7 +2137,7 @@ export default function PlaygroundPage() {
               <div
                 aria-hidden="true"
                 onClick={closeHistory}
-                className="absolute inset-0 z-20 bg-gray-900/10"
+                className="absolute inset-0 z-20 bg-black/40"
               />
               <aside
                 ref={historyRef}
@@ -2187,7 +2218,7 @@ export default function PlaygroundPage() {
                               </span>
                             )}
                           </div>
-                          <div className="mt-0.5 truncate text-[11px] text-gray-400">
+                          <div className="mt-0.5 truncate text-[11px] text-gray-500">
                             {getMessageCount(s.messages)}
                             {s.selectedModelId ? ` · ${s.selectedModelId}` : ''}
                           </div>
@@ -2201,7 +2232,7 @@ export default function PlaygroundPage() {
                               // Undo is offered above the composer, under this panel.
                               closeHistory();
                             }}
-                            className={`absolute right-1.5 top-1.5 rounded p-1 text-gray-400 transition hover:bg-gray-200 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
+                            className={`absolute right-1 top-1 inline-flex h-8 w-8 items-center justify-center rounded text-gray-500 transition hover:bg-gray-200 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
                             title="Delete session"
                             aria-label={`Delete session ${getSessionTitle(s)}`}
                           >
@@ -2225,7 +2256,7 @@ export default function PlaygroundPage() {
                     );
                   })}
                 </div>
-                <p className="shrink-0 border-t border-gray-100 px-4 py-3 text-[11px] leading-5 text-gray-400">
+                <p className="shrink-0 border-t border-gray-100 px-4 py-3 text-[11px] leading-5 text-gray-500">
                   Each session keeps its own configuration. Sessions last until you leave or reload
                   this page.
                 </p>
@@ -2258,7 +2289,9 @@ export default function PlaygroundPage() {
                 <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-gray-900">View code</h2>
                   <p className="mt-0.5 text-xs text-gray-500">
-                    The same request against the public API, using your own key.
+                    {codeIsSample
+                      ? 'A sample request against the public API, using your own key. Send a message and it shows your own.'
+                      : 'The same request against the public API, using your own key.'}
                   </p>
                 </div>
                 <button
@@ -2269,7 +2302,7 @@ export default function PlaygroundPage() {
                     codeButtonRef.current?.focus();
                   }}
                   aria-label="Close code view"
-                  className="rounded p-1.5 text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                 >
                   <svg
                     aria-hidden="true"
@@ -2311,7 +2344,7 @@ export default function PlaygroundPage() {
                       aria-selected={selected}
                       tabIndex={selected ? 0 : -1}
                       onClick={() => setCodeLang(option.value)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                      className={`inline-flex h-8 items-center rounded-md px-2.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 ${
                         selected
                           ? 'bg-gray-100 text-gray-900'
                           : 'text-gray-500 hover:bg-gray-50 hover:text-gray-800'
@@ -2338,7 +2371,7 @@ export default function PlaygroundPage() {
                 <button
                   type="button"
                   onClick={copyCode}
-                  className="shrink-0 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 transition hover:border-gray-300 hover:text-gray-900"
+                  className="inline-flex h-8 shrink-0 items-center rounded-lg border border-gray-200 bg-white px-3 text-xs font-medium text-gray-700 transition hover:border-gray-300 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                 >
                   {codeCopied ? 'Copied' : 'Copy'}
                 </button>

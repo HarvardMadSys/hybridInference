@@ -75,7 +75,7 @@ describe('Batch list request ownership', () => {
     );
     render(<BatchesTab />);
     await waitFor(() => expect(listAllBatches).toHaveBeenCalledTimes(1));
-    fireEvent.change(screen.getByLabelText('Owner user id'), { target: { value: 'new-owner' } });
+    fireEvent.change(screen.getByLabelText('Owner user ID'), { target: { value: 'new-owner' } });
     await screen.findByText('new-filter-batch');
     await act(async () => {
       old.resolve(page('old-filter-batch'));

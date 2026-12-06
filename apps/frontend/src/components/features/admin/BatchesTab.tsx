@@ -104,7 +104,7 @@ function Tokens({
       </span>
       {cached === null ? (
         <span
-          className="block text-[11px] text-gray-400"
+          className="block text-[11px] text-gray-500"
           title="This batch ran before cached input was recorded."
         >
           Cached: not recorded
@@ -470,8 +470,8 @@ export function BatchesTab() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <input
-              aria-label="Owner user id"
-              placeholder="Owner user id"
+              aria-label="Owner user ID"
+              placeholder="Owner user ID"
               className={CONTROL}
               value={userId}
               onChange={(event) => setUserId(event.target.value)}
@@ -499,7 +499,9 @@ export function BatchesTab() {
           <AdminLoading label="Loading batches" />
         ) : batches.length === 0 ? (
           listError ? null : (
-            <AdminEmptyState title="No batches">No batch matches these filters.</AdminEmptyState>
+            <AdminEmptyState title="No batches">
+              {userId || status ? 'No batch matches these filters.' : 'No stored batches yet.'}
+            </AdminEmptyState>
           )
         ) : (
           // A size container, so a row's panel can be as wide as the visible table.

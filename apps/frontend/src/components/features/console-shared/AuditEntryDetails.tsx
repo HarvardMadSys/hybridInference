@@ -34,7 +34,7 @@ export function AuditChangeSummary({ details }: { details: unknown }) {
   const t = useT();
   const fields = auditDetailFields(details);
   if (fields.length === 0) {
-    return <span className="text-gray-400">{t('console.audit.no_details', 'No details')}</span>;
+    return <span className="text-gray-500">{t('console.audit.no_details', 'No details')}</span>;
   }
   const d = Object.fromEntries(fields);
 
@@ -44,9 +44,9 @@ export function AuditChangeSummary({ details }: { details: unknown }) {
         {typeof d.key === 'string' ? (
           <span className="font-mono text-[12px] text-gray-900">{d.key}</span>
         ) : null}
-        {typeof d.key === 'string' ? <span className="text-gray-400">: </span> : null}
+        {typeof d.key === 'string' ? <span className="text-gray-500">: </span> : null}
         <span className="text-gray-500">{shortValue(d.old_value)}</span>
-        <span className="px-1 text-gray-400" aria-hidden="true">
+        <span className="px-1 text-gray-500" aria-hidden="true">
           →
         </span>
         <span className="sr-only">{t('console.audit.changed_to', ' changed to ')}</span>
@@ -58,7 +58,7 @@ export function AuditChangeSummary({ details }: { details: unknown }) {
   if (Array.isArray(d.updated_fields) && d.updated_fields.length > 0) {
     return (
       <>
-        <span className="text-gray-400">{t('console.audit.changed', 'Changed ')}</span>
+        <span className="text-gray-500">{t('console.audit.changed', 'Changed ')}</span>
         <span className="text-gray-900">{d.updated_fields.map(String).join(', ')}</span>
       </>
     );
@@ -72,12 +72,12 @@ export function AuditChangeSummary({ details }: { details: unknown }) {
       {shown.map(([k, v], i) => (
         <Fragment key={k}>
           {i > 0 ? <span className="px-1.5 text-gray-300">·</span> : null}
-          <span className="text-gray-400">{k} </span>
+          <span className="text-gray-500">{k} </span>
           <span className="text-gray-900">{shortValue(v)}</span>
         </Fragment>
       ))}
       {more > 0 ? (
-        <span className="pl-1.5 text-gray-400">
+        <span className="pl-1.5 text-gray-500">
           {fill(t('console.audit.more', '+{count} more'), { count: String(more) })}
         </span>
       ) : null}
@@ -111,7 +111,7 @@ export function AuditEntryDetails({
       <dl className="flex flex-wrap gap-x-6 gap-y-2">
         {meta.map(([label, value, valueClass]) => (
           <div key={label} className="min-w-0 max-w-full">
-            <dt className="text-[11px] leading-4 text-gray-400">{label}</dt>
+            <dt className="text-[11px] leading-4 text-gray-500">{label}</dt>
             <dd
               className={`text-[12px] leading-5 text-gray-800 [overflow-wrap:anywhere] ${valueClass ?? ''}`}
             >

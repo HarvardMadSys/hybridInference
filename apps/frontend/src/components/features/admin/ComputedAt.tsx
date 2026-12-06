@@ -37,11 +37,11 @@ export function ComputedAt({
   }, [at]);
 
   if (!at) {
-    return refreshing ? <span className="text-[11px] text-gray-400">Computing…</span> : null;
+    return refreshing ? <span className="text-[11px] text-gray-500">Computing…</span> : null;
   }
   const utc = `${new Date(at).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
   return (
-    <span className="text-[11px] text-gray-400" title={`Computed at ${utc}`}>
+    <span className="text-[11px] text-gray-500" title={`Computed at ${utc}`}>
       Computed {formatComputedAgo(at, now)}
       {refreshing ? ' · refreshing…' : ''}
     </span>

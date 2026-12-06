@@ -33,6 +33,7 @@ import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
 import { AuthMethodSelector } from '@/components/auth/AuthMethodSelector';
 import { PhoneAuthForm } from '@/components/auth/PhoneAuthForm';
 import { AccountChooser } from '@/components/auth/AccountChooser';
+import { PasswordInput } from '@/components/auth/PasswordInput';
 import { ssoErrorMessage, ssoOnlyAfterLink, ssoStartFailure } from '@/components/auth/ssoMessages';
 import type { AccountSummary } from '@/lib/api/auth';
 import { userDisplayName } from '@/lib/utils/userLabel';
@@ -272,7 +273,6 @@ function LoginContent() {
           : undefined;
       const errorMsg = suspensionMessage || getErrorMessage(err);
       setError(errorMsg);
-      toast.error(errorMsg);
       // The gateway says so for the domain of the address, whatever account
       // has it, so the line tells nothing that the address does not.
       // Not while an identity waits for its owner: that account still has its
@@ -623,7 +623,13 @@ function LoginContent() {
       )}
       {ssoStep ? (
         <>
-          <form onSubmit={submitSso} className={skin.form} data-auth={AUTH_DATA.form} noValidate>
+          <form
+            method="post"
+            onSubmit={submitSso}
+            className={skin.form}
+            data-auth={AUTH_DATA.form}
+            noValidate
+          >
             {ssoNotice && <AuthNotice tone={ssoNotice.tone}>{ssoNotice.text}</AuthNotice>}
             <AuthField
               id="sso-email"
@@ -678,7 +684,12 @@ function LoginContent() {
           }}
         />
       ) : (
-        <form onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
+        <form
+          method="post"
+          onSubmit={handleSubmit(onSubmit)}
+          className={skin.form}
+          data-auth="form"
+        >
           {error && <AuthNotice tone="error">{error}</AuthNotice>}
 
           {ssoHint && (
@@ -762,11 +773,10 @@ function LoginContent() {
             // module's `fieldLayout`. Nothing here decides that.
             action={forgotLink}
           >
-            <input
+            <PasswordInput
               id="password"
               className={errors.password?.message ? skin.inputError : skin.input}
               data-auth="control"
-              type="password"
               autoComplete="current-password"
               {...register('password')}
             />

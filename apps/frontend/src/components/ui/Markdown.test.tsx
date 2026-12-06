@@ -38,6 +38,25 @@ describe('Markdown', () => {
     expect(screen.getByText('npm test').tagName).toBe('CODE');
   });
 
+  it('renders an untagged fenced block as a block, not an inline-code pill', () => {
+    const { container } = render(
+      <Markdown text={'```\nGET /v1/models\n```\n\n```python\nprint(1)\n```'} />,
+    );
+    const pres = container.querySelectorAll('pre');
+    expect(pres).toHaveLength(2);
+    // Every block neutralises the inline-code styling it would otherwise get
+    // when it carries no language tag.
+    for (const pre of pres) expect(pre.className).toContain('[&_code]:bg-transparent');
+    expect(screen.getByText('Code')).toBeInTheDocument();
+    expect(screen.getByText('python')).toBeInTheDocument();
+  });
+
+  it('shades table headers and gives the table its own scroll region', () => {
+    const { container } = render(<Markdown text={'| a | b |\n| - | - |\n| 1 | 2 |'} />);
+    expect(container.querySelector('th')).toHaveClass('bg-gray-50');
+    expect(container.querySelector('table')?.parentElement?.className).toContain('overflow-x-auto');
+  });
+
   // The `prose` plugin is not installed, so the elements have to carry real
   // utilities: the CSS reset would otherwise flatten the list.
   it('carries its own utilities on lists, inline code and links', () => {

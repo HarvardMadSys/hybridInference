@@ -3,6 +3,8 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
 
 import { FIELD_INVALID, TEXT_FIELD } from '@/components/features/admin/adminStyles';
+import { Select } from '@/components/ui/Select';
+import { Switch } from '@/components/ui/Switch';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { currentInput, settleDraft, type ConfigDraft } from './configDrafts';
@@ -29,7 +31,7 @@ const LABEL = 'mb-1 block text-[12px] font-medium text-gray-700';
 const HINT = 'mt-1 text-[11px] text-gray-500';
 const ERROR = 'mt-0.5 text-[11px] text-red-600';
 const SECTION_TITLE = 'mb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-500';
-const VARIABLE = 'ml-1.5 font-mono text-[11px] font-normal text-gray-400';
+const VARIABLE = 'ml-1.5 font-mono text-[11px] font-normal text-gray-500';
 
 /**
  * The site configuration's editor: one card with the feature switches, the
@@ -83,7 +85,7 @@ export function SiteConfigurationEditor({
   }
 
   return (
-    <div className="max-w-4xl">
+    <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -98,7 +100,7 @@ export function SiteConfigurationEditor({
               aria-pressed={shown === option}
               disabled={option === 'form' && form === null}
               onClick={() => choose(option)}
-              className={`rounded px-2.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex min-h-8 items-center rounded px-2.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 shown === option
                   ? 'bg-white text-gray-900 shadow-sm'
                   : 'text-gray-500 hover:text-gray-900'
@@ -311,21 +313,18 @@ function SiteCard({
             Ledger currency
             <span className={VARIABLE}>accounting.currency</span>
           </label>
-          <select
+          <Select<Currency>
             id={fid(FIELD_IDS.currency)}
             value={form.currency}
             disabled={disabled}
-            onChange={(event) => set('currency', event.target.value as Currency)}
+            onValueChange={(next) => set('currency', next)}
             aria-invalid={currencyFlagged || undefined}
             aria-describedby={`${fid(FIELD_IDS.currency)}-hint`}
-            className={`${TEXT_FIELD} max-w-[12rem] ${currencyFlagged ? FIELD_INVALID : ''}`}
-          >
-            {CURRENCIES.map((currency) => (
-              <option key={currency} value={currency}>
-                {currency}
-              </option>
-            ))}
-          </select>
+            options={CURRENCIES.map((currency) => ({ value: currency, label: currency }))}
+            searchable={false}
+            size="lg"
+            className={`max-w-[12rem] ${currencyFlagged ? '!border-red-300' : ''}`}
+          />
           <p id={`${fid(FIELD_IDS.currency)}-hint`} className={HINT}>
             Changing it needs an offline ledger migration first; Save is refused until the ledger
             matches.
@@ -366,25 +365,14 @@ function FeatureSwitch({
         <span className="text-[12px] text-gray-500" aria-hidden>
           {on ? 'On' : 'Off'}
         </span>
-        <button
+        <Switch
           id={id}
-          type="button"
-          role="switch"
-          aria-checked={on}
+          checked={on}
           aria-describedby={`${id}-hint`}
           aria-invalid={flagged || undefined}
           disabled={disabled}
-          onClick={() => onChange(!on)}
-          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
-            on ? 'bg-gray-900' : 'bg-gray-200'
-          }`}
-        >
-          <span
-            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-              on ? 'translate-x-5' : 'translate-x-0'
-            }`}
-          />
-        </button>
+          onCheckedChange={(next) => onChange(next)}
+        />
       </div>
     </li>
   );

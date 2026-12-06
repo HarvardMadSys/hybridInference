@@ -78,7 +78,7 @@ describe('SiteConfigurationEditor', () => {
       'aria-checked',
       'false',
     );
-    expect(card.getByRole('combobox', { name: /Ledger currency/ })).toHaveValue('USD');
+    expect(card.getByRole('combobox', { name: /Ledger currency/ })).toHaveTextContent('USD');
   });
 
   it('turns organizations off with a switch, writing a document the backend accepts', () => {

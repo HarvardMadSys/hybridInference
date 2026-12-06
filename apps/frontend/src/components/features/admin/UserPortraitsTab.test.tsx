@@ -153,13 +153,18 @@ describe('UserPortraitsTab', () => {
 
     expect(order()).toEqual(['b@x.io', 'c@x.io', 'a@x.io']);
 
-    fireEvent.change(screen.getByLabelText('Sort portraits by'), { target: { value: 'requests' } });
+    const chooseSort = (label: string) => {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Sort portraits by' }));
+      fireEvent.click(screen.getByRole('option', { name: label }));
+    };
+
+    chooseSort('Requests');
     expect(order()).toEqual(['a@x.io', 'c@x.io', 'b@x.io']);
 
     fireEvent.click(screen.getByRole('button', { name: /^Descending/ }));
     expect(order()).toEqual(['b@x.io', 'c@x.io', 'a@x.io']);
 
-    fireEvent.change(screen.getByLabelText('Sort portraits by'), { target: { value: 'account' } });
+    chooseSort('Account');
     expect(order()).toEqual(['a@x.io', 'b@x.io', 'c@x.io']);
   });
 

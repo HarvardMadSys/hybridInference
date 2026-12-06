@@ -257,7 +257,7 @@ export function BatchDiagnosticsPanel({ batchId }: { batchId: string }) {
                     <span className="block text-[11px] text-gray-500">{item.model_id}</span>
                     {item.request_id && (
                       <span
-                        className="block font-mono text-[11px] text-gray-400"
+                        className="block font-mono text-[11px] text-gray-500"
                         title="The request id of its last attempt, as in the request log"
                       >
                         {item.request_id}
@@ -294,7 +294,7 @@ export function BatchDiagnosticsPanel({ batchId }: { batchId: string }) {
                         )}
                       </span>
                     ) : (
-                      <span className="text-gray-400">—</span>
+                      <span className="text-gray-500">—</span>
                     )}
                   </td>
                   <td className={`${TABLE_CELL} text-[12px]`}>

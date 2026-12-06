@@ -15,8 +15,10 @@
  */
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/components/providers';
+import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { AuthorizeAccountPicker } from '@/components/auth/AuthorizeAccountPicker';
 import { Button } from '@/components/ui/Button';
@@ -164,6 +166,8 @@ function ErrorCard({
   onRetry?: () => void;
   retryLabel?: string;
 }) {
+  const t = useT();
+  const branding = useBranding();
   return (
     <div className="mx-auto w-full max-w-md">
       <Card>
@@ -177,6 +181,14 @@ function ErrorCard({
               {retryLabel}
             </Button>
           )}
+          <Link
+            href="/"
+            className="mt-6 inline-flex h-10 items-center justify-center rounded-md border border-gray-300 px-4 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-50"
+          >
+            {fill(t('auth.authorize.back_home', 'Back to {app_name}'), {
+              app_name: branding.appName,
+            })}
+          </Link>
         </div>
       </Card>
     </div>

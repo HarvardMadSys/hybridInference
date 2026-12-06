@@ -560,12 +560,14 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
             ? t('batches.create.title_copy', 'Copy as a new batch')
             : t('batches.create.title', 'Create a batch')}
         </h1>
-        <p className="mt-1 text-sm text-gray-500">
-          {t(
-            'batches.create.subtitle',
-            'Text generation or embeddings from a JSONL file: upload it, confirm the model and settings, then check and submit.',
-          )}
-        </p>
+        {mayCreate && (
+          <p className="mt-1 text-sm text-gray-500">
+            {t(
+              'batches.create.subtitle',
+              'Text generation or embeddings from a JSONL file: upload it, confirm the model and settings, then check and submit.',
+            )}
+          </p>
+        )}
       </div>
 
       {!mayCreate && (
