@@ -23,6 +23,7 @@ describe('buildCharts', () => {
       'gpu-temp',
       'gpu-clock',
       'dcgm-tensor',
+      'dcgm-occupancy',
       'dcgm-dram',
       'dcgm-nvlink',
       'dcgm-pcie',

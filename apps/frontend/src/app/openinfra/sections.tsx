@@ -251,6 +251,7 @@ function GpuCard({ gpu, f }: { gpu: OpenInfraGpu; f: InfraFormat }) {
     [t('openinfra.gpu_card.mem_engine', 'mem eng'), f.pct(gpu.memory_util_pct)],
     [t('openinfra.gpu_card.sm_clock', 'SM clk'), `${f.n(gpu.clocks_sm_mhz)}MHz`],
     [t('openinfra.gpu_card.tensor', 'tensor'), ratio(gpu.tensor_active)],
+    [t('openinfra.gpu_card.occupancy', 'warps'), ratio(gpu.sm_occupancy)],
     [t('openinfra.gpu_card.dram', 'DRAM'), ratio(gpu.dram_active)],
   ];
   return (

@@ -67,6 +67,7 @@ function gpu(nodeId: string, index: number, extra: Partial<OpenInfraGpu> = {}): 
     pcie_rx_bps: 2e9,
     nvlink_tx_bps: 5e10,
     nvlink_rx_bps: 5e10,
+    sm_occupancy: 0.6,
     ...extra,
   };
 }
@@ -295,6 +296,7 @@ export function history(grainMs = 60_000): OpenInfraHistory {
           pcie_rx_bps: 2e9,
           nvlink_tx_bps: 5e10,
           nvlink_rx_bps: 5e10,
+          sm_occupancy: 0.6,
         })),
       ),
   );
