@@ -227,7 +227,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4">
+    <div className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/30 px-4">
       <div className="w-full max-w-2xl rounded-lg bg-white shadow-xl">
         <form onSubmit={(event) => void onSubmit(event)}>
           <div className="border-b border-gray-100 px-5 py-4">
@@ -536,7 +536,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4">
+    <div className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/30 px-4">
       <div className="w-full max-w-2xl rounded-lg bg-white shadow-xl">
         <form
           onSubmit={(event) => void onSubmit(event)}

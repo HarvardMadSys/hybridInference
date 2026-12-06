@@ -43,7 +43,7 @@ export function AccountChangedNotice({ reason }: { reason: AccountChangeReason }
   }, []);
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 px-4">
+    <div className="fixed inset-0 !m-0 z-[60] flex items-center justify-center bg-black/40 px-4">
       <div
         role="alertdialog"
         aria-modal="true"
