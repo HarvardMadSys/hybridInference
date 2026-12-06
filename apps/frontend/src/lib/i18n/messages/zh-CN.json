@@ -3087,6 +3087,14 @@
     "source": "DCGM NVLink",
     "text": "DCGM NVLink"
   },
+  "openinfra.chart.dcgm_occupancy.desc": {
+    "source": "DCGM SM occupancy in percent: warps resident on an SM as a share of the most it can hold, averaged over SMs, × 100.",
+    "text": "DCGM 统计的 SM 占用率百分比：SM 上驻留的 warp 数占其可容纳上限的比例，对所有 SM 取平均 × 100。"
+  },
+  "openinfra.chart.dcgm_occupancy.title": {
+    "source": "DCGM warp occupancy",
+    "text": "DCGM Warp 占用率"
+  },
   "openinfra.chart.dcgm_pcie.desc": {
     "source": "PCIe transmit and receive throughput in gigabytes per second.",
     "text": "PCIe 发送和接收吞吐量，单位为 GB/秒。"
@@ -3610,6 +3618,10 @@
   "openinfra.gpu_card.mem_engine": {
     "source": "mem eng",
     "text": "显存带宽"
+  },
+  "openinfra.gpu_card.occupancy": {
+    "source": "warps",
+    "text": "Warp"
   },
   "openinfra.gpu_card.power": {
     "source": "power",

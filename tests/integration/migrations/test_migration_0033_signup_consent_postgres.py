@@ -10,6 +10,7 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 VERSION_TABLE = "hybridinference_alembic_version"
+REVISION = "0033_signup_consent"
 
 
 @pytest.fixture
@@ -80,18 +81,21 @@ async def test_the_consent_set_has_three_values(scratch):
 
 async def test_the_revision_can_run_twice(scratch):
     """A database that already has the columns (a downgrade keeps them) upgrades again."""
-    await mig.upgrade(scratch)
+    # Pinned to this revision: past a later head, the rewind below would match
+    # no row and the second upgrade would run nothing.
+    await mig.upgrade(scratch, REVISION)
     async with mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO users (id, email, signup_consent, research_consent_at) "
             "VALUES ('u-1', 'a@example.edu', 'research', '2026-12-02T10:00:00Z')"
         )
-        await conn.execute(
+        rewound = await conn.execute(
             f"UPDATE {VERSION_TABLE} SET version_num = '0032_stats_retained_country' "
-            "WHERE version_num = '0033_signup_consent'"
+            f"WHERE version_num = '{REVISION}'"
         )
+    assert rewound == "UPDATE 1"
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, REVISION)
 
     async with mig.connected(scratch) as conn:
         row = await conn.fetchrow(

@@ -503,16 +503,18 @@ msgstr ""
 
 #: ../developer/openinfra.md:160
 msgid ""
-"**DCGM (optional).** Tensor-core, DRAM and NVLink charts need NVIDIA's "
-"dcgm-exporter, installed with the field list and override in "
+"**DCGM (optional).** Tensor-core, warp-occupancy, DRAM and NVLink charts "
+"need NVIDIA's dcgm-exporter, installed with the field list and override in "
 "`ops/openinfra/dcgm/`. The reporter reads `http://127.0.0.1:9400/metrics`"
 " when it answers. PCIe throughput comes from DCGM too, or from `nvidia-"
-"smi dmon` without it."
+"smi dmon` without it. An exporter installed with an older field list "
+"leaves warp occupancy empty until the new list is copied over and the "
+"exporter restarted."
 msgstr ""
-"**DCGM（可选）**。Tensor core、DRAM 和 NVLink 图表需要 NVIDIA 的 dcgm-exporter，安装时使用 "
+"**DCGM（可选）**。Tensor core、warp 占用率、DRAM 和 NVLink 图表需要 NVIDIA 的 dcgm-exporter，安装时使用 "
 "`ops/openinfra/dcgm/` 中的字段列表和覆盖配置。它有响应时，reporter 读取 "
 "`http://127.0.0.1:9400/metrics`。PCIe 吞吐量也来自 DCGM；没有 DCGM 时则来自 `nvidia-smi"
-" dmon`。"
+" dmon`。用旧字段列表安装的 exporter 不会提供 warp 占用率，需复制新的字段列表并重启 exporter。"
 
 #: ../developer/openinfra.md:165
 msgid ""

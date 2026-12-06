@@ -70,6 +70,7 @@ export interface OpenInfraGpu {
   pcie_rx_bps: number | null;
   nvlink_tx_bps: number | null;
   nvlink_rx_bps: number | null;
+  sm_occupancy: number | null;
 }
 
 /**

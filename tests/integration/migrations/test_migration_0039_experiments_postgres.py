@@ -1,4 +1,4 @@
-"""``0038_experiments``: each sampled request's two outcomes, side by side."""
+"""``0039_experiments``: each sampled request's two outcomes, side by side."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 VERSION_TABLE = "hybridinference_alembic_version"
-REVISION = "0038_experiments"
-PREVIOUS = "0037_openinfra_ttft_requests"
+REVISION = "0039_experiments"
+PREVIOUS = "0038_openinfra_sm_occupancy"
 
 _MINIMAL_ROW = (
     "INSERT INTO experiment_results "

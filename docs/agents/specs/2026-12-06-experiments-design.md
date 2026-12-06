@@ -413,7 +413,7 @@ API, and the samples, noting when the chosen version is not the current one.
 
 ## 10. Delivery
 
-1. **Storage and control plane** (implemented): migration `0038_experiments`,
+1. **Storage and control plane** (implemented): migration `0039_experiments`,
    `ExperimentStore` with the version filter and the versions list, the
    hard-delete purge, the config module with the variant kinds and the
    surfaces filter, the resolver, the three runtime settings,

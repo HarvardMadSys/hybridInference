@@ -40,6 +40,7 @@ GPU_NUMBERS: tuple[str, ...] = (
     "pcie_rx_bps",
     "nvlink_tx_bps",
     "nvlink_rx_bps",
+    "sm_occupancy",
 )
 
 #: What each GPU sample keeps.
@@ -57,6 +58,7 @@ GPU_SAMPLE_FIELDS: tuple[str, ...] = (
     "pcie_rx_bps",
     "nvlink_tx_bps",
     "nvlink_rx_bps",
+    "sm_occupancy",
 )
 
 #: What a GPU rollup keeps: memory as a percentage, then the sample's values.
@@ -73,6 +75,7 @@ GPU_ROLLUP_FIELDS: tuple[str, ...] = (
     "pcie_rx_bps",
     "nvlink_tx_bps",
     "nvlink_rx_bps",
+    "sm_occupancy",
 )
 
 #: Engine metrics: ``sglang[].metrics`` in a snapshot, the live engine row, each sample.
