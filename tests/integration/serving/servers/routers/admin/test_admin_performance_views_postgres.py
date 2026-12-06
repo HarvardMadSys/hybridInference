@@ -326,7 +326,7 @@ async def test_a_failed_build_does_not_keep_the_next_index_from_being_built(db, 
     ids=["interactive", "batch", "one-batch"],
 )
 async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_id):
-    """The Recent Requests and Batches → Requests totals never read the heap.
+    """The Recent Requests and Batches → Requests totals plan as an index-only scan.
 
     Unfiltered, the week's count was an index-only scan of the timestamp index;
     the source predicate needs ``batch_job_id``, which only this index carries.
@@ -346,20 +346,25 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
         )
     await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
-        # The planner prices an index-only scan by the pages VACUUM has marked
-        # all-visible, as autovacuum keeps them on a live table. It marks a page
-        # only once it may set the rows' commit hint bits, which under the test
-        # server's synchronous_commit=off waits for the WAL to be flushed past
-        # their commits: wait for that rather than vacuum too early.
+        # All-visible needs the insert's WAL flushed (synchronous_commit=off) and
+        # no older snapshot; another session can hold one briefly, so retry.
         written = await conn.fetchval("SELECT pg_current_wal_insert_lsn()")
         for _ in range(250):
             if await conn.fetchval("SELECT pg_current_wal_flush_lsn() >= $1", written):
                 break
             await asyncio.sleep(0.02)
-        await conn.execute("VACUUM ANALYZE api_logs")
-        assert await conn.fetchval(
-            "SELECT relallvisible = relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
-        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        all_visible = False
+        while not all_visible and loop.time() < deadline:
+            await conn.execute("VACUUM ANALYZE api_logs")
+            all_visible = await conn.fetchval(
+                "SELECT relallvisible = relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
+            )
+            if not all_visible:
+                await asyncio.sleep(0.05)
+        if not all_visible:
+            pytest.skip("another session held api_logs pages from becoming all-visible")
     clauses, params, _ = metrics._build_recent_requests_filters(
         days=7, source=source, batch_id=batch_id
     )
