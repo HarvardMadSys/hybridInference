@@ -25,8 +25,8 @@
 
 Expand only: a new table that earlier code never reads.
 
-Revision ID: 0038_experiments
-Revises: 0037_openinfra_ttft_requests
+Revision ID: 0039_experiments
+Revises: 0038_openinfra_sm_occupancy
 Create Date: 2026-12-06
 """
 
@@ -34,8 +34,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0038_experiments"
-down_revision = "0037_openinfra_ttft_requests"
+revision = "0039_experiments"
+down_revision = "0038_openinfra_sm_occupancy"
 branch_labels = None
 depends_on = None
 compatibility = "expand"

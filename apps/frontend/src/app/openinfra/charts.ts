@@ -250,6 +250,17 @@ export function buildCharts(hist: HistoryRows, f: InfraFormat): ChartSections {
       opts: percent,
     },
     {
+      id: 'dcgm-occupancy',
+      title: t('openinfra.chart.dcgm_occupancy.title', 'DCGM warp occupancy'),
+      unit: '%',
+      desc: t(
+        'openinfra.chart.dcgm_occupancy.desc',
+        'DCGM SM occupancy in percent: warps resident on an SM as a share of the most it can hold, averaged over SMs, × 100.',
+      ),
+      series: lines(gpuG, 'sm_occupancy', times100, (r) => gpuName(r)),
+      opts: percent,
+    },
+    {
       id: 'dcgm-dram',
       title: t('openinfra.chart.dcgm_dram.title', 'DCGM DRAM'),
       unit: '%',

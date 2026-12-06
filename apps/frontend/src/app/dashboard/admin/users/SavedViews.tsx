@@ -110,7 +110,7 @@ function SaveDialog({
 }) {
   const [name, setName] = useState('');
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-[2px]">
+    <div className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-[2px]">
       <div className="mx-4 w-full max-w-sm rounded-xl border border-gray-200 bg-white p-5 shadow-2xl">
         <h3 className="mb-3 text-[15px] font-semibold text-gray-900">
           Save current filter as a view

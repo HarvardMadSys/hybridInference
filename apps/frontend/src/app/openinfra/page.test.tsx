@@ -134,7 +134,7 @@ describe('OpenInfraPage', () => {
     expect(within(table).getAllByRole('row')).toHaveLength(2);
     expect(within(table).getByText('chat-model-instruct')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'More GPU charts (6)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More GPU charts (7)' }));
     expect(screen.getByRole('img', { name: /^DCGM NVLink/ })).toBeInTheDocument();
     fireEvent.click(
       screen.getByRole('button', {
