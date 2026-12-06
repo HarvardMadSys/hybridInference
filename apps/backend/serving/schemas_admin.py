@@ -2986,7 +2986,7 @@ class UpdateOffloadRouteRequest(BaseModel):
 # their reason.
 
 #: The APIs an experiment can take requests from, as ``filters.surfaces`` names them.
-ExperimentSurface = Literal["chat", "completions", "responses"]
+ExperimentSurface = Literal["chat", "completions", "responses", "messages"]
 
 
 class ExperimentTargetSpec(BaseModel):
@@ -2997,7 +2997,8 @@ class ExperimentTargetSpec(BaseModel):
     a weighted pick among that model's routes with a weight above 0.
     ``router``: ``model``'s own router picks, as for that model's own traffic;
     ``model`` must then be another model, one only administrators may use, whose
-    routes share no endpoint id with a route users reach.
+    routes share no endpoint id with a route users reach. A router target takes
+    no Messages requests: that API is served without a router.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3023,11 +3024,12 @@ class ExperimentVariantSpec(BaseModel):
 class ExperimentFiltersSpec(BaseModel):
     """Which sampled requests an experiment may run in shadow.
 
-    ``surfaces`` names the APIs whose requests may: ``chat``, ``completions``
-    and ``responses``, all three by default. An empty ``include_roles`` takes
-    every role. ``research_consent_only`` takes only requests made after their
-    user consented to research use. ``source`` ``interactive`` leaves batch
-    requests out.
+    ``surfaces`` names the APIs whose requests may: ``chat``, ``completions``,
+    ``responses`` and ``messages``. Left out, it is every API the variant can
+    serve: all four, or all but ``messages`` for a router target. An empty
+    ``include_roles`` takes every role. ``research_consent_only`` takes only
+    requests made after their user consented to research use. ``source``
+    ``interactive`` leaves batch requests out.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3041,9 +3043,7 @@ class ExperimentFiltersSpec(BaseModel):
     stream: Literal["any", "stream", "non_stream"] = "any"
     source: Literal["interactive", "batch", "any"] = "interactive"
     max_prompt_chars: StrictInt | None = None
-    surfaces: list[ExperimentSurface] = Field(
-        default_factory=lambda: ["chat", "completions", "responses"]
-    )
+    surfaces: list[ExperimentSurface] | None = None
 
 
 class ExperimentCapsSpec(BaseModel):

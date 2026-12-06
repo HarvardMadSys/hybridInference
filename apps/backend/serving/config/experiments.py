@@ -99,8 +99,13 @@ MAX_PROMPT_CHARS_LIMIT = 100_000_000
 MODES = ("route", "router")
 #: The APIs whose requests an experiment can run in shadow: ``chat``
 #: (``/v1/chat/completions``), ``completions`` (``/v1/completions`` and
-#: ``/completion``) and ``responses`` (``/v1/responses``).
-SURFACES = ("chat", "completions", "responses")
+#: ``/completion``), ``responses`` (``/v1/responses``) and ``messages``
+#: (``/v1/messages``).
+SURFACES = ("chat", "completions", "messages", "responses")
+#: The API whose requests are served without a router: the Messages execution
+#: picks its own route (``serving.servers.routers.anthropic_messages``), so a
+#: router target cannot serve its shadows.
+SURFACE_MESSAGES = "messages"
 SAMPLE_UNITS = ("conversation", "caller", "request")
 STREAM_FILTERS = ("any", "stream", "non_stream")
 SOURCE_FILTERS = ("interactive", "batch", "any")
@@ -198,7 +203,8 @@ class EngineTarget:
     its weight; with no ``route_id``, a weighted pick among the model's live
     routes, which only a model other than the source may leave out.
     ``router``: ``model``'s own router, which picks among its routes as it does
-    for that model's own traffic. ``model`` must then be another model.
+    for that model's own traffic. ``model`` must then be another model, and the
+    experiment cannot take Messages requests, which no router serves.
     """
 
     mode: str
@@ -234,13 +240,33 @@ class EngineVariant:
         if not isinstance(self.target, EngineTarget):
             _fail("variant.target must be an EngineTarget")
 
-    def check(self, source_model: str) -> None:
-        """Refuse a target that would only repeat the user's own dispatch.
+    def surfaces(self) -> tuple[str, ...]:
+        """The APIs whose requests a shadow of this variant can serve.
+
+        Every API, but a router target cannot serve Messages requests: the
+        Messages execution picks its own route and calls no router.
+        """
+        if self.target.mode == "router":
+            return tuple(surface for surface in SURFACES if surface != SURFACE_MESSAGES)
+        return SURFACES
+
+    def check(self, source_model: str, surfaces: Iterable[str] = ()) -> None:
+        """Refuse a target that would only repeat the user's own dispatch, or cannot serve an API.
+
+        Args:
+            source_model: The model whose requests the experiment copies.
+            surfaces: The APIs whose requests it takes (``filters.surfaces``).
 
         Raises:
-            ValueError: A router target on the source model, or a target on the
-                source model that names no route.
+            ValueError: A router target on the source model or taking Messages
+                requests, or a target on the source model that names no route.
         """
+        unserved = sorted(set(surfaces) - set(self.surfaces()))
+        if unserved:
+            _fail(
+                f"a {self.target.mode} target cannot take requests from: {', '.join(unserved)}. "
+                "The Messages API is served without a router"
+            )
         if self.target.model != source_model:
             return
         if self.target.mode == "router":
@@ -431,7 +457,7 @@ class Experiment:
             _fail("filters must be ExperimentFilters")
         if not isinstance(self.caps, ExperimentCaps):
             _fail("caps must be ExperimentCaps")
-        self.variant.check(self.source_model)
+        self.variant.check(self.source_model, self.filters.surfaces)
         rate = _number(self.rate, "rate", 0.0, 1.0)
         if rate <= 0:
             _fail("rate must be above 0")

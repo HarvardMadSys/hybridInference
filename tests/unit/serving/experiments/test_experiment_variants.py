@@ -11,16 +11,23 @@ from types import SimpleNamespace
 
 import pytest
 
+from routing.endpoint_health import DispatchClaim
+from routing.prefill_load import PrefillLoadTracker
 from routing.protocols import RoutingRequestOptions
 from routing.routers import EXCLUSION_PROVIDER_DISABLED, RoutingObservation
+from serving.adapters.engine_admission import admission_context
 from serving.config.experiments import EngineTarget
+from serving.exceptions import UpstreamStreamIdleError
 from serving.experiments.context import namespaced
 from serving.experiments.variants import (
+    MESSAGES_STREAM_IDLE,
     EngineDispatch,
     Inventory,
+    MessagesTarget,
     RequestNeeds,
     Route,
     ServingPlan,
+    ShadowHealth,
     build_inventory,
     capability_gap,
     check_variant,
@@ -544,3 +551,108 @@ async def test_a_router_dispatch_keeps_what_the_target_raised():
         async for _ in dispatch.stream_chat_completion("chat-a", []):
             pass
     assert dispatch.target_error is failure
+
+
+# -- the Messages execution's dispatch ------------------------------------------------
+
+
+def test_a_messages_target_sends_to_its_route_with_records_of_its_own():
+    upstream = _upstream("chat-b:candidate")
+    plan = _route_plan(upstream)
+    target = MessagesTarget(plan, experiment_id=EXPERIMENT_ID)
+    assert target.plan is plan
+    assert target.adapter is upstream
+    assert isinstance(target.health, ShadowHealth)
+    assert isinstance(target.prefill, PrefillLoadTracker)
+    assert target.target_error is None
+    # Each shadow charges a tracker of its own, never a router's or another shadow's.
+    assert MessagesTarget(plan, experiment_id=EXPERIMENT_ID).prefill is not target.prefill
+    # The Messages execution calls no router, and a declined plan sends nothing.
+    router_plan = ServingPlan("lab", "router:lab", router=object())
+    declined = ServingPlan("chat-b", "chat-b:candidate", decline="capability")
+    for unusable in (router_plan, declined):
+        with pytest.raises(ValueError, match="needs a route"):
+            MessagesTarget(unusable, experiment_id=EXPERIMENT_ID)
+
+
+def test_a_shadows_health_registry_admits_every_dispatch_and_keeps_the_failure():
+    health = ShadowHealth()
+    health.ensure("chat-b:candidate")
+    claim = health.begin_dispatch("chat-b:candidate")
+    # A closed circuit's claim: no probe held, nothing to hand back.
+    assert claim == DispatchClaim("chat-b:candidate")
+    assert claim.probe_token is None
+    health.end_dispatch(claim)
+    health.end_dispatch(None)
+    health.record_success("chat-b:candidate")
+    assert health.target_error is None
+    failure = ConnectionError("refused")
+    health.record_failure("chat-b:candidate", reason="messages_exception", exc=failure)
+    assert health.target_error is failure
+    # A silent stream is recorded with no exception: it is kept as the chat path's.
+    health.record_failure("chat-b:candidate", reason=MESSAGES_STREAM_IDLE, detail="no data")
+    assert isinstance(health.target_error, UpstreamStreamIdleError)
+    assert health.target_error.endpoint_id == "chat-b:candidate"
+    health.record_failure("chat-b:candidate", reason="other", detail="what happened")
+    assert isinstance(health.target_error, RuntimeError)
+    assert str(health.target_error) == "what happened"
+
+
+def test_a_messages_target_tells_an_admission_process_the_experiments_session():
+    terms = SimpleNamespace(cloud_seconds=1.5)
+    asked: list[tuple] = []
+
+    class Planner:
+        def surface_plan(self, model_id, prefill, **kwargs):
+            asked.append((model_id, prefill, kwargs))
+            return SimpleNamespace(terms=terms)
+
+    upstream = _upstream("chat-b:candidate", admission="nimbus")
+    target = MessagesTarget(
+        _route_plan(upstream),
+        experiment_id=EXPERIMENT_ID,
+        registry=_Registry({"chat-b": Planner()}),
+    )
+    pushed = target.admission_terms(
+        120,
+        asks={"tools": [{"name": "t"}]},
+        required_modalities=frozenset({"image"}),
+        session_id="conv-1",
+        request_id="shd_1",
+    )
+    assert pushed == admission_context(terms)
+    [(model_id, prefill, kwargs)] = asked
+    assert (model_id, prefill) == ("chat-b", 120)
+    assert kwargs == {
+        "asks": {"tools": [{"name": "t"}]},
+        "required_modalities": frozenset({"image"}),
+        "session_id": namespaced(EXPERIMENT_ID, "conv-1"),
+        "request_id": "shd_1",
+    }
+    # No session declared, none sent; no planner or no process, no terms.
+    target.admission_terms(
+        1, asks={}, required_modalities=frozenset(), session_id=None, request_id="shd_2"
+    )
+    assert asked[-1][2]["session_id"] is None
+    unplanned = MessagesTarget(
+        _route_plan(upstream), experiment_id=EXPERIMENT_ID, registry=_Registry()
+    )
+    assert (
+        unplanned.admission_terms(
+            1, asks={}, required_modalities=frozenset(), session_id="c", request_id="r"
+        )
+        == {}
+    )
+    plain = MessagesTarget(
+        _route_plan(_upstream("chat-b:candidate")),
+        experiment_id=EXPERIMENT_ID,
+        registry=_Registry({"chat-b": Planner()}),
+    )
+    calls = len(asked)
+    assert (
+        plain.admission_terms(
+            1, asks={}, required_modalities=frozenset(), session_id="c", request_id="r"
+        )
+        == {}
+    )
+    assert len(asked) == calls

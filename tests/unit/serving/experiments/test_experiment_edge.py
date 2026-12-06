@@ -42,6 +42,8 @@ COVERED = {
     "/completion": "completions",
     "/v1/completions": "completions",
     "/v1/responses": "responses",
+    "/v1/messages": "messages",
+    "/anthropic/v1/messages": "messages",
 }
 
 

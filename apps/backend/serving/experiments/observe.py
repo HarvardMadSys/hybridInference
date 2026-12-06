@@ -11,10 +11,11 @@ latency runs from its own start; the shadow's start is recorded apart, as
 
 The answer is the text the request-log classifier reads
 (``routing.response_text.response_text``: the content, else the reasoning,
-else a marker for a tool call). A streamed row's response is the reply its
-stream assembled, so one reader serves both stream modes. The would-be cost is
-what the price the arm ran at charges for its usage, as ``log_request``
-computes a row's cost.
+else a marker for a tool call); a Messages row's response, an Anthropic
+message, is read the same way from its blocks, and its finish reason is its
+``stop_reason``. A streamed row's response is the reply its stream assembled,
+so one reader serves both stream modes. The would-be cost is what the price
+the arm ran at charges for its usage, as ``log_request`` computes a row's cost.
 
 How a shadow ended (:func:`shadow_outcome`) is read from its row and from the
 exception that ended it, if one did (:func:`classify_failure`): the one it
@@ -108,9 +109,25 @@ def _normalized(usage: Any) -> dict[str, Any] | None:
         return usage
 
 
+#: The marker an answer that is only a tool call is compared by (``response_text``).
+TOOL_CALL_MARKER = "[tool_call]"
+
+
+def _is_anthropic_message(response: Any) -> bool:
+    """Whether a logged reply is an Anthropic message, as a Messages row's is."""
+    return (
+        isinstance(response, dict)
+        and response.get("type") == "message"
+        and isinstance(response.get("content"), list)
+    )
+
+
 def _finish_reason(response: Any) -> str | None:
     if not isinstance(response, dict):
         return None
+    if _is_anthropic_message(response):
+        reason = response.get("stop_reason")
+        return reason if isinstance(reason, str) else None
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
@@ -133,9 +150,34 @@ class Answer:
 NO_ANSWER = Answer(text=None, chars=None)
 
 
+def _anthropic_text(message: Mapping[str, Any]) -> str | None:
+    """An Anthropic message's answer, read as :func:`response_text` reads a chat reply.
+
+    Its text blocks, else its thinking, else a marker for a tool call.
+    """
+    text: list[str] = []
+    thinking: list[str] = []
+    tool_call = False
+    for block in message.get("content") or ():
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text" and isinstance(block.get("text"), str):
+            text.append(block["text"])
+        elif kind == "thinking" and isinstance(block.get("thinking"), str):
+            thinking.append(block["thinking"])
+        elif kind == "tool_use":
+            tool_call = True
+    for parts in (text, thinking):
+        joined = "".join(parts)
+        if joined:
+            return joined
+    return TOOL_CALL_MARKER if tool_call else None
+
+
 def answer_of(response: Any) -> Answer:
     """The answer of a logged reply, as :func:`response_text` reads it."""
-    text = response_text(response)
+    text = _anthropic_text(response) if _is_anthropic_message(response) else response_text(response)
     return Answer(text=text, chars=None if text is None else len(text))
 
 

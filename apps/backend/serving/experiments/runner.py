@@ -43,10 +43,13 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
+from routing.prefill_load import estimate_prefill_tokens
+from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.config.experiments import (
     EXPERIMENTS_ENABLED_KEY,
     MAX_IN_FLIGHT_KEY,
     SHARED_CAPACITY_MAX_IN_FLIGHT,
+    SURFACE_MESSAGES,
     inactive_reason,
 )
 from serving.experiments import observe
@@ -71,6 +74,8 @@ from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shad
 from serving.experiments.variants import (
     EngineDispatch,
     Inventory,
+    MessagesTarget,
+    RequestNeeds,
     VariantCheck,
     check_variant,
     load_inventory,
@@ -82,6 +87,11 @@ from serving.experiments.writer import ResultWriter
 from serving.model_access import route_canonical_model_id
 from serving.protocols.structured_output import requested_format
 from serving.servers.middleware.timeout import longest_request_seconds
+from serving.servers.routers.anthropic_messages import (
+    may_reroute_small_call,
+    message_modalities,
+    prefill_inputs,
+)
 from serving.spend_ledger import spend_check_of
 from serving.storage.bounded_log import LOGGED_CONTENT_MAX_CHARS
 from serving.storage.experiment_store import ArmOutcome, ExperimentResult, ShadowOutcome
@@ -163,7 +173,8 @@ class _Shadow:
     target_key: str
     request: ShadowRequest
     services: ShadowServices
-    dispatch: EngineDispatch
+    #: Where it is sent: a Messages shadow's ``MessagesTarget``, any other's ``EngineDispatch``.
+    dispatch: EngineDispatch | MessagesTarget
     #: When the request was captured, on the monotonic clock.
     captured_at: float
     keep_text: bool
@@ -301,6 +312,10 @@ class ExperimentRunner:
         if not self.watching():
             return None
         model = capture.body.get("model")
+        if capture.surface == SURFACE_MESSAGES and isinstance(model, str):
+            # As the Messages execution reads it: an Anthropic name, or one
+            # marked for the long context, names the gateway's model.
+            model = resolve_anthropic_alias(model)
         routes = getattr(self._router, "routes", None)
         route = routes.get(model) if isinstance(model, str) and isinstance(routes, dict) else None
         if route is None:
@@ -352,6 +367,7 @@ class ExperimentRunner:
                 capture,
                 unit=unit,
                 features=features,
+                model=model,
                 route=route,
                 source_model=source_model,
                 ip=ip,
@@ -366,12 +382,17 @@ class ExperimentRunner:
         *,
         unit: str,
         features: RequestFeatures,
+        model: str,
         route: Any,
         source_model: str,
         ip: ClientIpInfo,
         now: datetime,
     ) -> ExperimentFork | None:
-        """Start the shadow of a sampled request, or open its sample as declined."""
+        """Start the shadow of a sampled request, or open its sample as declined.
+
+        *model* is the name the request's route is found by, aliases of the
+        Messages API resolved; *source_model* the route's canonical model.
+        """
         if self._pairs.full:
             self.counts["registry_full"] += 1
             return None
@@ -381,19 +402,23 @@ class ExperimentRunner:
             self.counts["no_inventory"] += 1
             return None
         try:
-            messages, params = request_messages(
-                capture.surface, capture.body, legacy_prompt=capture.legacy_prompt
-            )
+            messages, needs = await self._request_needs(capture, route, features)
         except Exception:
             # A body its own execution refuses: the request has no answer to compare.
             self.counts["unreadable_body"] += 1
             return None
-        streams = await self._streams_upstream(capture, route, features.stream, params)
-        needs = request_needs(messages, params, streams=streams)
         plan = plan_engine(
             experiment, check, unit, needs, router=self._router, registry=self._registry
         )
         reason = plan.decline
+        if (
+            reason is None
+            and capture.surface == SURFACE_MESSAGES
+            and await may_reroute_small_call(model, route, capture.body)
+        ):
+            # The user's request may be served by another model, which a
+            # shadow of this one would not compare with.
+            reason = "rerouted"
         if reason is None and self._backoff.remaining(plan.target_key) > 0:
             reason = "backoff"
         if reason is None:
@@ -451,8 +476,14 @@ class ExperimentRunner:
             return fork
 
         try:
-            dispatch = EngineDispatch(
-                plan, experiment_id=experiment.experiment_id, registry=self._registry
+            dispatch: EngineDispatch | MessagesTarget = (
+                MessagesTarget(
+                    plan, experiment_id=experiment.experiment_id, registry=self._registry
+                )
+                if capture.surface == SURFACE_MESSAGES
+                else EngineDispatch(
+                    plan, experiment_id=experiment.experiment_id, registry=self._registry
+                )
             )
             request = ShadowRequest(
                 surface=capture.surface,
@@ -470,7 +501,9 @@ class ExperimentRunner:
                     request_id=shadow_id,
                 ),
             )
-            services = shadow_services(self._live, dispatch, batch=capture.batch is not None)
+            services = shadow_services(
+                self._live, dispatch, batch=capture.batch is not None, surface=capture.surface
+            )
         except BaseException:
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
@@ -504,6 +537,38 @@ class ExperimentRunner:
         task.add_done_callback(self._shadow_done)
         self.counts["shadowed"] += 1
         return fork
+
+    async def _request_needs(
+        self, capture: Capture, route: Any, features: RequestFeatures
+    ) -> tuple[list[dict[str, Any]], RequestNeeds]:
+        """The messages a request is logged with, and what it asks of the route serving it.
+
+        Raises on a body its own execution would refuse. A Messages request is
+        read as the Messages execution reads it: its tools, the media its
+        blocks carry (``message_modalities``) and its prompt's tokens with the
+        system prompt (``prefill_inputs``), asking no structured output, which
+        a route translating to chat is not sent. Its stream mode leaves no
+        route out: a request an admission process answers goes there as a
+        stream either way, the adapter reading a non-streaming one to its end
+        (``OpenAICompatAdapter.chat_completion``).
+        """
+        if capture.surface == SURFACE_MESSAGES:
+            body = dict(capture.body)
+            prompt, tools = prefill_inputs(body)
+            needs = RequestNeeds(
+                tools=bool(tools),
+                modalities=message_modalities(body),
+                context_tokens=estimate_prefill_tokens(prompt, tools=tools),
+                streams=True,
+            )
+            raw = body.get("messages")
+            logged = [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
+            return logged, needs
+        messages, params = request_messages(
+            capture.surface, capture.body, legacy_prompt=capture.legacy_prompt
+        )
+        streams = await self._streams_upstream(capture, route, features.stream, params)
+        return messages, request_needs(messages, params, streams=streams)
 
     async def _streams_upstream(
         self, capture: Capture, route: Any, requested: bool, params: Mapping[str, Any]

@@ -147,6 +147,32 @@ def test_a_shadows_services_write_nothing_and_a_batch_shadow_has_no_response_sto
     assert without.response_store is None
 
 
+def test_a_messages_shadows_services_hand_its_execution_the_target_and_write_nothing():
+    live = LiveServices(
+        router=FixedRouter(),
+        visibility="visibility",
+        pricing_lookup=SimpleNamespace(),
+        runtime_settings="settings",
+        response_store=FakeResponseStore(),
+    )
+    target = object()
+    services = shadow_services(live, target, batch=False, surface="messages")
+    assert services.chat is None
+    assert services.response_store is None
+    assert services.runtime_settings == "settings"
+    messages = services.messages
+    assert isinstance(messages.router, RouterView)
+    assert messages.dispatch is target
+    assert messages.log_store is SHADOW_LOG_STORE
+    assert messages.completions_logger is services.logger
+    # The Messages execution records spend through its operational store alone.
+    assert messages.op_store is None
+    assert messages.visibility == "visibility"
+    assert messages.app_services is SHADOW_APP_SERVICES
+    # Any other API's shadow has chat services and none of these.
+    assert shadow_services(live, target, batch=False).messages is None
+
+
 # -- isolation ------------------------------------------------------------------
 
 _SURFACES = {
@@ -154,6 +180,10 @@ _SURFACES = {
     "completion": ("/completion", {"messages": [{"role": "user", "content": "Hi"}]}),
     "completions": ("/v1/completions", {"prompt": "Hi"}),
     "responses": ("/v1/responses", {"input": "Hi"}),
+    "messages": (
+        "/v1/messages",
+        {"max_tokens": 256, "messages": [{"role": "user", "content": "Hi"}]},
+    ),
 }
 
 
@@ -200,8 +230,10 @@ async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_doe
     assert row["metadata"]["endpoint_id"] == f"{MODEL}:prod"
     # The user's own turn only.
     assert len(response_store.saves) == (1 if surface == "responses" else 0)
-    # A target reached through a leaf keeps no health of its own.
+    # A target reached through a leaf, or a Messages shadow's records of its
+    # own, keeps no health or prefill in the router's.
     assert CANDIDATE not in gw.router.endpoint_health_registry.snapshot()
+    assert CANDIDATE not in gw.router.prefill_load.snapshot()
     assert len(gw.prod.calls) == 1
     [paired] = gw.store.merged().values()
     assert paired.primary.status_code == 200

@@ -43,13 +43,19 @@ export const KIND_LABELS: Record<string, string> = {
 export const SURFACE_LABELS: Record<string, string> = {
   chat: 'Chat completions',
   completions: 'Completions',
+  messages: 'Messages',
   responses: 'Responses',
 };
+
+/** Why a router target cannot take Messages requests. */
+export const ROUTER_TAKES_NO_MESSAGES =
+  'A router target takes no Messages requests: the Messages API sends each request to one route, without a router.';
 
 /** The paths behind each API, for a hint. */
 export const SURFACE_PATHS: Record<ExperimentSurface, string> = {
   chat: '/v1/chat/completions',
   completions: '/v1/completions and /completion',
+  messages: '/v1/messages',
   responses: '/v1/responses',
 };
 
@@ -101,6 +107,7 @@ export const DECLINE_REASON_LABELS: Record<string, string> = {
   daily_requests: 'Daily request cap reached',
   target_unavailable: 'Target unavailable',
   capability: 'Target lacks a capability',
+  rerouted: 'Small call rerouted',
 };
 
 /** How a shadow ended. */

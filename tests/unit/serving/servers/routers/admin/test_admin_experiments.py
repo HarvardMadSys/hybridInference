@@ -717,6 +717,11 @@ async def test_a_save_keeps_the_salt_expiry_and_creator_it_does_not_change(api):
         ("cand", _body(filters={"include_roles": ["vip"]}), "unknown roles"),
         ("cand", _body(caps={"max_in_flight": 65}), "max_in_flight"),
         ("cand", _body(filters={"surfaces": []}), "at least one surface"),
+        (
+            "cand",
+            _body(variant=_engine("router", LAB), filters={"surfaces": ["chat", "messages"]}),
+            "cannot take requests from: messages",
+        ),
         ("cand", _body(salt="no spaces"), "salt"),
         ("cand", _body(source_model="chat-a-latest"), "is an alias"),
         (
@@ -810,6 +815,15 @@ async def test_another_models_routes_and_an_administrators_router_are_targets(co
 
     assert routes["shadow_endpoints"] == router["shadow_endpoints"] == [f"{LAB}:lab"]
     assert routes["variant_problem"] is router["variant_problem"] is None
+
+
+async def test_the_surfaces_a_save_leaves_out_are_every_api_its_variant_serves(console_admin):
+    routes = await _start(console_admin, "lab-routes", variant=_engine("route", LAB))
+    # The Messages execution calls no router, so a router target serves the rest.
+    router = await _start(console_admin, "lab-router", variant=_engine("router", LAB))
+
+    assert routes["filters"]["surfaces"] == ["chat", "completions", "messages", "responses"]
+    assert router["filters"]["surfaces"] == ["chat", "completions", "responses"]
 
 
 async def test_what_a_target_warns_about(api, monkeypatch):

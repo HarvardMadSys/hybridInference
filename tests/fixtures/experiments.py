@@ -26,13 +26,14 @@ from serving.config.experiments import (
     EngineVariant,
     Experiment,
     ExperimentCaps,
+    ExperimentFilters,
     ExperimentRecord,
 )
 from serving.experiments.runner import ExperimentRunner
 from serving.experiments.shadow import LiveServices
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
-from serving.servers.routers import compat, completions, responses
+from serving.servers.routers import anthropic_messages, compat, completions, responses
 from serving.servers.routers.completions_cost import PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.storage.experiment_store import DailySpend, ExperimentResult, answer_hash
@@ -58,12 +59,18 @@ def engine_variant(
 
 
 def experiment(**changes: Any) -> Experiment:
-    """A running experiment shadowing all of ``chat-a`` on its weight-0 route ``candidate``."""
+    """A running experiment shadowing all of ``chat-a`` on its weight-0 route ``candidate``.
+
+    Unless *changes* name its filters, it takes every API its variant serves,
+    as the Admin API saves an experiment whose filters name no surfaces.
+    """
+    variant = changes.get("variant") or engine_variant()
     base = Experiment(
         experiment_id=EXPERIMENT_ID,
         name="Candidate check",
         source_model=MODEL,
-        variant=engine_variant(),
+        variant=variant,
+        filters=ExperimentFilters(surfaces=variant.surfaces()),
         rate=1.0,
         salt="salt-1",
         expires_at=NOW + timedelta(days=7),
@@ -446,7 +453,10 @@ CALLER: dict[str, Any] = {
 
 @dataclass
 class Gateway:
-    """A test app serving ``chat-a`` from ``prod``, with a running experiments runner."""
+    """A test app serving ``chat-a`` from ``prod``, with a running experiments runner.
+
+    It serves every covered API: chat, both completions routes, Responses and Messages.
+    """
 
     app: FastAPI
     runner: ExperimentRunner
@@ -579,6 +589,7 @@ async def gateway(
     app.include_router(completions.router)
     app.include_router(compat.router)
     app.include_router(responses.router)
+    app.include_router(anthropic_messages.router)
     if user_ctx is not None:
         caller = dict(user_ctx)
         app.dependency_overrides[verify_api_key] = lambda: caller

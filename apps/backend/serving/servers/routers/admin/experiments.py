@@ -657,12 +657,13 @@ def _build_experiment(
     """
     filters = payload.filters
     caps = payload.caps
+    variant = _variant_from_spec(payload.variant)
     experiment = Experiment(
         experiment_id=experiment_id,
         name=payload.name,
         notes=payload.notes,
         source_model=payload.source_model,
-        variant=_variant_from_spec(payload.variant),
+        variant=variant,
         rate=payload.rate,
         salt=payload.salt or (old.salt if old is not None else new_salt()),
         expires_at=payload.expires_at
@@ -678,7 +679,10 @@ def _build_experiment(
             stream=filters.stream,
             source=filters.source,
             max_prompt_chars=filters.max_prompt_chars,
-            surfaces=tuple(filters.surfaces),
+            # Left out: every API the variant can serve.
+            surfaces=(
+                tuple(filters.surfaces) if filters.surfaces is not None else variant.surfaces()
+            ),
         ),
         caps=ExperimentCaps(
             max_in_flight=caps.max_in_flight,

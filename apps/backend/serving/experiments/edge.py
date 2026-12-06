@@ -20,6 +20,9 @@ The dependency yields, in the request's scope, so it resumes once the response
 has been sent, or with whatever the handler raised. Either way it tells the
 runner the request is over: with how it failed when it raised (some failures
 log no row), else to wait a short grace for a row logged as a stream closed.
+A route that answers a failure itself instead of raising it, as the Messages
+route answers its error answers, says so (:func:`note_error_answer`), and is
+told over as one that raised.
 
 A batch item is copied the same way, around its execution
 (:func:`batch_copy`, from ``serving.batch.dispatch``).
@@ -42,6 +45,7 @@ from serving.experiments import observe
 from serving.servers.auth import verify_api_key
 from serving.servers.surface_http import client_origin
 from serving.storage.batch_store import TARGET_CHAT, TARGET_RESPONSES
+from serving.storage.experiment_store import ArmOutcome
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.synthetic_probe import is_trusted_probe_headers
@@ -51,7 +55,6 @@ if TYPE_CHECKING:
 
     from serving.experiments.context import ExperimentFork
     from serving.experiments.runner import ExperimentRunner
-    from serving.storage.experiment_store import ArmOutcome
     from serving.surfaces.context import BatchAttribution, ClientOrigin
 
 logger = get_logger(__name__)
@@ -61,6 +64,8 @@ SURFACE_ATTRIBUTE = "experiment_surface"
 
 #: The batch targets an experiment copies, and the API each is.
 BATCH_SURFACES = {TARGET_CHAT: "chat", TARGET_RESPONSES: "responses"}
+#: Where a route leaves the error it answered for its copy point (:func:`note_error_answer`).
+_ERROR_ANSWER_STATE = "experiment_error_answer"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -94,7 +99,8 @@ def capture_for(surface: str, *, legacy_prompt: bool = False) -> Callable[..., A
     dependency, as ``_experiment=Depends(capture_for("chat"), scope="request")``.
 
     Args:
-        surface: The API the route serves: ``chat``, ``completions`` or ``responses``.
+        surface: The API the route serves: ``chat``, ``completions``,
+            ``responses`` or ``messages``.
         legacy_prompt: Whether the route serves its body's ``prompt`` as one
             user message (``/v1/completions``).
     """
@@ -120,7 +126,8 @@ def capture_for(surface: str, *, legacy_prompt: bool = False) -> Callable[..., A
         except BaseException:
             runner.primary_ended(fork)
             raise
-        runner.primary_ended(fork)
+        answered = getattr(request.state, _ERROR_ANSWER_STATE, None)
+        runner.primary_ended(fork, arm=None if answered is None else _answered(answered, started))
 
     experiment_capture.__name__ = f"experiment_capture_{surface}"
     setattr(experiment_capture, SURFACE_ATTRIBUTE, surface)
@@ -228,6 +235,28 @@ async def batch_copy(
         runner.primary_ended(fork, arm=_cancelled(started, timed_out=fired))
         raise
     runner.primary_ended(fork)
+
+
+def note_error_answer(request: Request, *, status: int, error: str) -> None:
+    """Tell *request*'s copy point it was answered with the error *status*, which nothing raised.
+
+    For a route that answers a refusal or a failure itself: some of them log
+    no row, and the copy point takes this as the user's arm of a sample whose
+    request logged none, as it takes what a handler raised (:func:`capture_for`).
+    Costs one attribute on the request, whether or not it was copied.
+
+    Args:
+        request: The request answered.
+        status: The status it was answered with.
+        error: The error it was answered with, as the client read it.
+    """
+    setattr(request.state, _ERROR_ANSWER_STATE, (status, error))
+
+
+def _answered(answered: tuple[int, str], started: float) -> ArmOutcome:
+    """The user's arm of a request its route answered with an error (:func:`note_error_answer`)."""
+    status, error = answered
+    return ArmOutcome(status_code=status, error=error, latency_ms=_since(started))
 
 
 def _failed(exc: BaseException, started: float) -> ArmOutcome:

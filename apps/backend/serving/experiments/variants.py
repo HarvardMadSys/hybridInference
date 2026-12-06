@@ -34,6 +34,15 @@ Either way the session the shadow declares is moved into the experiment's
 namespace before it reaches the target, so a prefix cache or an admission
 process never takes a shadow for the user's own request.
 
+The Messages execution calls no router: it picks one route of the model and
+keeps that route's health, prefill and admission itself. A shadow of a
+Messages request is handed a :class:`MessagesTarget` instead
+(``MessagesServices.dispatch``), in route and model mode only: the planned
+route, a health registry that records nothing (:class:`ShadowHealth`), a
+prefill tracker of its own, and the target model's admission terms for the
+experiment's namespaced session. Its row names the route it was sent to and its
+price, as every Messages row does.
+
 It must never import ``serving.servers`` modules, and nothing in ``routing``
 or ``serving.adapters`` may import it.
 """
@@ -50,6 +59,7 @@ from urllib.parse import urlsplit
 from routing import prefill_load
 from routing.backends_leaf import LeafBackend
 from routing.dispatch import binding_for_adapter
+from routing.endpoint_health import DispatchClaim
 from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
@@ -57,6 +67,7 @@ from serving.adapters.engine_admission import admission_context
 from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
 from serving.config.experiments import EngineVariant
 from serving.config.settings import VALID_ROLES
+from serving.exceptions import UpstreamStreamIdleError
 from serving.experiments.context import namespaced
 from serving.experiments.sampler import weighted_pick
 from serving.model_access import baseline_required_role
@@ -71,12 +82,15 @@ from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Iterable, Mapping
 
     from serving.config.experiments import EngineTarget, Experiment
 
 #: The request parameters an admission process is told the request asks for.
 _ASKS = ("tools", "tool_choice", "parallel_tool_calls", "response_format")
+#: The failure the Messages execution records for a stream that went silent,
+#: which carries no exception (``anthropic_messages``, ``messages_stream_idle``).
+MESSAGES_STREAM_IDLE = "messages_stream_idle"
 
 
 # -- what a target reaches ------------------------------------------------------
@@ -616,6 +630,41 @@ async def _aclose(stream: Any) -> None:
             await aclose()
 
 
+def route_admission_terms(
+    registry: Any,
+    route: Route,
+    prefill_tokens: int,
+    *,
+    asks: Mapping[str, Any],
+    required_modalities: Iterable[str],
+    session_id: str | None,
+    request_id: str | None,
+) -> Any:
+    """The terms for the admission process at *route*, if it has one.
+
+    Planned by the route's model's own admission router, as that model's own
+    requests to the route are; a route whose model has none is sent no terms,
+    which the adapter reads as no cloud time to beat.
+    """
+    if getattr(route.adapter.config, "admission", None) is None or registry is None:
+        return None
+    try:
+        planner = registry.get_cached_router(route.model_id)
+    except Exception:
+        return None
+    plan = getattr(planner, "surface_plan", None)
+    if not callable(plan):
+        return None
+    return plan(
+        route.model_id,
+        prefill_tokens,
+        asks=dict(asks),
+        required_modalities=frozenset(required_modalities),
+        session_id=session_id,
+        request_id=request_id,
+    ).terms
+
+
 def _set_routing(exc: BaseException, routing: Mapping[str, Any]) -> None:
     """Name the target on *exc*, for the error row, unless something already did."""
     if getattr(exc, "_routing", None) is None:
@@ -779,38 +828,26 @@ class EngineDispatch:
         params: Mapping[str, Any],
         leaf_params: Mapping[str, Any],
     ) -> Any:
-        """The terms for the admission process at the planned route, if it has one.
-
-        Planned by the target model's own admission router, as that model's own
-        requests to the route are; a route whose model has none is sent no
-        terms, which the adapter reads as no cloud time to beat.
-        """
+        """The terms for the admission process at the planned route (:func:`route_admission_terms`)."""
         route = self._plan.route
         assert route is not None
         if getattr(route.adapter.config, "admission", None) is None or self._registry is None:
             return None
-        try:
-            planner = self._registry.get_cached_router(route.model_id)
-        except Exception:
-            return None
-        plan = getattr(planner, "surface_plan", None)
-        if not callable(plan):
-            return None
         options = params.get("routing_options")
-        modalities = getattr(options, "required_modalities", None) or frozenset()
         prefill = prefill_load.estimate_prefill_tokens(
             messages,
             tools=params.get("tools"),
             response_format=params.get("response_format"),
         )
-        return plan(
-            route.model_id,
+        return route_admission_terms(
+            self._registry,
+            route,
             prefill,
             asks={name: params[name] for name in _ASKS if params.get(name) is not None},
-            required_modalities=frozenset(modalities),
+            required_modalities=getattr(options, "required_modalities", None) or (),
             session_id=leaf_params.get("session_id"),
             request_id=leaf_params.get("request_id"),
-        ).terms
+        )
 
     # -- router mode ------------------------------------------------------------------
 
@@ -847,3 +884,128 @@ class EngineDispatch:
         session_id = params.get("session_id")
         if isinstance(session_id, str) and session_id:
             params["session_id"] = namespaced(self._experiment_id, session_id)
+
+
+# -- the Messages execution -------------------------------------------------------
+
+
+class ShadowHealth:
+    """The endpoint health registry of a Messages shadow: it keeps the failure and records nothing.
+
+    The Messages execution claims, reports and alerts through the registry it
+    is handed. A shadow's is this one, so its outcomes never reach the health,
+    the circuits or the circuit alerts of any endpoint, and no circuit
+    refuses it: the experiment's backoff answers for the target instead. What
+    the target last failed with is kept for the shadow's outcome, since the
+    execution turns every failure into a row or an error answer.
+    """
+
+    __slots__ = ("target_error",)
+
+    def __init__(self) -> None:
+        """Keep nothing yet."""
+        self.target_error: BaseException | None = None
+
+    def ensure(self, endpoint_id: str) -> None:
+        """Register nothing."""
+
+    def begin_dispatch(self, endpoint_id: str) -> DispatchClaim:
+        """Admit the dispatch, as a closed circuit does: a claim holding no probe."""
+        return DispatchClaim(endpoint_id)
+
+    def end_dispatch(self, claim: DispatchClaim | None) -> None:
+        """Hand back nothing: no claim holds a probe."""
+
+    def record_success(self, endpoint_id: str) -> None:
+        """Record nothing."""
+
+    def record_failure(
+        self,
+        endpoint_id: str,
+        *,
+        reason: str = "error",
+        detail: str | None = None,
+        exc: BaseException | None = None,
+    ) -> None:
+        """Keep what the target failed with, and record nothing.
+
+        A stream that went silent is recorded with no exception
+        (:data:`MESSAGES_STREAM_IDLE`); it is kept as the error a silent chat
+        stream raises.
+        """
+        if exc is not None:
+            self.target_error = exc
+        elif reason == MESSAGES_STREAM_IDLE:
+            self.target_error = UpstreamStreamIdleError(0, endpoint_id=endpoint_id)
+        else:
+            self.target_error = RuntimeError(detail or reason)
+
+
+class MessagesTarget:
+    """Where a Messages shadow of an engine variant goes: its planned route, with records of its own.
+
+    See the module docstring. Handed to the Messages execution as its
+    ``dispatch`` (``serving.servers.routers.anthropic_messages.MessagesDispatch``),
+    in route and model mode: the Messages execution calls no router, so a
+    router target cannot serve it, and an experiment taking Messages requests
+    has none (``EngineVariant.surfaces``).
+    """
+
+    __slots__ = ("_experiment_id", "_plan", "_registry", "health", "prefill")
+
+    def __init__(self, plan: ServingPlan, *, experiment_id: str, registry: Any = None) -> None:
+        """Send to *plan*'s route; *registry* plans an admission process's terms."""
+        if plan.decline is not None or plan.route is None:
+            raise ValueError("a Messages shadow needs a route to send to")
+        self._plan = plan
+        self._experiment_id = experiment_id
+        self._registry = registry
+        #: The health registry the execution claims and reports through.
+        self.health = ShadowHealth()
+        #: The prefill accounting the execution charges, apart from every router's.
+        self.prefill = prefill_load.PrefillLoadTracker()
+
+    @property
+    def plan(self) -> ServingPlan:
+        """Where the shadow goes."""
+        return self._plan
+
+    @property
+    def adapter(self) -> Any:
+        """The planned route's adapter, which the execution sends the request to."""
+        route = self._plan.route
+        assert route is not None
+        return route.adapter
+
+    @property
+    def target_error(self) -> BaseException | None:
+        """What the target last failed with, if it failed."""
+        return self.health.target_error
+
+    def admission_terms(
+        self,
+        prefill_tokens: int,
+        *,
+        asks: dict[str, Any],
+        required_modalities: frozenset[str],
+        session_id: str | None,
+        request_id: str,
+    ) -> dict[str, Any]:
+        """What the request context carries to the planned route's admission process.
+
+        The target model's terms (:func:`route_admission_terms`), for the
+        shadow's session moved into the experiment's namespace; nothing when the
+        route has no admission process or its model no admission router.
+        """
+        route = self._plan.route
+        assert route is not None
+        terms = route_admission_terms(
+            self._registry,
+            route,
+            prefill_tokens,
+            asks=asks,
+            required_modalities=required_modalities,
+            session_id=namespaced(self._experiment_id, session_id) if session_id else None,
+            request_id=request_id,
+        )
+        return {} if terms is None else admission_context(terms)

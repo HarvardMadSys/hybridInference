@@ -53,6 +53,7 @@ import {
   draftFrom,
   routeOptionLabel,
   sharedEndpoint,
+  surfacesForMode,
   toLocalInput,
   type ExperimentDraft,
 } from './ExperimentEditor';
@@ -112,7 +113,7 @@ function build(draft: ExperimentDraft, options: Partial<Parameters<typeof buildP
 /** A stored experiment that also copies an API this release does not know. */
 function withUnknownSurface() {
   const stored = makeExperiment();
-  (stored.filters.surfaces as string[]).push('messages');
+  (stored.filters.surfaces as string[]).push('embeddings');
   return stored;
 }
 
@@ -144,7 +145,7 @@ describe('buildPayload', () => {
     });
     expect(payload.filters.exclude_users).toEqual(['user-1', 'user-2']);
     expect(payload.filters.max_prompt_chars).toBe(20000);
-    expect(payload.filters.surfaces).toEqual(['chat', 'completions', 'responses']);
+    expect(payload.filters.surfaces).toEqual(['chat', 'completions', 'messages', 'responses']);
     expect(Date.parse(payload.expires_at ?? '')).toBe(
       new Date(toLocalInput(new Date(NOW + 3 * DAY_MS))).getTime(),
     );
@@ -173,7 +174,13 @@ describe('buildPayload', () => {
     expect(build(newDraft({ targetMode: 'router' })).problems.targetModel).toBe(
       'A router target must be another model than the source.',
     );
-    const router = build(newDraft({ targetMode: 'router', targetModel: 'qwen3-admin' }));
+    const router = build(
+      newDraft({
+        targetMode: 'router',
+        targetModel: 'qwen3-admin',
+        surfaces: ['chat', 'completions', 'responses'],
+      }),
+    );
     expect(router.problems).toEqual({});
     expect(router.payload.variant).toEqual({
       kind: 'engine',
@@ -189,13 +196,40 @@ describe('buildPayload', () => {
     ]);
   });
 
+  it('refuses Messages for a router target, which the Messages API never uses', () => {
+    const router = { targetMode: 'router' as const, targetModel: 'qwen3-admin', targetRouteId: '' };
+    expect(build(newDraft({ ...router, surfaces: ['chat', 'messages'] })).problems.surfaces).toBe(
+      'A router target takes no Messages requests: the Messages API sends each request to one route, without a router.',
+    );
+    expect(build(newDraft({ ...router, surfaces: ['chat', 'responses'] })).problems).toEqual({});
+    // A route target takes every API.
+    expect(build(newDraft({ surfaces: ['messages'] })).problems).toEqual({});
+  });
+
   it('keeps an API this release does not know, after the ones it does', () => {
     const draft = draftFrom(withUnknownSurface(), EXPERIMENT_LIMITS, false);
-    expect(draft.surfaces).toEqual(['chat', 'completions', 'responses', 'messages']);
+    expect(draft.surfaces).toEqual(['chat', 'completions', 'messages', 'responses', 'embeddings']);
 
     expect(
-      build(newDraft({ surfaces: ['messages', 'responses'] })).payload.filters.surfaces,
-    ).toEqual(['responses', 'messages']);
+      build(newDraft({ surfaces: ['embeddings', 'responses'] })).payload.filters.surfaces,
+    ).toEqual(['responses', 'embeddings']);
+  });
+
+  it('keeps the APIs in step with what the target mode serves', () => {
+    const every = ['chat', 'completions', 'messages', 'responses'];
+    // Every API the old mode served becomes every API the new one serves.
+    expect(surfacesForMode(every, 'route', 'router')).toEqual(['chat', 'completions', 'responses']);
+    expect(surfacesForMode(['chat', 'completions', 'responses'], 'router', 'route')).toEqual(every);
+    // A choice of some is kept, less what the new mode cannot take.
+    expect(surfacesForMode(['messages', 'chat'], 'route', 'router')).toEqual(['chat']);
+    expect(surfacesForMode(['chat'], 'router', 'route')).toEqual(['chat']);
+    // An API this console does not know stays.
+    expect(surfacesForMode([...every, 'embeddings'], 'route', 'router')).toEqual([
+      'chat',
+      'completions',
+      'responses',
+      'embeddings',
+    ]);
   });
 
   it('keeps the rate, caps and expiry inside what the gateway allows', () => {
@@ -404,6 +438,25 @@ describe('ExperimentEditor', () => {
     ).toBeInTheDocument();
   });
 
+  it('takes Messages off a router target, and gives it back to a route target', async () => {
+    vi.mocked(saveExperiment).mockResolvedValue(makeExperiment({ experiment_id: 'candidate-b' }));
+    const editor = await openNew();
+    expect(apiCheckbox(editor, /^Messages/)).toBeChecked();
+
+    chooseOption('Shadows go to', "Another model's router", editor);
+    const messages = apiCheckbox(editor, /^Messages/);
+    expect(messages).not.toBeChecked();
+    expect(messages).toBeDisabled();
+    expect(apiCheckbox(editor, /^Chat completions/)).toBeChecked();
+    expect(
+      within(editor).getByText(/A router target takes no Messages requests/),
+    ).toBeInTheDocument();
+
+    chooseOption('Shadows go to', 'A route, run on its own', editor);
+    expect(apiCheckbox(editor, /^Messages/)).toBeChecked();
+    expect(apiCheckbox(editor, /^Messages/)).toBeEnabled();
+  });
+
   it('names the route of a router target that shares an endpoint id with a model users reach', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: [],
@@ -444,7 +497,7 @@ describe('ExperimentEditor', () => {
       },
       rate: 0.1,
       state: 'stopped',
-      filters: { surfaces: ['chat', 'completions', 'responses'] },
+      filters: { surfaces: ['chat', 'completions', 'messages', 'responses'] },
     });
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(toast.success).toHaveBeenCalledWith('Saved candidate-b');
@@ -455,7 +508,7 @@ describe('ExperimentEditor', () => {
     const editor = await openNew();
     fillNew(editor);
 
-    for (const name of [/^Chat completions/, /^Completions/, /^Responses/]) {
+    for (const name of [/^Chat completions/, /^Completions/, /^Messages/, /^Responses/]) {
       const box = apiCheckbox(editor, name);
       expect(box).toBeChecked();
       fireEvent.click(box);
@@ -481,7 +534,7 @@ describe('ExperimentEditor', () => {
 
     expect(
       within(editor).getByText(
-        /Also messages, which this console does not know; saving keeps them/,
+        /Also embeddings, which this console does not know; saving keeps them/,
       ),
     ).toBeInTheDocument();
     fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
@@ -490,8 +543,9 @@ describe('ExperimentEditor', () => {
     expect(savedPayloads()[0].filters.surfaces).toEqual([
       'chat',
       'completions',
-      'responses',
       'messages',
+      'responses',
+      'embeddings',
     ]);
   });
 
