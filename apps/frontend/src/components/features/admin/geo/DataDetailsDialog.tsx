@@ -98,7 +98,7 @@ export function DataDetailsDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-gray-950/40 p-4"
+      className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-gray-950/40 p-4"
       onClick={onClose}
       role="presentation"
     >

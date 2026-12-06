@@ -1301,7 +1301,7 @@ export default function PlaygroundPage() {
             <div
               aria-hidden="true"
               onClick={() => setConfigChoice(null)}
-              className="fixed inset-0 z-30 bg-black/40"
+              className="fixed inset-0 !m-0 z-30 bg-black/40"
             />
           )}
           <aside
@@ -2240,7 +2240,7 @@ export default function PlaygroundPage() {
 
         {codeOpen && (
           <div
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-[10vh]"
+            className="fixed inset-0 !m-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-[10vh]"
             role="presentation"
             onMouseDown={(event) => {
               if (event.target !== event.currentTarget) return;
