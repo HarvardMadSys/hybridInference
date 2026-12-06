@@ -18,6 +18,12 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+from routing.endpoints import (
+    LAB_MACHINE_METADATA_KEY,
+    endpoint_id_for_adapter,
+    is_lab_route,
+    route_id_for_adapter,
+)
 from serving.adapters import (
     AnthropicAdapter,
     ClaudeAdapter,
@@ -34,6 +40,7 @@ from serving.adapters.reasoning_effort import (
 )
 from serving.config.app_config import cleared_by_admin, config_value
 from serving.config.app_config_registry import static_entry
+from serving.config.lab_machines import LAB_MACHINE_ID_PATTERN, is_valid_machine_id
 from serving.config.provider_labels import DISPLAY_NAME_METADATA_KEY
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.model_access import default_required_role_for_model
@@ -410,6 +417,8 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
     for name in ("extra_body", "route_metadata"):
         if model.get(name) and not isinstance(model[name], dict):
             raise RegistryConfigError(f"{name} must be an object ({where})")
+    _check_bare_lab_machine(model, where)
+    _check_lab_machine(model, model.get("route_metadata"), where)
     if model.get("router") is not None:
         _check_router(model["router"], model.get("router_params"), where)
     routes = model.get("route")
@@ -496,6 +505,8 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             )
     if route.get("embeddings_path") is not None:
         _check_embeddings_path(route["embeddings_path"], where)
+    _check_bare_lab_machine(route, where)
+    _check_lab_machine(model, route.get("route_metadata"), where)
     if EFFORT_MAP_FIELD in route:
         _check_effort_map(route[EFFORT_MAP_FIELD], base_kind, where)
     _check_provider_label(model, route, kind, base_kind, where)
@@ -535,6 +546,72 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             )
         except (TypeError, ValueError) as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
+
+
+def _check_lab_machine(model: dict[str, Any], metadata: Any, where: str) -> None:
+    """Refuse a ``route_metadata.lab_machine`` that names no machine a switch can name.
+
+    Routing treats any truthy value as a lab route, batch-only and off unless its
+    machine is switched on (``routing.endpoints.lab_machine_for_adapter``), so a
+    typo is safe there; this makes it visible before the catalog is saved. An
+    embedding model's routes serve ``/v1/embeddings`` directly, past the router
+    that keeps lab routes to batch work, so they may not be lab routes at all.
+    Registration reads only an object ``route_metadata``, and so does this.
+    """
+    if not isinstance(metadata, dict) or LAB_MACHINE_METADATA_KEY not in metadata:
+        return
+    if not is_valid_machine_id(metadata[LAB_MACHINE_METADATA_KEY]):
+        raise RegistryConfigError(
+            f"route_metadata.{LAB_MACHINE_METADATA_KEY} must be a machine id matching "
+            f"{LAB_MACHINE_ID_PATTERN} ({where})"
+        )
+    if (model.get("type") or model.get("model_type") or "chat") == "embedding":
+        raise RegistryConfigError(
+            f"route_metadata.{LAB_MACHINE_METADATA_KEY} is for chat routes: an embedding "
+            f"model's routes serve interactive requests directly ({where})"
+        )
+
+
+def _check_bare_lab_machine(entry: dict[str, Any], where: str) -> None:
+    """Refuse ``lab_machine`` written on a model or route instead of in its ``route_metadata``.
+
+    Registration reads it only from ``route_metadata`` and ignores it anywhere
+    else, so a route meant to serve batch work alone would serve interactive
+    traffic: the one mistake a lab route must never allow.
+    """
+    if LAB_MACHINE_METADATA_KEY in entry:
+        raise RegistryConfigError(
+            f"{LAB_MACHINE_METADATA_KEY} belongs in route_metadata, as "
+            f'"route_metadata": {{"{LAB_MACHINE_METADATA_KEY}": ...}}; anywhere else it is '
+            f"ignored and the route serves interactive requests ({where})"
+        )
+
+
+def _check_lab_route_ids(model_id: str, adapters_with_weights: list[tuple[Any, float]]) -> None:
+    """Refuse a model whose lab route shares an endpoint id or route id with another route.
+
+    Batch work is narrowed to a model's batch-allowed routes by endpoint id
+    (``serving.config.batch_routes.batch_endpoint_scope``), and the router lets
+    a batch dispatch use any lab route in that range. A lab route that shares
+    an id with a batch-allowed route would take batch work while its machine is
+    switched off. The id comes from the route's host and port
+    (:func:`_make_provider_id`), so two hosts can share one. The admin API
+    refuses such an id to the routes it adds or retargets.
+    """
+    seen: list[tuple[frozenset[str], bool]] = []
+    for adapter, _weight in adapters_with_weights:
+        ids = frozenset({endpoint_id_for_adapter(adapter), route_id_for_adapter(adapter)})
+        lab = is_lab_route(adapter)
+        for other_ids, other_lab in seen:
+            shared = ids & other_ids
+            if shared and (lab or other_lab):
+                raise RegistryConfigError(
+                    f"model {model_id!r}: a lab route shares the endpoint id "
+                    f"{min(shared)!r} with another of its routes. Batch work tells a model's "
+                    "routes apart by that id, so reach the lab route at an address that gives "
+                    "it its own (another host name or port)"
+                )
+        seen.append((ids, lab))
 
 
 def _check_effort_map(raw: Any, base_kind: str, where: str) -> None:
@@ -1632,6 +1709,7 @@ def register_from_models_document(
                     count += 1 + len(aliases)
             else:
                 # Chat models go through the full FixedRouter
+                _check_lab_route_ids(model_id, adapters_with_weights)
                 admin_only, required_role = _parse_role_gate(m, model_id)
                 registrations.append(
                     partial(

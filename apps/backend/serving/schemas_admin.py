@@ -27,6 +27,12 @@ from serving.accounting_api import (
     native_amount,
 )
 from serving.adapters.reasoning_effort import stored_effort_map, validate_effort_map
+from serving.config.lab_machines import (
+    MAX_LABEL_LENGTH as MAX_LAB_MACHINE_LABEL_LENGTH,
+    MAX_STATUS_URL_LENGTH as MAX_LAB_MACHINE_STATUS_URL_LENGTH,
+    validate_label as validate_lab_machine_label,
+    validate_status_url as validate_lab_machine_status_url,
+)
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.schemas_auth import SsoIdentity, normalize_login_name
@@ -2430,6 +2436,147 @@ class ModelQueueResponse(BaseModel):
     policy: ModelQueuePolicy | None = None
     models: list[ModelQueueModel] = Field(default_factory=list)
     failed_nodes: list[ModelQueueFailedNode] = Field(default_factory=list)
+
+
+class LabProxyGpu(BaseModel):
+    """One GPU of a lab machine, as its proxy reports it: counts, never whose processes."""
+
+    index: int | None = None
+    memory_used_mib: float | None = None
+    memory_total_mib: float | None = None
+    foreign_processes: int | None = Field(
+        None, description="Compute processes on it that are not the proxy's own engines."
+    )
+    held: bool | None = Field(None, description="Whether a lab member's hold file holds it.")
+    clean_since: str | float | None = Field(
+        None, description="Since when the proxy has seen it free of foreign processes and holds."
+    )
+
+
+class LabProxyPreempted(BaseModel):
+    """Why and when a lab machine's proxy took an engine's GPUs back."""
+
+    reason: str | None = None
+    at: str | float | None = None
+
+
+class LabProxyBackend(BaseModel):
+    """One engine a lab machine's proxy runs or can run."""
+
+    model: str | None = None
+    preemptible: bool | None = None
+    state: str | None = None
+    gpus: list[int] | None = None
+    in_flight: int | None = None
+    last_activity: str | float | None = None
+    preempted: LabProxyPreempted | None = None
+
+
+class LabProxyStatus(BaseModel):
+    """A lab machine's proxy status (``GET /admin/status``), the fields this gateway reads.
+
+    Any other field the proxy sends is dropped, so nothing it adds reaches the page.
+    """
+
+    proxy: str | None = None
+    preemptible_enabled: bool | None = Field(
+        None, description="Whether the proxy starts preemptible (batch) engines at all."
+    )
+    time: str | float | None = None
+    gpus: list[LabProxyGpu] = Field(default_factory=list)
+    backends: list[LabProxyBackend] = Field(default_factory=list)
+
+
+class LabMachineRouteItem(BaseModel):
+    """One lab route on a machine, and whether batch work may use it now."""
+
+    model_id: str = Field(..., description="The model's canonical id.")
+    route_id: str
+    base_url: str | None = None
+    batch_allowed: bool = Field(
+        ..., description="Whether batch work may use it now: both switches on, then its choice."
+    )
+    batch_choice: bool | None = Field(
+        None, description="The route's stored batch choice; null when it has none (allowed)."
+    )
+
+
+class LabMachineBatchItem(BaseModel):
+    """Batch requests of one model with a route on a lab machine."""
+
+    model_id: str
+    queued: int | None = Field(None, description="Waiting to run; null when unknown.")
+    running: int | None = Field(None, description="Running now, on any route; null when unknown.")
+
+
+class LabMachineItem(BaseModel):
+    """One lab machine: its switch, its lab routes, its batch work and its proxy's status."""
+
+    id: str
+    label: str | None = None
+    enabled: bool = Field(..., description="The machine's own switch; false when not configured.")
+    configured: bool = Field(..., description="Whether the switches hold an entry for it.")
+    status_url: str | None = None
+    routes: list[LabMachineRouteItem] = Field(default_factory=list)
+    batch: list[LabMachineBatchItem] = Field(default_factory=list)
+    status: LabProxyStatus | None = None
+    status_error: str | None = Field(None, description="Why the proxy's status could not be read.")
+
+
+class LabMachineSyncResult(BaseModel):
+    """Whether a lab machine's proxy took a switch change (``POST /admin/preemptible``)."""
+
+    machine: str
+    ok: bool
+    error: str | None = None
+
+
+class LabMachinesResponse(BaseModel):
+    """The lab machines batch work may use, for Admin -> Batches -> Lab machines."""
+
+    enabled: bool = Field(
+        ..., description="The global switch: off, no lab machine runs batch work."
+    )
+    ready: bool = Field(
+        ..., description="Whether the switches were read; false, every machine counts as off."
+    )
+    machines: list[LabMachineItem] = Field(default_factory=list)
+    proxy_sync: list[LabMachineSyncResult] = Field(
+        default_factory=list,
+        description="After a write: each proxy told of its machine's new state, and how it went.",
+    )
+
+
+class UpdateLabMachinesRequest(BaseModel):
+    """Turn every lab machine's batch work on or off."""
+
+    enabled: StrictBool
+
+
+class PutLabMachineRequest(BaseModel):
+    """Configure one lab machine: its switch, label and proxy status address."""
+
+    enabled: StrictBool
+    label: str | None = Field(
+        None, description=f"At most {MAX_LAB_MACHINE_LABEL_LENGTH} characters."
+    )
+    status_url: str | None = Field(
+        None,
+        description=(
+            f"The proxy's http(s) status address, at most {MAX_LAB_MACHINE_STATUS_URL_LENGTH} "
+            "characters, with no user name or password."
+        ),
+    )
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, value: str | None) -> str | None:
+        return validate_lab_machine_label(value)
+
+    @field_validator("status_url")
+    @classmethod
+    def _status_url(cls, value: str | None) -> str | None:
+        return validate_lab_machine_status_url(value)
 
 
 class RouteWeightItem(BaseModel):

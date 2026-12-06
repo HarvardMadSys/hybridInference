@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from serving.batch.scheduler import BatchScheduler
     from serving.config.batch_routes import BatchRouteResolver
     from serving.config.disabled_providers import DisabledProviderResolver
+    from serving.config.lab_machines import LabMachineResolver
     from serving.config.model_concurrency import ModelConcurrencyResolver
     from serving.config.model_visibility import ModelVisibilityResolver
     from serving.config.offload_routes import OffloadRouteResolver
@@ -119,6 +120,9 @@ class AppServices:
     route_state_resolver: RouteStateResolver | None = None
     offload_route_resolver: OffloadRouteResolver | None = None
     batch_route_resolver: BatchRouteResolver | None = None
+    # The lab machine switches lab routes need for batch work (also held by
+    # ``batch_route_resolver``, which applies them).
+    lab_machine_resolver: LabMachineResolver | None = None
     user_concurrency_limiter: UserConcurrencyLimiter | None = None
     alert_engine: AlertEngine | None = None
     runtime_settings: Any | None = None

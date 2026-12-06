@@ -17,7 +17,7 @@ from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.model_router_registry import StaleRouterStrategyChangeError
 from routing.model_selection import is_auto_model_id
 from routing.protocols import RouteTableRefreshable
@@ -34,7 +34,11 @@ from serving.adapters.reasoning_effort import (
 )
 from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
-from serving.config.batch_routes import default_batch_allowed
+from serving.config.batch_routes import (
+    default_batch_allowed,
+    lab_routes_served,
+    route_batch_allowed,
+)
 from serving.config.offload_routes import offload_route_setting_key
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
@@ -955,12 +959,20 @@ def _batch_route_resolver(services) -> Any | None:
 
 
 def _batch_fields(services, model_id: str, route_id: str, adapter) -> dict[str, Any]:
-    """A route's batch fields: whether batch work may use it, by choice or by its locality."""
+    """A route's batch fields: whether batch work may use it, by choice or by its locality.
+
+    ``batch_allowed`` is the gate batch routing applies: for a lab route it also
+    needs its lab machine switched on and the model routed by the shared
+    ``FixedRouter`` (``serving.config.batch_routes``), whatever the choice says.
+    """
     resolver = _batch_route_resolver(services)
     choice = resolver.choice(model_id, route_id) if resolver is not None else None
     default = default_batch_allowed(adapter)
+    lab_routes = not is_lab_route(adapter) or lab_routes_served(
+        services.router, getattr(services, "model_router_registry", None), model_id
+    )
     return {
-        "batch_allowed": default if choice is None else choice,
+        "batch_allowed": route_batch_allowed(resolver, model_id, adapter, lab_routes=lab_routes),
         "batch_allowed_default": default,
         "batch_allowed_choice": choice,
     }
@@ -978,10 +990,11 @@ def _usable_route_ids(services, model_id: str, route) -> set[str]:
                     if float(weight) > 0
                 }
         return set()
+    # A lab route serves batch work only: its effective weight is 0 to selection.
     return {
         _route_id_for_entry(adapter, endpoint_id)
         for adapter, weight, endpoint_id in _raw_route_entries(route)
-        if float(weight) > 0
+        if float(weight) > 0 and not is_lab_route(adapter)
     }
 
 

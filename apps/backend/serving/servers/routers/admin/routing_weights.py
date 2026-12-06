@@ -6,7 +6,7 @@ import math
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from serving.audit import AuditActor, AuditTarget
 from serving.schemas_admin import (
     ListAllRouteWeightsResponse,
@@ -52,6 +52,30 @@ def _raw_route_entries(route) -> list[tuple[object, float, str]]:
         (adapter, float(weight), endpoint_id_for_adapter(adapter))
         for adapter, weight in route.adapters
     ]
+
+
+def _zeroing_refusal(route, effective: dict[str, float], endpoint_id: str) -> str | None:
+    """Why weights *effective*, written to *endpoint_id*, leave the model nothing to serve.
+
+    A lab route (``routing.endpoints.is_lab_route``) serves batch work only, so
+    its weight serves no interactive request. A write to an interactive route
+    is checked against the interactive routes alone: counting a lab route
+    would let it zero the model's last one. A write to a lab route is checked
+    against every route, so a model whose routes are all lab routes keeps one.
+    None when the write leaves the model a route with weight above 0.
+    """
+    lab_ids = {
+        adapter_endpoint_id
+        for adapter, _raw_weight, adapter_endpoint_id in _raw_route_entries(route)
+        if is_lab_route(adapter)
+    }
+    if endpoint_id in lab_ids or not lab_ids:
+        if sum(effective.values()) <= 0:
+            return "cannot zero all routes for model"
+        return None
+    if sum(weight for key, weight in effective.items() if key not in lab_ids) <= 0:
+        return "cannot zero all interactive routes for model: its lab routes serve batch work only"
+    return None
 
 
 async def _overrides_for_model(op_store, model_id: str) -> dict[str, float]:
@@ -218,8 +242,8 @@ async def set_route_weight(
         }
         old_override = overrides.get(endpoint_id)
         effective[endpoint_id] = float(payload.weight)
-        if sum(effective.values()) <= 0:
-            raise HTTPException(status_code=400, detail="cannot zero all routes for model")
+        if (refusal := _zeroing_refusal(route, effective, endpoint_id)) is not None:
+            raise HTTPException(status_code=400, detail=refusal)
 
         try:
             await op_store.upsert_weight_override(
@@ -275,8 +299,8 @@ async def clear_route_weight(
             for _, raw_weight, adapter_endpoint_id in _raw_route_entries(route)
         }
         effective[endpoint_id] = float(yaml_weight)
-        if sum(effective.values()) <= 0:
-            raise HTTPException(status_code=400, detail="cannot zero all routes for model")
+        if (refusal := _zeroing_refusal(route, effective, endpoint_id)) is not None:
+            raise HTTPException(status_code=400, detail=refusal)
 
         try:
             await op_store.delete_weight_override(model_id, endpoint_id)

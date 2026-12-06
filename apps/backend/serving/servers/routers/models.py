@@ -37,6 +37,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
 
+from routing.endpoints import is_lab_route
 from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.auto_mode import AutoMode, auto_mode_enabled, candidate_info
@@ -342,8 +343,13 @@ async def _build_model_list_async(
             supported_features.append("json_mode")
             supported_features.append("structured_outputs")
 
-        # Use the first config for display name/provider/pricing as canonical
-        primary_cfg = configs[0]
+        # Use the first config for display name/provider/pricing as canonical:
+        # the first one interactive requests can reach. A lab route serves
+        # batch work only, so it describes the model only when it has nothing else.
+        primary_cfg = next(
+            (adapter.config for adapter, _ in route.adapters if not is_lab_route(adapter)),
+            configs[0],
+        )
         canonical_id = primary_cfg.id
         if canonical_id in emitted_ids:
             # Skip aliases; only emit one entry per canonical model id

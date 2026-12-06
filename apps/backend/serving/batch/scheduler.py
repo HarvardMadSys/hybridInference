@@ -79,8 +79,10 @@ from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoad
 from serving.batch.validation import validate_file_batch
 from serving.batch.webhooks import deliver_due_events
 from serving.config.batch_routes import (
+    BATCH_PAUSED_RETRY_SECONDS,
     BATCH_ROUTE_UNAVAILABLE,
     batch_route_available,
+    batch_route_paused,
     batch_route_refusal,
 )
 from serving.observability import detached_tasks
@@ -794,8 +796,16 @@ class BatchScheduler:
     async def _top_up(
         self, model_id: str, cfg: BatchConfig, now: float, interactive: dict[str, int] | None
     ) -> None:
-        """Claim as many of *model_id*'s items as its cap leaves room for."""
+        """Claim as many of *model_id*'s items as its cap leaves room for.
+
+        None while the model is paused for want of a lab machine
+        (``batch_route_paused``): each item claimed would only be handed back,
+        a claim and an attempt row apiece. Asked again every round, so claims
+        resume on the round after a machine is switched back on.
+        """
         if self._cooling_down(model_id, now):
+            return
+        if batch_route_paused(self._services, model_id):
             return
         cap = cfg.default_model_concurrency
         if self._limits is not None:
@@ -1273,6 +1283,13 @@ class BatchScheduler:
             return
 
         target = item.get("target") or TARGET_CHAT
+        if target != TARGET_EMBEDDINGS and batch_route_paused(self._services, entry.model_id):
+            # Its only batch routes are lab routes an administrator switched
+            # off: not a failure of the item or the model. It goes back, its
+            # attempt unspent, to wait for a machine to be switched back on;
+            # the model is neither held nor counted as failing.
+            await self._release(entry, delay=BATCH_PAUSED_RETRY_SECONDS)
+            return
         if not batch_route_available(
             self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS
         ):
@@ -1542,6 +1559,12 @@ class BatchScheduler:
                 cached_tokens=result.cached_tokens,
                 max_batch_result_bytes=cfg.max_results_per_batch_bytes or None,
             )
+            return
+        if result.paused:
+            # Its lab routes were switched off after the check in _attempt: the
+            # item goes back as it would have there, the model neither held nor
+            # counted as failing.
+            await self._release(entry, delay=result.requeue_after or BATCH_PAUSED_RETRY_SECONDS)
             return
         requeue = result.requeue_after
         if requeue is not None:

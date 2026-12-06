@@ -24,7 +24,7 @@ describe('BatchesSectionNav', () => {
     cleanup();
   });
 
-  it('links to the batch list, the batch requests and the model queue', () => {
+  it('links to the batch list, the batch requests, the model queue and the lab machines', () => {
     render(<BatchesSectionNav />);
 
     const nav = screen.getByRole('navigation', { name: 'Batches sections' });
@@ -36,6 +36,7 @@ describe('BatchesSectionNav', () => {
       ['Batches', '/dashboard/admin/batches'],
       ['Requests', '/dashboard/admin/batches/requests'],
       ['Model queue', '/dashboard/admin/batches/queue'],
+      ['Lab machines', '/dashboard/admin/batches/lab'],
     ]);
   });
 
@@ -46,6 +47,7 @@ describe('BatchesSectionNav', () => {
       // A batch's address under Requests is still Requests.
       ['/dashboard/admin/batches/requests/anything', 'Requests'],
       ['/dashboard/admin/batches/queue', 'Model queue'],
+      ['/dashboard/admin/batches/lab', 'Lab machines'],
     ]) {
       pathname = path;
       render(<BatchesSectionNav />);

@@ -9889,6 +9889,59 @@ async def test_the_batch_endpoint_waits_for_the_choices_to_load(admin_client):
     assert table.rows == {}
 
 
+class _StrategyRegistry:
+    """The model router registry's surface the lab gate reads: one strategy for all."""
+
+    def __init__(self, name: str, router: Any) -> None:
+        self.name, self.router = name, router
+
+    def get_router_name(self, model_id: str) -> str:
+        return self.name
+
+    def get_router(self, model_id: str) -> Any:
+        return self.router
+
+
+def test_a_lab_routes_batch_fields_follow_its_machine_switches_and_strategy():
+    """The Routing tab shows the gate batch routing applies, not only the stored choice."""
+    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
+
+    adapter = SimpleNamespace(
+        config=ModelConfig(
+            id="m",
+            name="m",
+            provider="p",
+            base_url="https://lab.example.test/v1",
+            endpoint_id="m:lab-api",
+            route_metadata={"lab_machine": "lab-a"},
+        )
+    )
+    lab = LabMachineResolver(store=None)
+    resolver = BatchRouteResolver(store=None, lab_machines=lab)
+    router = object()
+    services = SimpleNamespace(
+        router=router,
+        batch_route_resolver=resolver,
+        model_router_registry=_StrategyRegistry("fixed", router),
+    )
+
+    def fields() -> tuple[Any, Any, Any]:
+        return _batch_fields(provider_routes._batch_fields(services, "m", "m:lab-api", adapter))
+
+    # Off by default; a lab route's default ignores its (cloud) locality.
+    assert fields() == (False, True, None)
+    lab.set_document(
+        LabMachinesDocument(enabled=True, machines={"lab-a": LabMachine(enabled=True)})
+    )
+    assert fields() == (True, True, None)
+    resolver.set_choice("m", "m:lab-api", False)
+    assert fields() == (False, True, False)
+    resolver.set_choice("m", "m:lab-api", True)
+    # Under another strategy a lab route serves nothing, whatever the switches.
+    services.model_router_registry = _StrategyRegistry("routewise", router)
+    assert fields() == (False, True, True)
+
+
 @pytest.mark.asyncio
 async def test_the_batch_endpoint_refuses_a_value_that_is_not_a_choice(admin_client):
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
