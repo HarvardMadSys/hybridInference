@@ -37,6 +37,7 @@ dependencies = [
     "fast-langdetect>=1.0.1",
     # Checks structured-output replies against the caller's response_format schema.
     "jsonschema>=4.18",
+    "mcp>=2.3.0,<3",
 ]
 
 [tool.setuptools.packages.find]

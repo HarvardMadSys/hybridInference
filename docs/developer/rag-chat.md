@@ -49,9 +49,25 @@ Both authenticate with the dashboard JWT (`get_current_user`), so the Next.js ch
 - `GET /v1/rag/status` returns `index_loaded`, `num_chunks`, `embed_model`, `embedder_mode` and `chat_model`.
 - `POST /v1/rag/chat` takes `{ messages, top_k?, stream? }` (`top_k` 1–20). The model is `RAG_CHAT_MODEL`, fixed on the server, so the endpoint cannot reach role-gated models. Streaming (the default) sends a `{"type":"sources", ...}` event, the OpenAI-format chunks, then `[DONE]`; non-streaming returns `{ answer, sources, model }`. If the embedding or generation backend is unavailable, it answers `503`.
 
+## MCP server
+
+`POST /v1/rag/mcp` serves the same index to MCP clients such as Claude Code, Cursor or Codex, over the streamable HTTP transport of the MCP Python SDK: stateless, one JSON response per message, no session. `GET` answers `405`. Callers authenticate with an API key, so a client adds it with an `Authorization: Bearer <key>` header:
+
+```bash
+claude mcp add --transport http docs https://<gateway>/v1/rag/mcp --header "Authorization: Bearer hyi-xxx"
+```
+
+It offers three read-only tools:
+
+- `list_docs` lists every page in the index, by file name and first heading.
+- `search_docs` takes `query` and `limit` (1–20, default `RAG_TOP_K`) and returns the closest chunks with their page and section. It is the retrieval step of `/v1/rag/chat` without the generation, since the client is a model already. The query is embedded on behalf of the caller, so the embedding is logged and billed to their account; it still needs `RAG_API_KEY`.
+- `read_doc` returns one page as Markdown, read from `RAG_CORPUS_DIR`. Only pages the index names can be read.
+
+A failed search (quota spent, embedding service down) comes back as a tool error the model can read. `features.rag: false` turns the server off with the other endpoints.
+
 ## Turning it off
 
-`features.rag: false` in the `SITE_CONFIGURATION` setting turns both endpoints off for everyone, admins included: they answer `403` before reading the index or calling a model. `true`, `null` or no value keeps them on. An invalid site configuration makes both answer `503`; see [Distribution customization](distribution-customization.md#activating-a-manifest). The other model APIs are not affected.
+`features.rag: false` in the `SITE_CONFIGURATION` setting turns the endpoints off for everyone, admins included: they answer `403` before reading the index or calling a model. `true`, `null` or no value keeps them on. An invalid site configuration makes them answer `503`; see [Distribution customization](distribution-customization.md#activating-a-manifest). The other model APIs are not affected.
 
 ## Configuration
 
@@ -88,6 +104,7 @@ Only `RAG_API_KEY` is required. Each of these is a [stored setting](configuratio
 | `apps/backend/serving/rag/store.py` | JSON vector store and cosine search |
 | `apps/backend/serving/rag/pipeline.py` | Prompt assembly and sources payload |
 | `apps/backend/serving/rag/ingest.py` | `python -m serving.rag.ingest` CLI |
-| `apps/backend/serving/servers/routers/rag.py` | `/v1/rag/status` and `/v1/rag/chat` |
+| `apps/backend/serving/rag/docs_mcp.py` | MCP tools, served with the MCP Python SDK |
+| `apps/backend/serving/servers/routers/rag.py` | `/v1/rag/status`, `/v1/rag/chat` and `/v1/rag/mcp` |
 | `apps/frontend/src/app/chat/page.tsx` | Chat UI (`/chat`, behind `ProtectedRoute`) |
 | `apps/frontend/src/lib/api/chat.ts` | Streaming SSE client |
