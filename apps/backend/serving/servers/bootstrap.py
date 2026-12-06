@@ -32,6 +32,7 @@ from serving.config.app_config_store import AppConfigStore, connect as connect_a
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.documents import check as check_document, get as get_document
+from serving.config.experiments import RETENTION_DAYS_KEY, ExperimentResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
@@ -60,6 +61,10 @@ from serving.storage.batch_webhook_store import BatchWebhookStore
 from serving.storage.cache import CachedOperationalStore, InMemoryCache
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import ErasureFenceUnavailable
+from serving.storage.experiment_store import (
+    ExperimentStore,
+    register_retention_job as register_experiment_retention_job,
+)
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
@@ -400,6 +405,47 @@ async def _refresh_offload_route_snapshots(
             await resolver.load_all()
         except Exception:
             logger.warning("Offload route snapshot refresh failed", exc_info=True)
+
+
+async def _refresh_experiment_snapshots(
+    resolver: ExperimentResolver,
+    *,
+    interval_seconds: float = 10.0,
+) -> None:
+    """Periodically reload the experiments so workers converge after admin edits.
+
+    A process whose reloads keep failing runs nothing once its snapshot is a
+    minute old (``ExperimentResolver.ready``), so an experiment stopped through
+    another process is not left running here.
+    """
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await resolver.load_all()
+        except Exception:
+            logger.warning("Experiment snapshot refresh failed", exc_info=True)
+
+
+def _experiments_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
+    """Read ``experiments_retention_days`` for the retention job, as last loaded.
+
+    None until the setting has loaded: the job then deletes nothing by age,
+    rather than apply the default to rows a longer stored retention keeps.
+    """
+
+    def read() -> int | None:
+        if runtime_settings is None:
+            return None
+        found, value = runtime_settings.get_cached(RETENTION_DAYS_KEY)
+        if not found or value is None:
+            return None
+        try:
+            days = int(value)
+        except (TypeError, ValueError):
+            return None
+        return max(1, days)
+
+    return read
 
 
 async def _apply_cached_routewise_model_settings(
@@ -1431,6 +1477,7 @@ async def initialize() -> AppServices:
     operational_store = None
     log_store = None
     responses_store = None
+    experiment_store = None
     batch_store = None
     batch_model_limits = None
 
@@ -1505,6 +1552,15 @@ async def initialize() -> AppServices:
         logger.info(
             "Responses store initialized (Postgres; persist_enabled=%s)",
             settings.db_store_full_content,
+        )
+        # Experiment results, built whenever there is a database so the Admin
+        # API can read and delete them, and the hard-delete purge and retention
+        # reach them, whatever runs. Text follows the same privacy switch as the
+        # request log; its writes check the erasure fence.
+        experiment_store = ExperimentStore(
+            db_logger.pool,
+            persist_text=settings.db_store_full_content,
+            fence_secret=fence_secret,
         )
         # The batch store is built whenever there is a database, whatever
         # BATCH_ENABLED says, so the surface can be turned on at runtime and the
@@ -1797,6 +1853,8 @@ async def initialize() -> AppServices:
     offload_route_resolver = None
     batch_route_resolver: BatchRouteResolver | None = None
     offload_route_refresh_task = None
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_refresh_task = None
     if operational_store is not None:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
@@ -1915,6 +1973,38 @@ async def initialize() -> AppServices:
         _BACKGROUND_TASKS.add(offload_route_refresh_task)
         offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
+
+        # Experiments (serving/config/experiments.py). Attached even when the
+        # first load fails: the resolver offers no experiment until a load succeeds,
+        # and the refresh loop keeps trying.
+        experiment_resolver = ExperimentResolver(operational_store)
+        try:
+            await experiment_resolver.load_all()
+        except Exception:
+            logger.warning(
+                "Experiment snapshot load failed; retrying in the background",
+                exc_info=True,
+            )
+        experiment_refresh_task = asyncio.create_task(
+            _refresh_experiment_snapshots(experiment_resolver)
+        )
+        _BACKGROUND_TASKS.add(experiment_refresh_task)
+        experiment_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        # Their results past the retention, and those of deleted experiments, hourly.
+        experiment_scheduler = email_scheduler.get_scheduler()
+        if (
+            experiment_store is not None
+            and db_logger is not None
+            and db_logger.pool is not None
+            and experiment_scheduler is not None
+        ):
+            register_experiment_retention_job(
+                experiment_scheduler,
+                db_logger.pool,
+                retention_days=_experiments_retention_days(runtime_settings),
+                live_experiment_ids=experiment_resolver.stored_experiment_ids,
+            )
+        logger.info("Experiment resolver initialized")
 
         # Which routes batch work may use (serving/config/batch_routes.py).
         batch_route_resolver = await _attach_batch_routes(router, operational_store)
@@ -2064,6 +2154,8 @@ async def initialize() -> AppServices:
         disabled_provider_resolver=disabled_provider_resolver,
         route_state_resolver=route_state_resolver,
         offload_route_resolver=offload_route_resolver,
+        experiment_resolver=experiment_resolver,
+        experiment_store=experiment_store,
         batch_route_resolver=batch_route_resolver,
         user_concurrency_limiter=user_concurrency_limiter,
         alert_engine=alert_engine,
@@ -2085,6 +2177,7 @@ async def initialize() -> AppServices:
         disabled_provider_refresh_task=disabled_provider_refresh_task,
         route_state_refresh_task=route_state_refresh_task,
         offload_route_refresh_task=offload_route_refresh_task,
+        experiment_refresh_task=experiment_refresh_task,
     )
     if operational_store is not None and db_logger is not None and db_logger.pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
@@ -2288,6 +2381,11 @@ async def shutdown(services: AppServices) -> None:
         services.offload_route_refresh_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await services.offload_route_refresh_task
+
+    if services.experiment_refresh_task is not None:
+        services.experiment_refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await services.experiment_refresh_task
 
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the

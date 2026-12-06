@@ -19,6 +19,7 @@ from serving.storage import (
     admin_view_results,
     alert_history_store,
     daily_activity_rollup,
+    experiment_store,
     user_usage_rollup,
 )
 from serving.storage.base import LogStore, Row
@@ -1240,7 +1241,9 @@ class PostgresLogStore(LogStore):
         active, so those days are dropped too, to be counted again without them
         (:func:`daily_activity_rollup.invalidate_days`), and the admin views'
         stored results, computed over every row, are dropped
-        (:func:`admin_view_results.clear`).  ``email_broadcast_recipients`` is created
+        (:func:`admin_view_results.clear`).  Experiment results naming the
+        account as caller or credential owner are deleted too
+        (:func:`experiment_store.purge_user`).  ``email_broadcast_recipients`` is created
         by ``DatabaseLogger.initialize`` (``database.py``) — when the
         broadcast subsystem hasn't been provisioned, that DELETE is skipped
         via a savepoint and the key is omitted from the result.
@@ -1346,6 +1349,16 @@ class PostgresLogStore(LogStore):
                     history_count = await alert_history_store.purge_subject(conn, _fence_key)
             except _asyncpg.UndefinedTableError:
                 history_count = None
+            # Experiment results name the account as the caller or the
+            # credential's owner, as api_logs rows do; their writes check the
+            # tombstone under its lock (experiment_store), so one still in
+            # flight committed before the fence and goes here, or writes nothing.
+            experiment_count: int | None
+            try:
+                async with conn.transaction():
+                    experiment_count = await experiment_store.purge_user(conn, user_id)
+            except _asyncpg.UndefinedTableError:
+                experiment_count = None
             # Language and client checkpoints name the account only by digest.
             # A missing table means the stats job has never run.
             retained_count: int | None
@@ -1380,6 +1393,8 @@ class PostgresLogStore(LogStore):
             counts["user_usage_daily"] = usage_count
         if history_count is not None:
             counts["alert_history_events"] = history_count
+        if experiment_count is not None:
+            counts["experiment_results"] = experiment_count
         if retained_count:
             counts["api_log_retained"] = retained_count
         if recipients_count is not None:

@@ -26,6 +26,7 @@ from serving.auth.signup_policy import (
 from serving.auto_mode import AUTO_MODE_SETTING_KEY, AutoMode
 from serving.config.app_config import refresh_health
 from serving.config.distribution import DistributionConfigError
+from serving.config.experiments import EXPERIMENT_SETTINGS_KEYS
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     RuntimeSettings,
@@ -75,14 +76,15 @@ async def list_runtime_settings_endpoint(
 ) -> ListSettingsResponse:
     """List the runtime settings with current values and defaults.
 
-    The RouteWise ones have a panel of their own, and the auto-mode switch is
-    left out while the model registry configures no auto models for it to serve.
+    The RouteWise and experiment ones have panels of their own, and the
+    auto-mode switch is left out while the model registry configures no auto
+    models for it to serve.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
     rt = _require_runtime_settings(rt)
     items = await rt.list_all()
-    hidden = set(ROUTEWISE_SETTINGS_KEYS)
+    hidden = set(ROUTEWISE_SETTINGS_KEYS) | EXPERIMENT_SETTINGS_KEYS
     if auto_mode is None:
         hidden.add(AUTO_MODE_SETTING_KEY)
     return ListSettingsResponse(
@@ -125,7 +127,7 @@ def _checked_value(key: str, value: Any, currency: str | None = None) -> tuple[d
     entry = RUNTIME_SETTINGS_REGISTRY.get(key)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
-    if key in ROUTEWISE_SETTINGS_KEYS:
+    if key in ROUTEWISE_SETTINGS_KEYS or key in EXPERIMENT_SETTINGS_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
 
     expected_type = entry["type"]

@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from serving.batch.scheduler import BatchScheduler
     from serving.config.batch_routes import BatchRouteResolver
     from serving.config.disabled_providers import DisabledProviderResolver
+    from serving.config.experiments import ExperimentResolver
     from serving.config.model_concurrency import ModelConcurrencyResolver
     from serving.config.model_visibility import ModelVisibilityResolver
     from serving.config.offload_routes import OffloadRouteResolver
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
     from serving.storage.batch_store import BatchStore
     from serving.storage.batch_webhook_store import BatchWebhookStore
     from serving.storage.database import DatabaseLogger
+    from serving.storage.experiment_store import ExperimentStore
     from serving.storage.responses_store import ResponseStore
 
     from .concurrency import UserConcurrencyLimiter
@@ -118,6 +120,10 @@ class AppServices:
     disabled_provider_resolver: DisabledProviderResolver | None = None
     route_state_resolver: RouteStateResolver | None = None
     offload_route_resolver: OffloadRouteResolver | None = None
+    # Experiments (serving/config/experiments.py) and their results
+    # (serving/storage/experiment_store.py); both absent without a database.
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_store: ExperimentStore | None = None
     batch_route_resolver: BatchRouteResolver | None = None
     user_concurrency_limiter: UserConcurrencyLimiter | None = None
     alert_engine: AlertEngine | None = None
@@ -144,6 +150,7 @@ class AppServices:
     disabled_provider_refresh_task: Any | None = None
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
+    experiment_refresh_task: Any | None = None
     routing_sync: Any | None = None
 
 

@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-30 13:45+0000\n"
+"POT-Creation-Date: 2026-12-06 01:56+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.19.0\n"
+"Generated-By: Babel 2.18.0\n"
 
 #: ../developer/deployment.md:1
 msgid "Deployment Guide"
@@ -1314,21 +1314,22 @@ msgid ""
 "prompts, downloading or restoring a configuration backup, adding, "
 "removing or changing provider keys and definitions, muting or snoozing "
 "alerts, purging sign-in records, lifting an auth-failure block, "
-"restarting the backend, and giving an account the admin or internal role."
-" Changing a setting that decides where alerts go, who may sign in or sign"
-" up, or which client addresses the backend believes, or any secret "
-"setting, counts too, and so does an administrator changing how its own "
-"account signs in: setting up or removing an authenticator, making new "
-"recovery codes or connecting a single sign-on identity. Refused attempts "
-"are listed as well."
+"restarting the backend, giving an account the admin or internal role, "
+"starting an experiment or widening what one runs, and turning experiments"
+" on or raising their limits. Changing a setting that decides where alerts"
+" go, who may sign in or sign up, or which client addresses the backend "
+"believes, or any secret setting, counts too, and so does an administrator"
+" changing how its own account signs in: setting up or removing an "
+"authenticator, making new recovery codes or connecting a single sign-on "
+"identity. Refused attempts are listed as well."
 msgstr ""
 "**Dangerous administrator "
-"actions**（`admin_dangerous_action`）：删除账户、移除账户的身份验证器或断开其单点登录身份、创建服务账户或轮换其 API key、显示 "
-"API key、导出请求日志或读取批处理任务的提示词、下载或恢复配置备份、添加、移除或修改 provider key 和 provider "
-"定义、将告警静音或暂停、清除登录记录、解除认证失败封禁、重启后端，以及授予账户 admin 或 internal "
-"角色。修改决定告警发往何处、谁可以登录或注册、后端信任哪些客户端地址的设置项，或修改任何机密设置项，同样计入；管理员更改自己账户的登录方式也计入：设置或移除身份验证器、生成新的恢复码，或关联单点登录身份。被拒绝的尝试也会列出。"
+"actions**（`admin_dangerous_action`）：删除账户、移除账户的身份验证器或断开其单点登录身份、创建服务账户或轮换其 "
+"API key、显示 API key、导出请求日志或读取批处理任务的提示词、下载或恢复配置备份、添加、移除或修改 provider key 和 "
+"provider 定义、将告警静音或暂停、清除登录记录、解除认证失败封禁、重启后端、授予账户 admin 或 internal "
+"角色、启动实验或扩大其运行范围，以及开启实验或提高其上限。修改决定告警发往何处、谁可以登录或注册、后端信任哪些客户端地址的设置项，或修改任何机密设置项，同样计入；管理员更改自己账户的登录方式也计入：设置或移除身份验证器、生成新的恢复码，或关联单点登录身份。被拒绝的尝试也会列出。"
 
-#: ../developer/deployment.md:515
+#: ../developer/deployment.md:516
 msgid ""
 "Administrators are the accounts with the admin role; an internal account "
 "cannot open Admin, so it is not watched. An address is an IPv4 address or"
@@ -1338,7 +1339,7 @@ msgstr ""
 "管理员指拥有 admin 角色的账户；internal 账户无法打开 Admin，因此不在监视范围内。地址指一个 IPv4 地址或一个 IPv6 "
 "/64。每张卡片最多列出 20 条发现（谁、做了什么、从哪个地址、何时），其余的只计数。"
 
-#: ../developer/deployment.md:520
+#: ../developer/deployment.md:521
 msgid ""
 "Each finding is reported once. When a card is delivered, the backend "
 "writes an `admin_activity.alerted` row to the audit log saying how far it"
@@ -1352,7 +1353,7 @@ msgstr ""
 "`admin_activity.alerted`，记录它覆盖到的时间点，下一次检查就从那里开始，无论由哪个副本运行。因渠道拒收或告警被暂停而未送达的卡片，会随下一次检查的发现一起发出，最长可追溯七天。被静音的类型会被记录为已处理，但不发送卡片。第一次检查覆盖它之前的一小时，并写入一行"
 " `admin_activity.started`。"
 
-#: ../developer/deployment.md:528
+#: ../developer/deployment.md:529
 msgid ""
 "The check reads nothing while no notification channel is set. It needs "
 "the backend to know client addresses (see [Trusted Proxies and Client IPs"
@@ -1367,21 +1368,21 @@ msgstr ""
 "中，`admin_activity.enabled: false` 会关闭它，`admin_activity.lookback_days`（默认 "
 "30，取值 1 到 365）设定一个地址保持为已知的时长；两者都在重启后生效。"
 
-#: ../developer/deployment.md:540
+#: ../developer/deployment.md:541
 msgid "Daily alert report"
 msgstr "每日告警报告"
 
-#: ../developer/deployment.md:542
+#: ../developer/deployment.md:543
 msgid ""
 "Three kinds of alert name something you look at when you get to it, "
-"mostly on a provider's side or a caller's, and are no longer paged one by "
-"one. They are counted in one **Daily alert report** card "
+"mostly on a provider's side or a caller's, and are no longer paged one by"
+" one. They are counted in one **Daily alert report** card "
 "(`daily_alert_report`) instead:"
 msgstr ""
 "有三类告警指向的问题可以在你方便的时候再查看，大多出在服务商或调用方那边，它们不再逐条发送，而是统一计入一张 **Daily alert "
 "report**（每日告警报告）卡片（`daily_alert_report`）："
 
-#: ../developer/deployment.md:546
+#: ../developer/deployment.md:547
 msgid ""
 "**Concurrency**: a provider circuit that opened because the upstream "
 "refused the gateway for too many concurrent requests "
@@ -1390,7 +1391,7 @@ msgstr ""
 "**并发（Concurrency）**：上游因并发请求过多而拒绝网关，导致服务商熔断打开（`concurrency_limit_exceeded`、\"Too"
 " many concurrent requests\"）。"
 
-#: ../developer/deployment.md:549
+#: ../developer/deployment.md:550
 msgid ""
 "**Credential**: an upstream that rejected the gateway's credential "
 "(`upstream_auth`), a provider circuit that opened because the key was "
@@ -1402,22 +1403,23 @@ msgstr ""
 " balance\"、\"Please "
 "recharge\"、`insufficient_quota`）而打开；以及密钥池耗尽突发（`key_pool_exhaustion_burst`）。"
 
-#: ../developer/deployment.md:554
+#: ../developer/deployment.md:555
 msgid ""
 "**Client error**: a burst of client errors relayed from upstreams "
 "(`client_error_burst`). They bypass the breaker and are mostly a caller "
 "sending malformed requests, so the day's summary is enough."
 msgstr ""
-"**客户端错误（Client error）**：上游转回的客户端错误突发（`client_error_burst`）。它们绕过熔断器，大多是某个调用方在发送格式错误的请求，看每日汇总就足够了。"
+"**客户端错误（Client "
+"error）**：上游转回的客户端错误突发（`client_error_burst`）。它们绕过熔断器，大多是某个调用方在发送格式错误的请求，看每日汇总就足够了。"
 
-#: ../developer/deployment.md:555
+#: ../developer/deployment.md:559
 msgid ""
 "Every other circuit trip, and every other alert type, pages as before. An"
 " incident whose firings were all held closes without a recovery message; "
 "one that was paged first still gets its recovery."
 msgstr "其他所有熔断跳闸以及其他所有告警类型照常发送。若一个事件的所有告警都被留给报告，它关闭时不会发送恢复消息；先发送过告警的事件仍会收到恢复消息。"
 
-#: ../developer/deployment.md:559
+#: ../developer/deployment.md:563
 msgid ""
 "Once a day, at 13:23 UTC by default, one replica reads alert history for "
 "the time since the last report and sends the card even on a quiet day. It"
@@ -1435,7 +1437,7 @@ msgstr ""
 " `daily_alert_report.sent` 记录，下一次报告从那里开始；渠道拒收的报告会并入下一次报告，最多覆盖七天。静音 "
 "`daily_alert_report` 可停止这张卡片；被留下的告警仍会记录在告警历史中。"
 
-#: ../developer/deployment.md:569
+#: ../developer/deployment.md:573
 msgid ""
 "The report reads [alert history](alert-history.md), so nothing is held "
 "while history is off (`ALERT_HISTORY_ENABLED=false`) or the report is: "
@@ -1452,28 +1454,28 @@ msgstr ""
 "关闭报告，`daily_report.hour_utc`（0 到 23）调整发送时间，`daily_report.report_only` "
 "列出留给报告的类别；空列表会让所有告警重新逐条发送，同时保留报告。这三项均在重启后生效。"
 
-#: ../developer/deployment.md:580
+#: ../developer/deployment.md:584
 msgid "The first admin account"
 msgstr "第一个管理员账号"
 
-#: ../developer/deployment.md:582
+#: ../developer/deployment.md:586
 msgid ""
 "A new deployment creates its first administrator on the console's setup "
 "page. Until then the backend refuses every sign-up, by email or phone:"
 msgstr "新部署在控制台的设置页面上创建第一个管理员。在此之前，后端拒绝所有注册，无论通过邮箱还是手机号："
 
-#: ../developer/deployment.md:585
+#: ../developer/deployment.md:589
 msgid ""
 "Read the setup code from the backend's log. It is stored in the database,"
 " stays the same across restarts until setup is complete, and is logged at"
 " every start whatever `LOG_LEVEL` is:"
 msgstr "从后端日志中读取设置码。它保存在数据库中，在设置完成之前跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
 
-#: ../developer/deployment.md:593
+#: ../developer/deployment.md:597
 msgid "Open the console; while setup is pending every page sends you to `/setup`."
 msgstr "打开控制台；设置未完成时，每个页面都会把你带到 `/setup`。"
 
-#: ../developer/deployment.md:594
+#: ../developer/deployment.md:598
 msgid ""
 "Enter the code and choose a username and password. This administrator has"
 " no email address and signs in with the username. It can add one later in"
@@ -1482,7 +1484,7 @@ msgstr ""
 "输入设置码，选择用户名和密码。这个管理员没有邮箱，用用户名登录。邮件发送可用后，它可以在 **Account Settings → Email "
 "Address** 中添加邮箱。"
 
-#: ../developer/deployment.md:598
+#: ../developer/deployment.md:602
 msgid ""
 "Anyone who can read the backend log or the database can create this "
 "account, so keep both private. Wrong codes are limited to ten per client "
@@ -1493,7 +1495,7 @@ msgstr ""
 "能读取后端日志或数据库的人就能创建这个账号，所以两者都要严格保密。错误的设置码每个客户端地址 15 "
 "分钟内最多十次；正确的设置码永远不会被拒绝。管理员创建之后，可以用运行时设置 `signup_enabled` 关闭注册。"
 
-#: ../developer/deployment.md:603
+#: ../developer/deployment.md:607
 msgid ""
 "**Choose a username that is hard to guess.** Sign-in counts attempts "
 "before it checks the password:"
@@ -1543,7 +1545,7 @@ msgstr "1 小时 20 次"
 msgid "`LOGIN_RATE_LIMIT_PER_HOUR_PER_IP`"
 msgstr ""
 
-#: ../developer/deployment.md:612
+#: ../developer/deployment.md:616
 msgid ""
 "A browser that has signed in to the account before holds a device cookie "
 "(`<REFRESH_TOKEN_COOKIE_NAME>_device`, valid 180 days) and gets five "
@@ -1560,17 +1562,17 @@ msgstr ""
 "](trusted-proxies-and-client-ips.md#behind-the-console)）。`admin` "
 "是任何人都会最先尝试的用户名。"
 
-#: ../developer/deployment.md:621
+#: ../developer/deployment.md:625
 msgid ""
 "The recovery tools below need no sign-in. `ADMIN_TOKEN`, when set, also "
 "still reaches the admin API."
 msgstr "下面的恢复工具都不需要登录。设置了 `ADMIN_TOKEN` 时，它也仍能访问管理 API。"
 
-#: ../developer/deployment.md:624
+#: ../developer/deployment.md:628
 msgid "Creating an administrator without the browser"
 msgstr "不用浏览器创建管理员"
 
-#: ../developer/deployment.md:626
+#: ../developer/deployment.md:630
 msgid ""
 "`ops/admin/create_admin.py` creates an account with `role='admin'`, "
 "`status='active'` and `email_verified=TRUE`, or promotes the existing "
@@ -1583,24 +1585,24 @@ msgstr ""
 "的账号，或者提升使用该邮箱的现有账号。在迁移执行之后，在仓库根目录、项目环境中（`make setup-dev` 之后执行 `source "
 ".venv/bin/activate`）运行它："
 
-#: ../developer/deployment.md:636
+#: ../developer/deployment.md:640
 msgid ""
 "It reads the `DB_*` settings from `.env` and prompts for the password "
 "when you omit `--password`. Any account created this way also completes "
 "first-run setup."
 msgstr "它从 `.env` 读取 `DB_*` 设置，省略 `--password` 时会提示输入密码。用这种方式创建任何账号也会完成首次运行设置。"
 
-#: ../developer/deployment.md:639
+#: ../developer/deployment.md:643
 msgid "Resetting a forgotten password"
 msgstr "重置忘记的密码"
 
-#: ../developer/deployment.md:641
+#: ../developer/deployment.md:645
 msgid ""
 "The setup administrator has no email, so reset its password where the "
 "backend runs:"
 msgstr "首次设置创建的管理员没有邮箱，所以要在后端运行的地方重置它的密码："
 
-#: ../developer/deployment.md:648
+#: ../developer/deployment.md:652
 msgid ""
 "It reads only the `DB_*` settings, asks for the new password twice (or "
 "prints a strong one with `--generate`), and signs the account out "
@@ -1613,17 +1615,17 @@ msgstr ""
 "打印一个强密码），并让该账号在所有地方退出登录。它也接受邮箱地址。在源码检出中，在仓库根目录运行 `uv run python -m "
 "serving.auth.reset_password <username>`。它也能用于尚未执行迁移的数据库；这时请用邮箱指定账号。"
 
-#: ../developer/deployment.md:655
+#: ../developer/deployment.md:659
 msgid "Undoing a setting that breaks sign-in"
 msgstr "撤销导致无法登录的设置"
 
-#: ../developer/deployment.md:657
+#: ../developer/deployment.md:661
 msgid ""
 "A setting that stops sign-in cannot be fixed in `.env` or from the "
 "console. Reset it from the command line:"
 msgstr "导致无法登录的设置项既不能在 `.env` 中修复，也不能在控制台中修复。请在命令行中重置："
 
-#: ../developer/deployment.md:664
+#: ../developer/deployment.md:668
 msgid ""
 "`list`, `get KEY`, `set KEY VALUE` and `reset KEY` validate like Admin "
 "and never print secrets. Pass a secret with `set KEY --value-file -` on "
@@ -1637,11 +1639,11 @@ msgstr ""
 "历史中；见[不用控制台](configuration.md#without-the-console)。后端大约十秒内会读到修改；标有 "
 "**Restart required** 的设置项则在重启后生效。"
 
-#: ../developer/deployment.md:671
+#: ../developer/deployment.md:675
 msgid "Promoting accounts with `ADMIN_EMAILS`"
 msgstr "用 `ADMIN_EMAILS` 提升账号"
 
-#: ../developer/deployment.md:673
+#: ../developer/deployment.md:677
 msgid ""
 "`ADMIN_EMAILS` (under **Security** in **Admin → Settings → Sign-in & "
 "security**) makes a listed address an administrator when that account "
@@ -1650,7 +1652,7 @@ msgstr ""
 "`ADMIN_EMAILS`（位于 **Admin → Settings → Sign-in & security** 的 "
 "**Security** 下）会在列出的邮箱对应的账号登录时把它设为管理员。创建第一个管理员不需要它。"
 
-#: ../developer/deployment.md:678
+#: ../developer/deployment.md:682
 msgid ""
 "Never combine open signup (`signup_enabled`), disabled email verification"
 " (`signup_require_email_verification` off) and `ADMIN_EMAILS` on an "
@@ -1664,7 +1666,7 @@ msgstr ""
 "会把任何地址标为已验证，而后端会在登录和每次刷新令牌时把列出的地址提升为 `admin`。猜到 `ADMIN_EMAILS` "
 "中任一地址的人都会成为管理员。"
 
-#: ../developer/deployment.md:686
+#: ../developer/deployment.md:690
 msgid ""
 "Email verification is on by default and needs working mail: set "
 "`SMTP_HOST`, `SMTP_USER` and `SMTP_PASSWORD` with `EMAIL_PROVIDER=smtp`, "
@@ -1680,11 +1682,11 @@ msgstr ""
 "#email-and-sms-delivery-providers)。`ADMIN_EMAILS` "
 "也是注册审批邮件的默认收件人列表；`SIGNUP_NOTIFY_EMAILS` 可以覆盖它。"
 
-#: ../developer/deployment.md:694
+#: ../developer/deployment.md:698
 msgid "Requiring two-factor authentication of administrators"
 msgstr "要求管理员使用双重验证"
 
-#: ../developer/deployment.md:696
+#: ../developer/deployment.md:700
 msgid ""
 "Any account can add an authenticator app (any TOTP app) in **Settings → "
 "Two-Factor Authentication** and then confirms lasting changes, such as "
@@ -1694,7 +1696,7 @@ msgstr ""
 "任何账号都可以在 **Settings → Two-Factor Authentication** 中添加身份验证器应用（任何 TOTP "
 "应用），之后用六位数验证码确认持久性的修改，例如提升角色、为其他账号生成 key 或导出密钥。它会得到十个恢复码，只显示一次。"
 
-#: ../developer/deployment.md:701
+#: ../developer/deployment.md:705
 msgid ""
 "`ADMIN_TWO_FACTOR_REQUIRED=true` in `.env` makes an authenticator a "
 "condition of administrator access. It is read from the environment only, "
@@ -1703,24 +1705,24 @@ msgstr ""
 "在 `.env` 中设置 `ADMIN_TWO_FACTOR_REQUIRED=true` "
 "后，拥有身份验证器就成为获得管理员权限的前提。它只从环境变量读取，所以管理员会话无法把它关掉。开启后："
 
-#: ../developer/deployment.md:705
+#: ../developer/deployment.md:709
 msgid ""
 "a console session reaches the Admin API only after giving a code, and "
 "again when it appears in a different kind of client;"
 msgstr "控制台会话只有在提供验证码后才能访问 Admin API，出现在另一种客户端中时还要再次提供；"
 
-#: ../developer/deployment.md:707
+#: ../developer/deployment.md:711
 msgid ""
 "an administrator without an authenticator has no administrator access "
 "until they add one, and only an account with one can be given the `admin`"
 " role;"
 msgstr "没有身份验证器的管理员在添加之前没有管理员权限，只有拥有身份验证器的账号才能被授予 `admin` 角色；"
 
-#: ../developer/deployment.md:709
+#: ../developer/deployment.md:713
 msgid "`ADMIN_TOKEN` is read-only, so move automation that writes with it first."
 msgstr "`ADMIN_TOKEN` 变为只读，所以先迁移用它写入的自动化任务。"
 
-#: ../developer/deployment.md:711
+#: ../developer/deployment.md:715
 msgid ""
 "Enroll the administrators before you turn it on: until an account has an "
 "authenticator, anyone with its password can add theirs. **Admin → Users**"
@@ -1732,7 +1734,7 @@ msgstr ""
 "显示账号是否有身份验证器，并可以移除丢失的身份验证器。`TWO_FACTOR_STEP_UP_MINUTES`（默认 "
 "10）是验证码可以持续确认修改的时长。"
 
-#: ../developer/deployment.md:718
+#: ../developer/deployment.md:722
 #, python-brace-format
 msgid ""
 "An administrator who loses both the device and the recovery codes cannot "
@@ -1745,11 +1747,11 @@ msgstr ""
 "/admin/users/{user_id}/two-"
 "factor/reset`）。如果没有其他管理员，就在数据库中删除它，再用该账号的密码添加新的："
 
-#: ../developer/deployment.md:727
+#: ../developer/deployment.md:731
 msgid "Database"
 msgstr "数据库"
 
-#: ../developer/deployment.md:729
+#: ../developer/deployment.md:733
 msgid ""
 "PostgreSQL runs in the `postgres` service with its data in the volume "
 "`hybridinference_postgres_data`. The schema, backups, pgAdmin and what "
@@ -1758,47 +1760,47 @@ msgstr ""
 "PostgreSQL 运行在 `postgres` 服务中，数据保存在卷 `hybridinference_postgres_data` "
 "里。schema、备份、pgAdmin 以及数据库中存放的内容见[数据库](database.md)。"
 
-#: ../developer/deployment.md:733
+#: ../developer/deployment.md:737
 msgid "Applying schema migrations"
 msgstr "执行表结构迁移"
 
-#: ../developer/deployment.md:735
+#: ../developer/deployment.md:739
 msgid ""
 "Run the migrations with the image you are about to start, while the old "
 "one still serves, and start the new one only when they succeed:"
 msgstr "在旧版本仍在服务时，用即将启动的镜像执行迁移，迁移成功后再启动新版本："
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Deployment"
 msgstr "部署方式"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "The step"
 msgstr "这一步怎么做"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "The bundled Compose stack"
 msgstr "自带的 Compose 栈"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "`make migrate`; `make up` and `make build` run it for you"
 msgstr "`make migrate`；`make up` 和 `make build` 会替你执行"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Pinned images (`make deploy`)"
 msgstr "固定镜像（`make deploy`）"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "`make deploy` runs it before switching over; `make rollback` never runs "
 "an older image's migrations"
 msgstr "`make deploy` 会在切换之前执行这一步；`make rollback` 从不执行旧镜像的迁移"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "A systemd unit (`deploy/systemd/`)"
 msgstr "systemd 服务单元（`deploy/systemd/`）"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "`.venv/bin/python -m migrations upgrade` in the unit's working directory,"
 " with its environment, before `systemctl restart`"
@@ -1806,11 +1808,11 @@ msgstr ""
 "在 `systemctl restart` 之前，在单元的工作目录里、用它的环境执行 `.venv/bin/python -m "
 "migrations upgrade`"
 
-#: ../developer/deployment.md:744
+#: ../developer/deployment.md:748
 msgid "Rules for your own deploy script:"
 msgstr "自己编写部署脚本时的规则："
 
-#: ../developer/deployment.md:746
+#: ../developer/deployment.md:750
 msgid ""
 "Migrate with the same image, by digest, that you start. Images with "
 "versioned migrations carry the label "
@@ -1819,7 +1821,7 @@ msgstr ""
 "用将要启动的同一个镜像（按摘要）执行迁移。带版本化迁移的镜像有 "
 "`org.hybridinference.schema.migrations=alembic` 标签。"
 
-#: ../developer/deployment.md:748
+#: ../developer/deployment.md:752
 msgid ""
 "Once the database's compatibility floor is set (`python -m migrations "
 "status` prints it), do not start a backend image without that label, not "
@@ -1831,7 +1833,7 @@ msgstr ""
 "会显示），不要启动没有这个标签的后端镜像，回滚也不行：这样的镜像会忽略兼容下限，并在启动时自己建表。`make rollback` 和 `make"
 " deploy` 失败后的恢复都会拒绝它。"
 
-#: ../developer/deployment.md:752
+#: ../developer/deployment.md:756
 msgid ""
 "Use a one-off container with `--no-deps`, and check yourself that the "
 "database is up; otherwise Compose may recreate the database first. If the"
@@ -1844,7 +1846,7 @@ msgstr ""
 "`ipv4_address`，请给迁移单独定义一个服务（相同镜像和 `DB_*` 设置，只接入数据库所在网络，并放在一个 profile 中，让 "
 "`up` 永远不会启动它），否则 Docker 会以 `Address already in use` 拒绝。"
 
-#: ../developer/deployment.md:757
+#: ../developer/deployment.md:761
 msgid ""
 "If the script arrives on stdin (`ssh host bash -s`), run the one-off with"
 " `</dev/null`; `compose run` reads stdin even with `-T` and swallows the "
@@ -1853,70 +1855,70 @@ msgstr ""
 "如果脚本是通过 stdin 传入的（`ssh host bash -s`），运行一次性容器时加上 `</dev/null`；`compose "
 "run` 即使加了 `-T` 也会读取 stdin，吞掉脚本的剩余部分。"
 
-#: ../developer/deployment.md:760
+#: ../developer/deployment.md:764
 msgid ""
 "Do not run migrations on every start (a `service_completed_successfully` "
 "dependency, an init container): every restart would wait on table locks."
 msgstr "不要在每次启动时都运行迁移（`service_completed_successfully` 依赖、init 容器）：每次重启都会等待表锁。"
 
-#: ../developer/deployment.md:762
+#: ../developer/deployment.md:766
 msgid ""
 "If the step fails, stop. Exit status 75 means a lock was not available in"
 " time; run it again later."
 msgstr "这一步失败时就停下来。退出码 75 表示没能及时拿到锁；稍后再运行一次。"
 
-#: ../developer/deployment.md:765
+#: ../developer/deployment.md:769
 msgid ""
 "The backend refuses to start on an unmigrated database, so a missed step "
 "shows up as a failed start. Have the step working before the first image "
 "with the label arrives."
 msgstr "后端拒绝在未迁移的数据库上启动，所以漏掉这一步会表现为启动失败。在第一个带该标签的镜像到来之前，让这一步先跑通。"
 
-#: ../developer/deployment.md:769
+#: ../developer/deployment.md:773
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../developer/deployment.md:771
+#: ../developer/deployment.md:775
 msgid "A service will not start"
 msgstr "某个服务起不来"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Message"
 msgstr "消息"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Fix"
 msgstr "解决办法"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "`required variable DB_NAME is missing a value: DB_NAME must be set in "
 ".env file`"
 msgstr ""
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "Compose stopped before starting anything. Set `DB_NAME`, `DB_USER` and "
 "`DB_PASSWORD` in `.env`"
 msgstr "Compose 在启动任何服务之前就停止了。在 `.env` 中设置 `DB_NAME`、`DB_USER` 和 `DB_PASSWORD`"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Port already in use"
 msgstr "端口已被占用"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env`"
 msgstr "在 `.env` 中改用其他 `BACKEND_PORT`、`FRONTEND_PORT` 或 `DB_PORT`"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Database connection failed"
 msgstr "数据库连接失败"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "Check the `postgres` health in `make ps`"
 msgstr "在 `make ps` 中检查 `postgres` 的健康状态"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "`The database records no schema version` or `The database is at revision "
 "…, behind this code's …`"
@@ -1924,13 +1926,13 @@ msgstr ""
 "`The database records no schema version` 或 `The database is at revision "
 "…, behind this code's …`"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "Run `make migrate` (or [your deployment's step](#applying-schema-"
 "migrations)), then start the backend"
 msgstr "运行 `make migrate`（或[你的部署方式对应的步骤](#applying-schema-migrations)），然后启动后端"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "`Configuration load failed after 3 attempts`, then `Authentication "
 "configuration incomplete`"
@@ -1938,27 +1940,27 @@ msgstr ""
 "`Configuration load failed after 3 attempts`，之后是 `Authentication "
 "configuration incomplete`"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "The backend could not read its settings from the database. Fix the "
 "connection; do not add secrets to `.env`"
 msgstr "后端无法从数据库读取设置项。修好数据库连接；不要把密钥写进 `.env`"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid "The console shows a configuration error with a retry button"
 msgstr "控制台显示带重试按钮的配置错误"
 
-#: ../developer/deployment.md:717
+#: ../developer/deployment.md:721
 msgid ""
 "The console could not get a valid `/site-config` from the backend within "
 "three seconds. Check the frontend logs and the backend, then retry"
 msgstr "控制台没能在三秒内从后端拿到有效的 `/site-config`。检查前端日志和后端，然后重试"
 
-#: ../developer/deployment.md:787
+#: ../developer/deployment.md:791
 msgid "The backend's memory after large requests"
 msgstr "大请求过后后端的内存"
 
-#: ../developer/deployment.md:789
+#: ../developer/deployment.md:793
 msgid ""
 "At startup the backend fixes glibc's mmap threshold at 128 KiB, glibc's "
 "own starting value, and logs `Allocator: glibc mmap threshold fixed at "
@@ -1976,11 +1978,11 @@ msgstr ""
 "`GLIBC_TUNABLES` 中的 `glibc.malloc.mmap_threshold`，优先生效。换成其他 C "
 "库时，后端不做任何改动。"
 
-#: ../developer/deployment.md:797
+#: ../developer/deployment.md:801
 msgid "A monitor or service account is suddenly getting 429s"
 msgstr "监控或服务账号突然开始收到 429"
 
-#: ../developer/deployment.md:799
+#: ../developer/deployment.md:803
 msgid ""
 "`Too many authentication failures from this IP. Temporarily blocked.` is "
 "the gateway's own abuse defense. A source with "
@@ -1993,7 +1995,7 @@ msgstr ""
 "`AUTH_FAILURE_BLOCK_THRESHOLD` 次（默认一天 200 次）的来源会被拒绝 "
 "`AUTH_FAILURE_BLOCK_DURATION_SEC`（一天）。"
 
-#: ../developer/deployment.md:804
+#: ../developer/deployment.md:808
 msgid ""
 "It usually hits a caller you own whose key was rotated or revoked. The "
 "block is checked before the key, so fixing the credential does not lift "
@@ -2008,11 +2010,11 @@ msgstr ""
 "`ip_blocked` 行出现在 **Recent Requests** 中，写明 key "
 "背后的账号及其状态（`revoked`、`expired`、`user_suspended`）。没有用户的行表示未能解析，并不能证明是陌生人。"
 
-#: ../developer/deployment.md:812
+#: ../developer/deployment.md:816
 msgid "Fix the credential, then clear the block:"
 msgstr "修好凭据，然后解除封禁："
 
-#: ../developer/deployment.md:827
+#: ../developer/deployment.md:831
 msgid ""
 "`cleared: false` means nothing was blocked. To exempt a source "
 "permanently, list it in `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-separated "
@@ -2023,11 +2025,11 @@ msgstr ""
 "`AUTH_FAILURE_BLOCK_EXEMPT_IPS`（逗号分隔的地址或 CIDR）。封禁列表保存在每个进程的内存中：重启会清空它，多个 "
 "worker 各自维护一份。"
 
-#: ../developer/deployment.md:832
+#: ../developer/deployment.md:836
 msgid "Resetting the stack"
 msgstr "重置这套服务栈"
 
-#: ../developer/deployment.md:834
+#: ../developer/deployment.md:838
 msgid ""
 "`make down && make up` keeps the data. To start with an empty database, "
 "remove the volume by name. `docker compose down -v` does not remove it, "
@@ -2037,14 +2039,14 @@ msgstr ""
 "`make down && make up` 会保留数据。要从空数据库开始，请按名称删除卷。`docker compose down -v` "
 "不会删除它，因为它被声明为 `external: true`，`make up` 会带着同样的数据回来："
 
-#: ../developer/deployment.md:844
+#: ../developer/deployment.md:848
 msgid ""
 "The backend then starts as a new deployment: new secrets unless `.env` "
 "supplies them, the settings `.env` still holds imported, and a new setup "
 "code."
 msgstr "随后后端会像新部署一样启动：除非 `.env` 提供，否则生成新的密钥，导入 `.env` 中仍有的设置项，并打印新的设置码。"
 
-#: ../developer/deployment.md:848
+#: ../developer/deployment.md:852
 msgid ""
 "`docker volume rm` is irreversible and takes every account, API key, "
 "request log and stored setting with it. Take a `pg_dump` first if any of "
@@ -2053,9 +2055,8 @@ msgstr ""
 "`docker volume rm` 不可逆，所有账号、API key、请求日志和已存储的设置项都会随之删除。只要其中有任何数据还有用，先做一次 "
 "`pg_dump`。"
 
-#: ../developer/deployment.md:852
+#: ../developer/deployment.md:856
 msgid ""
 "pgAdmin's volume is separate; see [Resetting pgAdmin](database.md"
 "#resetting-pgadmin)."
 msgstr "pgAdmin 的卷是单独的；见[重置 pgAdmin](database.md#resetting-pgadmin)。"
-

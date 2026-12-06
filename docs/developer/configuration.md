@@ -217,6 +217,11 @@ port or scheme none of its routes uses asks you to confirm first, with a code,
 your password or a new single sign-on, as for the other guarded changes. See
 [Routing](routing.md#api-endpoints).
 
+Experiments, which run a sampled share of a model's requests again in shadow,
+with one part of the gateway changed, to compare it with production, have no
+tab yet; use the API described in [Experiments](experiments.md). Starting an
+experiment, or running more, asks you to confirm in the same way.
+
 The **Reasoning effort levels** summary shows the route's client choices and
 where they come from. **Advanced mapping** changes what each public level sends
 upstream, and **Use default effort settings** clears the effort override while
