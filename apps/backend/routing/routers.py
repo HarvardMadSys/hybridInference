@@ -1910,6 +1910,26 @@ class FixedRouter:
             route = self.routes.get(model_id)
             return route.canonical_model_id if route and route.canonical_model_id else model_id
 
+    def route_admin_exclusion(self, model_id: str | None, adapter: BaseAdapter) -> str | None:
+        """Why an administrator took *adapter* out of *model_id*'s routing, or None.
+
+        ``provider_disabled``: its provider is disabled for every model.
+        ``route_disabled``: the route is disabled or removed for this model.
+        Either forces the route's weight to 0, so a weight of 0 alone does not
+        tell a route taken out of service from one simply given no share.
+        """
+        resolver = self.disabled_provider_resolver
+        if resolver is not None and resolver.is_disabled(adapter.config.provider):
+            return EXCLUSION_PROVIDER_DISABLED
+        route_states = self.route_state_resolver
+        if (
+            model_id is not None
+            and route_states is not None
+            and route_states.is_excluded(model_id, route_id_for_adapter(adapter))
+        ):
+            return EXCLUSION_ROUTE_DISABLED
+        return None
+
     def _apply_disabled_providers(
         self,
         adapters: list[tuple[BaseAdapter, float]],
@@ -1923,28 +1943,28 @@ class FixedRouter:
         dispatch (``RoutingRequestOptions.batch``): it serves batch work only, so
         interactive selection, every fallback loop and every other reader of
         the effective weights (RouteWise's and the hybrid layer's snapshot, the
-        admin console's last-usable-route guard) skips it through the same
-        ``weight > 0`` gates. The flag is passed, never read from the request
-        context, so a reader that does not say it is batch work cannot pick one.
+        admin console's last-usable-route guard, experiments' route table) skips
+        it through the same ``weight > 0`` gates. The flag is passed, never read
+        from the request context, so a reader that does not say it is batch work
+        cannot pick one.
         """
-        resolver = self.disabled_provider_resolver
-        route_states = self.route_state_resolver if model_id is not None else None
         zero_lab_routes = not batch and any(is_lab_route(adapter) for adapter, _ in adapters)
-        if resolver is None and route_states is None and not zero_lab_routes:
+        if (
+            self.disabled_provider_resolver is None
+            and (self.route_state_resolver is None or model_id is None)
+            and not zero_lab_routes
+        ):
             return adapters
-        result: list[tuple[BaseAdapter, float]] = []
-        for adapter, weight in adapters:
-            if (
-                (resolver is not None and resolver.is_disabled(adapter.config.provider))
-                or (
-                    route_states is not None
-                    and route_states.is_excluded(model_id, route_id_for_adapter(adapter))
-                )
+        return [
+            (
+                adapter,
+                0.0
+                if self.route_admin_exclusion(model_id, adapter)
                 or (zero_lab_routes and is_lab_route(adapter))
-            ):
-                weight = 0.0
-            result.append((adapter, weight))
-        return result
+                else weight,
+            )
+            for adapter, weight in adapters
+        ]
 
     def _get_effective_adapters(
         self, model_id: str, route: RouteConfig, *, batch: bool = False

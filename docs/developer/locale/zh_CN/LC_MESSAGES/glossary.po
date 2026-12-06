@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 20:01+0000\n"
+"POT-Creation-Date: 2026-12-06 01:56+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.19.0\n"
+"Generated-By: Babel 2.18.0\n"
 
 #: ../developer/glossary.md:1
 msgid "Glossary"
@@ -214,10 +214,22 @@ msgid ""
 msgstr "为模型的其他路由无法及时开始处理的请求预留的路由。见[排队等待卸载](routing.md#queue-wait-offload)。"
 
 #: ../developer/glossary.md:78
+msgid "Experiment"
+msgstr "实验"
+
+#: ../developer/glossary.md:79
+msgid ""
+"A sampled share of one model's requests run again, in shadow, with one "
+"part of the gateway changed (the experiment's variant). The shadows' "
+"answers are thrown away and their outcomes compared with what users got. "
+"See [Experiments](experiments.md)."
+msgstr "一个模型的一部分抽样请求以影子方式再运行一次，并改动网关的某一部分（即实验的变体）。影子请求的回答会被丢弃，其结果与用户得到的结果相比较。见[实验](experiments.md)。"
+
+#: ../developer/glossary.md:84
 msgid "Routing file"
 msgstr "路由配置文件（routing file）"
 
-#: ../developer/glossary.md:79
+#: ../developer/glossary.md:85
 msgid ""
 "The optional `ROUTING_POLICY` setting: the default router, health-probe "
 "settings and a local/remote weight split. See [The routing "
@@ -226,45 +238,45 @@ msgstr ""
 "可选的 `ROUTING_POLICY` 设置项：默认 "
 "router、健康探测设置和本地/远端权重划分。见[路由文件](configuration.md#the-routing-file)。"
 
-#: ../developer/glossary.md:83
+#: ../developer/glossary.md:89
 msgid "Accounts and sign-in"
 msgstr "账号与登录"
 
-#: ../developer/glossary.md:85
+#: ../developer/glossary.md:91
 msgid "Single sign-on (SSO)"
 msgstr "单点登录（SSO）"
 
-#: ../developer/glossary.md:86
+#: ../developer/glossary.md:92
 msgid ""
 "Signing in to the console with an account an organization manages, "
 "instead of a password kept by the gateway. See [Single Sign-On](sso.md)."
 msgstr "用机构管理的账号登录控制台，而不是用网关保存的密码。见[单点登录](sso.md)。"
 
-#: ../developer/glossary.md:89
+#: ../developer/glossary.md:95
 msgid "Identity provider"
 msgstr "身份提供方（identity provider）"
 
-#: ../developer/glossary.md:90
+#: ../developer/glossary.md:96
 msgid ""
 "The organization's system that signs its members in and tells the "
 "gateway, over OpenID Connect (OIDC), who they are."
 msgstr "机构用来让成员登录、并通过 OpenID Connect（OIDC）告诉网关他们是谁的系统。"
 
-#: ../developer/glossary.md:93
+#: ../developer/glossary.md:99
 msgid "Link"
 msgstr "关联（link）"
 
-#: ../developer/glossary.md:94
+#: ../developer/glossary.md:100
 msgid ""
 "The record that lets an identity at an identity provider sign in to one "
 "account. An account can hold links to several identity providers."
 msgstr "让身份提供方中的某个身份登录到某个账号的记录。一个账号可以关联多个身份提供方。"
 
-#: ../developer/glossary.md:97
+#: ../developer/glossary.md:103
 msgid "API key authorization"
 msgstr "API key 授权（API key authorization）"
 
-#: ../developer/glossary.md:98
+#: ../developer/glossary.md:104
 msgid ""
 "A user approving an application in the console, after which the "
 "application receives an API key on the user's own account. [API Key "
@@ -274,57 +286,57 @@ msgstr ""
 "用户在控制台中批准某个应用，随后该应用得到用户自己账号上的一个 API key。[API key 授权](api-key-"
 "authorization.md)说明如何允许一个应用。"
 
-#: ../developer/glossary.md:102
+#: ../developer/glossary.md:108
 msgid "Organization"
 msgstr "机构（organization）"
 
-#: ../developer/glossary.md:103
+#: ../developer/glossary.md:109
 msgid ""
 "A record that owns SSO connections and the accounts of its members, with "
 "a monthly limit and its own administrators. "
 "[Organizations](organizations.md) explains how to set one up."
 msgstr "一条记录，拥有若干 SSO 连接和成员的账号，带有每月上限和自己的管理员。设置方法见[机构](organizations.md)。"
 
-#: ../developer/glossary.md:107
+#: ../developer/glossary.md:113
 msgid "SSO connection"
 msgstr "SSO 连接（SSO connection）"
 
-#: ../developer/glossary.md:108
+#: ../developer/glossary.md:114
 msgid ""
 "One entry of `SSO_PROVIDERS`, seen from the organization that owns it. A "
 "connection belongs to one organization at most."
 msgstr "从拥有它的机构来看，`SSO_PROVIDERS` 里的一个条目。一个连接最多属于一个机构。"
 
-#: ../developer/glossary.md:111
+#: ../developer/glossary.md:117
 msgid "Member"
 msgstr "成员（member）"
 
-#: ../developer/glossary.md:112
+#: ../developer/glossary.md:118
 msgid ""
 "An account that belongs to an organization: it has an email in the "
 "`domains` of an SSO connection of the organization, and a link through "
 "that connection."
 msgstr "属于某个机构的账号：它的邮箱在该机构某个 SSO 连接的 `domains` 之内，并且有通过这个连接建立的关联。"
 
-#: ../developer/glossary.md:115
+#: ../developer/glossary.md:121
 msgid "Organization administrator"
 msgstr "机构管理员（organization administrator）"
 
-#: ../developer/glossary.md:116
+#: ../developer/glossary.md:122
 msgid ""
 "A member that sees the usage of the organization's members and manages "
 "them. The role is separate from the `admin` role of the deployment."
 msgstr "能查看本机构成员的用量并管理成员的成员。这个角色与部署的 `admin` 角色互相独立。"
 
-#: ../developer/glossary.md:119
+#: ../developer/glossary.md:125
 msgid "Deployments"
 msgstr "部署"
 
-#: ../developer/glossary.md:121
+#: ../developer/glossary.md:127
 msgid "Distribution"
 msgstr "发行版（distribution）"
 
-#: ../developer/glossary.md:122
+#: ../developer/glossary.md:128
 msgid ""
 "One deployment's code, assets and Compose settings, kept in "
 "`distributions/<name>/`. Its application settings (identity, branding, "
@@ -334,21 +346,21 @@ msgstr ""
 "一个部署的代码、资源和 Compose 设置，放在 `distributions/<name>/` "
 "中。它的应用设置（站点信息、品牌、模型目录）保存在数据库里。`distributions/example/` 是教程。"
 
-#: ../developer/glossary.md:126
+#: ../developer/glossary.md:132
 msgid "Overlay"
 msgstr "overlay"
 
-#: ../developer/glossary.md:127
+#: ../developer/glossary.md:133
 msgid ""
 "The `distributions/<name>/` directory itself, mounted over the neutral "
 "image instead of built into it."
 msgstr "`distributions/<name>/` 目录本身，它挂载在中立镜像之上，而不是构建进镜像。"
 
-#: ../developer/glossary.md:130
+#: ../developer/glossary.md:136
 msgid "Manifest"
 msgstr "manifest"
 
-#: ../developer/glossary.md:131
+#: ../developer/glossary.md:137
 msgid ""
 "The retired configuration file `distributions/<name>/distribution.yaml`. "
 "Its settings now live in Admin's `SITE_CONFIGURATION` document; nothing "
@@ -357,21 +369,21 @@ msgstr ""
 "已停用的配置文件 `distributions/<name>/distribution.yaml`。其中的设置现在位于 Admin 的 "
 "`SITE_CONFIGURATION` 文档中，任何程序都不再读取这个文件。"
 
-#: ../developer/glossary.md:135
+#: ../developer/glossary.md:141
 msgid "Operational store"
 msgstr "运行数据存储（operational store）"
 
-#: ../developer/glossary.md:136
+#: ../developer/glossary.md:142
 msgid ""
 "The Postgres tables that hold accounts, API keys and everything changed "
 "in the admin console."
 msgstr "保存账号、API key 以及在管理控制台中所做的一切修改的 Postgres 表。"
 
-#: ../developer/glossary.md:139
+#: ../developer/glossary.md:145
 msgid "Setting"
 msgstr "设置项（setting）"
 
-#: ../developer/glossary.md:140
+#: ../developer/glossary.md:146
 #, python-brace-format
 msgid ""
 "A value the gateway reads by name, such as `SMTP_PASSWORD` or a `${VAR}` "
@@ -384,11 +396,11 @@ msgstr ""
 " Settings 标签页上编辑；环境变量只提供初始值。见[存储在数据库中的设置项](configuration.md#settings-"
 "stored-in-the-database)。"
 
-#: ../developer/glossary.md:146
+#: ../developer/glossary.md:152
 msgid "Live group"
 msgstr "实时配置组"
 
-#: ../developer/glossary.md:147
+#: ../developer/glossary.md:153
 msgid ""
 "Settings the gateway applies together without a restart once an operator "
 "activates the group: every backend process validates the set, switches to"
@@ -400,11 +412,11 @@ msgstr ""
 "`alerts.runtime` 这一组。见[无需重启即可生效的设置项](configuration.md#settings-that-"
 "apply-without-a-restart)。"
 
-#: ../developer/glossary.md:152
+#: ../developer/glossary.md:158
 msgid "First-run setup"
 msgstr "首次运行设置（first-run setup）"
 
-#: ../developer/glossary.md:153
+#: ../developer/glossary.md:159
 msgid ""
 "How a new deployment gets its first administrator: the backend logs a "
 "one-time setup code, and whoever enters it on the console's `/setup` page"
@@ -414,21 +426,21 @@ msgstr ""
 "新部署获得第一位管理员的方式：后端在日志里输出一次性设置码，在控制台 `/setup` "
 "页面输入该设置码的人即可创建账号。见[首次运行设置](installation.md#first-run-setup)。"
 
-#: ../developer/glossary.md:157
+#: ../developer/glossary.md:163
 msgid "Runtime model"
 msgstr "运行时模型（runtime model）"
 
-#: ../developer/glossary.md:158
+#: ../developer/glossary.md:164
 msgid ""
 "A model created in the admin console instead of the model registry. It "
 "exists only in the operational store."
 msgstr "在管理控制台中创建、而不是在模型注册表中定义的模型。它只存在于运行数据存储中。"
 
-#: ../developer/glossary.md:161
+#: ../developer/glossary.md:167
 msgid "Console"
 msgstr "控制台（console）"
 
-#: ../developer/glossary.md:162
+#: ../developer/glossary.md:168
 msgid ""
 "The Next.js web app: sign-up and sign-in, the user dashboard, the "
 "playground and the admin console. It also forwards API paths to the "
@@ -437,21 +449,21 @@ msgstr ""
 "Next.js 网页应用：注册和登录、用户仪表盘、对话调试页（playground）和管理控制台。它还会把 API 路径转发给网关，见[公开路径表"
 "](public-path-table.md)。"
 
-#: ../developer/glossary.md:166
+#: ../developer/glossary.md:172
 msgid "Site UI module"
 msgstr "Site UI 模块（Site UI module）"
 
-#: ../developer/glossary.md:167
+#: ../developer/glossary.md:173
 msgid ""
 "A distribution's own React components for the public pages, compiled into"
 " its console image. See [Site UI Modules](site-ui-modules.md)."
 msgstr "发行版为公开页面编写的 React 组件，编译进它自己的控制台镜像。见 [Site UI 模块](site-ui-modules.md)。"
 
-#: ../developer/glossary.md:170
+#: ../developer/glossary.md:176
 msgid "Backend extension"
 msgstr "后端扩展（后端 extension）"
 
-#: ../developer/glossary.md:171
+#: ../developer/glossary.md:177
 msgid ""
 "A trusted Python module loaded at startup to add an adapter kind, a Cloud"
 " Agent access rule or a quota source. See [Backend Extensions](backend-"
@@ -533,3 +545,16 @@ msgstr ""
 #~ " to several identity providers."
 #~ msgstr "一条记录，表示某个身份提供方上的身份登录到某个账号。一个账号可以关联多个身份提供方。"
 
+#~ msgid "Mirror test"
+#~ msgstr "镜像测试"
+
+#~ msgid ""
+#~ "A test that copies a sampled share"
+#~ " of one model's requests to another"
+#~ " target, throws the copies' answers "
+#~ "away, and compares their outcomes with"
+#~ " what users got. See [Traffic "
+#~ "mirroring](traffic-mirroring.md)."
+#~ msgstr ""
+#~ "一种测试：把一个模型的一部分抽样请求复制到另一个目标，丢弃副本的回答，并把副本的结果与用户实际得到的结果相比较。见[流量镜像"
+#~ "](traffic-mirroring.md)。"

@@ -55,6 +55,7 @@ TargetType = Literal[
     "broadcast",
     "organization",
     "user_tag",
+    "experiment",
 ]
 
 ACTOR_TYPES: frozenset[str] = frozenset(get_args(ActorType))
@@ -171,6 +172,11 @@ class AuditTarget:
     def organization(cls, organization_id: str) -> AuditTarget:
         """An organization, by its id."""
         return cls("organization", organization_id)
+
+    @classmethod
+    def experiment(cls, experiment_id: str) -> AuditTarget:
+        """An experiment, by its id."""
+        return cls("experiment", experiment_id)
 
 
 @dataclass(frozen=True, slots=True)

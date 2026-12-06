@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.experiments.context import ExperimentFork
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.routing_info import RoutingInfo
+from serving.utils import context as req_ctx
 
 
 @pytest.fixture
@@ -89,6 +91,75 @@ def test_schedule_log_noop_when_log_store_is_none():
     cl_logger = CompletionsLogger(log_store=None)
     cl_logger.schedule_log("rid", {"request_id": "rid"})
     # Nothing to assert beyond "did not raise".
+
+
+# -- rows of a request an experiment sampled (serving/experiments/) ------------
+
+FORK = ExperimentFork(experiment_id="e1", experiment_version=3, shadow_request_id="shd_1")
+TAG = {"id": "e1", "version": 3, "shadow_request_id": "shd_1"}
+
+
+def _sampled() -> None:
+    """Mark the current request as one an experiment sampled, as the copy point does."""
+    req_ctx.update({req_ctx.EXPERIMENT_FORK: FORK})
+
+
+@pytest.mark.asyncio
+async def test_a_sampled_requests_row_is_tagged_and_seen_before_it_is_queued(cl_logger, log_store):
+    seen: list[tuple[ExperimentFork, str, dict, int]] = []
+    cl_logger.set_log_observer(
+        lambda fork, request_id, data: seen.append(
+            (fork, request_id, data, log_store.log_request.await_count)
+        )
+    )
+    _sampled()
+    log_data = {"request_id": "rid-1", "status_code": 200, "metadata": {"endpoint_id": "a:1"}}
+    cl_logger.schedule_log("rid-1", log_data)
+    await cl_logger.stop()
+
+    # Handed the sample's mark and the tagged payload, before its row was written.
+    [(fork, request_id, data, written_before)] = seen
+    assert (fork, request_id, written_before) == (FORK, "rid-1", 0)
+    assert data["metadata"] == {"endpoint_id": "a:1", "experiment": TAG}
+    # The row names the sample too, and the handler's payload is left as built.
+    log_store.log_request.assert_awaited_once()
+    assert log_store.log_request.await_args.kwargs["metadata"]["experiment"] == TAG
+    assert log_data["metadata"] == {"endpoint_id": "a:1"}
+
+
+@pytest.mark.asyncio
+async def test_a_request_no_experiment_sampled_is_neither_tagged_nor_observed(cl_logger, log_store):
+    seen: list[str] = []
+    cl_logger.set_log_observer(lambda fork, request_id, data: seen.append(request_id))
+    cl_logger.schedule_log("rid-1", {"request_id": "rid-1", "metadata": {"endpoint_id": "a:1"}})
+    await cl_logger.stop()
+    assert seen == []
+    assert log_store.log_request.await_args.kwargs["metadata"] == {"endpoint_id": "a:1"}
+
+
+@pytest.mark.asyncio
+async def test_an_observer_that_fails_never_keeps_a_row_from_being_written(cl_logger, log_store):
+    def _broken(fork, request_id, data):
+        raise RuntimeError("observer broke")
+
+    cl_logger.set_log_observer(_broken)
+    _sampled()
+    cl_logger.schedule_log("rid-1", {"request_id": "rid-1"})
+    await cl_logger.stop()
+    log_store.log_request.assert_awaited_once()
+    assert log_store.log_request.await_args.kwargs["metadata"] == {"experiment": TAG}
+
+
+@pytest.mark.asyncio
+async def test_the_observer_sees_rows_even_without_a_log_store():
+    seen: list[str] = []
+    cl_logger = CompletionsLogger(log_store=None)
+    cl_logger.set_log_observer(lambda fork, request_id, data: seen.append(request_id))
+    _sampled()
+    cl_logger.schedule_log("rid-1", {"request_id": "rid-1"})
+    cl_logger.set_log_observer(None)
+    cl_logger.schedule_log("rid-2", {"request_id": "rid-2"})
+    assert seen == ["rid-1"]
 
 
 # -- record_routing_observation --------------------------------------------

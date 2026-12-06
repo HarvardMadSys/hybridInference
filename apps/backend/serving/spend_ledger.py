@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Any
 
 from serving import quota
 from serving.accounting import Money, get_accounting_policy
+from serving.experiments import isolation
 from serving.observability import detached_tasks
 from serving.observability.tracked_tasks import tracked_task
 from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown
@@ -668,9 +669,12 @@ class SpendLedger:
         A cost above :data:`MAX_REQUEST_COST_USD` cannot be a real request's: it
         is recorded as that ceiling, and logged and alerted for an operator.
         *cost_usd* is in the ledger currency, as is the ceiling it is held to
-        (:func:`max_request_cost`).
+        (:func:`max_request_cost`). Nothing is recorded under an experiment's
+        shadow, which charges no one (:mod:`serving.experiments.isolation`).
         """
         if not user_id or not cost_usd > 0:
+            return None
+        if isolation.breach(isolation.SPEND):
             return None
         policy = get_accounting_policy()
         cost_usd = policy.number(capped_cost(user_id, cost_usd, api_key_id=api_key_id))

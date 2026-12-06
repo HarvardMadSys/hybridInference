@@ -52,6 +52,7 @@ describe('AdminTabNav', () => {
       ['Recent Requests', '/dashboard/admin/requests'],
       ['Providers', '/dashboard/admin/providers'],
       ['Routing', '/dashboard/admin/routing'],
+      ['Experiments', '/dashboard/admin/experiments'],
       ['Batches', '/dashboard/admin/batches'],
       ['Log', '/dashboard/admin/log'],
       ['Announcements', '/dashboard/admin/announcements'],
@@ -78,6 +79,19 @@ describe('AdminTabNav', () => {
       pathname = path;
       render(<AdminTabNav />);
       expect(screen.getByRole('link', { name: 'Routing' })).toHaveAttribute('aria-current', 'page');
+      cleanup();
+    }
+  });
+
+  it('marks Experiments as the tab shown on the experiments and on their results', () => {
+    for (const path of ['/dashboard/admin/experiments', '/dashboard/admin/experiments/results']) {
+      pathname = path;
+      render(<AdminTabNav />);
+      expect(screen.getByRole('link', { name: 'Experiments' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+      expect(screen.getByRole('link', { name: 'Routing' })).not.toHaveAttribute('aria-current');
       cleanup();
     }
   });

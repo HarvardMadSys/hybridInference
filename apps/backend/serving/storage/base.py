@@ -3108,9 +3108,10 @@ class LogStore(ABC):
     async def hard_delete_user_data(self, user_id: str) -> dict[str, int]:
         """Permanently delete LogStore-owned rows for a user.
 
-        Wipes ``api_logs`` and ``email_broadcast_recipients`` rows referencing
-        *user_id*.  Returns ``{table_name: row_count}`` (implementations that
-        cannot return per-statement counts may return ``{}``).
+        Wipes ``api_logs``, ``experiment_results`` and
+        ``email_broadcast_recipients`` rows referencing *user_id*.  Returns
+        ``{table_name: row_count}`` (implementations that cannot return
+        per-statement counts may return ``{}``).
 
         Must establish the erasure fence (issue #1421) **before or atomically
         with** the destructive log purge, so once this method returns there is

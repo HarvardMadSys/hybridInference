@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from serving.batch.scheduler import BatchScheduler
     from serving.config.batch_routes import BatchRouteResolver
     from serving.config.disabled_providers import DisabledProviderResolver
+    from serving.config.experiments import ExperimentResolver
     from serving.config.lab_machines import LabMachineResolver
     from serving.config.model_concurrency import ModelConcurrencyResolver
     from serving.config.model_visibility import ModelVisibilityResolver
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
     from serving.config.route_states import RouteStateResolver
     from serving.config.routewise_model_settings import RouteWiseSettingsResolver
     from serving.config.weight_overrides import WeightOverrideResolver
+    from serving.experiments.runner import ExperimentRunner
     from serving.observability.alert_rules import AlertEngine
     from serving.pricing_sources.sync import PricingSyncService
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
@@ -90,6 +92,7 @@ if TYPE_CHECKING:
     from serving.storage.batch_store import BatchStore
     from serving.storage.batch_webhook_store import BatchWebhookStore
     from serving.storage.database import DatabaseLogger
+    from serving.storage.experiment_store import ExperimentStore
     from serving.storage.responses_store import ResponseStore
 
     from .concurrency import UserConcurrencyLimiter
@@ -119,6 +122,14 @@ class AppServices:
     disabled_provider_resolver: DisabledProviderResolver | None = None
     route_state_resolver: RouteStateResolver | None = None
     offload_route_resolver: OffloadRouteResolver | None = None
+    # Experiments (serving/config/experiments.py) and their results
+    # (serving/storage/experiment_store.py); both absent without a database.
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_store: ExperimentStore | None = None
+    # The experiments' shadows of this process's sampled requests
+    # (serving/experiments/), started once the services are built; absent
+    # without a database.
+    experiment_runner: ExperimentRunner | None = None
     batch_route_resolver: BatchRouteResolver | None = None
     # The lab machine switches lab routes need for batch work (also held by
     # ``batch_route_resolver``, which applies them).
@@ -148,6 +159,7 @@ class AppServices:
     disabled_provider_refresh_task: Any | None = None
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
+    experiment_refresh_task: Any | None = None
     routing_sync: Any | None = None
 
 
@@ -524,6 +536,8 @@ async def _session_account(
         "status": user_row["status"],
         # Per-user override of the role's concurrency cap (None: the role's).
         "max_concurrent_requests": user_row.get("max_concurrent_requests"),
+        # When the account consented to research use, or None.
+        "research_consent_at": user_row.get("research_consent_at"),
         # The auth session this token was issued for; ``auth_sessions.sid``.
         "sid": payload.get("sid"),
         # The account's user tags, with the concurrency cap and model
