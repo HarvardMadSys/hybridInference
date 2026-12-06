@@ -3112,7 +3112,11 @@ class ExperimentItem(BaseModel):
     another process's save reaches it within seconds. ``warnings`` name what an
     administrator should know before running it: ``new_upstream``,
     ``staging_target``, ``text_not_stored``, ``circuit_open`` and
-    ``unpriced_target``.
+    ``unpriced_target``. ``isolation_breaches`` counts, by kind, the writes of
+    the experiment's shadows that this process's isolation guards stopped
+    since it started (``api_log``, ``spend``, ``shared_spend``,
+    ``response_save``, ``rejection``): a wiring fault to report, which each
+    process also logs once per kind as ``experiment_isolation_breach``.
     """
 
     experiment_id: str
@@ -3142,6 +3146,7 @@ class ExperimentItem(BaseModel):
     shadow_endpoints: list[str] = Field(default_factory=list)
     effective_max_in_flight: int
     applied_here: bool
+    isolation_breaches: dict[str, int] = Field(default_factory=dict)
     spend_today: ExperimentSpend | None = None
 
 

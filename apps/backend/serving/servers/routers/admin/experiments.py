@@ -35,14 +35,10 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
-from routing.routers import EXCLUSION_PROVIDER_DISABLED
-from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
 from serving.audit import AuditActor, AuditTarget
 from serving.config.experiments import (
     DEFAULT_EXPIRY,
@@ -77,11 +73,10 @@ from serving.config.experiments import (
     widens,
 )
 from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
-from serving.config.settings import VALID_ROLES, get_settings
+from serving.config.settings import get_settings
 from serving.exceptions import AdminConfirmationRequiredError
-from serving.model_access import baseline_required_role
-from serving.pricing import PricingUnavailableError, effective_pricing
-from serving.reserved_models import reserved_models
+from serving.experiments import isolation
+from serving.experiments.variants import VariantCheck, check_variant, load_inventory
 from serving.schemas_admin import (
     DeleteExperimentResponse,
     ExperimentCapsSpec,
@@ -295,318 +290,6 @@ async def _stored_settings(op_store: Any) -> ExperimentSettings:
     return _settings_from_rows(await _stored_setting_rows(op_store))
 
 
-# -- what a target reaches ----------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class _Route:
-    """One route of a model as routing sees it now."""
-
-    model_id: str
-    route_id: str
-    endpoint_id: str
-    adapter: Any
-    #: Effective: weight overrides applied, and 0 while an administrator has
-    #: taken the route out of service.
-    weight: float
-    #: Why an administrator took it out of service, or None.
-    exclusion: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class _Inventory:
-    """The route table, the models that serve users, and the upstreams they use."""
-
-    routes: Mapping[str, list[_Route]]
-    #: The models users' requests reach: every one but those only administrators
-    #: may use, and any of those reserved for an application, which serves
-    #: that application's users whatever role the model requires.
-    serves_users: frozenset[str]
-    #: Each upstream (engine or provider key) to the routes serving users through it.
-    user_upstreams: Mapping[str, frozenset[int]]
-    #: The endpoint ids of the routes of the models that serve users, whatever
-    #: their weight: routing keeps health, claims and circuit alerts by these.
-    user_endpoint_ids: frozenset[str]
-
-
-def _is_composite(adapter: Any) -> bool:
-    # Read as the literal True, as LeafBackend reads it: a test double answers
-    # any attribute with a truthy Mock.
-    return getattr(adapter, "reports_leg_outcomes", False) is True
-
-
-def _route_keys(adapter: Any) -> list[str]:
-    """The provider keys a route sends, as its key pool holds them now."""
-    pool = getattr(adapter, "_key_pool", None)
-    snapshot = getattr(pool, "snapshot_keys", None)
-    if callable(snapshot):
-        keys: list[Any] = list(snapshot())
-    else:
-        config = adapter.config
-        keys = [*(getattr(config, "api_keys", None) or []), getattr(config, "api_key", None)]
-    return [key.strip() for key in keys if isinstance(key, str) and key.strip()]
-
-
-def _upstreams(adapter: Any) -> frozenset[str]:
-    """The capacity a route draws on, as labels two routes share when they share it.
-
-    A self-hosted engine is one server however many routes reach it, known by
-    host and port as the upstream limiter knows it. A provider's capacity is
-    metered per key; a route without a key shares its origin's.
-    """
-    config = adapter.config
-    base_url = getattr(config, "base_url", None)
-    deployment_type = getattr(config, "deployment_type", "auto")
-    try:
-        local = is_local_endpoint(base_url, deployment_type=deployment_type)
-    except ValueError:
-        local = False
-    if local:
-        return frozenset({f"engine:{engine_address(base_url)}"})
-    keys = _route_keys(adapter)
-    if keys:
-        return frozenset(f"key:{key_fingerprint(key)}" for key in keys)
-    return frozenset({f"origin:{engine_address(base_url)}"})
-
-
-def _host(adapter: Any) -> str:
-    try:
-        return (urlsplit(getattr(adapter.config, "base_url", "") or "").hostname or "").lower()
-    except ValueError:
-        return ""
-
-
-def _unpriced(adapter: Any) -> bool:
-    """Whether a route's price is missing or zero, so no budget can count its copies."""
-    try:
-        prices = effective_pricing(adapter.config)
-    except PricingUnavailableError:
-        return False  # Priced from a source that is not loaded yet.
-    except Exception:
-        return False
-    if not prices:
-        return True
-    for value in prices.values():
-        try:
-            if float(value) > 0:
-                return False
-        except (TypeError, ValueError):
-            continue
-    return True
-
-
-def _route_table(services: Any) -> dict[str, list[_Route]]:
-    """Every published model's routes, by canonical model id."""
-    router_ = services.router
-    exclusion_of = getattr(router_, "route_admin_exclusion", None)
-    table: dict[str, list[_Route]] = {}
-    for route in router_.iter_effective_routes():
-        model_id = route.canonical_model_id
-        table[model_id] = [
-            _Route(
-                model_id=model_id,
-                route_id=route_id_for_adapter(adapter),
-                endpoint_id=endpoint_id_for_adapter(adapter),
-                adapter=adapter,
-                weight=float(weight),
-                exclusion=exclusion_of(model_id, adapter) if callable(exclusion_of) else None,
-            )
-            for adapter, weight in route.adapters
-        ]
-    return table
-
-
-async def _inventory(services: Any, op_store: Any) -> _Inventory:
-    table = _route_table(services)
-    overrides = {
-        str(row["model_id"]): row["required_role"]
-        for row in await op_store.list_model_visibility_overrides()
-    }
-    route_configs = getattr(services.router, "routes", {})
-    reserved = reserved_models()
-    serves_users: set[str] = set()
-    for model_id in table:
-        config = route_configs.get(model_id)
-        role = baseline_required_role(config) if config is not None else "free"
-        override = overrides.get(model_id)
-        if override is not None:
-            # An unknown stored role fails closed, as the visibility resolver reads it.
-            role = override if override in VALID_ROLES else "admin"
-        # A request from an application a model is reserved for is not held to
-        # the model's role (serving.model_access), so such a model serves users.
-        if role != "admin" or reserved.get(model_id):
-            serves_users.add(model_id)
-    user_upstreams: dict[str, set[int]] = {}
-    user_endpoint_ids: set[str] = set()
-    for model_id, routes in table.items():
-        if model_id not in serves_users:
-            continue
-        for route in routes:
-            user_endpoint_ids.add(route.endpoint_id)
-            if route.weight > 0:
-                for upstream in _upstreams(route.adapter):
-                    user_upstreams.setdefault(upstream, set()).add(id(route.adapter))
-    return _Inventory(
-        routes=table,
-        serves_users=frozenset(serves_users),
-        user_upstreams={k: frozenset(v) for k, v in user_upstreams.items()},
-        user_endpoint_ids=frozenset(user_endpoint_ids),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _VariantCheck:
-    """Whether an experiment's variant is usable, what it reaches, and what to know about it."""
-
-    problem: str | None = None
-    endpoints: tuple[str, ...] = ()
-    warnings: tuple[str, ...] = ()
-
-
-def _shared_endpoint(routes: list[_Route], inventory: _Inventory) -> str | None:
-    """Why a router target's routes would share routing state with users' routes, or None."""
-    for route in routes:
-        if route.endpoint_id in inventory.user_endpoint_ids:
-            return (
-                f"The target model's route {route.route_id!r} has the endpoint id "
-                f"{route.endpoint_id!r}, which a route of a model users reach also has; "
-                "routing keeps health, claims and circuit alerts by endpoint id, so the "
-                "target's router would act on that route. Give the target's route an "
-                "endpoint id of its own"
-            )
-    return None
-
-
-def _reached_routes(
-    target: EngineTarget, routes: list[_Route], inventory: _Inventory
-) -> tuple[list[_Route], str | None]:
-    """The routes a shadow may reach, and why it cannot, if it cannot."""
-    if target.mode == "router":
-        if target.model in inventory.serves_users:
-            return [], (
-                "A router target must be a model only administrators may use, and not one "
-                "reserved for an application: its router learns from the shadows, and must "
-                "not route anyone's requests on that"
-            )
-        shared = _shared_endpoint(routes, inventory)
-        if shared is not None:
-            return [], shared
-        live = [route for route in routes if route.weight > 0]
-        if not live:
-            return [], "The target model has no route with a weight above 0"
-        return live, None
-    if target.route_id is None:
-        live = [route for route in routes if route.weight > 0 and not _is_composite(route.adapter)]
-        if not live:
-            return [], "The target model has no route with a weight above 0 to send shadows to"
-        return live, None
-    matches = [route for route in routes if route.route_id == target.route_id]
-    if not matches:
-        return [], f"The target model has no route {target.route_id!r}"
-    if len(matches) > 1:
-        return [], (
-            f"Several of the target model's routes are named {target.route_id!r}; "
-            "give them unique endpoint ids first"
-        )
-    route = matches[0]
-    if route.exclusion == EXCLUSION_PROVIDER_DISABLED:
-        return matches, "The target route's provider is disabled"
-    if route.exclusion is not None:
-        return matches, "The target route is disabled"
-    if _is_composite(route.adapter):
-        return matches, (
-            "The target route sends each request to several endpoints; "
-            "send shadows to one of them instead"
-        )
-    return matches, None
-
-
-def _shared_capacity(reached: list[_Route], inventory: _Inventory) -> str | None:
-    """Why shadows sent to *reached* would compete with users' requests, or None."""
-    if any(route.weight > 0 and route.model_id in inventory.serves_users for route in reached):
-        return (
-            "The target already serves users' requests, so shadows would compete with them; "
-            "give it weight 0, or set allow_shared_capacity to accept that"
-        )
-    own = {id(route.adapter) for route in reached}
-    for route in reached:
-        for upstream in _upstreams(route.adapter):
-            if inventory.user_upstreams.get(upstream, frozenset()) - own:
-                return (
-                    "The target shares a provider key or an engine with routes that serve "
-                    "users' requests, so shadows would compete with them; give it its own, "
-                    "or set allow_shared_capacity to accept that"
-                )
-    return None
-
-
-def _warnings(
-    services: Any,
-    experiment: Experiment,
-    source: list[_Route],
-    reached: list[_Route],
-    *,
-    text_storage: bool,
-) -> tuple[str, ...]:
-    warnings: list[str] = []
-    source_hosts = {_host(route.adapter) for route in source if route.weight > 0}
-    if any(_host(route.adapter) not in source_hosts for route in reached):
-        warnings.append("new_upstream")
-    if any(getattr(route.adapter, "registered_kind", None) == "staging" for route in reached):
-        warnings.append("staging_target")
-    if experiment.store_text and not text_storage:
-        warnings.append("text_not_stored")
-    registry = getattr(services.router, "endpoint_health_registry", None)
-    circuit_state = getattr(registry, "circuit_state", None)
-    if callable(circuit_state) and any(
-        circuit_state(route.endpoint_id) == "open" for route in reached
-    ):
-        warnings.append("circuit_open")
-    if experiment.caps.daily_budget_usd is not None and any(
-        _unpriced(route.adapter) for route in reached
-    ):
-        warnings.append("unpriced_target")
-    return tuple(warnings)
-
-
-def _check_engine(
-    services: Any,
-    experiment: Experiment,
-    variant: EngineVariant,
-    source: list[_Route],
-    inventory: _Inventory,
-    *,
-    text_storage: bool,
-) -> _VariantCheck:
-    target = variant.target
-    routes = inventory.routes.get(target.model)
-    if routes is None:
-        return _VariantCheck(problem=f"The target model {target.model!r} does not exist")
-    reached, problem = _reached_routes(target, routes, inventory)
-    if problem is None and not experiment.allow_shared_capacity:
-        problem = _shared_capacity(reached, inventory)
-    return _VariantCheck(
-        problem=problem,
-        endpoints=tuple(sorted({route.endpoint_id for route in reached})),
-        warnings=_warnings(services, experiment, source, reached, text_storage=text_storage),
-    )
-
-
-def _check_variant(
-    services: Any, experiment: Experiment, inventory: _Inventory, *, text_storage: bool
-) -> _VariantCheck:
-    """Whether *experiment* can run here now: its source exists and its variant is usable."""
-    source = inventory.routes.get(experiment.source_model)
-    if source is None:
-        return _VariantCheck(problem=f"The source model {experiment.source_model!r} does not exist")
-    variant = experiment.variant
-    if isinstance(variant, EngineVariant):
-        return _check_engine(
-            services, experiment, variant, source, inventory, text_storage=text_storage
-        )
-    return _VariantCheck(problem=f"Variants of kind {variant.kind!r} cannot run here")
-
-
 def _canonical_problem(services: Any, model_id: str, label: str) -> str | None:
     """Why *model_id* cannot name a model here (an alias), or None."""
     canonical_id = getattr(services.router, "canonical_id", None)
@@ -677,7 +360,7 @@ def _variant_from_spec(spec: ExperimentVariantSpec) -> Variant:
 def _item(
     experiment: Experiment,
     *,
-    check: _VariantCheck,
+    check: VariantCheck,
     resolver: ExperimentResolver,
     enabled: bool,
     spend: Mapping[str, ExperimentSpend] | None,
@@ -735,6 +418,7 @@ def _item(
         shadow_endpoints=list(check.endpoints),
         effective_max_in_flight=experiment.effective_max_in_flight,
         applied_here=record is not None and record.experiment == experiment,
+        isolation_breaches=isolation.breaches(experiment.experiment_id),
         spend_today=(
             None
             if spend is None
@@ -746,12 +430,14 @@ def _item(
 async def _describe(services: Any, op_store: Any, experiment: Experiment) -> ExperimentItem:
     """One experiment's item, read fresh."""
     resolver, store = _require_experiments(services)
-    inventory = await _inventory(services, op_store)
+    inventory = await load_inventory(services.router, op_store)
     settings = await _stored_settings(op_store)
     now = datetime.now(UTC)
     return _item(
         experiment,
-        check=_check_variant(services, experiment, inventory, text_storage=store.persist_text),
+        check=check_variant(
+            services.router, experiment, inventory, text_storage=store.persist_text
+        ),
         resolver=resolver,
         enabled=settings.enabled,
         spend=await _spend(store, [experiment], now=now),
@@ -819,7 +505,7 @@ async def list_experiments(
     experiments = [
         entry.experiment for _, entry in sorted(stored.items()) if entry.experiment is not None
     ]
-    inventory = await _inventory(services, op_store)
+    inventory = await load_inventory(services.router, op_store)
     now = datetime.now(UTC)
     spend = await _spend(store, experiments, now=now)
     return ListExperimentsResponse(
@@ -828,8 +514,8 @@ async def list_experiments(
         experiments=[
             _item(
                 experiment,
-                check=_check_variant(
-                    services, experiment, inventory, text_storage=store.persist_text
+                check=check_variant(
+                    services.router, experiment, inventory, text_storage=store.persist_text
                 ),
                 resolver=resolver,
                 enabled=settings.enabled,
@@ -1087,8 +773,10 @@ async def save_experiment(
             raise HTTPException(status_code=400, detail=problem)
 
     if inactive_reason(experiment, now) is None:
-        inventory = await _inventory(services, op_store)
-        check = _check_variant(services, experiment, inventory, text_storage=store.persist_text)
+        inventory = await load_inventory(services.router, op_store)
+        check = check_variant(
+            services.router, experiment, inventory, text_storage=store.persist_text
+        )
         if check.problem is not None:
             raise HTTPException(status_code=422, detail=check.problem)
         others = (

@@ -15,6 +15,7 @@ from serving.analytics.duplicate_accounts import (
     ScannedWindow,
     gather_duplicate_scan,
 )
+from serving.experiments import isolation
 from serving.storage import (
     admin_view_results,
     alert_history_store,
@@ -255,7 +256,12 @@ class PostgresLogStore(LogStore):
         diverges from the client-requested ``model_id`` (aliasing / rerouting).
         Defaults to ``model_id``. The served endpoint is recovered from the
         routing ``metadata`` and stored alongside it.
+
+        Nothing is written under an experiment's shadow, which keeps its row
+        (:mod:`serving.experiments.isolation`).
         """
+        if isolation.breach(isolation.API_LOG):
+            return
         normalized_usage = normalize_usage(usage)
         usage = normalized_usage if normalized_usage is not None else usage
 

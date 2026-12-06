@@ -135,6 +135,48 @@ async def test_the_two_arms_of_a_sample_may_arrive_in_either_order(world):
     assert rows == 1
 
 
+async def test_a_row_is_dated_by_its_sample_and_keeps_its_first_date(world):
+    pool, tag, (user, _) = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+    sampled = HOUR - timedelta(minutes=5)
+
+    assert await store.record(
+        _sample(experiment_id, "shd-1", user_id=user, shadow=_shadow(), created_at=sampled)
+    )
+    # A later write with another time, or none, leaves the first.
+    assert await store.record(
+        _sample(experiment_id, "shd-1", user_id=user, primary=_ok(10), created_at=HOUR)
+    )
+    assert await store.record(_sample(experiment_id, "shd-1", user_id=user, primary=_ok(10)))
+    assert (await _row(pool, experiment_id, "shd-1"))["created_at"] == sampled
+
+    # Without a time of its own, a row is dated by its first write.
+    before = datetime.now(UTC)
+    assert await store.record(_sample(experiment_id, "shd-2", primary=_ok(10)))
+    dated = (await _row(pool, experiment_id, "shd-2"))["created_at"]
+    assert before - timedelta(seconds=5) <= dated <= datetime.now(UTC) + timedelta(seconds=5)
+
+
+async def test_an_answer_digested_ahead_matches_its_text(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+    chars, digest = store.digest("hello")
+    assert await store.record(
+        _sample(
+            experiment_id,
+            "shd-1",
+            primary=_ok(10, "hello"),
+            shadow=ShadowOutcome(status="ok", response_chars=chars, response_hash=digest),
+        )
+    )
+    row = await _row(pool, experiment_id, "shd-1")
+    assert row["shadow_response_hash"] == row["primary_response_hash"]
+    assert row["shadow_response_chars"] == row["primary_response_chars"] == 5
+    assert row["shadow_response"] is None
+
+
 async def test_text_is_kept_only_when_the_experiment_and_the_deployment_both_allow_it(world):
     pool, tag, _ = world
     experiment_id = f"t-{tag}"

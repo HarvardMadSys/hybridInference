@@ -61,6 +61,7 @@ from serving.batch.admission import has_invalid_unicode
 from serving.batch.attempts import observing
 from serving.batch.targets import TARGET_PATHS
 from serving.exceptions import model_queued_cause, safe_detail_text, scrub_error_for_user
+from serving.experiments.edge import batch_copy
 from serving.pricing import get_pricing_snapshot
 from serving.schemas import ChatCompletionResponse, EmbeddingRequest
 from serving.servers.auth import publish_caller_role
@@ -291,12 +292,26 @@ async def _dispatch(
                 # owner's batch quota, the model's capacity, the lease) holds it.
                 admission=UNTRACKED,
                 batch=BatchAttribution(batch_id, item_id, attempt),
-                timeout_probe=None,
+                # Whether the item's own deadline cut it off: what an online
+                # request's probe says of ``TimeoutMiddleware``'s.
+                timeout_probe=lambda: deadline.cancel_called,
             )
             with deadline:
-                result = await executor(
-                    services, ctx, request_body, app=app, protocol_profile=protocol_profile
-                )
+                # An experiment may copy the item (serving.experiments.edge),
+                # in its own scope and as its owner, as it copies a request.
+                async with batch_copy(
+                    services,
+                    target=target,
+                    body=request_body,
+                    raw_body=lambda: json.dumps(request_body).encode(),
+                    origin=ctx.origin,
+                    user_ctx=user_ctx,
+                    batch=ctx.batch,
+                    timed_out=lambda: deadline.cancel_called,
+                ):
+                    result = await executor(
+                        services, ctx, request_body, app=app, protocol_profile=protocol_profile
+                    )
         except HTTPException as exc:
             if deadline.cancel_called:
                 outcome, uncertain = _TIMED_OUT, True

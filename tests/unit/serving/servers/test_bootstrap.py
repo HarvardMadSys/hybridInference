@@ -1532,6 +1532,116 @@ async def test_shutdown_carries_on_when_the_batch_scheduler_fails_to_stop():
 
 
 @pytest.mark.asyncio
+async def test_experiments_start_with_their_resolver_and_results_and_read_the_request_log():
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from tests.fixtures.experiments import FakeResolver, FakeResultStore, FakeSettings
+
+    logger = CompletionsLogger(log_store=None)
+    router = FixedRouter()
+    response_store = MagicMock()
+    services = AppServices(
+        router=router,
+        db_logger=MagicMock(),
+        runtime_settings=FakeSettings(),
+        completions_logger=logger,
+        responses_store=response_store,
+        experiment_resolver=FakeResolver(),
+        experiment_store=FakeResultStore(),
+    )
+
+    await bootstrap._start_experiments(services)
+    try:
+        runner = services.experiment_runner
+        assert runner is not None
+        assert logger._log_observer == runner.observe_log
+        # A shadow reads the live route table and the user's stored conversations.
+        assert runner._live.router is router
+        assert runner._live.response_store is response_store
+        assert runner._live.pricing_lookup is not None
+    finally:
+        await bootstrap._stop_experiments(services)
+    assert services.experiment_runner is None
+    assert logger._log_observer is None
+
+
+@pytest.mark.asyncio
+async def test_without_their_resolver_or_results_store_experiments_do_not_start():
+    from tests.fixtures.experiments import FakeResolver, FakeResultStore
+
+    for resolver, store in ((None, FakeResultStore()), (FakeResolver(), None)):
+        services = AppServices(
+            router=FixedRouter(),
+            db_logger=MagicMock(),
+            experiment_resolver=resolver,
+            experiment_store=store,
+        )
+        await bootstrap._start_experiments(services)
+        assert services.experiment_runner is None
+
+
+@pytest.mark.asyncio
+async def test_experiments_that_fail_to_start_leave_the_gateway_up(monkeypatch):
+    from serving.experiments import runner
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from tests.fixtures.experiments import FakeResolver, FakeResultStore
+
+    monkeypatch.setattr(runner.ExperimentRunner, "start", AsyncMock(side_effect=RuntimeError("no")))
+    logger = CompletionsLogger(log_store=None)
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=MagicMock(),
+        completions_logger=logger,
+        experiment_resolver=FakeResolver(),
+        experiment_store=FakeResultStore(),
+    )
+    await bootstrap._start_experiments(services)
+    assert services.experiment_runner is None
+    assert logger._log_observer is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_experiments_after_the_batch_scheduler_and_before_the_stores():
+    order: list[str] = []
+    scheduler = MagicMock()
+    scheduler.stop = AsyncMock(side_effect=lambda: order.append("batch scheduler"))
+    runner = MagicMock()
+    runner.stop = AsyncMock(side_effect=lambda: order.append("experiments"))
+    log_store = MagicMock()
+    log_store.cleanup = AsyncMock(side_effect=lambda: order.append("log store"))
+    db_logger = MagicMock()
+    db_logger.cleanup = AsyncMock(side_effect=lambda: order.append("db logger"))
+    services = AppServices(
+        router=FixedRouter(),
+        db_logger=db_logger,
+        log_store=log_store,
+        batch_scheduler=scheduler,
+        experiment_runner=runner,
+    )
+
+    await bootstrap.shutdown(services)
+
+    runner.stop.assert_awaited_once()
+    assert order[:2] == ["batch scheduler", "experiments"]
+    assert services.experiment_runner is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_carries_on_when_experiments_fail_to_stop():
+    runner = MagicMock()
+    runner.stop = AsyncMock(side_effect=RuntimeError("stuck"))
+    db_logger = MagicMock()
+    db_logger.cleanup = AsyncMock()
+    services = AppServices(router=FixedRouter(), db_logger=db_logger, experiment_runner=runner)
+
+    with patch("serving.servers.bootstrap.logger") as mock_logger:
+        await bootstrap.shutdown(services)
+
+    mock_logger.exception.assert_any_call("Experiments shutdown failed")
+    db_logger.cleanup.assert_awaited_once()
+    assert services.experiment_runner is None
+
+
+@pytest.mark.asyncio
 async def test_the_lifespan_starts_the_batch_scheduler_once_services_are_set(monkeypatch):
     from fastapi import FastAPI
 

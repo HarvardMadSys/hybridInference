@@ -1,0 +1,353 @@
+"""Replaying a sampled request in shadow mode: the gateway's own execution, writing nothing.
+
+A shadow is a sampled request run a second time, with its experiment's variant
+applied. :func:`replay` runs it through the execution of the API it came in
+through -- ``execute_chat`` for chat and the legacy completions,
+``execute_responses`` for Responses -- in process and with no HTTP request, as
+the batch worker runs an item: under an
+:class:`~serving.surfaces.context.ExecutionContext` built from what the copy
+point captured (:class:`ShadowRequest`). The runner calls it in the shadow's
+own task and context (:mod:`serving.experiments.context`), with the
+experiment's timeout.
+
+The execution is handed services built for the one shadow from the live ones
+(:func:`shadow_services`): the same classes, every read passed through, every
+write kept or dropped.
+
+======================  ========================================================
+Service                 The shadow's
+======================  ========================================================
+router                  :class:`RouterView`: the route table, and nothing else
+model router registry   :class:`ShadowRegistry`: the variant's dispatch, for
+                        every model (``serving.experiments.variants``)
+visibility, pricing     the live ones, which only read
+log store               :class:`ShadowLogStore`: present, so the execution
+                        builds its rows; anything asked of it raises
+request logger          :class:`CapturingLogger`: keeps the would-be
+                        ``api_logs`` row and writes nothing
+cost tracker            a ``CostTracker`` with no operational store: it prices
+                        the request and records no spend
+app services            :class:`ShadowAppServices`: no auto mode
+response store          :class:`ShadowResponseStore`: reads the user's stored
+                        conversations and saves nothing; none for a batch item,
+                        as its primary has none
+======================  ========================================================
+
+The row the execution would have logged is the shadow's outcome: both arms of
+a sample are read from rows the same code builds
+(:mod:`serving.experiments.observe`). A stream is read to its end the way its
+HTTP renderer reads it, then closed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from serving.servers.routers.compat import legacy_prompt_to_chat
+from serving.servers.routers.completions import (
+    ChatOptions,
+    ChatServices,
+    ChatStream,
+    execute_chat,
+)
+from serving.servers.routers.completions_cost import CostTracker
+from serving.servers.routers.completions_logging import CompletionsLogger
+from serving.servers.routers.responses import (
+    ResponsesServices,
+    ResponsesStream,
+    execute_responses,
+)
+from serving.surfaces.context import UNTRACKED, ExecutionContext, read_only
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from serving.surfaces.context import BatchAttribution, ClientOrigin, ShadowRun
+
+#: The API whose execution a ``responses`` sample replays through.
+SURFACE_RESPONSES = "responses"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ShadowRequest:
+    """One sampled request, as the copy point captured it for its shadow."""
+
+    #: The API it came in through: ``chat``, ``completions`` or ``responses``.
+    surface: str
+    #: The body as the client sent it, parsed again for the shadow, so nothing
+    #: the user's handler changes in its own copy reaches the shadow.
+    body: bytes
+    #: Whether it came in through ``/v1/completions``, whose prompt is served
+    #: as one user message (``compat.legacy_prompt_to_chat``).
+    legacy_prompt: bool = False
+    #: Where it came from, as values: the readable headers without a route pin
+    #: or probe marker, and the client address already resolved.
+    origin: ClientOrigin
+    #: The caller the shadow runs as (``serving.experiments.context.shadow_caller``).
+    user_ctx: Mapping[str, Any]
+    #: The batch attempt it copies, for a batch item.
+    batch: BatchAttribution | None = None
+    shadow: ShadowRun
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LiveServices:
+    """The live services a shadow reads, from which its own are built."""
+
+    #: The shared router, whose route table a shadow reads.
+    router: Any
+    visibility: Any
+    pricing_lookup: Any
+    #: Read for forced streaming only (``ChatOptions.online``).
+    runtime_settings: Any
+    #: Where the user's Responses conversations are kept; None when nowhere.
+    response_store: Any
+
+
+class RouterView:
+    """The live router as a shadow's execution reads it: its route table, nothing else.
+
+    The chat execution reads the route of the model asked for, and a batch
+    item's batch routes; anything else raises, so a new use of the router on
+    that path fails a shadow instead of reaching the user's routers.
+    """
+
+    __slots__ = ("_router",)
+
+    _READS = frozenset({"routes", "batch_route_resolver"})
+
+    def __init__(self, router: Any) -> None:
+        """Read *router*'s route table."""
+        self._router = router
+
+    def __getattr__(self, name: str) -> Any:
+        if name in RouterView._READS:
+            return getattr(self._router, name)
+        raise AttributeError(f"a shadow does not use the router's {name!r}")
+
+
+class ShadowRegistry:
+    """The model router registry of one shadow: its variant's dispatch, for every model."""
+
+    __slots__ = ("_dispatch",)
+
+    def __init__(self, dispatch: Any) -> None:
+        """Answer every model with *dispatch*."""
+        self._dispatch = dispatch
+
+    def get_router(self, model_id: str) -> Any:
+        """The shadow's dispatch, whichever model the execution asks about."""
+        return self._dispatch
+
+
+class ShadowLogStore:
+    """Where the request log store stands for a shadow: present, and never used.
+
+    The execution builds a row only when it has a log store; the row goes to
+    the shadow's :class:`CapturingLogger`, never here.
+    """
+
+    __slots__ = ()
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(f"a shadow never uses the request log store ({name!r})")
+
+
+SHADOW_LOG_STORE = ShadowLogStore()
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowAppServices:
+    """The application services a shadow's execution reads: no auto mode.
+
+    A request naming an auto model is never sampled (an experiment copies a
+    routed model's requests), so nothing here selects a model.
+    """
+
+    auto_mode: None = None
+
+
+SHADOW_APP_SERVICES = ShadowAppServices()
+
+
+class ShadowResponseStore:
+    """The Responses store as a shadow uses it: the user's conversations read, nothing saved.
+
+    A shadow reads the history a ``previous_response_id`` names as the user's
+    request does, under the same owner; whether a turn would be stored
+    (``persist_enabled``) is the live store's answer, so the shadow's answer
+    says what the user's says.
+    """
+
+    __slots__ = ("_live",)
+
+    def __init__(self, live: Any) -> None:
+        """Read from *live*."""
+        self._live = live
+
+    @property
+    def persist_enabled(self) -> bool:
+        """Whether the live store saves turns."""
+        return bool(getattr(self._live, "persist_enabled", True))
+
+    async def get_conversation(self, response_id: str, *, user_id: str) -> Any:
+        """The stored conversation *response_id* ends, if *user_id* owns it."""
+        return await self._live.get_conversation(response_id, user_id=user_id)
+
+    async def save(self, **_fields: Any) -> None:
+        """Save nothing: a shadow's turn is never a turn of the user's conversation."""
+
+
+class CapturingLogger(CompletionsLogger):
+    """The request logger of one shadow: keeps the row its execution would log.
+
+    The first row is the shadow's, as the first row of a request is its
+    primary's (``PairRegistry.add_primary``); a later one, which an
+    observation that failed after the row would log, is only counted. Routing
+    observations go to the dispatch the execution was handed.
+    """
+
+    def __init__(self) -> None:
+        """Keep rows, write none."""
+        super().__init__(log_store=None)
+        self.row: dict[str, Any] | None = None
+        self.extra_rows = 0
+
+    def schedule_log(self, request_id: str, log_data: dict[str, Any]) -> None:
+        """Keep the first row, a copy of it; count the rest."""
+        if self.row is None:
+            self.row = dict(log_data)
+        else:
+            self.extra_rows += 1
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowServices:
+    """The services one shadow runs with, and the row it leaves in its logger."""
+
+    chat: ChatServices
+    response_store: ShadowResponseStore | None
+    runtime_settings: Any
+    logger: CapturingLogger
+
+
+def shadow_services(live: LiveServices, dispatch: Any, *, batch: bool) -> ShadowServices:
+    """The services of one shadow, sending what it sends to *dispatch*.
+
+    Args:
+        live: The live services it reads.
+        dispatch: The router its execution calls for every model: the
+            variant's (``serving.experiments.variants.EngineDispatch``).
+        batch: Whether it copies a batch item, whose primary has no response store.
+    """
+    logger = CapturingLogger()
+    response_store = (
+        None if batch or live.response_store is None else ShadowResponseStore(live.response_store)
+    )
+    return ShadowServices(
+        chat=ChatServices(
+            router=RouterView(live.router),
+            model_router_registry=ShadowRegistry(dispatch),
+            visibility=live.visibility,
+            log_store=SHADOW_LOG_STORE,
+            completions_logger=logger,
+            pricing_lookup=live.pricing_lookup,
+            cost_tracker=CostTracker(op_store=None, pricing=live.pricing_lookup),
+            app_services=SHADOW_APP_SERVICES,
+        ),
+        response_store=response_store,
+        runtime_settings=live.runtime_settings,
+        logger=logger,
+    )
+
+
+async def replay(
+    request: ShadowRequest,
+    services: ShadowServices,
+    *,
+    timeout_probe: Callable[[], bool] | None = None,
+) -> None:
+    """Run *request* through the execution of its API with *services*, reading all of it.
+
+    Raises what the execution raises (``HTTPException`` for a request it
+    refuses or a failure it answers with a status), and lets a cancellation
+    through; the row it logged, if any, is in ``services.logger``.
+
+    Args:
+        request: The sampled request.
+        services: Its shadow's services (:func:`shadow_services`).
+        timeout_probe: Whether the shadow's own deadline has fired, read where
+            the execution tells a timeout from a cancellation.
+    """
+    body = json.loads(request.body)
+    ctx = ExecutionContext(
+        user_ctx=read_only(request.user_ctx),
+        origin=request.origin,
+        admission=UNTRACKED,
+        batch=request.batch,
+        timeout_probe=timeout_probe,
+        shadow=request.shadow,
+    )
+    if request.surface == SURFACE_RESPONSES:
+        result = await execute_responses(
+            body,
+            ctx,
+            ResponsesServices(chat=services.chat, response_store=services.response_store),
+        )
+        if isinstance(result, ResponsesStream):
+            await _drain_responses(result)
+        return
+    if request.legacy_prompt and isinstance(body, dict):
+        body = legacy_prompt_to_chat(body)
+    options = (
+        ChatOptions.batch()
+        if request.batch is not None
+        else ChatOptions.online(services.runtime_settings)
+    )
+    outcome = await execute_chat(body, ctx, services.chat, options)
+    if isinstance(outcome, ChatStream):
+        await _drain_chat(outcome)
+
+
+async def _drain_chat(stream: ChatStream) -> None:
+    """Read a chat stream as the chat route renders it, then close it."""
+    try:
+        if stream.buffered:
+            items = stream.session_stream()
+            try:
+                async for _ in items:
+                    pass
+            finally:
+                await _aclose(items)
+        else:
+            await stream.prime()
+            async for _ in stream.frames():
+                pass
+    finally:
+        await stream.aclose()
+
+
+async def _drain_responses(result: ResponsesStream) -> None:
+    """Read a Responses stream as its route renders it, then close it."""
+    try:
+        if result.chat_stream is not None:
+            await result.chat_stream.prime()
+        async for _ in result.events:
+            pass
+    finally:
+        await _aclose(result.events)
+        if result.chat_stream is not None:
+            await result.chat_stream.aclose()
+
+
+async def _aclose(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if callable(aclose):
+        with contextlib.suppress(Exception):
+            await aclose()

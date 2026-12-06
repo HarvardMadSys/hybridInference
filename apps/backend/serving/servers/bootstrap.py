@@ -2184,7 +2184,62 @@ async def initialize() -> AppServices:
 
         services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
         await services.routing_sync.start()
+    await _start_experiments(services)
     return services
+
+
+async def _start_experiments(services: AppServices) -> None:
+    """Start the experiments' copies of this process's requests (serving/experiments/).
+
+    Last, once routing is complete: a shadow replays its request through the
+    same execution as the user's, over the live route table. Without the
+    results store and the experiments there is nothing to copy for. A runner
+    that fails to start is logged and left out; it never holds the gateway up.
+    """
+    resolver = services.experiment_resolver
+    store = services.experiment_store
+    if resolver is None or store is None:
+        return
+    from serving.experiments.runner import ExperimentRunner
+    from serving.experiments.shadow import LiveServices
+    from serving.servers.routers.completions_cost import PricingLookup
+
+    runner = ExperimentRunner(
+        resolver=resolver,
+        store=store,
+        runtime_settings=services.runtime_settings,
+        live=LiveServices(
+            router=services.router,
+            visibility=services.model_visibility_resolver,
+            pricing_lookup=services.pricing_lookup or PricingLookup(router=services.router),
+            runtime_settings=services.runtime_settings,
+            response_store=services.responses_store,
+        ),
+        model_router_registry=services.model_router_registry,
+        op_store=services.operational_store,
+    )
+    try:
+        await runner.start()
+    except Exception:
+        logger.exception("Experiments failed to start; requests will not be copied")
+        return
+    services.experiment_runner = runner
+    if services.completions_logger is not None:
+        services.completions_logger.set_log_observer(runner.observe_log)
+
+
+async def _stop_experiments(services: AppServices) -> None:
+    """Stop copying, let the shadows in flight end or cancel them, and store their rows."""
+    runner = services.experiment_runner
+    if runner is None:
+        return
+    if services.completions_logger is not None:
+        services.completions_logger.set_log_observer(None)
+    try:
+        await runner.stop()
+    except Exception:
+        logger.exception("Experiments shutdown failed")
+    services.experiment_runner = None
 
 
 def start_batch_scheduler(app: Any, services: AppServices) -> None:
@@ -2266,6 +2321,9 @@ async def shutdown(services: AppServices) -> None:
     if services.routing_sync is not None:
         await services.routing_sync.stop()
     await _stop_batch_scheduler(services)
+    # The experiments' shadows next, for the same reason; their rows are
+    # written while the results store can still take them.
+    await _stop_experiments(services)
 
     if services.pricing_sync is not None:
         await services.pricing_sync.stop()

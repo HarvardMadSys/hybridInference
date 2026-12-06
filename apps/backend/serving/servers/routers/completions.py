@@ -33,6 +33,7 @@ from serving.auto_mode import (
 from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
+from serving.experiments.edge import capture_for
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import require_route_pricing
@@ -40,10 +41,11 @@ from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_resp
 from serving.protocols.request_limits import chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.schemas import (
-    CONTENT_BLOCK_MODALITY,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
+    block_modality,
+    required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency
@@ -174,42 +176,10 @@ def _find_unsupported_modality(
         else:
             continue
         for block in blocks:
-            required = _block_modality(block)
+            required = block_modality(block)
             if required and required not in supported:
                 return required
     return None
-
-
-def _block_modality(block: Any) -> str | None:
-    """The modality a content block declares, or None.
-
-    A ``type`` that is not a string declares none: a client's list or object
-    there raised ``TypeError`` on the lookup, a 500 for the client's mistake.
-    """
-    kind = block.get("type") if isinstance(block, dict) else None
-    return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
-
-
-def _required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
-    """Return the set of non-text input modalities the messages require.
-
-    Passed to the router so media is dispatched only to routes that declare the
-    modality, never to a text-only fallback of an otherwise-capable model.
-    """
-    required: set[str] = set()
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, dict):
-            blocks: list[Any] = [content]
-        elif isinstance(content, list):
-            blocks = content
-        else:
-            continue
-        for block in blocks:
-            modality = _block_modality(block)
-            if modality and modality != "text":
-                required.add(modality)
-    return frozenset(required)
 
 
 async def _should_force_chat_completions_streaming(
@@ -1028,11 +998,14 @@ async def chat_completions(
     cost_tracker: CostTracker = Depends(get_cost_tracker),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("chat"), scope="request"),
 ) -> dict[str, Any]:
     """Handle chat completion requests with routing and fallback.
 
     Reads the request and serves it through :func:`execute_chat`, which the
     Responses API, the compatibility routes and the batch worker call too.
+    An experiment takes its copy of the request before this runs, once it is
+    admitted (``serving.experiments.edge``).
     """
     try:
         body = await request.json()
@@ -1177,7 +1150,9 @@ async def execute_chat(
             len(roles),
         )
 
-    request_id = f"req_{uuid.uuid4().hex}"
+    # A shadow keeps the id it was sampled under, so its row and routing
+    # observations are named as its experiment result is.
+    request_id = ctx.shadow.request_id if ctx.shadow is not None else f"req_{uuid.uuid4().hex}"
     start_time = time.time()
     is_authenticated = bool(user_ctx.get("authenticated"))
     provider = "router"

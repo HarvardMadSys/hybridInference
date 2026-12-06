@@ -197,6 +197,7 @@ def leftovers(services: Any, handoff: Handoff | None = None) -> dict[str, Any]:
     # ``rejected_lost``: rows of refused requests, written apart from the queue.
     logger_report = {**_request_log(services), "rejected_lost": rejected_lost()}
     batch = _batch(services)
+    experiments = _experiments(services)
     spend = spend_report()
     scheduled = email_scheduler.running_jobs()
     return {
@@ -208,6 +209,7 @@ def leftovers(services: Any, handoff: Handoff | None = None) -> dict[str, Any]:
         "request_log": logger_report,
         "streams": {"close_abandoned": streaming_response.abandoned_closes()},
         "batch": batch,
+        "experiments": experiments,
         "scheduled_jobs": scheduled,
         "spend": spend,
     }
@@ -236,6 +238,10 @@ def _blockers(report: dict[str, Any]) -> list[str]:
         found.append("stream_close_abandoned")
     if not report["batch"]["finished"]:
         found.append("batch_work_running")
+    # Shadows still running, or result rows not yet written. A dropped row is
+    # a lost measurement, never a request, and does not hold a release up.
+    if not report["experiments"]["finished"]:
+        found.append("experiments_unwritten")
     if report["scheduled_jobs"]:
         found.append("scheduled_jobs_running")
     if not all(ledger["finished"] for ledger in report["spend"]):
@@ -258,6 +264,20 @@ def _batch(services: Any) -> dict[str, Any]:
     if scheduler is None:
         return {"running": False, "paused": False, "items": 0, "jobs": 0, "finished": True}
     return scheduler.handoff_report()
+
+
+def _experiments(services: Any) -> dict[str, Any]:
+    runner = getattr(services, "experiment_runner", None)
+    if runner is None:
+        return {
+            "running": 0,
+            "pending_pairs": 0,
+            "unwritten": 0,
+            "written": 0,
+            "dropped": 0,
+            "finished": True,
+        }
+    return runner.handoff_report()
 
 
 # -- the transitions ----------------------------------------------------------
@@ -334,6 +354,11 @@ def _quiet(services: Any, draining: bool) -> None:
             scheduler.pause_claims()
         else:
             scheduler.resume_claims()
+    # No new copies while draining, and the shadows in flight cancelled after
+    # a short grace, so a shadow never holds a release up.
+    runner = getattr(services, "experiment_runner", None)
+    if runner is not None:
+        runner.set_draining(draining)
     if draining:
         email_scheduler.pause_jobs()
     else:

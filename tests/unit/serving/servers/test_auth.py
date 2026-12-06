@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -717,6 +718,55 @@ async def test_on_behalf_of_stops_at_the_end_users_daily_quota(
         await _on_behalf(monkeypatch, mock_request, store, mock_ls)
     assert exc.value.status_code == 429
     store.get_quota_context_for_user.assert_awaited_once_with("end-user-1")
+
+
+@pytest.mark.asyncio
+async def test_a_keys_context_carries_its_accounts_research_consent(
+    monkeypatch, mock_request, mock_op_store, mock_ls
+):
+    """A mirror test limited to consenting accounts reads it (serving/mirroring/filters.py)."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
+    plaintext_key = "hyi-consenting-key"
+    _hashed_key(monkeypatch, plaintext_key)
+    consented = datetime(2026, 11, 1, tzinfo=UTC)
+    mock_op_store.get_auth_context_by_key_hash.return_value = {
+        "id": 1,
+        "user_id": "user123",
+        "user_name": "Test User",
+        "quota_daily_cost_usd": 1000.0,
+        "role": "free",
+        "email": "test@example.com",
+        "research_consent_at": consented,
+    }
+
+    result = await verify_api_key(
+        request=mock_request,
+        authorization=f"Bearer {plaintext_key}",
+        op_store=mock_op_store,
+        log_store=mock_ls,
+    )
+
+    assert result["research_consent_at"] == consented
+
+
+@pytest.mark.asyncio
+async def test_a_request_on_behalf_of_an_account_carries_no_research_consent(
+    monkeypatch, mock_request, mock_op_store, mock_ls
+):
+    """Read as never given: a test limited to consenting accounts copies none of these."""
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[{"quota_daily_cost_usd": 100.0, "quota_monthly_cost_usd": None}],
+    )
+    end_user = await store.get_user_by_id("end-user-1")
+    store.get_user_by_id = AsyncMock(
+        return_value={**end_user, "research_consent_at": datetime(2026, 11, 1, tzinfo=UTC)}
+    )
+
+    result = await _on_behalf(monkeypatch, mock_request, store, mock_ls)
+
+    assert result["user_id"] == "end-user-1"
+    assert result["research_consent_at"] is None
 
 
 @pytest.mark.asyncio

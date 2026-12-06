@@ -45,12 +45,13 @@ from serving.config.experiments import (
 )
 from serving.config.runtime_settings import RuntimeSettings
 from serving.config.settings import settings
+from serving.experiments import isolation, variants
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import experiments, reauthentication
 from serving.storage.experiment_store import DailySpend, _summary
-from serving.utils import password as password_utils
+from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
 
 if TYPE_CHECKING:
@@ -892,7 +893,7 @@ async def test_a_model_opened_to_users_is_no_router_target(api):
 async def test_a_model_reserved_for_an_application_serves_users(api, monkeypatch):
     # An application's requests are not held to a reserved model's role, so the
     # administrators' model serves that application's users.
-    monkeypatch.setattr(experiments, "reserved_models", lambda: {LAB: frozenset({"agent"})})
+    monkeypatch.setattr(variants, "reserved_models", lambda: {LAB: frozenset({"agent"})})
 
     router_target = await api.client.put(
         f"{PATH}/cand",
@@ -1034,6 +1035,27 @@ async def test_applied_here_says_whether_this_process_runs_the_stored_experiment
 
     assert (stale["version"], stale["applied_here"]) == (2, False)
     assert (fresh["version"], fresh["applied_here"]) == (2, True)
+
+
+async def test_each_experiment_shows_the_shadow_writes_its_guards_stopped_here(api):
+    api.seed(_experiment())
+    api.seed(_experiment(experiment_id="other"))
+    await api.resolver.load_all()
+    isolation.reset_breaches()
+    try:
+        with req_ctx.push(**{req_ctx.SHADOW_RUN: "cand"}):
+            isolation.breach(isolation.API_LOG)
+            isolation.breach(isolation.API_LOG)
+            isolation.breach(isolation.SPEND)
+        listed = (await api.client.get(PATH, headers=ADMIN_TOKEN)).json()["experiments"]
+        one = (await api.client.get(f"{PATH}/cand", headers=ADMIN_TOKEN)).json()
+    finally:
+        isolation.reset_breaches()
+
+    by_id = {item["experiment_id"]: item for item in listed}
+    assert by_id["cand"]["isolation_breaches"] == {"api_log": 2, "spend": 1}
+    assert by_id["other"]["isolation_breaches"] == {}
+    assert one["isolation_breaches"] == {"api_log": 2, "spend": 1}
 
 
 async def test_unreadable_experiments_are_listed_never_run_and_can_be_deleted(api):
