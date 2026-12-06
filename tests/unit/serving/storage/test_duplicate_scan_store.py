@@ -10,6 +10,7 @@ the wait for another one counted against the scan's budget.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -39,6 +40,18 @@ class _Window:
 
     def report(self, *, min_score: int, limit: int) -> dict[str, Any]:
         return {"days": self.days, "min_score": min_score, "limit": limit}
+
+
+class _Clock:
+    """A monotonic clock that moves only when the test moves it, and says when it is read."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.read = asyncio.Event()
+
+    def __call__(self) -> float:
+        self.read.set()
+        return self.now
 
 
 async def test_a_window_is_scanned_once_for_any_bounds_and_scans_never_overlap(monkeypatch):
@@ -129,15 +142,21 @@ async def test_the_wait_for_another_scan_spends_the_budget(monkeypatch):
         budgets.append(budget_sec)
         return _Window(days)
 
+    clock = _Clock()
     monkeypatch.setattr(postgres_log, "gather_duplicate_scan", gather)
     monkeypatch.setattr(postgres_log, "SCAN_BUDGET_SEC", 10.0)
+    # The store's clock only: the event loop keeps the real one. The wait is
+    # then exactly the time the test moves the clock on while it holds the
+    # lock, however late the machine runs the scan's task.
+    monkeypatch.setattr(postgres_log, "time", SimpleNamespace(monotonic=clock))
     store = PostgresLogStore(_Pool())
 
-    await store._duplicate_scan_lock.acquire()
+    await store._duplicate_scan_lock.acquire()  # another scan, running
     waiting = asyncio.ensure_future(store.scan_duplicate_accounts(days=14, min_score=5, limit=100))
-    await asyncio.sleep(0.05)
+    # The scan reads the clock for its deadline before it waits for the lock.
+    await asyncio.wait_for(clock.read.wait(), timeout=5)
+    clock.now += 3.0  # the other scan runs three seconds more
     store._duplicate_scan_lock.release()
     await waiting
 
-    [budget] = budgets
-    assert budget <= 10.0 - 0.05
+    assert budgets == [10.0 - 3.0]
