@@ -75,10 +75,11 @@ Offload route
 : A route reserved for the requests a model's other routes cannot start in
   time. See [Queue-wait offload](routing.md#queue-wait-offload).
 
-Mirror test
-: A test that copies a sampled share of one model's requests to another
-  target, throws the copies' answers away, and compares their outcomes with
-  what users got. See [Traffic mirroring](traffic-mirroring.md).
+Experiment
+: A sampled share of one model's requests run again, in shadow, with one part
+  of the gateway changed (the experiment's variant). The shadows' answers are
+  thrown away and their outcomes compared with what users got. See
+  [Experiments](experiments.md).
 
 Routing file
 : The optional `ROUTING_POLICY` setting: the default router, health-probe

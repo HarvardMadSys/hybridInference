@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-04 04:34+0000\n"
+"POT-Creation-Date: 2026-12-06 01:56+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.19.0\n"
+"Generated-By: Babel 2.18.0\n"
 
 #: ../developer/deployment.md:1
 msgid "Deployment Guide"
@@ -684,16 +684,13 @@ msgid ""
 "`/health/ready` answers 503 with `\"reason\": \"draining\"` (`/health` "
 "stays 200), every response carries `Connection: close`, and idle "
 "connections are closed after five seconds. It claims no new batch items "
-"and runs no scheduled jobs; the other process does. It copies no request "
-"for a [traffic mirror test](traffic-mirroring.md), and cancels the copies"
-" still running five seconds into the drain."
+"and runs no scheduled jobs; the other process does."
 msgstr ""
 "排空中的进程仍会处理到达它的每个请求。它的 `/health/ready` 返回 503 和 `\"reason\": "
 "\"draining\"`（`/health` 仍返回 200），每个响应都带 `Connection: "
-"close`，空闲连接在五秒后关闭。它不再领取新的批处理条目，也不运行定时任务；这些由另一个进程负责。它不再为[流量镜像测试](traffic-"
-"mirroring.md)复制任何请求，并在排空开始五秒后取消仍在运行的副本。"
+"close`，空闲连接在五秒后关闭。它不再领取新的批处理条目，也不运行定时任务；这些由另一个进程负责。"
 
-#: ../developer/deployment.md:273
+#: ../developer/deployment.md:271
 msgid "`blocking` lists what is left:"
 msgstr "`blocking` 列出还剩下什么："
 
@@ -768,16 +765,6 @@ msgid "A batch item, validation, sealing, delivery or sweep still running here"
 msgstr "本进程中仍在运行的批处理条目、校验、封口、投递或清扫"
 
 #: ../developer/deployment.md
-msgid "`traffic_mirror_unwritten`"
-msgstr "`traffic_mirror_unwritten`"
-
-#: ../developer/deployment.md
-msgid ""
-"A traffic mirror copy still running here, or a result row not yet "
-"written. A row that was dropped does not count"
-msgstr "本进程中仍在运行的流量镜像副本，或尚未写入的结果行。已被丢弃的行不计在内"
-
-#: ../developer/deployment.md
 msgid "`scheduled_jobs_running`"
 msgstr "`scheduled_jobs_running`"
 
@@ -806,7 +793,7 @@ msgid ""
 "reservation or refused increment. Never clears"
 msgstr "一笔等待也无法确认的费用：被计数器拒绝的费用、结果未知的写入，或在共享花费模式下被隔离的预留或被拒绝的累加。不会消除"
 
-#: ../developer/deployment.md:289
+#: ../developer/deployment.md:286
 msgid ""
 "The three reasons that never clear keep the process draining for as long "
 "as it lives. Keep it, record what the status reports, and reconcile "
@@ -818,7 +805,7 @@ msgstr ""
 "这三个不会消除的原因会让进程在整个生命周期内一直处于排空状态。保留它，记下状态报告的内容，对账之后再停止它。没有办法强制封口，清除记录也不算对账。`blocking`"
 " 为空还意味着该进程记录的每笔费用都已在计数器中确认（`spend` 中的每个账本都会报告 `confirmed`）。"
 
-#: ../developer/deployment.md:295
+#: ../developer/deployment.md:292
 msgid ""
 "Checking and switching to `sealed` is one step. After it, every request "
 "is refused with 503 and the code `instance_sealed` before any upstream "
@@ -830,7 +817,7 @@ msgstr ""
 "`requests.refused_after_seal`；出现过这种拒绝的发布不算干净交接。关闭时，进程会记录它所处的状态（事件 "
 "`handoff_state_at_shutdown`）。"
 
-#: ../developer/deployment.md:301
+#: ../developer/deployment.md:298
 msgid ""
 "Run one uvicorn worker per instance: with several workers behind one "
 "port, or under gunicorn, drain and seal answer 409. While two processes "
@@ -843,7 +830,7 @@ msgstr ""
 "都返回 "
 "409。两个进程并行运行时，各自独立执行按用户的并发限制、登录限流和认证封禁，所以一个用户可能短暂拥有两倍的并发请求。只有在共享花费模式下预算才是共享的，而该模式要在所有进程都停止时才能开启。"
 
-#: ../developer/deployment.md:308
+#: ../developer/deployment.md:305
 msgid "What a change actually requires"
 msgstr "改动之后到底要做什么"
 
@@ -940,7 +927,7 @@ msgstr "后端或前端的源码"
 msgid "`make build`, or `make build s=<service>`"
 msgstr "`make build`，或 `make build s=<service>`"
 
-#: ../developer/deployment.md:322
+#: ../developer/deployment.md:319
 msgid ""
 "The console reads its name and branding from the backend's `/site-config`"
 " at runtime; no build argument brands it. A gateway with no "
@@ -949,11 +936,11 @@ msgstr ""
 "控制台在运行时从后端的 `/site-config` 读取名称和品牌；任何构建参数都不会改变品牌。没有 `SITE_BRANDING` "
 "文档的网关显示中性的控制台。"
 
-#: ../developer/deployment.md:326
+#: ../developer/deployment.md:323
 msgid "Configuration"
 msgstr "配置"
 
-#: ../developer/deployment.md:328
+#: ../developer/deployment.md:325
 msgid ""
 "`.env` holds the database connection and the container settings; every "
 "other setting lives in the database and is edited in **Admin → "
@@ -963,11 +950,11 @@ msgstr ""
 "`.env` 保存数据库连接和容器设置；其他所有设置项都在数据库中，在 **Admin → Settings** "
 "中编辑。见[存储在数据库中的设置项](configuration.md#settings-stored-in-the-database)。"
 
-#: ../developer/deployment.md:332
+#: ../developer/deployment.md:329
 msgid "Upgrading a deployment that kept its settings in `.env`"
 msgstr "升级一个把设置项放在 `.env` 里的部署"
 
-#: ../developer/deployment.md:334
+#: ../developer/deployment.md:331
 msgid ""
 "Nothing has to change before the upgrade. At its first start the new "
 "backend copies into the database every setting that has a value in its "
@@ -982,7 +969,7 @@ msgstr ""
 "the database`。现有的 `JWT_SECRET_KEY` 和 `API_KEY_SECRET` 也会被复制，所以会话和 API key"
 " 照常可用，已有账号的数据库也不会显示设置页面。"
 
-#: ../developer/deployment.md:341
+#: ../developer/deployment.md:338
 msgid ""
 "From then on the database value wins: editing the line in `.env` changes "
 "nothing, and Admin marks the setting **Environment ignored**. Delete the "
@@ -993,11 +980,11 @@ msgstr ""
 "此后以数据库中的值为准：修改 `.env` 中的那一行不会有任何效果，Admin 会把该设置项标为 **Environment "
 "ignored**。方便时删掉这些行，但在不再可能回滚之前保留一份 `.env`，因为旧版本只从环境变量读取设置。"
 
-#: ../developer/deployment.md:347
+#: ../developer/deployment.md:344
 msgid "The log warns about the values it does not copy:"
 msgstr "日志会对没有复制的值发出警告："
 
-#: ../developer/deployment.md:349
+#: ../developer/deployment.md:346
 msgid ""
 "A value that conflicts with a stored setting, such as `TRUST_X_REAL_IP=1`"
 " while the stored `TRUST_PROXY_HEADERS` is off; the stored value wins. "
@@ -1011,7 +998,7 @@ msgstr ""
 "默认是 `0`，数据库存下这个 `0` 后，就会忽略 `.env` 中的 `1`。见[可信代理与客户端 IP](trusted-proxies-"
 "and-client-ips.md)。"
 
-#: ../developer/deployment.md:354
+#: ../developer/deployment.md:351
 msgid ""
 "`ERASURE_FENCE_SECRET`, once the erasure fence uses `API_KEY_SECRET`. "
 "Remove the variable: while it is set, the backend refuses to start; see "
@@ -1021,7 +1008,7 @@ msgstr ""
 "之后。请删除这个变量：只要它还在，后端就拒绝启动；见[数据库](database.md#secrets-for-deleting-"
 "accounts)。"
 
-#: ../developer/deployment.md:358
+#: ../developer/deployment.md:355
 msgid ""
 "The Compose passthroughs' built-in defaults are imported as well, so a "
 "new deployment starts with the default `FRONTEND_URL`, "
@@ -1031,11 +1018,11 @@ msgstr ""
 "Compose 传入项的内置默认值也会被导入，所以新部署一开始使用默认的 "
 "`FRONTEND_URL`、`CORS_ALLOWED_ORIGINS`、`SITE_NAME` 和邮件发件人，直到你修改它们。"
 
-#: ../developer/deployment.md:362
+#: ../developer/deployment.md:359
 msgid "Application configuration"
 msgstr "应用配置"
 
-#: ../developer/deployment.md:364
+#: ../developer/deployment.md:361
 msgid ""
 "Models, routing, alert rules, site identity and branding live in the "
 "database. The backend ignores the retired `*_CONFIG_PATH`, "
@@ -1047,11 +1034,11 @@ msgstr ""
 "`*_CONFIG_PATH`、`DISTRIBUTION_CONFIG_PATH` 和 `DISTRIBUTION_CONFIG_MODE` "
 "变量，只要设置了其中之一，启动时就会发出警告：请删除它们以及它们指向的文件。见[配置](configuration.md)。"
 
-#: ../developer/deployment.md:369
+#: ../developer/deployment.md:366
 msgid "Local inference servers"
 msgstr "本地推理服务器"
 
-#: ../developer/deployment.md:371
+#: ../developer/deployment.md:368
 msgid ""
 "The backend container reaches servers on the host at "
 "`host.docker.internal` (mapped with `extra_hosts: host.docker.internal"
@@ -1061,17 +1048,17 @@ msgstr ""
 "后端容器通过 `host.docker.internal` 访问主机上的服务（由 `extra_hosts: "
 "host.docker.internal:host-gateway` 映射）。在模型的路由中写这个地址；网关从不改写 provider URL："
 
-#: ../developer/deployment.md:386
+#: ../developer/deployment.md:383
 msgid ""
 "A backend running directly on the host uses `localhost`. See [Adding a "
 "New Local Model](add-local-model.md)."
 msgstr "直接在主机上运行的后端使用 `localhost`。见[添加新的本地模型](add-local-model.md)。"
 
-#: ../developer/deployment.md:389
+#: ../developer/deployment.md:386
 msgid "Health checks"
 msgstr "健康检查"
 
-#: ../developer/deployment.md:391
+#: ../developer/deployment.md:388
 #, python-brace-format
 msgid ""
 "Anyone may call `/health` and `/health/ready`, and gets the status code "
@@ -1122,17 +1109,17 @@ msgstr ""
 msgid "Every configured store is down. It also reports each endpoint's health"
 msgstr "所有已配置的存储都不可用。它还会报告每个端点的健康状况"
 
-#: ../developer/deployment.md:420
+#: ../developer/deployment.md:417
 msgid ""
 "With `DB_ENABLED=false`, `database_configured` is `false` and the status "
 "is `healthy`."
 msgstr "`DB_ENABLED=false` 时，`database_configured` 为 `false`，状态为 `healthy`。"
 
-#: ../developer/deployment.md:423
+#: ../developer/deployment.md:420
 msgid "Marking monitor traffic"
 msgstr "给监控流量打标记"
 
-#: ../developer/deployment.md:425
+#: ../developer/deployment.md:422
 msgid ""
 "Send `X-Probe: synthetic` on a monitor's inference requests to keep them "
 "out of `api_logs`, the dashboards and RouteWise's learning. A marked "
@@ -1142,7 +1129,7 @@ msgstr ""
 "在监控程序的推理请求上发送 `X-Probe: synthetic`，让它们不进入 `api_logs`、仪表盘和 RouteWise "
 "的学习。带标记的请求也不记录路由观测，并会收到一个 `X-Provider` 响应头，写明是哪个后端应答的。"
 
-#: ../developer/deployment.md:430
+#: ../developer/deployment.md:427
 msgid ""
 "The marker is honoured only from an authenticated API key with the "
 "internal or admin role, never from a free or pro key, an agent grant, or "
@@ -1158,11 +1145,11 @@ msgstr ""
 "account-is-suddenly-getting-429s)）。如果仍想记录带标记的请求，开启运行时设置 "
 "`log_synthetic_probes`。"
 
-#: ../developer/deployment.md:437
+#: ../developer/deployment.md:434
 msgid "Alerting"
 msgstr "告警"
 
-#: ../developer/deployment.md:439
+#: ../developer/deployment.md:436
 msgid ""
 "The backend sends alerts to one Slack or WeCom (企业微信) group webhook. In "
 "the **Alerts** section of **Admin → Settings → Alerts**, choose a "
@@ -1213,7 +1200,7 @@ msgstr "`WECOM_ALERTS_WEBHOOK_URL`"
 msgid "WeCom group webhook; also enables the failed-request detector"
 msgstr "企业微信群 webhook；同时启用失败请求检测器"
 
-#: ../developer/deployment.md:451
+#: ../developer/deployment.md:448
 msgid ""
 "Slack and WeCom are mutually exclusive. Webhook changes apply after a "
 "backend restart, or within about ten seconds once an operator activates "
@@ -1234,7 +1221,7 @@ msgstr ""
 "bin/webhook/send`），这样管理员会话就不能让服务器访问任意地址。已保存的 HTTPS URL 可以指向别处，例如兼容 Slack "
 "的 Mattermost。"
 
-#: ../developer/deployment.md:462
+#: ../developer/deployment.md:459
 msgid ""
 "Rules and thresholds are the `ALERT_RULES` document, under **Advanced** "
 "in **Admin → Settings → Alerts** (empty means built-in thresholds; "
@@ -1248,11 +1235,11 @@ msgstr ""
 "默认关闭，因为错误的 key 是互联网背景噪声；`rules.auth_ip_blocked` "
 "默认开启，因为被封禁的来源有时正是本部署自己的监控程序。"
 
-#: ../developer/deployment.md:469
+#: ../developer/deployment.md:466
 msgid "What an auth alert tells you"
 msgstr "认证告警里有什么"
 
-#: ../developer/deployment.md:471
+#: ../developer/deployment.md:468
 msgid ""
 "An auth-failure card names the sources, how many distinct addresses, the "
 "key prefixes presented, why each failed and the paths hit; the recovery "
@@ -1272,11 +1259,11 @@ msgstr ""
 "时会跳过这项查询，所以没有列出账号并不能证明流量来自外部。**Arrived Via Peers** "
 "在地址来自转发请求头时出现，并列出这些请求实际到达的套接字。标有 `(capped)` 的计数是下限。"
 
-#: ../developer/deployment.md:481
+#: ../developer/deployment.md:478
 msgid "Silencing alerts from the dashboard"
 msgstr "在仪表盘中静音告警"
 
-#: ../developer/deployment.md:483
+#: ../developer/deployment.md:480
 msgid ""
 "**Admin → Settings → Alerts** has two controls, neither of which changes "
 "`ALERT_RULES`. **Alert Notifications** snoozes every alert for up to 24 "
@@ -1291,18 +1278,18 @@ msgstr ""
 "可以把某一类告警（例如 "
 "`auth_ip_blocked`）静音一小时、一天、一周或直到取消静音。静音保存在数据库中，几秒内就会到达每个进程。在静音或暂停期间开始的事件结束时不会发送恢复消息；之前已发出的事件仍会收到恢复消息。"
 
-#: ../developer/deployment.md:491
+#: ../developer/deployment.md:488
 msgid "Administrator activity"
 msgstr "管理员活动"
 
-#: ../developer/deployment.md:493
+#: ../developer/deployment.md:490
 msgid ""
 "Every hour the backend checks what administrators did since its last "
 "report and sends up to two cards, each an alert type you can mute on its "
 "own:"
 msgstr "后端每小时检查一次管理员自上次报告以来的操作，最多发送两张卡片，每张都是一个可以单独静音的告警类型："
 
-#: ../developer/deployment.md:496
+#: ../developer/deployment.md:493
 msgid ""
 "**Administrator access from a new address** (`admin_new_address`): an "
 "administrator signed in, or failed to sign in, from an address the "
@@ -1318,7 +1305,7 @@ msgstr ""
 "中还是在它自己的账户上；或者管理员令牌从它没有用过的地址执行了操作。会话从该账户没有登录过的地址执行操作时会被特别标注，因为会话 cookie "
 "被盗用时就是这个样子。"
 
-#: ../developer/deployment.md:503
+#: ../developer/deployment.md:500
 msgid ""
 "**Dangerous administrator actions** (`admin_dangerous_action`): deleting "
 "an account, removing an account's authenticator or disconnecting its "
@@ -1328,21 +1315,21 @@ msgid ""
 "removing or changing provider keys and definitions, muting or snoozing "
 "alerts, purging sign-in records, lifting an auth-failure block, "
 "restarting the backend, giving an account the admin or internal role, "
-"starting a mirror test or widening what one copies, and turning traffic "
-"mirroring on or raising its limits. Changing a setting that decides where"
-" alerts go, who may sign in or sign up, or which client addresses the "
-"backend believes, or any secret setting, counts too, and so does an "
-"administrator changing how its own account signs in: setting up or "
-"removing an authenticator, making new recovery codes or connecting a "
-"single sign-on identity. Refused attempts are listed as well."
+"starting an experiment or widening what one runs, and turning experiments"
+" on or raising their limits. Changing a setting that decides where alerts"
+" go, who may sign in or sign up, or which client addresses the backend "
+"believes, or any secret setting, counts too, and so does an administrator"
+" changing how its own account signs in: setting up or removing an "
+"authenticator, making new recovery codes or connecting a single sign-on "
+"identity. Refused attempts are listed as well."
 msgstr ""
 "**Dangerous administrator "
 "actions**（`admin_dangerous_action`）：删除账户、移除账户的身份验证器或断开其单点登录身份、创建服务账户或轮换其 "
 "API key、显示 API key、导出请求日志或读取批处理任务的提示词、下载或恢复配置备份、添加、移除或修改 provider key 和 "
 "provider 定义、将告警静音或暂停、清除登录记录、解除认证失败封禁、重启后端、授予账户 admin 或 internal "
-"角色、启动镜像测试或扩大其复制范围，以及开启流量镜像或提高其上限。修改决定告警发往何处、谁可以登录或注册、后端信任哪些客户端地址的设置项，或修改任何机密设置项，同样计入；管理员更改自己账户的登录方式也计入：设置或移除身份验证器、生成新的恢复码，或关联单点登录身份。被拒绝的尝试也会列出。"
+"角色、启动实验或扩大其运行范围，以及开启实验或提高其上限。修改决定告警发往何处、谁可以登录或注册、后端信任哪些客户端地址的设置项，或修改任何机密设置项，同样计入；管理员更改自己账户的登录方式也计入：设置或移除身份验证器、生成新的恢复码，或关联单点登录身份。被拒绝的尝试也会列出。"
 
-#: ../developer/deployment.md:519
+#: ../developer/deployment.md:516
 msgid ""
 "Administrators are the accounts with the admin role; an internal account "
 "cannot open Admin, so it is not watched. An address is an IPv4 address or"
@@ -1352,7 +1339,7 @@ msgstr ""
 "管理员指拥有 admin 角色的账户；internal 账户无法打开 Admin，因此不在监视范围内。地址指一个 IPv4 地址或一个 IPv6 "
 "/64。每张卡片最多列出 20 条发现（谁、做了什么、从哪个地址、何时），其余的只计数。"
 
-#: ../developer/deployment.md:524
+#: ../developer/deployment.md:521
 msgid ""
 "Each finding is reported once. When a card is delivered, the backend "
 "writes an `admin_activity.alerted` row to the audit log saying how far it"
@@ -1366,7 +1353,7 @@ msgstr ""
 "`admin_activity.alerted`，记录它覆盖到的时间点，下一次检查就从那里开始，无论由哪个副本运行。因渠道拒收或告警被暂停而未送达的卡片，会随下一次检查的发现一起发出，最长可追溯七天。被静音的类型会被记录为已处理，但不发送卡片。第一次检查覆盖它之前的一小时，并写入一行"
 " `admin_activity.started`。"
 
-#: ../developer/deployment.md:532
+#: ../developer/deployment.md:529
 msgid ""
 "The check reads nothing while no notification channel is set. It needs "
 "the backend to know client addresses (see [Trusted Proxies and Client IPs"
@@ -1381,20 +1368,21 @@ msgstr ""
 "中，`admin_activity.enabled: false` 会关闭它，`admin_activity.lookback_days`（默认 "
 "30，取值 1 到 365）设定一个地址保持为已知的时长；两者都在重启后生效。"
 
-#: ../developer/deployment.md:544
+#: ../developer/deployment.md:541
 msgid "Daily alert report"
 msgstr "每日告警报告"
 
-#: ../developer/deployment.md:546
+#: ../developer/deployment.md:543
 msgid ""
-"Two kinds of alert name something you fix on a provider's side, when you "
-"get to it, and are no longer paged one by one. They are counted in one "
-"**Daily alert report** card (`daily_alert_report`) instead:"
+"Three kinds of alert name something you look at when you get to it, "
+"mostly on a provider's side or a caller's, and are no longer paged one by"
+" one. They are counted in one **Daily alert report** card "
+"(`daily_alert_report`) instead:"
 msgstr ""
-"有两类告警指向的问题需要在服务商那边、在你方便的时候去解决，它们不再逐条发送，而是统一计入一张 **Daily alert "
+"有三类告警指向的问题可以在你方便的时候再查看，大多出在服务商或调用方那边，它们不再逐条发送，而是统一计入一张 **Daily alert "
 "report**（每日告警报告）卡片（`daily_alert_report`）："
 
-#: ../developer/deployment.md:550
+#: ../developer/deployment.md:547
 msgid ""
 "**Concurrency**: a provider circuit that opened because the upstream "
 "refused the gateway for too many concurrent requests "
@@ -1403,7 +1391,7 @@ msgstr ""
 "**并发（Concurrency）**：上游因并发请求过多而拒绝网关，导致服务商熔断打开（`concurrency_limit_exceeded`、\"Too"
 " many concurrent requests\"）。"
 
-#: ../developer/deployment.md:553
+#: ../developer/deployment.md:550
 msgid ""
 "**Credential**: an upstream that rejected the gateway's credential "
 "(`upstream_auth`), a provider circuit that opened because the key was "
@@ -1414,6 +1402,15 @@ msgstr ""
 "**凭据（Credential）**：上游拒绝了网关的凭据（`upstream_auth`）；服务商熔断因密钥无效、过期或被吊销，或账户余额耗尽（\"Insufficient"
 " balance\"、\"Please "
 "recharge\"、`insufficient_quota`）而打开；以及密钥池耗尽突发（`key_pool_exhaustion_burst`）。"
+
+#: ../developer/deployment.md:555
+msgid ""
+"**Client error**: a burst of client errors relayed from upstreams "
+"(`client_error_burst`). They bypass the breaker and are mostly a caller "
+"sending malformed requests, so the day's summary is enough."
+msgstr ""
+"**客户端错误（Client "
+"error）**：上游转回的客户端错误突发（`client_error_burst`）。它们绕过熔断器，大多是某个调用方在发送格式错误的请求，看每日汇总就足够了。"
 
 #: ../developer/deployment.md:559
 msgid ""

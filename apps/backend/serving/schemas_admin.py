@@ -2979,21 +2979,25 @@ class UpdateOffloadRouteRequest(BaseModel):
     max_input_tokens: StrictInt | None = Field(default=None, ge=1)
 
 
-# -- traffic mirroring (serving.config.traffic_mirrors) ---------------------------
+# -- experiments (serving.config.experiments) ---------------------------------
 #
 # The models below carry types only. Each range, length and rule lives once, in
-# the test's own dataclasses, and a value they refuse answers 400 with their
-# reason.
+# the experiment's own dataclasses, and a value they refuse answers 400 with
+# their reason.
+
+#: The APIs an experiment can take requests from, as ``filters.surfaces`` names them.
+ExperimentSurface = Literal["chat", "completions", "responses"]
 
 
-class TrafficMirrorTarget(BaseModel):
-    """Where a mirror test sends its copies.
+class ExperimentTargetSpec(BaseModel):
+    """Where an engine variant sends the shadow.
 
     ``route``: the route ``route_id`` of ``model``, whatever its weight. Without
-    a ``route_id`` (only for a model other than the source), each copy takes a
-    weighted pick among that model's routes with a weight above 0.
+    a ``route_id`` (only for a model other than the source), each shadow takes
+    a weighted pick among that model's routes with a weight above 0.
     ``router``: ``model``'s own router picks, as for that model's own traffic;
-    ``model`` must then be another model, one only administrators may use.
+    ``model`` must then be another model, one only administrators may use, whose
+    routes share no endpoint id with a route users reach.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3003,12 +3007,27 @@ class TrafficMirrorTarget(BaseModel):
     route_id: str | None = None
 
 
-class TrafficMirrorFilters(BaseModel):
-    """Which sampled requests a test may copy.
+class ExperimentVariantSpec(BaseModel):
+    """What the shadow changes: a kind, and that kind's fields.
 
-    An empty ``include_roles`` takes every role. ``research_consent_only``
-    takes only requests made after their user consented to research use.
-    ``source`` ``interactive`` leaves batch requests out.
+    ``engine``, the one kind so far, sends the shadow to ``target``; everything
+    before the upstream call runs as it did for the user's request.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["engine"]
+    target: ExperimentTargetSpec
+
+
+class ExperimentFiltersSpec(BaseModel):
+    """Which sampled requests an experiment may run in shadow.
+
+    ``surfaces`` names the APIs whose requests may: ``chat``, ``completions``
+    and ``responses``, all three by default. An empty ``include_roles`` takes
+    every role. ``research_consent_only`` takes only requests made after their
+    user consented to research use. ``source`` ``interactive`` leaves batch
+    requests out.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3022,13 +3041,16 @@ class TrafficMirrorFilters(BaseModel):
     stream: Literal["any", "stream", "non_stream"] = "any"
     source: Literal["interactive", "batch", "any"] = "interactive"
     max_prompt_chars: StrictInt | None = None
+    surfaces: list[ExperimentSurface] = Field(
+        default_factory=lambda: ["chat", "completions", "responses"]
+    )
 
 
-class TrafficMirrorCaps(BaseModel):
-    """How much a test may copy; ``null`` is no cap.
+class ExperimentCapsSpec(BaseModel):
+    """How much an experiment may run in shadow; ``null`` is no cap.
 
-    ``max_in_flight`` counts the copies one process runs at once. The daily
-    caps count the copies of the current UTC day across processes.
+    ``max_in_flight`` counts the shadows one process runs at once. The daily
+    caps count the shadows of the current UTC day across processes.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3039,15 +3061,15 @@ class TrafficMirrorCaps(BaseModel):
     timeout_s: float = Field(default=300.0, allow_inf_nan=False)
 
 
-class SaveTrafficMirrorRequest(BaseModel):
-    """Create or replace one mirror test.
+class SaveExperimentRequest(BaseModel):
+    """Create or replace one experiment.
 
     ``expected_version`` is the version the edit started from, or ``null`` to
-    create a test that does not exist yet; a save that lost a race answers 409.
-    A ``null`` ``salt`` keeps the stored one (a new test gets a fresh one), and
-    so does a ``null`` ``expires_at`` (a new test runs for 7 days). A save that
-    copies more or elsewhere than the stored test asks the signed-in
-    administrator to confirm with ``password``.
+    create an experiment that does not exist yet; a save that lost a race
+    answers 409. A ``null`` ``salt`` keeps the stored one (a new experiment gets
+    a fresh one), and so does a ``null`` ``expires_at`` (a new experiment runs
+    for 7 days). A save that runs more, or something else, than the stored
+    experiment asks the signed-in administrator to confirm with ``password``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3056,12 +3078,12 @@ class SaveTrafficMirrorRequest(BaseModel):
     name: str
     notes: str = ""
     source_model: str
-    target: TrafficMirrorTarget
+    variant: ExperimentVariantSpec
     rate: float = Field(..., allow_inf_nan=False)
     sample_by: Literal["conversation", "caller", "request"] = "conversation"
     salt: str | None = None
-    filters: TrafficMirrorFilters = Field(default_factory=TrafficMirrorFilters)
-    caps: TrafficMirrorCaps = Field(default_factory=TrafficMirrorCaps)
+    filters: ExperimentFiltersSpec = Field(default_factory=ExperimentFiltersSpec)
+    caps: ExperimentCapsSpec = Field(default_factory=ExperimentCapsSpec)
     priority: Literal["lowest", "faithful"] = "lowest"
     store_text: StrictBool = False
     state: Literal["running", "stopped"] = "stopped"
@@ -3070,38 +3092,39 @@ class SaveTrafficMirrorRequest(BaseModel):
     password: str | None = None
 
 
-class TrafficMirrorSpend(BaseModel):
-    """A test's copies since the start of the current UTC day."""
+class ExperimentSpend(BaseModel):
+    """An experiment's shadows since the start of the current UTC day."""
 
     cost_usd: float
-    mirrored: int
+    copied: int
 
 
-class TrafficMirrorTestItem(BaseModel):
-    """One mirror test as stored, and what routing does with it now.
+class ExperimentItem(BaseModel):
+    """One experiment as stored, and what the gateway does with it now.
 
-    ``active`` is whether this process copies the test's samples now; when it
-    does not, ``inactive_reason`` says why: ``stopped``, ``expired``,
-    ``mirroring_disabled`` (the kill switch is off), ``target_unavailable``
-    (``target_problem`` says what is wrong with the target) or
-    ``snapshot_stale`` (this process has not read the tests for a minute).
-    ``applied_here`` is whether this process runs the stored version: another
-    process's save reaches it within seconds. ``warnings`` name what an
+    ``active`` is whether this process runs the experiment's samples in shadow
+    now; when it does not, ``inactive_reason`` says why: ``stopped``,
+    ``expired``, ``experiments_disabled`` (the kill switch is off),
+    ``variant_unavailable`` (``variant_problem`` says what is wrong with the
+    variant) or ``snapshot_stale`` (this process has not read the experiments
+    for a minute). ``shadow_endpoints`` are the endpoint ids a shadow may be
+    sent to. ``applied_here`` is whether this process runs the stored version:
+    another process's save reaches it within seconds. ``warnings`` name what an
     administrator should know before running it: ``new_upstream``,
     ``staging_target``, ``text_not_stored``, ``circuit_open`` and
     ``unpriced_target``.
     """
 
-    test_id: str
+    experiment_id: str
     name: str
     notes: str
     source_model: str
-    target: TrafficMirrorTarget
+    variant: ExperimentVariantSpec
     rate: float
     sample_by: str
     salt: str
-    filters: TrafficMirrorFilters
-    caps: TrafficMirrorCaps
+    filters: ExperimentFiltersSpec
+    caps: ExperimentCapsSpec
     priority: str
     store_text: bool
     state: str
@@ -3114,36 +3137,36 @@ class TrafficMirrorTestItem(BaseModel):
     updated_by: str | None = None
     active: bool
     inactive_reason: str | None = None
-    target_problem: str | None = None
+    variant_problem: str | None = None
     warnings: list[str] = Field(default_factory=list)
-    target_endpoints: list[str] = Field(default_factory=list)
+    shadow_endpoints: list[str] = Field(default_factory=list)
     effective_max_in_flight: int
     applied_here: bool
-    spend_today: TrafficMirrorSpend | None = None
+    spend_today: ExperimentSpend | None = None
 
 
-class UnreadableTrafficMirror(BaseModel):
-    """A stored test this release cannot read. It never runs; delete it."""
+class UnreadableExperiment(BaseModel):
+    """A stored experiment this release cannot read. It never runs; delete it."""
 
-    test_id: str
+    experiment_id: str
     reason: str
     updated_at: datetime | None = None
     updated_by: str | None = None
 
 
-class TrafficMirrorSettings(BaseModel):
-    """The global mirroring settings: the kill switch and two limits."""
+class ExperimentSettings(BaseModel):
+    """The global experiment settings: the kill switch and two limits."""
 
     enabled: bool
     max_in_flight: int
     retention_days: int
 
 
-class UpdateTrafficMirrorSettingsRequest(BaseModel):
-    """Change some of the global mirroring settings; a ``null`` one is left as it is.
+class UpdateExperimentSettingsRequest(BaseModel):
+    """Change some of the global experiment settings; a ``null`` one is left as it is.
 
-    Turning mirroring on, or raising a limit, asks the signed-in administrator
-    to confirm with ``password``; turning it off or lowering one never does.
+    Turning experiments on, or raising a limit, asks the signed-in administrator
+    to confirm with ``password``; turning them off or lowering one never does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3154,10 +3177,10 @@ class UpdateTrafficMirrorSettingsRequest(BaseModel):
     password: str | None = None
 
 
-class TrafficMirrorLimits(BaseModel):
-    """What a test may be set to, for the console's form."""
+class ExperimentLimits(BaseModel):
+    """What an experiment may be set to, for the console's form."""
 
-    max_tests: int
+    max_experiments: int
     max_running_per_source: int
     default_expiry_days: int
     max_expiry_days: int
@@ -3167,29 +3190,29 @@ class TrafficMirrorLimits(BaseModel):
     text_storage_available: bool
 
 
-class ListTrafficMirrorsResponse(BaseModel):
-    """Every mirror test, the global settings, and the tests that cannot be read."""
+class ListExperimentsResponse(BaseModel):
+    """Every experiment, the global settings, and the experiments that cannot be read."""
 
-    settings: TrafficMirrorSettings
+    settings: ExperimentSettings
     snapshot_fresh: bool
-    tests: list[TrafficMirrorTestItem]
-    unreadable: list[UnreadableTrafficMirror] = Field(default_factory=list)
-    limits: TrafficMirrorLimits
+    experiments: list[ExperimentItem]
+    unreadable: list[UnreadableExperiment] = Field(default_factory=list)
+    limits: ExperimentLimits
 
 
-class DeleteTrafficMirrorResponse(BaseModel):
+class DeleteExperimentResponse(BaseModel):
     """What a delete removed.
 
-    ``results_deleted`` is false when the test had more results than one
+    ``results_deleted`` is false when the experiment had more results than one
     request deletes in time; the hourly retention job removes the rest.
     """
 
-    test_id: str
+    experiment_id: str
     deleted: bool
     results_deleted: bool
 
 
-class TrafficMirrorArmStats(BaseModel):
+class ExperimentArmStats(BaseModel):
     """One arm's distribution of a measurement."""
 
     n: int
@@ -3199,8 +3222,8 @@ class TrafficMirrorArmStats(BaseModel):
     p99: float | None = None
 
 
-class TrafficMirrorDeltaStats(BaseModel):
-    """The paired difference, mirror minus primary, over the samples both served."""
+class ExperimentDeltaStats(BaseModel):
+    """The paired difference, shadow minus primary, over the samples both served."""
 
     n: int
     mean: float | None = None
@@ -3209,46 +3232,46 @@ class TrafficMirrorDeltaStats(BaseModel):
     ci95_high: float | None = None
 
 
-class TrafficMirrorMetric(BaseModel):
+class ExperimentMetric(BaseModel):
     """One measurement compared arm against arm."""
 
-    primary: TrafficMirrorArmStats
-    mirror: TrafficMirrorArmStats
-    delta: TrafficMirrorDeltaStats
+    primary: ExperimentArmStats
+    shadow: ExperimentArmStats
+    delta: ExperimentDeltaStats
 
 
-class TrafficMirrorCounts(BaseModel):
-    """How many samples the window holds, and how many lack an arm."""
+class ExperimentCounts(BaseModel):
+    """How many samples the window holds, how many ran in shadow, and how many lack an arm."""
 
     sampled: int
     declined: int
-    mirrored: int
+    copied: int
     primary_missing: int
-    mirror_missing: int
+    shadow_missing: int
 
 
-class TrafficMirrorOutcomes(BaseModel):
+class ExperimentOutcomes(BaseModel):
     """The two-by-two table of the arms' outcomes, plus the aborted samples."""
 
     both_ok: int
-    primary_ok_mirror_failed: int
-    primary_failed_mirror_ok: int
+    primary_ok_shadow_failed: int
+    primary_failed_shadow_ok: int
     both_failed: int
     aborted: int
 
 
-class TrafficMirrorSuccess(BaseModel):
+class ExperimentSuccess(BaseModel):
     """Each arm's success rate over the comparable samples, and the paired difference."""
 
     n: int
     primary_rate: float | None = None
-    mirror_rate: float | None = None
+    shadow_rate: float | None = None
     delta: float | None = None
     ci95_low: float | None = None
     ci95_high: float | None = None
 
 
-class TrafficMirrorAnswers(BaseModel):
+class ExperimentAnswers(BaseModel):
     """How often the two answers were the same text, of the samples both served."""
 
     compared: int
@@ -3256,84 +3279,98 @@ class TrafficMirrorAnswers(BaseModel):
     finish_reasons_differ: int
 
 
-class TrafficMirrorCost(BaseModel):
-    """What each arm cost over the window (the copies' cost was never charged)."""
+class ExperimentCost(BaseModel):
+    """What each arm cost over the window (the shadows' cost was never charged)."""
 
-    mirror_usd: float
+    shadow_usd: float
     primary_usd: float
 
 
-class TrafficMirrorDeclineCount(BaseModel):
-    """How many samples were not copied for one reason."""
+class ExperimentDeclineCount(BaseModel):
+    """How many samples did not run in shadow for one reason."""
 
     reason: str | None = None
     count: int
 
 
-class TrafficMirrorStatusCount(BaseModel):
-    """How many copies ended one way."""
+class ExperimentStatusCount(BaseModel):
+    """How many shadows ended one way."""
 
     status: str | None = None
     error_class: str | None = None
     count: int
 
 
-class TrafficMirrorBreakdownRow(BaseModel):
+class ExperimentBreakdownRow(BaseModel):
     """The samples of one value of a breakdown dimension."""
 
     key: str | None = None
     samples: int
     both_ok: int
     primary_failed: int
-    mirror_failed: int
+    shadow_failed: int
     declined: int
     latency_delta_ms: float | None = None
     ttft_delta_ms: float | None = None
 
 
-class TrafficMirrorBucket(BaseModel):
+class ExperimentBucket(BaseModel):
     """The samples of one time bucket."""
 
     start: datetime
     samples: int
     declined: int
-    mirror_ok: int
-    mirror_failed: int
+    shadow_ok: int
+    shadow_failed: int
     primary_failed: int
     both_ok: int
     primary_latency_p50: float | None = None
-    mirror_latency_p50: float | None = None
+    shadow_latency_p50: float | None = None
     primary_ttft_p50: float | None = None
-    mirror_ttft_p50: float | None = None
+    shadow_ttft_p50: float | None = None
 
 
-class TrafficMirrorSummaryResponse(BaseModel):
-    """The comparison of one test's two arms over a window.
+class ExperimentVersionCount(BaseModel):
+    """How many samples of a window one version of the experiment took."""
 
-    The window starts ``hours`` ago, or when the test was created if that is
-    later, so a test id used again never shows an earlier test's samples.
-    ``generated_at`` says how old a cached summary is.
+    version: int
+    samples: int
+    first_at: datetime
+    last_at: datetime
+
+
+class ExperimentSummaryResponse(BaseModel):
+    """The comparison of one experiment's two arms over a window.
+
+    The window starts ``hours`` ago, or when the experiment was created if that
+    is later, so an experiment id used again never shows an earlier
+    experiment's samples. With ``version``, only the samples taken under that
+    version count; ``versions`` lists every version the window holds samples
+    of, newest first, whatever ``version`` is. ``generated_at`` says how old a
+    cached summary is.
     """
 
-    test_id: str
+    experiment_id: str
+    version: int | None = None
+    versions: list[ExperimentVersionCount] = Field(default_factory=list)
     hours: int
     since: datetime
     until: datetime
     bucket_seconds: int
     generated_at: datetime
-    counts: TrafficMirrorCounts
-    outcomes: TrafficMirrorOutcomes
-    success: TrafficMirrorSuccess
-    metrics: dict[str, TrafficMirrorMetric]
-    answers: TrafficMirrorAnswers
-    cost: TrafficMirrorCost
-    declines: list[TrafficMirrorDeclineCount]
-    mirror_statuses: list[TrafficMirrorStatusCount]
-    breakdowns: dict[str, list[TrafficMirrorBreakdownRow]]
-    buckets: list[TrafficMirrorBucket]
+    counts: ExperimentCounts
+    outcomes: ExperimentOutcomes
+    success: ExperimentSuccess
+    metrics: dict[str, ExperimentMetric]
+    answers: ExperimentAnswers
+    cost: ExperimentCost
+    declines: list[ExperimentDeclineCount]
+    shadow_statuses: list[ExperimentStatusCount]
+    breakdowns: dict[str, list[ExperimentBreakdownRow]]
+    buckets: list[ExperimentBucket]
 
 
-class TrafficMirrorPrimaryArm(BaseModel):
+class ExperimentPrimaryArm(BaseModel):
     """What the primary did for one sample: the answer the user got."""
 
     status_code: int | None = None
@@ -3351,25 +3388,27 @@ class TrafficMirrorPrimaryArm(BaseModel):
     response_chars: int | None = None
 
 
-class TrafficMirrorCopyArm(TrafficMirrorPrimaryArm):
-    """What the copy did for one sample; ``status`` is how it ended."""
+class ExperimentShadowArm(ExperimentPrimaryArm):
+    """What the shadow did for one sample; ``status`` is how it ended."""
 
     status: str | None = None
     error_class: str | None = None
     started_after_ms: int | None = None
 
 
-class TrafficMirrorSampleText(BaseModel):
-    """The prompt and both answers, where the test and the deployment kept them."""
+class ExperimentSampleText(BaseModel):
+    """The prompt and both answers, where the experiment and the deployment kept them."""
 
     prompt: str | None = None
     primary_response: str | None = None
-    mirror_response: str | None = None
+    shadow_response: str | None = None
 
 
-class TrafficMirrorSample(BaseModel):
+class ExperimentSample(BaseModel):
     """One sampled request, both arms side by side.
 
+    ``shadow_request_id`` names the sample; ``primary_request_id`` is the id of
+    the user's request in the request log, null until it is known.
     ``answers_identical`` compares the two answers' keyed hashes; it is null
     unless both arms answered. ``text`` is returned only by the single-sample
     endpoint; ``has_text`` says whether there is any.
@@ -3377,8 +3416,10 @@ class TrafficMirrorSample(BaseModel):
 
     id: int
     created_at: datetime
-    primary_request_id: str
-    mirror_request_id: str | None = None
+    experiment_version: int
+    variant_kind: str
+    shadow_request_id: str
+    primary_request_id: str | None = None
     source_model: str
     surface: str
     stream: bool
@@ -3388,22 +3429,22 @@ class TrafficMirrorSample(BaseModel):
     role: str | None = None
     prompt_chars: int | None = None
     decline_reason: str | None = None
-    mirror_mode: str
-    mirror_target_model: str
-    mirror_route_id: str | None = None
-    primary: TrafficMirrorPrimaryArm
-    mirror: TrafficMirrorCopyArm
+    target_mode: str | None = None
+    target_model: str | None = None
+    target_route_id: str | None = None
+    primary: ExperimentPrimaryArm
+    shadow: ExperimentShadowArm
     answers_identical: bool | None = None
     has_text: bool = False
-    text: TrafficMirrorSampleText | None = None
+    text: ExperimentSampleText | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class TrafficMirrorSamplesResponse(BaseModel):
-    """A page of a test's samples, newest first; ``next_cursor`` fetches the next."""
+class ExperimentSamplesResponse(BaseModel):
+    """A page of an experiment's samples, newest first; ``next_cursor`` fetches the next."""
 
-    test_id: str
-    samples: list[TrafficMirrorSample]
+    experiment_id: str
+    samples: list[ExperimentSample]
     next_cursor: str | None = None
 
 
@@ -3451,10 +3492,36 @@ __all__ = [
     "CreateProviderDefinitionRequest",
     "CreateProviderRouteModelRequest",
     "CreateProviderRouteRequest",
+    "DeleteExperimentResponse",
     "DeleteProviderDefinitionResponse",
-    "DeleteTrafficMirrorResponse",
     "DeleteUserRequest",
     "DeleteUserResponse",
+    "ExperimentAnswers",
+    "ExperimentArmStats",
+    "ExperimentBreakdownRow",
+    "ExperimentBucket",
+    "ExperimentCapsSpec",
+    "ExperimentCost",
+    "ExperimentCounts",
+    "ExperimentDeclineCount",
+    "ExperimentDeltaStats",
+    "ExperimentFiltersSpec",
+    "ExperimentItem",
+    "ExperimentLimits",
+    "ExperimentMetric",
+    "ExperimentOutcomes",
+    "ExperimentPrimaryArm",
+    "ExperimentSample",
+    "ExperimentSampleText",
+    "ExperimentSamplesResponse",
+    "ExperimentSettings",
+    "ExperimentShadowArm",
+    "ExperimentSpend",
+    "ExperimentStatusCount",
+    "ExperimentSuccess",
+    "ExperimentTargetSpec",
+    "ExperimentVariantSpec",
+    "ExperimentVersionCount",
     "HardDeleteUserRequest",
     "HardDeleteUserResponse",
     "ListAPIKeysResponse",
@@ -3463,6 +3530,7 @@ __all__ = [
     "ListAuditActionsResponse",
     "ListAuditLogResponse",
     "ListBatchModelLimitsResponse",
+    "ListExperimentsResponse",
     "ListModelVisibilityResponse",
     "ListOffloadRoutesResponse",
     "ListOpenRouterProviderOptionsResponse",
@@ -3475,7 +3543,6 @@ __all__ = [
     "ListRoutewiseSettingsResponse",
     "ListSettingsResponse",
     "ListSignupAllowedDomainsResponse",
-    "ListTrafficMirrorsResponse",
     "ListUsersResponse",
     "ModelOffloadRouteResponse",
     "ModelVisibilityItem",
@@ -3511,39 +3578,16 @@ __all__ = [
     "RunRoutewiseProbeRequest",
     "RunRoutewiseProbeResponse",
     "RuntimeSettingItem",
-    "SaveTrafficMirrorRequest",
+    "SaveExperimentRequest",
     "SparklineBucket",
     "StatusCounts",
     "SummaryCard",
     "SummaryUserItem",
-    "TrafficMirrorAnswers",
-    "TrafficMirrorArmStats",
-    "TrafficMirrorBreakdownRow",
-    "TrafficMirrorBucket",
-    "TrafficMirrorCaps",
-    "TrafficMirrorCopyArm",
-    "TrafficMirrorCost",
-    "TrafficMirrorCounts",
-    "TrafficMirrorDeclineCount",
-    "TrafficMirrorDeltaStats",
-    "TrafficMirrorFilters",
-    "TrafficMirrorLimits",
-    "TrafficMirrorMetric",
-    "TrafficMirrorOutcomes",
-    "TrafficMirrorPrimaryArm",
-    "TrafficMirrorSample",
-    "TrafficMirrorSampleText",
-    "TrafficMirrorSamplesResponse",
-    "TrafficMirrorSettings",
-    "TrafficMirrorSpend",
-    "TrafficMirrorStatusCount",
-    "TrafficMirrorSuccess",
-    "TrafficMirrorTarget",
-    "TrafficMirrorTestItem",
-    "UnreadableTrafficMirror",
+    "UnreadableExperiment",
     "UpdateAPIKeyRequest",
     "UpdateAPIKeyResponse",
     "UpdateBatchModelLimitRequest",
+    "UpdateExperimentSettingsRequest",
     "UpdateModelVisibilityRequest",
     "UpdateOffloadRouteRequest",
     "UpdateProviderDefinitionRequest",
@@ -3551,7 +3595,6 @@ __all__ = [
     "UpdateProviderRouteStrategyRequest",
     "UpdateRouteWeightRequest",
     "UpdateSettingRequest",
-    "UpdateTrafficMirrorSettingsRequest",
     "UpdateUserRequest",
     "UpdateUserResponse",
     "UpstreamConcurrencyBucket",

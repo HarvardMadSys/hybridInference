@@ -1,16 +1,18 @@
-"""Persistence for traffic mirroring: the paired outcomes of mirror tests.
+"""Persistence for experiments: each sampled request's two outcomes, side by side.
 
-A mirror test (:mod:`serving.config.traffic_mirrors`) sends a copy of a sampled
-request to a second target and throws the copy's answer away. Each sample
-leaves one row in ``traffic_mirror_results``: the outcome the user got (the
-*primary* arm) beside the copy's (the *mirror* arm), or, for a sample the
-gateway declined to copy, the reason it declined. The rows are never in
+An experiment (:mod:`serving.config.experiments`) runs a sampled request a
+second time, in shadow, with its variant applied, and throws the shadow's
+answer away. Each sample leaves one row in ``experiment_results``: the outcome
+the user got (the *primary* arm) beside the shadow's (the *shadow* arm), or,
+for a sample the gateway declined to run, the reason it declined. A row is
+keyed by the shadow's request id, minted when the sample is taken, and records
+the experiment version and variant kind it ran under. The rows are never in
 ``api_logs``, so nothing that reads requests, bills or rolls them up counts a
-copy.
+shadow.
 
 Writes
-    :meth:`TrafficMirrorStore.record` writes one arm or both. The two arms of a
-    row may arrive in two writes (a long stream finishes after its copy has
+    :meth:`ExperimentStore.record` writes one arm or both. The two arms of a
+    row may arrive in two writes (a long stream finishes after its shadow has
     been recorded): a later write fills in only what an earlier one left empty,
     so their order does not matter and a repeated write changes nothing. A
     write that names an account follows the erasure fence protocol
@@ -20,25 +22,25 @@ Writes
     the rows are measurements, and a lost one costs a sample, not a request.
 
 Text
-    The prompt and both answers are stored only when the test asked for text
-    and the deployment stores full content (``DB_STORE_FULL_CONTENT``), bounded
-    as ``api_logs`` bounds content. Otherwise each answer keeps only its length
-    and a keyed 64-bit hash of it, enough to count identical answers without
-    keeping either.
+    The prompt and both answers are stored only when the experiment asked for
+    text and the deployment stores full content (``DB_STORE_FULL_CONTENT``),
+    bounded as ``api_logs`` bounds content. Otherwise each answer keeps only
+    its length and a keyed 64-bit hash of it, enough to count identical answers
+    without keeping either.
 
 Outcomes
     The primary arm succeeded when its status is below 400 and it reported no
     error, failed on any other status but 499, and was aborted by its client on
-    499. The mirror arm succeeded on ``ok``, failed on ``error`` or
+    499. The shadow arm succeeded on ``ok``, failed on ``error`` or
     ``timeout``, and any other status (``cancelled``, ``no_capacity``) is an
-    abort that says nothing about the target. Success rates and the paired
+    abort that says nothing about the variant. Success rates and the paired
     comparisons use only samples whose two arms each succeeded or failed.
 
 Deletion
     An account's hard delete removes the rows naming it, in the transaction
     that establishes its tombstone (:func:`purge_user`). An hourly job deletes
-    the rows older than the configured retention and those of deleted tests
-    (:func:`register_retention_job`).
+    the rows older than the configured retention and those of deleted
+    experiments (:func:`register_retention_job`).
 """
 
 from __future__ import annotations
@@ -61,11 +63,11 @@ from serving.storage.utils import strip_null_bytes
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
 logger = get_logger(__name__)
 
-TABLE = "traffic_mirror_results"
+TABLE = "experiment_results"
 
 #: Days a result is kept when the deployment sets nothing else.
 RETENTION_DAYS = 30
@@ -73,9 +75,9 @@ RETENTION_DAYS = 30
 #: Rows deleted per statement by the purges.
 PURGE_BATCH = 1000
 
-#: How long the rows of a deleted test are left before the retention job
-#: removes them: copies still running when the test was deleted record theirs
-#: after it, and a test listed just before the job ran is not an orphan.
+#: How long the rows of a deleted experiment are left before the retention job
+#: removes them: shadows still running when the experiment was deleted record theirs
+#: after it, and an experiment listed just before the job ran is not an orphan.
 ORPHAN_GRACE = timedelta(hours=1)
 
 #: Minute past the hour the retention job runs, clear of the other purges and
@@ -84,15 +86,15 @@ _PURGE_MINUTE = 50
 
 #: Characters an arm's error message keeps.
 ERROR_MAX_CHARS = 2000
-#: The characters of an answer, from its start, that its hash covers: a copy
+#: The characters of an answer, from its start, that its hash covers: a shadow
 #: collects its answer only this far.
 ANSWER_COMPARED_CHARS = LOGGED_CONTENT_MAX_CHARS
 #: The longest finish reason, model id, endpoint id or error class kept.
 LABEL_MAX_CHARS = 256
 
-#: The statuses of a mirror arm that count as the target's success or failure.
-MIRROR_OK_STATUS = "ok"
-MIRROR_FAILED_STATUSES = ("error", "timeout")
+#: The statuses of a shadow arm that count as the target's success or failure.
+SHADOW_OK_STATUS = "ok"
+SHADOW_FAILED_STATUSES = ("error", "timeout")
 
 #: The primary status a client's disconnect is logged with.
 CLIENT_CLOSED_STATUS = 499
@@ -103,17 +105,22 @@ MAX_PAGE_SIZE = 200
 #: Groups a breakdown lists at most, the largest first.
 BREAKDOWN_LIMIT = 20
 
+#: Versions a summary lists at most, the newest first.
+VERSIONS_LIMIT = 50
+
 _INT32_MAX = 2**31 - 1
 _MAX_COST = Decimal("9999.99999999")
 _COST_QUANTUM = Decimal("0.00000001")
-_HASH_CONTEXT = b"traffic-mirror-response-hash"
+_HASH_CONTEXT = b"experiment-response-hash"
 
 # The table's written columns, in order, with the type each parameter is cast
 # to: an INSERT ... SELECT does not infer a parameter's type from its column.
 _COLUMN_TYPES: tuple[tuple[str, str], ...] = (
-    ("test_id", "text"),
+    ("experiment_id", "text"),
+    ("experiment_version", "bigint"),
+    ("variant_kind", "text"),
+    ("shadow_request_id", "text"),
     ("primary_request_id", "text"),
-    ("mirror_request_id", "text"),
     ("source_model", "text"),
     ("surface", "text"),
     ("stream", "boolean"),
@@ -137,29 +144,29 @@ _COLUMN_TYPES: tuple[tuple[str, str], ...] = (
     ("primary_error", "text"),
     ("primary_response_chars", "integer"),
     ("primary_response_hash", "bigint"),
-    ("mirror_mode", "text"),
-    ("mirror_target_model", "text"),
-    ("mirror_route_id", "text"),
-    ("mirror_endpoint_id", "text"),
-    ("mirror_served_model_id", "text"),
-    ("mirror_status", "text"),
-    ("mirror_status_code", "integer"),
-    ("mirror_error_class", "text"),
-    ("mirror_error", "text"),
-    ("mirror_started_after_ms", "integer"),
-    ("mirror_latency_ms", "integer"),
-    ("mirror_ttft_ms", "integer"),
-    ("mirror_prompt_tokens", "integer"),
-    ("mirror_completion_tokens", "integer"),
-    ("mirror_reasoning_tokens", "integer"),
-    ("mirror_cache_read_tokens", "integer"),
-    ("mirror_cost_usd", "numeric"),
-    ("mirror_finish_reason", "text"),
-    ("mirror_response_chars", "integer"),
-    ("mirror_response_hash", "bigint"),
+    ("target_mode", "text"),
+    ("target_model", "text"),
+    ("target_route_id", "text"),
+    ("shadow_endpoint_id", "text"),
+    ("shadow_served_model_id", "text"),
+    ("shadow_status", "text"),
+    ("shadow_status_code", "integer"),
+    ("shadow_error_class", "text"),
+    ("shadow_error", "text"),
+    ("shadow_started_after_ms", "integer"),
+    ("shadow_latency_ms", "integer"),
+    ("shadow_ttft_ms", "integer"),
+    ("shadow_prompt_tokens", "integer"),
+    ("shadow_completion_tokens", "integer"),
+    ("shadow_reasoning_tokens", "integer"),
+    ("shadow_cache_read_tokens", "integer"),
+    ("shadow_cost_usd", "numeric"),
+    ("shadow_finish_reason", "text"),
+    ("shadow_response_chars", "integer"),
+    ("shadow_response_hash", "bigint"),
     ("prompt", "text"),
     ("primary_response", "text"),
-    ("mirror_response", "text"),
+    ("shadow_response", "text"),
     ("metadata", "jsonb"),
 )
 
@@ -168,13 +175,15 @@ COLUMNS: tuple[str, ...] = tuple(name for name, _ in _COLUMN_TYPES)
 # The columns every write of a sample carries alike: the row keeps its first.
 _IDENTITY_COLUMNS = frozenset(
     {
-        "test_id",
-        "primary_request_id",
+        "experiment_id",
+        "experiment_version",
+        "variant_kind",
+        "shadow_request_id",
         "source_model",
         "surface",
         "stream",
-        "mirror_mode",
-        "mirror_target_model",
+        "target_mode",
+        "target_model",
     }
 )
 
@@ -188,10 +197,10 @@ _MERGE = ", ".join(
     ]
     + [f"metadata = {TABLE}.metadata || EXCLUDED.metadata"]
 )
-_CONFLICT = f"ON CONFLICT (test_id, primary_request_id) DO UPDATE SET {_MERGE}"
+_CONFLICT = f"ON CONFLICT (experiment_id, shadow_request_id) DO UPDATE SET {_MERGE}"
 
 # A write also sets the row's time, after the columns: the sample's own (when
-# the request was forked) or, without one, the time of the write. A later write
+# the request was sampled) or, without one, the time of the write. A later write
 # leaves it as the first set it, as it does the identity columns.
 _CREATED_AT_PARAM = len(COLUMNS) + 1
 _WRITE_COLUMNS = f"{_INSERT_COLUMNS}, created_at"
@@ -225,26 +234,26 @@ _PRIMARY_FAILED = (
     "OR (primary_status_code IS NOT NULL AND primary_error IS NOT NULL)))"
 )
 _PRIMARY_ABORTED = f"(primary_status_code = {CLIENT_CLOSED_STATUS})"
-_MIRROR_OK = f"(mirror_status = '{MIRROR_OK_STATUS}')"
-_MIRROR_FAILED = "(mirror_status IN ({}))".format(
-    ", ".join(f"'{status}'" for status in MIRROR_FAILED_STATUSES)
+_SHADOW_OK = f"(shadow_status = '{SHADOW_OK_STATUS}')"
+_SHADOW_FAILED = "(shadow_status IN ({}))".format(
+    ", ".join(f"'{status}'" for status in SHADOW_FAILED_STATUSES)
 )
-_MIRROR_ABORTED = f"(mirror_status IS NOT NULL AND NOT {_MIRROR_OK} AND NOT {_MIRROR_FAILED})"
-_COMPARABLE = f"(({_PRIMARY_OK} OR {_PRIMARY_FAILED}) AND ({_MIRROR_OK} OR {_MIRROR_FAILED}))"
-_BOTH_OK = f"({_PRIMARY_OK} AND {_MIRROR_OK})"
+_SHADOW_ABORTED = f"(shadow_status IS NOT NULL AND NOT {_SHADOW_OK} AND NOT {_SHADOW_FAILED})"
+_COMPARABLE = f"(({_PRIMARY_OK} OR {_PRIMARY_FAILED}) AND ({_SHADOW_OK} OR {_SHADOW_FAILED}))"
+_BOTH_OK = f"({_PRIMARY_OK} AND {_SHADOW_OK})"
 
 #: What a page of samples can be narrowed to.
 OUTCOME_FILTERS: Mapping[str, str] = {
     "all": "TRUE",
     "both_ok": _BOTH_OK,
-    "mirror_failed": _MIRROR_FAILED,
+    "shadow_failed": _SHADOW_FAILED,
     "primary_failed": _PRIMARY_FAILED,
-    "both_failed": f"({_PRIMARY_FAILED} AND {_MIRROR_FAILED})",
+    "both_failed": f"({_PRIMARY_FAILED} AND {_SHADOW_FAILED})",
     "declined": "(decline_reason IS NOT NULL)",
-    "aborted": f"({_PRIMARY_ABORTED} OR {_MIRROR_ABORTED})",
+    "aborted": f"({_PRIMARY_ABORTED} OR {_SHADOW_ABORTED})",
     "incomplete": "(primary_status_code IS NULL OR "
-    "(decline_reason IS NULL AND mirror_status IS NULL))",
-    "answers_differ": f"({_BOTH_OK} AND primary_response_hash <> mirror_response_hash)",
+    "(decline_reason IS NULL AND shadow_status IS NULL))",
+    "answers_differ": f"({_BOTH_OK} AND primary_response_hash <> shadow_response_hash)",
 }
 
 #: The measurements compared arm against arm, over the samples both arms served.
@@ -258,15 +267,20 @@ METRICS: tuple[str, ...] = (
 
 _PERCENTILES = (0.5, 0.9, 0.99)
 
-_WINDOW = "test_id = $1 AND created_at >= $2 AND created_at < $3"
+#: The rows a summary reads: one experiment's, in [$2, $3), of version $4 or of
+#: every version when $4 is NULL. Each statement of a summary takes these four.
+_WINDOW = (
+    "experiment_id = $1 AND created_at >= $2 AND created_at < $3 "
+    "AND ($4::bigint IS NULL OR experiment_version = $4::bigint)"
+)
 
 
 def _metric_selects(metric: str) -> str:
-    primary, mirror = f"primary_{metric}", f"mirror_{metric}"
-    delta = f"({mirror} - {primary})"
+    primary, shadow = f"primary_{metric}", f"shadow_{metric}"
+    delta = f"({shadow} - {primary})"
     fractions = ", ".join(str(p) for p in _PERCENTILES)
     parts = []
-    for arm, column in (("p", primary), ("m", mirror)):
+    for arm, column in (("p", primary), ("sh", shadow)):
         parts += [
             f"count({column}) FILTER (WHERE {_BOTH_OK}) AS {arm}_{metric}_n",
             f"avg({column}) FILTER (WHERE {_BOTH_OK}) AS {arm}_{metric}_mean",
@@ -283,7 +297,7 @@ def _metric_selects(metric: str) -> str:
     return ",\n    ".join(parts)
 
 
-_SUCCESS_DELTA = f"(({_MIRROR_OK})::int - ({_PRIMARY_OK})::int)"
+_SUCCESS_DELTA = f"(({_SHADOW_OK})::int - ({_PRIMARY_OK})::int)"
 
 _METRIC_SELECTS = ",\n    ".join(_metric_selects(metric) for metric in METRICS)
 
@@ -291,31 +305,31 @@ _SUMMARY_SQL = f"""
 SELECT
     count(*) AS sampled,
     count(*) FILTER (WHERE decline_reason IS NOT NULL) AS declined,
-    count(*) FILTER (WHERE mirror_status IS NOT NULL) AS mirrored,
+    count(*) FILTER (WHERE shadow_status IS NOT NULL) AS copied,
     count(*) FILTER (WHERE primary_status_code IS NULL) AS primary_missing,
-    count(*) FILTER (WHERE decline_reason IS NULL AND mirror_status IS NULL) AS mirror_missing,
+    count(*) FILTER (WHERE decline_reason IS NULL AND shadow_status IS NULL) AS shadow_missing,
     count(*) FILTER (WHERE {_BOTH_OK}) AS both_ok,
-    count(*) FILTER (WHERE {_PRIMARY_OK} AND {_MIRROR_FAILED}) AS primary_ok_mirror_failed,
-    count(*) FILTER (WHERE {_PRIMARY_FAILED} AND {_MIRROR_OK}) AS primary_failed_mirror_ok,
-    count(*) FILTER (WHERE {_PRIMARY_FAILED} AND {_MIRROR_FAILED}) AS both_failed,
-    count(*) FILTER (WHERE {_PRIMARY_ABORTED} OR {_MIRROR_ABORTED}) AS aborted,
+    count(*) FILTER (WHERE {_PRIMARY_OK} AND {_SHADOW_FAILED}) AS primary_ok_shadow_failed,
+    count(*) FILTER (WHERE {_PRIMARY_FAILED} AND {_SHADOW_OK}) AS primary_failed_shadow_ok,
+    count(*) FILTER (WHERE {_PRIMARY_FAILED} AND {_SHADOW_FAILED}) AS both_failed,
+    count(*) FILTER (WHERE {_PRIMARY_ABORTED} OR {_SHADOW_ABORTED}) AS aborted,
     count(*) FILTER (WHERE {_COMPARABLE}) AS s_n,
     avg(({_PRIMARY_OK})::int) FILTER (WHERE {_COMPARABLE}) AS s_primary_rate,
-    avg(({_MIRROR_OK})::int) FILTER (WHERE {_COMPARABLE}) AS s_mirror_rate,
+    avg(({_SHADOW_OK})::int) FILTER (WHERE {_COMPARABLE}) AS s_shadow_rate,
     avg({_SUCCESS_DELTA}) FILTER (WHERE {_COMPARABLE}) AS s_mean,
     stddev_samp({_SUCCESS_DELTA}) FILTER (WHERE {_COMPARABLE}) AS s_sd,
     count(*) FILTER (
         WHERE {_BOTH_OK}
-          AND primary_response_hash IS NOT NULL AND mirror_response_hash IS NOT NULL
+          AND primary_response_hash IS NOT NULL AND shadow_response_hash IS NOT NULL
     ) AS answers_compared,
     count(*) FILTER (
-        WHERE {_BOTH_OK} AND primary_response_hash = mirror_response_hash
+        WHERE {_BOTH_OK} AND primary_response_hash = shadow_response_hash
     ) AS answers_identical,
     count(*) FILTER (
-        WHERE {_BOTH_OK} AND primary_finish_reason IS DISTINCT FROM mirror_finish_reason
+        WHERE {_BOTH_OK} AND primary_finish_reason IS DISTINCT FROM shadow_finish_reason
     ) AS finish_reasons_differ,
-    coalesce(sum(mirror_cost_usd), 0)::float8 AS mirror_cost_usd,
-    coalesce(sum(primary_cost_usd) FILTER (WHERE mirror_status IS NOT NULL), 0)::float8
+    coalesce(sum(shadow_cost_usd), 0)::float8 AS shadow_cost_usd,
+    coalesce(sum(primary_cost_usd) FILTER (WHERE shadow_status IS NOT NULL), 0)::float8
         AS primary_cost_usd,
     {_METRIC_SELECTS}
 FROM {TABLE}
@@ -332,19 +346,20 @@ LIMIT {BREAKDOWN_LIMIT}
 """
 
 _STATUSES_SQL = f"""
-SELECT mirror_status AS status, mirror_error_class AS error_class, count(*) AS count
+SELECT shadow_status AS status, shadow_error_class AS error_class, count(*) AS count
 FROM {TABLE}
-WHERE {_WINDOW} AND mirror_status IS NOT NULL
-GROUP BY mirror_status, mirror_error_class
+WHERE {_WINDOW} AND shadow_status IS NOT NULL
+GROUP BY shadow_status, shadow_error_class
 ORDER BY count DESC, status, error_class NULLS FIRST
 LIMIT {BREAKDOWN_LIMIT}
 """
 
 #: The dimensions a summary is broken down by, and the SQL of each one's key.
 BREAKDOWNS: Mapping[str, str] = {
+    "surface": "surface",
     "stream": "CASE WHEN stream THEN 'stream' ELSE 'non_stream' END",
     "primary_endpoint": "primary_endpoint_id",
-    "mirror_endpoint": "mirror_endpoint_id",
+    "shadow_endpoint": "shadow_endpoint_id",
 }
 
 
@@ -354,11 +369,11 @@ SELECT {key} AS key,
     count(*) AS samples,
     count(*) FILTER (WHERE {_BOTH_OK}) AS both_ok,
     count(*) FILTER (WHERE {_PRIMARY_FAILED}) AS primary_failed,
-    count(*) FILTER (WHERE {_MIRROR_FAILED}) AS mirror_failed,
+    count(*) FILTER (WHERE {_SHADOW_FAILED}) AS shadow_failed,
     count(*) FILTER (WHERE decline_reason IS NOT NULL) AS declined,
-    avg(mirror_latency_ms - primary_latency_ms) FILTER (WHERE {_BOTH_OK})
+    avg(shadow_latency_ms - primary_latency_ms) FILTER (WHERE {_BOTH_OK})
         AS latency_delta_ms,
-    avg(mirror_ttft_ms - primary_ttft_ms) FILTER (WHERE {_BOTH_OK}) AS ttft_delta_ms
+    avg(shadow_ttft_ms - primary_ttft_ms) FILTER (WHERE {_BOTH_OK}) AS ttft_delta_ms
 FROM {TABLE}
 WHERE {_WINDOW}
 GROUP BY 1
@@ -370,34 +385,46 @@ LIMIT {BREAKDOWN_LIMIT}
 _BREAKDOWN_SQL = {name: _breakdown_sql(key) for name, key in BREAKDOWNS.items()}
 
 _BUCKETS_SQL = f"""
-SELECT to_timestamp(floor(extract(epoch FROM created_at)::float8 / $4::integer) * $4::integer)
+SELECT to_timestamp(floor(extract(epoch FROM created_at)::float8 / $5::integer) * $5::integer)
         AS start,
     count(*) AS samples,
     count(*) FILTER (WHERE decline_reason IS NOT NULL) AS declined,
-    count(*) FILTER (WHERE {_MIRROR_OK}) AS mirror_ok,
-    count(*) FILTER (WHERE {_MIRROR_FAILED}) AS mirror_failed,
+    count(*) FILTER (WHERE {_SHADOW_OK}) AS shadow_ok,
+    count(*) FILTER (WHERE {_SHADOW_FAILED}) AS shadow_failed,
     count(*) FILTER (WHERE {_PRIMARY_FAILED}) AS primary_failed,
     count(*) FILTER (WHERE {_BOTH_OK}) AS both_ok,
     percentile_cont(0.5) WITHIN GROUP (ORDER BY primary_latency_ms::float8)
         FILTER (WHERE {_BOTH_OK}) AS primary_latency_p50,
-    percentile_cont(0.5) WITHIN GROUP (ORDER BY mirror_latency_ms::float8)
-        FILTER (WHERE {_BOTH_OK}) AS mirror_latency_p50,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY shadow_latency_ms::float8)
+        FILTER (WHERE {_BOTH_OK}) AS shadow_latency_p50,
     percentile_cont(0.5) WITHIN GROUP (ORDER BY primary_ttft_ms::float8)
         FILTER (WHERE {_BOTH_OK}) AS primary_ttft_p50,
-    percentile_cont(0.5) WITHIN GROUP (ORDER BY mirror_ttft_ms::float8)
-        FILTER (WHERE {_BOTH_OK}) AS mirror_ttft_p50
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY shadow_ttft_ms::float8)
+        FILTER (WHERE {_BOTH_OK}) AS shadow_ttft_p50
 FROM {TABLE}
 WHERE {_WINDOW}
 GROUP BY 1
 ORDER BY 1
 """
 
+#: The versions of the experiment a summary's window holds results of, newest
+#: first. Reads the window whatever version the summary is narrowed to.
+_VERSIONS_SQL = f"""
+SELECT experiment_version AS version, count(*) AS samples,
+    min(created_at) AS first_at, max(created_at) AS last_at
+FROM {TABLE}
+WHERE experiment_id = $1 AND created_at >= $2 AND created_at < $3
+GROUP BY experiment_version
+ORDER BY experiment_version DESC
+LIMIT {VERSIONS_LIMIT}
+"""
+
 #: The columns a page of samples shows; the text is read one sample at a time.
 _LIST_COLUMNS = ", ".join(
     ["id", "created_at"]
-    + [name for name in COLUMNS if name not in {"prompt", "primary_response", "mirror_response"}]
+    + [name for name in COLUMNS if name not in {"prompt", "primary_response", "shadow_response"}]
     + [
-        "(prompt IS NOT NULL OR primary_response IS NOT NULL OR mirror_response IS NOT NULL)"
+        "(prompt IS NOT NULL OR primary_response IS NOT NULL OR shadow_response IS NOT NULL)"
         " AS has_text"
     ]
 )
@@ -405,35 +432,35 @@ _LIST_COLUMNS = ", ".join(
 _SAMPLE_SQL = f"""
 SELECT id, created_at, {_INSERT_COLUMNS}
 FROM {TABLE}
-WHERE test_id = $1 AND primary_request_id = $2 AND created_at >= $3
+WHERE experiment_id = $1 AND shadow_request_id = $2 AND created_at >= $3
 """
 
 _SPEND_SQL = f"""
-SELECT r.test_id,
-    coalesce(sum(r.mirror_cost_usd), 0) AS cost_usd,
-    count(*) FILTER (WHERE r.mirror_status IS NOT NULL) AS mirrored
-FROM unnest($1::text[], $2::timestamptz[]) AS t(test_id, since)
+SELECT r.experiment_id,
+    coalesce(sum(r.shadow_cost_usd), 0) AS cost_usd,
+    count(*) FILTER (WHERE r.shadow_status IS NOT NULL) AS copied
+FROM unnest($1::text[], $2::timestamptz[]) AS t(experiment_id, since)
 JOIN {TABLE} AS r
-  ON r.test_id = t.test_id AND r.created_at >= GREATEST(t.since, $3::timestamptz)
-GROUP BY r.test_id
+  ON r.experiment_id = t.experiment_id AND r.created_at >= GREATEST(t.since, $3::timestamptz)
+GROUP BY r.experiment_id
 """
 
-# Every test id with results, one index probe each (a loose index scan of
-# idx_traffic_mirror_results_test_time) rather than a read of the whole table.
-_TEST_IDS_SQL = f"""
-WITH RECURSIVE tests AS (
-    (SELECT test_id FROM {TABLE} ORDER BY test_id LIMIT 1)
+# Every experiment id with results, one index probe each (a loose index scan of
+# idx_experiment_results_experiment_time) rather than a read of the whole table.
+_EXPERIMENT_IDS_SQL = f"""
+WITH RECURSIVE experiments AS (
+    (SELECT experiment_id FROM {TABLE} ORDER BY experiment_id LIMIT 1)
     UNION ALL
     SELECT (
-        SELECT r.test_id FROM {TABLE} AS r
-        WHERE r.test_id > tests.test_id
-        ORDER BY r.test_id
+        SELECT r.experiment_id FROM {TABLE} AS r
+        WHERE r.experiment_id > experiments.experiment_id
+        ORDER BY r.experiment_id
         LIMIT 1
     )
-    FROM tests
-    WHERE tests.test_id IS NOT NULL
+    FROM experiments
+    WHERE experiments.experiment_id IS NOT NULL
 )
-SELECT test_id FROM tests WHERE test_id IS NOT NULL
+SELECT experiment_id FROM experiments WHERE experiment_id IS NOT NULL
 """
 
 _PURGE_EXPIRED_SQL = f"""
@@ -446,11 +473,11 @@ WHERE id = ANY(ARRAY(
 ))
 """
 
-_PURGE_TEST_SQL = f"""
+_PURGE_EXPERIMENT_SQL = f"""
 DELETE FROM {TABLE}
 WHERE id = ANY(ARRAY(
     SELECT id FROM {TABLE}
-    WHERE test_id = $1 AND created_at < $2
+    WHERE experiment_id = $1 AND created_at < $2
     ORDER BY created_at
     LIMIT $3
 ))
@@ -479,58 +506,64 @@ class ArmOutcome:
     finish_reason: str | None = None
     error: str | None = None
     #: The answer's text. Its length and keyed hash are always kept; the text
-    #: itself only when the test and the deployment allow it.
+    #: itself only when the experiment and the deployment allow it.
     response_text: str | None = None
-    #: The answer's length and keyed hash, from :meth:`TrafficMirrorStore.digest`,
+    #: The answer's length and keyed hash, from :meth:`ExperimentStore.digest`,
     #: when the text itself is not kept: they take the place of the text's own.
     response_chars: int | None = None
     response_hash: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class MirrorOutcome(ArmOutcome):
-    """What the copy produced, with how it ended and when it started."""
+class ShadowOutcome(ArmOutcome):
+    """What the shadow produced, with how it ended and when it started."""
 
     #: ``ok``, ``error``, ``timeout``, ``cancelled``, ``no_capacity``, ...
     status: str | None = None
     #: A short machine-readable class of the failure, such as ``http_429``.
     error_class: str | None = None
-    #: Milliseconds from the primary's dispatch to the copy's.
+    #: Milliseconds from the primary's arrival to the shadow's start.
     started_after_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class MirrorSample:
-    """One sampled request of a mirror test, with what is known of it so far.
+class ExperimentResult:
+    """One sampled request of an experiment, with what is known of it so far.
 
     Either arm may be missing: a later write of the same sample fills in what
     this one leaves empty.
     """
 
-    test_id: str
-    primary_request_id: str
+    experiment_id: str
+    #: The experiment's version when the sample was taken.
+    experiment_version: int
+    #: The kind of the variant the shadow ran with (``engine``).
+    variant_kind: str
+    #: The shadow's request id, minted when the sample is taken: the row's key.
+    shadow_request_id: str
     source_model: str
     #: The API the request came in through (``chat``, ``completions``, ``responses``).
     surface: str
-    #: ``route`` or ``router``.
-    mirror_mode: str
-    mirror_target_model: str
     stream: bool = False
-    mirror_request_id: str | None = None
-    mirror_route_id: str | None = None
+    #: The primary's request id, the id of its ``api_logs`` row, once known.
+    primary_request_id: str | None = None
+    #: An engine variant's target: ``route`` or ``router``, the model, the route.
+    target_mode: str | None = None
+    target_model: str | None = None
+    target_route_id: str | None = None
     #: ``interactive`` or ``batch``.
     request_source: str | None = None
     user_id: str | None = None
     credential_owner_id: str | None = None
     role: str | None = None
     prompt_chars: int | None = None
-    #: Why no copy was sent, for a declined sample.
+    #: Why no shadow ran, for a declined sample.
     decline_reason: str | None = None
     primary: ArmOutcome | None = None
-    mirror: MirrorOutcome | None = None
+    shadow: ShadowOutcome | None = None
     #: The prompt, kept under the same conditions as the answers.
     prompt_text: str | None = None
-    #: Whether the test asked for the text to be kept.
+    #: Whether the experiment asked for the text to be kept.
     store_text: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
     #: When the request was sampled, which every write of it carries alike so
@@ -541,13 +574,13 @@ class MirrorSample:
 
 @dataclass(frozen=True, slots=True)
 class DailySpend:
-    """What a test's copies have cost since the start of the UTC day, and how many there were."""
+    """What an experiment's shadows have cost since the start of the UTC day, and how many ran."""
 
     cost_usd: Decimal
-    mirrored: int
+    copied: int
 
 
-_NO_ARM = MirrorOutcome()
+_NO_ARM = ShadowOutcome()
 
 
 def response_hash_key(secret: str | None) -> bytes:
@@ -676,8 +709,8 @@ def mean_interval(mean: float | None, sd: float | None, n: int) -> tuple[float, 
     return (mean - half, mean + half)
 
 
-class TrafficMirrorStore:
-    """Postgres-backed store of mirror test results."""
+class ExperimentStore:
+    """Postgres-backed store of experiment results."""
 
     def __init__(
         self,
@@ -690,9 +723,9 @@ class TrafficMirrorStore:
         """Wrap an asyncpg pool.
 
         ``persist_text`` is the deployment's full-content switch
-        (``DB_STORE_FULL_CONTENT``): without it no text is stored, whatever a
-        test asks. With ``fence_secret`` (the erasure fence's), a write that
-        names an account checks its tombstone first. ``clock`` paces the
+        (``DB_STORE_FULL_CONTENT``): without it no text is stored, whatever an
+        experiment asks. With ``fence_secret`` (the erasure fence's), a write
+        that names an account checks its tombstone first. ``clock`` paces the
         logging of failed writes.
         """
         self._pool = pool
@@ -709,7 +742,7 @@ class TrafficMirrorStore:
 
     # -- writes ---------------------------------------------------------------
 
-    def keeps_text(self, sample: MirrorSample) -> bool:
+    def keeps_text(self, sample: ExperimentResult) -> bool:
         """Whether a write of *sample* stores its prompt and answers."""
         return self.persist_text and sample.store_text
 
@@ -719,13 +752,15 @@ class TrafficMirrorStore:
             return None, None
         return len(text), answer_hash(text, self._hash_key)
 
-    def row_values(self, sample: MirrorSample) -> dict[str, Any]:
+    def row_values(self, sample: ExperimentResult) -> dict[str, Any]:
         """The column values a write of *sample* carries, bounded and cleaned."""
         keep_text = self.keeps_text(sample)
         values: dict[str, Any] = {
-            "test_id": sample.test_id,
+            "experiment_id": sample.experiment_id,
+            "experiment_version": sample.experiment_version,
+            "variant_kind": sample.variant_kind,
+            "shadow_request_id": sample.shadow_request_id,
             "primary_request_id": sample.primary_request_id,
-            "mirror_request_id": sample.mirror_request_id,
             "source_model": sample.source_model,
             "surface": sample.surface,
             "stream": bool(sample.stream),
@@ -735,9 +770,9 @@ class TrafficMirrorStore:
             "role": sample.role,
             "prompt_chars": _int32(sample.prompt_chars),
             "decline_reason": sample.decline_reason,
-            "mirror_mode": sample.mirror_mode,
-            "mirror_target_model": sample.mirror_target_model,
-            "mirror_route_id": sample.mirror_route_id,
+            "target_mode": sample.target_mode,
+            "target_model": sample.target_model,
+            "target_route_id": sample.target_route_id,
             "prompt": (
                 _bounded(sample.prompt_text, LOGGED_CONTENT_MAX_CHARS) if keep_text else None
             ),
@@ -745,7 +780,7 @@ class TrafficMirrorStore:
                 strip_null_bytes(dict(sample.metadata)), default=str, separators=(",", ":")
             ),
         }
-        for arm, outcome in (("primary", sample.primary), ("mirror", sample.mirror)):
+        for arm, outcome in (("primary", sample.primary), ("shadow", sample.shadow)):
             outcome = outcome or _NO_ARM
             text = outcome.response_text
             values.update(
@@ -778,18 +813,18 @@ class TrafficMirrorStore:
             )
             if arm == "primary":
                 values["primary_status_code"] = _int32(outcome.status_code)
-        mirror = sample.mirror or _NO_ARM
+        shadow = sample.shadow or _NO_ARM
         values.update(
             {
-                "mirror_status": mirror.status,
-                "mirror_status_code": _int32(mirror.status_code),
-                "mirror_error_class": _label(mirror.error_class),
-                "mirror_started_after_ms": _int32(mirror.started_after_ms),
+                "shadow_status": shadow.status,
+                "shadow_status_code": _int32(shadow.status_code),
+                "shadow_error_class": _label(shadow.error_class),
+                "shadow_started_after_ms": _int32(shadow.started_after_ms),
             }
         )
         return values
 
-    async def record(self, sample: MirrorSample) -> bool:
+    async def record(self, sample: ExperimentResult) -> bool:
         """Write *sample*, or complete the row an earlier write of it began.
 
         Returns whether the row was written: False when its account was
@@ -815,23 +850,23 @@ class TrafficMirrorStore:
             return False
         if fenced:
             logger.info(
-                "traffic mirror sample %s of test %s not recorded: its account was erased",
-                sample.primary_request_id,
-                sample.test_id,
+                "experiment sample %s of experiment %s not recorded: its account was erased",
+                sample.shadow_request_id,
+                sample.experiment_id,
             )
             return False
         return True
 
-    def _log_failure(self, sample: MirrorSample, exc: BaseException) -> None:
+    def _log_failure(self, sample: ExperimentResult, exc: BaseException) -> None:
         """Log a failed write, at most once a minute, with how many went unlogged."""
         now = self._clock()
         if now - self._failure_logged_at < 60:
             self._failures_unlogged += 1
             return
         logger.warning(
-            "traffic mirror sample %s of test %s not recorded (%d earlier failures unlogged): %r",
-            sample.primary_request_id,
-            sample.test_id,
+            "experiment sample %s of experiment %s not recorded (%d earlier failures unlogged): %r",
+            sample.shadow_request_id,
+            sample.experiment_id,
             self._failures_unlogged,
             exc,
         )
@@ -841,14 +876,22 @@ class TrafficMirrorStore:
     # -- reads ----------------------------------------------------------------
 
     async def summary(
-        self, test_id: str, *, since: datetime, until: datetime, bucket_seconds: int
+        self,
+        experiment_id: str,
+        *,
+        since: datetime,
+        until: datetime,
+        bucket_seconds: int,
+        version: int | None = None,
     ) -> dict[str, Any]:
-        """The comparison of the test's two arms over [*since*, *until*).
+        """The comparison of the experiment's two arms over [*since*, *until*).
 
-        Read in one read-only snapshot, each statement bounded by
+        Only the samples taken under *version* count when it is given; the
+        versions the window holds are listed whatever it is. Read in one
+        read-only snapshot, each statement bounded by
         :data:`SUMMARY_STATEMENT_TIMEOUT`.
         """
-        window = (test_id, since, until)
+        window = (experiment_id, since, until, version)
         async with (
             self._connection() as conn,
             conn.transaction(isolation="repeatable_read", readonly=True),
@@ -861,44 +904,52 @@ class TrafficMirrorStore:
                 name: await conn.fetch(sql, *window) for name, sql in _BREAKDOWN_SQL.items()
             }
             buckets = await conn.fetch(_BUCKETS_SQL, *window, bucket_seconds)
+            versions = await conn.fetch(_VERSIONS_SQL, experiment_id, since, until)
         return _summary(
             totals,
             declines=declines,
             statuses=statuses,
             breakdowns=breakdowns,
             buckets=buckets,
+            versions=versions,
             since=since,
             until=until,
             bucket_seconds=bucket_seconds,
+            version=version,
         )
 
     async def list_samples(
         self,
-        test_id: str,
+        experiment_id: str,
         *,
         since: datetime,
         outcome: str = "all",
         limit: int = 50,
         before: tuple[datetime, int] | None = None,
+        version: int | None = None,
     ) -> tuple[list[dict[str, Any]], tuple[datetime, int] | None]:
-        """A page of the test's samples since *since*, newest first, without their text.
+        """A page of the experiment's samples since *since*, newest first, without their text.
 
-        *before* is the cursor a previous page returned. Returns the page and
-        the cursor of the next one, or None when this is the last.
+        *before* is the cursor a previous page returned; *version* keeps the
+        samples taken under that version only. Returns the page and the cursor
+        of the next one, or None when this is the last.
         """
         condition = OUTCOME_FILTERS.get(outcome)
         if condition is None:
             raise ValueError(f"unknown outcome filter {outcome!r}")
         limit = max(1, min(int(limit), MAX_PAGE_SIZE))
-        args: list[Any] = [test_id, since]
-        keyset = ""
+        args: list[Any] = [experiment_id, since]
+        narrowing = ""
+        if version is not None:
+            args.append(version)
+            narrowing += f"AND experiment_version = ${len(args)} "
         if before is not None:
             args += [before[0], before[1]]
-            keyset = "AND (created_at, id) < ($3, $4)"
+            narrowing += f"AND (created_at, id) < (${len(args) - 1}, ${len(args)}) "
         args.append(limit + 1)
         sql = (
             f"SELECT {_LIST_COLUMNS} FROM {TABLE} "
-            f"WHERE test_id = $1 AND created_at >= $2 {keyset} AND {condition} "
+            f"WHERE experiment_id = $1 AND created_at >= $2 {narrowing}AND {condition} "
             f"ORDER BY created_at DESC, id DESC LIMIT ${len(args)}"
         )
         async with self._connection() as conn:
@@ -911,21 +962,21 @@ class TrafficMirrorStore:
         return page, cursor
 
     async def get_sample(
-        self, test_id: str, primary_request_id: str, *, since: datetime
+        self, experiment_id: str, shadow_request_id: str, *, since: datetime
     ) -> dict[str, Any] | None:
-        """One sample of the test, with any text stored, or None."""
+        """One sample of the experiment, by its shadow's request id, with any text stored."""
         async with self._connection() as conn:
-            row = await conn.fetchrow(_SAMPLE_SQL, test_id, primary_request_id, since)
+            row = await conn.fetchrow(_SAMPLE_SQL, experiment_id, shadow_request_id, since)
         return None if row is None else _sample_dict(row)
 
     async def spend_today(
         self, epochs: Mapping[str, datetime], *, now: datetime | None = None
     ) -> dict[str, DailySpend]:
-        """Each test's copies since the start of the current UTC day.
+        """Each experiment's shadows since the start of the current UTC day.
 
-        *epochs* maps each test to when it was created: a row older than that
-        belongs to an earlier test of the same id. A test with no rows today is
-        absent from the result.
+        *epochs* maps each experiment to when it was created: a row older than
+        that belongs to an earlier experiment of the same id. An experiment with
+        no rows today is absent from the result.
         """
         if not epochs:
             return {}
@@ -935,21 +986,23 @@ class TrafficMirrorStore:
         async with self._connection() as conn:
             rows = await conn.fetch(_SPEND_SQL, ids, [epochs[i] for i in ids], day_start)
         return {
-            row["test_id"]: DailySpend(
-                cost_usd=Decimal(row["cost_usd"]), mirrored=int(row["mirrored"])
+            row["experiment_id"]: DailySpend(
+                cost_usd=Decimal(row["cost_usd"]), copied=int(row["copied"])
             )
             for row in rows
         }
 
-    async def delete_test_results(self, test_id: str, *, max_seconds: float = 10.0) -> bool:
-        """Delete the test's results for up to *max_seconds*; return whether all are gone.
+    async def delete_experiment_results(
+        self, experiment_id: str, *, max_seconds: float = 10.0
+    ) -> bool:
+        """Delete the experiment's results for up to *max_seconds*; return whether all are gone.
 
-        What is left, the retention job removes once the test is gone from the
-        settings.
+        What is left, the retention job removes once the experiment is gone
+        from the settings.
         """
-        _, done = await purge_test(
+        _, done = await purge_experiment(
             self._pool,
-            test_id,
+            experiment_id,
             created_before=datetime.now(UTC) + timedelta(minutes=1),
             max_seconds=max_seconds,
         )
@@ -974,7 +1027,7 @@ def _percentiles(values: Any) -> dict[str, float | None]:
 
 def _metric(row: Any, metric: str) -> dict[str, Any]:
     arms = {}
-    for arm, prefix in (("primary", "p"), ("mirror", "m")):
+    for arm, prefix in (("primary", "p"), ("shadow", "sh")):
         arms[arm] = {
             "n": _count(row, f"{prefix}_{metric}_n"),
             "mean": _float(row[f"{prefix}_{metric}_mean"]),
@@ -1003,6 +1056,8 @@ def _summary(
     since: datetime,
     until: datetime,
     bucket_seconds: int,
+    versions: Sequence[Any] = (),
+    version: int | None = None,
 ) -> dict[str, Any]:
     comparable = _count(totals, "s_n")
     success_mean = _float(totals["s_mean"])
@@ -1011,16 +1066,26 @@ def _summary(
         "since": since,
         "until": until,
         "bucket_seconds": bucket_seconds,
+        "version": version,
+        "versions": [
+            {
+                "version": int(r["version"]),
+                "samples": int(r["samples"]),
+                "first_at": r["first_at"],
+                "last_at": r["last_at"],
+            }
+            for r in versions
+        ],
         "counts": {
             key: _count(totals, key)
-            for key in ("sampled", "declined", "mirrored", "primary_missing", "mirror_missing")
+            for key in ("sampled", "declined", "copied", "primary_missing", "shadow_missing")
         },
         "outcomes": {
             key: _count(totals, key)
             for key in (
                 "both_ok",
-                "primary_ok_mirror_failed",
-                "primary_failed_mirror_ok",
+                "primary_ok_shadow_failed",
+                "primary_failed_shadow_ok",
                 "both_failed",
                 "aborted",
             )
@@ -1028,7 +1093,7 @@ def _summary(
         "success": {
             "n": comparable,
             "primary_rate": _float(totals["s_primary_rate"]),
-            "mirror_rate": _float(totals["s_mirror_rate"]),
+            "shadow_rate": _float(totals["s_shadow_rate"]),
             "delta": success_mean,
             "ci95_low": success_interval[0] if success_interval else None,
             "ci95_high": success_interval[1] if success_interval else None,
@@ -1040,11 +1105,11 @@ def _summary(
             "finish_reasons_differ": _count(totals, "finish_reasons_differ"),
         },
         "cost": {
-            "mirror_usd": _float(totals["mirror_cost_usd"]) or 0.0,
+            "shadow_usd": _float(totals["shadow_cost_usd"]) or 0.0,
             "primary_usd": _float(totals["primary_cost_usd"]) or 0.0,
         },
         "declines": [{"reason": r["reason"], "count": int(r["count"])} for r in declines],
-        "mirror_statuses": [
+        "shadow_statuses": [
             {"status": r["status"], "error_class": r["error_class"], "count": int(r["count"])}
             for r in statuses
         ],
@@ -1055,7 +1120,7 @@ def _summary(
                     "samples": int(r["samples"]),
                     "both_ok": int(r["both_ok"]),
                     "primary_failed": int(r["primary_failed"]),
-                    "mirror_failed": int(r["mirror_failed"]),
+                    "shadow_failed": int(r["shadow_failed"]),
                     "declined": int(r["declined"]),
                     "latency_delta_ms": _float(r["latency_delta_ms"]),
                     "ttft_delta_ms": _float(r["ttft_delta_ms"]),
@@ -1072,8 +1137,8 @@ def _summary(
                     for key in (
                         "samples",
                         "declined",
-                        "mirror_ok",
-                        "mirror_failed",
+                        "shadow_ok",
+                        "shadow_failed",
                         "primary_failed",
                         "both_ok",
                     )
@@ -1082,9 +1147,9 @@ def _summary(
                     key: _float(r[key])
                     for key in (
                         "primary_latency_p50",
-                        "mirror_latency_p50",
+                        "shadow_latency_p50",
                         "primary_ttft_p50",
-                        "mirror_ttft_p50",
+                        "shadow_ttft_p50",
                     )
                 },
             }
@@ -1101,7 +1166,7 @@ def _sample_dict(row: Any) -> dict[str, Any]:
             sample["metadata"] = json.loads(metadata)
         except ValueError:
             sample["metadata"] = {}
-    for key in ("primary_cost_usd", "mirror_cost_usd"):
+    for key in ("primary_cost_usd", "shadow_cost_usd"):
         if sample.get(key) is not None:
             sample[key] = float(sample[key])
     return sample
@@ -1121,11 +1186,11 @@ async def purge_user(conn: Any, user_id: str) -> int:
     return _rowcount(await conn.execute(_PURGE_USER_SQL, user_id))
 
 
-async def result_test_ids(pool: Any) -> set[str]:
-    """The ids of every test that has results."""
+async def result_experiment_ids(pool: Any) -> set[str]:
+    """The ids of every experiment that has results."""
     async with pool.acquire() as conn:
-        rows = await conn.fetch(_TEST_IDS_SQL)
-    return {row["test_id"] for row in rows}
+        rows = await conn.fetch(_EXPERIMENT_IDS_SQL)
+    return {row["experiment_id"] for row in rows}
 
 
 async def purge_expired(
@@ -1146,15 +1211,15 @@ async def purge_expired(
             return purged
 
 
-async def purge_test(
+async def purge_experiment(
     pool: Any,
-    test_id: str,
+    experiment_id: str,
     *,
     created_before: datetime,
     batch: int = PURGE_BATCH,
     max_seconds: float | None = None,
 ) -> tuple[int, bool]:
-    """Delete the test's rows created before *created_before*, in batches.
+    """Delete the experiment's rows created before *created_before*, in batches.
 
     Stops after *max_seconds* when given. Returns how many rows went and
     whether none is left.
@@ -1163,7 +1228,9 @@ async def purge_test(
     purged = 0
     while True:
         async with pool.acquire() as conn:
-            deleted = _rowcount(await conn.execute(_PURGE_TEST_SQL, test_id, created_before, batch))
+            deleted = _rowcount(
+                await conn.execute(_PURGE_EXPERIMENT_SQL, experiment_id, created_before, batch)
+            )
         purged += deleted
         if deleted < batch:
             return purged, True
@@ -1174,15 +1241,15 @@ async def purge_test(
 async def retention_job(
     pool: Any,
     retention_days: Callable[[], int | None],
-    live_test_ids: Callable[[], Awaitable[Collection[str] | None]],
+    live_experiment_ids: Callable[[], Awaitable[Collection[str] | None]],
 ) -> None:
     """The hourly purge, for the scheduler: never raises.
 
-    Deletes the rows older than ``retention_days()``, then the rows of tests no
+    Deletes the rows older than ``retention_days()``, then the rows of experiments no
     longer configured, once they are :data:`ORPHAN_GRACE` old. When
     ``retention_days()`` is None (the setting has not loaded), nothing is
-    deleted by age; when ``live_test_ids()`` cannot say which tests exist
-    (None), no test's rows are taken for orphans.
+    deleted by age; when ``live_experiment_ids()`` cannot say which experiments exist
+    (None), no experiment's rows are taken for orphans.
     """
     started_at = time.monotonic()
     expired = orphaned = 0
@@ -1191,23 +1258,23 @@ async def retention_job(
         days = retention_days()
         if days is None:
             logger.warning(
-                "traffic_mirror_retention: the retention setting has not loaded; "
+                "experiment_retention: the retention setting has not loaded; "
                 "deleting nothing by age this time"
             )
         else:
             expired = await purge_expired(pool, retention_days=days)
-        live = await live_test_ids()
+        live = await live_experiment_ids()
         if live is not None:
             cutoff = datetime.now(UTC) - ORPHAN_GRACE
-            for test_id in sorted(await result_test_ids(pool) - set(live)):
-                deleted, _ = await purge_test(pool, test_id, created_before=cutoff)
+            for experiment_id in sorted(await result_experiment_ids(pool) - set(live)):
+                deleted, _ = await purge_experiment(pool, experiment_id, created_before=cutoff)
                 orphaned += deleted
         outcome = "ok"
     except Exception:
-        logger.exception("traffic_mirror_retention failed")
+        logger.exception("experiment_retention failed")
     finally:
         logger.info(
-            "traffic_mirror_retention: expired=%d orphaned=%d duration_ms=%d outcome=%s",
+            "experiment_retention: expired=%d orphaned=%d duration_ms=%d outcome=%s",
             expired,
             orphaned,
             int((time.monotonic() - started_at) * 1000),
@@ -1220,22 +1287,22 @@ def register_retention_job(
     pool: Any,
     *,
     retention_days: Callable[[], int | None],
-    live_test_ids: Callable[[], Awaitable[Collection[str] | None]],
+    live_experiment_ids: Callable[[], Awaitable[Collection[str] | None]],
 ) -> None:
-    """Register the hourly purge of mirror results on the existing AsyncIOScheduler."""
+    """Register the hourly purge of experiment results on the existing AsyncIOScheduler."""
     from apscheduler.triggers.cron import CronTrigger
 
     scheduler.add_job(
         retention_job,
         trigger=CronTrigger(minute=_PURGE_MINUTE, timezone=UTC),
-        args=[pool, retention_days, live_test_ids],
-        id="traffic_mirror_retention",
+        args=[pool, retention_days, live_experiment_ids],
+        id="experiment_retention",
         replace_existing=True,
         misfire_grace_time=600,
         coalesce=True,
         max_instances=1,
     )
-    logger.info("traffic_mirror_retention: registered on scheduler (cron minute=%d)", _PURGE_MINUTE)
+    logger.info("experiment_retention: registered on scheduler (cron minute=%d)", _PURGE_MINUTE)
 
 
 def _rowcount(status: Any) -> int:

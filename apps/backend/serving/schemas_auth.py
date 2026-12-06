@@ -743,6 +743,10 @@ class RecentRequestItem(MoneyResponse):
     total_tokens: int | None = None
     cost_usd: float | None = None
     error: str | None = None
+    # The upstream answered "model queued" (a 503): the model waited for
+    # capacity and nothing ran. ``error`` is the scrubbed text, which does not
+    # say so; the dashboard shows the row as a wait, not as a failed request.
+    model_queued: bool = False
     routewise: dict[str, Any] | None = None
     # "embedding" for /v1/embeddings traffic; None (legacy) implies a
     # chat/completion request.

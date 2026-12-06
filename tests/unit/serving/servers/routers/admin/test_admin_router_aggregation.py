@@ -131,8 +131,8 @@ def test_admin_router_has_expected_route_count() -> None:
     # and .../month GET/POST, the past month's numbers and its written summary.
     # 219 -> 221: usage-insights/agents and usage-insights/agents/test, the agent
     # CLIs the host's agent bridge detects and a one-word test of each.
-    # 221 -> 231: routing/traffic-mirrors (the list, settings GET/PATCH, a test's
-    # GET/PUT/DELETE, stop, summary, pairs and pair), the mirror tests.
+    # 221 -> 231: experiments (the list, settings GET/PATCH, an experiment's
+    # GET/PUT/DELETE, stop, summary, pairs and pair).
     routes = [r for r in _admin_api_routes() if r.path.startswith("/admin")]
     assert len(routes) == expected, (
         f"admin route count drifted: expected {expected}, got {len(routes)}"

@@ -261,6 +261,8 @@ export interface OrganizationRequest extends Money {
   key_name?: string | null;
   model_id: string;
   status_code?: number | null;
+  /** The upstream answered "model queued": the model waited for capacity and nothing ran. */
+  model_queued?: boolean;
   prompt_tokens: number;
   completion_tokens: number;
   cost_usd: number;

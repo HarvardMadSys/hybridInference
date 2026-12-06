@@ -1803,7 +1803,7 @@ async def hard_delete_user(
     Two-step gate: only allowed when the user is already soft-deleted
     (status='deleted').  Wipes the user row, all api_keys, sessions/tokens,
     user_daily_cost, prior admin_audit_log entries, (via the LogStore)
-    api_logs, traffic_mirror_results and email_broadcast_recipients, and the
+    api_logs, experiment_results and email_broadcast_recipients, and the
     user's stored Responses API rows and batches.  A fresh
     ``hard_delete_user`` audit row is recorded.
 

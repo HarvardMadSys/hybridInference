@@ -52,16 +52,20 @@ def _store(values: dict[str, str]):
 
 
 @pytest.fixture
-def bridge(monkeypatch):
-    monkeypatch.setenv(engines.ENV_AGENTS_URL, "http://host.docker.internal:8791")
-    monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "t")
-    monkeypatch.setattr(engines, "list_agents", AsyncMock(return_value=AGENTS))
+def no_bridge(monkeypatch, tmp_path):
+    """An empty drop-in directory and no overrides: the deployment has no bridge."""
+    monkeypatch.setenv(engines.ENV_AGENTS_DIR, str(tmp_path))
+    monkeypatch.delenv(engines.ENV_AGENTS_URL, raising=False)
+    monkeypatch.delenv(engines.ENV_AGENTS_TOKEN, raising=False)
+    return tmp_path
 
 
 @pytest.fixture
-def no_bridge(monkeypatch):
-    monkeypatch.delenv(engines.ENV_AGENTS_URL, raising=False)
-    monkeypatch.delenv(engines.ENV_AGENTS_TOKEN, raising=False)
+def bridge(no_bridge, monkeypatch):
+    """The bridge has copied its address and token in, as an installed one does."""
+    (no_bridge / "url").write_text("http://host.docker.internal:8791\n")
+    (no_bridge / "token").write_text("t\n")
+    monkeypatch.setattr(engines, "list_agents", AsyncMock(return_value=AGENTS))
 
 
 @pytest.fixture
@@ -110,7 +114,7 @@ async def test_switching_to_an_agent_needs_the_bridge(make_app, no_bridge):
         app, "PUT", "/admin/usage-insights/settings", json={"engine": "agent", "agent": "agy"}
     )
     assert resp.status_code == 400
-    assert engines.ENV_AGENTS_URL in resp.json()["detail"]
+    assert engines.DEFAULT_AGENTS_DIR in resp.json()["detail"]
     store.set_setting.assert_not_called()
 
 

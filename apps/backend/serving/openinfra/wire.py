@@ -46,6 +46,10 @@ _MAX_TIME = 2**53
 _MAX_GPU_INDEX = 2**31 - 1
 #: Largest token count a request event stores (a BIGINT column).
 _MAX_COUNT = 2**63 - 1
+#: Most first tokens one engine sample counts in ``ttft_n``. An hour's rollup
+#: sums its samples' counts into an INTEGER, which 3,600 samples this large
+#: still fit, and no engine starts this many requests between two snapshots.
+_MAX_TTFT_N = 100_000
 
 
 class IngestError(ValueError):
@@ -219,6 +223,9 @@ def parse_metrics(raw: Any) -> dict[str, Any]:
     """An engine's ``metrics``: every known metric, ``None`` where absent, and its model."""
     obj = _object(raw, "sglang.metrics")
     metrics: dict[str, Any] = _numbers(obj, ENGINE_METRICS)
+    ttft_n = metrics["ttft_n"]
+    if ttft_n is not None and not 0 <= ttft_n <= _MAX_TTFT_N:
+        metrics["ttft_n"] = None
     metrics["model_name"] = optional_string(obj.get("model_name"))
     return metrics
 

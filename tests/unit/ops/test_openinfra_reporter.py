@@ -410,6 +410,8 @@ def _sglang(**v: float) -> str:
         "requests": f"sglang:num_requests_total{{{_TOK}}}",
         "e2e_sum": f"sglang:e2e_request_latency_seconds_sum{{{_TOK}}}",
         "e2e_count": f"sglang:e2e_request_latency_seconds_count{{{_TOK}}}",
+        "ttft_sum": f"sglang:time_to_first_token_seconds_sum{{{_TOK}}}",
+        "ttft_count": f"sglang:time_to_first_token_seconds_count{{{_TOK}}}",
     }
     lines = [f"sglang:num_running_reqs{{{_SCHED}}} 4"]
     lines += [f"{series[k]} {value}" for k, value in v.items()]
@@ -598,6 +600,38 @@ def test_an_idle_window_is_blank_on_both_engines():
     assert vllm["cache_hit_rate"] is None
     busy = _windows([_sglang(e2e_sum=40.0, e2e_count=10), _sglang(e2e_sum=46.0, e2e_count=12)])
     assert busy[0]["e2e_latency_avg_s"] == pytest.approx(3.0)
+
+
+def test_a_windows_time_to_first_token_counts_the_requests_it_is_over():
+    """The gateway weighs each sample's mean by them, so a second in which three
+    requests began answering counts for three, not one."""
+    for engine in (_sglang, _vllm):
+        busy, idle, restarted = _windows(
+            [
+                engine(ttft_sum=4.0, ttft_count=10),
+                engine(ttft_sum=10.0, ttft_count=13),
+                engine(ttft_sum=10.0, ttft_count=13),
+                engine(ttft_sum=1.0, ttft_count=2),
+            ]
+        )
+        assert (busy["ttft_avg_s"], busy["ttft_n"]) == (2.0, 3)
+        # Neither a window without a first token nor one across a restart has a mean to weigh.
+        for blank in (idle, restarted):
+            assert blank["ttft_avg_s"] is None
+            assert "ttft_n" not in blank
+
+
+def test_a_flush_sends_the_first_token_count_beside_its_mean(monkeypatch):
+    metrics = _vllm_flush(monkeypatch, _ONE_FINISHED)["sglang"][0]["metrics"]
+    assert (metrics["ttft_avg_s"], metrics["ttft_n"]) == (9.0, 1)
+
+
+def test_a_flush_that_drops_a_zero_time_to_first_token_drops_its_count(monkeypatch):
+    """A window whose first tokens took no time gives no mean, and so nothing to weigh."""
+    body = _vllm_flush(monkeypatch, (_vllm_finished(3), _vllm_finished(4)))
+    metrics = body["sglang"][0]["metrics"]
+    assert metrics["ttft_avg_s"] is None
+    assert "ttft_n" not in metrics
 
 
 def test_retractions_count_the_window_on_both_engines():

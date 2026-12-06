@@ -508,8 +508,8 @@ and sends up to two cards, each an alert type you can mute on its own:
   a configuration backup, adding, removing or changing provider keys and
   definitions, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
-  internal role, starting a mirror test or widening what one copies, and
-  turning traffic mirroring on or raising its limits. Changing a setting that
+  internal role, starting an experiment or widening what one runs, and
+  turning experiments on or raising their limits. Changing a setting that
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or
@@ -543,8 +543,8 @@ after a restart.
 
 ### Daily alert report
 
-Two kinds of alert name something you fix on a provider's side, when you get to
-it, and are no longer paged one by one. They are counted in one **Daily alert
+Three kinds of alert name something you look at when you get to it, mostly on a
+provider's side or a caller's, and are no longer paged one by one. They are counted in one **Daily alert
 report** card (`daily_alert_report`) instead:
 
 - **Concurrency**: a provider circuit that opened because the upstream refused
@@ -555,6 +555,9 @@ report** card (`daily_alert_report`) instead:
   expired or revoked or the account ran out of balance ("Insufficient balance",
   "Please recharge", `insufficient_quota`), and key-pool exhaustion bursts
   (`key_pool_exhaustion_burst`).
+- **Client error**: a burst of client errors relayed from upstreams
+  (`client_error_burst`). They bypass the breaker and are mostly a caller
+  sending malformed requests, so the day's summary is enough.
 
 Every other circuit trip, and every other alert type, pages as before. An
 incident whose firings were all held closes without a recovery message; one
@@ -578,7 +581,7 @@ report off, `daily_report.hour_utc` (0 to 23) moves it, and
 pages everything again and keeps the report. All three apply after a restart.
 
 ```json
-{"daily_report": {"enabled": true, "hour_utc": 13, "report_only": ["concurrency", "credential"]}}
+{"daily_report": {"enabled": true, "hour_utc": 13, "report_only": ["client_error", "concurrency", "credential"]}}
 ```
 
 ## The first admin account

@@ -2127,6 +2127,11 @@ def snapshot_sglang(
             last_m.get(f"{prefix}_count"),
         )
         metrics[dest] = round(win, 6) if win is not None else None
+        if prefix == "ttft" and win is not None:
+            # How many requests began answering in the window, which its
+            # average is over: the gateway weighs the sample by them, so a
+            # second in which many did counts for as many requests.
+            metrics["ttft_n"] = round(last_m["ttft_count"] - src_first["ttft_count"])
     if (
         "prefill_avg_s" not in measured
         and metrics.get("prefill_avg_s") is None
@@ -2664,6 +2669,7 @@ def flush(
                     metrics["ttft_avg_s"] = None
         if metrics.get("ttft_avg_s") == 0:
             metrics["ttft_avg_s"] = None
+            metrics.pop("ttft_n", None)
         if hold is not None:
             if include_requests:
                 hold["values"] = {k: metrics[k] for k in held if metrics.get(k) is not None}

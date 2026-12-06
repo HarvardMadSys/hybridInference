@@ -5,10 +5,10 @@ Once a day, at ``daily_report.hour_utc``, one replica reads alert history
 report and sends one card (alert type ``daily_alert_report``) to the
 configured Slack or WeCom channel:
 
-* **Held for this report**, per category (``concurrency``, ``credential``; see
-  :mod:`serving.observability.report_only`): each alert key that was held
-  instead of paged, with its incidents, how many firings were held, and when
-  it was first and last seen.
+* **Held for this report**, per category (``client_error``, ``concurrency``,
+  ``credential``; see :mod:`serving.observability.report_only`): each alert
+  key that was held instead of paged, with its incidents, how many firings
+  were held, and when it was first and last seen.
 * **Other alerts**: every other alert type that fired, with its incidents,
   how many firings were paged, and how many a mute, a snooze or a policy held
   back (cooldown repeats are not counted).

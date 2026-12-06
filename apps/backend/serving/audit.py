@@ -55,7 +55,7 @@ TargetType = Literal[
     "broadcast",
     "organization",
     "user_tag",
-    "traffic_mirror",
+    "experiment",
 ]
 
 ACTOR_TYPES: frozenset[str] = frozenset(get_args(ActorType))
@@ -174,9 +174,9 @@ class AuditTarget:
         return cls("organization", organization_id)
 
     @classmethod
-    def traffic_mirror(cls, test_id: str) -> AuditTarget:
-        """A mirror test, by its test id."""
-        return cls("traffic_mirror", test_id)
+    def experiment(cls, experiment_id: str) -> AuditTarget:
+        """An experiment, by its id."""
+        return cls("experiment", experiment_id)
 
 
 @dataclass(frozen=True, slots=True)

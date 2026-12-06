@@ -237,9 +237,10 @@ def _switch(key: str, value: str) -> str:
     ``1``/``0``, but the environment, and rows imported from it, hold what the
     operator wrote: ``BATCH_WEBHOOK_ALLOW_PRIVATE_TARGETS=false`` let webhooks
     reach the gateway's own network, and ``BATCH_ENABLED=off`` left batches on.
+    Every setting read comes through here, so it never builds the registry
+    (:func:`registry.is_switch`).
     """
-    entry = registry.static_entry(key) or registry.extension_entry(key)
-    return registry.flag_form(value) if entry is not None and entry.flag else value
+    return registry.flag_form(value) if registry.is_switch(key) else value
 
 
 def boot_raw(key: str) -> str | None:

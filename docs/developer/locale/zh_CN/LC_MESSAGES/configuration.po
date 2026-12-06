@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-01 02:06+0000\n"
+"POT-Creation-Date: 2026-12-06 01:56+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -12,7 +12,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.19.0\n"
+"Generated-By: Babel 2.18.0\n"
 
 #: ../developer/configuration.md ../developer/configuration.md:1
 msgid "Configuration"
@@ -181,7 +181,16 @@ msgid ""
 "`models[0].route[0].base_url`. Numbers and `true`/`false` keep their "
 "type, and a list of strings is one comma-separated field. To add or "
 "remove a key or a list item, switch to **JSON**."
-msgstr "**Admin → Routing → Models** 编辑 `MODEL_CATALOG`；**Admin → Settings** 在每个文档所配置的那个标签页的 **Advanced settings** 中编辑其余文档：`ROUTING_POLICY` 在 **Routing** 中，`ALERT_RULES` 在 **Alerts** 中，`SSO_PROVIDERS` 在 **Sign-in & security** 中，`SITE_BRANDING` 在 **General** 中。`SITE_CONFIGURATION` 位于 **General** 顶部，名为 **Site & features**：一个表单，为每项功能提供一个开关，并包含站点身份和账本币种，表单不显示的键都会原样保留。`ROUTING_POLICY` 也有自己的表单。其他文档在 Admin 中的每个值显示为一个纯字符串字段，以其路径命名，例如 `models[0].route[0].base_url`。数字和 `true`/`false` 保持原有类型，字符串列表是一个逗号分隔的字段。要添加或删除键或列表项，请切换到 **JSON**。"
+msgstr ""
+"**Admin → Routing → Models** 编辑 `MODEL_CATALOG`；**Admin → Settings** "
+"在每个文档所配置的那个标签页的 **Advanced settings** 中编辑其余文档：`ROUTING_POLICY` 在 "
+"**Routing** 中，`ALERT_RULES` 在 **Alerts** 中，`SSO_PROVIDERS` 在 **Sign-in & "
+"security** 中，`SITE_BRANDING` 在 **General** 中。`SITE_CONFIGURATION` 位于 "
+"**General** 顶部，名为 **Site & "
+"features**：一个表单，为每项功能提供一个开关，并包含站点身份和账本币种，表单不显示的键都会原样保留。`ROUTING_POLICY` "
+"也有自己的表单。其他文档在 Admin 中的每个值显示为一个纯字符串字段，以其路径命名，例如 "
+"`models[0].route[0].base_url`。数字和 `true`/`false` "
+"保持原有类型，字符串列表是一个逗号分隔的字段。要添加或删除键或列表项，请切换到 **JSON**。"
 
 #: ../developer/configuration.md:50
 msgid ""
@@ -475,7 +484,12 @@ msgid ""
 "one. Each of a built-in provider's routes keeps its own Base URL, which "
 "you change on that route in **Routing**. A custom provider's name and "
 "Base URL are edited together."
-msgstr "编辑内置 provider（目录或网关声明的 provider，或只被在 **Routing** 中添加的路由使用的 provider），会在 Admin 的每个视图中为它改名。每个后端进程都会立即显示新名称，无需重启。名称与运行时设置项保存在一起，因此配置备份会包含它；重新设为原来的名称会删除保存的名称。内置 provider 的每条路由都保留各自的 Base URL，要修改它，请在 **Routing** 中修改对应的路由。自定义 provider 的名称和 Base URL 一起编辑。"
+msgstr ""
+"编辑内置 provider（目录或网关声明的 provider，或只被在 **Routing** 中添加的路由使用的 provider），会在 "
+"Admin "
+"的每个视图中为它改名。每个后端进程都会立即显示新名称，无需重启。名称与运行时设置项保存在一起，因此配置备份会包含它；重新设为原来的名称会删除保存的名称。内置"
+" provider 的每条路由都保留各自的 Base URL，要修改它，请在 **Routing** 中修改对应的路由。自定义 provider "
+"的名称和 Base URL 一起编辑。"
 
 #: ../developer/configuration.md:194
 msgid ""
@@ -489,7 +503,7 @@ msgstr ""
 "地址，因此可以添加自托管的推理引擎（vLLM、SGLang、Ollama）。云实例元数据地址无论以何种写法出现，都一律拒绝。探测失败时，只有当上游的错误消息符合"
 " OpenAI 错误格式时才会显示。"
 
-#: ../developer/configuration.md:192
+#: ../developer/configuration.md:200
 msgid ""
 "To keep Admin off the gateway's own network, set "
 "`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → "
@@ -503,11 +517,11 @@ msgstr ""
 "Network**）。此后，在 Admin 中保存或探测的 Base URL "
 "以及模型队列状态地址，都必须解析为公网地址，在校验时和每次建立连接时都会检查。之前保存的路由会继续服务，因此也请在网络层限制网关的出站流量。"
 
-#: ../developer/configuration.md:198
+#: ../developer/configuration.md:206
 msgid "Routing tab"
 msgstr "Routing 标签页"
 
-#: ../developer/configuration.md:200
+#: ../developer/configuration.md:208
 msgid ""
 "**Routes** creates models, verifies routes, edits their targets and "
 "capabilities, adjusts weights, and disables or removes routes. Resetting "
@@ -520,7 +534,7 @@ msgstr ""
 "把这个基线的来源标为 `yaml`（`yaml_weight`）。**Models** "
 "编辑模型目录以及叠加在其上的覆盖项：每个模型要求的角色，以及它是否计入每用户并发限制。"
 
-#: ../developer/configuration.md:207
+#: ../developer/configuration.md:215
 msgid ""
 "Saving a route whose base URL would send the provider's stored keys to a "
 "host, port or scheme none of its routes uses asks you to confirm first, "
@@ -533,15 +547,16 @@ msgstr ""
 
 #: ../developer/configuration.md:220
 msgid ""
-"Mirror tests, which copy a sampled share of a model's requests to another"
-" target to compare it with production, have no tab yet; use the API "
-"described in [Traffic mirroring](traffic-mirroring.md). Starting a test, "
-"or copying more, asks you to confirm in the same way."
+"Experiments, which run a sampled share of a model's requests again in "
+"shadow, with one part of the gateway changed, to compare it with "
+"production, have no tab yet; use the API described in "
+"[Experiments](experiments.md). Starting an experiment, or running more, "
+"asks you to confirm in the same way."
 msgstr ""
-"镜像测试会把一个模型的一部分抽样请求复制到另一个目标，与生产环境相比较；它目前还没有标签页，请使用[流量镜像](traffic-"
-"mirroring.md)中描述的 API。启动测试或扩大复制范围时，同样会请你确认。"
+"实验会把一个模型的一部分抽样请求以影子方式再运行一次，并改动网关的某一部分，与生产环境相比较；它目前还没有标签页，请使用[实验](experiments.md)中描述的"
+" API。启动实验或扩大运行范围时，同样会请你确认。"
 
-#: ../developer/configuration.md:212
+#: ../developer/configuration.md:225
 msgid ""
 "The **Reasoning effort levels** summary shows the route's client choices "
 "and where they come from. **Advanced mapping** changes what each public "
@@ -556,11 +571,11 @@ msgstr ""
 " 中，省略 `reasoning_effort_map` 会保留覆盖项，传 `null` 则清除它。见[在路由上映射推理强度等级](adding-"
 "models.md#mapping-reasoning-effort-levels-on-a-route)。"
 
-#: ../developer/configuration.md:219
+#: ../developer/configuration.md:232
 msgid "Settings tab"
 msgstr "Settings 标签页"
 
-#: ../developer/configuration.md:221
+#: ../developer/configuration.md:234
 msgid ""
 "**Admin → Settings** opens on **Overview**: how the site address, email, "
 "sign-up, API access and alerts stand, each with a link to the tab that "
@@ -583,26 +598,26 @@ msgstr ""
 "restore）。在某个网关上没有可设置内容的标签页不会列出。每个标签页的调优设置都放在 **Advanced settings** "
 "下。内置设置以易读的名称显示，旁边注明对应的变量名，搜索时两者都能找到它。每个设置项都会标明是否必填、是否需要重启。"
 
-#: ../developer/configuration.md:232
+#: ../developer/configuration.md:245
 msgid "How the two layers combine"
 msgstr "两层如何叠加"
 
-#: ../developer/configuration.md:234
+#: ../developer/configuration.md:247
 msgid ""
 "The model catalog is the baseline. Stored runtime models, routes, "
 "overrides, weights and availability apply on top; changing them never "
 "edits the catalog."
 msgstr "模型目录是基线。已保存的运行时模型、路由、覆盖项、权重和可用性叠加在它之上；修改它们从不改动目录本身。"
 
-#: ../developer/configuration.md:237
+#: ../developer/configuration.md:250
 msgid "Settings stored in the database"
 msgstr "存储在数据库中的设置项"
 
-#: ../developer/configuration.md:239
+#: ../developer/configuration.md:252
 msgid "Confirming a security-relevant change"
 msgstr "确认涉及安全的修改"
 
-#: ../developer/configuration.md:241
+#: ../developer/configuration.md:254
 msgid ""
 "Changing a secret, an application document, or a switch that decides who "
 "may sign in, whether inference needs a key, what is logged or what an "
@@ -618,18 +633,18 @@ msgstr ""
 "登录的账号要到那里重新登录，每次登录可在五分钟内确认一项修改。`ADMIN_TOKEN` "
 "无法用于确认。一次保存如果需要两次确认，就不会发送任何内容；请逐项保存这些修改。"
 
-#: ../developer/configuration.md:249
+#: ../developer/configuration.md:262
 msgid ""
 "Saves are conditional: if someone else saved after you started editing, "
 "yours is refused and the tab reloads the latest values, keeping your "
 "unsaved changes."
 msgstr "保存是有条件的：如果在你开始编辑之后有人保存过，你的保存会被拒绝，标签页会重新加载最新的值，同时保留你未保存的修改。"
 
-#: ../developer/configuration.md:252
+#: ../developer/configuration.md:265
 msgid "Backup and restore"
 msgstr "备份与恢复"
 
-#: ../developer/configuration.md:254
+#: ../developer/configuration.md:267
 msgid ""
 "**Backup** exports every application document, setting, provider, runtime"
 " route and override, without secret values; **Backup with secrets** "
@@ -644,7 +659,7 @@ msgstr ""
 "在你再次确认身份后包含这些秘密值。恢复会先预览涉及安全的修改，再在一个事务中应用整个备份包。备份包中没有的秘密保留原值。恢复会删除备份包中没有提到的已保存设置项，但应用文档和"
 " `CATALOG_SECRET_*` 凭据除外；这些需要显式重置。"
 
-#: ../developer/configuration.md:262
+#: ../developer/configuration.md:275
 msgid ""
 "This bundle is not a database backup. For accounts, sessions and request "
 "history too, run `make backup BACKUP=/private/path/gateway.dump` and "
@@ -655,11 +670,11 @@ msgstr ""
 "BACKUP=/private/path/gateway.dump`，并用 `make restore-check "
 "BACKUP=/private/path/gateway.dump` 检查；见[数据库](database.md#backup)。"
 
-#: ../developer/configuration.md:267
+#: ../developer/configuration.md:280
 msgid "When a change applies"
 msgstr "改动何时生效"
 
-#: ../developer/configuration.md:269
+#: ../developer/configuration.md:282
 msgid ""
 "Ordinary settings apply within about ten seconds. The model catalog, "
 "routing policy, alert rules and credentials used by catalog routes apply "
@@ -669,11 +684,11 @@ msgstr ""
 "普通设置项在大约十秒内生效。模型目录、路由策略、告警规则以及目录路由使用的凭据，在重启后端之后生效，Admin "
 "会标明这一点；重启会中断正在进行的请求，包括流式响应。"
 
-#: ../developer/configuration.md:274
+#: ../developer/configuration.md:287
 msgid "Settings that apply without a restart"
 msgstr "无需重启即可生效的设置项"
 
-#: ../developer/configuration.md:276
+#: ../developer/configuration.md:289
 msgid ""
 "A live group is a set of settings that every backend process applies "
 "together, without a restart, once an operator has activated it. The one "
@@ -712,7 +727,7 @@ msgstr "`FAILED_REQUEST_ALERT_THRESHOLD`、`FAILED_REQUEST_ALERT_WINDOW_MINUTES`
 msgid "When the failed-request alert pages"
 msgstr "失败请求告警何时发出"
 
-#: ../developer/configuration.md:285
+#: ../developer/configuration.md:298
 msgid ""
 "Once the group is active, a save reaches every process within about ten "
 "seconds. A process that finds two conflicting channels or a value out of "
@@ -726,7 +741,7 @@ msgstr ""
 "WeCom，请在同一次保存中清空 Slack 的 webhook 并填入 WeCom 的。清空所有 webhook 会暂停告警。只有设置了 "
 "`SLACK_WEBHOOK_URL` 或 `WECOM_ALERTS_WEBHOOK_URL` 时，失败请求告警才会运行。"
 
-#: ../developer/configuration.md:292
+#: ../developer/configuration.md:305
 msgid ""
 "The Alerts category shows, for each registered process, whether it has "
 "applied the saved revision. A process silent for over a minute counts as "
@@ -738,24 +753,24 @@ msgstr ""
 "**Send test notification** 检查这一点。`ALERTS_ENABLED` 和 `ALERT_RULES` "
 "仍然只在重启后生效。"
 
-#: ../developer/configuration.md:298
+#: ../developer/configuration.md:311
 msgid "Activating a live group"
 msgstr "激活实时配置组"
 
-#: ../developer/configuration.md:300
+#: ../developer/configuration.md:313
 msgid ""
 "A group stays inactive, its settings marked **Restart required**, until "
 "an operator activates it. Do so once every backend process runs a build "
 "that supports it:"
 msgstr "在运维人员激活之前，组保持未激活状态，其设置项标记为 **Restart required**。等每个后端进程都运行支持该组的版本后再激活："
 
-#: ../developer/configuration.md:304
+#: ../developer/configuration.md:317
 msgid ""
 "Deploy the build everywhere, and check that each process registered: "
 "`python -m serving.config.manage live status`."
 msgstr "把新版本部署到所有地方，并检查每个进程都已注册：`python -m serving.config.manage live status`。"
 
-#: ../developer/configuration.md:306
+#: ../developer/configuration.md:319
 msgid ""
 "Preview the activation: `python -m serving.config.manage live preview "
 "alerts.runtime`. Values saved while a restart was pending apply as soon "
@@ -764,7 +779,7 @@ msgstr ""
 "预览激活的效果：`python -m serving.config.manage live preview "
 "alerts.runtime`。在等待重启期间保存的值，会在激活后立即生效。"
 
-#: ../developer/configuration.md:309
+#: ../developer/configuration.md:322
 msgid ""
 "Activate with the version the preview printed and your number of backend "
 "processes: `python -m serving.config.manage live activate alerts.runtime "
@@ -776,11 +791,11 @@ msgstr ""
 "alerts.runtime --expect <epoch>:<revision> --expect-instances "
 "<N>`。如果预览之后配置有变化、某个进程不支持该组，或者进程数量不符，它会拒绝执行。"
 
-#: ../developer/configuration.md:314
+#: ../developer/configuration.md:327
 msgid "Check `live status` until every process has applied the latest revision."
 msgstr "反复检查 `live status`，直到每个进程都应用了最新的修订版本。"
 
-#: ../developer/configuration.md:316
+#: ../developer/configuration.md:329
 msgid ""
 "`live deactivate alerts.runtime --expect <epoch>:<revision>` turns the "
 "group off; running processes keep their last values until they restart. "
@@ -792,21 +807,21 @@ msgstr ""
 "会停用该组；正在运行的进程在重启之前保留最后应用的值。恢复整个数据库之后，请运行 `python -m serving.config.manage"
 " live reset-epoch --expect <epoch>:<revision>`，让每个进程重新注册。"
 
-#: ../developer/configuration.md:322
+#: ../developer/configuration.md:335
 msgid "Without the console"
 msgstr "不通过控制台"
 
-#: ../developer/configuration.md:324
+#: ../developer/configuration.md:337
 msgid "The recovery CLI reads the same database and applies the same validation:"
 msgstr "恢复 CLI 读取同一个数据库，并执行相同的验证："
 
-#: ../developer/configuration.md:334
+#: ../developer/configuration.md:347
 msgid ""
 "A file passed to `document` is imported once, not read at runtime. The "
 "CLI never prints a secret value."
 msgstr "传给 `document` 的文件只导入一次，运行时不会读取它。CLI 从不打印秘密值。"
 
-#: ../developer/configuration.md:337
+#: ../developer/configuration.md:350
 msgid ""
 "Give `set` a secret on standard input with `--value-file -` (or a file "
 "with `--value-file PATH`), not as an argument: an argument is visible in "
@@ -821,7 +836,7 @@ msgstr ""
 "CRLF）会被去掉；空值或只有空白的值会被拒绝，因此未设置的变量或空的管道不会保存任何内容。`read -rs` "
 "让值不显示在屏幕上；`docker exec` 需要用 `-i` 而不是 `-it`，管道才能传进去："
 
-#: ../developer/configuration.md:351
+#: ../developer/configuration.md:364
 msgid ""
 "Without a pipe, on a terminal (`docker exec -it ... set KEY --value-file "
 "-`), `set` asks for the value and does not show it as it is typed. A "
@@ -830,11 +845,11 @@ msgstr ""
 "不用管道、在终端上运行时（`docker exec -it ... set KEY --value-file -`），`set` "
 "会提示输入值，输入时不会显示。以参数形式给出的秘密值仍会被保存，但会显示一条警告。"
 
-#: ../developer/configuration.md:355
+#: ../developer/configuration.md:368
 msgid "Missing settings"
 msgstr "缺失的设置项"
 
-#: ../developer/configuration.md:357
+#: ../developer/configuration.md:370
 msgid ""
 "The console shows **Ask admin to configure**. Administrators can open "
 "Settings or Models from it, or create a model in Routing. The gateway "
@@ -847,11 +862,11 @@ msgstr ""
 "Routing 中创建模型。网关绝不会悄悄借用别处的 provider、模型或 key。目录引用的 provider key 或 URL "
 "从不算作缺失：在它被设置之前，需要它的路由会被跳过（连同其模型一起，除非该路由是 `optional: true`），后端日志会写明这一点。"
 
-#: ../developer/configuration.md:364
+#: ../developer/configuration.md:377
 msgid "Running with your configuration"
 msgstr "用你自己的配置运行"
 
-#: ../developer/configuration.md:372
+#: ../developer/configuration.md:385
 msgid ""
 "Set `GATEWAY_API_KEY` when the inference smoke needs authentication; it "
 "is real inference and uses quota. Set `ADMIN_ACCESS_TOKEN` for `make "
@@ -860,11 +875,11 @@ msgstr ""
 "推理冒烟测试需要认证时，请设置 `GATEWAY_API_KEY`；这是真实的推理，会消耗额度。设置 `ADMIN_ACCESS_TOKEN` "
 "后，`make doctor` 会报告正在运行的进程中待重启的修改。"
 
-#: ../developer/configuration.md:376
+#: ../developer/configuration.md:389
 msgid "Email and SMS delivery providers"
 msgstr "邮件与短信发送服务"
 
-#: ../developer/configuration.md:378
+#: ../developer/configuration.md:391
 msgid ""
 "`EMAIL_PROVIDER` defaults to `smtp` and `SMS_PROVIDER` to `none`. The "
 "built-in mail transports are `smtp` and `cloudflare` (Cloudflare Email "
@@ -879,7 +894,7 @@ msgstr ""
 "都只显示所选方式的设置项。其他发送服务是[扩展模块](#extension-"
 "providers)；没有加载某个服务的网关既不提供它，也不列出它。选择不可用的服务属于配置错误：发送永远不会退回到另一个服务。"
 
-#: ../developer/configuration.md:385
+#: ../developer/configuration.md:398
 msgid ""
 "**Admin → Settings → Email** sets up mail as one card: choose the "
 "service, then fill in its settings. **Send test email** sends a fixed "
@@ -893,11 +908,11 @@ msgstr ""
 "email** 通过已保存的设置，向你输入的地址或你自己的地址发送一封固定内容的邮件。邮件未发出时，控制台会说明原因（仍缺少的设置项、拒绝登录或 "
 "TLS 的 SMTP 服务器，或某个 Cloudflare 错误码的含义），且绝不包含凭据。群发会为每个未送达的收件人记录同样的原因。"
 
-#: ../developer/configuration.md:393
+#: ../developer/configuration.md:406
 msgid "SMTP"
 msgstr "SMTP"
 
-#: ../developer/configuration.md:395
+#: ../developer/configuration.md:408
 msgid ""
 "The backend checks the server's certificate before it sends the password."
 " Port 465 uses TLS from the first byte; any other `SMTP_PORT` must offer "
@@ -911,23 +926,23 @@ msgstr ""
 "有效，并由后端信任的证书颁发机构签发；否则会被拒绝，日志会写明原因。使用私有证书颁发机构时，请在后端环境中把 `SSL_CERT_FILE` "
 "设为一个同时包含该机构和系统信任机构的证书包。"
 
-#: ../developer/configuration.md:402
+#: ../developer/configuration.md:415
 msgid "Cloudflare Email Sending"
 msgstr "Cloudflare Email Sending"
 
-#: ../developer/configuration.md:404
+#: ../developer/configuration.md:417
 msgid ""
 "In the Cloudflare dashboard, onboard the sending domain under **Email "
 "Service > Email Sending**."
 msgstr "在 Cloudflare 控制台的 **Email Service > Email Sending** 中接入发件域名。"
 
-#: ../developer/configuration.md:406
+#: ../developer/configuration.md:419
 msgid ""
 "Create an API token with the **Email Sending: Edit** permission on that "
 "account."
 msgstr "创建一个对该账户具有 **Email Sending: Edit** 权限的 API 令牌。"
 
-#: ../developer/configuration.md:408
+#: ../developer/configuration.md:421
 msgid ""
 "Set `EMAIL_PROVIDER=cloudflare`, `CLOUDFLARE_ACCOUNT_ID` to the account's"
 " Account ID (32 hexadecimal digits) and `CLOUDFLARE_EMAIL_API_TOKEN` to "
@@ -936,7 +951,7 @@ msgstr ""
 "设置 `EMAIL_PROVIDER=cloudflare`，把 `CLOUDFLARE_ACCOUNT_ID` 设为该账户的 Account "
 "ID（32 位十六进制数字），把 `CLOUDFLARE_EMAIL_API_TOKEN` 设为该令牌。"
 
-#: ../developer/configuration.md:411
+#: ../developer/configuration.md:424
 msgid ""
 "Set `SMTP_FROM_EMAIL` to an address on that domain. `SMTP_FROM_EMAIL` and"
 " `SMTP_FROM_NAME` are the sender for both built-in transports."
@@ -944,7 +959,7 @@ msgstr ""
 "把 `SMTP_FROM_EMAIL` 设为该域名下的地址。`SMTP_FROM_EMAIL` 和 `SMTP_FROM_NAME` "
 "是两种内置发送方式共用的发件人。"
 
-#: ../developer/configuration.md:414
+#: ../developer/configuration.md:427
 msgid ""
 "The token can send mail from every domain on that account; the "
 "configuration API redacts it. Both values are read on every send, so a "
@@ -962,11 +977,11 @@ msgstr ""
 "只向已验证的地址投递。`smtp` 发送方式也可以经由 Cloudflare 发送：服务器 `smtp.mx.cloudflare.net`，端口"
 " 465，用户名 `api_token`，密码为该令牌。"
 
-#: ../developer/configuration.md:424
+#: ../developer/configuration.md:437
 msgid "Extension providers"
 msgstr "扩展发送服务"
 
-#: ../developer/configuration.md:426
+#: ../developer/configuration.md:439
 msgid ""
 "A trusted module listed in `BACKEND_EXTENSIONS` can add an email or SMS "
 "provider with `register_email_provider` or `register_sms_provider` "
@@ -980,11 +995,11 @@ msgstr ""
 "`register_config_entries`（`serving.config.app_config_registry`）添加它的设置项。这些设置项同样遵循通常的优先级、校验和秘密隐藏；模块用"
 " `config_value()` 读取它们。"
 
-#: ../developer/configuration.md:433
+#: ../developer/configuration.md:446
 msgid "Tencent Cloud SES and SMS"
 msgstr "腾讯云 SES 与短信"
 
-#: ../developer/configuration.md:435
+#: ../developer/configuration.md:448
 msgid ""
 "`serving.integrations.tencent_cloud` adds `EMAIL_PROVIDER=tencent_ses` "
 "and `SMS_PROVIDER=tencent` when listed in `BACKEND_EXTENSIONS`. A "
@@ -1046,7 +1061,7 @@ msgstr "短信"
 msgid "`SMS_REGION`, `SMS_SDK_APP_ID`, `SMS_SIGN_NAME`, `SMS_TEMPLATE_ID`"
 msgstr "`SMS_REGION`、`SMS_SDK_APP_ID`、`SMS_SIGN_NAME`、`SMS_TEMPLATE_ID`"
 
-#: ../developer/configuration.md:447
+#: ../developer/configuration.md:460
 msgid ""
 "Reference templates are in "
 "`apps/backend/serving/integrations/tencent_cloud/ses-templates/`. Replace"
@@ -1061,7 +1076,7 @@ msgstr ""
 "UTF-8 字节，因此过长或只有 HTML 的通知会发送失败；需要长篇或自由格式的 HTML 邮件时请使用 SMTP。SES 发送失败时绝不会退回"
 " SMTP，也不会重试。"
 
-#: ../developer/configuration.md:455
+#: ../developer/configuration.md:468
 msgid ""
 "The SMS template takes the code and its lifetime in minutes, in that "
 "order. It sends to mainland China numbers only: set "
