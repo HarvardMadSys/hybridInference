@@ -100,17 +100,17 @@ async def test_list_settings_excludes_routewise_keys(admin_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key",
-    ["traffic_mirroring_enabled", "traffic_mirror_max_in_flight", "traffic_mirror_retention_days"],
+    ["experiments_enabled", "experiments_max_in_flight", "experiments_retention_days"],
 )
-async def test_traffic_mirroring_settings_are_only_the_mirrors_apis(admin_client, key):
-    """The Mirrors API confirms turning mirroring on; this endpoint could not."""
+async def test_experiment_settings_are_only_the_experiments_apis(admin_client, key):
+    """The Experiments API confirms turning experiments on; this endpoint could not."""
     client, op_store, _ = admin_client
     headers = {"Authorization": "Bearer test-admin"}
 
     listed = await client.get("/admin/settings", headers=headers)
     assert key not in {item["key"] for item in listed.json()["settings"]}
 
-    value = True if key == "traffic_mirroring_enabled" else 5
+    value = True if key == "experiments_enabled" else 5
     response = await client.patch(f"/admin/settings/{key}", json={"value": value}, headers=headers)
 
     assert response.status_code == 404

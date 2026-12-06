@@ -1,4 +1,4 @@
-"""Every worker keeps reloading the mirror tests, and the retention job reads its setting live."""
+"""Every worker keeps reloading the experiments, and the retention job reads its setting live."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ from typing import Any
 
 import pytest
 
-from serving.config.traffic_mirrors import RETENTION_DAYS_KEY
+from serving.config.experiments import RETENTION_DAYS_KEY
 from serving.servers.bootstrap import (
-    _refresh_traffic_mirror_snapshots,
-    _traffic_mirror_retention_days,
+    _experiments_retention_days,
+    _refresh_experiment_snapshots,
 )
 
 
@@ -41,13 +41,13 @@ class _Runtime:
 async def test_the_refresh_loop_survives_a_failed_reload_and_keeps_polling():
     resolver = _FlakyResolver()
 
-    task = asyncio.create_task(_refresh_traffic_mirror_snapshots(resolver, interval_seconds=0.001))
+    task = asyncio.create_task(_refresh_experiment_snapshots(resolver, interval_seconds=0.001))
     await asyncio.sleep(0.05)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    # A test stopped while the first read failed is still picked up by a later one.
+    # An experiment stopped while the first read failed is still picked up by a later one.
     assert resolver.loads > 1
 
 
@@ -67,7 +67,7 @@ async def test_the_refresh_loop_survives_a_failed_reload_and_keeps_polling():
 )
 def test_the_retention_job_reads_the_days_each_time_it_runs(cache, days):
     runtime = _Runtime({})
-    read = _traffic_mirror_retention_days(runtime)
+    read = _experiments_retention_days(runtime)
 
     runtime.cache.update(cache)
 
@@ -76,4 +76,4 @@ def test_the_retention_job_reads_the_days_each_time_it_runs(cache, days):
 
 @pytest.mark.unit
 def test_the_retention_job_has_no_days_without_runtime_settings():
-    assert _traffic_mirror_retention_days(None)() is None
+    assert _experiments_retention_days(None)() is None

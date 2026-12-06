@@ -505,8 +505,8 @@ and sends up to two cards, each an alert type you can mute on its own:
   a configuration backup, adding, removing or changing provider keys and
   definitions, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
-  internal role, starting a mirror test or widening what one copies, and
-  turning traffic mirroring on or raising its limits. Changing a setting that
+  internal role, starting an experiment or widening what one runs, and
+  turning experiments on or raising their limits. Changing a setting that
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or

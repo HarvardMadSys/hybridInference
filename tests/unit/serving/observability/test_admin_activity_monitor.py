@@ -210,38 +210,40 @@ def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, de
     ("action", "details", "description"),
     [
         (
-            "routing.traffic_mirrors.create",
+            "experiments.create",
             {"widened": ["start"]},
-            "started a mirror test, which copies users' requests to another target",
+            "started an experiment, which runs users' requests again in shadow",
         ),
         (
-            "routing.traffic_mirrors.update",
+            "experiments.update",
             {"widened": ["rate", "text"]},
-            "widened what a mirror test copies",
+            "widened what an experiment runs",
         ),
-        # Creating a stopped test, narrowing a running one: routine.
-        ("routing.traffic_mirrors.create", {"widened": []}, None),
-        ("routing.traffic_mirrors.update", {"widened": []}, None),
-        ("routing.traffic_mirrors.update", None, None),
-        ("routing.traffic_mirrors.stop", {"widened": ["start"]}, None),
+        # Creating a stopped experiment, narrowing a running one: routine.
+        ("experiments.create", {"widened": []}, None),
+        ("experiments.update", {"widened": []}, None),
+        ("experiments.update", None, None),
+        ("experiments.stop", {"widened": ["start"]}, None),
         (
-            "routing.traffic_mirrors.settings",
-            {"key": "traffic_mirroring_enabled", "new_value": True, "widened": True},
-            "turned traffic mirroring on",
-        ),
-        (
-            "routing.traffic_mirrors.settings",
-            {"key": "traffic_mirror_retention_days", "new_value": 90, "widened": True},
-            "raised the traffic mirroring setting traffic_mirror_retention_days",
+            "experiments.settings",
+            {"key": "experiments_enabled", "new_value": True, "widened": True},
+            "turned experiments on",
         ),
         (
-            "routing.traffic_mirrors.settings",
-            {"key": "traffic_mirroring_enabled", "new_value": False, "widened": False},
+            "experiments.settings",
+            {"key": "experiments_retention_days", "new_value": 90, "widened": True},
+            "raised the experiment setting experiments_retention_days",
+        ),
+        (
+            "experiments.settings",
+            {"key": "experiments_enabled", "new_value": False, "widened": False},
             None,
         ),
     ],
 )
-def test_copying_more_of_users_requests_is_dangerous(action, details, description) -> None:
+def test_running_more_of_users_requests_in_shadow_is_dangerous(
+    action, details, description
+) -> None:
     assert dangerous_description(action, details) == description
 
 

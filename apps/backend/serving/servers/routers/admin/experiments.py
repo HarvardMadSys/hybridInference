@@ -1,26 +1,28 @@
-"""Admin endpoints for mirror tests (``serving.config.traffic_mirrors``).
+"""Admin endpoints for experiments (``serving.config.experiments``).
 
-A mirror test copies a sampled share of one model's requests to a second
-target and records both outcomes side by side
-(``serving.storage.traffic_mirror_store``). These endpoints list, save, stop and
-delete tests, edit the three global settings, and read the results.
+An experiment runs a sampled share of one model's requests a second time, in
+shadow, with its variant applied, and records both outcomes side by side
+(``serving.storage.experiment_store``). These endpoints list, save, stop and
+delete experiments, edit the three global settings, and read the results.
 
 Every save is optimistic: it names the version it edits (``expected_version``,
-none for a new test), and one that lost a race answers 409, so the console can
-reload instead of overwriting another administrator's edit. A save that copies
-more, or elsewhere, than the stored test did
-(:func:`~serving.config.traffic_mirrors.widens`) asks the signed-in
-administrator to confirm, and so does turning the kill switch on or raising a
-global limit. Stopping, deleting, narrowing and switching off never ask, so
-``ADMIN_TOKEN`` automation can always stop mirroring and never start it.
+none for a new experiment), and one that lost a race answers 409, so the
+console can reload instead of overwriting another administrator's edit. A save
+that runs more, or something else, than the stored experiment did
+(:func:`~serving.config.experiments.widens`) asks the signed-in administrator
+to confirm, and so does turning the kill switch on or raising a global limit.
+Stopping, deleting, narrowing and switching off never ask, so ``ADMIN_TOKEN``
+automation can always stop experiments and never start them.
 
-A running test needs a usable target: the route exists and is in service, and
-unless the test sets ``allow_shared_capacity``, neither it nor the provider key
-or engine it reaches already serves users' requests, since a copy competes with
-whatever shares its capacity. A router target must be a model only
-administrators may use, because its router learns from the copies. A save
-applies in this process at once and in the others within the resolver's
-reload interval.
+A running experiment needs a usable variant. For an engine variant, the target
+route exists and is in service, and unless the experiment sets
+``allow_shared_capacity``, neither it nor the provider key or engine it reaches
+already serves users' requests, since a shadow competes with whatever shares
+its capacity. A router target must be a model only administrators may use,
+because its router learns from the shadows, and none of its routes may share an
+endpoint id with a route of a model users reach, because routing keeps health,
+claims and circuit alerts by endpoint id. A save applies in this process at once and in
+the others within the resolver's reload interval.
 """
 
 from __future__ import annotations
@@ -42,61 +44,64 @@ from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
 from serving.audit import AuditActor, AuditTarget
-from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
-from serving.config.settings import VALID_ROLES, get_settings
-from serving.config.traffic_mirrors import (
+from serving.config.experiments import (
     DEFAULT_EXPIRY,
+    EXPERIMENT_ID_RE,
+    EXPERIMENT_VALUE_TYPE,
+    EXPERIMENTS_ENABLED_KEY,
+    MAX_EXPERIMENTS,
     MAX_EXPIRY,
     MAX_ID_CHARS,
     MAX_IN_FLIGHT_KEY,
     MAX_IN_FLIGHT_RANGE,
     MAX_RUNNING_PER_SOURCE,
-    MAX_TESTS,
-    MIRRORING_ENABLED_KEY,
-    RESERVED_TEST_IDS,
+    RESERVED_EXPERIMENT_IDS,
     RETENTION_DAYS_KEY,
     SHARED_CAPACITY_MAX_IN_FLIGHT,
-    TEST_ID_RE,
     TIMEOUT_RANGE,
-    TRAFFIC_MIRROR_VALUE_TYPE,
-    MirrorCaps,
-    MirrorFilters,
-    MirrorTarget,
-    TrafficMirrorResolver,
-    TrafficMirrorTest,
-    decode_test,
-    encode_test,
+    EngineTarget,
+    EngineVariant,
+    Experiment,
+    ExperimentCaps,
+    ExperimentFilters,
+    ExperimentResolver,
+    Variant,
+    decode_experiment,
+    encode_experiment,
     id_from_setting_key,
     inactive_reason,
     new_salt,
-    running_tests_by_source,
+    running_experiments_by_source,
     setting_key,
     validate_for_save,
     widens,
 )
+from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
+from serving.config.settings import VALID_ROLES, get_settings
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.model_access import baseline_required_role
 from serving.pricing import PricingUnavailableError, effective_pricing
 from serving.reserved_models import reserved_models
 from serving.schemas_admin import (
-    DeleteTrafficMirrorResponse,
-    ListTrafficMirrorsResponse,
-    SaveTrafficMirrorRequest,
-    TrafficMirrorCaps,
-    TrafficMirrorCopyArm,
-    TrafficMirrorFilters,
-    TrafficMirrorLimits,
-    TrafficMirrorPrimaryArm,
-    TrafficMirrorSample,
-    TrafficMirrorSamplesResponse,
-    TrafficMirrorSampleText,
-    TrafficMirrorSettings,
-    TrafficMirrorSpend,
-    TrafficMirrorSummaryResponse,
-    TrafficMirrorTarget,
-    TrafficMirrorTestItem,
-    UnreadableTrafficMirror,
-    UpdateTrafficMirrorSettingsRequest,
+    DeleteExperimentResponse,
+    ExperimentCapsSpec,
+    ExperimentFiltersSpec,
+    ExperimentItem,
+    ExperimentLimits,
+    ExperimentPrimaryArm,
+    ExperimentSample,
+    ExperimentSamplesResponse,
+    ExperimentSampleText,
+    ExperimentSettings,
+    ExperimentShadowArm,
+    ExperimentSpend,
+    ExperimentSummaryResponse,
+    ExperimentTargetSpec,
+    ExperimentVariantSpec,
+    ListExperimentsResponse,
+    SaveExperimentRequest,
+    UnreadableExperiment,
+    UpdateExperimentSettingsRequest,
 )
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
@@ -107,19 +112,19 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin.reauthentication import confirm_administrator
-from serving.storage.traffic_mirror_store import MAX_PAGE_SIZE, OUTCOME_FILTERS
+from serving.storage.experiment_store import MAX_PAGE_SIZE, OUTCOME_FILTERS
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-    from serving.storage.traffic_mirror_store import TrafficMirrorStore
+    from serving.storage.experiment_store import ExperimentStore
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/admin")
 
-_PATH = "/routing/traffic-mirrors"
+_PATH = "/experiments"
 
 #: The windows a summary covers, in hours, and each one's bucket length in
 #: seconds: a dozen to a few dozen points whatever the window.
@@ -133,10 +138,12 @@ _STOP_ATTEMPTS = 5
 _MAX_ROW_ID = 2**63 - 1
 #: The longest id DELETE accepts for a stored row it cannot read.
 _MAX_STORED_ID_CHARS = 256
+#: The highest version the result views may be narrowed to (a BIGINT).
+_MAX_VERSION_QUERY = 2**63 - 1
 
 #: The global settings, by their name in the API.
 _SETTING_KEYS: dict[str, str] = {
-    "enabled": MIRRORING_ENABLED_KEY,
+    "enabled": EXPERIMENTS_ENABLED_KEY,
     "max_in_flight": MAX_IN_FLIGHT_KEY,
     "retention_days": RETENTION_DAYS_KEY,
 }
@@ -157,83 +164,88 @@ _ARM_FIELDS = (
     "error",
     "response_chars",
 )
-_COPY_FIELDS = (*_ARM_FIELDS, "status", "error_class", "started_after_ms")
-_TEXT_COLUMNS = ("prompt", "primary_response", "mirror_response")
+_SHADOW_FIELDS = (*_ARM_FIELDS, "status", "error_class", "started_after_ms")
+_TEXT_COLUMNS = ("prompt", "primary_response", "shadow_response")
 
 
-# -- stored tests -------------------------------------------------------------
+# -- stored experiments -------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class _Stored:
-    """One stored row: its raw value, and the test in it or why there is none."""
+    """One stored row: its raw value, and the experiment in it or why there is none."""
 
     raw: str
-    test: TrafficMirrorTest | None
+    experiment: Experiment | None
     reason: str | None = None
     updated_at: datetime | None = None
     updated_by: str | None = None
 
 
-def _decode_row(test_id: str, row: Mapping[str, Any]) -> _Stored:
+def _decode_row(experiment_id: str, row: Mapping[str, Any]) -> _Stored:
     raw = row.get("value")
-    test: TrafficMirrorTest | None = None
+    experiment: Experiment | None = None
     reason: str | None = None
     try:
-        test = decode_test(raw)
-        if test.test_id != test_id:
-            raise ValueError(f"the row holds test {test.test_id!r}")
+        experiment = decode_experiment(raw)
+        if experiment.experiment_id != experiment_id:
+            raise ValueError(f"the row holds experiment {experiment.experiment_id!r}")
     except ValueError as exc:
-        test, reason = None, str(exc)
+        experiment, reason = None, str(exc)
     return _Stored(
         raw=raw if isinstance(raw, str) else "",
-        test=test,
+        experiment=experiment,
         reason=reason,
         updated_at=row.get("updated_at"),
         updated_by=row.get("updated_by"),
     )
 
 
-def _is_test_id(test_id: str) -> bool:
-    return bool(TEST_ID_RE.fullmatch(test_id)) and test_id not in RESERVED_TEST_IDS
+def _is_experiment_id(experiment_id: str) -> bool:
+    return (
+        bool(EXPERIMENT_ID_RE.fullmatch(experiment_id))
+        and experiment_id not in RESERVED_EXPERIMENT_IDS
+    )
 
 
-def _is_stored_id(test_id: str) -> bool:
-    """Whether *test_id* could name a stored row, even one no save could write."""
-    return 0 < len(test_id) <= _MAX_STORED_ID_CHARS and test_id.isprintable()
+def _is_stored_id(experiment_id: str) -> bool:
+    """Whether *experiment_id* could name a stored row, even one no save could write."""
+    return 0 < len(experiment_id) <= _MAX_STORED_ID_CHARS and experiment_id.isprintable()
 
 
-async def _read_stored(op_store: Any, test_id: str) -> _Stored | None:
-    row = await op_store.get_setting(setting_key(test_id))
-    return None if row is None else _decode_row(test_id, row)
+async def _read_stored(op_store: Any, experiment_id: str) -> _Stored | None:
+    row = await op_store.get_setting(setting_key(experiment_id))
+    return None if row is None else _decode_row(experiment_id, row)
 
 
-def _tests_from_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, _Stored]:
+def _experiments_from_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, _Stored]:
     stored: dict[str, _Stored] = {}
     for row in rows:
-        test_id = id_from_setting_key(str(row["key"]))
-        if test_id is not None:
-            stored[test_id] = _decode_row(test_id, row)
+        experiment_id = id_from_setting_key(str(row["key"]))
+        if experiment_id is not None:
+            stored[experiment_id] = _decode_row(experiment_id, row)
     return stored
 
 
-def _unreadable(test_id: str, stored: _Stored) -> HTTPException:
+def _unreadable(experiment_id: str, stored: _Stored) -> HTTPException:
     return HTTPException(
         status_code=409,
         detail=(
-            f"The stored test {test_id!r} cannot be read ({stored.reason}), so it never runs; "
+            f"The stored experiment {experiment_id!r} cannot be read ({stored.reason}), so it never runs; "
             "delete it"
         ),
     )
 
 
-async def _require_test(op_store: Any, test_id: str) -> TrafficMirrorTest:
-    stored = await _read_stored(op_store, test_id) if _is_test_id(test_id) else None
+async def _require_experiment(op_store: Any, experiment_id: str) -> Experiment:
+    stored = (
+        await _read_stored(op_store, experiment_id) if _is_experiment_id(experiment_id) else None
+    )
     if stored is None:
-        raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
-    if stored.test is None:
-        raise _unreadable(test_id, stored)
-    return stored.test
+        raise HTTPException(status_code=404, detail=f"Unknown experiment: {experiment_id}")
+    if stored.experiment is None:
+        raise _unreadable(experiment_id, stored)
+    return stored.experiment
 
 
 def _require_db(op_store: Any) -> None:
@@ -241,11 +253,11 @@ def _require_db(op_store: Any) -> None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
 
-def _require_mirrors(services: Any) -> tuple[TrafficMirrorResolver, TrafficMirrorStore]:
-    resolver = getattr(services, "traffic_mirror_resolver", None)
-    store = getattr(services, "traffic_mirror_store", None)
+def _require_experiments(services: Any) -> tuple[ExperimentResolver, ExperimentStore]:
+    resolver = getattr(services, "experiment_resolver", None)
+    store = getattr(services, "experiment_store", None)
     if resolver is None or store is None:
-        raise HTTPException(status_code=500, detail="Traffic mirroring is not configured")
+        raise HTTPException(status_code=500, detail="Experiments are not configured")
     return resolver, store
 
 
@@ -268,8 +280,8 @@ def _setting_value(name: str, row: Mapping[str, Any] | None) -> Any:
         return entry["default"]
 
 
-def _settings_from_rows(rows: Mapping[str, Mapping[str, Any]]) -> TrafficMirrorSettings:
-    return TrafficMirrorSettings(
+def _settings_from_rows(rows: Mapping[str, Mapping[str, Any]]) -> ExperimentSettings:
+    return ExperimentSettings(
         **{name: _setting_value(name, rows.get(key)) for name, key in _SETTING_KEYS.items()}
     )
 
@@ -279,7 +291,7 @@ async def _stored_setting_rows(op_store: Any) -> dict[str, Mapping[str, Any]]:
     return {key: row for key, row in rows.items() if row is not None}
 
 
-async def _stored_settings(op_store: Any) -> TrafficMirrorSettings:
+async def _stored_settings(op_store: Any) -> ExperimentSettings:
     return _settings_from_rows(await _stored_setting_rows(op_store))
 
 
@@ -312,6 +324,9 @@ class _Inventory:
     serves_users: frozenset[str]
     #: Each upstream (engine or provider key) to the routes serving users through it.
     user_upstreams: Mapping[str, frozenset[int]]
+    #: The endpoint ids of the routes of the models that serve users, whatever
+    #: their weight: routing keeps health, claims and circuit alerts by these.
+    user_endpoint_ids: frozenset[str]
 
 
 def _is_composite(adapter: Any) -> bool:
@@ -422,10 +437,12 @@ async def _inventory(services: Any, op_store: Any) -> _Inventory:
         if role != "admin" or reserved.get(model_id):
             serves_users.add(model_id)
     user_upstreams: dict[str, set[int]] = {}
+    user_endpoint_ids: set[str] = set()
     for model_id, routes in table.items():
         if model_id not in serves_users:
             continue
         for route in routes:
+            user_endpoint_ids.add(route.endpoint_id)
             if route.weight > 0:
                 for upstream in _upstreams(route.adapter):
                     user_upstreams.setdefault(upstream, set()).add(id(route.adapter))
@@ -433,30 +450,47 @@ async def _inventory(services: Any, op_store: Any) -> _Inventory:
         routes=table,
         serves_users=frozenset(serves_users),
         user_upstreams={k: frozenset(v) for k, v in user_upstreams.items()},
+        user_endpoint_ids=frozenset(user_endpoint_ids),
     )
 
 
 @dataclass(frozen=True, slots=True)
-class _TargetCheck:
-    """Whether a test's target is usable, what it reaches, and what to know about it."""
+class _VariantCheck:
+    """Whether an experiment's variant is usable, what it reaches, and what to know about it."""
 
     problem: str | None = None
     endpoints: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
 
 
+def _shared_endpoint(routes: list[_Route], inventory: _Inventory) -> str | None:
+    """Why a router target's routes would share routing state with users' routes, or None."""
+    for route in routes:
+        if route.endpoint_id in inventory.user_endpoint_ids:
+            return (
+                f"The target model's route {route.route_id!r} has the endpoint id "
+                f"{route.endpoint_id!r}, which a route of a model users reach also has; "
+                "routing keeps health, claims and circuit alerts by endpoint id, so the "
+                "target's router would act on that route. Give the target's route an "
+                "endpoint id of its own"
+            )
+    return None
+
+
 def _reached_routes(
-    test: TrafficMirrorTest, routes: list[_Route], serves_users: frozenset[str]
+    target: EngineTarget, routes: list[_Route], inventory: _Inventory
 ) -> tuple[list[_Route], str | None]:
-    """The routes copies may reach, and why they cannot, if they cannot."""
-    target = test.target
+    """The routes a shadow may reach, and why it cannot, if it cannot."""
     if target.mode == "router":
-        if target.model in serves_users:
+        if target.model in inventory.serves_users:
             return [], (
                 "A router target must be a model only administrators may use, and not one "
-                "reserved for an application: its router learns from the copies, and must "
+                "reserved for an application: its router learns from the shadows, and must "
                 "not route anyone's requests on that"
             )
+        shared = _shared_endpoint(routes, inventory)
+        if shared is not None:
+            return [], shared
         live = [route for route in routes if route.weight > 0]
         if not live:
             return [], "The target model has no route with a weight above 0"
@@ -464,7 +498,7 @@ def _reached_routes(
     if target.route_id is None:
         live = [route for route in routes if route.weight > 0 and not _is_composite(route.adapter)]
         if not live:
-            return [], "The target model has no route with a weight above 0 to copy to"
+            return [], "The target model has no route with a weight above 0 to send shadows to"
         return live, None
     matches = [route for route in routes if route.route_id == target.route_id]
     if not matches:
@@ -481,16 +515,17 @@ def _reached_routes(
         return matches, "The target route is disabled"
     if _is_composite(route.adapter):
         return matches, (
-            "The target route sends each request to several endpoints; copy to one of them instead"
+            "The target route sends each request to several endpoints; "
+            "send shadows to one of them instead"
         )
     return matches, None
 
 
 def _shared_capacity(reached: list[_Route], inventory: _Inventory) -> str | None:
-    """Why copies to *reached* would compete with users' requests, or None."""
+    """Why shadows sent to *reached* would compete with users' requests, or None."""
     if any(route.weight > 0 and route.model_id in inventory.serves_users for route in reached):
         return (
-            "The target already serves users' requests, so copies would compete with them; "
+            "The target already serves users' requests, so shadows would compete with them; "
             "give it weight 0, or set allow_shared_capacity to accept that"
         )
     own = {id(route.adapter) for route in reached}
@@ -499,7 +534,7 @@ def _shared_capacity(reached: list[_Route], inventory: _Inventory) -> str | None
             if inventory.user_upstreams.get(upstream, frozenset()) - own:
                 return (
                     "The target shares a provider key or an engine with routes that serve "
-                    "users' requests, so copies would compete with them; give it its own, "
+                    "users' requests, so shadows would compete with them; give it its own, "
                     "or set allow_shared_capacity to accept that"
                 )
     return None
@@ -507,7 +542,7 @@ def _shared_capacity(reached: list[_Route], inventory: _Inventory) -> str | None
 
 def _warnings(
     services: Any,
-    test: TrafficMirrorTest,
+    experiment: Experiment,
     source: list[_Route],
     reached: list[_Route],
     *,
@@ -519,7 +554,7 @@ def _warnings(
         warnings.append("new_upstream")
     if any(getattr(route.adapter, "registered_kind", None) == "staging" for route in reached):
         warnings.append("staging_target")
-    if test.store_text and not text_storage:
+    if experiment.store_text and not text_storage:
         warnings.append("text_not_stored")
     registry = getattr(services.router, "endpoint_health_registry", None)
     circuit_state = getattr(registry, "circuit_state", None)
@@ -527,30 +562,49 @@ def _warnings(
         circuit_state(route.endpoint_id) == "open" for route in reached
     ):
         warnings.append("circuit_open")
-    if test.caps.daily_budget_usd is not None and any(
+    if experiment.caps.daily_budget_usd is not None and any(
         _unpriced(route.adapter) for route in reached
     ):
         warnings.append("unpriced_target")
     return tuple(warnings)
 
 
-def _check_target(
-    services: Any, test: TrafficMirrorTest, inventory: _Inventory, *, text_storage: bool
-) -> _TargetCheck:
-    source = inventory.routes.get(test.source_model)
-    if source is None:
-        return _TargetCheck(problem=f"The source model {test.source_model!r} does not exist")
-    routes = inventory.routes.get(test.target.model)
+def _check_engine(
+    services: Any,
+    experiment: Experiment,
+    variant: EngineVariant,
+    source: list[_Route],
+    inventory: _Inventory,
+    *,
+    text_storage: bool,
+) -> _VariantCheck:
+    target = variant.target
+    routes = inventory.routes.get(target.model)
     if routes is None:
-        return _TargetCheck(problem=f"The target model {test.target.model!r} does not exist")
-    reached, problem = _reached_routes(test, routes, inventory.serves_users)
-    if problem is None and not test.allow_shared_capacity:
+        return _VariantCheck(problem=f"The target model {target.model!r} does not exist")
+    reached, problem = _reached_routes(target, routes, inventory)
+    if problem is None and not experiment.allow_shared_capacity:
         problem = _shared_capacity(reached, inventory)
-    return _TargetCheck(
+    return _VariantCheck(
         problem=problem,
         endpoints=tuple(sorted({route.endpoint_id for route in reached})),
-        warnings=_warnings(services, test, source, reached, text_storage=text_storage),
+        warnings=_warnings(services, experiment, source, reached, text_storage=text_storage),
     )
+
+
+def _check_variant(
+    services: Any, experiment: Experiment, inventory: _Inventory, *, text_storage: bool
+) -> _VariantCheck:
+    """Whether *experiment* can run here now: its source exists and its variant is usable."""
+    source = inventory.routes.get(experiment.source_model)
+    if source is None:
+        return _VariantCheck(problem=f"The source model {experiment.source_model!r} does not exist")
+    variant = experiment.variant
+    if isinstance(variant, EngineVariant):
+        return _check_engine(
+            services, experiment, variant, source, inventory, text_storage=text_storage
+        )
+    return _VariantCheck(problem=f"Variants of kind {variant.kind!r} cannot run here")
 
 
 def _canonical_problem(services: Any, model_id: str, label: str) -> str | None:
@@ -570,9 +624,9 @@ def _canonical_problem(services: Any, model_id: str, label: str) -> str | None:
 # -- items --------------------------------------------------------------------
 
 
-def _limits(store: TrafficMirrorStore) -> TrafficMirrorLimits:
-    return TrafficMirrorLimits(
-        max_tests=MAX_TESTS,
+def _limits(store: ExperimentStore) -> ExperimentLimits:
+    return ExperimentLimits(
+        max_experiments=MAX_EXPERIMENTS,
         max_running_per_source=MAX_RUNNING_PER_SOURCE,
         default_expiry_days=DEFAULT_EXPIRY.days,
         max_expiry_days=MAX_EXPIRY.days,
@@ -584,103 +638,123 @@ def _limits(store: TrafficMirrorStore) -> TrafficMirrorLimits:
 
 
 async def _spend(
-    store: TrafficMirrorStore, tests: Iterable[TrafficMirrorTest], *, now: datetime
-) -> dict[str, TrafficMirrorSpend] | None:
-    """Each test's copies today; None when they cannot be read."""
-    epochs = {test.test_id: test.results_since(now) for test in tests}
+    store: ExperimentStore, experiments: Iterable[Experiment], *, now: datetime
+) -> dict[str, ExperimentSpend] | None:
+    """Each experiment's shadows today; None when they cannot be read."""
+    epochs = {experiment.experiment_id: experiment.results_since(now) for experiment in experiments}
     try:
         spent = await store.spend_today(epochs)
     except Exception:
-        logger.warning("Could not read the mirror tests' spend today", exc_info=True)
+        logger.warning("Could not read the experiments' spend today", exc_info=True)
         return None
     return {
-        test_id: TrafficMirrorSpend(cost_usd=float(day.cost_usd), mirrored=day.mirrored)
-        for test_id, day in spent.items()
+        experiment_id: ExperimentSpend(cost_usd=float(day.cost_usd), copied=day.copied)
+        for experiment_id, day in spent.items()
     }
 
 
+def _variant_spec(variant: Variant) -> ExperimentVariantSpec:
+    """The API's form of a stored variant."""
+    target = variant.target
+    return ExperimentVariantSpec(
+        kind=variant.kind,
+        target=ExperimentTargetSpec(mode=target.mode, model=target.model, route_id=target.route_id),
+    )
+
+
+def _variant_from_spec(spec: ExperimentVariantSpec) -> Variant:
+    """The variant a save stores.
+
+    Raises:
+        ValueError: A field is out of range.
+    """
+    target = spec.target
+    return EngineVariant(
+        target=EngineTarget(mode=target.mode, model=target.model, route_id=target.route_id)
+    )
+
+
 def _item(
-    test: TrafficMirrorTest,
+    experiment: Experiment,
     *,
-    check: _TargetCheck,
-    resolver: TrafficMirrorResolver,
+    check: _VariantCheck,
+    resolver: ExperimentResolver,
     enabled: bool,
-    spend: Mapping[str, TrafficMirrorSpend] | None,
+    spend: Mapping[str, ExperimentSpend] | None,
     now: datetime,
-) -> TrafficMirrorTestItem:
-    reason = inactive_reason(test, now)
+) -> ExperimentItem:
+    reason = inactive_reason(experiment, now)
     if reason is None and not enabled:
-        reason = "mirroring_disabled"
+        reason = "experiments_disabled"
     if reason is None and check.problem is not None:
-        reason = "target_unavailable"
+        reason = "variant_unavailable"
     if reason is None and not resolver.ready():
         reason = "snapshot_stale"
-    record = resolver.get_record(test.test_id)
-    return TrafficMirrorTestItem(
-        test_id=test.test_id,
-        name=test.name,
-        notes=test.notes,
-        source_model=test.source_model,
-        target=TrafficMirrorTarget(
-            mode=test.target.mode, model=test.target.model, route_id=test.target.route_id
+    record = resolver.get_record(experiment.experiment_id)
+    return ExperimentItem(
+        experiment_id=experiment.experiment_id,
+        name=experiment.name,
+        notes=experiment.notes,
+        source_model=experiment.source_model,
+        variant=_variant_spec(experiment.variant),
+        rate=experiment.rate,
+        sample_by=experiment.sample_by,
+        salt=experiment.salt,
+        filters=ExperimentFiltersSpec(
+            include_roles=list(experiment.filters.include_roles),
+            exclude_roles=list(experiment.filters.exclude_roles),
+            exclude_users=list(experiment.filters.exclude_users),
+            exclude_projects=list(experiment.filters.exclude_projects),
+            exclude_organizations=list(experiment.filters.exclude_organizations),
+            research_consent_only=experiment.filters.research_consent_only,
+            stream=experiment.filters.stream,
+            source=experiment.filters.source,
+            max_prompt_chars=experiment.filters.max_prompt_chars,
+            surfaces=list(experiment.filters.surfaces),
         ),
-        rate=test.rate,
-        sample_by=test.sample_by,
-        salt=test.salt,
-        filters=TrafficMirrorFilters(
-            include_roles=list(test.filters.include_roles),
-            exclude_roles=list(test.filters.exclude_roles),
-            exclude_users=list(test.filters.exclude_users),
-            exclude_projects=list(test.filters.exclude_projects),
-            exclude_organizations=list(test.filters.exclude_organizations),
-            research_consent_only=test.filters.research_consent_only,
-            stream=test.filters.stream,
-            source=test.filters.source,
-            max_prompt_chars=test.filters.max_prompt_chars,
+        caps=ExperimentCapsSpec(
+            max_in_flight=experiment.caps.max_in_flight,
+            daily_budget_usd=experiment.caps.daily_budget_usd,
+            daily_requests=experiment.caps.daily_requests,
+            timeout_s=experiment.caps.timeout_s,
         ),
-        caps=TrafficMirrorCaps(
-            max_in_flight=test.caps.max_in_flight,
-            daily_budget_usd=test.caps.daily_budget_usd,
-            daily_requests=test.caps.daily_requests,
-            timeout_s=test.caps.timeout_s,
-        ),
-        priority=test.priority,
-        store_text=test.store_text,
-        state=test.state,
-        expires_at=test.expires_at,
-        allow_shared_capacity=test.allow_shared_capacity,
-        version=test.version,
-        created_at=test.created_at,
-        created_by=test.created_by,
-        updated_at=test.updated_at,
-        updated_by=test.updated_by,
+        priority=experiment.priority,
+        store_text=experiment.store_text,
+        state=experiment.state,
+        expires_at=experiment.expires_at,
+        allow_shared_capacity=experiment.allow_shared_capacity,
+        version=experiment.version,
+        created_at=experiment.created_at,
+        created_by=experiment.created_by,
+        updated_at=experiment.updated_at,
+        updated_by=experiment.updated_by,
         active=reason is None,
         inactive_reason=reason,
-        target_problem=check.problem,
+        variant_problem=check.problem,
         warnings=list(check.warnings),
-        target_endpoints=list(check.endpoints),
-        effective_max_in_flight=test.effective_max_in_flight,
-        applied_here=record is not None and record.test == test,
+        shadow_endpoints=list(check.endpoints),
+        effective_max_in_flight=experiment.effective_max_in_flight,
+        applied_here=record is not None and record.experiment == experiment,
         spend_today=(
             None
             if spend is None
-            else spend.get(test.test_id, TrafficMirrorSpend(cost_usd=0.0, mirrored=0))
+            else spend.get(experiment.experiment_id, ExperimentSpend(cost_usd=0.0, copied=0))
         ),
     )
 
 
-async def _describe(services: Any, op_store: Any, test: TrafficMirrorTest) -> TrafficMirrorTestItem:
-    """One test's item, read fresh."""
-    resolver, store = _require_mirrors(services)
+async def _describe(services: Any, op_store: Any, experiment: Experiment) -> ExperimentItem:
+    """One experiment's item, read fresh."""
+    resolver, store = _require_experiments(services)
     inventory = await _inventory(services, op_store)
     settings = await _stored_settings(op_store)
     now = datetime.now(UTC)
     return _item(
-        test,
-        check=_check_target(services, test, inventory, text_storage=store.persist_text),
+        experiment,
+        check=_check_variant(services, experiment, inventory, text_storage=store.persist_text),
         resolver=resolver,
         enabled=settings.enabled,
-        spend=await _spend(store, [test], now=now),
+        spend=await _spend(store, [experiment], now=now),
         now=now,
     )
 
@@ -702,27 +776,24 @@ async def _confirm(request: Request, op_store: Any, password: str | None, *, act
     await confirm_administrator(request, op_store, password or None, action=action)
 
 
-def _audit_fields(test: TrafficMirrorTest | None) -> dict[str, Any]:
-    if test is None:
+def _audit_fields(experiment: Experiment | None) -> dict[str, Any]:
+    if experiment is None:
         return {}
     return {
-        "state": test.state,
-        "source_model": test.source_model,
-        "target": {
-            "mode": test.target.mode,
-            "model": test.target.model,
-            "route_id": test.target.route_id,
-        },
-        "rate": test.rate,
-        "store_text": test.store_text,
-        "allow_shared_capacity": test.allow_shared_capacity,
-        "expires_at": test.expires_at.isoformat(),
-        "version": test.version,
+        "state": experiment.state,
+        "source_model": experiment.source_model,
+        "variant": experiment.variant.encode(),
+        "surfaces": list(experiment.filters.surfaces),
+        "rate": experiment.rate,
+        "store_text": experiment.store_text,
+        "allow_shared_capacity": experiment.allow_shared_capacity,
+        "expires_at": experiment.expires_at.isoformat(),
+        "version": experiment.version,
     }
 
 
-def _widens_setting(old: TrafficMirrorSettings, name: str, value: Any) -> bool:
-    """Whether setting *name* to *value* copies more: switching on, or a higher limit."""
+def _widens_setting(old: ExperimentSettings, name: str, value: Any) -> bool:
+    """Whether setting *name* to *value* runs more: switching on, or a higher limit."""
     if name == "enabled":
         return value is True and not old.enabled
     return value > getattr(old, name)
@@ -731,74 +802,78 @@ def _widens_setting(old: TrafficMirrorSettings, name: str, value: Any) -> bool:
 # -- endpoints: the list and the global settings ------------------------------
 
 
-@router.get(_PATH, response_model=ListTrafficMirrorsResponse)
-async def list_traffic_mirrors(
+@router.get(_PATH, response_model=ListExperimentsResponse)
+async def list_experiments(
     _admin_id: str = Depends(verify_admin_access),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> ListTrafficMirrorsResponse:
-    """List every mirror test, whether it runs now and why not, and its spend today."""
+) -> ListExperimentsResponse:
+    """List every experiment, whether it runs now and why not, and its spend today."""
     _require_db(op_store)
-    resolver, store = _require_mirrors(services)
+    resolver, store = _require_experiments(services)
     rows = await op_store.list_settings()
-    stored = _tests_from_rows(rows)
+    stored = _experiments_from_rows(rows)
     settings = _settings_from_rows(
         {str(row["key"]): row for row in rows if str(row["key"]) in _SETTING_KEYS.values()}
     )
-    tests = [entry.test for _, entry in sorted(stored.items()) if entry.test is not None]
+    experiments = [
+        entry.experiment for _, entry in sorted(stored.items()) if entry.experiment is not None
+    ]
     inventory = await _inventory(services, op_store)
     now = datetime.now(UTC)
-    spend = await _spend(store, tests, now=now)
-    return ListTrafficMirrorsResponse(
+    spend = await _spend(store, experiments, now=now)
+    return ListExperimentsResponse(
         settings=settings,
         snapshot_fresh=resolver.ready(),
-        tests=[
+        experiments=[
             _item(
-                test,
-                check=_check_target(services, test, inventory, text_storage=store.persist_text),
+                experiment,
+                check=_check_variant(
+                    services, experiment, inventory, text_storage=store.persist_text
+                ),
                 resolver=resolver,
                 enabled=settings.enabled,
                 spend=spend,
                 now=now,
             )
-            for test in tests
+            for experiment in experiments
         ],
         unreadable=[
-            UnreadableTrafficMirror(
-                test_id=test_id,
+            UnreadableExperiment(
+                experiment_id=experiment_id,
                 reason=entry.reason or "unreadable",
                 updated_at=entry.updated_at,
                 updated_by=entry.updated_by,
             )
-            for test_id, entry in sorted(stored.items())
-            if entry.test is None
+            for experiment_id, entry in sorted(stored.items())
+            if entry.experiment is None
         ],
         limits=_limits(store),
     )
 
 
-@router.get(f"{_PATH}/settings", response_model=TrafficMirrorSettings)
-async def get_traffic_mirror_settings(
+@router.get(f"{_PATH}/settings", response_model=ExperimentSettings)
+async def get_experiment_settings(
     _admin_id: str = Depends(verify_admin_access),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorSettings:
+) -> ExperimentSettings:
     """Return the kill switch, the in-flight cap per process and the retention."""
     _require_db(op_store)
     return await _stored_settings(op_store)
 
 
-@router.patch(f"{_PATH}/settings", response_model=TrafficMirrorSettings)
-async def update_traffic_mirror_settings(
-    payload: UpdateTrafficMirrorSettingsRequest,
+@router.patch(f"{_PATH}/settings", response_model=ExperimentSettings)
+async def update_experiment_settings(
+    payload: UpdateExperimentSettingsRequest,
     request: Request,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
     rt=Depends(get_runtime_settings),
-) -> TrafficMirrorSettings:
-    """Change the global mirroring settings.
+) -> ExperimentSettings:
+    """Change the global experiments settings.
 
-    Turning mirroring on, or raising a limit, asks the signed-in administrator
+    Turning experiments on, or raising a limit, asks the signed-in administrator
     to confirm (``ADMIN_TOKEN`` cannot); turning it off or lowering a limit
     never does. Every process applies a change within seconds.
 
@@ -827,9 +902,7 @@ async def update_traffic_mirror_settings(
     widened = sorted(name for name, value in changes.items() if _widens_setting(old, name, value))
     if widened:
         action = (
-            "Turning traffic mirroring on"
-            if "enabled" in widened
-            else "Raising the traffic mirroring limits"
+            "Turning experiments on" if "enabled" in widened else "Raising the experiment limits"
         )
         await _confirm(request, op_store, payload.password, action=action)
     written: dict[str, Any] = {}
@@ -854,7 +927,7 @@ async def update_traffic_mirror_settings(
         rt.set_cached(key, value)
         await log_admin_action(
             op_store,
-            action="routing.traffic_mirrors.settings",
+            action="experiments.settings",
             actor=actor,
             target=AuditTarget("setting", _SETTING_KEYS[name]),
             details={
@@ -867,51 +940,49 @@ async def update_traffic_mirror_settings(
     return old.model_copy(update=written)
 
 
-# -- endpoints: one test ------------------------------------------------------
+# -- endpoints: one experiment ------------------------------------------------------
 
 
-@router.get(f"{_PATH}/{{test_id}}", response_model=TrafficMirrorTestItem)
-async def get_traffic_mirror(
-    test_id: str,
+@router.get(f"{_PATH}/{{experiment_id}}", response_model=ExperimentItem)
+async def get_experiment(
+    experiment_id: str,
     _admin_id: str = Depends(verify_admin_access),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorTestItem:
-    """Return one test as stored, and whether it runs now."""
+) -> ExperimentItem:
+    """Return one experiment as stored, and whether it runs now."""
     _require_db(op_store)
-    _require_mirrors(services)
-    return await _describe(services, op_store, await _require_test(op_store, test_id))
+    _require_experiments(services)
+    return await _describe(services, op_store, await _require_experiment(op_store, experiment_id))
 
 
-def _build_test(
-    test_id: str,
-    payload: SaveTrafficMirrorRequest,
-    old: TrafficMirrorTest | None,
+def _build_experiment(
+    experiment_id: str,
+    payload: SaveExperimentRequest,
+    old: Experiment | None,
     *,
     admin: str,
     now: datetime,
-) -> TrafficMirrorTest:
-    """The test a save stores.
+) -> Experiment:
+    """The experiment a save stores.
 
     Raises:
-        ValueError: A field is out of range, or the test breaks a rule.
+        ValueError: A field is out of range, or the experiment breaks a rule.
     """
     filters = payload.filters
     caps = payload.caps
-    test = TrafficMirrorTest(
-        test_id=test_id,
+    experiment = Experiment(
+        experiment_id=experiment_id,
         name=payload.name,
         notes=payload.notes,
         source_model=payload.source_model,
-        target=MirrorTarget(
-            mode=payload.target.mode, model=payload.target.model, route_id=payload.target.route_id
-        ),
+        variant=_variant_from_spec(payload.variant),
         rate=payload.rate,
         salt=payload.salt or (old.salt if old is not None else new_salt()),
         expires_at=payload.expires_at
         or (old.expires_at if old is not None else now + DEFAULT_EXPIRY),
         sample_by=payload.sample_by,
-        filters=MirrorFilters(
+        filters=ExperimentFilters(
             include_roles=tuple(filters.include_roles),
             exclude_roles=tuple(filters.exclude_roles),
             exclude_users=tuple(filters.exclude_users),
@@ -921,8 +992,9 @@ def _build_test(
             stream=filters.stream,
             source=filters.source,
             max_prompt_chars=filters.max_prompt_chars,
+            surfaces=tuple(filters.surfaces),
         ),
-        caps=MirrorCaps(
+        caps=ExperimentCaps(
             max_in_flight=caps.max_in_flight,
             daily_budget_usd=caps.daily_budget_usd,
             daily_requests=caps.daily_requests,
@@ -938,48 +1010,50 @@ def _build_test(
         updated_at=now,
         updated_by=admin,
     )
-    validate_for_save(test, now=now)
-    return test
+    validate_for_save(experiment, now=now)
+    return experiment
 
 
-@router.put(f"{_PATH}/{{test_id}}", response_model=TrafficMirrorTestItem)
-async def save_traffic_mirror(
-    test_id: str,
-    payload: SaveTrafficMirrorRequest,
+@router.put(f"{_PATH}/{{experiment_id}}", response_model=ExperimentItem)
+async def save_experiment(
+    experiment_id: str,
+    payload: SaveExperimentRequest,
     request: Request,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorTestItem:
-    """Create a test, or replace the version ``expected_version`` names.
+) -> ExperimentItem:
+    """Create an experiment, or replace the version ``expected_version`` names.
 
     Everything is checked before any confirmation is asked for, so a save that
     would be refused never spends a password attempt: the fields (400), and for
-    a test that runs, its target and the limits on how many tests run (422).
-    A save that copies more or elsewhere than the stored test asks the
-    signed-in administrator to confirm. 409 when the stored test changed since
-    ``expected_version`` was read, or cannot be read.
+    an experiment that runs, its variant and the limits on how many experiments
+    run (422). A save that runs more, or something else, than the stored
+    experiment did asks the signed-in administrator to confirm. 409 when the
+    stored experiment changed since ``expected_version`` was read, or cannot be
+    read.
     """
     _require_db(op_store)
-    resolver, store = _require_mirrors(services)
-    if not _is_test_id(test_id):
+    resolver, store = _require_experiments(services)
+    if not _is_experiment_id(experiment_id):
         raise HTTPException(
             status_code=400,
             detail=(
-                "A test id is 1-48 lowercase letters, digits or hyphens, starting and ending "
+                "An experiment id is 1-48 lowercase letters, digits or hyphens, starting and ending "
                 "with a letter or digit, and not 'settings'"
             ),
         )
     rows = await op_store.list_settings()
-    stored_tests = _tests_from_rows(rows)
-    stored = stored_tests.get(test_id)
-    if stored is not None and stored.test is None:
-        raise _unreadable(test_id, stored)
-    old = stored.test if stored is not None else None
+    stored_experiments = _experiments_from_rows(rows)
+    stored = stored_experiments.get(experiment_id)
+    if stored is not None and stored.experiment is None:
+        raise _unreadable(experiment_id, stored)
+    old = stored.experiment if stored is not None else None
     if payload.expected_version is None and old is not None:
         raise HTTPException(
-            status_code=409, detail=f"A test {test_id!r} already exists; load it to edit it"
+            status_code=409,
+            detail=f"An experiment {experiment_id!r} already exists; load it to edit it",
         )
     if payload.expected_version is not None and (
         old is None or old.version != payload.expected_version
@@ -987,208 +1061,213 @@ async def save_traffic_mirror(
         raise HTTPException(
             status_code=409,
             detail=(
-                f"The test {test_id!r} was deleted"
+                f"The experiment {experiment_id!r} was deleted"
                 if old is None
-                else f"The test {test_id!r} changed since it was loaded; reload it"
+                else f"The experiment {experiment_id!r} changed since it was loaded; reload it"
             ),
         )
-    if old is None and len(stored_tests) >= MAX_TESTS:
+    if old is None and len(stored_experiments) >= MAX_EXPERIMENTS:
         raise HTTPException(
-            status_code=422, detail=f"There are already {MAX_TESTS} tests; delete one first"
+            status_code=422,
+            detail=f"There are already {MAX_EXPERIMENTS} experiments; delete one first",
         )
 
     now = datetime.now(UTC)
     admin = admin_id[:MAX_ID_CHARS]
     try:
-        test = _build_test(test_id, payload, old, admin=admin, now=now)
+        experiment = _build_experiment(experiment_id, payload, old, admin=admin, now=now)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    for model_id, label in (
-        (test.source_model, "The source model"),
-        (test.target.model, "The target model"),
-    ):
+    models = [(experiment.source_model, "The source model")]
+    if isinstance(experiment.variant, EngineVariant):
+        models.append((experiment.variant.target.model, "The target model"))
+    for model_id, label in models:
         problem = _canonical_problem(services, model_id, label)
         if problem is not None:
             raise HTTPException(status_code=400, detail=problem)
 
-    if inactive_reason(test, now) is None:
+    if inactive_reason(experiment, now) is None:
         inventory = await _inventory(services, op_store)
-        check = _check_target(services, test, inventory, text_storage=store.persist_text)
+        check = _check_variant(services, experiment, inventory, text_storage=store.persist_text)
         if check.problem is not None:
             raise HTTPException(status_code=422, detail=check.problem)
         others = (
-            entry.test
-            for other_id, entry in stored_tests.items()
-            if other_id != test_id and entry.test is not None
+            entry.experiment
+            for other_id, entry in stored_experiments.items()
+            if other_id != experiment_id and entry.experiment is not None
         )
-        running = sorted(running_tests_by_source(others, now=now).get(test.source_model, ()))
+        running = sorted(
+            running_experiments_by_source(others, now=now).get(experiment.source_model, ())
+        )
         if len(running) >= MAX_RUNNING_PER_SOURCE:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"{len(running)} tests already copy {test.source_model!r} "
+                    f"{len(running)} experiments of {experiment.source_model!r} already run "
                     f"({', '.join(running)}); stop one first"
                 ),
             )
 
-    widened = widens(old, test, now=now)
+    widened = widens(old, experiment, now=now)
     if widened:
         action = (
-            f"Starting mirror test {test_id}"
+            f"Starting experiment {experiment_id}"
             if widened == ("start",)
-            else f"Widening mirror test {test_id}"
+            else f"Widening experiment {experiment_id}"
         )
         await _confirm(request, op_store, payload.password, action=action)
 
     token = resolver.write_token()
     try:
         written = await op_store.compare_and_set_setting(
-            setting_key(test_id),
+            setting_key(experiment_id),
             stored.raw if stored is not None else None,
-            encode_test(test),
-            TRAFFIC_MIRROR_VALUE_TYPE,
+            encode_experiment(experiment),
+            EXPERIMENT_VALUE_TYPE,
             admin,
         )
     except BaseException:
-        # The write may have committed before the transport failed. Copy
-        # nothing for the test until the next reload reads the durable value.
-        resolver.clear_test(test_id)
+        # The write may have committed before the transport failed. Run
+        # nothing for the experiment until the next reload reads the durable value.
+        resolver.clear_experiment(experiment_id)
         raise
     if not written:
         raise HTTPException(
-            status_code=409, detail=f"The test {test_id!r} changed while it was saved; reload it"
+            status_code=409,
+            detail=f"The experiment {experiment_id!r} changed while it was saved; reload it",
         )
-    resolver.set_test(test, updated_at=now, updated_by=admin, token=token)
+    resolver.set_experiment(experiment, updated_at=now, updated_by=admin, token=token)
     await log_admin_action(
         op_store,
-        action="routing.traffic_mirrors.create"
-        if old is None
-        else "routing.traffic_mirrors.update",
+        action="experiments.create" if old is None else "experiments.update",
         actor=actor,
-        target=AuditTarget.traffic_mirror(test_id),
+        target=AuditTarget.experiment(experiment_id),
         details={
-            "test_id": test_id,
-            **_audit_fields(test),
+            "experiment_id": experiment_id,
+            **_audit_fields(experiment),
             "widened": list(widened),
             "old": _audit_fields(old) or None,
         },
     )
-    return await _describe(services, op_store, test)
+    return await _describe(services, op_store, experiment)
 
 
-@router.post(f"{_PATH}/{{test_id}}/stop", response_model=TrafficMirrorTestItem)
-async def stop_traffic_mirror(
-    test_id: str,
+@router.post(f"{_PATH}/{{experiment_id}}/stop", response_model=ExperimentItem)
+async def stop_experiment(
+    experiment_id: str,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorTestItem:
-    """Stop a test. Never asks for confirmation, and retries a save that raced it."""
+) -> ExperimentItem:
+    """Stop an experiment. Never asks for confirmation, and retries a save that raced it."""
     _require_db(op_store)
-    resolver, _store = _require_mirrors(services)
-    if not _is_test_id(test_id):
-        raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
+    resolver, _store = _require_experiments(services)
+    if not _is_experiment_id(experiment_id):
+        raise HTTPException(status_code=404, detail=f"Unknown experiment: {experiment_id}")
     admin = admin_id[:MAX_ID_CHARS]
     for _attempt in range(_STOP_ATTEMPTS):
         token = resolver.write_token()
-        stored = await _read_stored(op_store, test_id)
+        stored = await _read_stored(op_store, experiment_id)
         if stored is None:
-            raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
-        if stored.test is None:
-            raise _unreadable(test_id, stored)
-        old = stored.test
+            raise HTTPException(status_code=404, detail=f"Unknown experiment: {experiment_id}")
+        if stored.experiment is None:
+            raise _unreadable(experiment_id, stored)
+        old = stored.experiment
         if old.state == "stopped":
             # What this process runs follows the store at once.
-            resolver.set_test(
+            resolver.set_experiment(
                 old, updated_at=stored.updated_at, updated_by=stored.updated_by, token=token
             )
             return await _describe(services, op_store, old)
         now = datetime.now(UTC)
-        test = dataclasses.replace(
+        experiment = dataclasses.replace(
             old, state="stopped", version=old.version + 1, updated_at=now, updated_by=admin
         )
         try:
             written = await op_store.compare_and_set_setting(
-                setting_key(test_id),
+                setting_key(experiment_id),
                 stored.raw,
-                encode_test(test),
-                TRAFFIC_MIRROR_VALUE_TYPE,
+                encode_experiment(experiment),
+                EXPERIMENT_VALUE_TYPE,
                 admin,
             )
         except BaseException:
-            resolver.clear_test(test_id)
+            resolver.clear_experiment(experiment_id)
             raise
         if not written:
             continue
-        resolver.set_test(test, updated_at=now, updated_by=admin, token=token)
+        resolver.set_experiment(experiment, updated_at=now, updated_by=admin, token=token)
         await log_admin_action(
             op_store,
-            action="routing.traffic_mirrors.stop",
+            action="experiments.stop",
             actor=actor,
-            target=AuditTarget.traffic_mirror(test_id),
-            details={"test_id": test_id, "version": test.version},
+            target=AuditTarget.experiment(experiment_id),
+            details={"experiment_id": experiment_id, "version": experiment.version},
         )
-        return await _describe(services, op_store, test)
+        return await _describe(services, op_store, experiment)
     raise HTTPException(
-        status_code=409, detail=f"The test {test_id!r} kept changing while it was stopped; retry"
+        status_code=409,
+        detail=f"The experiment {experiment_id!r} kept changing while it was stopped; retry",
     )
 
 
-@router.delete(f"{_PATH}/{{test_id}}", response_model=DeleteTrafficMirrorResponse)
-async def delete_traffic_mirror(
-    test_id: str,
+@router.delete(f"{_PATH}/{{experiment_id}}", response_model=DeleteExperimentResponse)
+async def delete_experiment(
+    experiment_id: str,
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> DeleteTrafficMirrorResponse:
-    """Delete a test and its results; idempotent, and never asks for confirmation.
+) -> DeleteExperimentResponse:
+    """Delete an experiment and its results; idempotent, and never asks for confirmation.
 
-    Deletes an unreadable test too. Results the request cannot delete in time
-    are removed by the hourly retention job, once the test has been gone for an
+    Deletes an unreadable experiment too. Results the request cannot delete in time
+    are removed by the hourly retention job, once the experiment has been gone for an
     hour.
     """
     _require_db(op_store)
-    resolver, store = _require_mirrors(services)
-    if not _is_stored_id(test_id):
-        raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
-    previous = await _read_stored(op_store, test_id)
-    if previous is None and not _is_test_id(test_id):
+    resolver, store = _require_experiments(services)
+    if not _is_stored_id(experiment_id):
+        raise HTTPException(status_code=404, detail=f"Unknown experiment: {experiment_id}")
+    previous = await _read_stored(op_store, experiment_id)
+    if previous is None and not _is_experiment_id(experiment_id):
         # Only a row the list reported (one written by hand or by another
         # release) is deleted under an id no save could have given it.
-        raise HTTPException(status_code=404, detail=f"Unknown mirror test: {test_id}")
+        raise HTTPException(status_code=404, detail=f"Unknown experiment: {experiment_id}")
     try:
-        removed = await op_store.delete_setting(setting_key(test_id))
+        removed = await op_store.delete_setting(setting_key(experiment_id))
     except BaseException:
-        resolver.clear_test(test_id)
+        resolver.clear_experiment(experiment_id)
         raise
-    resolver.clear_test(test_id)
+    resolver.clear_experiment(experiment_id)
     try:
-        results_deleted = await store.delete_test_results(test_id)
+        results_deleted = await store.delete_experiment_results(experiment_id)
     except Exception:
-        logger.warning("Could not delete the results of mirror test %s", test_id, exc_info=True)
+        logger.warning(
+            "Could not delete the results of experiment %s", experiment_id, exc_info=True
+        )
         results_deleted = False
     if removed or previous is not None:
         await log_admin_action(
             op_store,
-            action="routing.traffic_mirrors.delete",
+            action="experiments.delete",
             actor=actor,
-            target=AuditTarget.traffic_mirror(test_id),
+            target=AuditTarget.experiment(experiment_id),
             details={
-                "test_id": test_id,
+                "experiment_id": experiment_id,
                 "results_deleted": results_deleted,
-                "old": _audit_fields(previous.test if previous is not None else None) or None,
+                "old": _audit_fields(previous.experiment if previous is not None else None) or None,
             },
         )
-    return DeleteTrafficMirrorResponse(
-        test_id=test_id, deleted=removed, results_deleted=results_deleted
+    return DeleteExperimentResponse(
+        experiment_id=experiment_id, deleted=removed, results_deleted=results_deleted
     )
 
 
 # -- endpoints: results -------------------------------------------------------
 
 
-_SUMMARY_CACHE: dict[tuple[Any, ...], tuple[float, TrafficMirrorSummaryResponse]] = {}
+_SUMMARY_CACHE: dict[tuple[Any, ...], tuple[float, ExperimentSummaryResponse]] = {}
 _SUMMARY_LOCK: asyncio.Lock | None = None
 _SUMMARY_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
 
@@ -1203,7 +1282,7 @@ def _summary_lock() -> asyncio.Lock:
     return _SUMMARY_LOCK
 
 
-def _cached_summary(key: tuple[Any, ...]) -> TrafficMirrorSummaryResponse | None:
+def _cached_summary(key: tuple[Any, ...]) -> ExperimentSummaryResponse | None:
     entry = _SUMMARY_CACHE.get(key)
     if entry is None:
         return None
@@ -1213,37 +1292,40 @@ def _cached_summary(key: tuple[Any, ...]) -> TrafficMirrorSummaryResponse | None
     return entry[1]
 
 
-def _window_start(test: TrafficMirrorTest, now: datetime, hours: int | None) -> datetime:
-    """Where a test's window starts: *hours* ago, but never before the test was created."""
-    created = test.results_since(now)
+def _window_start(experiment: Experiment, now: datetime, hours: int | None) -> datetime:
+    """Where an experiment's window starts: *hours* ago, but never before it was created."""
+    created = experiment.results_since(now)
     if hours is None:
         return created
     return max(now - timedelta(hours=hours), created)
 
 
-@router.get(f"{_PATH}/{{test_id}}/summary", response_model=TrafficMirrorSummaryResponse)
-async def traffic_mirror_summary(
-    test_id: str,
+@router.get(f"{_PATH}/{{experiment_id}}/summary", response_model=ExperimentSummaryResponse)
+async def experiment_summary(
+    experiment_id: str,
     hours: int = Query(24, description="1, 6, 24, 168 or 720"),
+    version: int | None = Query(None, ge=1, le=_MAX_VERSION_QUERY),
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorSummaryResponse:
-    """Compare a test's two arms over the last ``hours``.
+) -> ExperimentSummaryResponse:
+    """Compare an experiment's two arms over the last ``hours``.
 
-    Reused for 20 seconds unless ``refresh`` is set, and read one at a time
-    per process, each statement bounded by the store's statement timeout.
+    ``version`` counts only the samples taken under that version of the
+    experiment. Reused for 20 seconds unless ``refresh`` is set, and read one
+    at a time per process, each statement bounded by the store's statement
+    timeout.
     """
     _require_db(op_store)
-    _resolver, store = _require_mirrors(services)
+    _resolver, store = _require_experiments(services)
     if hours not in SUMMARY_WINDOWS:
         raise HTTPException(
             status_code=400,
             detail=f"hours must be one of {', '.join(str(h) for h in SUMMARY_WINDOWS)}",
         )
-    test = await _require_test(op_store, test_id)
-    key = (id(store), test_id, test.created_at, hours)
+    experiment = await _require_experiment(op_store, experiment_id)
+    key = (id(store), experiment_id, experiment.created_at, hours, version)
     if not refresh and (cached := _cached_summary(key)) is not None:
         return cached
     async with _summary_lock():
@@ -1253,17 +1335,18 @@ async def traffic_mirror_summary(
         now = datetime.now(UTC)
         try:
             summary = await store.summary(
-                test_id,
-                since=_window_start(test, now, hours),
+                experiment_id,
+                since=_window_start(experiment, now, hours),
                 until=now,
                 bucket_seconds=SUMMARY_WINDOWS[hours],
+                version=version,
             )
         except asyncpg.QueryCanceledError as exc:
             raise HTTPException(
                 status_code=503, detail="The summary took too long; try a shorter window"
             ) from exc
-        response = TrafficMirrorSummaryResponse(
-            test_id=test_id, hours=hours, generated_at=now, **summary
+        response = ExperimentSummaryResponse(
+            experiment_id=experiment_id, hours=hours, generated_at=now, **summary
         )
         _SUMMARY_CACHE.pop(key, None)
         _SUMMARY_CACHE[key] = (time.monotonic(), response)
@@ -1298,9 +1381,9 @@ def _decode_cursor(cursor: str | None) -> tuple[datetime, int] | None:
         raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
 
-def _sample_item(row: Mapping[str, Any], *, with_text: bool) -> TrafficMirrorSample:
+def _sample_item(row: Mapping[str, Any], *, with_text: bool) -> ExperimentSample:
     primary_hash = row.get("primary_response_hash")
-    mirror_hash = row.get("mirror_response_hash")
+    shadow_hash = row.get("shadow_response_hash")
     has_text = (
         bool(row["has_text"])
         if "has_text" in row
@@ -1308,12 +1391,14 @@ def _sample_item(row: Mapping[str, Any], *, with_text: bool) -> TrafficMirrorSam
     )
     text = None
     if with_text and has_text:
-        text = TrafficMirrorSampleText(**{column: row.get(column) for column in _TEXT_COLUMNS})
-    return TrafficMirrorSample(
+        text = ExperimentSampleText(**{column: row.get(column) for column in _TEXT_COLUMNS})
+    return ExperimentSample(
         id=row["id"],
         created_at=row["created_at"],
-        primary_request_id=row["primary_request_id"],
-        mirror_request_id=row.get("mirror_request_id"),
+        experiment_version=row["experiment_version"],
+        variant_kind=row["variant_kind"],
+        shadow_request_id=row["shadow_request_id"],
+        primary_request_id=row.get("primary_request_id"),
         source_model=row["source_model"],
         surface=row["surface"],
         stream=bool(row.get("stream")),
@@ -1323,15 +1408,13 @@ def _sample_item(row: Mapping[str, Any], *, with_text: bool) -> TrafficMirrorSam
         role=row.get("role"),
         prompt_chars=row.get("prompt_chars"),
         decline_reason=row.get("decline_reason"),
-        mirror_mode=row["mirror_mode"],
-        mirror_target_model=row["mirror_target_model"],
-        mirror_route_id=row.get("mirror_route_id"),
-        primary=TrafficMirrorPrimaryArm(
-            **{name: row.get(f"primary_{name}") for name in _ARM_FIELDS}
-        ),
-        mirror=TrafficMirrorCopyArm(**{name: row.get(f"mirror_{name}") for name in _COPY_FIELDS}),
+        target_mode=row.get("target_mode"),
+        target_model=row.get("target_model"),
+        target_route_id=row.get("target_route_id"),
+        primary=ExperimentPrimaryArm(**{name: row.get(f"primary_{name}") for name in _ARM_FIELDS}),
+        shadow=ExperimentShadowArm(**{name: row.get(f"shadow_{name}") for name in _SHADOW_FIELDS}),
         answers_identical=(
-            None if primary_hash is None or mirror_hash is None else primary_hash == mirror_hash
+            None if primary_hash is None or shadow_hash is None else primary_hash == shadow_hash
         ),
         has_text=has_text,
         text=text,
@@ -1339,60 +1422,70 @@ def _sample_item(row: Mapping[str, Any], *, with_text: bool) -> TrafficMirrorSam
     )
 
 
-@router.get(f"{_PATH}/{{test_id}}/pairs", response_model=TrafficMirrorSamplesResponse)
-async def list_traffic_mirror_pairs(
-    test_id: str,
+@router.get(f"{_PATH}/{{experiment_id}}/pairs", response_model=ExperimentSamplesResponse)
+async def list_experiment_pairs(
+    experiment_id: str,
     outcome: str = "all",
     limit: int = Query(50, ge=1, le=MAX_PAGE_SIZE),
     cursor: str | None = None,
     hours: int | None = Query(None, ge=1, le=24 * 365),
+    version: int | None = Query(None, ge=1, le=_MAX_VERSION_QUERY),
     _admin_id: str = Depends(verify_admin_access),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorSamplesResponse:
-    """A page of a test's samples, newest first, without their text.
+) -> ExperimentSamplesResponse:
+    """A page of an experiment's samples, newest first, without their text.
 
-    ``outcome`` filters them (``all``, ``both_ok``, ``mirror_failed``,
+    ``outcome`` filters them (``all``, ``both_ok``, ``shadow_failed``,
     ``primary_failed``, ``both_failed``, ``declined``, ``aborted``,
-    ``incomplete``, ``answers_differ``); ``hours`` keeps the last hours only.
+    ``incomplete``, ``answers_differ``); ``hours`` keeps the last hours only,
+    and ``version`` the samples taken under that version.
     """
     _require_db(op_store)
-    _resolver, store = _require_mirrors(services)
+    _resolver, store = _require_experiments(services)
     if outcome not in OUTCOME_FILTERS:
         raise HTTPException(
             status_code=400, detail=f"outcome must be one of {', '.join(OUTCOME_FILTERS)}"
         )
     before = _decode_cursor(cursor)
-    test = await _require_test(op_store, test_id)
+    experiment = await _require_experiment(op_store, experiment_id)
     page, next_cursor = await store.list_samples(
-        test_id,
-        since=_window_start(test, datetime.now(UTC), hours),
+        experiment_id,
+        since=_window_start(experiment, datetime.now(UTC), hours),
         outcome=outcome,
         limit=limit,
         before=before,
+        version=version,
     )
-    return TrafficMirrorSamplesResponse(
-        test_id=test_id,
+    return ExperimentSamplesResponse(
+        experiment_id=experiment_id,
         samples=[_sample_item(row, with_text=False) for row in page],
         next_cursor=_encode_cursor(next_cursor),
     )
 
 
-@router.get(f"{_PATH}/{{test_id}}/pair", response_model=TrafficMirrorSample)
-async def get_traffic_mirror_pair(
-    test_id: str,
-    request_id: str = Query(..., min_length=1, max_length=256),
+@router.get(f"{_PATH}/{{experiment_id}}/pair", response_model=ExperimentSample)
+async def get_experiment_pair(
+    experiment_id: str,
+    shadow_request_id: str = Query(..., min_length=1, max_length=256),
     _admin_id: str = Depends(verify_admin_access),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
-) -> TrafficMirrorSample:
-    """One sample of a test, by the primary's request id, with its text if any was kept."""
+) -> ExperimentSample:
+    """One sample of an experiment, by its shadow's request id, with its text if any was kept.
+
+    The ``experiment`` entry of the user's request in the request log names it.
+    """
     _require_db(op_store)
-    _resolver, store = _require_mirrors(services)
-    if "\x00" in request_id:
+    _resolver, store = _require_experiments(services)
+    if "\x00" in shadow_request_id:
         raise HTTPException(status_code=400, detail="Invalid request id")
-    test = await _require_test(op_store, test_id)
-    row = await store.get_sample(test_id, request_id, since=test.results_since(datetime.now(UTC)))
+    experiment = await _require_experiment(op_store, experiment_id)
+    row = await store.get_sample(
+        experiment_id, shadow_request_id, since=experiment.results_since(datetime.now(UTC))
+    )
     if row is None:
-        raise HTTPException(status_code=404, detail=f"No sample of {test_id} for {request_id}")
+        raise HTTPException(
+            status_code=404, detail=f"No sample of {experiment_id} for {shadow_request_id}"
+        )
     return _sample_item(row, with_text=True)
