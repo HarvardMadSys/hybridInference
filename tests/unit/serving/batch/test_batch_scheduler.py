@@ -1256,6 +1256,139 @@ async def test_an_item_whose_model_has_a_batch_route_runs(worker, dispatch):
     assert len(dispatch.calls) == 1
 
 
+# -- lab routes switched off: paused, not unavailable ----------------------------------
+
+
+def _lab_route_table(model: str, *, on: bool, choice: bool | None = None) -> Any:
+    """A router whose only route for *model* is a lab route on machine ``lab-a``."""
+    from routing.routers import FixedRouter
+    from serving.adapters.base import ModelConfig
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachineResolver
+
+    adapter = types.SimpleNamespace(
+        config=ModelConfig(
+            id=model,
+            name=model,
+            provider="p",
+            base_url="http://localhost:19301",
+            endpoint_id=f"{model}:local-19301",
+            route_metadata={"lab_machine": "lab-a"},
+        )
+    )
+    router = FixedRouter()
+    router.register_route(model, [(adapter, 1.0)])
+    resolver = BatchRouteResolver(store=None, lab_machines=LabMachineResolver(store=None))
+    if choice is not None:
+        resolver.set_choice(model, f"{model}:local-19301", choice)
+    router.batch_route_resolver = resolver
+    _switch(router, on=on)
+    return router
+
+
+def _switch(router: Any, *, on: bool) -> None:
+    from serving.config.lab_machines import LabMachine, LabMachinesDocument
+
+    router.batch_route_resolver.lab_machines.set_document(
+        LabMachinesDocument(enabled=on, machines={"lab-a": LabMachine(enabled=True)})
+    )
+
+
+async def test_a_model_whose_lab_routes_are_off_is_not_claimed_until_one_is_on(worker, dispatch):
+    """Claiming items only to hand each back would cost a claim and an attempt row apiece."""
+    store = FakeStore()
+    store.add(2)
+    router = _lab_route_table("m1", on=False)
+    timings = dataclasses.replace(SLOW, poll_seconds=0.005)
+    scheduler = worker(store, caps={"m1": 4}, router=router, timings=timings)
+
+    scheduler.start()
+    await until(lambda: store.calls["active_models"] >= 3)
+
+    assert store.claims == []
+    assert dispatch.calls == []
+    assert store.count("queued") == 2
+    assert scheduler.status_snapshot()["model_holds"] == []
+
+    _switch(router, on=True)
+    await until(lambda: store.count("completed") == 2)
+    assert len(dispatch.calls) == 2
+
+
+async def test_an_item_whose_lab_routes_go_off_after_its_claim_waits_unspent(worker, dispatch):
+    """Released with a delay, its attempt given back; no hold, no failure streak, no failure."""
+    router = _lab_route_table("m1", on=True)
+
+    class SwitchingStore(FakeStore):
+        async def claim_items(self, **kwargs):
+            claimed = await super().claim_items(**kwargs)
+            # An administrator switches the machine off as the claim lands.
+            _switch(router, on=False)
+            return claimed
+
+    store = SwitchingStore()
+    store.add(1)
+    scheduler = worker(store, caps={"m1": 1}, router=router)
+
+    before = datetime.now(UTC)
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] == 1)
+
+    item = store.items[1]
+    assert (item["status"], item["attempts"], item["error"]) == ("queued", 0, None)
+    assert item["next_attempt_at"] >= before + timedelta(seconds=299)
+    assert dispatch.calls == []
+    assert store.calls["mark_dispatched"] == 0
+    assert store.calls["complete_item"] == 0
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["model_holds"] == []
+    assert snapshot["failure_streaks"] == {}
+
+
+async def test_an_attempt_paused_during_dispatch_is_released_without_holding_the_model(
+    worker, dispatch
+):
+    from serving.config.batch_routes import BATCH_ROUTE_PAUSED
+
+    dispatch.results["m1"] = DispatchResult(
+        status_code=503,
+        error={"code": BATCH_ROUTE_PAUSED, "message": "paused", "status": 503},
+        retryable=True,
+        requeue_after=300.0,
+        paused=True,
+    )
+    store = FakeStore()
+    store.add(1)
+    scheduler = worker(store, caps={"m1": 1}, router=_route_table("m1", "http://localhost:8000"))
+
+    before = datetime.now(UTC)
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] == 1)
+
+    item = store.items[1]
+    assert (item["status"], item["attempts"], item["error"]) == ("queued", 0, None)
+    assert item["next_attempt_at"] >= before + timedelta(seconds=299)
+    assert store.calls["retry_item"] == 0
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["model_holds"] == []
+    assert snapshot["failure_streaks"] == {}
+    assert "m1" not in scheduler._queued_probing
+
+
+async def test_a_lab_route_forbidden_by_its_choice_leaves_the_item_unavailable(worker, dispatch):
+    """Switching a machine on would not help, so the item fails as it always has."""
+    store = FakeStore()
+    store.add(1)
+    router = _lab_route_table("m1", on=False, choice=False)
+    scheduler = worker(store, caps={"m1": 1}, router=router)
+
+    scheduler.start()
+    await until(lambda: store.count("failed") == 1)
+
+    assert dispatch.calls == []
+    assert store.items[1]["error"]["code"] == "batch_route_unavailable"
+
+
 async def test_an_item_past_its_last_attempt_fails_with_its_last_error(worker, dispatch):
     last = {"code": "timeout", "message": "too slow", "status": 504}
     store = FakeStore()

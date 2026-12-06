@@ -321,3 +321,73 @@ async def test_put_route_weight_supports_slash_model_and_endpoint_ids(admin_clie
     op_store.upsert_weight_override.assert_awaited_with(
         "provider/model", "provider/model:remote", 5.0, "admin-token"
     )
+
+
+def _lab_adapter(model_id: str, endpoint_id: str):
+    adapter = _adapter(model_id, "lab", endpoint_id)
+    adapter.config.route_metadata = {"lab_machine": "lab-a"}
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_a_lab_route_does_not_count_toward_a_models_interactive_weight(admin_client):
+    """A lab route serves batch work only, so it cannot keep a model servable.
+
+    Counted, it let an administrator zero a model's last interactive route,
+    after which every interactive request for the model failed with 503.
+    """
+    client, op_store, _, model_router_registry = admin_client
+    router = model_router_registry.get_router("zero-model")
+    router.register_route(
+        "lab-model",
+        [
+            (_adapter("lab-model", "fasrc", "lab-model:fasrc"), 1.0),
+            (_lab_adapter("lab-model", "lab-model:lab"), 1.0),
+        ],
+    )
+    router.register_route(
+        "parked-model",
+        [
+            (_adapter("parked-model", "fasrc", "parked-model:fasrc"), 0.0),
+            (_lab_adapter("parked-model", "parked-model:lab"), 1.0),
+        ],
+    )
+    router.register_route("lab-only", [(_lab_adapter("lab-only", "lab-only:lab"), 1.0)])
+    headers = {"Authorization": "Bearer test-admin"}
+
+    refused = await client.put(
+        "/admin/routing/weights/lab-model/lab-model:fasrc", json={"weight": 0}, headers=headers
+    )
+    assert refused.status_code == 400
+    assert refused.json()["detail"] == (
+        "cannot zero all interactive routes for model: its lab routes serve batch work only"
+    )
+    op_store.upsert_weight_override.assert_not_awaited()
+
+    # Clearing an override that kept the interactive route up is checked the same way.
+    op_store.list_weight_overrides_for_model.return_value = [
+        {"model_id": "parked-model", "endpoint_id": "parked-model:fasrc", "weight": 1.0}
+    ]
+    cleared = await client.delete(
+        "/admin/routing/weights/parked-model/parked-model:fasrc", headers=headers
+    )
+    assert cleared.status_code == 400
+    assert "interactive" in cleared.json()["detail"]
+    op_store.delete_weight_override.assert_not_awaited()
+
+    # A model whose routes are all lab routes keeps one with weight above 0.
+    op_store.list_weight_overrides_for_model.return_value = []
+    lab_only = await client.put(
+        "/admin/routing/weights/lab-only/lab-only:lab", json={"weight": 0}, headers=headers
+    )
+    assert lab_only.status_code == 400
+    assert lab_only.json()["detail"] == "cannot zero all routes for model"
+
+    # The lab route itself may go to 0 while the interactive route serves.
+    lab_zero = await client.put(
+        "/admin/routing/weights/lab-model/lab-model:lab", json={"weight": 0}, headers=headers
+    )
+    assert lab_zero.status_code == 200
+    op_store.upsert_weight_override.assert_awaited_once_with(
+        "lab-model", "lab-model:lab", 0.0, "admin-token"
+    )

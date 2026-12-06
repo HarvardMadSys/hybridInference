@@ -60,6 +60,11 @@ from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
 from serving.batch.attempts import observing
 from serving.batch.targets import TARGET_PATHS
+from serving.config.batch_routes import (
+    BATCH_PAUSED_RETRY_SECONDS,
+    BATCH_ROUTE_PAUSED,
+    BatchRoutesPaused,
+)
 from serving.exceptions import model_queued_cause, safe_detail_text, scrub_error_for_user
 from serving.experiments.edge import batch_copy
 from serving.pricing import get_pricing_snapshot
@@ -162,7 +167,10 @@ class DispatchResult:
     again, without the attempt counting. ``timed_out`` says the attempt ran out
     of time (a 504, the upstream call's own timeout, or the item's deadline):
     the request is generating longer than any limit allows, and sent again it
-    most likely would again.
+    most likely would again. ``paused`` says the model's only batch routes are
+    lab routes switched off (``serving.config.batch_routes``): nothing was sent,
+    and the item waits ``requeue_after`` seconds without the attempt counting,
+    and without holding the model as a queued upstream does.
     """
 
     status_code: int
@@ -179,6 +187,7 @@ class DispatchResult:
     cached_tokens: int | None = None
     requeue_after: float | None = None
     timed_out: bool = False
+    paused: bool = False
 
 
 async def dispatch_item(
@@ -315,6 +324,8 @@ async def _dispatch(
         except HTTPException as exc:
             if deadline.cancel_called:
                 outcome, uncertain = _TIMED_OUT, True
+            elif isinstance(exc.__cause__, BatchRoutesPaused):
+                outcome = _paused(_detail_message(exc.detail, exc.status_code))
             elif (queued := model_queued_cause(exc)) is not None:
                 outcome = _model_queued(queued, _detail_message(exc.detail, exc.status_code))
             elif (refused := _upstream_refused_account(exc)) is not None:
@@ -661,6 +672,22 @@ def _model_queued(exc: BaseException, message: str) -> DispatchResult:
         error={"code": "model_queued", "message": message, "status": 503},
         retryable=True,
         requeue_after=retry_after,
+    )
+
+
+def _paused(message: str) -> DispatchResult:
+    """Return an attempt whose model waits for a lab machine to be switched back on.
+
+    Its only batch routes are lab routes an administrator switched off after
+    the worker checked. Nothing ran: the item goes back, its attempt unspent,
+    as one the worker finds paused before dispatch does.
+    """
+    return DispatchResult(
+        status_code=503,
+        error={"code": BATCH_ROUTE_PAUSED, "message": message, "status": 503},
+        retryable=True,
+        requeue_after=BATCH_PAUSED_RETRY_SECONDS,
+        paused=True,
     )
 
 

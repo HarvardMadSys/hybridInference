@@ -69,7 +69,14 @@ from serving.auto_mode import (
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
-from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
+from serving.config.batch_routes import (
+    BatchRoutesPaused,
+    batch_endpoint_scope,
+    batch_lab_routes,
+    batch_route_paused_message,
+    batch_route_refusal,
+    batch_scope_paused,
+)
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -745,6 +752,7 @@ def _pick_dispatch_adapter(
     *,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
+    lab_routes: bool = False,
 ):
     """Return the route adapter this request may actually be dispatched to.
 
@@ -777,13 +785,25 @@ def _pick_dispatch_adapter(
     ``requirement`` narrows the candidates of a batch item to the adapters that
     serve it as written (:class:`MessagesConstraints`); None for online traffic.
     ``batch_routes_only`` narrows them to the routes batch work may use
-    (``serving.config.batch_routes``); a model with none refuses the item.
+    (``serving.config.batch_routes``); a model with none refuses the item, and
+    one whose only batch routes are lab routes switched off answers 503 caused
+    by ``BatchRoutesPaused``, so the batch worker gives the item back.
+    ``lab_routes`` lets a batch item's lab routes in (``batch_lab_routes``).
     """
-    scope = batch_endpoint_scope(router_exec, canonical) if batch_routes_only else None
+    lab_routes = lab_routes and batch_routes_only
+    scope = (
+        batch_endpoint_scope(router_exec, canonical, lab_routes=lab_routes)
+        if batch_routes_only
+        else None
+    )
     if scope is not None and not scope:
+        if batch_scope_paused(router_exec, canonical, lab_routes=lab_routes):
+            raise HTTPException(503, batch_route_paused_message(model_id)) from BatchRoutesPaused(
+                model_id
+            )
         raise HTTPException(400, batch_route_refusal(model_id))
     eligible = router_exec.eligible_adapters(
-        canonical, size_prompt=size_prompt, endpoint_scope=scope
+        canonical, size_prompt=size_prompt, endpoint_scope=scope, batch=lab_routes
     )
     if requirement is not None and eligible:
         # A batch item may only go to an adapter that serves it as written
@@ -822,6 +842,7 @@ async def _resolve(
     size_prompt: Callable[[Any], int] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
+    lab_routes: bool = False,
     dispatch: MessagesDispatch | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
@@ -833,9 +854,9 @@ async def _resolve(
     and never reaches an upstream, so a provider outage must not stop it.
     ``size_prompt`` returns the request's estimated prompt tokens as a given
     adapter would be sent them, for an offload route with a max input
-    (``_pick_dispatch_adapter``). ``requirement`` and ``batch_routes_only``
-    narrow the candidates of a batch item (``_pick_dispatch_adapter``). An
-    experiment's shadow is sent to its ``dispatch``'s adapter, after the same
+    (``_pick_dispatch_adapter``). ``requirement``, ``batch_routes_only`` and
+    ``lab_routes`` narrow the candidates of a batch item (``_pick_dispatch_adapter``).
+    An experiment's shadow is sent to its ``dispatch``'s adapter, after the same
     checks of the model it asked for, and none of the route's is picked.
     """
     canonical = resolve_anthropic_alias(model_id)
@@ -873,6 +894,7 @@ async def _resolve(
             size_prompt,
             requirement=requirement,
             batch_routes_only=batch_routes_only,
+            lab_routes=lab_routes,
         )
     require_source_pricing(adapter.config)
     return (
@@ -2397,7 +2419,10 @@ async def execute_messages(
     :class:`MessagesError` means nothing was sent upstream, and a
     :class:`MessagesStream` has not contacted the upstream yet. A non-streaming
     request is served, logged and billed within this call. The request scope
-    is the caller's; nothing here opens or closes one.
+    is the caller's; nothing here opens or closes one. The one exception is a
+    batch item whose model waits for a lab machine: the ``HTTPException``
+    caused by ``BatchRoutesPaused`` is raised, for the batch worker to give the
+    item back.
     """
     user_ctx = ctx.user_ctx
     router_exec = services.router
@@ -2546,9 +2571,21 @@ async def execute_messages(
             size_prompt=lambda adapter: _prompt_tokens(body, adapter),
             requirement=constraints.adapter_requirement,
             batch_routes_only=constraints.batch_routes_only,
+            # A batch item's lab routes, for a model the shared FixedRouter
+            # routes (serving.config.batch_routes).
+            lab_routes=constraints.batch_routes_only
+            and batch_lab_routes(
+                router_exec,
+                getattr(services.app_services, "model_router_registry", None),
+                resolve_anthropic_alias(model_id),
+            ),
             dispatch=services.dispatch,
         )
     except HTTPException as exc:
+        if isinstance(exc.__cause__, BatchRoutesPaused):
+            # Not an answer for the caller: the batch worker gives the item
+            # back to wait for a lab machine (serving.batch.dispatch).
+            raise
         if carry is not None:
             # A second pass: the first one logs the failure (_SpillCarry).
             return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))

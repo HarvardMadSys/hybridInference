@@ -693,3 +693,54 @@ async def test_embedding_model_list_hides_admin_only_model_from_free_user():
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_models_never_name_a_routes_lab_machine():
+    """A lab route's machine is an admin's business: /v1/models says nothing of it."""
+    router = FixedRouter()
+    cloud = _Adapter(_cfg(id="batchy"))
+    lab_cfg = _cfg(id="batchy", provider="labprov")
+    lab_cfg.route_metadata = {"lab_machine": "lab-secret-box"}
+    router.register_route("batchy", [(cloud, 1.0), (_Adapter(lab_cfg), 1.0)])
+    app = FastAPI()
+    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.include_router(models.router)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/models")
+
+    assert resp.status_code == status.HTTP_200_OK
+    assert any(model["id"] == "batchy" for model in resp.json()["data"])
+    assert "lab_machine" not in resp.text
+    assert "lab-secret-box" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_a_model_is_described_by_a_route_interactive_requests_reach():
+    """A lab route listed first does not lend the model its provider or media support."""
+    router = FixedRouter()
+    lab_cfg = _cfg(id="batchy", provider="labprov")
+    lab_cfg.route_metadata = {"lab_machine": "lab-a"}
+    lab_cfg.input_modalities = ["text", "image"]
+    cloud_cfg = _cfg(id="batchy", provider="cloudprov")
+    cloud_cfg.input_modalities = ["text"]
+    router.register_route("batchy", [(_Adapter(lab_cfg), 1.0), (_Adapter(cloud_cfg), 1.0)])
+    lab_only_cfg = _cfg(id="lab-only", provider="labprov")
+    lab_only_cfg.route_metadata = {"lab_machine": "lab-a"}
+    router.register_route("lab-only", [(_Adapter(lab_only_cfg), 1.0)])
+    app = FastAPI()
+    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.include_router(models.router)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/models")
+
+    assert resp.status_code == status.HTTP_200_OK
+    listed = {model["id"]: model for model in resp.json()["data"]}
+    assert listed["batchy"]["owned_by"] == "cloudprov"
+    assert listed["batchy"]["input_modalities"] == ["text"]
+    # A model with nothing but lab routes is still described by one.
+    assert listed["lab-only"]["owned_by"] == "labprov"

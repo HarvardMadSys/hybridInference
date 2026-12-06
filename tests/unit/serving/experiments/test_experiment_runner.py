@@ -685,6 +685,45 @@ async def test_a_batch_item_is_sampled_only_where_its_experiment_takes_batch_ite
     assert paired.shadow.status == "ok"
 
 
+async def test_a_batch_items_shadow_runs_when_its_model_takes_batch_work_on_a_lab_route():
+    from routing.routers import FixedRouter
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
+
+    batch = BatchAttribution(batch_id="batch_1", item_id=3, attempt=1)
+    candidate = _candidate()
+    # The model's one batch route is a lab route, and its machine is switched on.
+    prod = Upstream(
+        model_config(
+            "prod",
+            base_url="http://10.0.0.9:8000/v1",
+            route_metadata={"lab_machine": "box-a"},
+        ),
+        text="A answer",
+    )
+    switches = LabMachineResolver(store=None)
+    switches.set_document(
+        LabMachinesDocument(enabled=True, machines={"box-a": LabMachine(enabled=True)})
+    )
+    router = FixedRouter()
+    router.batch_route_resolver = BatchRouteResolver(store=None, lab_machines=switches)
+    gw = await _gateway(
+        candidate,
+        _experiment(filters=ExperimentFilters(source="any")),
+        prod=prod,
+        router=router,
+    )
+    try:
+        assert await gw.runner.capture(_capture({"stream": True}, batch=batch)) is not None
+        await gw.shadows_end()
+    finally:
+        await gw.close()
+    [paired] = gw.store.merged().values()
+    assert paired.request_source == "batch"
+    # The shadow reaches its target rather than failing the item's batch range.
+    assert paired.shadow.status == "ok", paired.shadow
+
+
 async def test_whether_a_request_streams_upstream_is_read_as_its_execution_decides():
     gw = await _gateway(settings=FakeSettings(force_chat_completions_streaming=False))
     runner = gw.runner

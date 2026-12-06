@@ -1,10 +1,11 @@
 """Admin router package.
 
 Aggregates domain-focused sub-routers (alerts, analytics,
-api_keys, auth_blocks, batch, broadcast, config, email_test, experiments, export, login_events,
-metrics, model_concurrency, model_queue, model_visibility, offload_routes, openinfra, providers,
-settings, signup_domains, site_updates, stats, system, upstream_concurrency, usage_insights,
-user_portraits, user_tags, users) into a single ``router`` exported at this level. Callers use
+api_keys, auth_blocks, batch, broadcast, config, email_test, experiments, export, lab_machines,
+login_events, metrics, model_concurrency, model_queue, model_visibility, offload_routes, openinfra,
+providers, settings, signup_domains, site_updates, stats, system, upstream_concurrency,
+usage_insights, user_portraits, user_tags, users) into a single ``router`` exported at this level.
+Callers use
 ``from serving.servers.routers import admin`` unchanged.
 """
 
@@ -23,6 +24,7 @@ from serving.servers.routers.admin import (
     email_test,
     experiments,
     export,
+    lab_machines,
     login_events,
     metrics,
     model_concurrency,
@@ -71,6 +73,7 @@ router.include_router(config_backup.router)
 router.include_router(email_test.router)
 router.include_router(experiments.router)
 router.include_router(export.router)
+router.include_router(lab_machines.router)
 router.include_router(login_events.router)
 router.include_router(metrics.router)
 router.include_router(model_concurrency.router)

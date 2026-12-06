@@ -1,6 +1,9 @@
 import { BatchesSectionNav } from '../../BatchesSectionNav';
 
-/** The batch list, the batch requests and the model queue share one section control. */
+/**
+ * The batch list, the batch requests, the model queue and the lab machines share
+ * one section control.
+ */
 export default function BatchesLayout({ children }: { children: React.ReactNode }) {
   return (
     <div className="mt-6">

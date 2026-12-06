@@ -136,6 +136,11 @@ def test_a_route_target_names_one_usable_route():
     hedged = _route("candidate", 0.0)
     hedged.adapter.reports_leg_outcomes = True
     assert "several endpoints" in reach("candidate", hedged)[1]
+    # A lab route serves batch work only, so no shadow may be sent to it.
+    lab = _route("candidate", 0.0, route_metadata={"lab_machine": "box-a"})
+    assert reach("candidate", lab)[1] == (
+        "The target route is a lab machine's, which serves batch work only"
+    )
 
 
 def test_a_router_target_is_admin_only_owns_its_endpoints_and_has_a_live_route():
@@ -196,6 +201,21 @@ def test_the_inventory_knows_which_models_serve_users_and_what_their_routes_use(
     # A stored override wins; one naming no role fails closed, as admin-only.
     assert build_inventory(table, {"lab": "free"}).serves_users == frozenset({"chat-a", "lab"})
     assert build_inventory(table, {"chat-a": "bogus"}).serves_users == frozenset()
+
+
+def test_a_lab_routes_engine_counts_as_users_capacity_though_it_weighs_0():
+    prod = _upstream("chat-a:prod")
+    box = _upstream("chat-a:box", base_url="http://10.0.0.7:8000/v1", api_key=None)
+    box.config.route_metadata = {"route_id": "box", "lab_machine": "box-a"}
+    # Another model's route on the same engine as the lab route.
+    other = _upstream("lab:one", base_url="http://10.0.0.7:8000/v1", api_key=None)
+    table = FakeRouteTable(
+        {"chat-a": [(prod, 1.0), (box, 0.0)], "lab": [(other, 1.0)]}, roles={"lab": "admin"}
+    )
+    inventory = build_inventory(table, {})
+    assert upstreams(box) <= set(inventory.user_upstreams)
+    [target] = inventory.routes["lab"]
+    assert "shares a provider key or an engine" in shared_capacity([target], inventory)
 
 
 def test_a_sample_checks_the_source_and_the_target_against_the_inventory():
@@ -514,12 +534,14 @@ async def test_a_router_dispatch_sends_as_the_target_model_and_passes_it_the_obs
     target = _TargetRouter()
     plan = ServingPlan("lab", "router:lab", router=target)
     dispatch = EngineDispatch(plan, experiment_id=EXPERIMENT_ID)
-    options = RoutingRequestOptions(endpoint_scope=frozenset({"chat-a:batch"}))
+    options = RoutingRequestOptions(endpoint_scope=frozenset({"chat-a:batch"}), batch=True)
     await dispatch.chat_completion("chat-a", [], session_id="conv-1", routing_options=options)
     [(model_id, params)] = target.calls
     assert model_id == "lab"
     # A batch item's scope names the source model's routes, not the target's.
     assert params["routing_options"].endpoint_scope is None
+    # Nor may its batch flag open the target's lab routes to the shadow.
+    assert params["routing_options"].batch is False
     assert params["session_id"] == namespaced(EXPERIMENT_ID, "conv-1")
     assert [chunk async for chunk in dispatch.stream_chat_completion("chat-a", [])] == [
         "data: [DONE]\n\n"

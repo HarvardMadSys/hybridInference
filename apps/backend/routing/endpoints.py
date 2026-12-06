@@ -35,6 +35,35 @@ def endpoint_id_for_adapter(adapter: BaseAdapter) -> str:
     return getattr(adapter.config, "endpoint_id", None) or adapter.config.provider
 
 
+#: The ``route_metadata`` key that names the lab machine a route runs on.
+LAB_MACHINE_METADATA_KEY = "lab_machine"
+
+
+def lab_machine_for_adapter(adapter: Any) -> str | None:
+    """Return the lab machine a route runs on, or ``None`` for an ordinary route.
+
+    A lab route serves batch work only (``serving.config.lab_machines``). Any
+    present, truthy ``route_metadata["lab_machine"]`` makes a route one, even a
+    value that is not a valid machine id, so a typo can never turn a lab route
+    into an interactive one. A value that is not a string comes back as an id
+    no machine can have, so no switch can turn its route on.
+    """
+    route_metadata = getattr(getattr(adapter, "config", None), "route_metadata", None)
+    if not isinstance(route_metadata, dict):
+        return None
+    value = route_metadata.get(LAB_MACHINE_METADATA_KEY)
+    if not value:
+        return None
+    if isinstance(value, str):
+        return value
+    return f"invalid:{type(value).__name__}"
+
+
+def is_lab_route(adapter: Any) -> bool:
+    """Return whether a route is a lab route, which serves batch work only."""
+    return lab_machine_for_adapter(adapter) is not None
+
+
 def route_id_for_adapter(adapter: BaseAdapter) -> str:
     """Return the admin-facing route id: the one identity that survives a retarget.
 

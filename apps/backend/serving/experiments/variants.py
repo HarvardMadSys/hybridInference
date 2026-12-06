@@ -60,7 +60,7 @@ from routing import prefill_load
 from routing.backends_leaf import LeafBackend
 from routing.dispatch import binding_for_adapter
 from routing.endpoint_health import DispatchClaim
-from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
 from serving.adapters.engine_admission import admission_context
@@ -249,7 +249,9 @@ def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory
             continue
         for route in routes:
             user_endpoint_ids.add(route.endpoint_id)
-            if route.weight > 0:
+            # A lab route weighs 0 here, as for every interactive reader, but
+            # its engine serves users' batch work.
+            if route.weight > 0 or is_lab_route(route.adapter):
                 for upstream in upstreams(route.adapter):
                     user_upstreams.setdefault(upstream, set()).add(id(route.adapter))
     return Inventory(
@@ -321,6 +323,10 @@ def reached_routes(
         return matches, "The target route's provider is disabled"
     if route.exclusion is not None:
         return matches, "The target route is disabled"
+    if is_lab_route(route.adapter):
+        # Its weight is 0 for everything but batch work, which a route target
+        # does not check, since it may name a route given no share.
+        return matches, "The target route is a lab machine's, which serves batch work only"
     if is_composite(route.adapter):
         return matches, (
             "The target route sends each request to several endpoints; "
@@ -852,15 +858,18 @@ class EngineDispatch:
     # -- router mode ------------------------------------------------------------------
 
     def _router_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        """*params* as the target's router takes them: a namespaced session, no endpoint scope.
+        """*params* as the target's router takes them: a namespaced session, no batch scope.
 
         A batch item's scope names the batch routes of the model it asked for,
         which are not the target's: the target's router would find none of them.
+        Its ``batch`` flag goes too. It would open the target's lab routes, which
+        serve batch work only and are checked against their machines' switches
+        through that scope alone, so a shadow must never reach one.
         """
         out = dict(params)
         options = out.get("routing_options")
-        if getattr(options, "endpoint_scope", None) is not None:
-            out["routing_options"] = dataclasses.replace(options, endpoint_scope=None)
+        if getattr(options, "endpoint_scope", None) is not None or getattr(options, "batch", False):
+            out["routing_options"] = dataclasses.replace(options, endpoint_scope=None, batch=False)
         self._namespace_session(out)
         return out
 
