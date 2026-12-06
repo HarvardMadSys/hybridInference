@@ -47,6 +47,7 @@ import {
   listExperiments,
   saveExperiment,
   stopExperiment,
+  surfacesServedBy,
   updateExperimentSettings,
 } from '../admin';
 import type { RuntimeModelCapabilities, SaveExperimentPayload } from '../admin';
@@ -695,6 +696,13 @@ describe('offload route client', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain('/admin/routing/offload-routes/org%2Fglm-4.7');
     expect(init.method).toBe('DELETE');
+  });
+});
+
+describe('experiment surfaces', () => {
+  it('serves every API to a route target, and every API but Messages to a router target', () => {
+    expect(surfacesServedBy('route')).toEqual(['chat', 'completions', 'messages', 'responses']);
+    expect(surfacesServedBy('router')).toEqual(['chat', 'completions', 'responses']);
   });
 });
 

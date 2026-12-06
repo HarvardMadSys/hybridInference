@@ -3364,8 +3364,17 @@ export type ExperimentStreamFilter = 'any' | 'stream' | 'non_stream';
 export type ExperimentSourceFilter = 'interactive' | 'batch' | 'any';
 
 /** The APIs an experiment may copy requests from, in the order the console lists them. */
-export const EXPERIMENT_SURFACES = ['chat', 'completions', 'responses'] as const;
+export const EXPERIMENT_SURFACES = ['chat', 'completions', 'messages', 'responses'] as const;
 export type ExperimentSurface = (typeof EXPERIMENT_SURFACES)[number];
+
+/**
+ * The APIs whose requests a target of this mode can take. The Messages API
+ * sends each request to one route, without a router, so a router target
+ * takes requests from every API but Messages.
+ */
+export function surfacesServedBy(mode: ExperimentTarget['mode']): ExperimentSurface[] {
+  return EXPERIMENT_SURFACES.filter((surface) => mode !== 'router' || surface !== 'messages');
+}
 
 /**
  * Which sampled requests an experiment may run in shadow. An empty

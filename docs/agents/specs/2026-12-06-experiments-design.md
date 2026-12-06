@@ -1,10 +1,10 @@
 # Experiments: users' requests run again in shadow
 
-Status: accepted, being built in four stages (section 10). Stages 1 to 3 are
-implemented: experiments can be saved, started, stopped and read, from
-Admin → Experiments or the Admin API, and the gateway runs shadows of requests
-to the chat, completions and Responses APIs and of batch items. `/v1/messages`
-follows. For what exists now, see
+Status: accepted, built in four stages (section 10), all implemented:
+experiments can be saved, started, stopped and read, from Admin → Experiments
+or the Admin API, and the gateway runs shadows of requests to the chat,
+completions, Responses and Messages APIs and of chat and Responses batch
+items. For what exists now, see
 [Experiments](../../developer/experiments.md).
 
 This record replaces the traffic-mirroring design of 2026-12-03, which copied a
@@ -81,8 +81,10 @@ never runs a kind it does not know.
 
 The `surfaces` filter names the APIs whose requests an experiment takes:
 `chat` (`/v1/chat/completions`), `completions` (`/v1/completions` and
-`/completion`) and `responses` (`/v1/responses`), all three by default. Stage 4
-adds `messages`.
+`/completion`), `messages` (`/v1/messages`) and `responses` (`/v1/responses`).
+By default it takes every API its variant serves: a router target serves every
+API but Messages, which sends each request to one route without a router, and
+a save naming `messages` for a router target is refused.
 
 Three global runtime settings, edited only through the experiment endpoints:
 `experiments_enabled` (the kill switch, off), `experiments_max_in_flight` (8
@@ -459,18 +461,32 @@ API, and the samples, noting when the chosen version is not the current one.
    summary leaves out, and split each bucket's samples by what became of the
    shadow, with the user's failures as a line: the bucket counts overlap, so
    they cannot be stacked as they come. English only, like the rest of Admin.
-4. **`/v1/messages`**: `execute_messages` picks its own adapter, prefill
-   tracker, health registry, admission plan and small-call reroute from live
-   router state, so it gets one explicit, typed hook,
+4. **`/v1/messages`** (implemented): `execute_messages` picks its own
+   adapter, prefill tracker, health registry, admission plan and small-call
+   reroute from live router state, so it gets one explicit, typed hook,
    `MessagesServices.dispatch`, which keeps today's behaviour when it is None.
-   The shadow supplies one that picks the adapter through the serving plan
-   (auto mode reachability still reads the live table), a private prefill
-   tracker, a null health registry that records nothing and never pages, the
-   target's admission terms or none, and serves the small-call reroute's
-   target through the plan or declines the copy as `rerouted`. Then
-   `capture_for("messages")` on both Messages paths and `messages` in
-   `surfaces`; router targets are refused on Messages at save, since Messages
-   uses no router.
+   The shadow supplies a `MessagesTarget`: the serving plan's route (a model
+   target picks one by weight, as for chat), a private prefill tracker, a
+   health registry that admits every dispatch, records nothing and never
+   pages, but keeps the target's failure for the shadow's outcome, and the
+   target model's admission terms under a session namespaced to the
+   experiment. Rejection rows are not written for a shadow, and the shadow is
+   handed no `op_store`. A sample the small-call reroute could take is
+   declined as `rerouted` rather than replayed: the user's answer may come
+   from the reroute's model, which the shadow would not compare with.
+   `capture_for("messages")` is on both Messages paths and `messages` in
+   `surfaces`, with Anthropic model names resolved as Messages resolves them;
+   router targets are refused on Messages at save. A Messages request answered
+   with an error, not raised, logs no row, so the handler notes the answer for
+   the copy point (`note_error_answer`), which pairs it at once. An Anthropic
+   answer is compared by its text blocks, else its thinking, else the tool-call
+   marker chat answers use, and its finish reason is its `stop_reason`. The
+   console offers the surface, leaves it off a router target and names the
+   `rerouted` decline. Its tests add Messages to the isolation matrix (a
+   target that answers, hangs or fails, streamed and not), and cover the
+   dispatch and its registry, Anthropic names, the reroute decline, a stream
+   gone idle, a 429 that backs the target off, an error answer paired at once
+   and a refused shadow that writes no rejection row.
 
 Each stage verifies against a local deployment
 (`make demo DISTRIBUTION=example`): fake providers for the users' route, a
@@ -503,6 +519,7 @@ to their time only the work of handling the shadow.
 - Router mode changes B's circuits, learning and quota, and B's circuit pages
   fire, by design.
 - The shadow fetches remote media URLs in the request again.
-- Embeddings and the playground are not covered; `/v1/messages` waits for
-  stage 4.
+- Embeddings, the playground, `/v1/messages/count_tokens` and Messages batch
+  items are not covered, a Messages request the small-call reroute could take
+  is declined as `rerouted`, and a router target takes no Messages requests.
 - A staging gateway keeps what it receives under its own account.

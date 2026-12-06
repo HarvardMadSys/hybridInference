@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from routing.engine_wait import EngineWaitExpired
 from routing.nimbus import NimbusRoutingError
+from routing.response_text import response_text
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
@@ -90,6 +91,49 @@ def test_the_answer_falls_back_to_reasoning_then_to_a_tool_call():
     tool = {"choices": [{"message": {"content": None, "tool_calls": [{"function": {}}]}}]}
     assert row_outcome(_row(response=tool))[1].text == "[tool_call]"
     assert row_outcome(_row(response=None))[1].text is None
+
+
+def _message(*content: dict, stop_reason: str | None = "end_turn") -> dict:
+    """An Anthropic message, as a Messages row logs its response."""
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": list(content),
+        "stop_reason": stop_reason,
+    }
+
+
+def test_an_anthropic_message_is_read_as_a_chat_reply_is():
+    message = _message(
+        {"type": "thinking", "thinking": "first"},
+        {"type": "text", "text": "Hel"},
+        {"type": "text", "text": "lo"},
+    )
+    outcome, answer = row_outcome(_row(response=message))
+    # Its text blocks, joined, as the reply's content.
+    assert (answer.text, answer.chars) == ("Hello", 5)
+    # Its stop reason, kept as the API names it.
+    assert outcome.finish_reason == "end_turn"
+    assert row_outcome(_row(response=_message(stop_reason=None)))[0].finish_reason is None
+
+
+def test_an_anthropic_answer_falls_back_to_thinking_then_to_a_tool_call():
+    thinking = _message({"type": "thinking", "thinking": "thinking"}, stop_reason="max_tokens")
+    assert row_outcome(_row(response=thinking))[1].text == "thinking"
+    tool = _message(
+        {"type": "tool_use", "id": "t1", "name": "f", "input": {}}, stop_reason="tool_use"
+    )
+    outcome, answer = row_outcome(_row(response=tool))
+    assert (answer.text, outcome.finish_reason) == ("[tool_call]", "tool_use")
+    assert row_outcome(_row(response=_message()))[1].text is None
+
+
+def test_a_tool_call_is_compared_by_the_same_marker_on_every_surface():
+    # Two arms on different APIs read their tool calls alike, so they hash alike.
+    chat = {"choices": [{"message": {"content": None, "tool_calls": [{"function": {}}]}}]}
+    assert response_text(chat) == observe.TOOL_CALL_MARKER
+    anthropic = _message({"type": "tool_use", "id": "t1", "name": "f", "input": {}})
+    assert observe.answer_of(anthropic) == observe.answer_of(chat)
 
 
 def test_a_failed_row_reads_as_a_failure():

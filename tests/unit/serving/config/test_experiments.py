@@ -29,6 +29,8 @@ from serving.config.experiments import (
 )
 
 NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+#: Every API a router target can serve: all but Messages.
+ROUTER_SURFACES = ("chat", "completions", "responses")
 
 
 def _engine(mode: str, model: str, route_id: str | None = None) -> EngineVariant:
@@ -188,7 +190,28 @@ def test_results_begin_when_the_experiment_was_created_unless_that_lies_ahead():
 )
 def test_a_target_must_differ_from_the_primary(target, message):
     with pytest.raises(ValueError, match=message):
-        _experiment(variant=EngineVariant(target))
+        _experiment(
+            variant=EngineVariant(target), filters=ExperimentFilters(surfaces=ROUTER_SURFACES)
+        )
+
+
+def test_a_router_target_serves_every_api_but_messages():
+    router = _engine("router", "glm-admin")
+    assert router.surfaces() == ROUTER_SURFACES
+    assert _engine("route", "glm-4.7").surfaces() == tm.SURFACES
+    # The Messages execution picks its own route and calls no router, so a
+    # router target taking its requests would never be the one to answer them.
+    with pytest.raises(ValueError, match="cannot take requests from: messages"):
+        _experiment(variant=router)
+    with pytest.raises(ValueError, match="cannot take requests from: messages"):
+        _experiment(variant=router, filters=ExperimentFilters(surfaces=("messages",)))
+    allowed = _experiment(variant=router, filters=ExperimentFilters(surfaces=ROUTER_SURFACES))
+    assert allowed.filters.surfaces == ROUTER_SURFACES
+    # A stored row saying otherwise, written by hand or by a newer release, is refused.
+    payload = _payload(allowed)
+    payload["filters"]["surfaces"] = list(tm.SURFACES)
+    with pytest.raises(ValueError, match="cannot take requests from: messages"):
+        decode_experiment(json.dumps(payload))
 
 
 def test_a_router_target_takes_no_route():
@@ -223,13 +246,14 @@ def test_each_variant_kind_reads_its_own_stored_form():
 
 
 def test_the_surfaces_are_kept_sorted_and_must_name_one_known_api():
-    assert ExperimentFilters().surfaces == ("chat", "completions", "responses")
+    assert ExperimentFilters().surfaces == ("chat", "completions", "messages", "responses")
+    assert ExperimentFilters().surfaces == tm.SURFACES
     assert ExperimentFilters(surfaces=("responses", "chat", "chat")).surfaces == (
         "chat",
         "responses",
     )
-    with pytest.raises(ValueError, match="unknown surfaces: messages"):
-        ExperimentFilters(surfaces=("chat", "messages"))
+    with pytest.raises(ValueError, match="unknown surfaces: embeddings"):
+        ExperimentFilters(surfaces=("chat", "embeddings"))
     with pytest.raises(ValueError, match="at least one surface"):
         ExperimentFilters(surfaces=())
 
@@ -263,7 +287,14 @@ def test_why_an_experiment_copies_nothing():
 
 WIDER = [
     ("variant", {"variant": _engine("route", "glm-4.6", "glm-other")}),
-    ("variant", {"variant": _engine("router", "glm-admin")}),
+    (
+        "variant",
+        {
+            "variant": _engine("router", "glm-admin"),
+            # Fewer APIs is narrower: only the variant widens.
+            "filters": ExperimentFilters(exclude_users=("u-1", "u-2"), surfaces=ROUTER_SURFACES),
+        },
+    ),
     ("source", {"source_model": "glm-4.5"}),
     ("sampling", {"sample_by": "request"}),
     ("sampling", {"salt": "salt-2"}),

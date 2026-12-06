@@ -120,7 +120,8 @@ def prompt_chars(surface: str, body: dict[str, Any]) -> int:
     ``chat`` reads the messages; ``completions`` the messages of ``/completion``
     or the prompt of ``/v1/completions``; ``responses`` the instructions and
     the input, without the history a ``previous_response_id`` names, which is
-    not read before the request runs.
+    not read before the request runs; ``messages`` the system prompt and the
+    messages.
     """
     if surface == "responses":
         total = _text_chars(body.get("instructions"))
@@ -135,6 +136,10 @@ def prompt_chars(surface: str, body: dict[str, Any]) -> int:
                         total += len(item["text"])
         return total
     messages = body.get("messages")
+    if surface == "messages":
+        # Anthropic keeps the system prompt beside the messages: a string, or text blocks.
+        total = _text_chars(body.get("system"))
+        return total + (message_chars(messages) if isinstance(messages, list) else 0)
     if isinstance(messages, list):
         return message_chars(messages)
     return _text_chars(body.get("prompt"))

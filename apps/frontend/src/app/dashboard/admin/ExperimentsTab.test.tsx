@@ -298,7 +298,7 @@ describe('ExperimentsTab', () => {
       salt: null,
       expires_at: experiment.expires_at,
       variant: experiment.variant,
-      filters: { surfaces: ['chat', 'completions', 'responses'] },
+      filters: { surfaces: ['chat', 'completions', 'messages', 'responses'] },
     });
     expect(toast.success).toHaveBeenCalledWith('Started glm-candidate');
   });

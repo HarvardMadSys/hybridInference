@@ -18,6 +18,7 @@ import {
 describe('experimentText', () => {
   it('names a known code, and shows an unknown one as sent', () => {
     expect(labelOf(DECLINE_REASON_LABELS, 'daily_budget')).toBe('Daily budget reached');
+    expect(labelOf(DECLINE_REASON_LABELS, 'rerouted')).toBe('Small call rerouted');
     expect(labelOf(DECLINE_REASON_LABELS, 'from_a_newer_gateway')).toBe('from_a_newer_gateway');
     expect(labelOf(DECLINE_REASON_LABELS, null)).toBe('—');
   });
@@ -49,10 +50,14 @@ describe('experimentText', () => {
   });
 
   it('names the APIs an experiment copies, in the order the console lists them', () => {
-    const every = ['chat', 'completions', 'responses'];
-    expect(surfacesLabel(['responses', 'chat', 'completions'], every)).toBe('Every API');
-    expect(surfacesLabel(['responses', 'chat'], every)).toBe('Chat completions, Responses');
-    expect(surfacesLabel(['messages', 'chat'], every)).toBe('Chat completions, messages');
+    const every = ['chat', 'completions', 'messages', 'responses'];
+    expect(surfacesLabel(['responses', 'messages', 'chat', 'completions'], every)).toBe(
+      'Every API',
+    );
+    expect(surfacesLabel(['responses', 'messages', 'chat'], every)).toBe(
+      'Chat completions, Messages, Responses',
+    );
+    expect(surfacesLabel(['embeddings', 'chat'], every)).toBe('Chat completions, embeddings');
     expect(surfacesLabel([], every)).toBe('—');
   });
 

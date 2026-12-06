@@ -52,7 +52,7 @@ export function makeExperiment(overrides: Partial<Experiment> = {}): Experiment 
       stream: 'any',
       source: 'interactive',
       max_prompt_chars: null,
-      surfaces: ['chat', 'completions', 'responses'],
+      surfaces: ['chat', 'completions', 'messages', 'responses'],
     },
     caps: { max_in_flight: 4, daily_budget_usd: 10, daily_requests: null, timeout_s: 300 },
     priority: 'lowest',

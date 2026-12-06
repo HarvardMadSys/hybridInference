@@ -114,6 +114,17 @@ def test_prompt_chars_reads_each_surface_from_its_body():
     assert prompt_chars("responses", {"input": "plain text"}) == 10
     # The history a previous_response_id names is not read before the request runs.
     assert prompt_chars("responses", {"previous_response_id": "resp_1", "input": "ok"}) == 2
+    # Messages keep the system prompt beside the messages: a string or text blocks.
+    messages = {
+        "system": [{"type": "text", "text": "be brief"}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "input": {"q": "x"}}]},
+        ],
+    }
+    assert prompt_chars("messages", messages) == 10
+    assert prompt_chars("messages", {"system": "abc", "messages": "not a list"}) == 3
+    assert prompt_chars("messages", {}) == 0
 
 
 @pytest.mark.parametrize(

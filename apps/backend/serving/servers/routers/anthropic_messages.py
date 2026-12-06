@@ -23,7 +23,7 @@ import copy
 import json
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -79,6 +79,7 @@ from serving.exceptions import (
     safe_detail_text,
     scrub_error_for_user,
 )
+from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.observability import detached_tasks
@@ -122,7 +123,14 @@ from serving.utils.tokens import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterable,
+        Mapping,
+    )
 
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import StreamingResponse
@@ -535,7 +543,7 @@ async def anthropic_aware_validation_exception_handler(
     )
 
 
-def _prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
+def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
     """Return (messages, tools) for prefill accounting on an Anthropic body.
 
     Anthropic carries the system prompt beside ``messages`` rather than inside
@@ -555,12 +563,12 @@ def _prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
 def _prompt_tokens(body: dict[str, Any], adapter) -> int:
     """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
 
-    The inputs prefill accounting sizes (``_prefill_inputs``), plus the
+    The inputs prefill accounting sizes (``prefill_inputs``), plus the
     structured-output schema in ``output_config.format`` for a native Anthropic
     adapter, which is forwarded the body as it is. An OpenAI-backed one never
     sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
     """
-    messages, tools = _prefill_inputs(body)
+    messages, tools = prefill_inputs(body)
     output_format = None
     output_config = body.get("output_config")
     if adapter.native_format != "openai" and isinstance(output_config, dict):
@@ -608,7 +616,7 @@ class _SpillCarry:
     dispatched: bool = False
 
 
-def _message_modalities(body: dict[str, Any]) -> frozenset[str]:
+def message_modalities(body: dict[str, Any]) -> frozenset[str]:
     """Return the non-text media a Messages body carries, by the gateway's one vocabulary.
 
     The block types ``CONTENT_BLOCK_MODALITY`` names (an ``image`` block), in a
@@ -814,6 +822,7 @@ async def _resolve(
     size_prompt: Callable[[Any], int] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
+    dispatch: MessagesDispatch | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -825,7 +834,9 @@ async def _resolve(
     ``size_prompt`` returns the request's estimated prompt tokens as a given
     adapter would be sent them, for an offload route with a max input
     (``_pick_dispatch_adapter``). ``requirement`` and ``batch_routes_only``
-    narrow the candidates of a batch item (``_pick_dispatch_adapter``).
+    narrow the candidates of a batch item (``_pick_dispatch_adapter``). An
+    experiment's shadow is sent to its ``dispatch``'s adapter, after the same
+    checks of the model it asked for, and none of the route's is picked.
     """
     canonical = resolve_anthropic_alias(model_id)
     route = router_exec.routes.get(canonical)
@@ -850,16 +861,19 @@ async def _resolve(
     if not for_dispatch:
         adapter, _ = route.adapters[0]
         return canonical, route, adapter
-    user_role = (user_ctx or {}).get("role", "free")
-    adapter = _pick_dispatch_adapter(
-        model_id,
-        canonical,
-        router_exec,
-        user_role,
-        size_prompt,
-        requirement=requirement,
-        batch_routes_only=batch_routes_only,
-    )
+    if dispatch is not None:
+        adapter = dispatch.adapter
+    else:
+        user_role = (user_ctx or {}).get("role", "free")
+        adapter = _pick_dispatch_adapter(
+            model_id,
+            canonical,
+            router_exec,
+            user_role,
+            size_prompt,
+            requirement=requirement,
+            batch_routes_only=batch_routes_only,
+        )
     require_source_pricing(adapter.config)
     return (
         canonical,
@@ -1006,6 +1020,46 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
     return any(sig in blob for sig in _TOOL_SAFETY_SIGNATURES)
 
 
+def _small_reasoning_call(canonical: str, adapters: Iterable[Any], body: Mapping[str, Any]) -> bool:
+    """Whether the reroute's in-memory gates take a call aimed at one of *adapters*.
+
+    A budget of at most :data:`_SMALL_MAXTOK_THRESHOLD` tokens, on a model
+    other than the reroute's target, served by a reasoning model, and not a
+    tool-safety check.
+    """
+    max_tokens = body.get("max_tokens")
+    return (
+        _SMALL_MAXTOK_THRESHOLD > 0
+        and isinstance(max_tokens, int)
+        and max_tokens <= _SMALL_MAXTOK_THRESHOLD
+        and canonical != _SMALL_MAXTOK_REROUTE_TARGET
+        and any(_is_reasoning_model(adapter) for adapter in adapters)
+        and not _is_tool_safety_check(body)
+    )
+
+
+async def may_reroute_small_call(canonical: str, route: Any, body: Mapping[str, Any]) -> bool:
+    """Whether the small-budget reroute could serve this request on another model.
+
+    For an experiment's copy point (``serving.experiments``), whose shadow
+    would not serve the model the user's request ended up on. Read before the
+    request picks its adapter, so any reasoning model among the route's
+    adapters counts, and only while the reroute is switched on. Whether the
+    target is configured and open to the caller is not read, so this can say
+    yes for a request the reroute then leaves alone.
+
+    Args:
+        canonical: The model the request names, aliases resolved
+            (``resolve_anthropic_alias``).
+        route: That model's route.
+        body: The request body; not changed.
+    """
+    adapters = [entry[0] for entry in getattr(route, "adapters", None) or ()]
+    if not _small_reasoning_call(canonical, adapters, body):
+        return False
+    return await _reroute_enabled()
+
+
 async def _maybe_reroute_small_reasoning_call(
     canonical: str,
     route,
@@ -1023,7 +1077,7 @@ async def _maybe_reroute_small_reasoning_call(
     Returns a possibly-updated ``(canonical, route, adapter)``. When a reroute
     applies, ``body["model"]`` and ``body["max_tokens"]`` are mutated in place.
     Any failure to resolve the target leaves everything unchanged. ``pin_model``
-    (a batch item) leaves the request on its model.
+    (a batch item, or an experiment's shadow) leaves the request on its model.
     """
     max_tokens = body.get("max_tokens")
     if pin_model:
@@ -1032,14 +1086,7 @@ async def _maybe_reroute_small_reasoning_call(
     # Cheap, in-memory gates first (so ordinary traffic never reads the toggle):
     # only tiny budgets, aimed at a reasoning model, that are NOT tool-safety
     # checks. Safety verdicts are always left on the caller's chosen model.
-    if (
-        _SMALL_MAXTOK_THRESHOLD <= 0
-        or not isinstance(max_tokens, int)
-        or max_tokens > _SMALL_MAXTOK_THRESHOLD
-        or canonical == _SMALL_MAXTOK_REROUTE_TARGET
-        or not _is_reasoning_model(adapter)
-        or _is_tool_safety_check(body)
-    ):
+    if not _small_reasoning_call(canonical, (adapter,), body):
         return canonical, route, adapter
     # Master switch (admin runtime toggle), checked only once the cheap gates pass.
     if not await _reroute_enabled():
@@ -2088,6 +2135,46 @@ class MessagesConstraints:
         )
 
 
+class MessagesDispatch(Protocol):
+    """Where a request is sent in place of its model's routes, and what records its dispatch.
+
+    Given only to an experiment's shadow (``serving.experiments``), which must
+    not reach the user's routing state. This surface picks its own adapter,
+    claims and reports the endpoint's health, charges its prefill and plans an
+    admission process's terms, all against the router's shared state; with a
+    dispatch, :func:`execute_messages` takes each from it instead. The shadow
+    is never rerouted to a small model and never makes a second pass to the
+    cloud when an admission process declines it. Everything else is the
+    request's own: its validation, the caller's access to the model it asked
+    for, its translation, and the row it builds.
+    """
+
+    #: The adapter the request is sent to.
+    adapter: Any
+    #: The endpoint health records the dispatch is claimed on and reported to,
+    #: with ``EndpointHealthRegistry``'s methods.
+    health: Any
+    #: The prefill accounting the dispatch is charged to, with
+    #: ``PrefillLoadTracker``'s methods.
+    prefill: Any
+
+    def admission_terms(
+        self,
+        prefill_tokens: int,
+        *,
+        asks: dict[str, Any],
+        required_modalities: frozenset[str],
+        session_id: str | None,
+        request_id: str,
+    ) -> dict[str, Any]:
+        """What the admission process at the adapter's route is told, as request-context values.
+
+        Asked only when the adapter's route has an admission process; an empty
+        result tells it nothing.
+        """
+        ...
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MessagesServices:
     """What :func:`execute_messages` serves a request with."""
@@ -2100,6 +2187,9 @@ class MessagesServices:
     #: The application's services: the auto-mode configuration, and the log
     #: store and runtime settings a rejection row is written under.
     app_services: Any
+    #: Where an experiment's shadow is sent (:class:`MessagesDispatch`); None
+    #: for every other request, which is dispatched on its model's routes.
+    dispatch: MessagesDispatch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2206,6 +2296,19 @@ def _rejection_source(ctx: ExecutionContext, services: MessagesServices) -> Reje
     )
 
 
+def _log_rejection(ctx: ExecutionContext, services: MessagesServices, **fields: Any) -> None:
+    """Write the rejection row of a request refused with a 4xx or 503, once it is answered.
+
+    An experiment's shadow writes none: it logs no row of the user's
+    (``serving.experiments.isolation``).
+    """
+    if ctx.shadow is not None:
+        return
+    detached_tasks.rejection_log(
+        log_rejection_from(source=_rejection_source(ctx, services), **fields)
+    )
+
+
 async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
     """Hold the route's stream; once the response is over, free it if it never ran.
 
@@ -2241,8 +2344,13 @@ async def anthropic_messages(
     completions_logger=Depends(get_completions_logger),
     _conc=Depends(enforce_user_concurrency),
     _streams: list[MessagesStream] = Depends(_unstarted_stream_release, scope="request"),
+    _experiment: None = Depends(capture_for("messages"), scope="request"),
 ):
-    """Handle Anthropic Messages API requests, served by :func:`execute_messages`."""
+    """Handle Anthropic Messages API requests, served by :func:`execute_messages`.
+
+    An experiment may take its copy of the request once it is authenticated and
+    admitted (``serving.experiments.edge``).
+    """
     try:
         body: Any = await request.json()
     except Exception:
@@ -2268,6 +2376,9 @@ async def anthropic_messages(
     )
     if isinstance(outcome, MessagesStream):
         _streams.append(outcome)
+    elif isinstance(outcome, MessagesError):
+        # Answered, not raised: an experiment's copy point reads it from here.
+        note_error_answer(request, status=outcome.status, error=outcome.message)
     return render_messages_http(outcome)
 
 
@@ -2294,8 +2405,14 @@ async def execute_messages(
     op_store = services.op_store
     model_visibility_resolver = services.visibility
     completions_logger = services.completions_logger
-    # A declined request's second pass is the same request (_SpillCarry).
-    request_id = carry.request_id if carry is not None else f"amsg_{int(time.time() * 1_000_000)}"
+    # A declined request's second pass is the same request (_SpillCarry), and
+    # an experiment's shadow keeps the id it was sampled under.
+    if carry is not None:
+        request_id = carry.request_id
+    elif ctx.shadow is not None:
+        request_id = ctx.shadow.request_id
+    else:
+        request_id = f"amsg_{int(time.time() * 1_000_000)}"
     start = carry.start if carry is not None else time.time()
     # The log row's id, for a batch attempt running this request.
     note_request_id(request_id)
@@ -2370,7 +2487,7 @@ async def execute_messages(
     client_request: dict[str, Any] | None = None
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
-        prompt_messages, prompt_tools = _prefill_inputs(body)
+        prompt_messages, prompt_tools = prefill_inputs(body)
         features = anthropic_features(
             body,
             prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
@@ -2390,22 +2507,21 @@ async def execute_messages(
                 ),
             )
         except AutoModelUnavailable as exc:
-            detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-                log_rejection_from(
-                    source=_rejection_source(ctx, services),
-                    status_code=exc.status_code,
-                    error_code=(
-                        "model_not_found"
-                        if exc.status_code == 404
-                        else "no_provider_available"
-                        if exc.status_code == 503
-                        else "invalid_request"
-                    ),
-                    reason=exc.detail or f"Model '{model_id}' not found",
-                    user=user_ctx,
-                    model_id=model_id,
-                    prompt=body.get("messages") or "",
-                )
+            _log_rejection(  # its row is written after the 4xx is sent
+                ctx,
+                services,
+                status_code=exc.status_code,
+                error_code=(
+                    "model_not_found"
+                    if exc.status_code == 404
+                    else "no_provider_available"
+                    if exc.status_code == 503
+                    else "invalid_request"
+                ),
+                reason=exc.detail or f"Model '{model_id}' not found",
+                user=user_ctx,
+                model_id=model_id,
+                prompt=body.get("messages") or "",
             )
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
@@ -2430,33 +2546,31 @@ async def execute_messages(
             size_prompt=lambda adapter: _prompt_tokens(body, adapter),
             requirement=constraints.adapter_requirement,
             batch_routes_only=constraints.batch_routes_only,
+            dispatch=services.dispatch,
         )
     except HTTPException as exc:
         if carry is not None:
             # A second pass: the first one logs the failure (_SpillCarry).
             return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
-        detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-            log_rejection_from(
-                source=_rejection_source(ctx, services),
-                status_code=exc.status_code,
-                # _resolve rejects for two different reasons now: the model is
-                # not visible to this caller (404), or none of its providers can
-                # currently serve (503). Logging both as model_not_found would
-                # hide a provider outage inside the not-found counters.
-                error_code=(
-                    "model_not_found" if exc.status_code == 404 else "no_provider_available"
-                ),
-                reason=str(exc.detail),
-                # The full context, not a {user_id, role} projection: the
-                # rejection log's probe-trust check also reads
-                # ``authenticated`` and the agent-grant fields, and a slimmed
-                # dict would make a trusted monitor's rejection log as
-                # ordinary traffic. The log itself persists only the fields
-                # it selects.
-                user=user_ctx,
-                model_id=model_id,
-                prompt=body.get("messages") or "",
-            )
+        _log_rejection(  # its row is written after the 4xx is sent
+            ctx,
+            services,
+            status_code=exc.status_code,
+            # _resolve rejects for two different reasons now: the model is
+            # not visible to this caller (404), or none of its providers can
+            # currently serve (503). Logging both as model_not_found would
+            # hide a provider outage inside the not-found counters.
+            error_code=("model_not_found" if exc.status_code == 404 else "no_provider_available"),
+            reason=str(exc.detail),
+            # The full context, not a {user_id, role} projection: the
+            # rejection log's probe-trust check also reads
+            # ``authenticated`` and the agent-grant fields, and a slimmed
+            # dict would make a trusted monitor's rejection log as
+            # ordinary traffic. The log itself persists only the fields
+            # it selects.
+            user=user_ctx,
+            model_id=model_id,
+            prompt=body.get("messages") or "",
         )
         # _resolve raises developer-authored contract text ("Model 'x' not
         # found", "No provider is currently available ..."), which is kept --
@@ -2504,7 +2618,9 @@ async def execute_messages(
         user_ctx,
         model_visibility_resolver,
         request_id,
-        pin_model=constraints.pin_model,
+        # A shadow is served where its experiment sends it. A request the
+        # reroute would take is not sampled (``may_reroute_small_call``).
+        pin_model=constraints.pin_model or services.dispatch is not None,
     )
     reroute_info = (
         {
@@ -2531,16 +2647,15 @@ async def execute_messages(
     def _unroutable(status: int, detail: str, error_code: str) -> MessagesError:
         """Refuse a nimbus model's request no route its router allows may take."""
         if carry is None:
-            detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-                log_rejection_from(
-                    source=_rejection_source(ctx, services),
-                    status_code=status,
-                    error_code=error_code,
-                    reason=detail,
-                    user=user_ctx,
-                    model_id=model_id,
-                    prompt=body.get("messages") or "",
-                )
+            _log_rejection(  # its row is written after the 4xx is sent
+                ctx,
+                services,
+                status_code=status,
+                error_code=error_code,
+                reason=detail,
+                user=user_ctx,
+                model_id=model_id,
+                prompt=body.get("messages") or "",
             )
         return _messages_error(status, detail)
 
@@ -2555,16 +2670,29 @@ async def execute_messages(
     admission_spill: _Spill | None = None
     # What the process is told goes with the dispatch to its route.
     admission_terms: dict[str, Any] = {}
+    if services.dispatch is not None and getattr(adapter.config, "admission", None) is not None:
+        # An experiment's shadow: its target's admission process is told what
+        # its experiment says (MessagesDispatch), and a decline is the shadow's
+        # answer, with no second pass to the user's cloud routes.
+        plan_messages, plan_tools = prefill_inputs(body)
+        admission_terms = services.dispatch.admission_terms(
+            estimate_prefill_tokens(plan_messages, tools=plan_tools),
+            asks=_admission_asks(body),
+            required_modalities=message_modalities(body),
+            session_id=declared_session.session_id if declared_session is not None else None,
+            request_id=request_id,
+        )
     nimbus = (
         _nimbus_router(services, canonical)
         if auto_selection is None
         and reroute_info is None
         and constraints.adapter_requirement is None
+        and services.dispatch is None
         else None
     )
     if nimbus is not None:
-        plan_messages, plan_tools = _prefill_inputs(body)
-        modalities = _message_modalities(body)
+        plan_messages, plan_tools = prefill_inputs(body)
+        modalities = message_modalities(body)
         asked = nimbus.surface_plan(
             canonical,
             estimate_prefill_tokens(plan_messages, tools=plan_tools),
@@ -2665,7 +2793,13 @@ async def execute_messages(
     # Claude Code traffic -- could therefore fail every request without ever
     # opening its breaker. Resolved after the reroute, so the outcome lands on
     # the endpoint that actually served the request.
-    health_registry = router_exec.endpoint_health_registry
+    # An experiment's shadow claims and reports on records of its own, never
+    # on the health of the user's endpoints (MessagesDispatch).
+    health_registry = (
+        services.dispatch.health
+        if services.dispatch is not None
+        else router_exec.endpoint_health_registry
+    )
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
     # Register before dispatch so the endpoint appears in the health snapshot
     # even while its first request is still in flight (mirrors FixedRouter).
@@ -2743,7 +2877,7 @@ async def execute_messages(
     # order. Published durably rather than around the dispatch: there is no
     # fallback here to re-publish for, and the streaming path hands the upstream
     # to a background reader task, which copies the context at creation.
-    prefill_messages, prefill_tools = _prefill_inputs(body)
+    prefill_messages, prefill_tools = prefill_inputs(body)
     prefill_tokens = estimate_prefill_tokens(prefill_messages, tools=prefill_tools)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     # The priority, and the anchor whose only reader is a later turn's priority,
@@ -2751,7 +2885,10 @@ async def execute_messages(
     # else they are a pass over the whole prompt for nothing (as in FixedRouter).
     schedules_by_priority = bool(getattr(adapter.config, "priority_scheduling", False))
     prefill_anchor = prompt_anchor(prefill_messages) if schedules_by_priority else None
-    prefill_load = router_exec.prefill_load
+    # A shadow's prefill is charged apart from the router's (MessagesDispatch).
+    prefill_load = (
+        services.dispatch.prefill if services.dispatch is not None else router_exec.prefill_load
+    )
     prefill_affinity = affinity_key
 
     def _record_dispatch_failure(endpoint_id: str, **kwargs: Any) -> None:
@@ -2783,7 +2920,9 @@ async def execute_messages(
         until the process restarts. Selection would then steer traffic away
         from a replica that is idle, which is worse than not accounting at all.
         """
-        if schedules_by_priority:
+        # An experiment's shadow keeps the priority its experiment set
+        # (``serving.experiments.context``).
+        if schedules_by_priority and services.dispatch is None:
             req_ctx.update(
                 {
                     req_ctx.UPSTREAM_PRIORITY: priority_for_prefill(

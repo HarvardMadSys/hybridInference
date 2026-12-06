@@ -11,10 +11,10 @@ users](#what-a-shadow-can-change-for-users)).
 
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
-`/v1/completions`, `/completion` and `/v1/responses`, and of batch items.
-`/v1/messages` follows in a later release, as the
+`/v1/completions`, `/completion`, `/v1/responses` and `/v1/messages`, and of
+chat and Responses batch items. The
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
-lays out.
+lays out why, and what may follow.
 ```
 
 Administrators run experiments from **Admin → Experiments**
@@ -47,7 +47,9 @@ application's users whatever role it requires, so it is never a router target.
 None of a router target's routes may have the endpoint id of any route of a
 model users reach, whatever that route's weight: routing keeps health, claims
 and circuit alerts by endpoint id, so the target's router would act on the
-users' route.
+users' route. A router target takes no requests to `/v1/messages`, which sends
+each request to one route of its model without a router: a save naming
+`messages` among its `surfaces` is refused, whether or not it runs.
 
 A row whose `kind` a process does not know is unreadable there and never runs,
 so an older release never runs a variant it only half understands. The design
@@ -68,7 +70,7 @@ and Admin lists it so it can be deleted (`serving/config/experiments.py`).
 | `variant` | | What the shadow changes, as above |
 | `rate` | | The share of the source's requests sampled, above `0` and at most `1` |
 | `sample_by`, `salt` | `conversation`, a new salt | What a sample is: a whole `conversation`, every request of a `caller`, or each `request`. Lowering the rate keeps a subset of the samples, and experiments sharing a salt sample the same requests |
-| `filters` | every API and role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/v1/completions` and `/completion`) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
+| `filters` | every API its variant serves, every role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/v1/completions` and `/completion`), `messages` (`/v1/messages`, for a route target) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
 | `caps` | 4, USD 10, none, 300 s | `max_in_flight` shadows at once per process (at most 64), `daily_budget_usd` and `daily_requests` per UTC day across processes, `timeout_s` per shadow (at most 900). `null` lifts a daily cap |
 | `priority` | `lowest` | `lowest` sends shadows at the lowest upstream priority, `faithful` at the user's |
 | `store_text` | `false` | Keep the prompt and both answers; see [Results](#results) |
@@ -168,8 +170,10 @@ covered route declares the copy point (`capture_for`, in
 admit the request.
 
 An experiment copies the requests that name its source model, an alias read as
-the model it names. A request naming an auto model is not copied, even when
-auto mode picks the source model for it. The first running experiment, in
+the model it names; on `/v1/messages`, an Anthropic model name and a trailing
+context marker such as `[1m]` are read as the Messages API reads them. A
+request naming an auto model is not copied, even when auto mode picks the
+source model for it. The first running experiment, in
 `experiment_id` order, whose sampling picks the request and whose filters let
 it through takes it; no other experiment copies it. A request no experiment
 takes leaves no row. Never copied: a synthetic probe, a request pinned with
@@ -217,8 +221,21 @@ priority itself, as a Fixed router does, so a row's
 target, the shadow's row names the target's model and endpoint and is priced
 at the target's price.
 
+A request to `/v1/messages` (or `/anthropic/v1/messages`) picks one route of
+its model itself and keeps that route's endpoint health, prefill load and
+admission terms itself, without a router. Its shadow runs the same handling,
+handed a dispatch in place of those (`MessagesServices.dispatch`, built as a
+`MessagesTarget` in `serving/experiments/variants.py`): the target route, a
+health registry that admits every request and records nothing, a prefill
+tracker of its own, and the target model's admission terms under a session
+namespaced to the experiment. The body is replayed as the user sent it, the
+`anthropic-beta` header included. A Messages request that the small-call
+reroute could send to another model is not run in shadow (see `rerouted`
+below), since its answer may not come from the source model at all.
+
 A batch item is copied the same way when its experiment's `source` filter
-takes batch items: a chat or Responses item naming a model, around the item's
+takes batch items: a chat or Responses item naming a model (a Messages item is
+not copied), around the item's
 execution in the batch worker. Its shadow runs as a batch item runs, through
 the same checks and with no stored Responses history, and the user's arm is
 read from the item's row.
@@ -228,6 +245,7 @@ A sample the gateway does not run is declined, and its row says why:
 | `decline_reason` | Why |
 |---|---|
 | `target_unavailable` | The target no longer qualifies (see [Engine targets](#engine-targets)), or a router target's router is not running in this process |
+| `rerouted` | A `/v1/messages` request the small-call reroute could send to another model: the reroute is on (`reasoning_small_call_reroute_enabled`), and the request asks a reasoning model for a small answer |
 | `capability` | The target lacks what the request uses: tools, structured output, an input modality, a context window as long as the prompt, or, for a route behind an admission process, which serves only streams, a request that goes upstream as a stream. A target naming no route picks among the routes that have it |
 | `backoff` | The target is backing off: a shadow to it timed out, failed to connect or lost its connection, reported an error in its stream, answered 429 or 5xx, or found no capacity. The wait is 30 seconds, doubling to 15 minutes; a shadow that succeeds ends it |
 | `daily_budget`, `daily_requests` | The experiment reached a daily cap |
@@ -326,6 +344,11 @@ recorded with the status it was answered with, such as a `503` when no route
 could take it; a batch item cut short, which its batch settles, with a `504`
 at the item's deadline or a `499` otherwise.
 
+An answer is compared by its text: a chat reply's content, else its reasoning,
+else `[tool_call]` for a reply that only calls a tool. A Messages answer is
+read alike, from its text blocks, else its thinking, else `[tool_call]`, and
+its finish reason is the message's `stop_reason`, such as `end_turn`.
+
 The shadow's arm is written as soon as the shadow ends, and the user's
 completes the row when it comes. A sample waits for its user's arm until 30
 seconds after their request ended, and at most as long as a request may run,
@@ -383,7 +406,9 @@ is the only kind so far. The route picker offers every route of the target
 model, weight-`0` and staging routes included, and says which are disabled and
 which serve users. For a router target, the editor names a route whose
 endpoint id a route of a model users reach also has, which the gateway refuses
-(see [Engine targets](#engine-targets)). An API the console does not know,
+(see [Engine targets](#engine-targets)), and leaves the Messages API unchecked,
+since a router target takes none of its requests; a new experiment copies
+every API its target serves. An API the console does not know,
 saved through a newer gateway, is kept as it is. The editor checks what it can
 before saving, and shows the gateway's reason when a save is refused. A save
 that runs more, or elsewhere, asks for your password, or the code or single
@@ -421,7 +446,10 @@ view; each experiment's **Results** opens its own.
 - A router target's routing state and circuit alerts change with its shadows,
   which is why it must be a model only administrators use.
 - A shadow fetches again any remote media its request links to.
-- Not copied yet: `/v1/messages`, embeddings and the playground.
+- Not copied: embeddings, the playground, `/v1/messages/count_tokens` and
+  Messages batch items. A `/v1/messages` request the small-call reroute could
+  take is declined as `rerouted`, and a router target takes no Messages
+  requests.
 - A staging target keeps what it is sent, under its own account.
 
 ## Admin API

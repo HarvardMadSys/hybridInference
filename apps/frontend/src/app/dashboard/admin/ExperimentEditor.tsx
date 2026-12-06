@@ -16,6 +16,7 @@ import {
 import {
   getExperiment,
   EXPERIMENT_SURFACES,
+  surfacesServedBy,
   type AdminModelVisibilityItem,
   type Experiment,
   type ExperimentLimits,
@@ -28,7 +29,11 @@ import {
   type Role,
   type SaveExperimentPayload,
 } from '@/lib/api/admin';
-import { SURFACE_LABELS, SURFACE_PATHS } from '@/components/features/admin/experimentText';
+import {
+  ROUTER_TAKES_NO_MESSAGES,
+  SURFACE_LABELS,
+  SURFACE_PATHS,
+} from '@/components/features/admin/experimentText';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { APIError } from '@/lib/utils/errors';
 
@@ -208,7 +213,7 @@ export function draftFrom(
       ratePercent: '1',
       sampleBy: 'conversation',
       salt: '',
-      surfaces: [...EXPERIMENT_SURFACES],
+      surfaces: surfacesServedBy('route'),
       includeRoles: [],
       excludeRoles: [],
       excludeUsers: '',
@@ -274,6 +279,26 @@ function orderedSurfaces(surfaces: readonly string[]): string[] {
     ...known.filter((surface) => surfaces.includes(surface)),
     ...surfaces.filter((surface) => !known.includes(surface)),
   ];
+}
+
+/**
+ * A draft's APIs once its target changes mode *from* one *to* another: every
+ * API the new mode serves when the draft had every API the old one served,
+ * otherwise the ones the new mode can still take. APIs this console does not
+ * know are kept.
+ */
+export function surfacesForMode(
+  surfaces: readonly string[],
+  from: ExperimentDraft['targetMode'],
+  to: ExperimentDraft['targetMode'],
+): string[] {
+  const known: readonly string[] = EXPERIMENT_SURFACES;
+  const served: readonly string[] = surfacesServedBy(to);
+  const unknown = surfaces.filter((surface) => !known.includes(surface));
+  if (surfacesServedBy(from).every((surface) => surfaces.includes(surface))) {
+    return [...served, ...unknown];
+  }
+  return surfaces.filter((surface) => served.includes(surface) || !known.includes(surface));
 }
 
 function ids(text: string): string[] {
@@ -351,6 +376,9 @@ export function buildPayload(
     problems.targetRouteId = 'On the source model, choose the route to send shadows to.';
   }
   if (draft.surfaces.length === 0) problems.surfaces = 'Choose at least one API.';
+  else if (draft.targetMode === 'router' && draft.surfaces.includes('messages')) {
+    problems.surfaces = ROUTER_TAKES_NO_MESSAGES;
+  }
   const rate = Number(draft.ratePercent);
   if (!draft.ratePercent.trim() || !Number.isFinite(rate) || rate <= 0 || rate > 100) {
     problems.ratePercent = 'Above 0 and at most 100.';
@@ -639,6 +667,7 @@ export function ExperimentEditor({
   );
   const known: readonly string[] = EXPERIMENT_SURFACES;
   const unknownSurfaces = draft.surfaces.filter((surface) => !known.includes(surface));
+  const servedSurfaces: readonly string[] = surfacesServedBy(draft.targetMode);
 
   const loadStored = async () => {
     if (!initial) return;
@@ -846,7 +875,12 @@ export function ExperimentEditor({
                   className="w-full"
                   value={draft.targetMode}
                   onValueChange={(value) =>
-                    setDraft((current) => ({ ...current, targetMode: value, targetRouteId: '' }))
+                    setDraft((current) => ({
+                      ...current,
+                      targetMode: value,
+                      targetRouteId: '',
+                      surfaces: surfacesForMode(current.surfaces, current.targetMode, value),
+                    }))
                   }
                   options={TARGET_MODE_OPTIONS}
                   disabled={busy}
@@ -1037,14 +1071,20 @@ export function ExperimentEditor({
                 {EXPERIMENT_SURFACES.map((surface) => (
                   <label
                     key={surface}
-                    className="flex items-center gap-1.5 text-[12px] text-gray-700"
-                    title={SURFACE_PATHS[surface]}
+                    className={`flex items-center gap-1.5 text-[12px] ${
+                      servedSurfaces.includes(surface) ? 'text-gray-700' : 'text-gray-400'
+                    }`}
+                    title={
+                      servedSurfaces.includes(surface)
+                        ? SURFACE_PATHS[surface]
+                        : ROUTER_TAKES_NO_MESSAGES
+                    }
                   >
                     <input
                       type="checkbox"
                       className={CHECKBOX}
                       checked={draft.surfaces.includes(surface)}
-                      disabled={busy}
+                      disabled={busy || !servedSurfaces.includes(surface)}
                       onChange={(event) =>
                         set(
                           'surfaces',
@@ -1066,6 +1106,7 @@ export function ExperimentEditor({
               ) : (
                 <p className={FIELD_HINT}>
                   Requests to the APIs checked are sampled.
+                  {draft.targetMode === 'router' ? ` ${ROUTER_TAKES_NO_MESSAGES}` : ''}
                   {unknownSurfaces.length > 0
                     ? ` Also ${unknownSurfaces.join(', ')}, which this console does not know; saving keeps them.`
                     : ''}
