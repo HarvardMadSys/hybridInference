@@ -6,7 +6,7 @@ from collections import Counter
 
 import pytest
 
-from serving.mirroring.sampler import fraction, is_sampled, unit_key, weighted_pick
+from serving.experiments.sampler import fraction, is_sampled, unit_key, weighted_pick
 
 
 @pytest.mark.parametrize(

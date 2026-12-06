@@ -1,9 +1,9 @@
-"""Which requests a mirror test samples, and which route a copy takes.
+"""Which requests an experiment samples, and which route a shadow takes.
 
 A request is sampled when a keyed BLAKE2b of its unit, read as a fraction of
-2**64, is below the test's rate. The key is the test's salt, so lowering the
-rate keeps a subset of the requests already sampled, and tests that share a
-salt sample the same requests. The same hash, under another personalization,
+2**64, is below the experiment's rate. The key is the experiment's salt, so
+lowering the rate keeps a subset of the requests already sampled, and
+experiments that share a salt sample the same requests. The same hash, under another personalization,
 picks a target route by weight, so one conversation keeps its route.
 """
 
@@ -17,8 +17,8 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 
-_SAMPLE_PERSON = b"tm-sample"
-_PICK_PERSON = b"tm-pick"
+_SAMPLE_PERSON = b"exp-sample"
+_PICK_PERSON = b"exp-pick"
 _SCALE = float(2**64)
 
 
@@ -30,17 +30,17 @@ def unit_key(
     affinity_key: str | None,
     session_id: str | None,
 ) -> str:
-    """The unit a test samples by, as one string.
+    """The unit an experiment samples by, as one string.
 
     ``conversation`` is the caller's affinity key and session id together, so a
-    whole conversation is copied or none of it, and the target's prefix cache
-    sees what production's does; with neither, the caller. ``caller`` is the
+    whole conversation runs in shadow or none of it, and the target's prefix
+    cache sees what production's does; with neither, the caller. ``caller`` is the
     account. ``request`` is the request alone. A unit with nothing to go on
     falls back to the request.
 
     Args:
         sample_by: ``conversation``, ``caller`` or ``request``.
-        request_id: The user's request id.
+        request_id: An id of the user's request, for the ``request`` unit.
         caller: The account the request is charged to, if known.
         affinity_key: The request's affinity key, if any.
         session_id: The request's session id, if any.
@@ -67,7 +67,7 @@ def fraction(salt: str, unit: str, *, person: bytes = _SAMPLE_PERSON) -> float:
 
 
 def is_sampled(rate: float, salt: str, unit: str) -> bool:
-    """Whether a test with *rate* and *salt* samples *unit*."""
+    """Whether an experiment with *rate* and *salt* samples *unit*."""
     return fraction(salt, unit) < rate
 
 
@@ -77,7 +77,7 @@ def weighted_pick(salt: str, unit: str, choices: Sequence[tuple[T, float]]) -> T
     Choices with a weight of 0 or less are never picked.
 
     Args:
-        salt: The test's salt.
+        salt: The experiment's salt.
         unit: The sampling unit, so one conversation keeps its route.
         choices: ``(item, weight)`` pairs.
 

@@ -58,8 +58,8 @@ class _Batch:
         return dict(self.report)
 
 
-class _Mirror:
-    """The traffic mirror: copies in flight and result rows to write."""
+class _Experiments:
+    """The experiments runner: shadows in flight and result rows to write."""
 
     def __init__(self) -> None:
         self.report = {
@@ -85,7 +85,7 @@ def world(monkeypatch):
     state = types.SimpleNamespace(
         handoff=Handoff(),
         services=types.SimpleNamespace(
-            completions_logger=_Logger(), batch_scheduler=_Batch(), traffic_mirror=_Mirror()
+            completions_logger=_Logger(), batch_scheduler=_Batch(), experiment_runner=_Experiments()
         ),
         connections={"open": 0, "busy": 0, "control": 0, "other": 0},
         tracked={},
@@ -126,7 +126,7 @@ def test_drain_quiets_the_process_and_resume_restores_it(world):
 
     assert world.handoff.state is State.DRAINING
     assert world.services.batch_scheduler.calls == ["pause"]
-    assert world.services.traffic_mirror.draining == [True]
+    assert world.services.experiment_runner.draining == [True]
     assert world.paused_jobs == ["pause"]
     assert world.draining_connections == [True]
     assert not handoff.drain(world.services, by="test")  # once only
@@ -134,7 +134,7 @@ def test_drain_quiets_the_process_and_resume_restores_it(world):
     assert handoff.resume(world.services, by="test")
     assert world.handoff.state is State.SERVING
     assert world.services.batch_scheduler.calls == ["pause", "resume"]
-    assert world.services.traffic_mirror.draining == [True, False]
+    assert world.services.experiment_runner.draining == [True, False]
     assert world.paused_jobs == ["pause", "resume"]
     assert world.draining_connections == [True, False]
     assert [step["to"] for step in world.handoff.history] == ["draining", "serving"]
@@ -171,12 +171,12 @@ def test_an_idle_draining_process_seals_and_can_resume(world):
             "batch_work_running",
         ),
         (
-            lambda w: w.services.traffic_mirror.report.update(running=1, finished=False),
-            "traffic_mirror_unwritten",
+            lambda w: w.services.experiment_runner.report.update(running=1, finished=False),
+            "experiments_unwritten",
         ),
         (
-            lambda w: w.services.traffic_mirror.report.update(unwritten=2, finished=False),
-            "traffic_mirror_unwritten",
+            lambda w: w.services.experiment_runner.report.update(unwritten=2, finished=False),
+            "experiments_unwritten",
         ),
         (lambda w: setattr(w, "scheduled", 1), "scheduled_jobs_running"),
         (
@@ -230,22 +230,22 @@ def test_anything_left_keeps_the_process_draining(world, change, reason):
     assert world.handoff.state is State.DRAINING
 
 
-def test_mirror_rows_that_were_dropped_do_not_hold_a_drain(world):
+def test_experiment_rows_that_were_dropped_do_not_hold_a_drain(world):
     # A dropped row is a lost measurement, never a request: nothing waits for it.
     _drain(world)
-    world.services.traffic_mirror.report.update(dropped=3, pending_pairs=2)
+    world.services.experiment_runner.report.update(dropped=3, pending_pairs=2)
 
     assert handoff.seal(world.services, by="test") == []
-    assert handoff.leftovers(world.services)["traffic_mirror"]["dropped"] == 3
+    assert handoff.leftovers(world.services)["experiments"]["dropped"] == 3
 
 
-def test_a_process_without_a_traffic_mirror_has_nothing_of_it_left(world):
-    del world.services.traffic_mirror
+def test_a_process_without_experiments_has_nothing_of_them_left(world):
+    del world.services.experiment_runner
     _drain(world)
 
-    report = handoff.leftovers(world.services)["traffic_mirror"]
+    report = handoff.leftovers(world.services)["experiments"]
     assert report["finished"] is True
-    assert set(report) == set(_Mirror().report)
+    assert set(report) == set(_Experiments().report)
     assert handoff.seal(world.services, by="test") == []
 
 

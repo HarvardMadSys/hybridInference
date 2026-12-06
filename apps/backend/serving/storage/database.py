@@ -14,6 +14,7 @@ from typing import Any
 import asyncpg
 
 from serving.accounting import get_accounting_policy
+from serving.experiments import isolation
 from serving.storage.erasure_fence import (
     api_logs_fence_keys,
     insert_api_logs_row,
@@ -190,7 +191,12 @@ class DatabaseLogger:
             served_model_id: Model that actually served the request when it
                 diverges from the client-requested ``model_id``. Defaults to
                 ``model_id``. Served endpoint is recovered from ``metadata``.
+
+        Nothing is written under an experiment's shadow, which keeps its row
+        (:mod:`serving.experiments.isolation`).
         """
+        if isolation.breach(isolation.API_LOG):
+            return
         if not self.pool:
             raise RuntimeError("DatabaseLogger not initialized")
 

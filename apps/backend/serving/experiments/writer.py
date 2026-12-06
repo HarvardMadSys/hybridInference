@@ -1,7 +1,7 @@
-"""Writing mirror results without ever holding up a request or the request log.
+"""Writing experiment results without ever holding up a request or the request log.
 
 The rows go through a queue of their own, never the ``api_logs`` queue, to one
-worker that writes them one at a time, so mirroring holds at most one database
+worker that writes them one at a time, so experiments hold at most one database
 connection. The queue is bounded: when the database is slower than the
 samples come, the oldest waiting row is dropped and counted, as the request
 log drops its oldest payload. Rows are measurements, so losing one costs a
@@ -20,7 +20,7 @@ from serving.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from serving.storage.traffic_mirror_store import MirrorSample, TrafficMirrorStore
+    from serving.storage.experiment_store import ExperimentResult, ExperimentStore
 
 logger = get_logger(__name__)
 
@@ -33,10 +33,10 @@ class ResultWriter:
 
     def __init__(
         self,
-        store: TrafficMirrorStore,
+        store: ExperimentStore,
         *,
         max_queued: int = MAX_QUEUED,
-        on_written: Callable[[MirrorSample], None] | None = None,
+        on_written: Callable[[ExperimentResult], None] | None = None,
     ) -> None:
         """Write to *store*, holding at most *max_queued* rows.
 
@@ -45,7 +45,7 @@ class ResultWriter:
         """
         self._store = store
         self._on_written = on_written
-        self._queue: deque[MirrorSample] = deque()
+        self._queue: deque[ExperimentResult] = deque()
         self._max_queued = max_queued
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -62,7 +62,7 @@ class ResultWriter:
         """Rows queued or being written."""
         return len(self._queue) + (1 if self._writing else 0)
 
-    def put(self, sample: MirrorSample) -> None:
+    def put(self, sample: ExperimentResult) -> None:
         """Queue a row; never blocks or raises.
 
         A full queue drops its oldest row. A closed writer drops the row.
@@ -75,7 +75,7 @@ class ResultWriter:
             self.dropped += 1
             if self.dropped == 1 or self.dropped % 100 == 0:
                 logger.warning(
-                    "traffic mirror results queue full: dropped the oldest row "
+                    "experiment results queue full: dropped the oldest row "
                     "(%d dropped so far, bound %d)",
                     self.dropped,
                     self._max_queued,
@@ -88,7 +88,7 @@ class ResultWriter:
         if self._task is None or self._task.done():
             self._closed = False
             self._task = asyncio.create_task(
-                self._run(), name="traffic_mirror_writer", context=contextvars.Context()
+                self._run(), name="experiment_writer", context=contextvars.Context()
             )
 
     async def stop(self, *, timeout_s: float = 5.0) -> None:
@@ -111,7 +111,7 @@ class ResultWriter:
         if self._queue:
             self.dropped += len(self._queue)
             logger.warning(
-                "traffic mirror results writer stopped with %d rows unwritten", len(self._queue)
+                "experiment results writer stopped with %d rows unwritten", len(self._queue)
             )
             self._queue.clear()
 
@@ -140,4 +140,4 @@ class ResultWriter:
                 try:
                     self._on_written(sample)
                 except Exception:
-                    logger.warning("traffic mirror: counting a written row failed", exc_info=True)
+                    logger.warning("experiments: counting a written row failed", exc_info=True)

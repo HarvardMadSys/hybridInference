@@ -8,10 +8,9 @@ outcomes side by side. The user's answer, latency, bill and quota come from
 their own request alone.
 
 ```{note}
-This release stores and manages experiments and reads their results; the
-gateway does not run shadows yet. Taking the copy as a request arrives,
-replaying it in shadow, the console's Experiments tab and `/v1/messages`
-follow in later releases, as the
+The gateway runs shadows of requests to `/v1/chat/completions`,
+`/v1/completions`, `/completion` and `/v1/responses`, and of batch items. The
+console's Experiments tab and `/v1/messages` follow in later releases, as the
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
 lays out.
 ```
@@ -29,6 +28,10 @@ kinds of target.
 | A staging gateway | The same, on the model's staging route at weight `0` |
 | Another model | `{"mode": "route", "model": <other>}`, with a `route_id` or without one for a weighted pick among its routes with a weight above `0` |
 | Another router | `{"mode": "router", "model": <other>}`: the other model's own router picks, as for its own traffic |
+
+A `route_id` names a route as the provider routes API lists it
+(`GET /admin/routing/provider-routes`): the id the route was given there, or
+otherwise its endpoint id, such as `glm-4.6:local-12003`.
 
 A router target must be a model only administrators may use (required role
 `admin`), with its own routes and router: its router learns from the shadows,
@@ -78,8 +81,10 @@ them; they are not on the Settings page.
 | `experiments_retention_days` | `30` | Days a result is kept (at most 365) |
 
 In-flight caps count per process, so N processes run up to N times as many
-shadows. A save applies in the process that made it at once and in the others
-within about ten seconds. A process that cannot reload the experiments for a
+shadows. The daily caps add up every process's shadows through the results
+table, which each process reads every minute, so an experiment can run over
+them by what the other processes run in between. A save applies in the process
+that made it at once and in the others within about ten seconds. A process that cannot reload the experiments for a
 minute treats all of them as stopped.
 
 ## Engine targets
@@ -147,21 +152,179 @@ experiments and the three settings are in the configuration backup, and
 restoring them is a security-relevant change. A restored experiment that would
 run must end within 30 days, as a save requires.
 
+## How a request is copied
+
+A request is copied as it arrives, once it is authenticated and admitted (its
+key, its quota and its concurrency), before any of its own handling runs. A
+request refused there has no answer to compare with, and is never copied. Each
+covered route declares the copy point (`capture_for`, in
+`serving/experiments/edge.py`) as its last dependency, after the ones that
+admit the request.
+
+An experiment copies the requests that name its source model, an alias read as
+the model it names. A request naming an auto model is not copied, even when
+auto mode picks the source model for it. The first running experiment, in
+`experiment_id` order, whose sampling picks the request and whose filters let
+it through takes it; no other experiment copies it. A request no experiment
+takes leaves no row. Never copied: a synthetic probe, a request pinned with
+`X-Route-Pin`, a body that is not a JSON object naming a model (the request is
+answered as it always was), the playground and embeddings. Nor is a request
+copied while the process has not read the route table for a minute, or holds
+4,096 samples waiting for an arm.
+
+The shadow runs in a task of its own, apart from the user's request: their
+answer never waits for it, and neither a disconnect nor the gateway's timeout
+ends it, only the experiment's `timeout_s`. It replays the request through the
+gateway's own handling of its API, in process, as the batch worker runs an
+item: the body read again from the bytes the client sent, in the same stream
+mode, through the same checks and translation. A legacy prompt becomes a chat
+message as it does for the user, and a Responses request reads its
+`previous_response_id` history as its owner. What differs is the variant's
+part, and the services the replay is handed, which write nothing of the user's
+(see [What a shadow can change for users](#what-a-shadow-can-change-for-users)).
+It runs:
+
+- under a request id of its own, `shd_` and 24 hex digits, which the user's
+  `api_logs` row records in `metadata.experiment` with the experiment's id and
+  version;
+- as the user, with their id, role (`free` when there is none) and access, so
+  its access checks answer as the user's did; but named
+  `experiment <experiment_id>`, and with the affinity key derived from their
+  key moved into the experiment's own namespace, so a conversation's shadows
+  keep to one key and endpoint of the target without sharing the user's;
+- without a spend check, project, spend reservation or concurrency slot:
+  nothing is billed or counted against the user, and its would-be cost is
+  worked out from the target's price;
+- at the lowest upstream priority, or with `faithful` at the user's, and
+  without waiting for an upstream slot: a shadow that finds none free ends as
+  `no_capacity`.
+
+A route target runs on exactly that route, whatever its weight, outside every
+router: it records no endpoint health and changes no routing state. A target
+naming a model but no route picks among that model's weighted routes by
+weight, alike for every request of one sample unit. A route behind a Nimbus
+admission process is sent the terms the target model's router plans for it. A
+router target goes through that model's live router, which learns from the
+shadows as from any request of its own. That router may set the upstream
+priority itself, as a Fixed router does, so a row's
+`metadata.upstream_priority` is what the shadow asked for. Whatever the
+target, the shadow's row names the target's model and endpoint and is priced
+at the target's price.
+
+A batch item is copied the same way when its experiment's `source` filter
+takes batch items: a chat or Responses item naming a model, around the item's
+execution in the batch worker. Its shadow runs as a batch item runs, through
+the same checks and with no stored Responses history, and the user's arm is
+read from the item's row.
+
+A sample the gateway does not run is declined, and its row says why:
+
+| `decline_reason` | Why |
+|---|---|
+| `target_unavailable` | The target no longer qualifies (see [Engine targets](#engine-targets)), or a router target's router is not running in this process |
+| `capability` | The target lacks what the request uses: tools, structured output, an input modality, a context window as long as the prompt, or, for a route behind an admission process, which serves only streams, a request that goes upstream as a stream. A target naming no route picks among the routes that have it |
+| `backoff` | The target is backing off: a shadow to it timed out, failed to connect or lost its connection, reported an error in its stream, answered 429 or 5xx, or found no capacity. The wait is 30 seconds, doubling to 15 minutes; a shadow that succeeds ends it |
+| `daily_budget`, `daily_requests` | The experiment reached a daily cap |
+| `global_cap`, `experiment_cap`, `target_cap` | Enough shadows are running already: in this process, of this experiment, or to this shared-capacity target |
+
+A shadow that ran ends with one of these statuses:
+
+| `status` | Meaning |
+|---|---|
+| `ok` | It answered |
+| `error` | It failed: with an HTTP status (`error_class` `http_<code>`), a broken connection, or an error in its stream |
+| `timeout` | It ran past `timeout_s`, or its upstream timed out |
+| `no_capacity` | Nothing reached the target: no free upstream slot or key, an engine declining it, every circuit open |
+| `not_sent` | The gateway would not send it, for a reason of the request's own: its media, or keys kept for roles above its caller's. The target is not backed off |
+| `cancelled` | The gateway stopped it; `error_class` says why: `experiment_stopped`, `experiment_expired`, `experiment_deleted`, `experiments_off`, `config_stale`, `draining` or `shutdown` |
+
+Shadows stop within about a second when their experiment is stopped, expires
+or is deleted, when experiments are switched off, and when the process has not
+reloaded the experiments for a minute. A process draining for a release copies
+nothing more and cancels the shadows still running five seconds later; one
+shutting down gives them two. The release waits until every shadow has ended
+and every row is written (`experiments_unwritten`), but never for a row that
+was dropped.
+
+### What a shadow can change for users
+
+Nothing, unless its experiment shares capacity with them. The user's answer,
+status and timing come from their own request alone, and a shadow that fails
+becomes its row. A slow or hanging target holds one upstream connection per
+shadow until the experiment's timeout, and once the in-flight caps are reached
+new samples are declined, never queued, so the load does not grow with the
+slowness.
+
+The replay is handed services built for the one shadow from the live ones
+(`serving/experiments/shadow.py`): they read what the user's request reads, and
+keep or drop what it writes.
+
+| The user's request | Its shadow |
+|---|---|
+| Logs its `api_logs` row | Keeps the row it would have logged, as its arm of the result |
+| Charges its cost to the user's spend, quota and project | Prices the request and charges no one |
+| Stores its Responses turn | Reads the user's stored history and stores nothing |
+| Logs a rejection row when it is refused | Logs none |
+| Changes the routing state of the user's routers: endpoint health, claims, affinity, prefill load, feedback | Reaches its target through no router users' requests go through, and a route target through none at all |
+| Holds a concurrency slot | Holds none |
+| Raises alerts from its error logs | Raises none |
+
+Router mode is the one exception, by design: the target model's router learns
+from its shadows, and its circuit alerts fire as for any use of it. That is
+why a router target must be a model only administrators use, none of whose
+routes shares an endpoint id with a route users reach.
+
+Each store a shadow must never write checks as well: a write made in a shadow
+is skipped, counted, and logged once per experiment and kind as
+`experiment_isolation_breach`, which reaches the alert rules as no other log
+line of a shadow does. These guards catch a wiring mistake; they are not how a
+shadow is kept apart, and they should never fire. The experiments list reports
+their counts in this process as `isolation_breaches`, by kind: `api_log`,
+`spend`, `shared_spend`, `response_save` and `rejection`.
+
+An experiment that sets `allow_shared_capacity` accepts two effects. On a
+shared provider key, a shadow holds one of the key's outbound slots while it
+runs, and a 429 or failure it receives lowers the key's shared limit or mutes
+the key as it would for any request. On a shared engine, a shadow adds load,
+bounded by the cap of two shadows per process and by the lowest priority where
+the engine schedules by priority.
+
 ## Results
 
 Each sample leaves one row in `experiment_results`, never in `api_logs`, so
 nothing that bills, rolls up or alerts on requests counts a shadow. The row
 holds the user's outcome (the *primary* arm) beside the shadow's: status,
 endpoint, latency, time to first token, tokens, cost, finish reason and error.
-A sample the gateway declined to run (a full cap, a spent budget, a target
-backing off) keeps a row too, with a `decline_reason`, so what was dropped
-under load stays visible.
+A declined sample keeps a row too, with its
+[`decline_reason`](#how-a-request-is-copied), so what was dropped under load
+stays visible.
 
 A row is keyed by the shadow's request id, given when the sample is taken; the
 user's request id (`primary_request_id`) is filled in once it is known. The row
 also records the experiment's `version` when the sample was taken and the
 variant's `kind`, so results can be read for one version, for instance since
 the last edit.
+
+Both arms are read from the `api_logs` row the same code builds: the user's
+from the row their request logs, the shadow's from the row its replay would
+have logged. So latency, time to first token, tokens, cost, finish reason,
+endpoint and error are measured alike for both, and as request logs measure
+them. Each arm's latency runs from its own start, and how long after the
+user's request arrived the shadow started is recorded as
+`shadow_started_after_ms`. A request that ends without logging a row is
+recorded with the status it was answered with, such as a `503` when no route
+could take it; a batch item cut short, which its batch settles, with a `504`
+at the item's deadline or a `499` otherwise.
+
+The shadow's arm is written as soon as the shadow ends, and the user's
+completes the row when it comes. A sample waits for its user's arm until 30
+seconds after their request ended, and at most as long as a request may run,
+plus a minute: `REQUEST_TIMEOUT_SECONDS` and `STREAM_REQUEST_TIMEOUT_SECONDS`
+together, or the hour a batch item may take if that is longer, and six hours
+when the stream cap is removed. It is then written as it stands, and an arm
+that comes later is lost. Rows are written one at a time from a queue of
+2,048; when the database cannot keep up the oldest is dropped, never a
+request's own row.
 
 The prompt and both answers are kept only when the experiment sets
 `store_text` and the deployment stores full content (`DB_STORE_FULL_CONTENT`),
@@ -188,13 +351,27 @@ experiment's creation at the earliest, for every version or for one:
 A summary is reused for 20 seconds, one is computed at a time per process, and
 one whose query runs past 15 seconds answers `503`.
 
+## Known limits
+
+- A request naming an auto model is not copied, so an experiment does not see
+  the requests auto mode sends to its source model.
+- In-flight caps count per process, and the daily caps learn of the other
+  processes' shadows up to a minute late.
+- With `allow_shared_capacity`, shadows share the key's slots, shared limit
+  and mutes, or the engine's load, with users' requests.
+- A router target's routing state and circuit alerts change with its shadows,
+  which is why it must be a model only administrators use.
+- A shadow fetches again any remote media its request links to.
+- Not copied yet: `/v1/messages`, embeddings and the playground.
+- A staging target keeps what it is sent, under its own account.
+
 ## Admin API
 
 All behind admin authentication, under `/admin/experiments`:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET` | Every experiment, whether it runs now (`active`, `inactive_reason`), its warnings, its spend today, and whether this process applied the stored version (`applied_here`); the global settings; unreadable rows |
+| `GET` | Every experiment, whether it runs now (`active`, `inactive_reason`), its warnings, its spend today, whether this process applied the stored version (`applied_here`), and the writes of its shadows the isolation guards stopped in this process (`isolation_breaches`); the global settings; unreadable rows |
 | `GET` / `PATCH .../settings` | The three global settings; a `PATCH` answers `409` if a setting it changes was changed since it was read |
 | `GET` / `PUT .../{experiment_id}` | Read, create or replace an experiment |
 | `POST .../{experiment_id}/stop` | Stop an experiment |

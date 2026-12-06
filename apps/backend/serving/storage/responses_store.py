@@ -40,6 +40,7 @@ import time
 from datetime import UTC
 from typing import Any
 
+from serving.experiments import isolation
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
 from serving.storage.pools import GENERAL_ACQUIRE_TIMEOUT_SEC, request_connection
 from serving.utils.logging import get_logger
@@ -170,8 +171,11 @@ class ResponseStore:
         ``api_logs`` write does (:mod:`serving.storage.erasure_fence`). Either
         the save commits before the hard delete establishes the tombstone --
         and the hard delete purges this table after that -- or it sees the
-        tombstone and stores nothing.
+        tombstone and stores nothing. Nothing is stored under an experiment's
+        shadow, which keeps no turn (:mod:`serving.experiments.isolation`).
         """
+        if isolation.breach(isolation.RESPONSE_SAVE):
+            return
         if not self.persist_enabled:
             return
         args = (

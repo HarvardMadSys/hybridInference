@@ -69,12 +69,28 @@ UPSTREAM_PRIORITY = "upstream_priority"
 UPSTREAM_QUEUE_DEADLINE = "upstream_queue_deadline"
 
 # req_ctx key set (True) for a dispatch that takes an outbound slot only if one
-# is free at once and never waits for one: a traffic mirror copy
-# (``serving.mirroring.context``). No router sets it, so unlike
+# is free at once and never waits for one: an experiment's shadow
+# (``serving.experiments.context``). No router sets it, so unlike
 # UPSTREAM_QUEUE_DEADLINE, which FixedRouter pushes around each attempt, it holds
 # under whatever deadline a router pushes. ``upstream_limiter`` reads it for the
 # outbound queue and an engine hold alike.
 UPSTREAM_NO_WAIT = "upstream_no_wait"
+
+# req_ctx key holding the experiment sample a user's request is part of
+# (``serving.experiments.context.ExperimentFork``), written by the copy point
+# (``serving.experiments.edge``) once an experiment samples the request. The
+# request logger copies it into the metadata of the request's ``api_logs`` row,
+# which is how the experiment pairs the row with its shadow. A leftover value
+# would pair the next request on the task with a sample it is not part of.
+EXPERIMENT_FORK = "experiment_fork"
+
+# req_ctx key holding the id of the experiment whose shadow this is, seeded
+# only into a shadow's own context (``serving.experiments.context``). The
+# isolation guards of the stores and ledgers a shadow must never write read it
+# (``serving.experiments.isolation``), and so does the alerting log handler,
+# which raises no alert for a shadow. Only that seed sets it; cleared anyway so
+# no later scope on a task could read as a shadow.
+SHADOW_RUN = "shadow_run"
 
 # When this gateway received the request, as a ``time.monotonic()`` time. Seeded
 # by ``RequestIdMiddleware``, the outermost one, so it counts everything the
@@ -189,9 +205,11 @@ REQUEST_SCOPED_KEYS = (
     # mandatory: a leftover value would rank the next request, which is a
     # different prompt on a possibly different endpoint.
     UPSTREAM_PRIORITY,
-    # Only a traffic mirror copy's own context sets it; a leftover True would make
+    # Only an experiment's shadow's own context sets it; a leftover True would make
     # the next request on the task give up its place in every outbound queue.
     UPSTREAM_NO_WAIT,
+    EXPERIMENT_FORK,
+    SHADOW_RUN,
     # A leftover value would rewrite the next request's error messages, for a
     # model it did not ask for.
     CONCEALED_MODEL,

@@ -33,6 +33,39 @@ CONTENT_BLOCK_MODALITY = {
 }
 
 
+def block_modality(block: Any) -> str | None:
+    """The modality a content block declares, or None.
+
+    A ``type`` that is not a string declares none: a client's list or object
+    there raised ``TypeError`` on the lookup, a 500 for the client's mistake.
+    """
+    kind = block.get("type") if isinstance(block, dict) else None
+    return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
+
+
+def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
+    """Return the set of non-text input modalities chat messages require.
+
+    Passed to the router so media is dispatched only to routes that declare the
+    modality, never to a text-only fallback of an otherwise-capable model; an
+    experiment's copy point reads it too (``serving.experiments.variants``).
+    """
+    required: set[str] = set()
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, dict):
+            blocks: list[Any] = [content]
+        elif isinstance(content, list):
+            blocks = content
+        else:
+            continue
+        for block in blocks:
+            modality = block_modality(block)
+            if modality and modality != "text":
+                required.add(modality)
+    return frozenset(required)
+
+
 class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
     """Single chat message with role and content.
 
