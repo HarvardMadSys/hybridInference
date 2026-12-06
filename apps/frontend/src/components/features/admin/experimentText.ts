@@ -1,37 +1,59 @@
 /**
- * Labels and number formats shared by the Mirrors page: the tests table, the
- * editor, the summary and the samples. The gateway's codes are kept as they
- * are in the API (`docs/developer/traffic-mirroring.md`); a code this file
- * does not know is shown as sent, so a newer gateway never shows a blank.
+ * Labels and number formats shared by the Experiments tab: the experiments
+ * table, the editor, the results, the summary and the samples. The gateway's
+ * codes are kept as they are in the API (`docs/developer/experiments.md`); a
+ * code this file does not know is shown as sent, so a newer gateway never
+ * shows a blank.
  */
 
 import type {
-  TrafficMirrorOutcomeFilter,
-  TrafficMirrorSummaryHours,
-  TrafficMirrorTarget,
-  TrafficMirrorTest,
+  Experiment,
+  ExperimentOutcomeFilter,
+  ExperimentSummaryHours,
+  ExperimentSurface,
+  ExperimentTarget,
+  ExperimentVariant,
 } from '@/lib/api/admin';
 
-/** Why a test copies nothing now. */
+/** Why an experiment runs nothing in shadow now. */
 export const INACTIVE_REASON_LABELS: Record<string, string> = {
   stopped: 'Stopped',
   expired: 'Expired',
-  mirroring_disabled: 'Mirroring is off',
-  target_unavailable: 'Target unavailable',
+  experiments_disabled: 'Experiments are off',
+  variant_unavailable: 'Variant unavailable',
   snapshot_stale: 'Not reloaded',
 };
 
 /** What each inactive reason means, for a hover title. */
 export const INACTIVE_REASON_TITLES: Record<string, string> = {
-  stopped: 'The test is saved stopped.',
-  expired: 'The test ran past its expiry; edit it to run it again.',
-  mirroring_disabled: 'Traffic mirroring is switched off for every test.',
-  target_unavailable: 'The target cannot take copies now; the row says why.',
+  stopped: 'The experiment is saved stopped.',
+  expired: 'The experiment ran past its expiry; edit it to run it again.',
+  experiments_disabled: 'Experiments are switched off for every experiment.',
+  variant_unavailable: 'The variant cannot run shadows now; the row says why.',
   snapshot_stale:
-    'This gateway process has not read the tests for a minute, so it copies nothing until it does.',
+    'This gateway process has not read the experiments for a minute, so it runs no shadows until it does.',
 };
 
-/** The warnings a test's target carries: a short label and what it means. */
+/** What each kind of variant changes, as the console names it. */
+export const KIND_LABELS: Record<string, string> = {
+  engine: 'Engine',
+};
+
+/** The APIs an experiment may copy requests from, as the console names them. */
+export const SURFACE_LABELS: Record<string, string> = {
+  chat: 'Chat completions',
+  completions: 'Completions',
+  responses: 'Responses',
+};
+
+/** The paths behind each API, for a hint. */
+export const SURFACE_PATHS: Record<ExperimentSurface, string> = {
+  chat: '/v1/chat/completions',
+  completions: '/v1/completions and /completion',
+  responses: '/v1/responses',
+};
+
+/** The warnings an experiment's variant carries: a short label and what it means. */
 export const WARNING_TEXT: Record<string, { label: string; detail: string }> = {
   new_upstream: {
     label: 'New upstream',
@@ -45,7 +67,7 @@ export const WARNING_TEXT: Record<string, { label: string; detail: string }> = {
   text_not_stored: {
     label: 'Text not stored',
     detail:
-      'The test asks to keep text, but this deployment does not store full content, so only lengths and hashes are kept.',
+      'The experiment asks to keep text, but this deployment does not store full content, so only lengths and hashes are kept.',
   },
   circuit_open: {
     label: 'Circuit open',
@@ -53,25 +75,36 @@ export const WARNING_TEXT: Record<string, { label: string; detail: string }> = {
   },
   unpriced_target: {
     label: 'No price',
-    detail: 'The target has no price, so its copies cost nothing toward the daily budget.',
+    detail: 'The target has no price, so its shadows cost nothing toward the daily budget.',
   },
 };
 
-/** Why a sample was not copied. */
+/**
+ * The writes an isolation guard stopped, by kind. Each is a fault in how a
+ * shadow is wired, to report: none should ever happen.
+ */
+export const ISOLATION_BREACH_LABELS: Record<string, string> = {
+  api_log: 'request log row',
+  spend: 'spend',
+  shared_spend: 'shared spend',
+  response_save: 'stored response',
+  rejection: 'rejection row',
+};
+
+/** Why a sample was not run in shadow. */
 export const DECLINE_REASON_LABELS: Record<string, string> = {
   global_cap: 'Global in-flight cap',
-  test_cap: "Test's in-flight cap",
+  experiment_cap: "Experiment's in-flight cap",
   target_cap: "Target's in-flight cap",
   backoff: 'Target backing off',
   daily_budget: 'Daily budget reached',
   daily_requests: 'Daily request cap reached',
   target_unavailable: 'Target unavailable',
   capability: 'Target lacks a capability',
-  draining: 'Process draining',
 };
 
-/** How a copy ended. */
-export const COPY_STATUS_LABELS: Record<string, string> = {
+/** How a shadow ended. */
+export const SHADOW_STATUS_LABELS: Record<string, string> = {
   ok: 'OK',
   error: 'Error',
   timeout: 'Timeout',
@@ -82,12 +115,12 @@ export const COPY_STATUS_LABELS: Record<string, string> = {
 
 /** What the samples list can be narrowed to, in menu order. */
 export const OUTCOME_FILTER_OPTIONS: ReadonlyArray<{
-  value: TrafficMirrorOutcomeFilter;
+  value: ExperimentOutcomeFilter;
   label: string;
 }> = [
   { value: 'all', label: 'All samples' },
   { value: 'both_ok', label: 'Both succeeded' },
-  { value: 'mirror_failed', label: 'Copy failed' },
+  { value: 'shadow_failed', label: 'Shadow failed' },
   { value: 'primary_failed', label: "User's request failed" },
   { value: 'both_failed', label: 'Both failed' },
   { value: 'answers_differ', label: 'Answers differ' },
@@ -98,7 +131,7 @@ export const OUTCOME_FILTER_OPTIONS: ReadonlyArray<{
 
 /** The summary windows, as the window control names them. */
 export const SUMMARY_WINDOW_OPTIONS: ReadonlyArray<{
-  hours: TrafficMirrorSummaryHours;
+  hours: ExperimentSummaryHours;
   label: string;
 }> = [
   { hours: 1, label: '1h' },
@@ -114,11 +147,29 @@ export function labelOf(labels: Record<string, string>, code: string | null | un
   return labels[code] ?? code;
 }
 
-/** Where a test's copies go, in words. */
-export function targetLabel(target: TrafficMirrorTarget, sourceModel: string): string {
+/** Where an engine variant sends its shadows, in words. */
+export function targetLabel(target: ExperimentTarget, sourceModel: string): string {
   if (target.mode === 'router') return `${target.model} (its router)`;
   if (target.route_id === null) return `${target.model} (weighted pick)`;
   return target.model === sourceModel ? target.route_id : `${target.model} · ${target.route_id}`;
+}
+
+/** What a variant changes, in words: for an engine variant, where its shadows go. */
+export function variantLabel(variant: ExperimentVariant, sourceModel: string): string {
+  if (variant.kind === 'engine') return targetLabel(variant.target, sourceModel);
+  // A kind this release does not know: name it as sent.
+  return labelOf(KIND_LABELS, (variant as { kind: string }).kind);
+}
+
+/** The APIs an experiment copies, in words, in the order `every` lists them. */
+export function surfacesLabel(surfaces: readonly string[], every: readonly string[]): string {
+  if (surfaces.length === 0) return '—';
+  if (every.every((surface) => surfaces.includes(surface))) return 'Every API';
+  const ordered = [
+    ...every.filter((surface) => surfaces.includes(surface)),
+    ...surfaces.filter((surface) => !every.includes(surface)),
+  ];
+  return ordered.map((surface) => labelOf(SURFACE_LABELS, surface)).join(', ');
 }
 
 /** A share in [0, 1] as a percentage, with as many decimals as it needs. */
@@ -204,7 +255,7 @@ export function formatWhen(iso: string | null | undefined): string {
   });
 }
 
-/** Whether a test's expiry has passed. */
-export function hasExpired(test: Pick<TrafficMirrorTest, 'expires_at'>, now = Date.now()): boolean {
-  return new Date(test.expires_at).getTime() <= now;
+/** Whether an experiment's expiry has passed. */
+export function hasExpired(experiment: Pick<Experiment, 'expires_at'>, now = Date.now()): boolean {
+  return new Date(experiment.expires_at).getTime() <= now;
 }

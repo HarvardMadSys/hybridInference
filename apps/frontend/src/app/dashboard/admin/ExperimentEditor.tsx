@@ -14,29 +14,33 @@ import {
   TEXT_FIELD,
 } from '@/components/features/admin/adminStyles';
 import {
-  getTrafficMirror,
+  getExperiment,
+  EXPERIMENT_SURFACES,
   type AdminModelVisibilityItem,
+  type Experiment,
+  type ExperimentLimits,
+  type ExperimentSampleBy,
+  type ExperimentSourceFilter,
+  type ExperimentStreamFilter,
+  type ExperimentSurface,
+  type ExperimentVariant,
   type ProviderRoute,
   type Role,
-  type SaveTrafficMirrorPayload,
-  type TrafficMirrorLimits,
-  type TrafficMirrorSampleBy,
-  type TrafficMirrorSourceFilter,
-  type TrafficMirrorStreamFilter,
-  type TrafficMirrorTest,
+  type SaveExperimentPayload,
 } from '@/lib/api/admin';
+import { SURFACE_LABELS, SURFACE_PATHS } from '@/components/features/admin/experimentText';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { APIError } from '@/lib/utils/errors';
 
-/** What the tab does when a save meets a stored test that changed since it was read. */
-export interface MirrorSaveHooks {
+/** What the tab does when a save meets a stored experiment that changed since it was read. */
+export interface ExperimentSaveHooks {
   onConflict: () => Promise<void>;
 }
 
-// The gateway's rules for a test (serving/config/traffic_mirrors.py), checked
+// The gateway's rules for an experiment (serving/config/experiments.py), checked
 // here first so a typo is caught before the save; the gateway checks them all
 // again and its reason is shown when it refuses.
-const TEST_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/;
+const EXPERIMENT_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/;
 const SALT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_NAME_CHARS = 120;
 const MAX_NOTES_CHARS = 2000;
@@ -53,21 +57,30 @@ const ROLES: ReadonlyArray<{ value: Role; label: string }> = [
 ];
 
 const SAMPLE_BY_OPTIONS: ReadonlyArray<{
-  value: TrafficMirrorSampleBy;
+  value: ExperimentSampleBy;
   label: string;
   hint: string;
 }> = [
   {
     value: 'conversation',
     label: 'Whole conversations',
-    hint: "A sampled conversation is copied whole, so the target's prefix cache sees what production's does.",
+    hint: "A sampled conversation is run in shadow whole, so the target's prefix cache sees what production's does.",
   },
   {
     value: 'caller',
     label: 'Every request of a caller',
-    hint: 'A sampled caller has every request copied.',
+    hint: 'A sampled caller has every request run in shadow.',
   },
   { value: 'request', label: 'Each request', hint: 'Each request is sampled on its own.' },
+];
+
+/**
+ * What a variant may change, one option per kind this release can edit. An
+ * engine variant sends the shadow upstream elsewhere; everything before the
+ * upstream call runs as it did for the user's request.
+ */
+const KIND_OPTIONS: ReadonlyArray<SelectOption<ExperimentVariant['kind']>> = [
+  { value: 'engine', label: 'Engine: another route, model or router' },
 ];
 
 const TARGET_MODE_OPTIONS: ReadonlyArray<SelectOption<'route' | 'router'>> = [
@@ -75,13 +88,13 @@ const TARGET_MODE_OPTIONS: ReadonlyArray<SelectOption<'route' | 'router'>> = [
   { value: 'router', label: "Another model's router" },
 ];
 
-const STREAM_OPTIONS: ReadonlyArray<SelectOption<TrafficMirrorStreamFilter>> = [
+const STREAM_OPTIONS: ReadonlyArray<SelectOption<ExperimentStreamFilter>> = [
   { value: 'any', label: 'Both' },
   { value: 'stream', label: 'Streamed only' },
   { value: 'non_stream', label: 'Not streamed only' },
 ];
 
-const SOURCE_OPTIONS: ReadonlyArray<SelectOption<TrafficMirrorSourceFilter>> = [
+const SOURCE_OPTIONS: ReadonlyArray<SelectOption<ExperimentSourceFilter>> = [
   { value: 'interactive', label: 'Interactive use' },
   { value: 'batch', label: 'Batches' },
   { value: 'any', label: 'Both' },
@@ -94,7 +107,7 @@ const PRIORITY_OPTIONS: ReadonlyArray<SelectOption<'lowest' | 'faithful'>> = [
 
 /**
  * The models a picker offers, with a stored one that is no longer found kept
- * (and marked) so opening a test never changes it, and an optional note.
+ * (and marked) so opening an experiment never changes it, and an optional note.
  */
 function modelOptions(
   models: readonly string[],
@@ -112,27 +125,33 @@ function modelOptions(
 }
 
 /** The editor's fields as typed, before {@link buildPayload} reads them. */
-export interface TrafficMirrorDraft {
-  testId: string;
+export interface ExperimentDraft {
+  experimentId: string;
   name: string;
   notes: string;
   sourceModel: string;
+  kind: ExperimentVariant['kind'];
   targetMode: 'route' | 'router';
   targetModel: string;
   /** `''` for a weighted pick among the target model's live routes. */
   targetRouteId: string;
   ratePercent: string;
-  sampleBy: TrafficMirrorSampleBy;
-  /** `''` keeps the stored salt, or gives a new test a fresh one. */
+  sampleBy: ExperimentSampleBy;
+  /** `''` keeps the stored salt, or gives a new experiment a fresh one. */
   salt: string;
+  /**
+   * The APIs whose requests are copied. A stored one this release does not
+   * know is kept as it is, so saving never drops it.
+   */
+  surfaces: string[];
   includeRoles: Role[];
   excludeRoles: Role[];
   excludeUsers: string;
   excludeProjects: string;
   excludeOrganizations: string;
   researchConsentOnly: boolean;
-  stream: TrafficMirrorStreamFilter;
-  source: TrafficMirrorSourceFilter;
+  stream: ExperimentStreamFilter;
+  source: ExperimentSourceFilter;
   maxPromptChars: string;
   maxInFlight: string;
   dailyBudgetUsd: string;
@@ -169,25 +188,27 @@ function formatNumber(value: number): string {
   return String(Number(value.toPrecision(12)));
 }
 
-/** The fields for a stored test, or a new test's defaults. */
+/** The fields for a stored experiment, or a new experiment's defaults. */
 export function draftFrom(
-  test: TrafficMirrorTest | null,
-  limits: TrafficMirrorLimits,
+  experiment: Experiment | null,
+  limits: ExperimentLimits,
   startRunning: boolean,
-): TrafficMirrorDraft {
+): ExperimentDraft {
   const defaultExpiry = new Date(Date.now() + limits.default_expiry_days * 86_400_000);
-  if (!test) {
+  if (!experiment) {
     return {
-      testId: '',
+      experimentId: '',
       name: '',
       notes: '',
       sourceModel: '',
+      kind: 'engine',
       targetMode: 'route',
       targetModel: '',
       targetRouteId: '',
       ratePercent: '1',
       sampleBy: 'conversation',
       salt: '',
+      surfaces: [...EXPERIMENT_SURFACES],
       includeRoles: [],
       excludeRoles: [],
       excludeUsers: '',
@@ -208,39 +229,51 @@ export function draftFrom(
       running: false,
     };
   }
-  const expired = new Date(test.expires_at).getTime() <= Date.now();
+  const expired = new Date(experiment.expires_at).getTime() <= Date.now();
+  const { target } = experiment.variant;
+  const { filters, caps } = experiment;
   return {
-    testId: test.test_id,
-    name: test.name,
-    notes: test.notes,
-    sourceModel: test.source_model,
-    targetMode: test.target.mode,
-    targetModel: test.target.model,
-    targetRouteId: test.target.route_id ?? '',
-    ratePercent: formatNumber(test.rate * 100),
-    sampleBy: test.sample_by,
+    experimentId: experiment.experiment_id,
+    name: experiment.name,
+    notes: experiment.notes,
+    sourceModel: experiment.source_model,
+    kind: experiment.variant.kind,
+    targetMode: target.mode,
+    targetModel: target.model,
+    targetRouteId: target.route_id ?? '',
+    ratePercent: formatNumber(experiment.rate * 100),
+    sampleBy: experiment.sample_by,
     salt: '',
-    includeRoles: [...test.filters.include_roles],
-    excludeRoles: [...test.filters.exclude_roles],
-    excludeUsers: test.filters.exclude_users.join('\n'),
-    excludeProjects: test.filters.exclude_projects.join('\n'),
-    excludeOrganizations: test.filters.exclude_organizations.join('\n'),
-    researchConsentOnly: test.filters.research_consent_only,
-    stream: test.filters.stream,
-    source: test.filters.source,
-    maxPromptChars: test.filters.max_prompt_chars?.toString() ?? '',
-    maxInFlight: String(test.caps.max_in_flight),
-    dailyBudgetUsd:
-      test.caps.daily_budget_usd === null ? '' : formatNumber(test.caps.daily_budget_usd),
-    dailyRequests: test.caps.daily_requests?.toString() ?? '',
-    timeoutS: formatNumber(test.caps.timeout_s),
-    priority: test.priority,
-    storeText: test.store_text,
-    allowSharedCapacity: test.allow_shared_capacity,
-    // Running an expired test again needs an expiry ahead: offer the default.
-    expiresAt: toLocalInput(startRunning && expired ? defaultExpiry : test.expires_at),
-    running: startRunning || test.state === 'running',
+    surfaces: [...filters.surfaces],
+    includeRoles: [...filters.include_roles],
+    excludeRoles: [...filters.exclude_roles],
+    excludeUsers: filters.exclude_users.join('\n'),
+    excludeProjects: filters.exclude_projects.join('\n'),
+    excludeOrganizations: filters.exclude_organizations.join('\n'),
+    researchConsentOnly: filters.research_consent_only,
+    stream: filters.stream,
+    source: filters.source,
+    maxPromptChars: filters.max_prompt_chars?.toString() ?? '',
+    maxInFlight: String(caps.max_in_flight),
+    dailyBudgetUsd: caps.daily_budget_usd === null ? '' : formatNumber(caps.daily_budget_usd),
+    dailyRequests: caps.daily_requests?.toString() ?? '',
+    timeoutS: formatNumber(caps.timeout_s),
+    priority: experiment.priority,
+    storeText: experiment.store_text,
+    allowSharedCapacity: experiment.allow_shared_capacity,
+    // Running an expired experiment again needs an expiry ahead: offer the default.
+    expiresAt: toLocalInput(startRunning && expired ? defaultExpiry : experiment.expires_at),
+    running: startRunning || experiment.state === 'running',
   };
+}
+
+/** The draft's APIs in the order the console lists them, any it does not know last. */
+function orderedSurfaces(surfaces: readonly string[]): string[] {
+  const known: readonly string[] = EXPERIMENT_SURFACES;
+  return [
+    ...known.filter((surface) => surfaces.includes(surface)),
+    ...surfaces.filter((surface) => !known.includes(surface)),
+  ];
 }
 
 function ids(text: string): string[] {
@@ -262,11 +295,11 @@ function numberOrNull(text: string, min: number, max: number): number | null | '
   return Number.isFinite(parsed) && parsed >= min && parsed <= max ? parsed : 'invalid';
 }
 
-type Problems = Partial<Record<keyof TrafficMirrorDraft, string>>;
+type Problems = Partial<Record<keyof ExperimentDraft, string>>;
 
 /** The save a draft makes, or what is wrong with it. */
 export function buildPayload(
-  draft: TrafficMirrorDraft,
+  draft: ExperimentDraft,
   {
     creating,
     expectedVersion,
@@ -277,34 +310,34 @@ export function buildPayload(
   }: {
     creating: boolean;
     expectedVersion: number | null;
-    limits: TrafficMirrorLimits;
+    limits: ExperimentLimits;
     existingIds: readonly string[];
     /**
-     * The expiry of the stored test the draft was loaded from. The field shows
+     * The expiry of the stored experiment the draft was loaded from. The field shows
      * minutes only, so an expiry left as loaded is sent exactly as stored
      * rather than cut to the minute.
      */
     storedExpiresAt?: string | null;
     now?: number;
   },
-): { payload: SaveTrafficMirrorPayload; problems: Problems } {
+): { payload: SaveExperimentPayload; problems: Problems } {
   const problems: Problems = {};
   if (creating) {
-    if (!TEST_ID_RE.test(draft.testId) || draft.testId === 'settings') {
-      problems.testId =
+    if (!EXPERIMENT_ID_RE.test(draft.experimentId) || draft.experimentId === 'settings') {
+      problems.experimentId =
         "1–48 lowercase letters, digits or hyphens, starting and ending with a letter or digit, and not 'settings'.";
-    } else if (existingIds.includes(draft.testId)) {
-      problems.testId = 'A test with this id already exists.';
+    } else if (existingIds.includes(draft.experimentId)) {
+      problems.experimentId = 'An experiment with this id already exists.';
     }
   }
   const name = draft.name.trim();
-  if (!name) problems.name = 'Give the test a name.';
+  if (!name) problems.name = 'Give the experiment a name.';
   else if (name.length > MAX_NAME_CHARS) problems.name = `At most ${MAX_NAME_CHARS} characters.`;
   if (draft.notes.length > MAX_NOTES_CHARS)
     problems.notes = `At most ${MAX_NOTES_CHARS} characters.`;
   if (!draft.sourceModel.trim())
     problems.sourceModel = 'Choose the model whose requests are copied.';
-  if (!draft.targetModel.trim()) problems.targetModel = 'Choose where the copies go.';
+  if (!draft.targetModel.trim()) problems.targetModel = 'Choose where the shadows go.';
   const sameModel = draft.targetModel.trim() === draft.sourceModel.trim();
   if (draft.targetMode === 'router' && sameModel && draft.targetModel.trim()) {
     problems.targetModel = 'A router target must be another model than the source.';
@@ -315,8 +348,9 @@ export function buildPayload(
     !draft.targetRouteId &&
     draft.targetModel.trim()
   ) {
-    problems.targetRouteId = 'On the source model, choose the route to copy to.';
+    problems.targetRouteId = 'On the source model, choose the route to send shadows to.';
   }
+  if (draft.surfaces.length === 0) problems.surfaces = 'Choose at least one API.';
   const rate = Number(draft.ratePercent);
   if (!draft.ratePercent.trim() || !Number.isFinite(rate) || rate <= 0 || rate > 100) {
     problems.ratePercent = 'Above 0 and at most 100.';
@@ -353,23 +387,26 @@ export function buildPayload(
       : null;
   const expiresAt = keptExpiry !== null ? new Date(keptExpiry) : fromLocalInput(draft.expiresAt);
   if (!expiresAt) {
-    problems.expiresAt = 'Choose when the test stops copying.';
+    problems.expiresAt = 'Choose when the experiment stops.';
   } else if (draft.running) {
     if (expiresAt.getTime() <= now) {
-      problems.expiresAt = 'A running test needs an expiry in the future.';
+      problems.expiresAt = 'A running experiment needs an expiry in the future.';
     } else if (expiresAt.getTime() > now + limits.max_expiry_days * 86_400_000) {
-      problems.expiresAt = `A test runs for at most ${limits.max_expiry_days} days.`;
+      problems.expiresAt = `An experiment runs for at most ${limits.max_expiry_days} days.`;
     }
   }
-  const payload: SaveTrafficMirrorPayload = {
+  const payload: SaveExperimentPayload = {
     expected_version: creating ? null : expectedVersion,
     name,
     notes: draft.notes,
     source_model: draft.sourceModel.trim(),
-    target: {
-      mode: draft.targetMode,
-      model: draft.targetModel.trim(),
-      route_id: draft.targetMode === 'route' && draft.targetRouteId ? draft.targetRouteId : null,
+    variant: {
+      kind: draft.kind,
+      target: {
+        mode: draft.targetMode,
+        model: draft.targetModel.trim(),
+        route_id: draft.targetMode === 'route' && draft.targetRouteId ? draft.targetRouteId : null,
+      },
     },
     rate: Number.isFinite(rate) ? Number((rate / 100).toPrecision(12)) : 0,
     sample_by: draft.sampleBy,
@@ -384,6 +421,8 @@ export function buildPayload(
       stream: draft.stream,
       source: draft.source,
       max_prompt_chars: typeof maxPromptChars === 'number' ? maxPromptChars : null,
+      // Any API this release does not know stays as stored.
+      surfaces: orderedSurfaces(draft.surfaces) as ExperimentSurface[],
     },
     caps: {
       max_in_flight: typeof maxInFlight === 'number' ? maxInFlight : 1,
@@ -411,6 +450,39 @@ export function routeOptionLabel(route: ProviderRoute): string {
   );
   if (route.disabled) notes.push('disabled');
   return `${route.route_id} (${notes.join(', ')})`;
+}
+
+/**
+ * A route of a router target that has the endpoint id of a route of a model
+ * users reach, and that model. Routing keeps health, claims and circuit alerts
+ * by endpoint id, so the gateway refuses such a target; this names the clash
+ * before the save. A model users reach is one any role but `admin` may use, or
+ * one reserved for an application.
+ */
+export function sharedEndpoint(
+  targetModel: string,
+  routes: readonly ProviderRoute[],
+  visibility: readonly AdminModelVisibilityItem[],
+): { route: ProviderRoute; userModel: string } | null {
+  const userModels = new Set(
+    visibility
+      .filter(
+        (item) => item.effective_required_role !== 'admin' || (item.reserved_for ?? []).length > 0,
+      )
+      .map((item) => item.model_id),
+  );
+  const userEndpoints = new Map<string, string>();
+  for (const route of routes) {
+    if (route.model_id !== targetModel && userModels.has(route.model_id)) {
+      userEndpoints.set(route.endpoint_id, route.model_id);
+    }
+  }
+  for (const route of routes) {
+    if (route.model_id !== targetModel) continue;
+    const userModel = userEndpoints.get(route.endpoint_id);
+    if (userModel !== undefined) return { route, userModel };
+  }
+  return null;
 }
 
 function Field({
@@ -453,14 +525,14 @@ function Fieldset({ legend, children }: { legend: string; children: ReactNode })
 }
 
 /**
- * Create or edit one mirror test, in a dialog over the Mirrors page.
+ * Create or edit one experiment, in a dialog over the Experiments tab.
  *
  * The draft is kept until it is saved or the dialog is closed: a refusal shows
  * the gateway's reason above the buttons, and a save that lost a race to
  * another administrator's (409) keeps every field as typed, says what changed,
- * and offers to load the stored test instead.
+ * and offers to load the stored experiment instead.
  */
-export function TrafficMirrorEditor({
+export function ExperimentEditor({
   initial,
   startRunning,
   limits,
@@ -473,10 +545,10 @@ export function TrafficMirrorEditor({
   onSubmit,
   onClose,
 }: {
-  initial: TrafficMirrorTest | null;
-  /** Open with the test set to run (Start on an expired test). */
+  initial: Experiment | null;
+  /** Open with the experiment set to run (Start on an expired experiment). */
   startRunning: boolean;
-  limits: TrafficMirrorLimits;
+  limits: ExperimentLimits;
   routes: ProviderRoute[];
   routesError: string | null;
   visibility: AdminModelVisibilityItem[];
@@ -485,24 +557,24 @@ export function TrafficMirrorEditor({
   /** Whether a confirmation is open over the editor; it takes Escape then. */
   confirmOpen: boolean;
   onSubmit: (
-    testId: string,
-    payload: SaveTrafficMirrorPayload,
-    hooks: MirrorSaveHooks,
+    experimentId: string,
+    payload: SaveExperimentPayload,
+    hooks: ExperimentSaveHooks,
   ) => Promise<string | null>;
   onClose: () => void;
 }) {
   const creating = initial === null;
-  const [draft, setDraft] = useState<TrafficMirrorDraft>(() =>
+  const [draft, setDraft] = useState<ExperimentDraft>(() =>
     draftFrom(initial, limits, startRunning),
   );
   const [expectedVersion, setExpectedVersion] = useState<number | null>(initial?.version ?? null);
-  // The stored test the draft was loaded from: the one opened, or the one
+  // The stored experiment the draft was loaded from: the one opened, or the one
   // loaded after a conflict.
-  const [base, setBase] = useState<TrafficMirrorTest | null>(initial);
+  const [base, setBase] = useState<Experiment | null>(initial);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Set when a save met a stored test that changed (or went) since it was read.
-  const [conflict, setConflict] = useState<{ latest: TrafficMirrorTest | null } | null>(null);
+  // Set when a save met a stored experiment that changed (or went) since it was read.
+  const [conflict, setConflict] = useState<{ latest: Experiment | null } | null>(null);
   const idPrefix = useId();
   const titleId = `${idPrefix}-title`;
   const firstFieldRef = useRef<HTMLInputElement>(null);
@@ -520,7 +592,7 @@ export function TrafficMirrorEditor({
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, confirmOpen, onClose]);
 
-  const set = <K extends keyof TrafficMirrorDraft>(key: K, value: TrafficMirrorDraft[K]) =>
+  const set = <K extends keyof ExperimentDraft>(key: K, value: ExperimentDraft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
 
   const liveRoutes = useMemo(() => routes.filter((route) => !route.removed), [routes]);
@@ -558,11 +630,20 @@ export function TrafficMirrorEditor({
   const sameModel = draft.targetModel === draft.sourceModel && draft.targetModel !== '';
   const targetRole = requiredRole.get(draft.targetModel);
   const targetReserved = reservedFor.get(draft.targetModel) ?? [];
+  const clash = useMemo(
+    () =>
+      draft.targetMode === 'router' && draft.targetModel
+        ? sharedEndpoint(draft.targetModel, liveRoutes, visibility)
+        : null,
+    [draft.targetMode, draft.targetModel, liveRoutes, visibility],
+  );
+  const known: readonly string[] = EXPERIMENT_SURFACES;
+  const unknownSurfaces = draft.surfaces.filter((surface) => !known.includes(surface));
 
   const loadStored = async () => {
     if (!initial) return;
     try {
-      const latest = await getTrafficMirror(initial.test_id);
+      const latest = await getExperiment(initial.experiment_id);
       setDraft(draftFrom(latest, limits, false));
       setBase(latest);
       setExpectedVersion(latest.version);
@@ -573,11 +654,11 @@ export function TrafficMirrorEditor({
     }
   };
 
-  const hooks: MirrorSaveHooks = {
+  const hooks: ExperimentSaveHooks = {
     onConflict: async () => {
       if (creating || !initial) return;
       try {
-        const latest = await getTrafficMirror(initial.test_id);
+        const latest = await getExperiment(initial.experiment_id);
         setConflict({ latest });
         // Saving again replaces that version with this draft, knowingly.
         setExpectedVersion(latest.version);
@@ -595,15 +676,15 @@ export function TrafficMirrorEditor({
     setSubmitted(true);
     if (Object.keys(problems).length > 0 || busy) return;
     setError(null);
-    const testId = creating ? draft.testId : initial.test_id;
-    // A test that was deleted while edited is created anew from the draft.
-    const failure = await onSubmit(testId, payload, hooks);
+    const experimentId = creating ? draft.experimentId : initial.experiment_id;
+    // An experiment that was deleted while edited is created anew from the draft.
+    const failure = await onSubmit(experimentId, payload, hooks);
     if (failure) setError(failure);
   };
 
-  const input = (key: keyof TrafficMirrorDraft, extra = '') =>
+  const input = (key: keyof ExperimentDraft, extra = '') =>
     `${TEXT_FIELD} ${shown[key] ? FIELD_INVALID : ''} ${extra}`;
-  const fieldId = (key: keyof TrafficMirrorDraft) => `${idPrefix}-${key}`;
+  const fieldId = (key: keyof ExperimentDraft) => `${idPrefix}-${key}`;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-gray-900/30 px-4 py-8">
@@ -617,10 +698,11 @@ export function TrafficMirrorEditor({
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 id={titleId} className="text-[14px] font-semibold text-gray-900">
-                {creating ? 'New mirror test' : `Edit mirror test ${initial.test_id}`}
+                {creating ? 'New experiment' : `Edit experiment ${initial.experiment_id}`}
               </h3>
               <p className="mt-0.5 text-[12px] text-gray-500">
-                Starting a test, or making it copy more or elsewhere, asks you to confirm.
+                Starting an experiment, or making it run more shadows or send them elsewhere, asks
+                you to confirm.
               </p>
             </div>
             <button
@@ -641,22 +723,22 @@ export function TrafficMirrorEditor({
               action={
                 conflict.latest ? (
                   <button type="button" className={NOTICE_ACTION} onClick={() => void loadStored()}>
-                    Load the stored test
+                    Load the stored experiment
                   </button>
                 ) : null
               }
             >
               {conflict.latest ? (
                 <>
-                  Another save changed this test since you opened it (now version{' '}
+                  Another save changed this experiment since you opened it (now version{' '}
                   {conflict.latest.version}
                   {conflict.latest.updated_by ? `, by ${conflict.latest.updated_by}` : ''}). Your
                   changes are kept below: save again to replace that version with them, or load the
-                  stored test to start from it.
+                  stored experiment to start from it.
                 </>
               ) : (
                 <>
-                  This test was deleted since you opened it. Save again to create it from your
+                  This experiment was deleted since you opened it. Save again to create it from your
                   changes.
                 </>
               )}
@@ -668,12 +750,12 @@ export function TrafficMirrorEditor({
             </AdminNotice>
           ) : null}
 
-          <Fieldset legend="Test">
+          <Fieldset legend="Experiment">
             <div className="grid gap-3 sm:grid-cols-2">
               <Field
-                label="Test id"
-                htmlFor={fieldId('testId')}
-                problem={shown.testId}
+                label="Experiment id"
+                htmlFor={fieldId('experimentId')}
+                problem={shown.experimentId}
                 hint={
                   creating
                     ? 'Lowercase letters, digits and hyphens. It cannot be changed later.'
@@ -681,11 +763,11 @@ export function TrafficMirrorEditor({
                 }
               >
                 <input
-                  id={fieldId('testId')}
+                  id={fieldId('experimentId')}
                   ref={creating ? firstFieldRef : undefined}
-                  className={input('testId', 'font-mono')}
-                  value={draft.testId}
-                  onChange={(event) => set('testId', event.target.value.trim().toLowerCase())}
+                  className={input('experimentId', 'font-mono')}
+                  value={draft.experimentId}
+                  onChange={(event) => set('experimentId', event.target.value.trim().toLowerCase())}
                   disabled={!creating || busy}
                   autoComplete="off"
                   spellCheck={false}
@@ -715,7 +797,7 @@ export function TrafficMirrorEditor({
             </Field>
           </Fieldset>
 
-          <Fieldset legend="What is copied, and where">
+          <Fieldset legend="What is copied, and what its shadow changes">
             <div className="grid gap-3 sm:grid-cols-2">
               <Field
                 label="Source model"
@@ -744,8 +826,22 @@ export function TrafficMirrorEditor({
                   />
                 )}
               </Field>
-              <Field label="Copies go to" htmlFor={fieldId('targetMode')}>
-                <Select<TrafficMirrorDraft['targetMode']>
+              <Field
+                label="Kind"
+                htmlFor={fieldId('kind')}
+                hint="An engine variant sends the shadow upstream elsewhere; everything before the upstream call runs as it did for the user's request."
+              >
+                <Select<ExperimentDraft['kind']>
+                  id={fieldId('kind')}
+                  className="w-full"
+                  value={draft.kind}
+                  onValueChange={(value) => set('kind', value)}
+                  options={KIND_OPTIONS}
+                  disabled={busy}
+                />
+              </Field>
+              <Field label="Shadows go to" htmlFor={fieldId('targetMode')}>
+                <Select<ExperimentDraft['targetMode']>
                   id={fieldId('targetMode')}
                   className="w-full"
                   value={draft.targetMode}
@@ -762,7 +858,7 @@ export function TrafficMirrorEditor({
                 problem={shown.targetModel}
                 hint={
                   draft.targetMode === 'router'
-                    ? 'Its own router picks among its routes and learns from the copies, so it must be a model only administrators may use.'
+                    ? 'Its own router picks among its routes and learns from the shadows, so it must be a model only administrators may use, with endpoint ids of its own.'
                     : 'The source model, to try another of its routes, or another model.'
                 }
               >
@@ -799,7 +895,7 @@ export function TrafficMirrorEditor({
                   label="Target route"
                   htmlFor={fieldId('targetRouteId')}
                   problem={shown.targetRouteId}
-                  hint="Weight-0 and staging routes are offered: copies reach a route whatever its weight."
+                  hint="Weight-0 and staging routes are offered: shadows reach a route whatever its weight."
                 >
                   {pickers ? (
                     <Select
@@ -845,20 +941,29 @@ export function TrafficMirrorEditor({
             </div>
             {chosenRoute?.disabled ? (
               <AdminNotice tone="warning">
-                This route is disabled. A running test cannot copy to it: enable the route, or save
-                the test stopped.
+                This route is disabled. A running experiment cannot send shadows to it: enable the
+                route, or save the experiment stopped.
               </AdminNotice>
             ) : null}
             {chosenRoute && chosenRoute.effective_weight > 0 && !draft.allowSharedCapacity ? (
               <AdminNotice tone="warning">
-                This route takes users&apos; traffic, so copies would compete with their requests. A
-                running test is refused unless it allows shared capacity (below).
+                This route takes users&apos; traffic, so shadows would compete with their requests.
+                A running experiment is refused unless it allows shared capacity (below).
               </AdminNotice>
             ) : null}
             {draft.targetMode === 'router' && targetRole && targetRole !== 'admin' ? (
               <AdminNotice tone="warning">
                 Users may use {draft.targetModel}. A router target must be a model only
-                administrators may use; a running test is refused.
+                administrators may use; a running experiment is refused.
+              </AdminNotice>
+            ) : null}
+            {clash ? (
+              <AdminNotice tone="warning">
+                {draft.targetModel}&apos;s route {clash.route.route_id} has the endpoint id{' '}
+                <span className="font-mono">{clash.route.endpoint_id}</span>, which a route of{' '}
+                {clash.userModel} also has, and users reach {clash.userModel}. Routing keeps health,
+                claims and circuit alerts by endpoint id, so a running experiment is refused: give
+                the route an endpoint id of its own.
               </AdminNotice>
             ) : null}
             {draft.targetMode === 'router' && targetReserved.length > 0 ? (
@@ -891,7 +996,7 @@ export function TrafficMirrorEditor({
                 htmlFor={fieldId('sampleBy')}
                 hint={SAMPLE_BY_OPTIONS.find((option) => option.value === draft.sampleBy)?.hint}
               >
-                <Select<TrafficMirrorSampleBy>
+                <Select<ExperimentSampleBy>
                   id={fieldId('sampleBy')}
                   className="w-full"
                   value={draft.sampleBy}
@@ -906,8 +1011,8 @@ export function TrafficMirrorEditor({
                 problem={shown.salt}
                 hint={
                   creating
-                    ? "Empty for a new one. Tests sharing a salt sample the same requests: give another test's salt to compare targets on one sample."
-                    : `Empty keeps ${base?.salt ?? 'the stored salt'}. Tests sharing a salt sample the same requests.`
+                    ? "Empty for a new one. Experiments sharing a salt sample the same requests: give another experiment's salt to compare variants on one sample."
+                    : `Empty keeps ${base?.salt ?? 'the stored salt'}. Experiments sharing a salt sample the same requests.`
                 }
               >
                 <input
@@ -924,6 +1029,49 @@ export function TrafficMirrorEditor({
           </Fieldset>
 
           <Fieldset legend="Which requests">
+            <div role="group" aria-labelledby={fieldId('surfaces')}>
+              <p id={fieldId('surfaces')} className={FORM_LABEL}>
+                APIs
+              </p>
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                {EXPERIMENT_SURFACES.map((surface) => (
+                  <label
+                    key={surface}
+                    className="flex items-center gap-1.5 text-[12px] text-gray-700"
+                    title={SURFACE_PATHS[surface]}
+                  >
+                    <input
+                      type="checkbox"
+                      className={CHECKBOX}
+                      checked={draft.surfaces.includes(surface)}
+                      disabled={busy}
+                      onChange={(event) =>
+                        set(
+                          'surfaces',
+                          event.target.checked
+                            ? [...draft.surfaces, surface]
+                            : draft.surfaces.filter((value) => value !== surface),
+                        )
+                      }
+                    />
+                    {SURFACE_LABELS[surface]}
+                    <span className="font-mono text-[11px] text-gray-400">
+                      {SURFACE_PATHS[surface]}
+                    </span>
+                  </label>
+                ))}
+              </div>
+              {shown.surfaces ? (
+                <p className="mt-1 text-[11px] text-red-600">{shown.surfaces}</p>
+              ) : (
+                <p className={FIELD_HINT}>
+                  Requests to the APIs checked are sampled.
+                  {unknownSurfaces.length > 0
+                    ? ` Also ${unknownSurfaces.join(', ')}, which this console does not know; saving keeps them.`
+                    : ''}
+                </p>
+              )}
+            </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <p className={FORM_LABEL}>Only these roles</p>
@@ -1027,7 +1175,7 @@ export function TrafficMirrorEditor({
               </Field>
               <div className="grid grid-cols-2 gap-3">
                 <Field label="Streaming" htmlFor={fieldId('stream')}>
-                  <Select<TrafficMirrorStreamFilter>
+                  <Select<ExperimentStreamFilter>
                     id={fieldId('stream')}
                     className="w-full"
                     value={draft.stream}
@@ -1037,7 +1185,7 @@ export function TrafficMirrorEditor({
                   />
                 </Field>
                 <Field label="Requests from" htmlFor={fieldId('source')}>
-                  <Select<TrafficMirrorSourceFilter>
+                  <Select<ExperimentSourceFilter>
                     id={fieldId('source')}
                     className="w-full"
                     value={draft.source}
@@ -1077,13 +1225,13 @@ export function TrafficMirrorEditor({
 
           <Fieldset legend="Caps">
             <p className="text-[12px] text-gray-600">
-              Caps on copies at once apply to each gateway process: with N processes, up to N times
-              as many copies run at once. The daily caps count every process&apos;s copies since
+              Caps on shadows at once apply to each gateway process: with N processes, up to N times
+              as many shadows run at once. The daily caps count every process&apos;s shadows since
               00:00 UTC, read once a minute. A full cap skips a sample rather than queueing it.
             </p>
             <div className="grid gap-3 sm:grid-cols-4">
               <Field
-                label="Copies at once"
+                label="Shadows at once"
                 htmlFor={fieldId('maxInFlight')}
                 problem={shown.maxInFlight}
                 hint={
@@ -1117,7 +1265,7 @@ export function TrafficMirrorEditor({
                 />
               </Field>
               <Field
-                label="Daily copies"
+                label="Daily shadows"
                 htmlFor={fieldId('dailyRequests')}
                 problem={shown.dailyRequests}
                 hint="Empty for no cap."
@@ -1135,7 +1283,7 @@ export function TrafficMirrorEditor({
                 label="Timeout (s)"
                 htmlFor={fieldId('timeoutS')}
                 problem={shown.timeoutS}
-                hint="A longer copy is ended and recorded as a timeout."
+                hint="A longer shadow is ended and recorded as a timeout."
               >
                 <input
                   id={fieldId('timeoutS')}
@@ -1156,11 +1304,11 @@ export function TrafficMirrorEditor({
                 htmlFor={fieldId('priority')}
                 hint={
                   draft.priority === 'lowest'
-                    ? "Copies wait behind users' requests where the upstream schedules by priority, so their latency can read worse than production's."
-                    : "Copies go at the user's own priority, for a like-for-like latency comparison."
+                    ? "Shadows wait behind users' requests where the upstream schedules by priority, so their latency can read worse than production's."
+                    : "Shadows go at the user's own priority, for a like-for-like latency comparison."
                 }
               >
-                <Select<TrafficMirrorDraft['priority']>
+                <Select<ExperimentDraft['priority']>
                   id={fieldId('priority')}
                   className="w-full"
                   value={draft.priority}
@@ -1170,10 +1318,10 @@ export function TrafficMirrorEditor({
                 />
               </Field>
               <Field
-                label="Stops copying at"
+                label="Stops at"
                 htmlFor={fieldId('expiresAt')}
                 problem={shown.expiresAt}
-                hint={`Your local time; at most ${limits.max_expiry_days} days ahead for a running test.`}
+                hint={`Your local time; at most ${limits.max_expiry_days} days ahead for a running experiment.`}
               >
                 <input
                   id={fieldId('expiresAt')}
@@ -1214,7 +1362,7 @@ export function TrafficMirrorEditor({
                 Allow a target that shares capacity with users&apos; requests
                 <span className="block text-[11px] text-gray-500">
                   A target that takes users&apos; traffic, or uses a provider key or engine that
-                  does, competes with them for every copy. Copies are then capped at{' '}
+                  does, competes with them for every shadow. Shadows are then capped at{' '}
                   {limits.shared_capacity_max_in_flight} at once per process.
                 </span>
               </span>
@@ -1228,9 +1376,9 @@ export function TrafficMirrorEditor({
                 disabled={busy}
               />
               <span>
-                Run the test: copy requests once saved
+                Run the experiment: copy requests once saved
                 <span className="block text-[11px] font-normal text-gray-500">
-                  Unchecked, the test is saved stopped and copies nothing.
+                  Unchecked, the experiment is saved stopped and runs nothing in shadow.
                 </span>
               </span>
             </label>

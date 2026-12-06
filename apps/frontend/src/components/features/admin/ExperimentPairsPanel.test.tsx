@@ -4,29 +4,29 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/lib/api/admin', () => ({
-  getTrafficMirrorPair: vi.fn(),
-  listTrafficMirrorPairs: vi.fn(),
+  getExperimentPair: vi.fn(),
+  listExperimentPairs: vi.fn(),
 }));
 
-import { getTrafficMirrorPair, listTrafficMirrorPairs } from '@/lib/api/admin';
+import { getExperimentPair, listExperimentPairs } from '@/lib/api/admin';
 import { chooseOption } from '@/test-utils/select';
-import { mirrorSample } from '@/test-utils/trafficMirrors';
+import { makeSample } from '@/test-utils/experiments';
 
 import {
   PAIRS_PAGE_SIZE,
-  TrafficMirrorPairsPanel,
-  copyOutcome,
+  ExperimentPairsPanel,
+  shadowOutcome,
   primaryOutcome,
-} from './TrafficMirrorPairsPanel';
+} from './ExperimentPairsPanel';
 
-const answered = mirrorSample();
-const declined = mirrorSample({
+const answered = makeSample();
+const declined = makeSample({
   id: 2,
+  shadow_request_id: 'shd_declined',
   primary_request_id: 'req_declined',
-  mirror_request_id: null,
-  decline_reason: 'test_cap',
-  mirror: {
-    ...answered.mirror,
+  decline_reason: 'experiment_cap',
+  shadow: {
+    ...answered.shadow,
     status: null,
     endpoint_id: null,
     latency_ms: null,
@@ -35,15 +35,16 @@ const declined = mirrorSample({
   },
   answers_identical: null,
 });
-const timedOut = mirrorSample({
+const timedOut = makeSample({
   id: 3,
+  shadow_request_id: 'shd_timeout',
   primary_request_id: 'req_timeout',
-  mirror: { ...answered.mirror, status: 'timeout', status_code: null, latency_ms: 300_000 },
+  shadow: { ...answered.shadow, status: 'timeout', status_code: null, latency_ms: 300_000 },
   answers_identical: null,
 });
 
 function page(samples = [answered, declined, timedOut], nextCursor: string | null = null) {
-  return { test_id: 'glm-candidate', samples, next_cursor: nextCursor };
+  return { experiment_id: 'glm-candidate', samples, next_cursor: nextCursor };
 }
 
 function rows(): HTMLElement[] {
@@ -52,10 +53,10 @@ function rows(): HTMLElement[] {
     .slice(1);
 }
 
-describe('TrafficMirrorPairsPanel', () => {
+describe('ExperimentPairsPanel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listTrafficMirrorPairs).mockResolvedValue(page());
+    vi.mocked(listExperimentPairs).mockResolvedValue(page());
   });
 
   afterEach(() => {
@@ -63,47 +64,75 @@ describe('TrafficMirrorPairsPanel', () => {
   });
 
   it('lists each sample with both arms side by side', async () => {
-    render(<TrafficMirrorPairsPanel testId="glm-candidate" hours={24} />);
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
 
     await screen.findByRole('table', { name: 'Samples' });
-    expect(listTrafficMirrorPairs).toHaveBeenCalledWith('glm-candidate', {
+    expect(listExperimentPairs).toHaveBeenCalledWith('glm-candidate', {
       outcome: 'all',
       limit: PAIRS_PAGE_SIZE,
       cursor: null,
       hours: 24,
+      version: null,
     });
     const [first, second, third] = rows();
     expect(within(first).getByText('OK 200')).toBeInTheDocument();
     expect(within(first).getByText('OK')).toBeInTheDocument();
     expect(within(first).getByText('Differs')).toBeInTheDocument();
     expect(within(first).getByText('1,500 ms · first token 420 ms')).toBeInTheDocument();
-    expect(within(second).getByText("Declined: Test's in-flight cap")).toBeInTheDocument();
+    expect(within(second).getByText("Declined: Experiment's in-flight cap")).toBeInTheDocument();
     expect(within(third).getByText('Timeout')).toBeInTheDocument();
     expect(within(third).getByText('300.0 s · first token 420 ms')).toBeInTheDocument();
   });
 
   it('narrows the list to one outcome, starting it again', async () => {
-    render(<TrafficMirrorPairsPanel testId="glm-candidate" hours={24} />);
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
     await screen.findByRole('table', { name: 'Samples' });
-    vi.mocked(listTrafficMirrorPairs).mockResolvedValue(page([timedOut]));
+    vi.mocked(listExperimentPairs).mockResolvedValue(page([timedOut]));
 
-    chooseOption('Show samples', 'Copy failed');
+    chooseOption('Show samples', 'Shadow failed');
 
     await waitFor(() =>
-      expect(listTrafficMirrorPairs).toHaveBeenLastCalledWith('glm-candidate', {
-        outcome: 'mirror_failed',
+      expect(listExperimentPairs).toHaveBeenLastCalledWith('glm-candidate', {
+        outcome: 'shadow_failed',
         limit: PAIRS_PAGE_SIZE,
         cursor: null,
         hours: 24,
+        version: null,
       }),
     );
     await waitFor(() => expect(rows()).toHaveLength(1));
   });
 
-  it('says when no sample matches the filter', async () => {
-    render(<TrafficMirrorPairsPanel testId="glm-candidate" hours={24} />);
+  it('lists only the samples of the version chosen', async () => {
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={168} version={3} />);
+
     await screen.findByRole('table', { name: 'Samples' });
-    vi.mocked(listTrafficMirrorPairs).mockResolvedValue(page([]));
+    expect(listExperimentPairs).toHaveBeenCalledWith('glm-candidate', {
+      outcome: 'all',
+      limit: PAIRS_PAGE_SIZE,
+      cursor: null,
+      hours: 168,
+      version: 3,
+    });
+  });
+
+  it("shows a dash for a user's request whose id is not known yet", async () => {
+    vi.mocked(listExperimentPairs).mockResolvedValue(
+      page([makeSample({ primary_request_id: null })]),
+    );
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
+
+    await screen.findByRole('table', { name: 'Samples' });
+    const [only] = rows();
+    expect(
+      within(only).getByTitle("User's request not recorded; shadow shd_0001"),
+    ).toHaveTextContent('—');
+  });
+
+  it('says when no sample matches the filter', async () => {
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
+    await screen.findByRole('table', { name: 'Samples' });
+    vi.mocked(listExperimentPairs).mockResolvedValue(page([]));
 
     chooseOption('Show samples', 'Answers differ');
 
@@ -113,39 +142,40 @@ describe('TrafficMirrorPairsPanel', () => {
   });
 
   it('loads the next page after the rows already shown', async () => {
-    vi.mocked(listTrafficMirrorPairs)
+    vi.mocked(listExperimentPairs)
       .mockResolvedValueOnce(page([answered], 'cursor-1'))
       .mockResolvedValueOnce(page([declined]));
-    render(<TrafficMirrorPairsPanel testId="glm-candidate" hours={24} />);
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
     await screen.findByRole('table', { name: 'Samples' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
 
     await waitFor(() => expect(rows()).toHaveLength(2));
-    expect(vi.mocked(listTrafficMirrorPairs).mock.calls[1][1]).toMatchObject({
+    expect(vi.mocked(listExperimentPairs).mock.calls[1][1]).toMatchObject({
       cursor: 'cursor-1',
     });
     expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
   });
 
-  it('shows a sample in full, with the text the test kept', async () => {
-    vi.mocked(getTrafficMirrorPair).mockResolvedValue({
+  it('shows a sample in full, with the text the experiment kept', async () => {
+    vi.mocked(getExperimentPair).mockResolvedValue({
       ...answered,
       has_text: true,
       text: {
         prompt: 'What is 2 + 2?',
         primary_response: 'It is 4.',
-        mirror_response: 'Four.',
+        shadow_response: 'Four.',
       },
     });
-    render(<TrafficMirrorPairsPanel testId="glm-candidate" hours={24} />);
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
     await screen.findByRole('table', { name: 'Samples' });
 
     const details = within(rows()[0]).getByRole('button', { name: 'Details' });
     fireEvent.click(details);
 
     expect(await screen.findByText('What is 2 + 2?')).toBeInTheDocument();
-    expect(getTrafficMirrorPair).toHaveBeenCalledWith('glm-candidate', 'req_primary_1');
+    expect(getExperimentPair).toHaveBeenCalledWith('glm-candidate', 'shd_0001');
+    expect(screen.getByText('shd_0001')).toBeInTheDocument();
     expect(screen.getByText('It is 4.')).toBeInTheDocument();
     expect(screen.getByText('Four.')).toBeInTheDocument();
     expect(details).toHaveAttribute('aria-expanded', 'true');
@@ -155,8 +185,8 @@ describe('TrafficMirrorPairsPanel', () => {
   });
 
   it('says why a sample has no text', async () => {
-    vi.mocked(getTrafficMirrorPair).mockResolvedValue({ ...answered, text: null });
-    render(<TrafficMirrorPairsPanel testId="glm-candidate" hours={24} />);
+    vi.mocked(getExperimentPair).mockResolvedValue({ ...answered, text: null });
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
     await screen.findByRole('table', { name: 'Samples' });
 
     fireEvent.click(within(rows()[0]).getByRole('button', { name: 'Details' }));
@@ -180,17 +210,17 @@ describe('arm outcomes', () => {
     expect(primaryOutcome({ ...answered.primary, status_code: null }).label).toBe('No result');
   });
 
-  it('treats a copy that found no capacity as saying nothing about the target', () => {
+  it('treats a shadow that found no capacity as saying nothing about the target', () => {
     const withStatus = (status: string | null) =>
-      copyOutcome({ ...answered, mirror: { ...answered.mirror, status } });
+      shadowOutcome({ ...answered, shadow: { ...answered.shadow, status } });
     expect(withStatus('ok').tone).toBe('ok');
     expect(withStatus('error').tone).toBe('failed');
     expect(withStatus('timeout').tone).toBe('failed');
     expect(withStatus('no_capacity')).toEqual({ label: 'No capacity', tone: 'neutral' });
     expect(withStatus('cancelled').tone).toBe('neutral');
     expect(withStatus(null).label).toBe('No result');
-    expect(copyOutcome(declined)).toEqual({
-      label: "Declined: Test's in-flight cap",
+    expect(shadowOutcome(declined)).toEqual({
+      label: "Declined: Experiment's in-flight cap",
       tone: 'declined',
     });
   });

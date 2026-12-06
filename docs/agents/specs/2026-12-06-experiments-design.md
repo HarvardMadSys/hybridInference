@@ -1,10 +1,11 @@
 # Experiments: users' requests run again in shadow
 
-Status: accepted, being built in four stages (section 10). Stages 1 and 2 are
-implemented: experiments can be saved, started, stopped and read, and the
-gateway runs shadows of requests to the chat, completions and Responses APIs
-and of batch items. The console tab and `/v1/messages` follow. For what exists
-now, see [Experiments](../../developer/experiments.md).
+Status: accepted, being built in four stages (section 10). Stages 1 to 3 are
+implemented: experiments can be saved, started, stopped and read, from
+Admin → Experiments or the Admin API, and the gateway runs shadows of requests
+to the chat, completions and Responses APIs and of batch items. `/v1/messages`
+follows. For what exists now, see
+[Experiments](../../developer/experiments.md).
 
 This record replaces the traffic-mirroring design of 2026-12-03, which copied a
 request late, inside `execute_chat`, and sent the copy straight to one adapter
@@ -442,8 +443,22 @@ API, and the samples, noting when the chosen version is not the current one.
    Responses history read as the real owner and never saved; an auto model's
    requests not copied; and a registry test that exactly the covered routes
    declare `capture_for`, last, after `enforce_user_concurrency`.
-3. **Console**: Admin → Experiments with its two sections (section 9); the
-   Routing tab returns to Routes and Models.
+3. **Console** (implemented): Admin → Experiments with its two sections
+   (section 9), and the Routing tab back to Routes and Models. *Experiments*
+   has the kill switch and limits, a notice naming the writes the isolation
+   guards stopped (and a pill on each experiment concerned), the experiments
+   table with each kind, variant and surfaces, and the editor: a *Kind* picker
+   offering Engine, the surfaces as checkboxes (a surface the console does not
+   know is kept on save), and a notice naming the route of a router target
+   that shares an endpoint id with a model users reach, as the save would
+   refuse it. *Results* offers the versions the summary's window holds, with
+   the current version and the one the address names, says when a version
+   other than the current one is shown, and names an experiment the address
+   names that is not stored. An expiry left as loaded is saved as stored,
+   since the field shows minutes only. The charts fill in the quiet buckets the
+   summary leaves out, and split each bucket's samples by what became of the
+   shadow, with the user's failures as a line: the bucket counts overlap, so
+   they cannot be stacked as they come. English only, like the rest of Admin.
 4. **`/v1/messages`**: `execute_messages` picks its own adapter, prefill
    tracker, health registry, admission plan and small-call reroute from live
    router state, so it gets one explicit, typed hook,

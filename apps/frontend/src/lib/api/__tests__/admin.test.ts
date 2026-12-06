@@ -39,16 +39,17 @@ import {
   updateBatchModelLimit,
   listAdminOrganizations,
   listUsers,
-  deleteTrafficMirror,
-  getTrafficMirrorPair,
-  getTrafficMirrorSummary,
-  listTrafficMirrorPairs,
-  listTrafficMirrors,
-  saveTrafficMirror,
-  stopTrafficMirror,
-  updateTrafficMirrorSettings,
+  deleteExperiment,
+  getExperiment,
+  getExperimentPair,
+  getExperimentSummary,
+  listExperimentPairs,
+  listExperiments,
+  saveExperiment,
+  stopExperiment,
+  updateExperimentSettings,
 } from '../admin';
-import type { RuntimeModelCapabilities, SaveTrafficMirrorPayload } from '../admin';
+import type { RuntimeModelCapabilities, SaveExperimentPayload } from '../admin';
 import { setAccessToken } from '../client';
 
 const ROUTE_CAPABILITIES: RuntimeModelCapabilities = {
@@ -697,18 +698,21 @@ describe('offload route client', () => {
   });
 });
 
-describe('traffic mirror client', () => {
+describe('experiments client', () => {
   const ok = (body: unknown) =>
     new Response(JSON.stringify(body), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
-  const payload: SaveTrafficMirrorPayload = {
+  const payload: SaveExperimentPayload = {
     expected_version: 3,
     name: 'Candidate engine',
     notes: '',
     source_model: 'org/chat-a',
-    target: { mode: 'route', model: 'org/chat-a', route_id: 'candidate' },
+    variant: {
+      kind: 'engine',
+      target: { mode: 'route', model: 'org/chat-a', route_id: 'org/chat-a:candidate' },
+    },
     rate: 0.1,
     sample_by: 'conversation',
     salt: null,
@@ -722,6 +726,7 @@ describe('traffic mirror client', () => {
       stream: 'any',
       source: 'interactive',
       max_prompt_chars: null,
+      surfaces: ['chat', 'responses'],
     },
     caps: { max_in_flight: 4, daily_budget_usd: 10, daily_requests: null, timeout_s: 300 },
     priority: 'lowest',
@@ -731,29 +736,37 @@ describe('traffic mirror client', () => {
     allow_shared_capacity: false,
   };
 
-  it('lists the tests from the routing admin path', async () => {
+  it('lists the experiments from their own admin path', async () => {
     fetchMock.mockResolvedValueOnce(
-      ok({ settings: {}, snapshot_fresh: true, tests: [], unreadable: [], limits: {} }),
+      ok({ settings: {}, snapshot_fresh: true, experiments: [], unreadable: [], limits: {} }),
     );
 
-    const out = await listTrafficMirrors();
+    const out = await listExperiments();
 
     expect(out.snapshot_fresh).toBe(true);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/admin\/routing\/traffic-mirrors$/);
+    expect(String(url)).toMatch(/\/admin\/experiments$/);
     expect((init.headers as Headers).get('Authorization')).toMatch(/^Bearer /);
   });
 
-  it('sends a save without a password until the gateway asks for one', async () => {
-    fetchMock.mockImplementation(async () => ok({ test_id: 'cand-1' }));
+  it('reads one experiment by its escaped id', async () => {
+    fetchMock.mockResolvedValueOnce(ok({ experiment_id: 'cand/1' }));
 
-    await saveTrafficMirror('cand/1', payload);
-    await saveTrafficMirror('cand/1', payload, 'hunter2');
+    await getExperiment('cand/1');
+
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/admin\/experiments\/cand%2F1$/);
+  });
+
+  it('sends a save without a password until the gateway asks for one', async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1' }));
+
+    await saveExperiment('cand/1', payload);
+    await saveExperiment('cand/1', payload, 'hunter2');
     // An empty password: a code or a fresh single sign-on confirms instead.
-    await saveTrafficMirror('cand/1', payload, '');
+    await saveExperiment('cand/1', payload, '');
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain('/admin/routing/traffic-mirrors/cand%2F1');
+    expect(String(url)).toContain('/admin/experiments/cand%2F1');
     expect(init.method).toBe('PUT');
     expect(JSON.parse(init.body as string)).toEqual(payload);
     expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
@@ -771,11 +784,11 @@ describe('traffic mirror client', () => {
       ok({ enabled: false, max_in_flight: 8, retention_days: 30 }),
     );
 
-    await updateTrafficMirrorSettings({ enabled: false });
-    await updateTrafficMirrorSettings({ enabled: true, max_in_flight: 16 }, 'pw');
+    await updateExperimentSettings({ enabled: false });
+    await updateExperimentSettings({ enabled: true, max_in_flight: 16 }, 'pw');
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/admin\/routing\/traffic-mirrors\/settings$/);
+    expect(String(url)).toMatch(/\/admin\/experiments\/settings$/);
     expect(init.method).toBe('PATCH');
     expect(JSON.parse(init.body as string)).toEqual({ enabled: false });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
@@ -786,55 +799,59 @@ describe('traffic mirror client', () => {
   });
 
   it('stops with a POST and deletes with a DELETE', async () => {
-    fetchMock.mockImplementation(async () => ok({ test_id: 'cand-1' }));
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1' }));
 
-    await stopTrafficMirror('cand-1');
-    await deleteTrafficMirror('cand-1');
+    await stopExperiment('cand-1');
+    await deleteExperiment('cand-1');
 
-    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/traffic-mirrors\/cand-1\/stop$/);
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/experiments\/cand-1\/stop$/);
     expect(fetchMock.mock.calls[0][1].method).toBe('POST');
-    expect(String(fetchMock.mock.calls[1][0])).toMatch(/\/traffic-mirrors\/cand-1$/);
+    expect(String(fetchMock.mock.calls[1][0])).toMatch(/\/experiments\/cand-1$/);
     expect(fetchMock.mock.calls[1][1].method).toBe('DELETE');
   });
 
-  it('asks for a summary window, and skips the cache only on refresh', async () => {
-    fetchMock.mockImplementation(async () => ok({ test_id: 'cand-1' }));
+  it('asks for a summary window and version, and skips the cache only on refresh', async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1' }));
 
-    await getTrafficMirrorSummary('cand-1');
-    await getTrafficMirrorSummary('cand-1', { hours: 168, refresh: true });
+    await getExperimentSummary('cand-1');
+    await getExperimentSummary('cand-1', { hours: 168, version: 4, refresh: true });
 
     const query = (call: number) =>
       new URL(String(fetchMock.mock.calls[call][0]), 'http://console.test').searchParams;
-    expect(String(fetchMock.mock.calls[0][0])).toContain('/traffic-mirrors/cand-1/summary?');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/experiments/cand-1/summary?');
     expect(query(0).get('hours')).toBe('24');
+    expect(query(0).has('version')).toBe(false);
     expect(query(0).has('refresh')).toBe(false);
     expect(query(1).get('hours')).toBe('168');
+    expect(query(1).get('version')).toBe('4');
     expect(query(1).get('refresh')).toBe('true');
   });
 
-  it('pages samples by outcome and cursor, and reads one by request id', async () => {
-    fetchMock.mockImplementation(async () => ok({ test_id: 'cand-1', samples: [] }));
+  it("pages samples by outcome, version and cursor, and reads one by its shadow's id", async () => {
+    fetchMock.mockImplementation(async () => ok({ experiment_id: 'cand-1', samples: [] }));
 
-    await listTrafficMirrorPairs('cand-1');
-    await listTrafficMirrorPairs('cand-1', {
-      outcome: 'mirror_failed',
+    await listExperimentPairs('cand-1');
+    await listExperimentPairs('cand-1', {
+      outcome: 'shadow_failed',
       limit: 50,
       cursor: 'abc_-',
       hours: 6,
+      version: 2,
     });
-    await getTrafficMirrorPair('cand-1', 'req 1&2');
+    await getExperimentPair('cand-1', 'shd 1&2');
 
     const url = (call: number) => new URL(String(fetchMock.mock.calls[call][0]), 'http://c.test');
-    expect(url(0).pathname).toMatch(/\/traffic-mirrors\/cand-1\/pairs$/);
+    expect(url(0).pathname).toMatch(/\/experiments\/cand-1\/pairs$/);
     expect(Object.fromEntries(url(0).searchParams)).toEqual({ outcome: 'all' });
     expect(Object.fromEntries(url(1).searchParams)).toEqual({
-      outcome: 'mirror_failed',
+      outcome: 'shadow_failed',
       limit: '50',
       cursor: 'abc_-',
       hours: '6',
+      version: '2',
     });
-    expect(url(2).pathname).toMatch(/\/traffic-mirrors\/cand-1\/pair$/);
-    expect(url(2).searchParams.get('request_id')).toBe('req 1&2');
+    expect(url(2).pathname).toMatch(/\/experiments\/cand-1\/pair$/);
+    expect(url(2).searchParams.get('shadow_request_id')).toBe('shd 1&2');
   });
 });
 

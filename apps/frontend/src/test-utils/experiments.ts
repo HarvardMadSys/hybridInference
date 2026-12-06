@@ -1,15 +1,15 @@
 /**
- * Fixtures for the Mirrors page tests: a stored test, the list response, a
- * route, a summary and a sample, each with the gateway's field names and
- * overridable per test.
+ * Fixtures for the Experiments tab tests: a stored experiment, the list
+ * response, a route, a summary and a sample, each with the gateway's field
+ * names and overridable per test.
  */
 import type {
-  ListTrafficMirrorsResponse,
+  Experiment,
+  ExperimentLimits,
+  ExperimentSample,
+  ExperimentSummary,
+  ListExperimentsResponse,
   ProviderRoute,
-  TrafficMirrorLimits,
-  TrafficMirrorSample,
-  TrafficMirrorSummary,
-  TrafficMirrorTest,
 } from '@/lib/api/admin';
 
 export const SOURCE_MODEL = 'glm-4.7';
@@ -17,8 +17,8 @@ export const CANDIDATE_ROUTE = 'glm-4.7:candidate-api';
 
 const DAY_MS = 86_400_000;
 
-export const MIRROR_LIMITS: TrafficMirrorLimits = {
-  max_tests: 50,
+export const EXPERIMENT_LIMITS: ExperimentLimits = {
+  max_experiments: 50,
   max_running_per_source: 3,
   default_expiry_days: 7,
   max_expiry_days: 30,
@@ -28,14 +28,17 @@ export const MIRROR_LIMITS: TrafficMirrorLimits = {
   text_storage_available: true,
 };
 
-/** A stopped route test on the source model, expiring in three days. */
-export function mirrorTest(overrides: Partial<TrafficMirrorTest> = {}): TrafficMirrorTest {
+/** A stopped engine experiment on a route of the source model, expiring in three days. */
+export function makeExperiment(overrides: Partial<Experiment> = {}): Experiment {
   return {
-    test_id: 'glm-candidate',
+    experiment_id: 'glm-candidate',
     name: 'GLM candidate engine',
     notes: '',
     source_model: SOURCE_MODEL,
-    target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
+    variant: {
+      kind: 'engine',
+      target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
+    },
     rate: 0.05,
     sample_by: 'conversation',
     salt: 'stored-salt',
@@ -49,6 +52,7 @@ export function mirrorTest(overrides: Partial<TrafficMirrorTest> = {}): TrafficM
       stream: 'any',
       source: 'interactive',
       max_prompt_chars: null,
+      surfaces: ['chat', 'completions', 'responses'],
     },
     caps: { max_in_flight: 4, daily_budget_usd: 10, daily_requests: null, timeout_s: 300 },
     priority: 'lowest',
@@ -63,31 +67,32 @@ export function mirrorTest(overrides: Partial<TrafficMirrorTest> = {}): TrafficM
     updated_by: 'admin@example.com',
     active: false,
     inactive_reason: 'stopped',
-    target_problem: null,
+    variant_problem: null,
     warnings: [],
-    target_endpoints: [CANDIDATE_ROUTE],
+    shadow_endpoints: [CANDIDATE_ROUTE],
     effective_max_in_flight: 4,
     applied_here: true,
-    spend_today: { cost_usd: 0.42, mirrored: 120 },
+    isolation_breaches: {},
+    spend_today: { cost_usd: 0.42, copied: 120 },
     ...overrides,
   };
 }
 
-export function mirrorList(
-  overrides: Partial<ListTrafficMirrorsResponse> = {},
-): ListTrafficMirrorsResponse {
+export function makeExperimentList(
+  overrides: Partial<ListExperimentsResponse> = {},
+): ListExperimentsResponse {
   return {
     settings: { enabled: false, max_in_flight: 8, retention_days: 30 },
     snapshot_fresh: true,
-    tests: [mirrorTest()],
+    experiments: [makeExperiment()],
     unreadable: [],
-    limits: MIRROR_LIMITS,
+    limits: EXPERIMENT_LIMITS,
     ...overrides,
   };
 }
 
 /** A route as the routes API lists it: weight 0 unless given. */
-export function mirrorRoute(
+export function makeRoute(
   modelId: string,
   routeId: string,
   overrides: Partial<ProviderRoute> = {},
@@ -124,27 +129,36 @@ export function mirrorRoute(
 }
 
 /** A day's comparison with one bucket and every section filled. */
-export function mirrorSummary(overrides: Partial<TrafficMirrorSummary> = {}): TrafficMirrorSummary {
+export function makeSummary(overrides: Partial<ExperimentSummary> = {}): ExperimentSummary {
   const arm = (p50: number) => ({ n: 90, mean: p50 * 1.1, p50, p90: p50 * 2, p99: p50 * 3 });
   return {
-    test_id: 'glm-candidate',
+    experiment_id: 'glm-candidate',
+    version: null,
+    versions: [
+      {
+        version: 3,
+        samples: 100,
+        first_at: '2026-12-04T13:00:00Z',
+        last_at: '2026-12-05T11:50:00Z',
+      },
+    ],
     hours: 24,
     since: '2026-12-04T12:00:00Z',
     until: '2026-12-05T12:00:00Z',
     bucket_seconds: 3600,
     generated_at: new Date().toISOString(),
-    counts: { sampled: 100, declined: 6, mirrored: 92, primary_missing: 1, mirror_missing: 2 },
+    counts: { sampled: 100, declined: 6, copied: 92, primary_missing: 1, shadow_missing: 2 },
     outcomes: {
       both_ok: 80,
-      primary_ok_mirror_failed: 7,
-      primary_failed_mirror_ok: 2,
+      primary_ok_shadow_failed: 7,
+      primary_failed_shadow_ok: 2,
       both_failed: 1,
       aborted: 3,
     },
     success: {
       n: 90,
       primary_rate: 0.9667,
-      mirror_rate: 0.9111,
+      shadow_rate: 0.9111,
       delta: -0.0556,
       ci95_low: -0.1,
       ci95_high: -0.011,
@@ -152,33 +166,55 @@ export function mirrorSummary(overrides: Partial<TrafficMirrorSummary> = {}): Tr
     metrics: {
       latency_ms: {
         primary: arm(1200),
-        mirror: arm(1500),
+        shadow: arm(1500),
         delta: { n: 80, mean: 310, median: 290, ci95_low: 250, ci95_high: 370 },
       },
       ttft_ms: {
         primary: arm(300),
-        mirror: arm(420),
+        shadow: arm(420),
         delta: { n: 80, mean: 118, median: 110, ci95_low: 90, ci95_high: 146 },
       },
     },
     answers: { compared: 80, identical: 20, finish_reasons_differ: 3 },
-    cost: { mirror_usd: 0.42, primary_usd: 1.37 },
+    cost: { shadow_usd: 0.42, primary_usd: 1.37 },
     declines: [
-      { reason: 'test_cap', count: 4 },
+      { reason: 'experiment_cap', count: 4 },
       { reason: 'brand_new_reason', count: 2 },
     ],
-    mirror_statuses: [
+    shadow_statuses: [
       { status: 'ok', error_class: null, count: 82 },
       { status: 'error', error_class: 'http_503', count: 8 },
     ],
     breakdowns: {
+      surface: [
+        {
+          key: 'chat',
+          samples: 70,
+          both_ok: 58,
+          primary_failed: 2,
+          shadow_failed: 6,
+          declined: 4,
+          latency_delta_ms: 320,
+          ttft_delta_ms: 115,
+        },
+        {
+          key: 'responses',
+          samples: 30,
+          both_ok: 22,
+          primary_failed: 1,
+          shadow_failed: 2,
+          declined: 2,
+          latency_delta_ms: 280,
+          ttft_delta_ms: 125,
+        },
+      ],
       stream: [
         {
           key: 'true',
           samples: 60,
           both_ok: 50,
           primary_failed: 1,
-          mirror_failed: 5,
+          shadow_failed: 5,
           declined: 4,
           latency_delta_ms: 340,
           ttft_delta_ms: 120,
@@ -190,27 +226,27 @@ export function mirrorSummary(overrides: Partial<TrafficMirrorSummary> = {}): Tr
           samples: 100,
           both_ok: 80,
           primary_failed: 3,
-          mirror_failed: 8,
+          shadow_failed: 8,
           declined: 6,
           latency_delta_ms: 310,
           ttft_delta_ms: 118,
         },
       ],
-      mirror_endpoint: [],
+      shadow_endpoint: [],
     },
     buckets: [
       {
         start: '2026-12-05T11:00:00Z',
         samples: 100,
         declined: 6,
-        mirror_ok: 82,
-        mirror_failed: 8,
+        shadow_ok: 82,
+        shadow_failed: 8,
         primary_failed: 3,
         both_ok: 80,
         primary_latency_p50: 1200,
-        mirror_latency_p50: 1500,
+        shadow_latency_p50: 1500,
         primary_ttft_p50: 300,
-        mirror_ttft_p50: 420,
+        shadow_ttft_p50: 420,
       },
     ],
     ...overrides,
@@ -218,7 +254,7 @@ export function mirrorSummary(overrides: Partial<TrafficMirrorSummary> = {}): Tr
 }
 
 /** One sample whose two arms both answered, differently. */
-export function mirrorSample(overrides: Partial<TrafficMirrorSample> = {}): TrafficMirrorSample {
+export function makeSample(overrides: Partial<ExperimentSample> = {}): ExperimentSample {
   const primary = {
     status_code: 200,
     endpoint_id: 'glm-4.7:zai-api',
@@ -237,8 +273,10 @@ export function mirrorSample(overrides: Partial<TrafficMirrorSample> = {}): Traf
   return {
     id: 1,
     created_at: '2026-12-05T11:30:00Z',
+    experiment_version: 3,
+    variant_kind: 'engine',
+    shadow_request_id: 'shd_0001',
     primary_request_id: 'req_primary_1',
-    mirror_request_id: 'mir_0001',
     source_model: SOURCE_MODEL,
     surface: 'chat',
     stream: true,
@@ -248,11 +286,11 @@ export function mirrorSample(overrides: Partial<TrafficMirrorSample> = {}): Traf
     role: 'pro',
     prompt_chars: 900,
     decline_reason: null,
-    mirror_mode: 'route',
-    mirror_target_model: SOURCE_MODEL,
-    mirror_route_id: CANDIDATE_ROUTE,
+    target_mode: 'route',
+    target_model: SOURCE_MODEL,
+    target_route_id: CANDIDATE_ROUTE,
     primary,
-    mirror: {
+    shadow: {
       ...primary,
       endpoint_id: CANDIDATE_ROUTE,
       latency_ms: 1500,

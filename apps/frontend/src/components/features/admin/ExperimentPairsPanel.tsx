@@ -3,13 +3,13 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import {
-  getTrafficMirrorPair,
-  listTrafficMirrorPairs,
-  type TrafficMirrorCopyArm,
-  type TrafficMirrorOutcomeFilter,
-  type TrafficMirrorPrimaryArm,
-  type TrafficMirrorSample,
-  type TrafficMirrorSummaryHours,
+  getExperimentPair,
+  listExperimentPairs,
+  type ExperimentShadowArm,
+  type ExperimentOutcomeFilter,
+  type ExperimentPrimaryArm,
+  type ExperimentSample,
+  type ExperimentSummaryHours,
 } from '@/lib/api/admin';
 import { Select } from '@/components/ui/Select';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
@@ -25,7 +25,7 @@ import {
   TABLE_HEAD_CELL,
 } from './adminStyles';
 import {
-  COPY_STATUS_LABELS,
+  SHADOW_STATUS_LABELS,
   DECLINE_REASON_LABELS,
   OUTCOME_FILTER_OPTIONS,
   formatCount,
@@ -33,7 +33,8 @@ import {
   formatUsd,
   formatWhen,
   labelOf,
-} from './trafficMirrorText';
+  SURFACE_LABELS,
+} from './experimentText';
 
 /** Samples per page; the gateway serves at most 200. */
 export const PAIRS_PAGE_SIZE = 50;
@@ -58,7 +59,7 @@ function errorText(err: unknown): string {
  * How the user's request ended, as the summary counts it: below 400 with no
  * error succeeded, 499 is the user disconnecting, anything else failed.
  */
-export function primaryOutcome(arm: TrafficMirrorPrimaryArm): { label: string; tone: Tone } {
+export function primaryOutcome(arm: ExperimentPrimaryArm): { label: string; tone: Tone } {
   const code = arm.status_code;
   if (code === null) return { label: 'No result', tone: 'neutral' };
   if (code === CLIENT_CLOSED_STATUS) return { label: 'Disconnected', tone: 'neutral' };
@@ -67,20 +68,20 @@ export function primaryOutcome(arm: TrafficMirrorPrimaryArm): { label: string; t
 }
 
 /**
- * How the copy ended: `ok` succeeded, `error` and `timeout` failed, and the
+ * How the shadow ended: `ok` succeeded, `error` and `timeout` failed, and the
  * rest (cancelled, no capacity, not sent) say nothing about the target. A
  * declined sample was never sent.
  */
-export function copyOutcome(sample: TrafficMirrorSample): { label: string; tone: Tone } {
+export function shadowOutcome(sample: ExperimentSample): { label: string; tone: Tone } {
   if (sample.decline_reason) {
     return {
       label: `Declined: ${labelOf(DECLINE_REASON_LABELS, sample.decline_reason)}`,
       tone: 'declined',
     };
   }
-  const status = sample.mirror.status;
+  const status = sample.shadow.status;
   if (!status) return { label: 'No result', tone: 'neutral' };
-  const label = labelOf(COPY_STATUS_LABELS, status);
+  const label = labelOf(SHADOW_STATUS_LABELS, status);
   if (status === 'ok') return { label, tone: 'ok' };
   if (status === 'error' || status === 'timeout') return { label, tone: 'failed' };
   return { label, tone: 'neutral' };
@@ -108,17 +109,17 @@ function sameAnswerText(value: boolean | null): string {
 function ArmDetails({
   title,
   arm,
-  copy,
+  shadow,
 }: {
   title: string;
-  arm: TrafficMirrorPrimaryArm | TrafficMirrorCopyArm;
-  copy?: TrafficMirrorCopyArm;
+  arm: ExperimentPrimaryArm | ExperimentShadowArm;
+  shadow?: ExperimentShadowArm;
 }) {
   const rows: Array<[string, ReactNode]> = [];
-  if (copy) {
-    rows.push(['Status', labelOf(COPY_STATUS_LABELS, copy.status)]);
-    if (copy.error_class) rows.push(['Error class', copy.error_class]);
-    rows.push(['Started after', formatMs(copy.started_after_ms)]);
+  if (shadow) {
+    rows.push(['Status', labelOf(SHADOW_STATUS_LABELS, shadow.status)]);
+    if (shadow.error_class) rows.push(['Error class', shadow.error_class]);
+    rows.push(['Started after', formatMs(shadow.started_after_ms)]);
   }
   rows.push(
     ['HTTP status', arm.status_code === null ? '—' : String(arm.status_code)],
@@ -173,8 +174,14 @@ function TextBlock({ title, text }: { title: string; text: string | null }) {
 }
 
 /** One sample in full: both arms side by side, and the text if any was kept. */
-function SampleDetails({ testId, sample }: { testId: string; sample: TrafficMirrorSample }) {
-  const [full, setFull] = useState<TrafficMirrorSample | null>(null);
+function SampleDetails({
+  experimentId,
+  sample,
+}: {
+  experimentId: string;
+  sample: ExperimentSample;
+}) {
+  const [full, setFull] = useState<ExperimentSample | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const seq = useRef(0);
@@ -184,14 +191,14 @@ function SampleDetails({ testId, sample }: { testId: string; sample: TrafficMirr
     setLoading(true);
     setError(null);
     try {
-      const next = await getTrafficMirrorPair(testId, sample.primary_request_id);
+      const next = await getExperimentPair(experimentId, sample.shadow_request_id);
       if (current === seq.current) setFull(next);
     } catch (err) {
       if (current === seq.current) setError(errorText(err));
     } finally {
       if (current === seq.current) setLoading(false);
     }
-  }, [testId, sample.primary_request_id]);
+  }, [experimentId, sample.shadow_request_id]);
 
   useEffect(() => {
     void load();
@@ -208,21 +215,28 @@ function SampleDetails({ testId, sample }: { testId: string; sample: TrafficMirr
       <dl className="flex flex-wrap gap-x-6 gap-y-1 text-[12px]">
         <div>
           <dt className="inline text-gray-500">User&apos;s request </dt>
-          <dd className="inline font-mono text-[11px] text-gray-900">{shown.primary_request_id}</dd>
-        </div>
-        <div>
-          <dt className="inline text-gray-500">Copy </dt>
           <dd className="inline font-mono text-[11px] text-gray-900">
-            {shown.mirror_request_id ?? '—'}
+            {shown.primary_request_id ?? '—'}
           </dd>
         </div>
         <div>
-          <dt className="inline text-gray-500">Target </dt>
-          <dd className="inline font-mono text-[11px] text-gray-900">
-            {shown.mirror_target_model}
-            {shown.mirror_route_id ? ` · ${shown.mirror_route_id}` : ''} ({shown.mirror_mode})
-          </dd>
+          <dt className="inline text-gray-500">Shadow </dt>
+          <dd className="inline font-mono text-[11px] text-gray-900">{shown.shadow_request_id}</dd>
         </div>
+        <div>
+          <dt className="inline text-gray-500">Version </dt>
+          <dd className="inline tabular-nums text-gray-900">{shown.experiment_version}</dd>
+        </div>
+        {shown.target_model ? (
+          <div>
+            <dt className="inline text-gray-500">Target </dt>
+            <dd className="inline font-mono text-[11px] text-gray-900">
+              {shown.target_model}
+              {shown.target_route_id ? ` · ${shown.target_route_id}` : ''}
+              {shown.target_mode ? ` (${shown.target_mode})` : ''}
+            </dd>
+          </div>
+        ) : null}
         <div>
           <dt className="inline text-gray-500">Caller </dt>
           <dd className="inline font-mono text-[11px] text-gray-900">
@@ -239,7 +253,7 @@ function SampleDetails({ testId, sample }: { testId: string; sample: TrafficMirr
       </dl>
       <div className="grid gap-3 md:grid-cols-2">
         <ArmDetails title="User's request" arm={shown.primary} />
-        <ArmDetails title="Copy" arm={shown.mirror} copy={shown.mirror} />
+        <ArmDetails title="Shadow" arm={shown.shadow} shadow={shown.shadow} />
       </div>
       {loading ? (
         <div className="flex items-center gap-2 text-[12px] text-gray-500" role="status">
@@ -260,12 +274,13 @@ function SampleDetails({ testId, sample }: { testId: string; sample: TrafficMirr
         <div className="grid gap-3 lg:grid-cols-3">
           <TextBlock title="Prompt" text={text.prompt} />
           <TextBlock title="Answer the user got" text={text.primary_response} />
-          <TextBlock title="Copy's answer" text={text.mirror_response} />
+          <TextBlock title="Shadow's answer" text={text.shadow_response} />
         </div>
       ) : (
         <p className="text-[12px] text-gray-500">
-          No text was kept for this sample: the test does not keep text, or this deployment does not
-          store full content. Only the answers&apos; lengths and a hash of each were recorded.
+          No text was kept for this sample: the experiment does not keep text, or this deployment
+          does not store full content. Only the answers&apos; lengths and a hash of each were
+          recorded.
         </p>
       )}
     </div>
@@ -273,26 +288,29 @@ function SampleDetails({ testId, sample }: { testId: string; sample: TrafficMirr
 }
 
 /**
- * A test's samples, newest first, one row per sampled request with both arms
- * side by side. The outcome filter narrows them, Load more fetches the next
- * page, and a row's Details shows the sample in full, with the prompt and both
- * answers when the test kept text.
+ * An experiment's samples, newest first, one row per sampled request with both
+ * arms side by side. The outcome filter narrows them, Load more fetches the
+ * next page, and a row's Details shows the sample in full, with the prompt and
+ * both answers when the experiment kept text. With a `version`, only the
+ * samples taken under that version are listed.
  */
-export function TrafficMirrorPairsPanel({
-  testId,
+export function ExperimentPairsPanel({
+  experimentId,
   hours,
+  version = null,
 }: {
-  testId: string;
-  hours: TrafficMirrorSummaryHours;
+  experimentId: string;
+  hours: ExperimentSummaryHours;
+  version?: number | null;
 }) {
-  const [outcome, setOutcome] = useState<TrafficMirrorOutcomeFilter>('all');
-  const [samples, setSamples] = useState<TrafficMirrorSample[]>([]);
+  const [outcome, setOutcome] = useState<ExperimentOutcomeFilter>('all');
+  const [samples, setSamples] = useState<ExperimentSample[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
-  // A page fetched for an earlier filter, window or test never lands in the list.
+  // A page fetched for an earlier filter, window, version or experiment never lands in the list.
   const seq = useRef(0);
 
   const fetchPage = useCallback(
@@ -301,11 +319,12 @@ export function TrafficMirrorPairsPanel({
       setLoading(true);
       setError(null);
       try {
-        const page = await listTrafficMirrorPairs(testId, {
+        const page = await listExperimentPairs(experimentId, {
           outcome,
           limit: PAIRS_PAGE_SIZE,
           cursor,
           hours,
+          version,
         });
         if (current !== seq.current) return;
         setSamples((previous) => (cursor ? [...previous, ...page.samples] : page.samples));
@@ -318,7 +337,7 @@ export function TrafficMirrorPairsPanel({
         if (current === seq.current) setLoading(false);
       }
     },
-    [testId, outcome, hours],
+    [experimentId, outcome, hours, version],
   );
 
   useEffect(() => {
@@ -338,7 +357,7 @@ export function TrafficMirrorPairsPanel({
         <h3 className="text-[13px] font-semibold text-gray-900">Samples</h3>
         <div className="flex items-center gap-2 text-[12px] text-gray-600">
           <span aria-hidden="true">Show</span>
-          <Select<TrafficMirrorOutcomeFilter>
+          <Select<ExperimentOutcomeFilter>
             aria-label="Show samples"
             className="w-48"
             value={outcome}
@@ -383,7 +402,7 @@ export function TrafficMirrorPairsPanel({
                 <th className={TABLE_HEAD_CELL}>When</th>
                 <th className={TABLE_HEAD_CELL}>Request</th>
                 <th className={TABLE_HEAD_CELL}>User&apos;s request</th>
-                <th className={TABLE_HEAD_CELL}>Copy</th>
+                <th className={TABLE_HEAD_CELL}>Shadow</th>
                 <th className={TABLE_HEAD_CELL}>Answers</th>
                 <th className={TABLE_HEAD_CELL}>
                   <span className="sr-only">Details</span>
@@ -392,8 +411,8 @@ export function TrafficMirrorPairsPanel({
             </thead>
             <tbody className="divide-y divide-gray-100">
               {samples.map((sample) => {
-                const isOpen = open === sample.primary_request_id;
-                const detailsId = `mirror-sample-${sample.id}`;
+                const isOpen = open === sample.shadow_request_id;
+                const detailsId = `experiment-sample-${sample.id}`;
                 return (
                   <Fragment key={sample.id}>
                     <tr className={isOpen ? 'bg-gray-50' : undefined}>
@@ -403,12 +422,13 @@ export function TrafficMirrorPairsPanel({
                       <td className={`${TABLE_CELL} max-w-[16rem]`}>
                         <span
                           className="block truncate font-mono text-[11px] text-gray-900"
-                          title={sample.primary_request_id}
+                          title={`User's request ${sample.primary_request_id ?? 'not recorded'}; shadow ${sample.shadow_request_id}`}
                         >
-                          {sample.primary_request_id}
+                          {sample.primary_request_id ?? '—'}
                         </span>
                         <span className="block text-[11px] text-gray-500">
-                          {sample.surface} · {sample.stream ? 'stream' : 'non-stream'}
+                          {labelOf(SURFACE_LABELS, sample.surface)} ·{' '}
+                          {sample.stream ? 'stream' : 'non-stream'}
                           {sample.has_text ? ' · text kept' : ''}
                         </span>
                       </td>
@@ -422,11 +442,11 @@ export function TrafficMirrorPairsPanel({
                         ) : null}
                       </td>
                       <td className={TABLE_CELL}>
-                        <OutcomePill outcome={copyOutcome(sample)} />
-                        <Timing latency={sample.mirror.latency_ms} ttft={sample.mirror.ttft_ms} />
-                        {sample.mirror.endpoint_id ? (
+                        <OutcomePill outcome={shadowOutcome(sample)} />
+                        <Timing latency={sample.shadow.latency_ms} ttft={sample.shadow.ttft_ms} />
+                        {sample.shadow.endpoint_id ? (
                           <span className="block truncate font-mono text-[11px] text-gray-500">
-                            {sample.mirror.endpoint_id}
+                            {sample.shadow.endpoint_id}
                           </span>
                         ) : null}
                       </td>
@@ -439,7 +459,7 @@ export function TrafficMirrorPairsPanel({
                           className={ROW_ACTION}
                           aria-expanded={isOpen}
                           aria-controls={isOpen ? detailsId : undefined}
-                          onClick={() => setOpen(isOpen ? null : sample.primary_request_id)}
+                          onClick={() => setOpen(isOpen ? null : sample.shadow_request_id)}
                         >
                           {isOpen ? 'Hide' : 'Details'}
                         </button>
@@ -448,7 +468,7 @@ export function TrafficMirrorPairsPanel({
                     {isOpen ? (
                       <tr id={detailsId} className="bg-gray-50">
                         <td colSpan={6} className="px-4 py-3">
-                          <SampleDetails testId={testId} sample={sample} />
+                          <SampleDetails experimentId={experimentId} sample={sample} />
                         </td>
                       </tr>
                     ) : null}

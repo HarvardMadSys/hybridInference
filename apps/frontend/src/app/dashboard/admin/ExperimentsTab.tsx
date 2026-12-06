@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import toast from 'react-hot-toast';
 
@@ -29,12 +30,12 @@ import {
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
-import { TrafficMirrorPairsPanel } from '@/components/features/admin/TrafficMirrorPairsPanel';
-import { TrafficMirrorSummaryPanel } from '@/components/features/admin/TrafficMirrorSummaryPanel';
+import { experimentResultsHref } from '@/components/features/admin/experimentRoutes';
 import {
   INACTIVE_REASON_LABELS,
   INACTIVE_REASON_TITLES,
-  SUMMARY_WINDOW_OPTIONS,
+  ISOLATION_BREACH_LABELS,
+  KIND_LABELS,
   WARNING_TEXT,
   formatCount,
   formatPercent,
@@ -42,31 +43,32 @@ import {
   formatWhen,
   hasExpired,
   labelOf,
-  targetLabel,
-} from '@/components/features/admin/trafficMirrorText';
+  surfacesLabel,
+  variantLabel,
+} from '@/components/features/admin/experimentText';
 import {
-  deleteTrafficMirror,
+  EXPERIMENT_SURFACES,
+  deleteExperiment,
+  listExperiments,
   listModelVisibility,
   listProviderRoutes,
-  listTrafficMirrors,
-  saveTrafficMirror,
-  stopTrafficMirror,
-  updateTrafficMirrorSettings,
+  saveExperiment,
+  stopExperiment,
+  updateExperimentSettings,
   type AdminModelVisibilityItem,
-  type DeleteTrafficMirrorResponse,
-  type ListTrafficMirrorsResponse,
+  type DeleteExperimentResponse,
+  type Experiment,
+  type ExperimentSettings,
+  type ListExperimentsResponse,
   type ProviderRoute,
-  type SaveTrafficMirrorPayload,
-  type TrafficMirrorSettings,
-  type TrafficMirrorSummaryHours,
-  type TrafficMirrorTest,
+  type SaveExperimentPayload,
 } from '@/lib/api/admin';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 
-import { TrafficMirrorEditor, type MirrorSaveHooks } from './TrafficMirrorEditor';
+import { ExperimentEditor, type ExperimentSaveHooks } from './ExperimentEditor';
 
 /** The gateway's own sentence: the shared mapping reads any 409 as a sign-up conflict. */
-export function mirrorErrorMessage(err: unknown): string {
+export function experimentErrorMessage(err: unknown): string {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
@@ -75,32 +77,46 @@ function asksForConfirmation(err: unknown): boolean {
   return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
 }
 
-/** The save that writes `test` back as stored, with the changes given. */
-export function payloadFromTest(
-  test: TrafficMirrorTest,
-  changes: Partial<SaveTrafficMirrorPayload> = {},
-): SaveTrafficMirrorPayload {
+/** The save that writes `experiment` back as stored, with the changes given. */
+export function payloadFromExperiment(
+  experiment: Experiment,
+  changes: Partial<SaveExperimentPayload> = {},
+): SaveExperimentPayload {
   return {
-    expected_version: test.version,
-    name: test.name,
-    notes: test.notes,
-    source_model: test.source_model,
-    target: { ...test.target },
-    rate: test.rate,
-    sample_by: test.sample_by,
+    expected_version: experiment.version,
+    name: experiment.name,
+    notes: experiment.notes,
+    source_model: experiment.source_model,
+    variant: { ...experiment.variant, target: { ...experiment.variant.target } },
+    rate: experiment.rate,
+    sample_by: experiment.sample_by,
     salt: null,
-    filters: { ...test.filters },
-    caps: { ...test.caps },
-    priority: test.priority,
-    store_text: test.store_text,
-    state: test.state,
-    expires_at: test.expires_at,
-    allow_shared_capacity: test.allow_shared_capacity,
+    filters: { ...experiment.filters },
+    caps: { ...experiment.caps },
+    priority: experiment.priority,
+    store_text: experiment.store_text,
+    state: experiment.state,
+    expires_at: experiment.expires_at,
+    allow_shared_capacity: experiment.allow_shared_capacity,
     ...changes,
   };
 }
 
-type EditorState = { test: TrafficMirrorTest | null; startRunning?: boolean };
+/** The writes an experiment's isolation guards stopped, as `[kind, count]`, largest first. */
+export function breachesOf(experiment: Pick<Experiment, 'isolation_breaches'>): [string, number][] {
+  return Object.entries(experiment.isolation_breaches ?? {})
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
+
+/** What the guards stopped, in words: "2 request log rows, 1 spend". */
+function breachText(breaches: [string, number][]): string {
+  return breaches
+    .map(([kind, count]) => `${formatCount(count)} × ${labelOf(ISOLATION_BREACH_LABELS, kind)}`)
+    .join(', ');
+}
+
+type EditorState = { experiment: Experiment | null; startRunning?: boolean };
 
 /** The prompt shown when the gateway asks to confirm a write. */
 interface GuardPrompt {
@@ -111,24 +127,25 @@ interface GuardPrompt {
 }
 
 /**
- * Admin → Routing → Mirrors: the kill switch and limits every test shares, the
- * tests with what each is doing now, the editor, and one test's results.
+ * Admin → Experiments → Experiments: the kill switch and limits every
+ * experiment shares, the experiments with what each is doing now, and the
+ * editor. Each experiment's results open in the Results section.
  *
  * Every write goes through one confirmation flow: a write is sent as is, and
- * when the gateway asks the administrator to confirm (starting a test, copying
- * more or elsewhere, turning mirroring on, raising a limit) a dialog asks for
- * the password, or the code or single sign-on the account confirms with, and
- * sends it again. Stopping, deleting and switching off never ask.
+ * when the gateway asks the administrator to confirm (starting an experiment,
+ * running more shadows or sending them elsewhere, turning experiments on,
+ * raising a limit) a dialog asks for the password, or the code or single
+ * sign-on the account confirms with, and sends it again. Stopping, deleting
+ * and switching off never ask.
  */
-export function TrafficMirrorsTab() {
-  const [data, setData] = useState<ListTrafficMirrorsResponse | null>(null);
+export function ExperimentsTab() {
+  const [data, setData] = useState<ListExperimentsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [routes, setRoutes] = useState<ProviderRoute[]>([]);
   const [routesError, setRoutesError] = useState<string | null>(null);
   const [visibility, setVisibility] = useState<AdminModelVisibilityItem[]>([]);
   const [editing, setEditing] = useState<EditorState | null>(null);
-  const [resultsFor, setResultsFor] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const confirmation = useConfirmAction();
@@ -140,19 +157,19 @@ export function TrafficMirrorsTab() {
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
     try {
-      const next = await listTrafficMirrors();
+      const next = await listExperiments();
       if (seq !== loadSeq.current) return;
       setData(next);
       setLoadError(null);
     } catch (err) {
-      if (seq === loadSeq.current) setLoadError(mirrorErrorMessage(err));
+      if (seq === loadSeq.current) setLoadError(experimentErrorMessage(err));
     } finally {
       if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
 
   // The editor's pickers. Loaded on their own, so a failure costs the pickers
-  // (the editor then takes typed ids), not the tests table.
+  // (the editor then takes typed ids), not the experiments table.
   const loadRouting = useCallback(async () => {
     const [routeResult, visibilityResult] = await Promise.allSettled([
       listProviderRoutes(),
@@ -162,7 +179,7 @@ export function TrafficMirrorsTab() {
       setRoutes(routeResult.value.routes);
       setRoutesError(null);
     } else {
-      setRoutesError(mirrorErrorMessage(routeResult.reason));
+      setRoutesError(experimentErrorMessage(routeResult.reason));
     }
     if (visibilityResult.status === 'fulfilled') setVisibility(visibilityResult.value.models);
   }, []);
@@ -188,7 +205,7 @@ export function TrafficMirrorsTab() {
         try {
           await write();
         } catch (err) {
-          if (!asksForConfirmation(err)) throw new Error(mirrorErrorMessage(err));
+          if (!asksForConfirmation(err)) throw new Error(experimentErrorMessage(err));
           asked = true;
         }
       },
@@ -216,7 +233,7 @@ export function TrafficMirrorsTab() {
           // An empty password: a code or a fresh single sign-on confirms instead.
           await spendSso(() => write(given));
         } catch (err) {
-          throw new Error(mirrorErrorMessage(err));
+          throw new Error(experimentErrorMessage(err));
         }
         passwordRef.current = '';
       },
@@ -224,25 +241,25 @@ export function TrafficMirrorsTab() {
     return null;
   };
 
-  const applySettings = (settings: TrafficMirrorSettings) => {
+  const applySettings = (settings: ExperimentSettings) => {
     setData((current) => (current ? { ...current, settings } : current));
   };
 
-  const setMirroring = async (enabled: boolean) => {
+  const setExperimentsOn = async (enabled: boolean) => {
     setSettingsError(null);
     const write = async (password?: string) => {
-      applySettings(await updateTrafficMirrorSettings({ enabled }, password));
+      applySettings(await updateExperimentSettings({ enabled }, password));
       await load();
     };
     const failure = enabled
       ? await guarded(write, {
           key: 'settings',
-          title: 'Turn traffic mirroring on?',
+          title: 'Turn experiments on?',
           confirmLabel: 'Turn on',
           body: (
             <p>
-              Every running test starts copying its sampled requests within seconds, in every
-              gateway process.
+              Every running experiment starts running its sampled requests in shadow within seconds,
+              in every gateway process.
             </p>
           ),
         })
@@ -250,19 +267,19 @@ export function TrafficMirrorsTab() {
     if (failure) setSettingsError(failure);
   };
 
-  const saveLimits = async (changes: Partial<TrafficMirrorSettings>) => {
+  const saveLimits = async (changes: Partial<ExperimentSettings>) => {
     setSettingsError(null);
     const failure = await guarded(
       async (password) => {
-        applySettings(await updateTrafficMirrorSettings(changes, password));
+        applySettings(await updateExperimentSettings(changes, password));
         await load();
       },
       {
         key: 'settings',
-        title: 'Raise the mirroring limits?',
+        title: 'Raise the experiment limits?',
         confirmLabel: 'Save limits',
         body: (
-          <p>A higher limit lets copies take more upstream capacity, or keeps results longer.</p>
+          <p>A higher limit lets shadows take more upstream capacity, or keeps results longer.</p>
         ),
       },
     );
@@ -270,127 +287,128 @@ export function TrafficMirrorsTab() {
     return failure === null;
   };
 
-  const startTest = async (test: TrafficMirrorTest) => {
+  const startExperiment = async (experiment: Experiment) => {
     setActionError(null);
-    if (hasExpired(test)) {
-      // A running test needs an expiry ahead; the editor sets one to review.
-      setEditing({ test, startRunning: true });
+    const id = experiment.experiment_id;
+    if (hasExpired(experiment)) {
+      // A running experiment needs an expiry ahead; the editor sets one to review.
+      setEditing({ experiment, startRunning: true });
       return;
     }
     const failure = await guarded(
       async (password) => {
-        await saveTrafficMirror(
-          test.test_id,
-          payloadFromTest(test, { state: 'running' }),
-          password,
-        );
+        await saveExperiment(id, payloadFromExperiment(experiment, { state: 'running' }), password);
         await load();
-        toast.success(`Started ${test.test_id}`);
+        toast.success(`Started ${id}`);
       },
       {
-        key: `start:${test.test_id}`,
-        title: `Start mirror test ${test.test_id}?`,
-        confirmLabel: 'Start test',
+        key: `start:${id}`,
+        title: `Start experiment ${id}?`,
+        confirmLabel: 'Start experiment',
         body: (
           <p>
-            It copies {formatPercent(test.rate)} of the requests to{' '}
-            <code className="text-[12px]">{test.source_model}</code> to{' '}
-            <code className="text-[12px]">{targetLabel(test.target, test.source_model)}</code> until{' '}
-            {formatWhen(test.expires_at)}.
+            It runs {formatPercent(experiment.rate)} of the requests to{' '}
+            <code className="text-[12px]">{experiment.source_model}</code> again in shadow, sent to{' '}
+            <code className="text-[12px]">
+              {variantLabel(experiment.variant, experiment.source_model)}
+            </code>
+            , until {formatWhen(experiment.expires_at)}.
           </p>
         ),
       },
     );
-    if (failure) setActionError(`${test.test_id}: ${failure}`);
+    if (failure) setActionError(`${id}: ${failure}`);
   };
 
-  const stopTest = async (test: TrafficMirrorTest) => {
+  const stopOne = async (experiment: Experiment) => {
     setActionError(null);
+    const id = experiment.experiment_id;
     const failure = await confirmation.perform({
-      key: `stop:${test.test_id}`,
+      key: `stop:${id}`,
       run: async () => {
-        await stopTrafficMirror(test.test_id);
+        await stopExperiment(id);
         await load();
       },
     });
-    if (failure) setActionError(`${test.test_id}: ${failure}`);
+    if (failure) setActionError(`${id}: ${failure}`);
   };
 
-  const deleteTest = (testId: string, hasResults: boolean) => {
+  const deleteOne = (experimentId: string, hasResults: boolean) => {
     setActionError(null);
     confirmation.request({
-      title: `Delete mirror test ${testId}?`,
+      title: `Delete experiment ${experimentId}?`,
       tone: 'danger',
-      confirmLabel: 'Delete test',
+      confirmLabel: 'Delete experiment',
       busyLabel: 'Deleting…',
-      requireText: testId,
-      key: `delete:${testId}`,
+      requireText: experimentId,
+      key: `delete:${experimentId}`,
       body: hasResults ? (
         <p>
-          The test stops copying at once, and its results are deleted with it. Stop it instead to
-          keep them.
+          The experiment stops at once, and its results are deleted with it. Stop it instead to keep
+          them.
         </p>
       ) : (
         <p>The stored row is removed, with any results it has.</p>
       ),
       run: async () => {
-        let removed: DeleteTrafficMirrorResponse;
+        let removed: DeleteExperimentResponse;
         try {
-          removed = await deleteTrafficMirror(testId);
+          removed = await deleteExperiment(experimentId);
         } catch (err) {
-          throw new Error(mirrorErrorMessage(err));
+          throw new Error(experimentErrorMessage(err));
         }
-        if (resultsFor === testId) setResultsFor(null);
         await load();
         if (!removed.results_deleted) {
           toast.success(
-            `Deleted ${testId}. Some of its results are left; the hourly retention job removes them.`,
+            `Deleted ${experimentId}. Some of its results are left; the hourly retention job removes them.`,
           );
         } else {
-          toast.success(`Deleted ${testId}`);
+          toast.success(`Deleted ${experimentId}`);
         }
       },
     });
   };
 
   const submitEditor = async (
-    testId: string,
-    payload: SaveTrafficMirrorPayload,
-    hooks: MirrorSaveHooks,
+    experimentId: string,
+    payload: SaveExperimentPayload,
+    hooks: ExperimentSaveHooks,
   ): Promise<string | null> => {
     const starting = payload.state === 'running';
     return guarded(
       async (password) => {
         try {
-          await saveTrafficMirror(testId, payload, password);
+          await saveExperiment(experimentId, payload, password);
         } catch (err) {
           if (err instanceof APIError && err.statusCode === 409) await hooks.onConflict();
           throw err;
         }
         setEditing(null);
         await load();
-        toast.success(`Saved ${testId}`);
+        toast.success(`Saved ${experimentId}`);
       },
       {
-        key: `save:${testId}`,
-        title: starting ? `Save and run mirror test ${testId}?` : `Save mirror test ${testId}?`,
-        confirmLabel: 'Save test',
+        key: `save:${experimentId}`,
+        title: starting
+          ? `Save and run experiment ${experimentId}?`
+          : `Save experiment ${experimentId}?`,
+        confirmLabel: 'Save experiment',
         body: (
           <p>
-            This save starts the test, or copies more of the requests to{' '}
-            <code className="text-[12px]">{payload.source_model}</code>, or copies them elsewhere,
-            than the stored test does.
+            This save starts the experiment, or runs more of the requests to{' '}
+            <code className="text-[12px]">{payload.source_model}</code> in shadow, or sends them
+            elsewhere, than the stored experiment does.
           </p>
         ),
       },
     );
   };
 
-  const tests = data?.tests ?? [];
+  const experiments = data?.experiments ?? [];
   const unreadable = data?.unreadable ?? [];
   const limits = data?.limits;
-  const atTestLimit = limits ? tests.length + unreadable.length >= limits.max_tests : true;
-  const shown = resultsFor ? tests.find((test) => test.test_id === resultsFor) : undefined;
+  const atLimit = limits ? experiments.length + unreadable.length >= limits.max_experiments : true;
+  const breached = experiments.filter((experiment) => breachesOf(experiment).length > 0);
 
   // The editor and the confirmation are fixed overlays, so they sit outside the
   // spaced column: its `space-y-6` margin would push a fixed box down from the
@@ -399,30 +417,32 @@ export function TrafficMirrorsTab() {
     <>
       <div className="space-y-6">
         <AdminSection
-          title="Mirror tests"
+          title="Experiments"
           description={
             <>
-              A mirror test copies a sampled share of one model&apos;s requests to a second target,
-              throws the copy&apos;s answer away, and records both outcomes side by side.
-              Users&apos; answers, latency, bills and quota come from their own requests alone.
+              An experiment runs a sampled share of one model&apos;s requests again, in shadow, with
+              one part of the gateway changed (its variant), and records both outcomes side by side.
+              Users&apos; answers, bills and quota come from their own requests alone.
             </>
           }
           actions={
             <button
               type="button"
               className={BUTTON_PRIMARY}
-              disabled={!data || atTestLimit || confirmation.busy}
+              disabled={!data || atLimit || confirmation.busy}
               title={
-                atTestLimit && limits ? `At most ${limits.max_tests} tests; delete one first` : ''
+                atLimit && limits
+                  ? `At most ${limits.max_experiments} experiments; delete one first`
+                  : ''
               }
-              onClick={() => setEditing({ test: null })}
+              onClick={() => setEditing({ experiment: null })}
             >
-              New test
+              New experiment
             </button>
           }
         >
           {loading && !data ? (
-            <AdminLoading label="Loading mirror tests…" />
+            <AdminLoading label="Loading experiments…" />
           ) : !data ? (
             <AdminNotice
               role="alert"
@@ -432,7 +452,7 @@ export function TrafficMirrorsTab() {
                 </button>
               }
             >
-              Could not load the mirror tests: {loadError}
+              Could not load the experiments: {loadError}
             </AdminNotice>
           ) : (
             <div className="space-y-4">
@@ -444,19 +464,39 @@ export function TrafficMirrorsTab() {
                     </button>
                   }
                 >
-                  Could not refresh the mirror tests: {loadError}
+                  Could not refresh the experiments: {loadError}
                 </AdminNotice>
               ) : null}
-              <MirroringSettingsCard
+              <ExperimentsSettingsCard
                 settings={data.settings}
                 snapshotFresh={data.snapshot_fresh}
                 busy={confirmation.busy}
                 saving={confirmation.savingKey === 'settings'}
                 error={settingsError}
                 onDismissError={() => setSettingsError(null)}
-                onToggle={(enabled) => void setMirroring(enabled)}
+                onToggle={(enabled) => void setExperimentsOn(enabled)}
                 onSaveLimits={saveLimits}
               />
+              {breached.length > 0 ? (
+                <AdminNotice role="alert">
+                  <p className="font-medium">
+                    This gateway process stopped writes that shadows must never make. Report it:
+                    each is a fault in how shadows are wired.
+                  </p>
+                  <ul className="mt-1 space-y-0.5">
+                    {breached.map((experiment) => (
+                      <li key={experiment.experiment_id}>
+                        <code className="text-[12px]">{experiment.experiment_id}</code>:{' '}
+                        {breachText(breachesOf(experiment))}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-1">
+                    The gateway logs each kind once per experiment as{' '}
+                    <code className="text-[12px]">experiment_isolation_breach</code>.
+                  </p>
+                </AdminNotice>
+              ) : null}
               {actionError ? (
                 <AdminNotice role="alert" onDismiss={() => setActionError(null)}>
                   {actionError}
@@ -466,19 +506,19 @@ export function TrafficMirrorsTab() {
                 <AdminNotice tone="warning">
                   <p className="font-medium">
                     {unreadable.length === 1
-                      ? 'One stored test cannot be read, so it never runs. Delete it, or restore it from a backup.'
-                      : `${unreadable.length} stored tests cannot be read, so they never run. Delete them, or restore them from a backup.`}
+                      ? 'One stored experiment cannot be read, so it never runs. Delete it, or restore it from a backup.'
+                      : `${unreadable.length} stored experiments cannot be read, so they never run. Delete them, or restore them from a backup.`}
                   </p>
                   <ul className="mt-1 space-y-1">
                     {unreadable.map((row) => (
-                      <li key={row.test_id} className="flex flex-wrap items-center gap-2">
-                        <code className="text-[12px]">{row.test_id}</code>
+                      <li key={row.experiment_id} className="flex flex-wrap items-center gap-2">
+                        <code className="text-[12px]">{row.experiment_id}</code>
                         <span className="text-amber-700">{row.reason}</span>
                         <button
                           type="button"
                           className={ROW_ACTION_DANGER}
                           disabled={confirmation.busy}
-                          onClick={() => deleteTest(row.test_id, false)}
+                          onClick={() => deleteOne(row.experiment_id, false)}
                         >
                           Delete
                         </button>
@@ -487,41 +527,32 @@ export function TrafficMirrorsTab() {
                   </ul>
                 </AdminNotice>
               ) : null}
-              <TestsTable
-                tests={tests}
+              <ExperimentsTable
+                experiments={experiments}
                 busy={confirmation.busy}
                 savingKey={confirmation.savingKey}
-                resultsFor={resultsFor}
-                onResults={(test) =>
-                  setResultsFor((current) => (current === test.test_id ? null : test.test_id))
-                }
-                onEdit={(test) => setEditing({ test })}
-                onStart={(test) => void startTest(test)}
-                onStop={(test) => void stopTest(test)}
-                onDelete={(test) => deleteTest(test.test_id, true)}
+                onEdit={(experiment) => setEditing({ experiment })}
+                onStart={(experiment) => void startExperiment(experiment)}
+                onStop={(experiment) => void stopOne(experiment)}
+                onDelete={(experiment) => deleteOne(experiment.experiment_id, true)}
               />
             </div>
           )}
         </AdminSection>
-
-        {shown ? (
-          <TrafficMirrorResults
-            key={shown.test_id}
-            test={shown}
-            onClose={() => setResultsFor(null)}
-          />
-        ) : null}
       </div>
 
       {editing && data ? (
-        <TrafficMirrorEditor
-          initial={editing.test}
+        <ExperimentEditor
+          initial={editing.experiment}
           startRunning={editing.startRunning ?? false}
           limits={data.limits}
           routes={routes}
           routesError={routesError}
           visibility={visibility}
-          existingIds={[...tests.map((test) => test.test_id), ...unreadable.map((r) => r.test_id)]}
+          existingIds={[
+            ...experiments.map((experiment) => experiment.experiment_id),
+            ...unreadable.map((row) => row.experiment_id),
+          ]}
           busy={confirmation.busy}
           confirmOpen={confirmation.open}
           onSubmit={submitEditor}
@@ -548,8 +579,8 @@ function parseWhole(value: string, min: number, max: number): number | null {
   return parsed >= min && parsed <= max ? parsed : null;
 }
 
-/** The kill switch and the two limits every test shares. */
-function MirroringSettingsCard({
+/** The kill switch and the two limits every experiment shares. */
+function ExperimentsSettingsCard({
   settings,
   snapshotFresh,
   busy,
@@ -559,14 +590,14 @@ function MirroringSettingsCard({
   onToggle,
   onSaveLimits,
 }: {
-  settings: TrafficMirrorSettings;
+  settings: ExperimentSettings;
   snapshotFresh: boolean;
   busy: boolean;
   saving: boolean;
   error: string | null;
   onDismissError: () => void;
   onToggle: (enabled: boolean) => void;
-  onSaveLimits: (changes: Partial<TrafficMirrorSettings>) => Promise<boolean>;
+  onSaveLimits: (changes: Partial<ExperimentSettings>) => Promise<boolean>;
 }) {
   const [inFlight, setInFlight] = useState(String(settings.max_in_flight));
   const [retention, setRetention] = useState(String(settings.retention_days));
@@ -587,7 +618,7 @@ function MirroringSettingsCard({
     SETTING_LIMITS.retention_days.min,
     SETTING_LIMITS.retention_days.max,
   );
-  const changes: Partial<TrafficMirrorSettings> = {};
+  const changes: Partial<ExperimentSettings> = {};
   if (inFlightValue !== null && inFlightValue !== settings.max_in_flight) {
     changes.max_in_flight = inFlightValue;
   }
@@ -598,11 +629,11 @@ function MirroringSettingsCard({
   const dirty = Object.keys(changes).length > 0;
 
   return (
-    <div className={`${PANEL} space-y-3 p-4`} aria-label="Mirroring settings" role="group">
+    <div className={`${PANEL} space-y-3 p-4`} aria-label="Experiment settings" role="group">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <h3 className="text-[13px] font-semibold text-gray-900">Traffic mirroring</h3>
+            <h3 className="text-[13px] font-semibold text-gray-900">All experiments</h3>
             <span
               className={`${PILL} ${
                 settings.enabled ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-600'
@@ -613,8 +644,8 @@ function MirroringSettingsCard({
           </div>
           <p className="mt-0.5 text-[12px] text-gray-500">
             {settings.enabled
-              ? 'Running tests copy their sampled requests.'
-              : 'No test copies anything while mirroring is off; tests keep their settings.'}
+              ? 'Running experiments run their sampled requests in shadow.'
+              : 'No experiment runs anything while experiments are off; experiments keep their settings.'}
           </p>
         </div>
         <button
@@ -628,8 +659,8 @@ function MirroringSettingsCard({
       </div>
       {!snapshotFresh ? (
         <AdminNotice tone="warning">
-          This gateway process has not read the tests for a minute, so it copies nothing until it
-          does.
+          This gateway process has not read the experiments for a minute, so it runs no shadows
+          until it does.
         </AdminNotice>
       ) : null}
       <form
@@ -641,7 +672,7 @@ function MirroringSettingsCard({
         }}
       >
         <label className="block">
-          <span className={FORM_LABEL}>Copies at once, per process</span>
+          <span className={FORM_LABEL}>Shadows at once, per process</span>
           <input
             className={`${CONTROL} w-28`}
             inputMode="numeric"
@@ -666,7 +697,7 @@ function MirroringSettingsCard({
           Save limits
         </button>
         <p className={`${FIELD_HINT} basis-full`}>
-          The cap counts every test&apos;s copies in one gateway process (
+          The cap counts every experiment&apos;s shadows in one gateway process (
           {SETTING_LIMITS.max_in_flight.min}–{SETTING_LIMITS.max_in_flight.max}); a sample is
           skipped, never queued, when it is full. Results older than the retention (
           {SETTING_LIMITS.retention_days.min}–{SETTING_LIMITS.retention_days.max} days) are deleted
@@ -682,30 +713,41 @@ function MirroringSettingsCard({
   );
 }
 
-function StatusCell({ test }: { test: TrafficMirrorTest }) {
-  const reason = test.inactive_reason;
-  const tone = test.active
+function StatusCell({ experiment }: { experiment: Experiment }) {
+  const reason = experiment.inactive_reason;
+  const tone = experiment.active
     ? 'bg-emerald-50 text-emerald-700'
-    : reason === 'target_unavailable'
+    : reason === 'variant_unavailable'
       ? 'bg-red-50 text-red-700'
-      : reason === 'mirroring_disabled' || reason === 'snapshot_stale'
+      : reason === 'experiments_disabled' || reason === 'snapshot_stale'
         ? 'bg-amber-50 text-amber-800'
         : 'bg-gray-100 text-gray-600';
+  const breaches = breachesOf(experiment);
   return (
     <div className="space-y-1">
       <span
         className={`${PILL} ${tone}`}
-        title={reason ? (INACTIVE_REASON_TITLES[reason] ?? reason) : 'Copying sampled requests'}
+        title={
+          reason ? (INACTIVE_REASON_TITLES[reason] ?? reason) : 'Running sampled requests in shadow'
+        }
       >
-        {test.active ? 'Copying' : labelOf(INACTIVE_REASON_LABELS, reason)}
+        {experiment.active ? 'Running' : labelOf(INACTIVE_REASON_LABELS, reason)}
       </span>
-      {test.state === 'running' && !test.active && reason !== 'expired' ? (
+      {experiment.state === 'running' && !experiment.active && reason !== 'expired' ? (
         <p className="text-[11px] text-gray-500">Saved running</p>
       ) : null}
-      {test.target_problem ? (
-        <p className="max-w-xs text-[11px] text-red-700">{test.target_problem}</p>
+      {experiment.variant_problem ? (
+        <p className="max-w-xs text-[11px] text-red-700">{experiment.variant_problem}</p>
       ) : null}
-      {!test.applied_here ? (
+      {breaches.length > 0 ? (
+        <span
+          className={`${PILL} bg-red-50 text-red-700`}
+          title={`Writes this process's isolation guards stopped: ${breachText(breaches)}. Report it.`}
+        >
+          Isolation breach
+        </span>
+      ) : null}
+      {!experiment.applied_here ? (
         <p
           className="text-[11px] text-gray-500"
           title="Another process saved it; this one reloads within seconds."
@@ -717,18 +759,18 @@ function StatusCell({ test }: { test: TrafficMirrorTest }) {
   );
 }
 
-function TodayCell({ test }: { test: TrafficMirrorTest }) {
-  const spend = test.spend_today;
+function TodayCell({ experiment }: { experiment: Experiment }) {
+  const spend = experiment.spend_today;
   if (!spend) return <span className="text-gray-400">—</span>;
-  const { daily_requests: requestCap, daily_budget_usd: budget } = test.caps;
+  const { daily_requests: requestCap, daily_budget_usd: budget } = experiment.caps;
   return (
     <div className="space-y-0.5 tabular-nums">
       <div>
-        {formatCount(spend.mirrored)}
+        {formatCount(spend.copied)}
         {requestCap !== null ? (
           <span className="text-gray-400"> / {formatCount(requestCap)}</span>
         ) : null}{' '}
-        <span className="text-gray-500">copies</span>
+        <span className="text-gray-500">shadows</span>
       </div>
       <div className="text-[12px] text-gray-500">
         {formatUsd(spend.cost_usd)}
@@ -738,42 +780,38 @@ function TodayCell({ test }: { test: TrafficMirrorTest }) {
   );
 }
 
-function TestsTable({
-  tests,
+function ExperimentsTable({
+  experiments,
   busy,
   savingKey,
-  resultsFor,
-  onResults,
   onEdit,
   onStart,
   onStop,
   onDelete,
 }: {
-  tests: TrafficMirrorTest[];
+  experiments: Experiment[];
   busy: boolean;
   savingKey: string | null;
-  resultsFor: string | null;
-  onResults: (test: TrafficMirrorTest) => void;
-  onEdit: (test: TrafficMirrorTest) => void;
-  onStart: (test: TrafficMirrorTest) => void;
-  onStop: (test: TrafficMirrorTest) => void;
-  onDelete: (test: TrafficMirrorTest) => void;
+  onEdit: (experiment: Experiment) => void;
+  onStart: (experiment: Experiment) => void;
+  onStop: (experiment: Experiment) => void;
+  onDelete: (experiment: Experiment) => void;
 }) {
-  if (tests.length === 0) {
+  if (experiments.length === 0) {
     return (
-      <AdminEmptyState title="No mirror tests yet.">
-        Create one to copy a share of a model&apos;s requests to a candidate route, another model or
-        another router.
+      <AdminEmptyState title="No experiments yet.">
+        Create one to run a share of a model&apos;s requests in shadow on a candidate route, another
+        model or another router.
       </AdminEmptyState>
     );
   }
   return (
     <div className={`${PANEL} overflow-x-auto`}>
-      <table className="min-w-full divide-y divide-gray-100" aria-label="Mirror tests">
+      <table className="min-w-full divide-y divide-gray-100" aria-label="Experiments">
         <thead>
           <tr>
-            <th className={TABLE_HEAD_CELL}>Test</th>
-            <th className={TABLE_HEAD_CELL}>Copies</th>
+            <th className={TABLE_HEAD_CELL}>Experiment</th>
+            <th className={TABLE_HEAD_CELL}>Requests and variant</th>
             <th className={TABLE_HEAD_CELL}>Status</th>
             <th className={TABLE_HEAD_CELL}>Today (UTC)</th>
             <th className={TABLE_HEAD_CELL}>Expires</th>
@@ -781,39 +819,46 @@ function TestsTable({
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100">
-          {tests.map((test) => {
+          {experiments.map((experiment) => {
+            const id = experiment.experiment_id;
             // Each action has its own key, so a save or a delete in flight never
             // reads as the row's stop or start.
-            const stopping = savingKey === `stop:${test.test_id}`;
-            const starting = savingKey === `start:${test.test_id}`;
+            const stopping = savingKey === `stop:${id}`;
+            const starting = savingKey === `start:${id}`;
             return (
-              <tr key={test.test_id} className="align-top">
+              <tr key={id} className="align-top">
                 <td className={TABLE_CELL}>
-                  <div className="font-medium text-gray-900">{test.name}</div>
-                  <code className="text-[11px] text-gray-500">{test.test_id}</code>
-                  {test.notes ? (
+                  <div className="font-medium text-gray-900">{experiment.name}</div>
+                  <code className="text-[11px] text-gray-500">{id}</code>
+                  <span className="ml-1.5 text-[11px] text-gray-400">v{experiment.version}</span>
+                  {experiment.notes ? (
                     <p
                       className="mt-0.5 max-w-xs truncate text-[11px] text-gray-500"
-                      title={test.notes}
+                      title={experiment.notes}
                     >
-                      {test.notes}
+                      {experiment.notes}
                     </p>
                   ) : null}
                 </td>
                 <td className={TABLE_CELL}>
                   <div>
-                    <span className="tabular-nums">{formatPercent(test.rate)}</span> of{' '}
-                    <code className="text-[12px]">{test.source_model}</code>
+                    <span className="tabular-nums">{formatPercent(experiment.rate)}</span> of{' '}
+                    <code className="text-[12px]">{experiment.source_model}</code>
                   </div>
-                  <div className="text-[12px] text-gray-500">
-                    to{' '}
+                  <div className="text-[11px] text-gray-500">
+                    {surfacesLabel(experiment.filters.surfaces, EXPERIMENT_SURFACES)}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] text-gray-500">
+                    <span className={`${PILL} bg-indigo-50 text-indigo-700`}>
+                      {labelOf(KIND_LABELS, experiment.variant.kind)}
+                    </span>
                     <code className="text-[12px]">
-                      {targetLabel(test.target, test.source_model)}
+                      {variantLabel(experiment.variant, experiment.source_model)}
                     </code>
                   </div>
-                  {test.warnings.length > 0 ? (
+                  {experiment.warnings.length > 0 ? (
                     <div className="mt-1 flex flex-wrap gap-1">
-                      {test.warnings.map((warning) => (
+                      {experiment.warnings.map((warning) => (
                         <span
                           key={warning}
                           className={`${PILL} bg-amber-50 text-amber-800`}
@@ -826,40 +871,35 @@ function TestsTable({
                   ) : null}
                 </td>
                 <td className={TABLE_CELL}>
-                  <StatusCell test={test} />
+                  <StatusCell experiment={experiment} />
                 </td>
                 <td className={TABLE_CELL}>
-                  <TodayCell test={test} />
+                  <TodayCell experiment={experiment} />
                 </td>
                 <td className={`${TABLE_CELL} whitespace-nowrap`}>
-                  {formatWhen(test.expires_at)}
-                  {hasExpired(test) ? (
+                  {formatWhen(experiment.expires_at)}
+                  {hasExpired(experiment) ? (
                     <div className="text-[11px] text-gray-500">passed</div>
                   ) : null}
                 </td>
                 <td className={`${TABLE_CELL} whitespace-nowrap text-right`}>
-                  <button
-                    type="button"
-                    className={ROW_ACTION}
-                    aria-pressed={resultsFor === test.test_id}
-                    onClick={() => onResults(test)}
-                  >
-                    {resultsFor === test.test_id ? 'Hide results' : 'Results'}
-                  </button>
+                  <Link href={experimentResultsHref(id)} prefetch={false} className={ROW_ACTION}>
+                    Results
+                  </Link>
                   <button
                     type="button"
                     className={ROW_ACTION}
                     disabled={busy}
-                    onClick={() => onEdit(test)}
+                    onClick={() => onEdit(experiment)}
                   >
                     Edit
                   </button>
-                  {test.state === 'running' ? (
+                  {experiment.state === 'running' ? (
                     <button
                       type="button"
                       className={ROW_ACTION}
                       disabled={busy}
-                      onClick={() => onStop(test)}
+                      onClick={() => onStop(experiment)}
                     >
                       {stopping ? 'Stopping…' : 'Stop'}
                     </button>
@@ -868,7 +908,7 @@ function TestsTable({
                       type="button"
                       className={ROW_ACTION}
                       disabled={busy}
-                      onClick={() => onStart(test)}
+                      onClick={() => onStart(experiment)}
                     >
                       {starting ? 'Starting…' : 'Start'}
                     </button>
@@ -877,7 +917,7 @@ function TestsTable({
                     type="button"
                     className={ROW_ACTION_DANGER}
                     disabled={busy}
-                    onClick={() => onDelete(test)}
+                    onClick={() => onDelete(experiment)}
                   >
                     Delete
                   </button>
@@ -888,55 +928,5 @@ function TestsTable({
         </tbody>
       </table>
     </div>
-  );
-}
-
-/** One test's comparison and samples, over one window. */
-function TrafficMirrorResults({ test, onClose }: { test: TrafficMirrorTest; onClose: () => void }) {
-  const [hours, setHours] = useState<TrafficMirrorSummaryHours>(24);
-  return (
-    <AdminSection
-      title={`Results: ${test.name}`}
-      description={
-        <>
-          The user&apos;s request against its copy to{' '}
-          <code className="text-[12px]">{targetLabel(test.target, test.source_model)}</code>, over
-          the samples of the window. A window never reaches back before the test was created.
-        </>
-      }
-      actions={
-        <>
-          <div
-            role="group"
-            aria-label="Results window"
-            className="inline-flex overflow-hidden rounded-lg border border-gray-200 bg-white"
-          >
-            {SUMMARY_WINDOW_OPTIONS.map((option) => (
-              <button
-                key={option.hours}
-                type="button"
-                aria-pressed={hours === option.hours}
-                onClick={() => setHours(option.hours)}
-                className={`px-3 py-1 text-[12px] font-medium transition ${
-                  hours === option.hours
-                    ? 'bg-gray-900 text-white'
-                    : 'text-gray-600 hover:bg-gray-50'
-                }`}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          <button type="button" className={BUTTON_SECONDARY} onClick={onClose}>
-            Close
-          </button>
-        </>
-      }
-    >
-      <div className="space-y-6">
-        <TrafficMirrorSummaryPanel testId={test.test_id} hours={hours} />
-        <TrafficMirrorPairsPanel testId={test.test_id} hours={hours} />
-      </div>
-    </AdminSection>
   );
 }

@@ -3,23 +3,16 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 
-import {
-  ROUTING_MIRRORS_PATH,
-  ROUTING_MODELS_PATH,
-  ROUTING_PATH,
-} from '@/components/features/admin/routingRoutes';
+import { ROUTING_MODELS_PATH, ROUTING_PATH } from '@/components/features/admin/routingRoutes';
 
 /**
  * The Routing tab's pages: the routes, where a model is created and its
- * providers and weights are set; the model catalog with the overrides that
- * apply on top of it; and the mirror tests, which copy a sampled share of a
- * model's requests to a second target. Each has its own address, so a link
- * opens it.
+ * providers and weights are set, and the model catalog with the overrides
+ * that apply on top of it. Each has its own address, so a link opens it.
  */
 const SECTIONS = [
   { href: ROUTING_PATH, label: 'Routes' },
   { href: ROUTING_MODELS_PATH, label: 'Models' },
-  { href: ROUTING_MIRRORS_PATH, label: 'Mirrors' },
 ] as const;
 
 /** The segmented control above every Routing page. */
@@ -31,8 +24,8 @@ export function RoutingSectionNav() {
       className="mb-4 inline-flex overflow-hidden rounded-lg border border-gray-200 bg-white"
     >
       {SECTIONS.map(({ href, label }) => {
-        // Routes owns only its own address; Models and Mirrors also own the
-        // addresses below them.
+        // Routes owns only its own address; Models also owns the addresses
+        // below it.
         const isActive =
           pathname === href || (href !== ROUTING_PATH && pathname.startsWith(`${href}/`));
         return (

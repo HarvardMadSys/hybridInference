@@ -3329,84 +3329,105 @@ export async function clearOffloadRoute(modelId: string): Promise<ModelOffloadRo
 }
 
 // ========================================
-// Traffic mirroring — copy a sampled share of a model's requests to a second
-// target, discard the copy's answer, and compare the two outcomes
+// Experiments — run a sampled share of a model's requests a second time, in
+// shadow, with one part of the gateway changed, and compare the two outcomes
 // ========================================
 
-const TRAFFIC_MIRRORS_PATH = '/admin/routing/traffic-mirrors';
+const EXPERIMENTS_PATH = '/admin/experiments';
 
 /**
- * Where a mirror test sends its copies. `route`: the route `route_id` of
+ * Where an engine variant sends the shadow. `route`: the route `route_id` of
  * `model`, whatever its weight; without a `route_id` (only for a model other
- * than the source) each copy takes a weighted pick among the model's routes
+ * than the source) each shadow takes a weighted pick among the model's routes
  * with a weight above 0. `router`: `model`'s own router picks, as for its own
- * traffic; `model` must then be another model, one only administrators may use.
+ * traffic; `model` must then be another model, one only administrators may
+ * use, none of whose routes shares an endpoint id with a route users reach.
  */
-export interface TrafficMirrorTarget {
+export interface ExperimentTarget {
   mode: 'route' | 'router';
   model: string;
   route_id: string | null;
 }
 
-export type TrafficMirrorSampleBy = 'conversation' | 'caller' | 'request';
-export type TrafficMirrorStreamFilter = 'any' | 'stream' | 'non_stream';
-export type TrafficMirrorSourceFilter = 'interactive' | 'batch' | 'any';
+/**
+ * What an experiment's shadow changes: a kind, and that kind's fields.
+ * `engine`, the one kind so far, sends the shadow to `target`; everything
+ * before the upstream call runs as it did for the user's request.
+ */
+export interface ExperimentVariant {
+  kind: 'engine';
+  target: ExperimentTarget;
+}
 
-/** Which sampled requests a test may copy. An empty `include_roles` takes every role. */
-export interface TrafficMirrorFilters {
+export type ExperimentSampleBy = 'conversation' | 'caller' | 'request';
+export type ExperimentStreamFilter = 'any' | 'stream' | 'non_stream';
+export type ExperimentSourceFilter = 'interactive' | 'batch' | 'any';
+
+/** The APIs an experiment may copy requests from, in the order the console lists them. */
+export const EXPERIMENT_SURFACES = ['chat', 'completions', 'responses'] as const;
+export type ExperimentSurface = (typeof EXPERIMENT_SURFACES)[number];
+
+/**
+ * Which sampled requests an experiment may run in shadow. An empty
+ * `include_roles` takes every role; `surfaces` names the APIs whose requests
+ * may be copied.
+ */
+export interface ExperimentFilters {
   include_roles: Role[];
   exclude_roles: Role[];
   exclude_users: string[];
   exclude_projects: string[];
   exclude_organizations: string[];
   research_consent_only: boolean;
-  stream: TrafficMirrorStreamFilter;
-  source: TrafficMirrorSourceFilter;
+  stream: ExperimentStreamFilter;
+  source: ExperimentSourceFilter;
   max_prompt_chars: number | null;
+  surfaces: ExperimentSurface[];
 }
 
 /**
- * How much a test may copy; `null` is no cap. `max_in_flight` counts the copies
- * one gateway process runs at once; the daily caps count the copies of the
- * current UTC day across processes.
+ * How much an experiment may run in shadow; `null` is no cap. `max_in_flight`
+ * counts the shadows one gateway process runs at once; the daily caps count
+ * the shadows of the current UTC day across processes.
  */
-export interface TrafficMirrorCaps {
+export interface ExperimentCaps {
   max_in_flight: number;
   daily_budget_usd: number | null;
   daily_requests: number | null;
   timeout_s: number;
 }
 
-/** A test's copies since the start of the current UTC day. */
-export interface TrafficMirrorSpend {
+/** An experiment's shadows since the start of the current UTC day. */
+export interface ExperimentSpend {
   cost_usd: number;
-  mirrored: number;
+  copied: number;
 }
 
 /**
- * Why a test copies nothing now: `stopped`, `expired`, `mirroring_disabled`
- * (the kill switch is off), `target_unavailable` (`target_problem` says why)
- * or `snapshot_stale` (the process has not read the tests for a minute).
+ * Why an experiment runs nothing in shadow now: `stopped`, `expired`,
+ * `experiments_disabled` (the kill switch is off), `variant_unavailable`
+ * (`variant_problem` says why) or `snapshot_stale` (the process has not read
+ * the experiments for a minute).
  */
-export type TrafficMirrorInactiveReason =
+export type ExperimentInactiveReason =
   | 'stopped'
   | 'expired'
-  | 'mirroring_disabled'
-  | 'target_unavailable'
+  | 'experiments_disabled'
+  | 'variant_unavailable'
   | 'snapshot_stale';
 
-/** One mirror test as stored, and what the gateway does with it now. */
-export interface TrafficMirrorTest {
-  test_id: string;
+/** One experiment as stored, and what the gateway does with it now. */
+export interface Experiment {
+  experiment_id: string;
   name: string;
   notes: string;
   source_model: string;
-  target: TrafficMirrorTarget;
+  variant: ExperimentVariant;
   rate: number;
-  sample_by: TrafficMirrorSampleBy;
+  sample_by: ExperimentSampleBy;
   salt: string;
-  filters: TrafficMirrorFilters;
-  caps: TrafficMirrorCaps;
+  filters: ExperimentFilters;
+  caps: ExperimentCaps;
   priority: 'lowest' | 'faithful';
   store_text: boolean;
   state: 'running' | 'stopped';
@@ -3417,45 +3438,52 @@ export interface TrafficMirrorTest {
   created_by: string | null;
   updated_at: string | null;
   updated_by: string | null;
-  /** Whether the process that answered copies the test's samples now. */
+  /** Whether the process that answered runs the experiment's samples in shadow now. */
   active: boolean;
-  inactive_reason: TrafficMirrorInactiveReason | string | null;
-  target_problem: string | null;
+  inactive_reason: ExperimentInactiveReason | string | null;
+  variant_problem: string | null;
   /**
    * What to know before running it: `new_upstream`, `staging_target`,
    * `text_not_stored`, `circuit_open` and `unpriced_target`.
    */
   warnings: string[];
-  /** The endpoints the target reaches now. */
-  target_endpoints: string[];
-  /** The per-process in-flight cap the test runs with (2 at most with shared capacity). */
+  /** The endpoint ids a shadow may be sent to now. */
+  shadow_endpoints: string[];
+  /** The per-process in-flight cap the experiment runs with (2 at most with shared capacity). */
   effective_max_in_flight: number;
   /** Whether the process that answered runs the stored version. */
   applied_here: boolean;
+  /**
+   * The writes of the experiment's shadows that the answering process's
+   * isolation guards stopped since it started, by kind (`api_log`, `spend`,
+   * `shared_spend`, `response_save`, `rejection`). Each is a wiring fault to
+   * report; none should ever happen.
+   */
+  isolation_breaches: Record<string, number>;
   /** Null when the spend could not be read. */
-  spend_today: TrafficMirrorSpend | null;
+  spend_today: ExperimentSpend | null;
 }
 
-/** A stored test this release cannot read. It never runs; delete it. */
-export interface UnreadableTrafficMirror {
-  test_id: string;
+/** A stored experiment this release cannot read. It never runs; delete it. */
+export interface UnreadableExperiment {
+  experiment_id: string;
   reason: string;
   updated_at: string | null;
   updated_by: string | null;
 }
 
-/** The global mirroring settings: the kill switch and two limits. */
-export interface TrafficMirrorSettings {
+/** The global experiment settings: the kill switch and two limits. */
+export interface ExperimentSettings {
   enabled: boolean;
-  /** Copies one gateway process runs at once, over every test. */
+  /** Shadows one gateway process runs at once, over every experiment. */
   max_in_flight: number;
   /** How many days results are kept. */
   retention_days: number;
 }
 
-/** What a test may be set to, for the form. */
-export interface TrafficMirrorLimits {
-  max_tests: number;
+/** What an experiment may be set to, for the form. */
+export interface ExperimentLimits {
+  max_experiments: number;
   max_running_per_source: number;
   default_expiry_days: number;
   max_expiry_days: number;
@@ -3466,32 +3494,32 @@ export interface TrafficMirrorLimits {
   text_storage_available: boolean;
 }
 
-export interface ListTrafficMirrorsResponse {
-  settings: TrafficMirrorSettings;
-  /** False when the process that answered has not read the tests for a minute. */
+export interface ListExperimentsResponse {
+  settings: ExperimentSettings;
+  /** False when the process that answered has not read the experiments for a minute. */
   snapshot_fresh: boolean;
-  tests: TrafficMirrorTest[];
-  unreadable: UnreadableTrafficMirror[];
-  limits: TrafficMirrorLimits;
+  experiments: Experiment[];
+  unreadable: UnreadableExperiment[];
+  limits: ExperimentLimits;
 }
 
 /**
- * Create or replace one test. `expected_version` is the version the edit
- * started from, or `null` to create a test that does not exist yet. A `null`
- * `salt` or `expires_at` keeps the stored one (a new test gets a fresh salt and
- * runs for the default expiry).
+ * Create or replace one experiment. `expected_version` is the version the edit
+ * started from, or `null` to create an experiment that does not exist yet. A
+ * `null` `salt` or `expires_at` keeps the stored one (a new experiment gets a
+ * fresh salt and runs for the default expiry).
  */
-export interface SaveTrafficMirrorPayload {
+export interface SaveExperimentPayload {
   expected_version: number | null;
   name: string;
   notes: string;
   source_model: string;
-  target: TrafficMirrorTarget;
+  variant: ExperimentVariant;
   rate: number;
-  sample_by: TrafficMirrorSampleBy;
+  sample_by: ExperimentSampleBy;
   salt: string | null;
-  filters: TrafficMirrorFilters;
-  caps: TrafficMirrorCaps;
+  filters: ExperimentFilters;
+  caps: ExperimentCaps;
   priority: 'lowest' | 'faithful';
   store_text: boolean;
   state: 'running' | 'stopped';
@@ -3499,15 +3527,15 @@ export interface SaveTrafficMirrorPayload {
   allow_shared_capacity: boolean;
 }
 
-export interface DeleteTrafficMirrorResponse {
-  test_id: string;
+export interface DeleteExperimentResponse {
+  experiment_id: string;
   deleted: boolean;
-  /** False when the test had more results than one request deletes; the retention job removes the rest. */
+  /** False when the experiment had more results than one request deletes; the retention job removes the rest. */
   results_deleted: boolean;
 }
 
 /** One arm's distribution of a measurement. */
-export interface TrafficMirrorArmStats {
+export interface ExperimentArmStats {
   n: number;
   mean: number | null;
   p50: number | null;
@@ -3515,8 +3543,8 @@ export interface TrafficMirrorArmStats {
   p99: number | null;
 }
 
-/** The paired difference, copy minus user's request, over the samples both served. */
-export interface TrafficMirrorDeltaStats {
+/** The paired difference, shadow minus the user's request, over the samples both served. */
+export interface ExperimentDeltaStats {
   n: number;
   mean: number | null;
   median: number | null;
@@ -3524,48 +3552,60 @@ export interface TrafficMirrorDeltaStats {
   ci95_high: number | null;
 }
 
-export interface TrafficMirrorMetric {
-  primary: TrafficMirrorArmStats;
-  mirror: TrafficMirrorArmStats;
-  delta: TrafficMirrorDeltaStats;
+export interface ExperimentMetric {
+  primary: ExperimentArmStats;
+  shadow: ExperimentArmStats;
+  delta: ExperimentDeltaStats;
 }
 
-export interface TrafficMirrorBreakdownRow {
+export interface ExperimentBreakdownRow {
   key: string | null;
   samples: number;
   both_ok: number;
   primary_failed: number;
-  mirror_failed: number;
+  shadow_failed: number;
   declined: number;
   latency_delta_ms: number | null;
   ttft_delta_ms: number | null;
 }
 
-export interface TrafficMirrorBucket {
+export interface ExperimentBucket {
   start: string;
   samples: number;
   declined: number;
-  mirror_ok: number;
-  mirror_failed: number;
+  shadow_ok: number;
+  shadow_failed: number;
   primary_failed: number;
   both_ok: number;
   primary_latency_p50: number | null;
-  mirror_latency_p50: number | null;
+  shadow_latency_p50: number | null;
   primary_ttft_p50: number | null;
-  mirror_ttft_p50: number | null;
+  shadow_ttft_p50: number | null;
+}
+
+/** How many samples one version of an experiment took, and when. */
+export interface ExperimentVersionCount {
+  version: number;
+  samples: number;
+  first_at: string;
+  last_at: string;
 }
 
 /** The windows a summary covers, in hours. */
-export const TRAFFIC_MIRROR_SUMMARY_HOURS = [1, 6, 24, 168, 720] as const;
-export type TrafficMirrorSummaryHours = (typeof TRAFFIC_MIRROR_SUMMARY_HOURS)[number];
+export const EXPERIMENT_SUMMARY_HOURS = [1, 6, 24, 168, 720] as const;
+export type ExperimentSummaryHours = (typeof EXPERIMENT_SUMMARY_HOURS)[number];
 
 /**
- * The comparison of one test's two arms over a window. The window starts
- * `hours` ago, or when the test was created if that is later. `generated_at`
- * says how old a cached summary is.
+ * The comparison of one experiment's two arms over a window. The window starts
+ * `hours` ago, or when the experiment was created if that is later.
+ * `generated_at` says how old a cached summary is. `version` is the version
+ * the summary was narrowed to, or null for every version; `versions` lists the
+ * versions that took samples in the window.
  */
-export interface TrafficMirrorSummary {
-  test_id: string;
+export interface ExperimentSummary {
+  experiment_id: string;
+  version: number | null;
+  versions: ExperimentVersionCount[];
   hours: number;
   since: string;
   until: string;
@@ -3574,41 +3614,41 @@ export interface TrafficMirrorSummary {
   counts: {
     sampled: number;
     declined: number;
-    mirrored: number;
+    copied: number;
     primary_missing: number;
-    mirror_missing: number;
+    shadow_missing: number;
   };
   outcomes: {
     both_ok: number;
-    primary_ok_mirror_failed: number;
-    primary_failed_mirror_ok: number;
+    primary_ok_shadow_failed: number;
+    primary_failed_shadow_ok: number;
     both_failed: number;
     aborted: number;
   };
   success: {
     n: number;
     primary_rate: number | null;
-    mirror_rate: number | null;
+    shadow_rate: number | null;
     delta: number | null;
     ci95_low: number | null;
     ci95_high: number | null;
   };
   /** By measurement: `latency_ms`, `ttft_ms`, `completion_tokens`, `response_chars`, `cost_usd`. */
-  metrics: Record<string, TrafficMirrorMetric>;
+  metrics: Record<string, ExperimentMetric>;
   answers: { compared: number; identical: number; finish_reasons_differ: number };
-  cost: { mirror_usd: number; primary_usd: number };
+  cost: { shadow_usd: number; primary_usd: number };
   declines: Array<{ reason: string | null; count: number }>;
-  mirror_statuses: Array<{ status: string | null; error_class: string | null; count: number }>;
-  /** By dimension: `stream`, `primary_endpoint`, `mirror_endpoint`. */
-  breakdowns: Record<string, TrafficMirrorBreakdownRow[]>;
-  buckets: TrafficMirrorBucket[];
+  shadow_statuses: Array<{ status: string | null; error_class: string | null; count: number }>;
+  /** By dimension: `surface`, `stream`, `primary_endpoint`, `shadow_endpoint`. */
+  breakdowns: Record<string, ExperimentBreakdownRow[]>;
+  buckets: ExperimentBucket[];
 }
 
 /** What a page of samples can be narrowed to. */
-export type TrafficMirrorOutcomeFilter =
+export type ExperimentOutcomeFilter =
   | 'all'
   | 'both_ok'
-  | 'mirror_failed'
+  | 'shadow_failed'
   | 'primary_failed'
   | 'both_failed'
   | 'declined'
@@ -3617,7 +3657,7 @@ export type TrafficMirrorOutcomeFilter =
   | 'answers_differ';
 
 /** What the user's request did for one sample: the answer the user got. */
-export interface TrafficMirrorPrimaryArm {
+export interface ExperimentPrimaryArm {
   status_code: number | null;
   endpoint_id: string | null;
   served_model_id: string | null;
@@ -3633,19 +3673,26 @@ export interface TrafficMirrorPrimaryArm {
   response_chars: number | null;
 }
 
-/** What the copy did for one sample; `status` is how it ended. */
-export interface TrafficMirrorCopyArm extends TrafficMirrorPrimaryArm {
+/** What the shadow did for one sample; `status` is how it ended. */
+export interface ExperimentShadowArm extends ExperimentPrimaryArm {
   status: string | null;
   error_class: string | null;
   started_after_ms: number | null;
 }
 
-/** One sampled request, both arms side by side. */
-export interface TrafficMirrorSample {
+/**
+ * One sampled request, both arms side by side. `shadow_request_id` names the
+ * sample; `primary_request_id` is the user's request id in the request log,
+ * null until it is known. `target_*` describe an engine variant's target, as
+ * the sample ran it.
+ */
+export interface ExperimentSample {
   id: number;
   created_at: string;
-  primary_request_id: string;
-  mirror_request_id: string | null;
+  experiment_version: number;
+  variant_kind: string;
+  shadow_request_id: string;
+  primary_request_id: string | null;
   source_model: string;
   surface: string;
   stream: boolean;
@@ -3655,31 +3702,31 @@ export interface TrafficMirrorSample {
   role: string | null;
   prompt_chars: number | null;
   decline_reason: string | null;
-  mirror_mode: string;
-  mirror_target_model: string;
-  mirror_route_id: string | null;
-  primary: TrafficMirrorPrimaryArm;
-  mirror: TrafficMirrorCopyArm;
+  target_mode: string | null;
+  target_model: string | null;
+  target_route_id: string | null;
+  primary: ExperimentPrimaryArm;
+  shadow: ExperimentShadowArm;
   /** Compares the two answers' keyed hashes; null unless both arms answered. */
   answers_identical: boolean | null;
   has_text: boolean;
-  /** Returned only by {@link getTrafficMirrorPair}, where any text was kept. */
+  /** Returned only by {@link getExperimentPair}, where any text was kept. */
   text?: {
     prompt: string | null;
     primary_response: string | null;
-    mirror_response: string | null;
+    shadow_response: string | null;
   } | null;
   metadata: Record<string, unknown>;
 }
 
-export interface TrafficMirrorSamplesResponse {
-  test_id: string;
-  samples: TrafficMirrorSample[];
+export interface ExperimentSamplesResponse {
+  experiment_id: string;
+  samples: ExperimentSample[];
   next_cursor: string | null;
 }
 
-function trafficMirrorPath(testId: string, rest = ''): string {
-  return `${TRAFFIC_MIRRORS_PATH}/${encodeURIComponent(testId)}${rest}`;
+function experimentPath(experimentId: string, rest = ''): string {
+  return `${EXPERIMENTS_PATH}/${encodeURIComponent(experimentId)}${rest}`;
 }
 
 /** The password, only when one was given: an empty one says a code or a fresh single sign-on confirms. */
@@ -3687,107 +3734,119 @@ function withPassword(password: string | undefined): { password?: string } {
   return password !== undefined ? { password } : {};
 }
 
-/** Every mirror test, the global settings, the unreadable rows, and the form's limits. */
-export async function listTrafficMirrors(): Promise<ListTrafficMirrorsResponse> {
-  const resp = await fetchWithAuth(API_BASE, TRAFFIC_MIRRORS_PATH);
-  return jsonOrThrow<ListTrafficMirrorsResponse>(resp);
+/** Every experiment, the global settings, the unreadable rows, and the form's limits. */
+export async function listExperiments(): Promise<ListExperimentsResponse> {
+  const resp = await fetchWithAuth(API_BASE, EXPERIMENTS_PATH);
+  return jsonOrThrow<ListExperimentsResponse>(resp);
 }
 
 /**
- * Change some of the global settings. Turning mirroring on, or raising a limit,
- * answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
+ * Change some of the global settings. Turning experiments on, or raising a
+ * limit, answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
  */
-export async function updateTrafficMirrorSettings(
-  changes: Partial<TrafficMirrorSettings>,
+export async function updateExperimentSettings(
+  changes: Partial<ExperimentSettings>,
   password?: string,
-): Promise<TrafficMirrorSettings> {
-  const resp = await fetchWithAuth(API_BASE, `${TRAFFIC_MIRRORS_PATH}/settings`, {
+): Promise<ExperimentSettings> {
+  const resp = await fetchWithAuth(API_BASE, `${EXPERIMENTS_PATH}/settings`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...changes, ...withPassword(password) }),
   });
-  return jsonOrThrow<TrafficMirrorSettings>(resp);
+  return jsonOrThrow<ExperimentSettings>(resp);
 }
 
-export async function getTrafficMirror(testId: string): Promise<TrafficMirrorTest> {
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId));
-  return jsonOrThrow<TrafficMirrorTest>(resp);
+export async function getExperiment(experimentId: string): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId));
+  return jsonOrThrow<Experiment>(resp);
 }
 
 /**
- * Create a test, or replace the version `payload.expected_version` names (409
- * when it changed). A save that starts the test, or copies more or elsewhere,
- * answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
+ * Create an experiment, or replace the version `payload.expected_version` names
+ * (409 when it changed). A save that starts the experiment, or runs more, or
+ * something else, in shadow answers `ADMIN_CONFIRMATION_REQUIRED` until it is
+ * sent with `password`.
  */
-export async function saveTrafficMirror(
-  testId: string,
-  payload: SaveTrafficMirrorPayload,
+export async function saveExperiment(
+  experimentId: string,
+  payload: SaveExperimentPayload,
   password?: string,
-): Promise<TrafficMirrorTest> {
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId), {
+): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId), {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...payload, ...withPassword(password) }),
   });
-  return jsonOrThrow<TrafficMirrorTest>(resp);
+  return jsonOrThrow<Experiment>(resp);
 }
 
-/** Stop a test; never asks for confirmation. */
-export async function stopTrafficMirror(testId: string): Promise<TrafficMirrorTest> {
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, '/stop'), {
+/** Stop an experiment; never asks for confirmation. */
+export async function stopExperiment(experimentId: string): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, '/stop'), {
     method: 'POST',
   });
-  return jsonOrThrow<TrafficMirrorTest>(resp);
+  return jsonOrThrow<Experiment>(resp);
 }
 
-/** Delete a test (or an unreadable row) and its results; never asks for confirmation. */
-export async function deleteTrafficMirror(testId: string): Promise<DeleteTrafficMirrorResponse> {
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId), { method: 'DELETE' });
-  return jsonOrThrow<DeleteTrafficMirrorResponse>(resp);
+/** Delete an experiment (or an unreadable row) and its results; never asks for confirmation. */
+export async function deleteExperiment(experimentId: string): Promise<DeleteExperimentResponse> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId), { method: 'DELETE' });
+  return jsonOrThrow<DeleteExperimentResponse>(resp);
 }
 
-/** Compare a test's two arms over the last `hours`; `refresh` skips the 20-second cache. */
-export async function getTrafficMirrorSummary(
-  testId: string,
-  { hours = 24, refresh = false }: { hours?: TrafficMirrorSummaryHours; refresh?: boolean } = {},
-): Promise<TrafficMirrorSummary> {
+/**
+ * Compare an experiment's two arms over the last `hours`. `version` counts only
+ * the samples taken under that version; `refresh` skips the 20-second cache.
+ */
+export async function getExperimentSummary(
+  experimentId: string,
+  {
+    hours = 24,
+    version = null,
+    refresh = false,
+  }: { hours?: ExperimentSummaryHours; version?: number | null; refresh?: boolean } = {},
+): Promise<ExperimentSummary> {
   const params = new URLSearchParams({ hours: String(hours) });
+  if (version !== null) params.set('version', String(version));
   if (refresh) params.set('refresh', 'true');
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, `/summary?${params}`));
-  return jsonOrThrow<TrafficMirrorSummary>(resp);
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/summary?${params}`));
+  return jsonOrThrow<ExperimentSummary>(resp);
 }
 
-/** A page of a test's samples, newest first, without their text. */
-export async function listTrafficMirrorPairs(
-  testId: string,
+/** A page of an experiment's samples, newest first, without their text. */
+export async function listExperimentPairs(
+  experimentId: string,
   {
     outcome = 'all',
     limit,
     cursor,
     hours,
+    version = null,
   }: {
-    outcome?: TrafficMirrorOutcomeFilter;
+    outcome?: ExperimentOutcomeFilter;
     limit?: number;
     cursor?: string | null;
     hours?: number;
+    version?: number | null;
   } = {},
-): Promise<TrafficMirrorSamplesResponse> {
+): Promise<ExperimentSamplesResponse> {
   const params = new URLSearchParams({ outcome });
   if (limit !== undefined) params.set('limit', String(limit));
   if (cursor) params.set('cursor', cursor);
   if (hours !== undefined) params.set('hours', String(hours));
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, `/pairs?${params}`));
-  return jsonOrThrow<TrafficMirrorSamplesResponse>(resp);
+  if (version !== null) params.set('version', String(version));
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/pairs?${params}`));
+  return jsonOrThrow<ExperimentSamplesResponse>(resp);
 }
 
-/** One sample, by the user's request id, with its text if any was kept. */
-export async function getTrafficMirrorPair(
-  testId: string,
-  requestId: string,
-): Promise<TrafficMirrorSample> {
-  const params = new URLSearchParams({ request_id: requestId });
-  const resp = await fetchWithAuth(API_BASE, trafficMirrorPath(testId, `/pair?${params}`));
-  return jsonOrThrow<TrafficMirrorSample>(resp);
+/** One sample, by its shadow's request id, with its text if any was kept. */
+export async function getExperimentPair(
+  experimentId: string,
+  shadowRequestId: string,
+): Promise<ExperimentSample> {
+  const params = new URLSearchParams({ shadow_request_id: shadowRequestId });
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/pair?${params}`));
+  return jsonOrThrow<ExperimentSample>(resp);
 }
 
 export async function listRoutewiseSettings(

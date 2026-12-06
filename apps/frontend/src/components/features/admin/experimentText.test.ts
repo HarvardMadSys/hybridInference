@@ -10,17 +10,19 @@ import {
   formatUsd,
   hasExpired,
   labelOf,
+  surfacesLabel,
   targetLabel,
-} from './trafficMirrorText';
+  variantLabel,
+} from './experimentText';
 
-describe('trafficMirrorText', () => {
+describe('experimentText', () => {
   it('names a known code, and shows an unknown one as sent', () => {
     expect(labelOf(DECLINE_REASON_LABELS, 'daily_budget')).toBe('Daily budget reached');
     expect(labelOf(DECLINE_REASON_LABELS, 'from_a_newer_gateway')).toBe('from_a_newer_gateway');
     expect(labelOf(DECLINE_REASON_LABELS, null)).toBe('—');
   });
 
-  it("says where a test's copies go", () => {
+  it("says where an engine variant's shadows go", () => {
     expect(targetLabel({ mode: 'route', model: 'glm', route_id: 'glm:b' }, 'glm')).toBe('glm:b');
     expect(targetLabel({ mode: 'route', model: 'qwen', route_id: 'qwen:a' }, 'glm')).toBe(
       'qwen · qwen:a',
@@ -31,6 +33,27 @@ describe('trafficMirrorText', () => {
     expect(targetLabel({ mode: 'router', model: 'qwen', route_id: null }, 'glm')).toBe(
       'qwen (its router)',
     );
+    expect(
+      variantLabel(
+        { kind: 'engine', target: { mode: 'route', model: 'glm', route_id: 'glm:b' } },
+        'glm',
+      ),
+    ).toBe('glm:b');
+  });
+
+  it('names a variant of a kind this release does not know by its kind', () => {
+    const variant = { kind: 'gateway', target: null } as unknown as Parameters<
+      typeof variantLabel
+    >[0];
+    expect(variantLabel(variant, 'glm')).toBe('gateway');
+  });
+
+  it('names the APIs an experiment copies, in the order the console lists them', () => {
+    const every = ['chat', 'completions', 'responses'];
+    expect(surfacesLabel(['responses', 'chat', 'completions'], every)).toBe('Every API');
+    expect(surfacesLabel(['responses', 'chat'], every)).toBe('Chat completions, Responses');
+    expect(surfacesLabel(['messages', 'chat'], every)).toBe('Chat completions, messages');
+    expect(surfacesLabel([], every)).toBe('—');
   });
 
   it('formats shares, differences in points, durations and costs', () => {
@@ -56,7 +79,7 @@ describe('trafficMirrorText', () => {
     expect(formatInterval(null, 35, formatMs)).toBe('—');
   });
 
-  it('tells an expired test from one still to run', () => {
+  it('tells an expired experiment from one still to run', () => {
     const now = Date.parse('2026-12-05T12:00:00Z');
     expect(hasExpired({ expires_at: '2026-12-05T11:59:59Z' }, now)).toBe(true);
     expect(hasExpired({ expires_at: '2026-12-05T12:00:01Z' }, now)).toBe(false);
