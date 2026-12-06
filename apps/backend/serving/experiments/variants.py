@@ -249,7 +249,9 @@ def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory
             continue
         for route in routes:
             user_endpoint_ids.add(route.endpoint_id)
-            if route.weight > 0:
+            # A lab route weighs 0 here, as for every interactive reader, but
+            # its engine serves users' batch work.
+            if route.weight > 0 or is_lab_route(route.adapter):
                 for upstream in upstreams(route.adapter):
                     user_upstreams.setdefault(upstream, set()).add(id(route.adapter))
     return Inventory(

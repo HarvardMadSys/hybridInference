@@ -1527,8 +1527,13 @@ async def execute_chat(
     # lets them into the range and tells that router they may be selected. A
     # model whose only batch routes are lab routes switched off since the worker
     # looked is paused, not refused: the worker gives the item back to wait.
-    lab_routes = ctx.batch is not None and batch_lab_routes(
-        router_exec, model_router_registry, model
+    # An experiment's shadow of a batch item cannot ask which router serves the
+    # model, since its registry answers with the shadow's dispatch, so it takes
+    # the item's lab routes as served: the item already ran under this gate, and
+    # the dispatch drops these routing options, or clears ``batch`` and the
+    # range, before any router reads them (serving.experiments.variants).
+    lab_routes = ctx.batch is not None and (
+        ctx.shadow is not None or batch_lab_routes(router_exec, model_router_registry, model)
     )
     batch_scope = (
         batch_endpoint_scope(router_exec, model, lab_routes=lab_routes)
