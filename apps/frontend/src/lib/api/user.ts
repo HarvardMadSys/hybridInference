@@ -375,6 +375,11 @@ export interface RecentRequestItem {
   cost?: number | null;
   cost_usd?: number | null;
   error?: string | null;
+  /**
+   * The upstream answered "model queued" (a 503): the model was waiting for
+   * capacity and nothing ran. `error` is scrubbed and no longer says so.
+   */
+  model_queued?: boolean;
   routewise?: RouteWiseDecision | null;
   // "embedding" for /v1/embeddings traffic; null/undefined implies a
   // chat/completion request.

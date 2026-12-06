@@ -266,9 +266,9 @@ A draining process still serves every request that reaches it. Its
 `/health/ready` answers 503 with `"reason": "draining"` (`/health` stays 200),
 every response carries `Connection: close`, and idle connections are closed
 after five seconds. It claims no new batch items and runs no scheduled jobs;
-the other process does. It copies no request for a
-[traffic mirror test](traffic-mirroring.md), and cancels the copies still
-running five seconds into the drain.
+the other process does. It copies no request for an
+[experiment](experiments.md), and cancels the shadows still running five
+seconds into the drain.
 
 `blocking` lists what is left:
 
@@ -281,7 +281,7 @@ running five seconds into the drain.
 | `request_log_lost` | A request-log row that was dropped or failed to write since the process started. Never clears |
 | `stream_close_abandoned` | A stream whose close took more than ten seconds and was cut short, so its billing or logging may be incomplete. Never clears |
 | `batch_work_running` | A batch item, validation, sealing, delivery or sweep still running here |
-| `traffic_mirror_unwritten` | A traffic mirror copy still running here, or a result row not yet written. A row that was dropped does not count |
+| `experiments_unwritten` | An experiment's shadow still running here, or a result row not yet written. A row that was dropped does not count |
 | `scheduled_jobs_running` | A scheduled job, or a broadcast still sending |
 | `spend_unwritten` | A cost not yet added to the counters, or, in the shared spend mode, a reservation not yet settled |
 | `spend_unconfirmed` | A cost that waiting will not confirm: one the counters refused, a write with an unknown outcome, or, in the shared spend mode, a quarantined reservation or refused increment. Never clears |
@@ -508,8 +508,8 @@ and sends up to two cards, each an alert type you can mute on its own:
   a configuration backup, adding, removing or changing provider keys and
   definitions, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
-  internal role, starting a mirror test or widening what one copies, and
-  turning traffic mirroring on or raising its limits. Changing a setting that
+  internal role, starting an experiment or widening what one runs, and
+  turning experiments on or raising their limits. Changing a setting that
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or
@@ -543,8 +543,8 @@ after a restart.
 
 ### Daily alert report
 
-Two kinds of alert name something you fix on a provider's side, when you get to
-it, and are no longer paged one by one. They are counted in one **Daily alert
+Three kinds of alert name something you look at when you get to it, mostly on a
+provider's side or a caller's, and are no longer paged one by one. They are counted in one **Daily alert
 report** card (`daily_alert_report`) instead:
 
 - **Concurrency**: a provider circuit that opened because the upstream refused
@@ -555,6 +555,9 @@ report** card (`daily_alert_report`) instead:
   expired or revoked or the account ran out of balance ("Insufficient balance",
   "Please recharge", `insufficient_quota`), and key-pool exhaustion bursts
   (`key_pool_exhaustion_burst`).
+- **Client error**: a burst of client errors relayed from upstreams
+  (`client_error_burst`). They bypass the breaker and are mostly a caller
+  sending malformed requests, so the day's summary is enough.
 
 Every other circuit trip, and every other alert type, pages as before. An
 incident whose firings were all held closes without a recovery message; one
@@ -578,7 +581,7 @@ report off, `daily_report.hour_utc` (0 to 23) moves it, and
 pages everything again and keeps the report. All three apply after a restart.
 
 ```json
-{"daily_report": {"enabled": true, "hour_utc": 13, "report_only": ["concurrency", "credential"]}}
+{"daily_report": {"enabled": true, "hour_utc": 13, "report_only": ["client_error", "concurrency", "credential"]}}
 ```
 
 ## The first admin account

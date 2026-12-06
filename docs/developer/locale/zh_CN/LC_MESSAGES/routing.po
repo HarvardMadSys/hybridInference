@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-09-29 11:45-0400\n"
+"POT-Creation-Date: 2026-12-06 01:56+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -77,16 +77,16 @@ msgid ""
 "[RouteWise](#routewise)."
 msgstr "**`routewise`**：兼顾成本和延迟的选路方式；见 [RouteWise](#routewise)。"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:52
 msgid ""
-"**`nimbus`**: an admission process beside the engine decides whether "
-"the engine takes each request, and the cloud routes take the rest; see "
+"**`nimbus`**: an admission process beside the engine decides whether the "
+"engine takes each request, and the cloud routes take the rest; see "
 "[Nimbus admission](#nimbus-admission)."
 msgstr ""
-"**`nimbus`**：由引擎旁的准入进程决定引擎是否接下每个请求，其余请求交给云端路由；"
-"见 [Nimbus 准入](#nimbus-admission)。"
+"**`nimbus`**：由引擎旁的准入进程决定引擎是否接下每个请求，其余请求交给云端路由；见 [Nimbus 准入](#nimbus-"
+"admission)。"
 
-#: ../developer/routing.md:53
+#: ../developer/routing.md:56
 msgid ""
 "`router_params:` holds the chosen strategy's settings. Admin refuses a "
 "catalog whose `router:` names no registered strategy or whose "
@@ -103,29 +103,29 @@ msgstr ""
 " 指向不存在的策略时也会被拒绝，消息中列出已知的策略。当路由文件把 `default_router` 保留为 `fixed` "
 "时，`ENABLE_ROUTEWISE=true` 会把默认策略改为 `routewise`。"
 
-#: ../developer/routing.md:61
+#: ../developer/routing.md:64
 msgid ""
 "An alias shares its model's router, so a learning router sees the model's"
 " and its aliases' traffic together."
 msgstr "别名与其模型共用同一个 router，所以会学习的 router 会把模型及其别名的流量放在一起看。"
 
-#: ../developer/routing.md:64
+#: ../developer/routing.md:67
 msgid "How `FixedRouter` picks an endpoint"
 msgstr "`FixedRouter` 如何挑选端点"
 
-#: ../developer/routing.md:66
+#: ../developer/routing.md:69
 msgid ""
 "For each request the `fixed` router narrows the model's routes in this "
 "order:"
 msgstr "每来一个请求，`fixed` router 都按下面的顺序逐步筛选模型的路由："
 
-#: ../developer/routing.md:68
+#: ../developer/routing.md:71
 msgid ""
 "**Published route.** A model without a published, non-empty route gets a "
 "404."
 msgstr "**已发布的路由**。没有已发布且非空路由的模型返回 404。"
 
-#: ../developer/routing.md:70
+#: ../developer/routing.md:73
 msgid ""
 "**Modalities.** A request with non-text input keeps only routes whose "
 "`input_modalities` cover it, or raises `AllCircuitsOpenError` naming the "
@@ -134,7 +134,7 @@ msgstr ""
 "**输入模态**。带有非文本输入的请求只保留 `input_modalities` 覆盖该输入的路由，否则抛出 "
 "`AllCircuitsOpenError` 并指明所需的模态。"
 
-#: ../developer/routing.md:73
+#: ../developer/routing.md:76
 msgid ""
 "**Pin.** `X-Route-Pin: <provider-or-endpoint-id>` on "
 "`/v1/chat/completions` selects that route and disables fallback. The "
@@ -144,7 +144,7 @@ msgstr ""
 "**固定路由**。`/v1/chat/completions` 上的 `X-Route-Pin: <provider-or-endpoint-"
 "id>` 会直接选中该路由并关闭回退。网关只对管理员的请求采纳它。匹配不到任何路由的 pin 会抛出 `ProviderPinError`。"
 
-#: ../developer/routing.md:77
+#: ../developer/routing.md:80
 msgid ""
 "**Admission.** Routes with weight `0`, an open circuit or a half-open "
 "test request in flight are dropped; if none is left, "
@@ -155,23 +155,23 @@ msgstr ""
 "**准入**。权重为 `0`、熔断器打开或已有半开试探请求在途的路由会被排除；如果一条都不剩，`AllCircuitsOpenError` "
 "会列出考虑过的端点。模型的卸载路由也会被暂时留出，除非它是唯一剩下的路由（见[排队等待卸载](#queue-wait-offload)）。"
 
-#: ../developer/routing.md:81
+#: ../developer/routing.md:84
 msgid ""
 "**Affinity.** A live pin for this caller and model wins, unless its "
 "endpoint is backlogged (see [Session affinity](#session-affinity))."
 msgstr "**会话亲和**。该调用方和模型有有效的亲和绑定时优先使用，除非对应端点积压过多（见[会话亲和](#session-affinity)）。"
 
-#: ../developer/routing.md:83
+#: ../developer/routing.md:86
 msgid ""
 "**Weighted draw**, biased away from endpoints busy with prefill (see "
 "[Prefill-aware selection](#prefill-aware-selection))."
 msgstr "**按权重抽取**，并避开正忙于 prefill 的端点（见[prefill 感知的选路](#prefill-aware-selection)）。"
 
-#: ../developer/routing.md:86
+#: ../developer/routing.md:89
 msgid "Fallback"
 msgstr "回退"
 
-#: ../developer/routing.md:88
+#: ../developer/routing.md:91
 msgid ""
 "When the selected adapter raises, `FixedRouter` records the failure, "
 "drops the caller's affinity pin and tries the remaining routes in "
@@ -185,7 +185,7 @@ msgstr ""
 "`0` "
 "的路由、无法接受该请求模态的路由，以及熔断器拒绝的路由。第一个成功的路由给出回答；如果所有路由都失败，就抛出主路由的错误，并附上全部尝试记录。卸载路由在一次等待超时后紧接着尝试，其他情况下排在最后。"
 
-#: ../developer/routing.md:95
+#: ../developer/routing.md:98
 msgid "Fallback stops early in four cases:"
 msgstr "以下四种情况会提前停止回退："
 
@@ -251,7 +251,7 @@ msgstr "让一个引擎崩溃的请求通常也会让下一个崩溃；如果每
 msgid "`endpoint_fault_fallback_stopped`, `repeat_fault_skip_breaker`"
 msgstr ""
 
-#: ../developer/routing.md:104
+#: ../developer/routing.md:107
 msgid ""
 "Successful responses carry a `_routing` blob (`provider`, `base_url`, "
 "`endpoint_id`, and `fallback` and `failed_attempts` after a fallback) so "
@@ -265,11 +265,11 @@ msgstr ""
 "chunk 中（`apps/backend/routing/telemetry.py` 中的 `routing_chunk()`），由 "
 "completions router 在转发前去掉。客户端两者都看不到。"
 
-#: ../developer/routing.md:110
+#: ../developer/routing.md:113
 msgid "Endpoint health and circuit breaking"
 msgstr "端点健康与熔断"
 
-#: ../developer/routing.md:112
+#: ../developer/routing.md:115
 msgid ""
 "Every endpoint has a circuit breaker and a running average of its success"
 " rate, shared by all routers in a process. The breaker opens after "
@@ -284,7 +284,7 @@ msgstr ""
 "时，熔断器打开。经过 `CIRCUIT_COOLDOWN_SECONDS` "
 "后，它放行一个试探请求：成功则关闭，失败则再次打开。试探请求在途期间，没有其他路由可走的请求会得到 **503**。"
 
-#: ../developer/routing.md:120
+#: ../developer/routing.md:123
 msgid ""
 "One caller cannot open a circuit alone while the endpoint keeps serving "
 "others. Callers are told apart by their affinity key (API key, inference "
@@ -300,7 +300,7 @@ msgstr ""
 " "
 "`CIRCUIT_CALLER_WINDOW_SECONDS`。宕机期间没有人得到服务，所以其间的每次失败都会计入。没有调用方的失败，以及凭据被拒（401、407），始终计入。"
 
-#: ../developer/routing.md:129
+#: ../developer/routing.md:132
 msgid ""
 "Nor can one caller open a circuit when nobody else is calling, as on a "
 "local model with one active user. A caller's failure that its request "
@@ -400,7 +400,7 @@ msgstr ""
 "单个调用方的失败计入后，如果此后服务过其他调用方，它的重复失败在这么多秒内不计入熔断器。它也决定另一个调用方的失败要有多近（属于当前这串连续失败的不受此限），单个调用方的失败才能让熔断器打开。`0`"
 " 表示不再区分调用方：每次失败都计入，任何失败都能让熔断器打开。"
 
-#: ../developer/routing.md:147
+#: ../developer/routing.md:150
 msgid ""
 "`GET /health/deep` shows each endpoint's availability and circuit state, "
 "and marks an endpoint degraded as soon as a provider rejects the "
@@ -412,7 +412,7 @@ msgstr ""
 "拒绝网关自己的凭据，就立即把该端点标记为降级。这些状态按进程保存：每个 worker 有自己的熔断器。路由文件的 `health_check:` "
 "探测只做报告，从不改变路由。"
 
-#: ../developer/routing.md:152
+#: ../developer/routing.md:155
 msgid ""
 "**For router authors:** `allow_request(endpoint_id)` is a pure predicate,"
 " asked of every candidate. `begin_dispatch(endpoint_id)` is the commit, "
@@ -428,11 +428,11 @@ msgstr ""
 "`end_dispatch(claim)` 释放它。只有这个 claim 能释放半开试探的名额；如果一直没有释放，它会在 "
 "`CIRCUIT_COOLDOWN_SECONDS` 后过期。"
 
-#: ../developer/routing.md:160
+#: ../developer/routing.md:163
 msgid "Routes excluded from selection"
 msgstr "被排除在选路之外的路由"
 
-#: ../developer/routing.md:162
+#: ../developer/routing.md:165
 msgid ""
 "A route whose effective weight is zero is skipped by selection and every "
 "fallback. `GET /health/deep` lists these under `route_exclusions`, one "
@@ -514,7 +514,7 @@ msgstr "模型注册表里的 `weight: 0`"
 msgid "the overlay's `MODEL_CATALOG`"
 msgstr "overlay 的 `MODEL_CATALOG`"
 
-#: ../developer/routing.md:175
+#: ../developer/routing.md:178
 msgid ""
 "`routing_yaml` appears only on a gateway without a database; with one, "
 "the routing file's split never reaches the weights. Exclusions are also "
@@ -529,11 +529,11 @@ msgstr ""
 " `route_weight_zeroed`（`WARNING`），被改权重的路由记录为 "
 "`route_weight_overridden`（`INFO`）。"
 
-#: ../developer/routing.md:182
+#: ../developer/routing.md:185
 msgid "Prefill-aware selection"
 msgstr "prefill 感知的选路"
 
-#: ../developer/routing.md:184
+#: ../developer/routing.md:187
 msgid ""
 "Weights balance request counts, but one large cache-miss prompt can "
 "occupy a replica for minutes. `apps/backend/routing/prefill_load.py` "
@@ -543,7 +543,7 @@ msgstr ""
 "权重平衡的是请求数量，但一个未命中缓存的大提示词就可能占用一个副本好几分钟。`apps/backend/routing/prefill_load.py`"
 " 跟踪每个端点正在 prefill 的未缓存提示词 token 数，并据此引导抽取："
 
-#: ../developer/routing.md:189
+#: ../developer/routing.md:192
 msgid ""
 "Selection makes two weighted draws and keeps the endpoint with less "
 "prefill, once the heavier one has `ROUTING_PREFILL_INTERVENE_TOKENS` "
@@ -552,14 +552,14 @@ msgstr ""
 "选路做两次按权重的抽取，保留 prefill 较少的端点，前提是较重的那个已排队 "
 "`ROUTING_PREFILL_INTERVENE_TOKENS` 个 token。低于这个值时，只由权重决定。"
 
-#: ../developer/routing.md:192
+#: ../developer/routing.md:195
 msgid ""
 "Very large prompts (\"elephants\") skip endpoints at the elephant limit, "
 "so they do not stack on one replica. If every endpoint is at the limit, "
 "the restriction is dropped; selection never refuses."
 msgstr "非常大的提示词（“大象”）会跳过已达到大象上限的端点，避免它们堆在同一个副本上。如果所有端点都达到上限，就取消这个限制；选路从不拒绝请求。"
 
-#: ../developer/routing.md:195
+#: ../developer/routing.md:198
 msgid ""
 "The un-cached size is estimated from the caller's last prompt on that "
 "endpoint, so a warm continuation is not mistaken for a cold one. The hint"
@@ -568,7 +568,7 @@ msgstr ""
 "未缓存部分的大小根据该调用方在这个端点上的上一个提示词估算，所以热的续写不会被误当成冷启动。端点以 5xx "
 "失败或没有任何响应时，这个估算提示会被丢弃。"
 
-#: ../developer/routing.md:198
+#: ../developer/routing.md:201
 msgid ""
 "A lease is taken when selection commits and released at the first token. "
 "It counts toward the affinity ceiling only after the request leaves the "
@@ -643,11 +643,11 @@ msgstr ""
 msgid "Lifetime of the per-(caller, endpoint) prompt-size memory."
 msgstr "按（调用方，端点）记住的 prompt 大小保留多久。"
 
-#: ../developer/routing.md:211
+#: ../developer/routing.md:214
 msgid "Session affinity"
 msgstr "会话亲和"
 
-#: ../developer/routing.md:213
+#: ../developer/routing.md:216
 msgid ""
 "`FixedRouter` pins each (caller, model) to the endpoint it last selected,"
 " for five minutes on a sliding TTL (`AFFINITY_TTL_SECONDS` in "
@@ -667,19 +667,19 @@ msgstr ""
 " `/64`）。无法解析客户端地址的匿名请求不建立绑定。Chat completions、Messages 和 embeddings "
 "发布同一个键，所以端点绑定与 `KeyPool` 的 key 绑定是一致的。"
 
-#: ../developer/routing.md:223
+#: ../developer/routing.md:226
 msgid ""
 "Any error from the pinned endpoint drops the pin; so does the endpoint "
 "becoming inadmissible."
 msgstr "绑定的端点出任何错误都会丢弃绑定；端点变得不可准入时也一样。"
 
-#: ../developer/routing.md:225
+#: ../developer/routing.md:228
 msgid ""
 "Above `ROUTING_PREFILL_AFFINITY_CEILING` of backlog, the request skips "
 "the pin but keeps it, and returns once the queue drains."
 msgstr "积压超过 `ROUTING_PREFILL_AFFINITY_CEILING` 时，本次请求跳过绑定但保留它，等队列消化后再回来。"
 
-#: ../developer/routing.md:227
+#: ../developer/routing.md:230
 msgid ""
 "A pin lasts at most `ROUTING_AFFINITY_MAX_AGE_SEC` (default `86400`; `0` "
 "turns the cap off) from when it was made, so weight changes reach busy "
@@ -688,7 +688,7 @@ msgstr ""
 "一个绑定从建立起最多维持 `ROUTING_AFFINITY_MAX_AGE_SEC`（默认 `86400`；`0` "
 "表示不设上限），这样权重变化也能作用到繁忙的调用方。"
 
-#: ../developer/routing.md:230
+#: ../developer/routing.md:233
 msgid ""
 "State is per worker and does not survive a restart. `X-Route-Pin` "
 "bypasses affinity, and `ROUTING_AFFINITY_ENABLED=0` turns it off."
@@ -696,11 +696,11 @@ msgstr ""
 "这些状态按 worker 保存，重启后不保留。`X-Route-Pin` 会绕过会话亲和，`ROUTING_AFFINITY_ENABLED=0`"
 " 可以关闭它。"
 
-#: ../developer/routing.md:233
+#: ../developer/routing.md:236
 msgid "Outbound concurrency"
 msgstr "出站并发"
 
-#: ../developer/routing.md:235
+#: ../developer/routing.md:238
 msgid ""
 "The gateway limits how many requests it keeps open against each provider "
 "label and API key, and queues the rest. A route with several keys uses "
@@ -719,7 +719,7 @@ msgstr ""
 "次加一，或者在上次变化一分钟后的第一次成功时加一（每当一次上调换来 `429`，这一分钟就翻倍，最多到 32 分钟）。等待超过 "
 "`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` 的请求会回退到下一条路由，并且不计入熔断器。"
 
-#: ../developer/routing.md:245
+#: ../developer/routing.md:248
 msgid ""
 "Self-hosted engines schedule their own work and bypass this limit. "
 "Declare a route's `deployment_type` inside `route:` (the Admin Routing "
@@ -762,7 +762,7 @@ msgstr ""
 msgid "a provider account, even behind a loopback proxy"
 msgstr "provider 账号，即使在回环代理后面"
 
-#: ../developer/routing.md:255
+#: ../developer/routing.md:258
 msgid ""
 "It changes outbound admission and the hybrid composition's local/cloud "
 "split, but not the URL, adapter, provider label, endpoint ID, credentials"
@@ -829,11 +829,11 @@ msgstr ""
 msgid "Longest a request waits for a slot before failing over"
 msgstr "请求等待槽位的最长时间，超时后转去下一条路由"
 
-#: ../developer/routing.md:267
+#: ../developer/routing.md:270
 msgid "Queue-wait offload"
 msgstr "排队等待卸载"
 
-#: ../developer/routing.md:269
+#: ../developer/routing.md:272
 #, python-brace-format
 msgid ""
 "A `fixed` model can reserve one route as its **offload route**, for "
@@ -851,37 +851,37 @@ msgstr ""
 "input)。它保存在 `site_settings` 的 `model_offload_route:<model_id>` 下；逻辑在 "
 "`apps/backend/routing/offload.py` 中。"
 
-#: ../developer/routing.md:278
+#: ../developer/routing.md:281
 msgid ""
 "The offload route takes no ordinary traffic: the draw, affinity and "
 "preferred targets skip it while another route is admissible."
 msgstr "卸载路由不接普通流量：只要还有其他可准入的路由，抽取、会话亲和和首选目标都会跳过它。"
 
-#: ../developer/routing.md:280
+#: ../developer/routing.md:283
 msgid ""
 "Every other attempt may wait at most the configured seconds for an "
 "outbound slot; then it leaves the queue and the offload route is tried "
 "next. Leaving the queue is safe because nothing was sent upstream."
 msgstr "其他每次尝试最多为一个出站名额等待所配置的秒数；超时后它离开队列，接着尝试卸载路由。离开队列是安全的，因为还没有任何内容发往上游。"
 
-#: ../developer/routing.md:283
+#: ../developer/routing.md:286
 msgid ""
 "The offload route is also the last fallback, and the primary when nothing"
 " else is admissible. A request is offloaded at most once."
 msgstr "卸载路由也是最后的回退，并且在没有其他可准入路由时充当主路由。一个请求最多被卸载一次。"
 
-#: ../developer/routing.md:285
+#: ../developer/routing.md:288
 msgid ""
 "If the offload route fails, the attempt cut short for it is retried once,"
 " last, with the full acquire timeout, so an offload never fails a request"
 " its own route would have served."
 msgstr "如果卸载路由也失败，为它而中断的那次尝试会在最后重试一次，并使用完整的获取超时，所以卸载永远不会让一个本来能由自己的路由处理的请求失败。"
 
-#: ../developer/routing.md:289
+#: ../developer/routing.md:292
 msgid "Engine waits"
 msgstr "引擎等待"
 
-#: ../developer/routing.md:291
+#: ../developer/routing.md:294
 msgid ""
 "The gateway cannot see an engine's own queue, so for a model with an "
 "offload route, each streaming attempt on its other routes also waits at "
@@ -904,7 +904,7 @@ msgstr ""
 "prefill，所以提示词很长的模型需要更长的等待时间。不会对引擎记录任何东西。一旦 adapter 报告它读到了需要暂存的输出（XML "
 "工具调用、`<think>` 块、工具调用 JSON），请求就会一直等到引擎给出结果。非流式请求不受监视。"
 
-#: ../developer/routing.md:304
+#: ../developer/routing.md:307
 msgid ""
 "A response served by the offload route carries `_routing.offload`: "
 "`queue_wait`, `engine_wait` or `last_resort`. The request log keeps it, "
@@ -920,11 +920,11 @@ msgstr ""
 "**Offloaded requests** 表，显示最近 24 小时的数据，由 `GET /admin/recent-"
 "requests/offloads` 提供（`days` 默认为 `1`）。"
 
-#: ../developer/routing.md:311
+#: ../developer/routing.md:314
 msgid "Nothing is offloaded for:"
 msgstr "以下情况不会卸载："
 
-#: ../developer/routing.md:313
+#: ../developer/routing.md:316
 msgid ""
 "a non-streaming request to an endpoint the gateway does not queue for: a "
 "self-hosted engine, or any provider while "
@@ -933,25 +933,25 @@ msgstr ""
 "发往网关不为其排队的端点的非流式请求：自部署的引擎，或者在 `UPSTREAM_CONCURRENCY_ENABLED=false` 时的任何 "
 "provider；"
 
-#: ../developer/routing.md:315
+#: ../developer/routing.md:318
 msgid ""
 "a pinned request, or an attempt whose caller owns the candidate order "
 "(`allow_fallback` off, as in the hybrid composition);"
 msgstr "固定到某条路由的请求，或者由调用方决定候选顺序的尝试（`allow_fallback` 关闭，混合组合就是这样）；"
 
-#: ../developer/routing.md:317
+#: ../developer/routing.md:320
 msgid ""
 "a prompt the offload route's `context_length` cannot fit, or one over the"
 " max offload input;"
 msgstr "卸载路由的 `context_length` 装不下的提示词，或者超过最大卸载输入的提示词；"
 
-#: ../developer/routing.md:319
+#: ../developer/routing.md:322
 msgid ""
 "`/v1/messages`, which keeps the offload route out of its single pick "
 "unless nothing else is eligible, but never offloads on a wait;"
 msgstr "`/v1/messages`：它在唯一一次挑选中排除卸载路由，除非没有其他合格的路由，但从不因等待而卸载；"
 
-#: ../developer/routing.md:321
+#: ../developer/routing.md:324
 msgid ""
 "`routewise` models and `fixed` models with `hybrid_composition: true`. "
 "The admin API refuses an offload route on either and refuses to switch a "
@@ -961,7 +961,7 @@ msgstr ""
 "`routewise` 模型，以及设置了 `hybrid_composition: true` 的 `fixed` 模型。管理 API "
 "拒绝为它们设置卸载路由，也拒绝把已有卸载路由的模型切换到 `routewise`；之前保存的策略会被列为未生效。"
 
-#: ../developer/routing.md:325
+#: ../developer/routing.md:328
 msgid ""
 "The wait must be positive and may exceed the acquire timeout, in which "
 "case it bounds only the first token. The offload route needs an effective"
@@ -975,11 +975,11 @@ msgstr ""
 "被禁用或路由被禁用都会让卸载失效，`GET /admin/routing/offload-routes` 会报告 `active: false` "
 "和 `inactive_reason`。如果要删除的运行时路由是某个模型的卸载路由，删除会被拒绝，直到清除该卸载路由为止。"
 
-#: ../developer/routing.md:332
+#: ../developer/routing.md:335
 msgid "Engine queue limit"
 msgstr "引擎队列上限"
 
-#: ../developer/routing.md:334
+#: ../developer/routing.md:337
 msgid ""
 "With an **engine queue limit** of N (`engine_queue_limit` in the API), "
 "each self-hosted engine of the model is sent at most N streaming requests"
@@ -1001,7 +1001,7 @@ msgstr ""
 "`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`，然后照样发出：暂存从不让请求失败。非流式请求和 "
 "provider 路由不会被暂存。"
 
-#: ../developer/routing.md:345
+#: ../developer/routing.md:348
 msgid ""
 "Use `deployment_type: self_hosted` for an engine on another machine. That"
 " alone neither sets a limit nor reserves an offload route, and reserving "
@@ -1016,11 +1016,11 @@ msgstr ""
 " `1` 时，只有前一个请求开始回答后才发送下一个；更高的上限让引擎可以同时 prefill "
 "多个提示词。计数按网关进程进行，不是对引擎的共享上限。"
 
-#: ../developer/routing.md:352
+#: ../developer/routing.md:355
 msgid "Max offload input"
 msgstr "最大卸载输入"
 
-#: ../developer/routing.md:354
+#: ../developer/routing.md:357
 msgid ""
 "With a **max offload input** of N tokens (`max_input_tokens` in the API),"
 " a prompt estimated at more than N tokens is never sent to the offload "
@@ -1040,11 +1040,11 @@ msgstr ""
 "个 token，每段音频另计 200 "
 "个。这里不运行分词器，所以当这个上限代替卸载路由的上下文窗口时，要留些余量。固定到某条路由的请求不论大小，都发往固定的路由。"
 
-#: ../developer/routing.md:364
+#: ../developer/routing.md:367
 msgid "RouteWise"
 msgstr ""
 
-#: ../developer/routing.md:366
+#: ../developer/routing.md:369
 msgid ""
 "`routewise` keeps the average time to first token as low as it can within"
 " a cost budget: it prices every usable route, measures how fast each "
@@ -1055,7 +1055,7 @@ msgstr ""
 "时间：它为每条可用路由计价，测量每条路由开始回答的速度，并挑出性价比最高的组合。每个设置了 `router: routewise` "
 "的模型都有自己的 `RouteWiseRouter`。"
 
-#: ../developer/routing.md:371
+#: ../developer/routing.md:374
 #, python-brace-format
 msgid ""
 "The algorithm is the MIT-licensed [`llm-"
@@ -1078,7 +1078,7 @@ msgstr ""
 " 中，{download}`config/examples/routewise-options.md <../../config/examples"
 "/routewise-options.md>` 说明了每个选项。"
 
-#: ../developer/routing.md:382
+#: ../developer/routing.md:385
 msgid ""
 "**Measurements.** Until RouteWise has measured an endpoint, it sends "
 "everything to the cheapest one. It learns from live traffic, from request"
@@ -1097,11 +1097,11 @@ msgstr ""
 "`1`）中的最小值，这样同一订阅上的两个模型不会同时探测它。数据库租约（`routewise_probe_leases`）防止两个 worker "
 "同时探测同一个模型。"
 
-#: ../developer/routing.md:391
+#: ../developer/routing.md:394
 msgid "**Configuration** splits by ownership:"
 msgstr "**配置**按归属划分："
 
-#: ../developer/routing.md:393
+#: ../developer/routing.md:396
 msgid ""
 "`router_params:` (per model) holds algorithm settings. The fields of "
 "`RouteWiseConfig` in `apps/backend/routing/routewise/config.py` are the "
@@ -1110,7 +1110,7 @@ msgstr ""
 "`router_params:`（按模型）保存算法设置。`apps/backend/routing/routewise/config.py` 中 "
 "`RouteWiseConfig` 的字段就是完整列表，并附有默认值。"
 
-#: ../developer/routing.md:396
+#: ../developer/routing.md:399
 #, python-brace-format
 msgid ""
 "Route entries hold resources: `provider_type: on_demand | quota | "
@@ -1122,7 +1122,7 @@ msgstr ""
 "concurrency`、`pricing:`、`quota: {limit}` 及其 `quota_source:`、`concurrency:"
 " {limit}`，以及供共享同一订阅的路由使用的 `quota_pool:` / `concurrency_pool:` id。"
 
-#: ../developer/routing.md:401
+#: ../developer/routing.md:404
 msgid ""
 "A resource limit in `router_params:` fails at boot with a message naming "
 "its route-level replacement. The retired keys "
@@ -1134,7 +1134,7 @@ msgstr ""
 "`prefill_load_routing_enabled`、`prefill_load_scale_ms_per_1k`、`prefill_load_max_penalty_ms`"
 " 和 `latency_min_samples` 会被忽略并给出警告；请删除它们。RouteWise 不使用 prefill 负载。"
 
-#: ../developer/routing.md:407
+#: ../developer/routing.md:410
 msgid ""
 "**Hedging.** With `latency_hedge_mode: probability_target`, a primary "
 "that has not started answering by a checkpoint may be raced against a "
@@ -1150,7 +1150,7 @@ msgstr ""
 "时间长不会触发对冲。以格式错误或过长为由拒绝请求的主路由不会得到备用路由，并且在两次格式错误拒绝之后 RouteWise 停止重新求解。流式竞速的"
 " 60 秒期限会记为每条仍未结束的分支的一次失败尝试，但不计入任何熔断器。"
 
-#: ../developer/routing.md:415
+#: ../developer/routing.md:418
 #, no-python-format, python-format
 msgid ""
 "**Weights do not split traffic.** Every route with a weight above `0` is "
@@ -1166,7 +1166,7 @@ msgstr ""
 "只决定环境变量未设置的路由是否被跳过）。模型带有这种权重配置时，管理控制台拒绝把它切换到 "
 "`routewise`；如果这种权重通过其他途径到达，router 会记录 `routewise_route_weights_ignored`。"
 
-#: ../developer/routing.md:422
+#: ../developer/routing.md:425
 msgid ""
 "**Quota sources.** `quota_source:` names a `provider`, `usage_label` and "
 "`unit` that must match exactly a usage record from that provider's quota "
@@ -1190,7 +1190,7 @@ msgstr ""
 "`route_metadata` 设置了 `local_quota_fallback: true`，或者路由与上游 provider "
 "不同的情况。其他任何时间窗口或额度都需要真正的 `quota_source`。"
 
-#: ../developer/routing.md:435
+#: ../developer/routing.md:438
 #, python-brace-format
 msgid ""
 "**Endpoint identity.** Latency profiles, availability and logs are keyed "
@@ -1204,7 +1204,7 @@ msgstr ""
 "取主机名中的名称（`api.minimax.io` → `minimax-api`），其他 kind 为 "
 "`{kind}-api`。更改端口或供应商主机会重命名端点，并重新开始它的延迟画像。"
 
-#: ../developer/routing.md:441
+#: ../developer/routing.md:444
 msgid ""
 "**Startup.** A quota route needs a cost envelope calibrated from recent "
 "traffic. Beside a non-quota route it starts masked; a model with only "
@@ -1219,13 +1219,13 @@ msgstr ""
 "`quota` 或 `concurrency` "
 "路由也会导致启动失败（`stateful_providers_single_worker_only`，默认为 true）。"
 
-#: ../developer/routing.md:448
+#: ../developer/routing.md:451
 msgid ""
 "**Runtime tuning.** The model id is a query parameter because it may "
 "contain `/`:"
 msgstr "**运行时调优**。模型 id 作为查询参数传递，因为它可能包含 `/`："
 
-#: ../developer/routing.md:457
+#: ../developer/routing.md:460
 msgid ""
 "An alias reads and writes its canonical model's settings, and `DELETE` "
 "restores the inherited value. `GET`/`PATCH /admin/routewise/settings` set"
@@ -1235,29 +1235,26 @@ msgstr ""
 "别名读写的是其规范模型的设置，`DELETE` 会恢复继承的值。`GET`/`PATCH /admin/routewise/settings` "
 "为既没有覆盖值、也没有 `router_params:` 值的模型设置后备值。"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:464
 msgid "Nimbus admission"
 msgstr "Nimbus 准入"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:466
 msgid ""
 "`router: nimbus` is for a model whose engine has a Nimbus admission "
-"process beside it. The gateway sends each request to that process, "
-"which either lets the engine serve it or declines it with a 409. A "
-"declined request goes to the model's cloud routes, once, and so does "
-"one that fails on the local route before any output. The process holds "
-"the engine's queue and counts each prompt's tokens itself, so the "
-"gateway keeps no queue for these routes."
+"process beside it. The gateway sends each request to that process, which "
+"either lets the engine serve it or declines it with a 409. A declined "
+"request goes to the model's cloud routes, once, and so does one that "
+"fails on the local route before any output. The process holds the "
+"engine's queue and counts each prompt's tokens itself, so the gateway "
+"keeps no queue for these routes."
 msgstr ""
-"`router: nimbus` 用于引擎旁部署了 Nimbus "
-"准入进程的模型。网关把每个请求发给这个进程，它要么让引擎处理，要么以 409 "
-"退回。被退回的请求会转给该模型的云端路由，只转一次；在本地路由上尚未产生任何输出就失败的请求"
-"也是如此。引擎的队列由这个进程持有，每个 prompt 的 token "
-"数也由它自己统计，所以网关不为这些路由维护队列。"
+"`router: nimbus` 用于引擎旁部署了 Nimbus 准入进程的模型。网关把每个请求发给这个进程，它要么让引擎处理，要么以 409 "
+"退回。被退回的请求会转给该模型的云端路由，只转一次；在本地路由上尚未产生任何输出就失败的请求也是如此。引擎的队列由这个进程持有，每个 prompt"
+" 的 token 数也由它自己统计，所以网关不为这些路由维护队列。"
 
-#: ../developer/routing.md
-msgid ""
-"The first route's `base_url` is the admission process, not the engine."
+#: ../developer/routing.md:502
+msgid "The first route's `base_url` is the admission process, not the engine."
 msgstr "第一条路由的 `base_url` 指向准入进程，而不是引擎。"
 
 #: ../developer/routing.md
@@ -1276,13 +1273,11 @@ msgstr "必填"
 msgid ""
 "The cloud's first-token time for an uncached prompt, as a line over the "
 "prompt's length: `fixed_ms` plus `per_input_token_ms` for each prompt "
-"token. The gateway sends it with the request, and the process counts "
-"the request's cutoff from it"
+"token. The gateway sends it with the request, and the process counts the "
+"request's cutoff from it"
 msgstr ""
-"云端处理未命中缓存的 prompt 时的首 token 时间，表示为随 prompt "
-"长度变化的一条直线：`fixed_ms` 加上每个 prompt token 的 "
-"`per_input_token_ms`。网关随请求把它发给进程，进程据此计算该请求的 "
-"cutoff"
+"云端处理未命中缓存的 prompt 时的首 token 时间，表示为随 prompt 长度变化的一条直线：`fixed_ms` 加上每个 "
+"prompt token 的 `per_input_token_ms`。网关随请求把它发给进程，进程据此计算该请求的 cutoff"
 
 #: ../developer/routing.md
 msgid "`cloud_max_input_tokens`"
@@ -1296,74 +1291,67 @@ msgstr "不限"
 msgid ""
 "A request whose estimated prompt is longer goes to no cloud route. The "
 "process is told so, and one it still declines gets a 503"
-msgstr ""
-"估算的 prompt "
-"超过这个长度的请求不会转给任何云端路由。网关会把这一点告知进程；进程仍然退回的这类请求会得到"
-" 503"
+msgstr "估算的 prompt 超过这个长度的请求不会转给任何云端路由。网关会把这一点告知进程；进程仍然退回的这类请求会得到 503"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:509
 msgid ""
-"The first-token budget and the margin before the cutoff are the "
-"process's own settings, not the gateway's."
-msgstr ""
-"首 token 预算和 cutoff 之前的 margin 是进程自己的设置，不由网关配置。"
+"The first-token budget and the margin before the cutoff are the process's"
+" own settings, not the gateway's."
+msgstr "首 token 预算和 cutoff 之前的 margin 是进程自己的设置，不由网关配置。"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:512
 msgid ""
 "The router refuses a model whose routes do not fit what the process "
 "relies on:"
 msgstr "如果模型的路由不满足进程所依赖的条件，router 会拒绝该模型："
 
-#: ../developer/routing.md
+#: ../developer/routing.md:514
 msgid ""
 "at least one route sets `admission: \"nimbus\"`, and at least one does "
 "not;"
-msgstr ""
-"至少有一条路由设置了 `admission: \"nimbus\"`，并且至少有一条没有设置；"
+msgstr "至少有一条路由设置了 `admission: \"nimbus\"`，并且至少有一条没有设置；"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:515
 msgid ""
-"a route that sets it is self-hosted (`deployment_type: self_hosted`, or "
-"a local hostname under `auto`) and declares text input only;"
+"a route that sets it is self-hosted (`deployment_type: self_hosted`, or a"
+" local hostname under `auto`) and declares text input only;"
 msgstr ""
-"设置了它的路由必须是自托管的（`deployment_type: "
-"self_hosted`，或在 `auto` 下主机名被认作本地），并且只声明文本输入；"
+"设置了它的路由必须是自托管的（`deployment_type: self_hosted`，或在 `auto` "
+"下主机名被认作本地），并且只声明文本输入；"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:517
 msgid ""
 "every other route is a cloud route, and none reaches the address of a "
 "route that sets it."
 msgstr "其余每条路由都是云端路由，并且都不指向设置了它的路由所在的地址。"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:520
 msgid ""
 "The gateway cannot see a route that reaches the engine itself, past the "
 "process. Keep the engine reachable from the process alone."
 msgstr "绕过进程直接到达引擎的路由，网关是看不到的。请确保只有这个进程能访问引擎。"
 
-#: ../developer/routing.md
+#: ../developer/routing.md:523
 msgid ""
 "A request the process's route cannot serve as asked goes to the cloud "
 "routes without being sent to it: a `response_format` other than text, a "
 "`tool_choice` that forces a call, `parallel_tool_calls: false`, and the "
 "legacy `functions` and `function_call` fields. The design is in the "
 "[Nimbus admission design "
-"record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/a"
-"gents/specs/2026-11-26-nimbus-admission-design.zh.md)."
+"record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26"
+"-nimbus-admission-design.zh.md)."
 msgstr ""
-"进程的路由无法按原样处理的请求不会发给进程，而是直接转给云端路由：`response_for"
-"mat` 不是文本、`tool_choice` "
-"强制调用某个工具、`parallel_tool_calls: false`，以及旧式的 "
-"`functions` 和 `function_call` 字段。设计见 [Nimbus "
-"准入设计记录](https://github.com/HarvardMadSys/hybri"
-"dInference/blob/dev/docs/agents/specs/2026-11-"
-"26-nimbus-admission-design.zh.md)。"
+"进程的路由无法按原样处理的请求不会发给进程，而是直接转给云端路由：`response_format` 不是文本、`tool_choice` "
+"强制调用某个工具、`parallel_tool_calls: false`，以及旧式的 `functions` 和 `function_call`"
+" 字段。设计见 [Nimbus "
+"准入设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26"
+"-nimbus-admission-design.zh.md)。"
 
-#: ../developer/routing.md:461
+#: ../developer/routing.md:529
 msgid "Reserving upstream keys for a tier"
 msgstr "为某个层级预留上游 key"
 
-#: ../developer/routing.md:463
+#: ../developer/routing.md:531
 msgid ""
 "A provider key can be reserved for a role and above with its `min_role` "
 "(`free`, the default, means no reservation; then `pro`, `internal`, "
@@ -1374,7 +1362,7 @@ msgstr ""
 "`pro`、`internal`、`admin`）。模型目录的 `required_role` 决定用户可以调用什么；key 的 "
 "`min_role` 决定谁的请求可以使用这个 key。"
 
-#: ../developer/routing.md:468
+#: ../developer/routing.md:536
 msgid ""
 "`KeyPool` (`apps/backend/serving/adapters/key_pool.py`) hides reserved "
 "keys from callers below their role and offers the most reserved keys "
@@ -1383,7 +1371,7 @@ msgstr ""
 "`KeyPool`（`apps/backend/serving/adapters/key_pool.py`）对角色不够的调用方隐藏预留的 "
 "key，并优先提供预留级别最高的 key。"
 
-#: ../developer/routing.md:470
+#: ../developer/routing.md:538
 msgid ""
 "A caller with no usable key gets `KeyPoolExhausted`, and the router fails"
 " over. When the pool could still serve a higher tier, the refusal is "
@@ -1392,15 +1380,15 @@ msgstr ""
 "没有可用 key 的调用方会得到 `KeyPoolExhausted`，router 随即回退。如果这个池仍能为更高层级服务，拒绝就是 "
 "`KeyPoolRoleRestricted`，不会计入端点的健康状态。"
 
-#: ../developer/routing.md:473
+#: ../developer/routing.md:541
 msgid "`/v1/messages` picks the first adapter holding a key the caller may spend."
 msgstr "`/v1/messages` 选择第一个持有该调用方可用 key 的 adapter。"
 
-#: ../developer/routing.md:474
+#: ../developer/routing.md:542
 msgid "Requests with no user identity (probes, warmups) are unrestricted."
 msgstr "没有用户身份的请求（探测、预热）不受限制。"
 
-#: ../developer/routing.md:476
+#: ../developer/routing.md:544
 msgid "Set reservations through the admin API; they apply immediately:"
 msgstr "通过管理 API 设置预留，立即生效："
 
@@ -1441,7 +1429,7 @@ msgstr ""
 msgid "`provider_env_key_min_roles`, keyed by the key's hash"
 msgstr "`provider_env_key_min_roles`，以该 key 的哈希为键"
 
-#: ../developer/routing.md:483
+#: ../developer/routing.md:551
 msgid ""
 "New keys accept `min_role` on `POST /admin/provider-keys`. An environment"
 " key's reservation is keyed by hash, so it survives the key leaving "
@@ -1455,7 +1443,7 @@ msgstr ""
 " key 退出轮换后预留仍然保留。同一个凭据配置了两次时，以最严格的声明为准。`POST /admin/provider-keys/remove-"
 "env`（请求体与禁用相同）会彻底删除一个环境变量 key：它清空保存该凭据的设置项，并在重新配置之前拒绝再启用它。"
 
-#: ../developer/routing.md:490
+#: ../developer/routing.md:558
 #, python-brace-format
 msgid ""
 "A catalog route that names a removed key setting (`api_key: "
@@ -1475,7 +1463,7 @@ msgstr ""
 "key，或者这条路由从不拥有该设置项的 provider 那里取 key），Remove 会返回 409：请改为禁用这个 key，或者先添加另一个"
 " key。"
 
-#: ../developer/routing.md:499
+#: ../developer/routing.md:567
 msgid ""
 "Reservations work only through `KeyPool`: on `openai_compat` and "
 "`openrouter` routes, and single-key routes once a reservation applies. "
@@ -1486,11 +1474,11 @@ msgstr ""
 "路由。`anthropic`、`claude` 和 `gemini` adapter 会忽略预留；这些模型请用 `required_role` "
 "来限制。"
 
-#: ../developer/routing.md:504
+#: ../developer/routing.md:572
 msgid "Auto models"
 msgstr "Auto 模型"
 
-#: ../developer/routing.md:506
+#: ../developer/routing.md:574
 msgid ""
 "An auto model picks the model, not the endpoint. A client names a tier, "
 "such as `auto-balance`, and each request goes to one of the tier's "
@@ -1501,7 +1489,7 @@ msgstr ""
 "balance`，每个请求会被发给该层级的某个候选模型，并像直接请求那个模型一样处理。层级定义在模型注册表的 `auto:` 部分，与 "
 "`models:` 并列："
 
-#: ../developer/routing.md:558
+#: ../developer/routing.md:626
 msgid ""
 "Each profile is served as `auto-<name>`, and bare `auto` serves "
 "`default_profile`. Auto models exist only while the `auto_mode_enabled` "
@@ -1513,7 +1501,7 @@ msgstr ""
 "`auto_mode_enabled` 运行时设置项开启时，auto 模型才存在（默认关闭；后端以有效的 `auto:` "
 "部分启动后，Settings 标签页才提供这个开关）。关闭时，请求它们会得到 404，它们也不会出现在模型列表中。"
 
-#: ../developer/routing.md:564
+#: ../developer/routing.md:632
 msgid ""
 "**Which candidate serves:** the first one that can. A candidate is "
 "skipped when the caller may not use its model, none of its endpoints is "
@@ -1526,7 +1514,7 @@ msgstr ""
 " 1.25，再加上 `max_tokens`）放不进它最小的上下文窗口；或者模型不接受该候选的 "
 "`reasoning_effort`（只有请求自己没设置时才会应用）。"
 
-#: ../developer/routing.md:571
+#: ../developer/routing.md:639
 msgid ""
 "**Sessions.** A conversation in its tool loop (the last message carries a"
 " tool result) stays on its model until that model cannot serve; a new "
@@ -1540,14 +1528,14 @@ msgstr ""
 " `idle_timeout_seconds`，最多保留 `max_sessions` 个。当会话换过模型并发往 Anthropic "
 "原生端点时，会先删除之前的 thinking 块。"
 
-#: ../developer/routing.md:579
+#: ../developer/routing.md:647
 msgid ""
 "**Errors:** 404 when the caller can use none of the tier's models, 503 "
 "when a usable model has no endpoint admitted, and 400 when every usable "
 "model is unable to take the request."
 msgstr "**错误**：调用方不能使用该层级的任何模型时返回 404；可用的模型没有被准入的端点时返回 503；所有可用的模型都无法处理该请求时返回 400。"
 
-#: ../developer/routing.md:583
+#: ../developer/routing.md:651
 msgid ""
 "**What the client sees** is always the auto model: in responses, stream "
 "chunks, error messages, request history and grant ledgers. `/v1/models` "
@@ -1559,7 +1547,7 @@ msgstr ""
 "会向可以使用其中任一模型的调用方列出该 auto 模型。日志行的 `model_id` 是实际处理请求的模型，决策记录在 "
 "`metadata.auto` 中。"
 
-#: ../developer/routing.md:588
+#: ../developer/routing.md:656
 msgid ""
 "An invalid `auto:` section, or a tier named like a registered model, "
 "turns auto off and logs why. The admin API refuses models named `auto` or"
@@ -1568,7 +1556,7 @@ msgstr ""
 "`auto:` 部分无效，或者某个层级与已注册的模型同名时，auto 会被关闭并记录原因。管理 API 拒绝创建名为 `auto` 或 "
 "`auto-<anything>` 的模型，管理员 playground 也不提供 auto 模型。"
 
-#: ../developer/routing.md:592
+#: ../developer/routing.md:660
 msgid "API endpoints"
 msgstr "API 端点"
 
@@ -1620,7 +1608,7 @@ msgid ""
 "route's `base_url` and the probe's `endpoint_health` map."
 msgstr "每个模型当前的权重分布；对管理员还会给出每条路由的 `base_url` 和探测循环的 `endpoint_health` 映射。"
 
-#: ../developer/routing.md:602
+#: ../developer/routing.md:670
 msgid ""
 "These three status endpoints need no authentication. Anonymous callers "
 "see no upstream addresses: `/routing` shows each route's `provider` and "
@@ -1637,7 +1625,7 @@ msgstr ""
 "`endpoint_health` 映射；其他任何凭据得到的都是匿名结果。`endpoint_id` "
 "仍可能透露本地端口或主机名的第一段（`local-12003`、`10-api`）；如果连这些都不能暴露，请在反向代理上限制这些路径。"
 
-#: ../developer/routing.md:611
+#: ../developer/routing.md:679
 msgid "Admin endpoints for routing, all behind admin authentication:"
 msgstr "路由相关的管理端点，都需要管理员鉴权："
 
@@ -1762,15 +1750,17 @@ msgstr ""
 "](#queue-wait-offload)。"
 
 #: ../developer/routing.md
-msgid "`/admin/routing/traffic-mirrors`"
+msgid "`/admin/experiments`"
 msgstr ""
 
 #: ../developer/routing.md
 msgid ""
-"Mirror tests, which copy a sampled share of a model's requests to another"
-" target and compare the outcomes — see [Traffic mirroring](traffic-"
-"mirroring.md)."
-msgstr "镜像测试：把一个模型的一部分抽样请求复制到另一个目标，并比较两边的结果——见[流量镜像](traffic-mirroring.md)。"
+"Experiments, which run a sampled share of a model's requests again in "
+"shadow on another route, model or router and compare the outcomes — see "
+"[Experiments](experiments.md)."
+msgstr ""
+"实验：把一个模型的一部分抽样请求以影子方式在另一条路由、另一个模型或另一个 router "
+"上再运行一次，并比较两边的结果——见[实验](experiments.md)。"
 
 #: ../developer/routing.md
 msgid "`/admin/routewise/model-settings`"
@@ -1780,7 +1770,7 @@ msgstr ""
 msgid "Per-model RouteWise tuning — see [RouteWise](#routewise)."
 msgstr "按模型的 RouteWise 调参——见 [RouteWise](#routewise)。"
 
-#: ../developer/routing.md:628
+#: ../developer/routing.md:697
 msgid ""
 "Each `POST` or `PUT` that changes a route has a `...-verifications` twin "
 "that tries the upstream without saving. A save tries it the same way "
@@ -1791,40 +1781,43 @@ msgstr ""
 "孪生端点，只测试上游而不保存。保存时也会在写入任何内容之前以同样的方式测试上游；审计日志把每次测试都记为 "
 "`routing.provider_routes.verify`，失败的测试也会记录。"
 
-#: ../developer/routing.md:633
+#: ../developer/routing.md:702
 msgid ""
 "A check sends the provider's stored API keys to the route's base URL. "
-"Verify sends them only where they already go: the scheme, host and port of "
-"the provider's own base URL or of one its routes uses, so plain `http` or "
-"another port on the provider's host is somewhere else. A save that would "
-"send them anywhere else answers `403` with `error_code` "
+"Verify sends them only where they already go: the scheme, host and port "
+"of the provider's own base URL or of one its routes uses, so plain `http`"
+" or another port on the provider's host is somewhere else. A save that "
+"would send them anywhere else answers `403` with `error_code` "
 "`ADMIN_CONFIRMATION_REQUIRED` until the body carries the signed-in "
 "administrator's `password`, or `\"\"` when the account confirms with an "
-"authenticator code or a fresh single sign-on instead; the console asks for "
-"it. `ADMIN_TOKEN` cannot confirm, so it cannot point a route there. A "
-"refused confirmation (the admin token, a wrong password, too many attempts) "
-"is audited as a failed `routing.provider_routes.verify`, without the "
-"password; the `403` that only asks is not."
+"authenticator code or a fresh single sign-on instead; the console asks "
+"for it. `ADMIN_TOKEN` cannot confirm, so it cannot point a route there. A"
+" refused confirmation (the admin token, a wrong password, too many "
+"attempts) is audited as a failed `routing.provider_routes.verify`, "
+"without the password; the `403` that only asks is not."
 msgstr ""
-"测试会把提供方保存的 API 密钥发送到路由的 base URL。Verify 只会把密钥发送到它们已经发往的地方：与提供方自己的 base URL 或其某条路由所用的 base URL 协议、主机和端口都相同的地址；因此明文 "
-"`http` 或提供方主机上的其他端口都算作其他地方。如果保存会把密钥发送到其他地方，接口会返回 `403`，`error_code` 为 `ADMIN_CONFIRMATION_REQUIRED`，直到请求体带上已登录管理员的 "
-"`password`；账号用身份验证器验证码或新的单点登录确认时，则带上 `\"\"`。控制台会提示管理员确认。`ADMIN_TOKEN` 无法确认，因此不能把路由指向那里。被拒绝的确认（管理令牌、错误的密码、尝试次数过多）会作为失败的 "
+"测试会把提供方保存的 API 密钥发送到路由的 base URL。Verify 只会把密钥发送到它们已经发往的地方：与提供方自己的 base "
+"URL 或其某条路由所用的 base URL 协议、主机和端口都相同的地址；因此明文 `http` "
+"或提供方主机上的其他端口都算作其他地方。如果保存会把密钥发送到其他地方，接口会返回 `403`，`error_code` 为 "
+"`ADMIN_CONFIRMATION_REQUIRED`，直到请求体带上已登录管理员的 "
+"`password`；账号用身份验证器验证码或新的单点登录确认时，则带上 `\"\"`。控制台会提示管理员确认。`ADMIN_TOKEN` "
+"无法确认，因此不能把路由指向那里。被拒绝的确认（管理令牌、错误的密码、尝试次数过多）会作为失败的 "
 "`routing.provider_routes.verify` 记入审计日志，但不记录密码；仅提示确认的 `403` 不会记录。"
 
-#: ../developer/routing.md:641
+#: ../developer/routing.md:714
 msgid ""
 "See [Runtime configuration from the admin console](configuration.md"
 "#runtime-configuration-from-the-admin-console) for the console tabs "
 "behind these endpoints."
 msgstr ""
-"这些端点对应的控制台标签页，见[在管理控制台中做运行时配置](configuration.md#runtime-"
-"configuration-from-the-admin-console)。"
+"这些端点对应的控制台标签页，见[在管理控制台中做运行时配置](configuration.md#runtime-configuration-"
+"from-the-admin-console)。"
 
-#: ../developer/routing.md:633
+#: ../developer/routing.md:718
 msgid "Where the code lives"
 msgstr "代码在哪里"
 
-#: ../developer/routing.md:635
+#: ../developer/routing.md:720
 msgid "Four pieces, all under `apps/backend/routing/`:"
 msgstr "共四个部分，全部位于 `apps/backend/routing/` 下："
 
@@ -1870,12 +1863,9 @@ msgstr "把每个模型 id 映射到一个 `RouterProtocol` 实现，由该模�
 
 #: ../developer/routing.md
 msgid ""
-"`routers.py` (`FixedRouter`), `routewise/`, `hybrid.py` "
-"(`HybridRouter`), `nimbus.py` (`NimbusRouter`)"
-msgstr ""
-"`routers.py`（`FixedRouter`）、`routewise/`、`hybr"
-"id.py`（`HybridRouter`）、`nimbus.py`（`NimbusRout"
-"er`）"
+"`routers.py` (`FixedRouter`), `routewise/`, `hybrid.py` (`HybridRouter`),"
+" `nimbus.py` (`NimbusRouter`)"
+msgstr "`routers.py`（`FixedRouter`）、`routewise/`、`hybrid.py`（`HybridRouter`）、`nimbus.py`（`NimbusRouter`）"
 
 #: ../developer/routing.md
 msgid ""
@@ -1902,11 +1892,11 @@ msgid ""
 "to a pool that chooses inside its own declared range."
 msgstr "调用 router 已经选定的那个端点，或者把请求交给一个池，由池在自己声明的范围内选择。"
 
-#: ../developer/routing.md:644
+#: ../developer/routing.md:729
 msgid "Router types and execution boundaries"
 msgstr "router 类型与执行边界"
 
-#: ../developer/routing.md:646
+#: ../developer/routing.md:731
 msgid ""
 "At startup, `apps/backend/serving/servers/bootstrap.py` registers the "
 "catalog into one shared `FixedRouter`, applies the optional "
@@ -1923,77 +1913,68 @@ msgstr ""
 "会在启动时报错。当前的设计见[可组合路由设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14"
 "-composable-hybrid-routing-design.zh.md)。"
 
-#: ../developer/routing.md:653
+#: ../developer/routing.md:738
 msgid ""
 "![FixedRouter, RouteWiseRouter, HybridRouter and NimbusRouter implement "
 "RouterProtocol. Fixed and RouteWise execute a chosen endpoint through "
-"LeafBackend, which calls one Adapter. HybridRouter selects no endpoint "
-"of its own and delegates to the RoutingBackend pool contract, which "
-"TreeBackend implements by holding a scoped router. NimbusRouter "
-"delegates to the same contract. GreedyRouter is dashed because it does "
-"not exist yet.](images/routing-contracts.svg)"
+"LeafBackend, which calls one Adapter. HybridRouter selects no endpoint of"
+" its own and delegates to the RoutingBackend pool contract, which "
+"TreeBackend implements by holding a scoped router. NimbusRouter delegates"
+" to the same contract. GreedyRouter is dashed because it does not exist "
+"yet.](images/routing-contracts.svg)"
 msgstr ""
-"![FixedRouter、RouteWiseRouter、HybridRouter 和 "
-"NimbusRouter 实现 RouterProtocol。Fixed 和 "
-"RouteWise 通过 LeafBackend 执行选中的端点，LeafBackend "
-"调用一个 Adapter。HybridRouter 自己不选择端点，而是委托给 "
-"RoutingBackend 池契约，TreeBackend 通过持有一个限定范围的 "
-"router 来实现这个契约。NimbusRouter "
-"委托给同一个契约。GreedyRouter "
+"![FixedRouter、RouteWiseRouter、HybridRouter 和 NimbusRouter 实现 "
+"RouterProtocol。Fixed 和 RouteWise 通过 LeafBackend 执行选中的端点，LeafBackend 调用一个 "
+"Adapter。HybridRouter 自己不选择端点，而是委托给 RoutingBackend 池契约，TreeBackend "
+"通过持有一个限定范围的 router 来实现这个契约。NimbusRouter 委托给同一个契约。GreedyRouter "
 "用虚线表示，因为它还不存在。](images/routing-contracts.svg)"
 
-#: ../developer/routing.md:653
+#: ../developer/routing.md:738
 msgid ""
 "FixedRouter, RouteWiseRouter, HybridRouter and NimbusRouter implement "
 "RouterProtocol. Fixed and RouteWise execute a chosen endpoint through "
-"LeafBackend, which calls one Adapter. HybridRouter selects no endpoint "
-"of its own and delegates to the RoutingBackend pool contract, which "
-"TreeBackend implements by holding a scoped router. NimbusRouter "
-"delegates to the same contract. GreedyRouter is dashed because it does "
-"not exist yet."
+"LeafBackend, which calls one Adapter. HybridRouter selects no endpoint of"
+" its own and delegates to the RoutingBackend pool contract, which "
+"TreeBackend implements by holding a scoped router. NimbusRouter delegates"
+" to the same contract. GreedyRouter is dashed because it does not exist "
+"yet."
 msgstr ""
-"FixedRouter、RouteWiseRouter、HybridRouter 和 "
-"NimbusRouter 实现 RouterProtocol。Fixed 和 "
-"RouteWise 通过 LeafBackend 执行选中的端点，LeafBackend "
-"调用一个 Adapter。HybridRouter 自己不选择端点，而是委托给 "
-"RoutingBackend 池契约，TreeBackend 通过持有一个限定范围的 "
-"router 来实现这个契约。NimbusRouter "
-"委托给同一个契约。GreedyRouter 用虚线表示，因为它还不存在。"
+"FixedRouter、RouteWiseRouter、HybridRouter 和 NimbusRouter 实现 "
+"RouterProtocol。Fixed 和 RouteWise 通过 LeafBackend 执行选中的端点，LeafBackend 调用一个 "
+"Adapter。HybridRouter 自己不选择端点，而是委托给 RoutingBackend 池契约，TreeBackend "
+"通过持有一个限定范围的 router 来实现这个契约。NimbusRouter 委托给同一个契约。GreedyRouter "
+"用虚线表示，因为它还不存在。"
 
-#: ../developer/routing.md:655
+#: ../developer/routing.md:740
 msgid "*Router contracts. Dashed boxes and edges are not built yet.*"
 msgstr "*router 契约。虚线框和虚线边表示尚未实现的部分。*"
 
-#: ../developer/routing.md:657
+#: ../developer/routing.md:742
 msgid ""
 "`FixedRouter` and `RouteWiseRouter` are peer implementations of "
 "`RouterProtocol`, and a future Greedy router belongs beside them. Each "
 "owns its own selection, admission, retries and feedback. Once a router "
 "picks an endpoint, it executes it through a `LeafBackend`, which calls "
-"that one adapter with the adapter's own signature. `HybridRouter` "
-"selects nothing itself: it hands each attempt to a pool, a "
-"`TreeBackend` that holds a scoped router (which can be RouteWise). "
-"`NimbusRouter` ([Nimbus admission](#nimbus-admission)) works through "
-"pools too: one over the routes its admission process answers for and "
-"one over the model's cloud routes, both scoped views of the shared "
-"`FixedRouter`."
+"that one adapter with the adapter's own signature. `HybridRouter` selects"
+" nothing itself: it hands each attempt to a pool, a `TreeBackend` that "
+"holds a scoped router (which can be RouteWise). `NimbusRouter` ([Nimbus "
+"admission](#nimbus-admission)) works through pools too: one over the "
+"routes its admission process answers for and one over the model's cloud "
+"routes, both scoped views of the shared `FixedRouter`."
 msgstr ""
-"`FixedRouter` 和 `RouteWiseRouter` 是 "
-"`RouterProtocol` 的平级实现，未来的 Greedy router "
-"也属于这一层。每个 router 都自己负责选路、准入、重试和反馈。router "
-"选定端点后，通过 `LeafBackend` 执行它，后者以 adapter "
-"自己的调用签名调用这一个 adapter。`HybridRouter` "
-"自己什么都不选：它把每次尝试交给一个池，即持有一个限定范围 router（可以是 "
-"RouteWise）的 "
-"`TreeBackend`。`NimbusRouter`（[Nimbus "
-"准入](#nimbus-admission)）同样通过池工作：一个池覆盖由它的准入进程应答的"
-"路由，另一个覆盖该模型的云端路由，两者都是共享 `FixedRouter` 的限定范围视图。"
+"`FixedRouter` 和 `RouteWiseRouter` 是 `RouterProtocol` 的平级实现，未来的 Greedy "
+"router 也属于这一层。每个 router 都自己负责选路、准入、重试和反馈。router 选定端点后，通过 `LeafBackend` "
+"执行它，后者以 adapter 自己的调用签名调用这一个 adapter。`HybridRouter` "
+"自己什么都不选：它把每次尝试交给一个池，即持有一个限定范围 router（可以是 RouteWise）的 "
+"`TreeBackend`。`NimbusRouter`（[Nimbus 准入](#nimbus-"
+"admission)）同样通过池工作：一个池覆盖由它的准入进程应答的路由，另一个覆盖该模型的云端路由，两者都是共享 `FixedRouter` "
+"的限定范围视图。"
 
-#: ../developer/routing.md:665
+#: ../developer/routing.md:753
 msgid "Leaves, pools, and dispatch instructions"
 msgstr "叶子、池与分派指令"
 
-#: ../developer/routing.md:667
+#: ../developer/routing.md:755
 msgid ""
 "A router binds its choice in an `EndpointBinding`: the endpoint id, "
 "model, pool, a diagnostic `generation` and the adapter itself. Execution "
@@ -2006,7 +1987,7 @@ msgstr ""
 "adapter 本身。执行时不会再查找一次目标，所以管理员修改路由不会改变正在进行的请求的去向。每条对冲分支都有自己的叶子；如果某个 "
 "binding 的 adapter 已被替换，RouteWise 会在预留容量之前拒绝它。"
 
-#: ../developer/routing.md:673
+#: ../developer/routing.md:761
 msgid ""
 "The router that chose the endpoint keeps all accounting: the admission "
 "claim, the prefill lease, retry and hedge bookkeeping, `_routing` "
@@ -2016,7 +1997,7 @@ msgstr ""
 "选定端点的 router 保留全部记账：准入 claim、prefill 租约、重试和对冲的记录、`_routing` 元数据，以及交给 "
 "`record_observation()` 的反馈。叶子不保留第二份副本。"
 
-#: ../developer/routing.md:677
+#: ../developer/routing.md:765
 msgid "A pool takes one of two instructions (`apps/backend/routing/dispatch.py`):"
 msgstr "池接受两种指令之一（`apps/backend/routing/dispatch.py`）："
 
@@ -2061,7 +2042,7 @@ msgid ""
 " scoped router."
 msgstr "`TreeBackend` 把选路、准入、重试和对冲委托给它限定范围的 router。"
 
-#: ../developer/routing.md:684
+#: ../developer/routing.md:772
 msgid ""
 "`check_dispatch()` refuses a wrong pool, an excluded model or an out-of-"
 "scope binding before any upstream I/O, as a composition error: no "
@@ -2084,17 +2065,17 @@ msgstr ""
 "`TargetUnavailableError`，`HybridRouter` 随即尝试下一次；如果每次尝试都在到达上游之前被拒绝，请求得到 "
 "503（响应头已发送时以 SSE 错误的形式返回）。"
 
-#: ../developer/routing.md:696
+#: ../developer/routing.md:784
 msgid "Hybrid composition"
 msgstr "混合组合"
 
-#: ../developer/routing.md:698
+#: ../developer/routing.md:786
 msgid ""
 "The hybrid composition is an opt-in, experimental `HybridRouter` for a "
 "`fixed` model with both local and cloud candidates:"
 msgstr "混合组合是一个需要显式开启的实验性 `HybridRouter`，用于同时拥有本地和云端候选的 `fixed` 模型："
 
-#: ../developer/routing.md:707
+#: ../developer/routing.md:795
 msgid ""
 "Without both kinds of candidate the model keeps the shared `FixedRouter`,"
 " and pinned requests (`X-Route-Pin`, the admin playground) always use it."
@@ -2108,7 +2089,7 @@ msgstr ""
 "时由主机名决定。组合根也可以改为向 `apps/backend/serving/servers/hybrid_composition.py` 传入"
 " `local_scope` 或 `local_ownership`。"
 
-#: ../developer/routing.md:713
+#: ../developer/routing.md:801
 msgid ""
 "![HybridRouter and FixedPolicy dispatch through LocalBackend or "
 "FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared "
@@ -2119,7 +2100,7 @@ msgstr ""
 "分派。这两个限定范围的 TreeBackend 包装器持有同一个共享的 FixedRouter，由它通过自己的 LeafBackend 和 "
 "Adapter 执行选中的端点。](images/routing-fixed-composition.svg)"
 
-#: ../developer/routing.md:713
+#: ../developer/routing.md:801
 msgid ""
 "HybridRouter and FixedPolicy dispatch through LocalBackend or "
 "FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared "
@@ -2130,11 +2111,11 @@ msgstr ""
 "分派。这两个限定范围的 TreeBackend 包装器持有同一个共享的 FixedRouter，由它通过自己的 LeafBackend 和 "
 "Adapter 执行选中的端点。"
 
-#: ../developer/routing.md:715
+#: ../developer/routing.md:803
 msgid "*Fixed composition: two scoped pools, one shared FixedRouter.*"
 msgstr "*Fixed 组合：两个限定范围的池，一个共享的 FixedRouter。*"
 
-#: ../developer/routing.md:717
+#: ../developer/routing.md:805
 msgid ""
 "`HybridRouter` plans attempts with `FixedPolicy`. The primary attempt is "
 "a `DelegatePool`, so the pool may choose inside its scope; every planned "
@@ -2150,45 +2131,41 @@ msgstr ""
 " "
 "等价（[#1457](https://github.com/HarvardMadSys/hybridInference/issues/1457)）。"
 
-#: ../developer/routing.md:725
+#: ../developer/routing.md:813
 msgid ""
 "A planned extension puts a Greedy router in front, owning local "
 "admission, with a cloud-scoped RouteWise under a `TreeBackend` choosing "
-"among cloud endpoints. The pool side exists (`backends_tree.py`, and "
-"the transitional `RouteWiseCloudBackend` in `backends_routewise.py`), "
-"and `HybridFixedRouterFactory` accepts a `cloud_backend` builder, but "
-"no configuration reaches it: `GreedyRouter` is not registered. "
+"among cloud endpoints. The pool side exists (`backends_tree.py`, and the "
+"transitional `RouteWiseCloudBackend` in `backends_routewise.py`), and "
+"`HybridFixedRouterFactory` accepts a `cloud_backend` builder, but no "
+"configuration reaches it: `GreedyRouter` is not registered. "
 "`NimbusRouter` is registered, and builds its own two pools instead of "
-"using this composition. Separate scopes do not divide physical "
-"capacity; sharing quota or concurrency across router instances is not "
-"implemented (#1457)."
+"using this composition. Separate scopes do not divide physical capacity; "
+"sharing quota or concurrency across router instances is not implemented "
+"(#1457)."
 msgstr ""
-"一个计划中的扩展是在前面放一个负责本地准入的 Greedy router，再在 "
-"`TreeBackend` 下放一个限定于云端的 "
-"RouteWise，在云端端点之间选择。池这一侧已经存在（`backends_tree.py"
-"`，以及 `backends_routewise.py` 中过渡用的 "
-"`RouteWiseCloudBackend`），`HybridFixedRouterFac"
-"tory` 也接受 `cloud_backend` "
-"构建器，但任何配置都到达不了这种形态：`GreedyRouter` "
-"没有注册。`NimbusRouter` "
-"已经注册，它自己构建两个池，不使用这种组合。不同的范围并不会划分物理容量；在多个 "
-"router 实例之间共享配额或并发尚未实现（#1457）。"
+"一个计划中的扩展是在前面放一个负责本地准入的 Greedy router，再在 `TreeBackend` 下放一个限定于云端的 "
+"RouteWise，在云端端点之间选择。池这一侧已经存在（`backends_tree.py`，以及 "
+"`backends_routewise.py` 中过渡用的 "
+"`RouteWiseCloudBackend`），`HybridFixedRouterFactory` 也接受 `cloud_backend` "
+"构建器，但任何配置都到达不了这种形态：`GreedyRouter` 没有注册。`NimbusRouter` "
+"已经注册，它自己构建两个池，不使用这种组合。不同的范围并不会划分物理容量；在多个 router 实例之间共享配额或并发尚未实现（#1457）。"
 
-#: ../developer/routing.md:734
+#: ../developer/routing.md:823
 msgid "Adding a routing strategy"
 msgstr "添加路由策略"
 
-#: ../developer/routing.md:736
+#: ../developer/routing.md:825
 msgid ""
 "A strategy is a class that satisfies `RouterProtocol`, registered under a"
 " name a model's `router:` field can select."
 msgstr "路由策略是一个满足 `RouterProtocol` 的类，以模型的 `router:` 字段可以选择的名称注册。"
 
-#: ../developer/routing.md:739
+#: ../developer/routing.md:828
 msgid "1. Understand the contract"
 msgstr "1\\. 理解这份契约"
 
-#: ../developer/routing.md:741
+#: ../developer/routing.md:830
 msgid ""
 "`RouterProtocol` (`apps/backend/routing/protocols.py`) is a runtime-"
 "checkable `Protocol` with four members:"
@@ -2196,7 +2173,7 @@ msgstr ""
 "`RouterProtocol`（`apps/backend/routing/protocols.py`）是一个可在运行时检查的 "
 "`Protocol`，有四个成员："
 
-#: ../developer/routing.md:768
+#: ../developer/routing.md:857
 msgid ""
 "`RoutingRequestOptions` carries router-owned controls that must never "
 "reach a provider adapter: `pin_provider` (a hard pin that disables "
@@ -2211,7 +2188,7 @@ msgstr ""
 "时才是强制的）、`endpoint_scope`、`allow_fallback`、`bound_endpoint`、`required_modalities`"
 " 和 `affinity`（是否遵循并更新调用方的亲和绑定）。"
 
-#: ../developer/routing.md:774
+#: ../developer/routing.md:863
 msgid ""
 "`RoutingObservation` (`routers.py`) reports a completed request: endpoint"
 " id, TTFT, total latency, token counts, success, `status_code` for a "
@@ -2232,11 +2209,11 @@ msgstr ""
 " uncharged 失败排除在延迟画像之外。uncharged 失败表示网关在发出之前就拒绝了这次尝试，所以 RouteWise "
 "会在其他候选上重新求解。"
 
-#: ../developer/routing.md:785
+#: ../developer/routing.md:874
 msgid "Two optional capabilities:"
 msgstr "另有两项可选能力："
 
-#: ../developer/routing.md:787
+#: ../developer/routing.md:876
 msgid ""
 "`RouteTableRefreshable`: implement `refresh_route_table()` if your router"
 " derives state from the route table; "
@@ -2247,7 +2224,7 @@ msgstr ""
 "`refresh_route_table()`；管理员修改路由后，`ModelRouterRegistry.refresh_route_tables()`"
 " 会调用它。"
 
-#: ../developer/routing.md:790
+#: ../developer/routing.md:879
 msgid ""
 "`ManagedRouter` (`routers.py`): implement `async start()` / `async "
 "stop()` if your router owns background tasks. Bootstrap drives their "
@@ -2256,11 +2233,11 @@ msgstr ""
 "`ManagedRouter`（`routers.py`）：如果你的 router 有后台任务，就实现 `async start()` / "
 "`async stop()`。启动流程会负责它们的生命周期。"
 
-#: ../developer/routing.md:793
+#: ../developer/routing.md:882
 msgid "2. Get the routes"
 msgstr "2\\. 拿到路由"
 
-#: ../developer/routing.md:795
+#: ../developer/routing.md:884
 msgid ""
 "The registry builds your router, then calls "
 "`attach_route_table(route_table)` on it. A router without that method "
@@ -2271,7 +2248,7 @@ msgstr ""
 "router 看不到任何路由。传入的对象满足 "
 "`RouteTableView`（`apps/backend/routing/route_table.py`）："
 
-#: ../developer/routing.md:804
+#: ../developer/routing.md:893
 msgid ""
 "Each `EffectiveRoute` is a frozen `(route_key, canonical_model_id, "
 "adapters)` triple, where `adapters` holds `(adapter, weight)` pairs with "
@@ -2282,11 +2259,11 @@ msgstr ""
 "三元组，其中 `adapters` 是已经应用了权重覆盖和 provider 禁用的 `(adapter, weight)` "
 "对。请先做快照；不要在分派期间持有锁。"
 
-#: ../developer/routing.md:809
+#: ../developer/routing.md:898
 msgid "3. Write the strategy module"
 msgstr "3\\. 写策略模块"
 
-#: ../developer/routing.md:811
+#: ../developer/routing.md:900
 msgid ""
 "Strategies live in `apps/backend/routing/strategies/`, one module each, "
 "exporting a router class and a Pydantic params model. A complete round-"
@@ -2297,11 +2274,11 @@ msgstr ""
 "Pydantic 参数模型。下面是一个完整的轮询策略，保存为 "
 "`apps/backend/routing/strategies/round_robin.py`："
 
-#: ../developer/routing.md:968
+#: ../developer/routing.md:1057
 msgid "Points to copy:"
 msgstr "值得照搬的要点："
 
-#: ../developer/routing.md:970
+#: ../developer/routing.md:1059
 msgid ""
 "**`extra=\"forbid\"` on the params model**, so a typo in `router_params:`"
 " fails at boot instead of silently using a default."
@@ -2309,7 +2286,7 @@ msgstr ""
 "**在参数模型上设置 `extra=\"forbid\"`**，这样 `router_params:` "
 "中的拼写错误会在启动时报错，而不是悄悄使用默认值。"
 
-#: ../developer/routing.md:972
+#: ../developer/routing.md:1061
 msgid ""
 "**Accept `health_registry=`** (or `**kwargs`). The registry requires it "
 "when it passes `RouterBuildDependencies` and raises `TypeError` "
@@ -2320,7 +2297,7 @@ msgstr ""
 "`RouterBuildDependencies` 时要求有这个参数，否则抛出 `TypeError`；共享进程级的 registry "
 "能让一个端点的熔断状态对所有 router 可见。"
 
-#: ../developer/routing.md:975
+#: ../developer/routing.md:1064
 msgid ""
 "**Name the first parameter `params`.** `build_router` calls "
 "`router_cls(params=validated, ...)`."
@@ -2328,13 +2305,13 @@ msgstr ""
 "**第一个参数命名为 `params`**。`build_router` 调用的是 `router_cls(params=validated, "
 "...)`。"
 
-#: ../developer/routing.md:977
+#: ../developer/routing.md:1066
 msgid ""
 "**Use `endpoint_id_for_adapter`.** Endpoint ids key health, latency "
 "profiling and log attribution; your own would split them."
 msgstr "**使用 `endpoint_id_for_adapter`**。端点 id 是健康状态、延迟画像和日志归属的键；自己另造一套会把它们拆散。"
 
-#: ../developer/routing.md:979
+#: ../developer/routing.md:1068
 msgid ""
 "**Execute through a leaf.** Bind with `binding_for_adapter()`, build the "
 "leaf with `LeafBackend.for_binding()` and call it with the adapter's "
@@ -2348,11 +2325,11 @@ msgstr ""
 "中。委托给池时，只有已经解析出确切目标时才发送 `ExecuteEndpoint`，否则发送 `DelegatePool`，并通过 "
 "`RoutingRequestOptions` 传递 binding 以及目标和回退控制项。"
 
-#: ../developer/routing.md:986
+#: ../developer/routing.md:1075
 msgid "4. Register it at import time"
 msgstr "4\\. 在导入时注册它"
 
-#: ../developer/routing.md:988
+#: ../developer/routing.md:1077
 msgid ""
 "Registration is an import side effect. Import the module at the *bottom* "
 "of `apps/backend/routing/strategies/__init__.py`, beside the existing "
@@ -2362,7 +2339,7 @@ msgstr ""
 "注册是导入时的副作用。在 `apps/backend/routing/strategies/__init__.py` "
 "的*底部*、现有导入语句旁边导入这个模块；策略模块在顶部导入了 `routing.routers`，所以在这里的文件顶部导入会造成循环："
 
-#: ../developer/routing.md:998
+#: ../developer/routing.md:1087
 msgid ""
 "If your strategy needs an optional package, guard the import and call "
 "`register_missing_strategy(name, reason)` in the `except ImportError:` "
@@ -2373,19 +2350,19 @@ msgstr ""
 "`register_missing_strategy(name, reason)`，`routewise` "
 "就是这样做的。这样，选择它时会在配置校验阶段报出你的消息，而不会让后端导入失败。"
 
-#: ../developer/routing.md:1003
+#: ../developer/routing.md:1092
 msgid "5. Select it"
 msgstr "5\\. 选用它"
 
-#: ../developer/routing.md:1005
+#: ../developer/routing.md:1094
 msgid "Per model, in the model registry:"
 msgstr "按模型来，写在模型注册表里："
 
-#: ../developer/routing.md:1021
+#: ../developer/routing.md:1110
 msgid "Or deployment-wide, in the routing file:"
 msgstr "或者按部署来，写在路由配置文件里："
 
-#: ../developer/routing.md:1029
+#: ../developer/routing.md:1118
 msgid ""
 "`RoutingManager.apply()` rewrites weights only when the effective "
 "`default_router` is `fixed`; otherwise each model's `route:` weights stay"
@@ -2394,11 +2371,11 @@ msgstr ""
 "只有当实际生效的 `default_router` 是 `fixed` 时，`RoutingManager.apply()` "
 "才会改写权重；否则每个模型的 `route:` 权重保持原样。"
 
-#: ../developer/routing.md:1033
+#: ../developer/routing.md:1122
 msgid "6. Test it"
 msgstr "6\\. 测试它"
 
-#: ../developer/routing.md:1035
+#: ../developer/routing.md:1124
 msgid ""
 "Add your class to `tests/unit/routing/test_router_contract.py`, the "
 "contract every serving router must satisfy; `test_strategies.py` covers "
@@ -2409,3 +2386,6 @@ msgstr ""
 "把你的类加到 `tests/unit/routing/test_router_contract.py` 中，这是每个服务用 router "
 "都必须满足的契约；`test_strategies.py` 覆盖注册、参数校验和依赖检查。由于这个协议是 "
 "`@runtime_checkable`，`isinstance(router, RouterProtocol)` 是有效的。"
+
+#~ msgid "`/admin/routing/traffic-mirrors`"
+#~ msgstr ""

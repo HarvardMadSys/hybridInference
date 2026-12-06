@@ -107,7 +107,7 @@ a migration would block request logging. The design record is
 | Cost and quota | `user_daily_cost`, `api_key_daily_cost`, `spend_*`, `accounting_currency_migrations` | Daily spend per user and per key, project budget counters and each organization's monthly counter, the shared spend mode's reservations and settlements, and the currency migration's audit table |
 | RouteWise | `routewise_probe_*` | Latency probe samples, and the lease that stops two workers probing at once |
 | Responses API | `openai_responses` | Stored `/v1/responses` state when content storage is on, kept 30 days |
-| Traffic mirroring | `traffic_mirror_results` | The paired outcomes of mirror tests, with text only when a test asks for it and content storage is on, kept `traffic_mirror_retention_days`; see [Traffic mirroring](traffic-mirroring.md#results) |
+| Experiments | `experiment_results` | Each sampled request's two outcomes, the user's and the shadow's, with text only when an experiment asks for it and content storage is on, kept `experiments_retention_days`; see [Experiments](experiments.md#results) |
 | Batch inference | `batch_*` | Batches with their requests, attempts, results and files until `BATCH_RETENTION_DAYS` after they finish, plus webhooks, per-model caps and scheduling state; see [Running batch inference](batches.md#running-batch-inference) |
 | Geo analytics | `geo_hourly_*` | Hourly request and token counts per country; no addresses |
 | GPU fleet metrics | `openinfra_*` | Host, GPU and inference-engine metrics that GPU hosts report for the public `/openinfra` page: live rows, per-second samples, rollups, request events and a record of archived weeks; see [OpenInfra](openinfra.md) |

@@ -26,14 +26,88 @@ msgstr "参与贡献"
 
 #: ../developer/contributing.md:3
 msgid ""
-"HybridInference is MIT-licensed (see `LICENSE`) and contributions are "
-"welcome. This page covers the checks a change must pass and how to "
-"propose it."
-msgstr "HybridInference 采用 MIT 许可证（见 `LICENSE`），欢迎贡献。本页说明改动必须通过哪些检查，以及如何提交改动。"
+"HybridInference is MIT-licensed (see `LICENSE`), and bug reports, feature"
+" requests and design proposals are welcome in the [issue "
+"tracker](https://github.com/HarvardMadSys/hybridInference/issues). This "
+"page covers how to report an issue or propose a feature, and how "
+"maintainers, invited contributors and fork developers set up, test and "
+"submit changes."
+msgstr ""
+"HybridInference 采用 MIT 许可证（见 `LICENSE`），欢迎在 [issue "
+"tracker](https://github.com/HarvardMadSys/hybridInference/issues) 中提交 bug"
+" 报告、功能需求和设计提案。本页说明如何报告问题或提出功能建议，以及维护者、受邀贡献者和 fork 开发者如何配置环境、运行测试并提交改动。"
 
-#: ../developer/contributing.md:6
+#: ../developer/contributing.md:9
+msgid ""
+"For security reasons, code changes in this repository are authored and "
+"reviewed by the maintainers and invited contributors. **Unsolicited pull "
+"requests are closed without review**; open an issue instead."
+msgstr ""
+"出于安全考量，本仓库的代码改动仅由维护者和受邀贡献者编写与审阅。**未经邀请的 pull request 会直接关闭、不做审阅**；请改为提交 "
+"issue。"
+
+#: ../developer/contributing.md:13
+msgid "Reporting bugs and proposing features"
+msgstr "报告 bug 与提出功能建议"
+
+#: ../developer/contributing.md:15
+msgid ""
+"**Bug reports**: open a [Bug "
+"report](https://github.com/HarvardMadSys/hybridInference/issues/new?template=bug_report.yml)"
+" with the commit SHA or image digest, redacted configuration, logs, and "
+"steps a maintainer can replay without follow-up questions. If you have "
+"already isolated the root cause or a failing test, include it in the "
+"issue."
+msgstr ""
+"**Bug 报告**：提交 [Bug "
+"报告](https://github.com/HarvardMadSys/hybridInference/issues/new?template=bug_report.yml)，附上提交"
+" SHA 或镜像摘要、脱敏后的配置、日志，以及维护者无需追问即可重放的复现步骤。如果你已经定位到根因或写好了失败测试，请一并附在 issue 中。"
+
+#: ../developer/contributing.md:20
+msgid ""
+"**Feature requests**: open a [Feature "
+"request](https://github.com/HarvardMadSys/hybridInference/issues/new?template=feature_request.yml)"
+" describing the problem, the behavior you want, and any alternatives you "
+"tried. Feel free to include a suggested design, affected modules, or a "
+"detailed specification or prompt for a coding agent."
+msgstr ""
+"**功能需求**：提交[功能需求](https://github.com/HarvardMadSys/hybridInference/issues/new?template=feature_request.yml)，说明遇到的问题、期望的行为以及尝试过的替代方案。欢迎附上设计思路、涉及的模块，或给"
+" coding agent 的详细说明与 prompt。"
+
+#: ../developer/contributing.md:25
+msgid ""
+"**Design proposals**: for a change that affects routing semantics, the "
+"database schema or a public HTTP surface, open an "
+"[RFC](https://github.com/HarvardMadSys/hybridInference/issues/new?template=rfc.yml)"
+" so the design can be agreed on first."
+msgstr ""
+"**设计提案**：如果改动会影响路由语义、数据库结构或公开 HTTP 接口，请先提交 "
+"[RFC](https://github.com/HarvardMadSys/hybridInference/issues/new?template=rfc.yml)，在实现前先就设计达成一致。"
+
+#: ../developer/contributing.md:29
+msgid ""
+"**Questions and security**: ask usage questions in "
+"[Discussions](https://github.com/HarvardMadSys/hybridInference/discussions),"
+" and report security vulnerabilities privately through [GitHub Security "
+"Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new)"
+" rather than in a public issue."
+msgstr ""
+"**使用问题与安全漏洞**：使用问题请在 "
+"[Discussions](https://github.com/HarvardMadSys/hybridInference/discussions)"
+" 中提问；安全漏洞请通过 [GitHub Security "
+"Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new)"
+" 私下报告，不要提交公开 issue。"
+
+#: ../developer/contributing.md:35
 msgid "Getting set up"
 msgstr "环境准备"
+
+#: ../developer/contributing.md:37
+msgid ""
+"The sections below cover local development, tests and pull-request checks"
+" for maintainers, invited contributors and anyone modifying their own "
+"fork."
+msgstr "以下各节介绍本地开发、测试与 pull request 检查，面向维护者、受邀贡献者以及在自己的 fork 上修改代码的开发者。"
 
 #: ../developer/contributing.md:17
 msgid ""
@@ -63,6 +137,12 @@ msgstr ""
 #: ../developer/contributing.md:29
 msgid "Your first contribution"
 msgstr "完成第一次贡献"
+
+#: ../developer/contributing.md:61
+msgid ""
+"This walkthrough is an onboarding exercise for new lab members and "
+"invited contributors (such as candidates completing an assigned task)."
+msgstr "本节练习面向新加入实验室的成员和受邀贡献者（例如正在完成指定任务的候选人）。"
 
 #: ../developer/contributing.md:31
 msgid ""
@@ -521,6 +601,16 @@ msgstr ""
 #: ../developer/contributing.md:292
 msgid "Proposing a change"
 msgstr "提出改动"
+
+#: ../developer/contributing.md:327
+msgid ""
+"**Pull requests are for maintainers and invited contributors.** "
+"Unsolicited pull requests are closed without review; if a maintainer "
+"invited you to open one from a fork, link the issue or name the inviting "
+"maintainer in the description."
+msgstr ""
+"**Pull request 仅面向维护者与受邀贡献者**。未经邀请的 pull request 会直接关闭、不做审阅；如果维护者邀请你从 "
+"fork 提交 PR，请在描述中注明关联的 issue 或邀请你的维护者。"
 
 #: ../developer/contributing.md:294
 msgid ""

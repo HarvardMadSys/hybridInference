@@ -2113,6 +2113,25 @@ def extension_entry(key: str) -> ConfigEntry | None:
     return _EXTENSION_ENTRIES.get(key)
 
 
+_STATIC_SWITCHES = frozenset(entry.key for entry in _STATIC_ENTRIES if entry.flag)
+
+
+def is_switch(key: str) -> bool:
+    """Return whether *key* is a switch (``ConfigEntry.flag``), without building the registry.
+
+    Every setting read asks this, including the ones read while modules are still
+    importing: logging reads ``LOG_LEVEL`` and ``LOG_FORMAT`` when the first module
+    asks for a logger. :func:`static_entries` imports the provider adapters, which
+    ask for a logger themselves, so building it then left
+    ``serving.adapters.dynamic_keys`` half imported and the gateway did not start.
+    A switch is a built-in entry or an extension's. The provider key entries
+    :func:`static_entries` adds are never switches, and an extension cannot take a
+    built-in key.
+    """
+    entry = _EXTENSION_ENTRIES.get(key)
+    return entry.flag if entry is not None else key in _STATIC_SWITCHES
+
+
 @lru_cache(maxsize=1)
 def static_entries() -> tuple[ConfigEntry, ...]:
     """Return built-in and explicitly registered extension configuration."""

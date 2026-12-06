@@ -32,12 +32,12 @@ from serving.config.app_config_store import AppConfigStore, connect as connect_a
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.documents import check as check_document, get as get_document
+from serving.config.experiments import RETENTION_DAYS_KEY, ExperimentResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
 from serving.config.route_states import RouteStateResolver
 from serving.config.settings import get_settings
-from serving.config.traffic_mirrors import RETENTION_DAYS_KEY, TrafficMirrorResolver
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.extensions import load_backend_extensions
 from serving.http import AsyncHTTPClient
@@ -61,13 +61,13 @@ from serving.storage.batch_webhook_store import BatchWebhookStore
 from serving.storage.cache import CachedOperationalStore, InMemoryCache
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import ErasureFenceUnavailable
+from serving.storage.experiment_store import (
+    ExperimentStore,
+    register_retention_job as register_experiment_retention_job,
+)
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
-from serving.storage.traffic_mirror_store import (
-    TrafficMirrorStore,
-    register_retention_job as register_traffic_mirror_retention_job,
-)
 from serving.utils import email_scheduler
 from serving.utils.logging import get_logger, setup_logging
 
@@ -407,15 +407,15 @@ async def _refresh_offload_route_snapshots(
             logger.warning("Offload route snapshot refresh failed", exc_info=True)
 
 
-async def _refresh_traffic_mirror_snapshots(
-    resolver: TrafficMirrorResolver,
+async def _refresh_experiment_snapshots(
+    resolver: ExperimentResolver,
     *,
     interval_seconds: float = 10.0,
 ) -> None:
-    """Periodically reload the mirror tests so workers converge after admin edits.
+    """Periodically reload the experiments so workers converge after admin edits.
 
-    A process whose reloads keep failing copies nothing once its snapshot is a
-    minute old (``TrafficMirrorResolver.ready``), so a test stopped through
+    A process whose reloads keep failing runs nothing once its snapshot is a
+    minute old (``ExperimentResolver.ready``), so an experiment stopped through
     another process is not left running here.
     """
     while True:
@@ -423,11 +423,11 @@ async def _refresh_traffic_mirror_snapshots(
         try:
             await resolver.load_all()
         except Exception:
-            logger.warning("Traffic mirror snapshot refresh failed", exc_info=True)
+            logger.warning("Experiment snapshot refresh failed", exc_info=True)
 
 
-def _traffic_mirror_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
-    """Read ``traffic_mirror_retention_days`` for the retention job, as last loaded.
+def _experiments_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
+    """Read ``experiments_retention_days`` for the retention job, as last loaded.
 
     None until the setting has loaded: the job then deletes nothing by age,
     rather than apply the default to rows a longer stored retention keeps.
@@ -1477,7 +1477,7 @@ async def initialize() -> AppServices:
     operational_store = None
     log_store = None
     responses_store = None
-    traffic_mirror_store = None
+    experiment_store = None
     batch_store = None
     batch_model_limits = None
 
@@ -1553,11 +1553,11 @@ async def initialize() -> AppServices:
             "Responses store initialized (Postgres; persist_enabled=%s)",
             settings.db_store_full_content,
         )
-        # Mirror test results, built whenever there is a database so the Admin
+        # Experiment results, built whenever there is a database so the Admin
         # API can read and delete them, and the hard-delete purge and retention
-        # reach them, whatever is being mirrored. Text follows the same privacy
-        # switch as the request log; its writes check the erasure fence.
-        traffic_mirror_store = TrafficMirrorStore(
+        # reach them, whatever runs. Text follows the same privacy switch as the
+        # request log; its writes check the erasure fence.
+        experiment_store = ExperimentStore(
             db_logger.pool,
             persist_text=settings.db_store_full_content,
             fence_secret=fence_secret,
@@ -1853,8 +1853,8 @@ async def initialize() -> AppServices:
     offload_route_resolver = None
     batch_route_resolver: BatchRouteResolver | None = None
     offload_route_refresh_task = None
-    traffic_mirror_resolver: TrafficMirrorResolver | None = None
-    traffic_mirror_refresh_task = None
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_refresh_task = None
     if operational_store is not None:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
@@ -1974,37 +1974,37 @@ async def initialize() -> AppServices:
         offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
 
-        # Mirror tests (serving/config/traffic_mirrors.py). Attached even when the
-        # first load fails: the resolver offers no test until a load succeeds,
+        # Experiments (serving/config/experiments.py). Attached even when the
+        # first load fails: the resolver offers no experiment until a load succeeds,
         # and the refresh loop keeps trying.
-        traffic_mirror_resolver = TrafficMirrorResolver(operational_store)
+        experiment_resolver = ExperimentResolver(operational_store)
         try:
-            await traffic_mirror_resolver.load_all()
+            await experiment_resolver.load_all()
         except Exception:
             logger.warning(
-                "Traffic mirror snapshot load failed; retrying in the background",
+                "Experiment snapshot load failed; retrying in the background",
                 exc_info=True,
             )
-        traffic_mirror_refresh_task = asyncio.create_task(
-            _refresh_traffic_mirror_snapshots(traffic_mirror_resolver)
+        experiment_refresh_task = asyncio.create_task(
+            _refresh_experiment_snapshots(experiment_resolver)
         )
-        _BACKGROUND_TASKS.add(traffic_mirror_refresh_task)
-        traffic_mirror_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
-        # Their results past the retention, and those of deleted tests, hourly.
-        mirror_scheduler = email_scheduler.get_scheduler()
+        _BACKGROUND_TASKS.add(experiment_refresh_task)
+        experiment_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        # Their results past the retention, and those of deleted experiments, hourly.
+        experiment_scheduler = email_scheduler.get_scheduler()
         if (
-            traffic_mirror_store is not None
+            experiment_store is not None
             and db_logger is not None
             and db_logger.pool is not None
-            and mirror_scheduler is not None
+            and experiment_scheduler is not None
         ):
-            register_traffic_mirror_retention_job(
-                mirror_scheduler,
+            register_experiment_retention_job(
+                experiment_scheduler,
                 db_logger.pool,
-                retention_days=_traffic_mirror_retention_days(runtime_settings),
-                live_test_ids=traffic_mirror_resolver.stored_test_ids,
+                retention_days=_experiments_retention_days(runtime_settings),
+                live_experiment_ids=experiment_resolver.stored_experiment_ids,
             )
-        logger.info("Traffic mirror resolver initialized")
+        logger.info("Experiment resolver initialized")
 
         # Which routes batch work may use (serving/config/batch_routes.py).
         batch_route_resolver = await _attach_batch_routes(router, operational_store)
@@ -2154,8 +2154,8 @@ async def initialize() -> AppServices:
         disabled_provider_resolver=disabled_provider_resolver,
         route_state_resolver=route_state_resolver,
         offload_route_resolver=offload_route_resolver,
-        traffic_mirror_resolver=traffic_mirror_resolver,
-        traffic_mirror_store=traffic_mirror_store,
+        experiment_resolver=experiment_resolver,
+        experiment_store=experiment_store,
         batch_route_resolver=batch_route_resolver,
         user_concurrency_limiter=user_concurrency_limiter,
         alert_engine=alert_engine,
@@ -2177,62 +2177,69 @@ async def initialize() -> AppServices:
         disabled_provider_refresh_task=disabled_provider_refresh_task,
         route_state_refresh_task=route_state_refresh_task,
         offload_route_refresh_task=offload_route_refresh_task,
-        traffic_mirror_refresh_task=traffic_mirror_refresh_task,
+        experiment_refresh_task=experiment_refresh_task,
     )
     if operational_store is not None and db_logger is not None and db_logger.pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
 
         services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
         await services.routing_sync.start()
-    await _start_traffic_mirror(services)
+    await _start_experiments(services)
     return services
 
 
-async def _start_traffic_mirror(services: AppServices) -> None:
-    """Start copying the requests of running mirror tests (serving/mirroring/).
+async def _start_experiments(services: AppServices) -> None:
+    """Start the experiments' copies of this process's requests (serving/experiments/).
 
-    Last, once routing is complete: a copy goes through the same routers and
-    adapters as the user's request. Without the results store and the tests
-    there is nothing to copy for. A mirror that fails to start is logged and
-    left out; it never holds the gateway up.
+    Last, once routing is complete: a shadow replays its request through the
+    same execution as the user's, over the live route table. Without the
+    results store and the experiments there is nothing to copy for. A runner
+    that fails to start is logged and left out; it never holds the gateway up.
     """
-    resolver = services.traffic_mirror_resolver
-    store = services.traffic_mirror_store
+    resolver = services.experiment_resolver
+    store = services.experiment_store
     if resolver is None or store is None:
         return
-    from serving.mirroring.runner import TrafficMirror
+    from serving.experiments.runner import ExperimentRunner
+    from serving.experiments.shadow import LiveServices
+    from serving.servers.routers.completions_cost import PricingLookup
 
-    mirror = TrafficMirror(
+    runner = ExperimentRunner(
         resolver=resolver,
         store=store,
         runtime_settings=services.runtime_settings,
-        router=services.router,
+        live=LiveServices(
+            router=services.router,
+            visibility=services.model_visibility_resolver,
+            pricing_lookup=services.pricing_lookup or PricingLookup(router=services.router),
+            runtime_settings=services.runtime_settings,
+            response_store=services.responses_store,
+        ),
         model_router_registry=services.model_router_registry,
         op_store=services.operational_store,
-        completions_logger=services.completions_logger,
     )
     try:
-        await mirror.start()
+        await runner.start()
     except Exception:
-        logger.exception("Traffic mirror failed to start; requests will not be copied")
+        logger.exception("Experiments failed to start; requests will not be copied")
         return
-    services.traffic_mirror = mirror
+    services.experiment_runner = runner
     if services.completions_logger is not None:
-        services.completions_logger.set_log_observer(mirror.observe_log)
+        services.completions_logger.set_log_observer(runner.observe_log)
 
 
-async def _stop_traffic_mirror(services: AppServices) -> None:
-    """Stop copying, let the copies in flight end or cancel them, and store their rows."""
-    mirror = services.traffic_mirror
-    if mirror is None:
+async def _stop_experiments(services: AppServices) -> None:
+    """Stop copying, let the shadows in flight end or cancel them, and store their rows."""
+    runner = services.experiment_runner
+    if runner is None:
         return
     if services.completions_logger is not None:
         services.completions_logger.set_log_observer(None)
     try:
-        await mirror.stop()
+        await runner.stop()
     except Exception:
-        logger.exception("Traffic mirror shutdown failed")
-    services.traffic_mirror = None
+        logger.exception("Experiments shutdown failed")
+    services.experiment_runner = None
 
 
 def start_batch_scheduler(app: Any, services: AppServices) -> None:
@@ -2314,9 +2321,9 @@ async def shutdown(services: AppServices) -> None:
     if services.routing_sync is not None:
         await services.routing_sync.stop()
     await _stop_batch_scheduler(services)
-    # The copies next, for the same reason; their rows are written while the
-    # results store can still take them.
-    await _stop_traffic_mirror(services)
+    # The experiments' shadows next, for the same reason; their rows are
+    # written while the results store can still take them.
+    await _stop_experiments(services)
 
     if services.pricing_sync is not None:
         await services.pricing_sync.stop()
@@ -2433,10 +2440,10 @@ async def shutdown(services: AppServices) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await services.offload_route_refresh_task
 
-    if services.traffic_mirror_refresh_task is not None:
-        services.traffic_mirror_refresh_task.cancel()
+    if services.experiment_refresh_task is not None:
+        services.experiment_refresh_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
-            await services.traffic_mirror_refresh_task
+            await services.experiment_refresh_task
 
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the

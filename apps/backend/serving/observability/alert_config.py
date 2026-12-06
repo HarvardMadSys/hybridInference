@@ -430,7 +430,7 @@ class AdminActivity(BaseModel):
 
 
 #: The alert categories the daily report can take over from paging.
-ReportOnlyCategory = Literal["concurrency", "credential"]
+ReportOnlyCategory = Literal["client_error", "concurrency", "credential"]
 
 
 class DailyReport(BaseModel):
@@ -450,6 +450,8 @@ class DailyReport(BaseModel):
       (``upstream_auth``), a provider circuit opened because the credential
       was rejected or the account ran out of balance, and key-pool exhaustion
       bursts, which only those refusals cause.
+    * ``client_error``: bursts of client errors relayed from upstreams
+      (``client_error_burst``), which are mostly the callers' doing.
 
     A held alert has to be counted somewhere, so nothing is held while the
     report is off or alert history is not captured: those alerts then page as
@@ -460,7 +462,7 @@ class DailyReport(BaseModel):
     enabled: bool = True
     hour_utc: int = Field(default=13, ge=0, le=23)
     report_only: list[ReportOnlyCategory] = Field(
-        default_factory=lambda: ["concurrency", "credential"]
+        default_factory=lambda: ["client_error", "concurrency", "credential"]
     )
 
 

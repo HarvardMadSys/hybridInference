@@ -66,6 +66,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 
+from serving.experiments.isolation import shadow_run
 from serving.utils import context as req_ctx
 from serving.utils.ip_classification import is_public_unicast
 from serving.utils.logging import get_logger
@@ -208,7 +209,12 @@ def _caller() -> str | None:
 
     The user, else the API key or client the request came from. None for a
     request with no caller (an internal one), which only the global budget bounds.
+    An experiment's shadow runs as its user, but its fetches are kept under the
+    experiment's own budget, so they never take the user's.
     """
+    experiment_id = shadow_run()
+    if experiment_id is not None:
+        return f"experiment:{experiment_id}"
     ctx = req_ctx.get()
     for key in ("user_id", "affinity_key", "auth_key_hash"):
         value = ctx.get(key)

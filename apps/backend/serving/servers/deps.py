@@ -74,14 +74,14 @@ if TYPE_CHECKING:
     from serving.batch.scheduler import BatchScheduler
     from serving.config.batch_routes import BatchRouteResolver
     from serving.config.disabled_providers import DisabledProviderResolver
+    from serving.config.experiments import ExperimentResolver
     from serving.config.model_concurrency import ModelConcurrencyResolver
     from serving.config.model_visibility import ModelVisibilityResolver
     from serving.config.offload_routes import OffloadRouteResolver
     from serving.config.route_states import RouteStateResolver
     from serving.config.routewise_model_settings import RouteWiseSettingsResolver
-    from serving.config.traffic_mirrors import TrafficMirrorResolver
     from serving.config.weight_overrides import WeightOverrideResolver
-    from serving.mirroring.runner import TrafficMirror
+    from serving.experiments.runner import ExperimentRunner
     from serving.observability.alert_rules import AlertEngine
     from serving.pricing_sources.sync import PricingSyncService
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
@@ -91,8 +91,8 @@ if TYPE_CHECKING:
     from serving.storage.batch_store import BatchStore
     from serving.storage.batch_webhook_store import BatchWebhookStore
     from serving.storage.database import DatabaseLogger
+    from serving.storage.experiment_store import ExperimentStore
     from serving.storage.responses_store import ResponseStore
-    from serving.storage.traffic_mirror_store import TrafficMirrorStore
 
     from .concurrency import UserConcurrencyLimiter
 
@@ -121,13 +121,14 @@ class AppServices:
     disabled_provider_resolver: DisabledProviderResolver | None = None
     route_state_resolver: RouteStateResolver | None = None
     offload_route_resolver: OffloadRouteResolver | None = None
-    # Mirror tests (serving/config/traffic_mirrors.py) and their results
-    # (serving/storage/traffic_mirror_store.py); both absent without a database.
-    traffic_mirror_resolver: TrafficMirrorResolver | None = None
-    traffic_mirror_store: TrafficMirrorStore | None = None
-    # The copies of this process's sampled requests (serving/mirroring/),
-    # started once the services are built; absent without a database.
-    traffic_mirror: TrafficMirror | None = None
+    # Experiments (serving/config/experiments.py) and their results
+    # (serving/storage/experiment_store.py); both absent without a database.
+    experiment_resolver: ExperimentResolver | None = None
+    experiment_store: ExperimentStore | None = None
+    # The experiments' shadows of this process's sampled requests
+    # (serving/experiments/), started once the services are built; absent
+    # without a database.
+    experiment_runner: ExperimentRunner | None = None
     batch_route_resolver: BatchRouteResolver | None = None
     user_concurrency_limiter: UserConcurrencyLimiter | None = None
     alert_engine: AlertEngine | None = None
@@ -154,7 +155,7 @@ class AppServices:
     disabled_provider_refresh_task: Any | None = None
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
-    traffic_mirror_refresh_task: Any | None = None
+    experiment_refresh_task: Any | None = None
     routing_sync: Any | None = None
 
 

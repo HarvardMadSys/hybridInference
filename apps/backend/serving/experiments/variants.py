@@ -1,0 +1,849 @@
+"""Engine variants: what an experiment's target reaches, and the router its shadows call.
+
+An engine variant serves the shadow somewhere else: on one route
+(``mode: route`` with a ``route_id``), on the target model's own routes picked
+by weight (``mode: route`` without one, *model mode*), or through the target
+model's own router (``mode: router``).
+
+**Checks.** The Admin API checks a variant when an experiment is saved, and
+the copy point checks it again before each sample, because routes change after
+a save and a restored experiment was never checked against them. Both use
+:func:`check_variant`, so they judge a target alike:
+
+- a route target must exist once, not be disabled by an administrator, and
+  not be composite (hedged);
+- a router target must be a model only administrators may use, with a route
+  of positive weight; no application may reserve it, and none of its routes
+  may share an endpoint id with a route of a model users reach, since routing
+  keeps health, claims and circuit alerts by endpoint id;
+- unless the experiment sets ``allow_shared_capacity``, the target must
+  neither serve users' requests nor share a provider key or self-hosted engine
+  with a route that does.
+
+**Dispatch.** A shadow replays the gateway's own execution of the request,
+which asks the model router registry for the requested model's router; the
+shadow's registry hands it an :class:`EngineDispatch` instead, for whatever
+model it asks about. In route and model mode that sends to the planned route
+through a :class:`~routing.backends_leaf.LeafBackend`, which keeps no routing
+state, tags each reply with the route's routing block (endpoint, provider,
+price), so the shadow's row names the target and is priced at the target's
+price, and takes no observations: no router chose the route. In router mode it
+sends to the target model's own router, which learns from the shadows as from
+any request of that model, and passes it their observations as that model's.
+Either way the session the shadow declares is moved into the experiment's
+namespace before it reaches the target, so a prefix cache or an admission
+process never takes a shadow for the user's own request.
+
+It must never import ``serving.servers`` modules, and nothing in ``routing``
+or ``serving.adapters`` may import it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from routing import prefill_load
+from routing.backends_leaf import LeafBackend
+from routing.dispatch import binding_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
+from routing.routers import EXCLUSION_PROVIDER_DISABLED
+from routing.telemetry import adapter_pricing_snapshot
+from serving.adapters.engine_admission import admission_context
+from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
+from serving.config.experiments import EngineVariant
+from serving.config.settings import VALID_ROLES
+from serving.experiments.context import namespaced
+from serving.experiments.sampler import weighted_pick
+from serving.model_access import baseline_required_role
+from serving.pricing import PricingUnavailableError, effective_pricing
+from serving.protocols.responses_translator import (
+    responses_input_to_messages,
+    responses_request_to_chat_params,
+)
+from serving.protocols.structured_output import requested_format
+from serving.reserved_models import reserved_models
+from serving.schemas import required_modalities
+from serving.utils import context as req_ctx
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Mapping
+
+    from serving.config.experiments import EngineTarget, Experiment
+
+#: The request parameters an admission process is told the request asks for.
+_ASKS = ("tools", "tool_choice", "parallel_tool_calls", "response_format")
+
+
+# -- what a target reaches ------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Route:
+    """One route of a model as routing sees it now."""
+
+    model_id: str
+    route_id: str
+    endpoint_id: str
+    adapter: Any
+    #: Effective: weight overrides applied, and 0 while an administrator has
+    #: taken the route out of service.
+    weight: float
+    #: Why an administrator took it out of service, or None.
+    exclusion: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Inventory:
+    """The route table, the models that serve users, and the upstreams they use."""
+
+    routes: Mapping[str, list[Route]]
+    #: The models users' requests reach: every one but those only administrators
+    #: may use, and any of those reserved for an application, which serves
+    #: that application's users whatever role the model requires.
+    serves_users: frozenset[str]
+    #: Each upstream (engine or provider key) to the routes serving users through it.
+    user_upstreams: Mapping[str, frozenset[int]]
+    #: The endpoint ids of the routes of the models that serve users, whatever
+    #: their weight: routing keeps health, claims and circuit alerts by these.
+    user_endpoint_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class VariantCheck:
+    """Whether an experiment's variant is usable, what it reaches, and what to know about it."""
+
+    problem: str | None = None
+    endpoints: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    #: The routes shadows may reach; empty when there is a problem.
+    routes: tuple[Route, ...] = ()
+
+
+def is_composite(adapter: Any) -> bool:
+    """Whether *adapter* sends each request to several endpoints (a hedged route)."""
+    # Read as the literal True, as LeafBackend reads it: a test double answers
+    # any attribute with a truthy Mock.
+    return getattr(adapter, "reports_leg_outcomes", False) is True
+
+
+def _route_keys(adapter: Any) -> list[str]:
+    """The provider keys a route sends, as its key pool holds them now."""
+    pool = getattr(adapter, "_key_pool", None)
+    snapshot = getattr(pool, "snapshot_keys", None)
+    if callable(snapshot):
+        keys: list[Any] = list(snapshot())
+    else:
+        config = adapter.config
+        keys = [*(getattr(config, "api_keys", None) or []), getattr(config, "api_key", None)]
+    return [key.strip() for key in keys if isinstance(key, str) and key.strip()]
+
+
+def upstreams(adapter: Any) -> frozenset[str]:
+    """The capacity a route draws on, as labels two routes share when they share it.
+
+    A self-hosted engine is one server however many routes reach it, known by
+    host and port as the upstream limiter knows it. A provider's capacity is
+    metered per key; a route without a key shares its origin's.
+    """
+    config = adapter.config
+    base_url = getattr(config, "base_url", None)
+    deployment_type = getattr(config, "deployment_type", "auto")
+    try:
+        local = is_local_endpoint(base_url, deployment_type=deployment_type)
+    except ValueError:
+        local = False
+    if local:
+        return frozenset({f"engine:{engine_address(base_url)}"})
+    keys = _route_keys(adapter)
+    if keys:
+        return frozenset(f"key:{key_fingerprint(key)}" for key in keys)
+    return frozenset({f"origin:{engine_address(base_url)}"})
+
+
+def _host(adapter: Any) -> str:
+    try:
+        return (urlsplit(getattr(adapter.config, "base_url", "") or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def unpriced(adapter: Any) -> bool:
+    """Whether a route's price is missing or zero, so no budget can count its shadows."""
+    try:
+        prices = effective_pricing(adapter.config)
+    except PricingUnavailableError:
+        return False  # Priced from a source that is not loaded yet.
+    except Exception:
+        return False
+    if not prices:
+        return True
+    for value in prices.values():
+        try:
+            if float(value) > 0:
+                return False
+        except (TypeError, ValueError):
+            continue
+    return True
+
+
+def route_table(router: Any) -> dict[str, list[Route]]:
+    """Every published model's routes, by canonical model id."""
+    exclusion_of = getattr(router, "route_admin_exclusion", None)
+    table: dict[str, list[Route]] = {}
+    for route in router.iter_effective_routes():
+        model_id = route.canonical_model_id
+        table[model_id] = [
+            Route(
+                model_id=model_id,
+                route_id=route_id_for_adapter(adapter),
+                endpoint_id=endpoint_id_for_adapter(adapter),
+                adapter=adapter,
+                weight=float(weight),
+                exclusion=exclusion_of(model_id, adapter) if callable(exclusion_of) else None,
+            )
+            for adapter, weight in route.adapters
+        ]
+    return table
+
+
+def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory:
+    """The inventory of *router*'s routes, given the stored per-model role overrides."""
+    table = route_table(router)
+    route_configs = getattr(router, "routes", {})
+    reserved = reserved_models()
+    serves_users: set[str] = set()
+    for model_id in table:
+        config = route_configs.get(model_id)
+        role = baseline_required_role(config) if config is not None else "free"
+        override = role_overrides.get(model_id)
+        if override is not None:
+            # An unknown stored role fails closed, as the visibility resolver reads it.
+            role = override if override in VALID_ROLES else "admin"
+        # A request from an application a model is reserved for is not held to
+        # the model's role (serving.model_access), so such a model serves users.
+        if role != "admin" or reserved.get(model_id):
+            serves_users.add(model_id)
+    user_upstreams: dict[str, set[int]] = {}
+    user_endpoint_ids: set[str] = set()
+    for model_id, routes in table.items():
+        if model_id not in serves_users:
+            continue
+        for route in routes:
+            user_endpoint_ids.add(route.endpoint_id)
+            if route.weight > 0:
+                for upstream in upstreams(route.adapter):
+                    user_upstreams.setdefault(upstream, set()).add(id(route.adapter))
+    return Inventory(
+        routes=table,
+        serves_users=frozenset(serves_users),
+        user_upstreams={k: frozenset(v) for k, v in user_upstreams.items()},
+        user_endpoint_ids=frozenset(user_endpoint_ids),
+    )
+
+
+async def load_inventory(router: Any, op_store: Any) -> Inventory:
+    """The inventory of *router*'s routes, with the role overrides read from *op_store*."""
+    overrides: dict[str, str] = {}
+    if op_store is not None:
+        overrides = {
+            str(row["model_id"]): row["required_role"]
+            for row in await op_store.list_model_visibility_overrides()
+        }
+    return build_inventory(router, overrides)
+
+
+def shared_endpoint(routes: list[Route], inventory: Inventory) -> str | None:
+    """Why a router target's routes would share routing state with users' routes, or None."""
+    for route in routes:
+        if route.endpoint_id in inventory.user_endpoint_ids:
+            return (
+                f"The target model's route {route.route_id!r} has the endpoint id "
+                f"{route.endpoint_id!r}, which a route of a model users reach also has; "
+                "routing keeps health, claims and circuit alerts by endpoint id, so the "
+                "target's router would act on that route. Give the target's route an "
+                "endpoint id of its own"
+            )
+    return None
+
+
+def reached_routes(
+    target: EngineTarget, routes: list[Route], inventory: Inventory
+) -> tuple[list[Route], str | None]:
+    """The routes a shadow may reach, and why it cannot, if it cannot."""
+    if target.mode == "router":
+        if target.model in inventory.serves_users:
+            return [], (
+                "A router target must be a model only administrators may use, and not one "
+                "reserved for an application: its router learns from the shadows, and must "
+                "not route anyone's requests on that"
+            )
+        shared = shared_endpoint(routes, inventory)
+        if shared is not None:
+            return [], shared
+        live = [route for route in routes if route.weight > 0]
+        if not live:
+            return [], "The target model has no route with a weight above 0"
+        return live, None
+    if target.route_id is None:
+        live = [route for route in routes if route.weight > 0 and not is_composite(route.adapter)]
+        if not live:
+            return [], "The target model has no route with a weight above 0 to send shadows to"
+        return live, None
+    matches = [route for route in routes if route.route_id == target.route_id]
+    if not matches:
+        return [], f"The target model has no route {target.route_id!r}"
+    if len(matches) > 1:
+        return [], (
+            f"Several of the target model's routes are named {target.route_id!r}; "
+            "give them unique endpoint ids first"
+        )
+    route = matches[0]
+    if route.exclusion == EXCLUSION_PROVIDER_DISABLED:
+        return matches, "The target route's provider is disabled"
+    if route.exclusion is not None:
+        return matches, "The target route is disabled"
+    if is_composite(route.adapter):
+        return matches, (
+            "The target route sends each request to several endpoints; "
+            "send shadows to one of them instead"
+        )
+    return matches, None
+
+
+def shared_capacity(reached: list[Route], inventory: Inventory) -> str | None:
+    """Why shadows sent to *reached* would compete with users' requests, or None."""
+    if any(route.weight > 0 and route.model_id in inventory.serves_users for route in reached):
+        return (
+            "The target already serves users' requests, so shadows would compete with them; "
+            "give it weight 0, or set allow_shared_capacity to accept that"
+        )
+    own = {id(route.adapter) for route in reached}
+    for route in reached:
+        for upstream in upstreams(route.adapter):
+            if inventory.user_upstreams.get(upstream, frozenset()) - own:
+                return (
+                    "The target shares a provider key or an engine with routes that serve "
+                    "users' requests, so shadows would compete with them; give it its own, "
+                    "or set allow_shared_capacity to accept that"
+                )
+    return None
+
+
+def variant_warnings(
+    router: Any,
+    experiment: Experiment,
+    source: list[Route],
+    reached: list[Route],
+    *,
+    text_storage: bool,
+) -> tuple[str, ...]:
+    """What an administrator should know about shadows sent to *reached*."""
+    warnings: list[str] = []
+    source_hosts = {_host(route.adapter) for route in source if route.weight > 0}
+    if any(_host(route.adapter) not in source_hosts for route in reached):
+        warnings.append("new_upstream")
+    if any(getattr(route.adapter, "registered_kind", None) == "staging" for route in reached):
+        warnings.append("staging_target")
+    if experiment.store_text and not text_storage:
+        warnings.append("text_not_stored")
+    registry = getattr(router, "endpoint_health_registry", None)
+    circuit_state = getattr(registry, "circuit_state", None)
+    if callable(circuit_state) and any(
+        circuit_state(route.endpoint_id) == "open" for route in reached
+    ):
+        warnings.append("circuit_open")
+    if experiment.caps.daily_budget_usd is not None and any(
+        unpriced(route.adapter) for route in reached
+    ):
+        warnings.append("unpriced_target")
+    return tuple(warnings)
+
+
+def check_engine(
+    router: Any,
+    experiment: Experiment,
+    variant: EngineVariant,
+    source: list[Route],
+    inventory: Inventory,
+    *,
+    text_storage: bool,
+    with_warnings: bool = True,
+) -> VariantCheck:
+    """Judge an engine variant against *inventory*."""
+    target = variant.target
+    routes = inventory.routes.get(target.model)
+    if routes is None:
+        return VariantCheck(problem=f"The target model {target.model!r} does not exist")
+    reached, problem = reached_routes(target, routes, inventory)
+    if problem is None and not experiment.allow_shared_capacity:
+        problem = shared_capacity(reached, inventory)
+    return VariantCheck(
+        problem=problem,
+        endpoints=tuple(sorted({route.endpoint_id for route in reached})),
+        warnings=(
+            variant_warnings(router, experiment, source, reached, text_storage=text_storage)
+            if with_warnings
+            else ()
+        ),
+        routes=() if problem is not None else tuple(reached),
+    )
+
+
+def check_variant(
+    router: Any,
+    experiment: Experiment,
+    inventory: Inventory,
+    *,
+    text_storage: bool,
+    with_warnings: bool = True,
+) -> VariantCheck:
+    """Whether *experiment* can run here now: its source exists and its variant is usable.
+
+    Args:
+        router: The shared router, for its health registry.
+        experiment: The experiment.
+        inventory: The route table and who it serves (:func:`build_inventory`).
+        text_storage: Whether the deployment stores full content.
+        with_warnings: Whether to work out the warnings, which a sample skips.
+
+    Returns:
+        The problem, if any; the endpoints and routes shadows reach; the warnings.
+    """
+    source = inventory.routes.get(experiment.source_model)
+    if source is None:
+        return VariantCheck(problem=f"The source model {experiment.source_model!r} does not exist")
+    variant = experiment.variant
+    if isinstance(variant, EngineVariant):
+        return check_engine(
+            router,
+            experiment,
+            variant,
+            source,
+            inventory,
+            text_storage=text_storage,
+            with_warnings=with_warnings,
+        )
+    return VariantCheck(problem=f"Variants of kind {variant.kind!r} cannot run here")
+
+
+# -- what a request needs of its route ------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RequestNeeds:
+    """What a request asks of the route that serves it."""
+
+    tools: bool = False
+    structured_output: bool = False
+    modalities: frozenset[str] = frozenset()
+    #: The prompt's estimated tokens: no route takes a prompt beyond its window.
+    context_tokens: int = 0
+    #: Whether the request goes upstream as a stream.
+    streams: bool = True
+
+
+def request_messages(
+    surface: str, body: Mapping[str, Any], *, legacy_prompt: bool = False
+) -> tuple[list[dict[str, Any]], Mapping[str, Any]]:
+    """The chat messages and parameters a request is served with, read from its body.
+
+    Chat and ``/completion`` read their messages, ``/v1/completions`` its
+    prompt as the one user message it is served as, and Responses its
+    translation to the chat request it is served as, without the history a
+    ``previous_response_id`` names, which is read only when the request runs.
+    May raise on a body the request's own execution would refuse.
+
+    Args:
+        surface: The API the request came in through.
+        body: Its decoded body; not changed.
+        legacy_prompt: Whether it came in through ``/v1/completions``.
+    """
+    if surface == "responses":
+        messages = responses_input_to_messages(body.get("input"))
+        instructions = body.get("instructions")
+        if isinstance(instructions, str) and instructions:
+            messages = [{"role": "system", "content": instructions}, *messages]
+        params, _dropped = responses_request_to_chat_params(dict(body))
+        return messages, params
+    if legacy_prompt:
+        return [{"role": "user", "content": body.get("prompt", "")}], body
+    raw = body.get("messages")
+    return ([m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []), body
+
+
+def request_needs(
+    messages: list[dict[str, Any]], params: Mapping[str, Any], *, streams: bool
+) -> RequestNeeds:
+    """What a request asks of its route, from its messages and parameters (:func:`request_messages`).
+
+    Args:
+        messages: The chat messages it is served with.
+        params: Its chat parameters, of which ``tools`` and ``response_format`` are read.
+        streams: Whether it goes upstream as a stream.
+    """
+    tools = params.get("tools") or None
+    response_format = params.get("response_format")
+    if not isinstance(response_format, dict):
+        response_format = None
+    return RequestNeeds(
+        tools=bool(tools),
+        structured_output=requested_format({"response_format": response_format}) is not None,
+        modalities=required_modalities(messages),
+        context_tokens=prefill_load.estimate_prefill_tokens(
+            messages, tools=tools, response_format=response_format
+        ),
+        streams=streams,
+    )
+
+
+def capability_gap(adapter: Any, needs: RequestNeeds) -> str | None:
+    """What *adapter*'s route lacks that the request needs, or None.
+
+    Read from the route's configuration as routing reads it: tool calling,
+    structured output, input modalities and the context window. A route an
+    engine's admission process answers serves streams only
+    (``ModelConfig.admission``), and the shadow goes upstream as the user's
+    request does, which only the source model's routes decide: one that does
+    not stream cannot go there (``stream_mode``).
+    """
+    config = adapter.config
+    if needs.tools and not getattr(config, "supports_tools", False):
+        return "tools"
+    if needs.structured_output and not getattr(config, "supports_structured_output", False):
+        return "structured_output"
+    accepted = set(getattr(config, "input_modalities", None) or ["text"])
+    if needs.modalities - accepted:
+        return "modalities"
+    context_length = getattr(config, "context_length", None)
+    if isinstance(context_length, int) and 0 < context_length < needs.context_tokens:
+        return "context_window"
+    if not needs.streams and getattr(config, "admission", None) is not None:
+        return "stream_mode"
+    return None
+
+
+# -- where a shadow goes --------------------------------------------------------
+
+
+def live_router(router: Any, registry: Any, model_id: str) -> Any:
+    """The live router of *model_id*, never one built for a shadow; None when it has none."""
+    if registry is None:
+        return router
+    try:
+        found = registry.get_cached_router(model_id)
+        if found is not None:
+            return found
+        if registry.get_router_name(model_id) == "fixed":
+            return router
+    except Exception:
+        return None
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class ServingPlan:
+    """Where a shadow of an engine variant goes, or why it goes nowhere."""
+
+    #: The model the target serves.
+    target_model: str
+    #: What the backoff and the per-target cap count the shadow against.
+    target_key: str
+    #: The route in route and model mode.
+    route: Route | None = None
+    #: The target model's router in router mode.
+    router: Any = None
+    #: Why no shadow runs, when none does.
+    decline: str | None = None
+
+
+def plan_engine(
+    experiment: Experiment,
+    check: VariantCheck,
+    unit: str,
+    needs: RequestNeeds,
+    *,
+    router: Any,
+    registry: Any,
+) -> ServingPlan:
+    """Where a shadow of *experiment*'s engine variant goes.
+
+    Args:
+        experiment: The experiment, whose variant is an engine variant.
+        check: Its variant judged against the current inventory.
+        unit: The sampling unit, so one conversation keeps to one route.
+        needs: What the request asks of its route.
+        router: The shared router.
+        registry: The per-model routers, or None.
+
+    Returns:
+        The plan; one with a ``decline`` runs no shadow.
+    """
+    variant = experiment.variant
+    assert isinstance(variant, EngineVariant)
+    target = variant.target
+    if target.mode == "router":
+        key = f"router:{target.model}"
+        if check.problem is not None:
+            return ServingPlan(target.model, key, decline="target_unavailable")
+        found = live_router(router, registry, target.model)
+        if found is None:
+            return ServingPlan(target.model, key, decline="target_unavailable")
+        if all(capability_gap(route.adapter, needs) for route in check.routes):
+            return ServingPlan(target.model, key, decline="capability")
+        return ServingPlan(target.model, key, router=found)
+    if check.problem is not None or not check.routes:
+        return ServingPlan(target.model, f"model:{target.model}", decline="target_unavailable")
+    if target.route_id is not None:
+        route = check.routes[0]
+        decline = "capability" if capability_gap(route.adapter, needs) else None
+        return ServingPlan(target.model, route.endpoint_id, route=route, decline=decline)
+    capable = [route for route in check.routes if not capability_gap(route.adapter, needs)]
+    picked = weighted_pick(experiment.salt, unit, [(route, route.weight) for route in capable])
+    if picked is None:
+        return ServingPlan(target.model, f"model:{target.model}", decline="capability")
+    return ServingPlan(target.model, picked.endpoint_id, route=picked)
+
+
+async def _aclose(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if callable(aclose):
+        with contextlib.suppress(Exception):
+            await aclose()
+
+
+def _set_routing(exc: BaseException, routing: Mapping[str, Any]) -> None:
+    """Name the target on *exc*, for the error row, unless something already did."""
+    if getattr(exc, "_routing", None) is None:
+        with contextlib.suppress(Exception):
+            exc._routing = dict(routing)  # type: ignore[attr-defined]
+
+
+class EngineDispatch:
+    """The router a shadow of an engine variant calls in place of the model's own.
+
+    See the module docstring. One is built for each shadow, and called for
+    whatever model the replay asks about: the requested model, which the
+    shadow serves elsewhere.
+    """
+
+    def __init__(self, plan: ServingPlan, *, experiment_id: str, registry: Any = None) -> None:
+        """Dispatch to *plan*'s target; *registry* plans an admission process's terms."""
+        if plan.decline is not None or (plan.route is None) == (plan.router is None):
+            raise ValueError("an engine dispatch needs a route or a router to send to")
+        self._plan = plan
+        self._experiment_id = experiment_id
+        self._registry = registry
+        self._leaf = (
+            None
+            if plan.route is None
+            else LeafBackend.for_binding(
+                binding_for_adapter(plan.route.adapter, model_id=plan.route.model_id),
+                name="experiment",
+            )
+        )
+        #: What the target last raised, if it raised: a replay that turns it into
+        #: an error row (a stream does) no longer carries it.
+        self.target_error: BaseException | None = None
+        #: How many calls were sent to the target.
+        self.calls = 0
+
+    @property
+    def plan(self) -> ServingPlan:
+        """Where the shadow goes."""
+        return self._plan
+
+    # -- the router protocol the replay calls -----------------------------------
+
+    async def chat_completion(
+        self, model_id: str, messages: list[dict[str, Any]], **params: Any
+    ) -> Any:
+        """Send one non-streaming call to the target."""
+        self.calls += 1
+        target_router = self._plan.router
+        if target_router is not None:
+            try:
+                return await target_router.chat_completion(
+                    self._plan.target_model, messages, **self._router_params(params)
+                )
+            except Exception as exc:
+                self.target_error = exc
+                raise
+        assert self._leaf is not None
+        leaf_params = self._leaf_params(params)
+        routing = self._routing()
+        try:
+            with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
+                reply = await self._leaf.chat_completion(messages, **leaf_params)
+        except Exception as exc:
+            self.target_error = exc
+            _set_routing(exc, routing)
+            raise
+        if isinstance(reply, dict):
+            block = reply.get("_routing")
+            if not isinstance(block, dict):
+                block = reply["_routing"] = {}
+            for name, value in routing.items():
+                block.setdefault(name, value)
+        return reply
+
+    def stream_chat_completion(
+        self, model_id: str, messages: list[dict[str, Any]], **params: Any
+    ) -> AsyncIterator[Any]:
+        """Open one streaming call to the target, which starts when first read."""
+        self.calls += 1
+        if self._plan.router is not None:
+            return self._router_stream(messages, params)
+        return self._route_stream(messages, params)
+
+    def record_observation(self, observation: Any) -> None:
+        """Pass a router-mode shadow's observation to the target model's router, as that model's.
+
+        In route and model mode no router chose the route, so none learns from it.
+        """
+        target_router = self._plan.router
+        if target_router is None:
+            return
+        target_router.record_observation(
+            dataclasses.replace(observation, model_id=self._plan.target_model)
+        )
+
+    # -- route and model mode ---------------------------------------------------------
+
+    async def _route_stream(
+        self, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> AsyncIterator[Any]:
+        assert self._leaf is not None
+        leaf_params = self._leaf_params(params)
+        routing = self._routing()
+        with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
+            # First, as a router's stream does, so the replay's row names the
+            # target and its price whatever the stream carries.
+            yield f"data: {json.dumps({'choices': [], '_routing': routing}, default=str)}\n\n"
+            stream = self._leaf.stream_chat_completion(messages, **leaf_params)
+            try:
+                async for chunk in stream:
+                    yield chunk
+            except Exception as exc:
+                self.target_error = exc
+                _set_routing(exc, routing)
+                raise
+            finally:
+                await _aclose(stream)
+
+    def _routing(self) -> dict[str, Any]:
+        """The routing block a reply from the planned route carries, as a router adds it."""
+        route = self._plan.route
+        assert route is not None
+        config = route.adapter.config
+        routing: dict[str, Any] = {
+            "provider": getattr(config, "provider", None),
+            "base_url": getattr(config, "base_url", None),
+            "endpoint_id": route.endpoint_id,
+        }
+        with contextlib.suppress(Exception):
+            routing["pricing"] = adapter_pricing_snapshot(route.adapter)
+        return routing
+
+    def _leaf_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """*params* as the route's adapter takes them: no router controls, a namespaced session."""
+        out = {name: value for name, value in params.items() if name != "routing_options"}
+        self._namespace_session(out)
+        return out
+
+    def _dispatch_context(
+        self,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+        leaf_params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """What the request context carries around a call to the planned route."""
+        route = self._plan.route
+        assert route is not None
+        values: dict[str, Any] = {
+            "model": route.model_id,
+            "provider": getattr(route.adapter.config, "provider", None),
+        }
+        terms = self._admission_terms(messages, params, leaf_params)
+        if terms is not None:
+            values.update(admission_context(terms))
+        return values
+
+    def _admission_terms(
+        self,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+        leaf_params: Mapping[str, Any],
+    ) -> Any:
+        """The terms for the admission process at the planned route, if it has one.
+
+        Planned by the target model's own admission router, as that model's own
+        requests to the route are; a route whose model has none is sent no
+        terms, which the adapter reads as no cloud time to beat.
+        """
+        route = self._plan.route
+        assert route is not None
+        if getattr(route.adapter.config, "admission", None) is None or self._registry is None:
+            return None
+        try:
+            planner = self._registry.get_cached_router(route.model_id)
+        except Exception:
+            return None
+        plan = getattr(planner, "surface_plan", None)
+        if not callable(plan):
+            return None
+        options = params.get("routing_options")
+        modalities = getattr(options, "required_modalities", None) or frozenset()
+        prefill = prefill_load.estimate_prefill_tokens(
+            messages,
+            tools=params.get("tools"),
+            response_format=params.get("response_format"),
+        )
+        return plan(
+            route.model_id,
+            prefill,
+            asks={name: params[name] for name in _ASKS if params.get(name) is not None},
+            required_modalities=frozenset(modalities),
+            session_id=leaf_params.get("session_id"),
+            request_id=leaf_params.get("request_id"),
+        ).terms
+
+    # -- router mode ------------------------------------------------------------------
+
+    def _router_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """*params* as the target's router takes them: a namespaced session, no endpoint scope.
+
+        A batch item's scope names the batch routes of the model it asked for,
+        which are not the target's: the target's router would find none of them.
+        """
+        out = dict(params)
+        options = out.get("routing_options")
+        if getattr(options, "endpoint_scope", None) is not None:
+            out["routing_options"] = dataclasses.replace(options, endpoint_scope=None)
+        self._namespace_session(out)
+        return out
+
+    async def _router_stream(
+        self, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> AsyncIterator[Any]:
+        target_router = self._plan.router
+        stream = target_router.stream_chat_completion(
+            self._plan.target_model, messages, **self._router_params(params)
+        )
+        try:
+            async for chunk in stream:
+                yield chunk
+        except Exception as exc:
+            self.target_error = exc
+            raise
+        finally:
+            await _aclose(stream)
+
+    def _namespace_session(self, params: dict[str, Any]) -> None:
+        session_id = params.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            params["session_id"] = namespaced(self._experiment_id, session_id)

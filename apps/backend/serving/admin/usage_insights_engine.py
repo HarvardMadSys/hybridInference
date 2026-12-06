@@ -14,10 +14,15 @@ engine in Admin → Settings → Usage Insights:
   agent bridge, which runs it headless with every tool disabled. The prompts
   then go to that agent's provider, under the account it is signed in with.
 
-The bridge's address and token are operator configuration
-(:data:`ENV_AGENTS_URL`, :data:`ENV_AGENTS_TOKEN`), never request input: the
-analyses carry sampled user prompts, so where they go must not be choosable
-from a request (the same rule as ``usage_insights._analysis_base_url``).
+The bridge leaves its address and token for the backend in the deployment's
+data directory: ``url`` and ``token`` in :data:`DEFAULT_AGENTS_DIR`
+(``/app/var/data/agent-bridge`` in the container), which the host's
+``var/data`` is mounted on. So the backend finds an installed bridge by
+itself; :data:`ENV_AGENTS_URL` and :data:`ENV_AGENTS_TOKEN` override the
+files where a deployment has no such directory. Either way it is operator
+configuration, never request input: the analyses carry sampled user prompts,
+so where they go must not be choosable from a request (the same rule as
+``usage_insights._analysis_base_url``).
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -46,8 +52,22 @@ SETTING_AGENT = "usage_insights_agent"
 SETTING_AGENT_MODEL = "usage_insights_agent_model"
 ENGINES = ("gateway", "agent")
 
+#: Where the host's agent bridge copies its ``url`` and ``token`` (relative
+#: to the backend's directory, ``/app`` in the container).
+DEFAULT_AGENTS_DIR = "var/data/agent-bridge"
+ENV_AGENTS_DIR = "USAGE_INSIGHTS_AGENTS_DIR"
+#: Overrides for the files, for a deployment without that directory.
 ENV_AGENTS_URL = "USAGE_INSIGHTS_AGENTS_URL"
 ENV_AGENTS_TOKEN = "USAGE_INSIGHTS_AGENTS_TOKEN"
+
+NO_BRIDGE = (
+    "No agent bridge found: the host's agent bridge leaves its address and token in "
+    f"{DEFAULT_AGENTS_DIR}/ (url, token) once it runs."
+)
+STALE_TOKEN = (
+    f"the agent bridge refused this gateway's token: the copy in {DEFAULT_AGENTS_DIR}/ "
+    "is out of date (the bridge refreshes it within five minutes)"
+)
 
 #: An administrator waits for an interactive analysis, and the edge cuts a
 #: request near 125 s; an agent starts slower than an API call does.
@@ -88,18 +108,33 @@ class AnalysisEngine:
         return self.model
 
 
+def agents_dir() -> Path:
+    """The directory the bridge copies its ``url`` and ``token`` into."""
+    return Path(os.getenv(ENV_AGENTS_DIR) or DEFAULT_AGENTS_DIR)
+
+
+def _dropin(name: str) -> str | None:
+    """One small file the bridge left in :func:`agents_dir`, stripped, or None."""
+    try:
+        with (agents_dir() / name).open("rb") as f:
+            return f.read(4096).decode("utf-8", "replace").strip() or None
+    except OSError:
+        return None
+
+
 def agents_url() -> str | None:
     """The agent bridge's base URL, or None when this deployment has none."""
-    return (os.getenv(ENV_AGENTS_URL) or "").strip().rstrip("/") or None
+    url = (os.getenv(ENV_AGENTS_URL) or "").strip() or _dropin("url") or ""
+    return url.rstrip("/") or None
 
 
 def agents_token() -> str | None:
-    """The bearer token the agent bridge expects, or None when unset."""
-    return (os.getenv(ENV_AGENTS_TOKEN) or "").strip() or None
+    """The bearer token the agent bridge expects, or None when there is none."""
+    return (os.getenv(ENV_AGENTS_TOKEN) or "").strip() or _dropin("token")
 
 
 def agents_configured() -> bool:
-    """Whether this deployment has an agent bridge: both its URL and token are set."""
+    """Whether this deployment has an agent bridge: both its URL and token are known."""
     return bool(agents_url() and agents_token())
 
 
@@ -137,9 +172,8 @@ def resolve(
         problem = None
         if not agents_configured():
             problem = (
-                "Usage Insights is set to run through an external agent, but this "
-                f"deployment has no agent bridge: set {ENV_AGENTS_URL} and "
-                f"{ENV_AGENTS_TOKEN}, or switch back to this gateway's API in "
+                f"Usage Insights is set to run through an external agent. {NO_BRIDGE} "
+                "Install the bridge, or switch back to this gateway's API in "
                 "Admin → Settings → Usage Insights."
             )
         elif not agent:
@@ -231,7 +265,7 @@ def _bridge_message(body: str, fallback: str) -> str:
 
 #: The status an administrator sees for each bridge status, and how it reads.
 _BRIDGE_ERRORS = {
-    401: (502, "the agent bridge refused this gateway's token (check {env})"),
+    401: (502, STALE_TOKEN),
     404: (400, "the agent bridge has no such agent"),
     409: (400, "{message}"),
     429: (429, "{message}"),
@@ -270,7 +304,7 @@ async def call_agent(
         message = _bridge_message(getattr(e, "error_body", "") or "", e.message or "")
         status, template = _BRIDGE_ERRORS.get(e.status, (502, "{message}"))
         logger.warning("usage-insights agent %s: bridge answered %s", name, e.status)
-        detail = template.format(message=message, env=ENV_AGENTS_TOKEN)
+        detail = template.format(message=message)
         raise HTTPException(status, f"Agent {name}: {detail}") from e
     except TimeoutError as e:
         raise HTTPException(504, f"Agent {name} took too long to answer.") from e
@@ -303,7 +337,7 @@ async def list_agents(*, refresh: bool = False) -> dict[str, Any]:
     except aiohttp.ClientResponseError as e:
         message = _bridge_message(getattr(e, "error_body", "") or "", e.message or "")
         if e.status == 401:
-            message = f"the agent bridge refused this gateway's token (check {ENV_AGENTS_TOKEN})"
+            message = STALE_TOKEN
         raise HTTPException(502, f"Agent bridge: {message}") from e
     except (TimeoutError, aiohttp.ClientError, json.JSONDecodeError) as e:
         raise HTTPException(502, f"Could not reach the agent bridge at {agents_url()}.") from e
@@ -321,10 +355,7 @@ async def test_agents(
     """
     listing = await list_agents(refresh=True)
     if not listing["configured"]:
-        raise HTTPException(
-            400,
-            f"This deployment has no agent bridge: set {ENV_AGENTS_URL} and {ENV_AGENTS_TOKEN}.",
-        )
+        raise HTTPException(400, NO_BRIDGE)
     models = models or {}
 
     async def _one(agent: dict[str, Any]) -> dict[str, Any]:

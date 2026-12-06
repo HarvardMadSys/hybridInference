@@ -13,10 +13,14 @@ function the same things, as values rather than as an HTTP request:
   holds; a batch item holds none;
 * which batch attempt it is, if any -- :class:`BatchAttribution`;
 * whether the gateway's own request deadline has fired, for the one place that
-  tells a timeout from a client leaving.
+  tells a timeout from a client leaving;
+* whether it is an experiment's shadow -- :class:`ShadowRun`, whose request id
+  the execution uses instead of minting one.
 
 Nothing here skips authentication, model access, billing, logging or
-admission: there is no field that could.
+admission: there is no field that could. A shadow is kept from writing
+anything by the services it is given (``serving.experiments.shadow``), not by
+anything here.
 """
 
 from __future__ import annotations
@@ -135,6 +139,18 @@ class BatchAttribution:
         return out
 
 
+@dataclass(frozen=True, slots=True)
+class ShadowRun:
+    """Which experiment's shadow a request is (``serving.experiments.shadow``). Plain data."""
+
+    experiment_id: str
+    experiment_version: int
+    #: The kind of the variant the shadow runs with (``engine``).
+    variant_kind: str
+    #: The shadow's own request id (``shd_…``), minted when it was sampled.
+    request_id: str
+
+
 class Admission(Protocol):
     """The admission a request runs under, as far as an execution function needs it."""
 
@@ -199,6 +215,8 @@ class ExecutionContext:
     #: Whether the request's own deadline has fired: ``TimeoutMiddleware``'s
     #: online, the item's in Batch. None when nothing reports one.
     timeout_probe: Callable[[], bool] | None
+    #: The experiment whose shadow this is; None for every request a client made.
+    shadow: ShadowRun | None = None
 
     def batch_log_metadata(self) -> dict[str, Any]:
         """The batch attribution for a log row, or nothing outside a batch."""

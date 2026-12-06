@@ -157,10 +157,18 @@ _PINNED_REQUEST_SCOPED_KEYS = frozenset(
         # reader task. A leftover value would rank the next request -- a
         # different prompt, possibly on a different endpoint.
         "upstream_priority",
-        # Set only in a traffic mirror copy's own context. A leftover True would
-        # make the next request on the task give up its place in every
+        # Set only in an experiment's shadow's own context. A leftover True
+        # would make the next request on the task give up its place in every
         # outbound queue.
         "upstream_no_wait",
+        # The experiment sample a request is part of, set where the copy is
+        # taken. A leftover value would pair the next request's row with a
+        # sample it is not part of.
+        "experiment_fork",
+        # Set only in an experiment's shadow's own context. A leftover value
+        # would skip the next request's writes as a shadow's and keep its
+        # alerts from firing.
+        "shadow_run",
         # The model an auto request's errors must not name. A leftover value
         # would rewrite the next request's error messages.
         "concealed_model",

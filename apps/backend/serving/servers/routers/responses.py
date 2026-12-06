@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 
+from serving.experiments.edge import capture_for
 from serving.observability import detached_tasks
 from serving.protocols.request_limits import responses_limit_problem
 from serving.protocols.responses_translator import (
@@ -232,8 +233,13 @@ async def create_response(
     response_store=Depends(get_response_store),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("responses"), scope="request"),
 ):
-    """Handle an OpenAI Responses API create request (stream or non-stream)."""
+    """Handle an OpenAI Responses API create request (stream or non-stream).
+
+    An experiment takes its copy of the request before this runs, once it is
+    admitted (``serving.experiments.edge``).
+    """
     try:
         body = await request.json()
     except Exception as exc:

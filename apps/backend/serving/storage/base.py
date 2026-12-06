@@ -3108,7 +3108,7 @@ class LogStore(ABC):
     async def hard_delete_user_data(self, user_id: str) -> dict[str, int]:
         """Permanently delete LogStore-owned rows for a user.
 
-        Wipes ``api_logs``, ``traffic_mirror_results`` and
+        Wipes ``api_logs``, ``experiment_results`` and
         ``email_broadcast_recipients`` rows referencing *user_id*.  Returns
         ``{table_name: row_count}`` (implementations that cannot return
         per-statement counts may return ``{}``).

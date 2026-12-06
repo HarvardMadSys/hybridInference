@@ -31,6 +31,7 @@ import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
+import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { Select } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
@@ -46,11 +47,6 @@ const REQ_PAGE_SIZE = 50;
 // handlers log whatever status the upstream exception carried, so a provider
 // that answers 499 lands here as an ordinary failure.
 const CLIENT_DISCONNECT_TERMINAL_STATE = 'client_disconnect';
-// How the gateway logs an on-demand upstream's "model queued" 503
-// (`format_exception_for_db` prefixes the class name; the backend's
-// `_common.MODEL_QUEUED_ERROR_PREFIX`). The model waits for capacity and nothing
-// ran: the batch worker puts the item back with its attempt unspent.
-const MODEL_QUEUED_ERROR_PREFIX = 'UpstreamModelQueued:';
 const REQUEST_TABLE_DRAG_THRESHOLD_PX = 4;
 
 type RequestTableScrollMetrics = {
@@ -1412,8 +1408,7 @@ export function RequestsTab({
                   const isClientDisconnect =
                     req.terminal_state === CLIENT_DISCONNECT_TERMINAL_STATE;
                   // Not a failure either: the model was waiting for capacity.
-                  const isModelQueued =
-                    !isSuccess && (req.error?.startsWith(MODEL_QUEUED_ERROR_PREFIX) ?? false);
+                  const isModelQueued = isModelQueuedRequest(req);
                   const isExpanded = reqExpandedId === req.request_id;
                   const cachedTokens = req.cache_read_tokens ?? null;
                   const routewiseDecision = formatRouteWiseDecision(req);
@@ -1441,7 +1436,13 @@ export function RequestsTab({
                             )}
                           </div>
                           <div className="text-[11px] text-gray-400">{req.provider}</div>
-                          {req.error && <InlineErrorText message={req.error} size="xs" />}
+                          {req.error && (
+                            <InlineErrorText
+                              message={req.error}
+                              size="xs"
+                              tone={isModelQueued ? 'queued' : 'error'}
+                            />
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] font-mono text-gray-500">
                           {req.user_id ? (

@@ -17,9 +17,9 @@ sends up to two cards to the configured Slack or WeCom channel
 * **Dangerous administrator actions** (``admin_dangerous_action``): an audited
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
   role it did not have, a change to a setting in :data:`SENSITIVE_SETTINGS`
-  or to a secret one, or a mirror test started or widened, or traffic
-  mirroring turned on or its limits raised, by an administrator or the admin
-  token. Refused attempts count too.
+  or to a secret one, or an experiment started or widened, or experiments
+  turned on or their limits raised, by an administrator or the admin token.
+  Refused attempts count too.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -123,10 +123,10 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "system.restart": "restarted the gateway",
 }
 
-#: Mirror test saves and global setting changes, dangerous when they copy more
-#: of users' requests (``serving.servers.routers.admin.traffic_mirrors``).
-_MIRROR_SAVES = frozenset({"routing.traffic_mirrors.create", "routing.traffic_mirrors.update"})
-_MIRROR_SETTINGS = "routing.traffic_mirrors.settings"
+#: Experiment saves and global setting changes, dangerous when they run more of
+#: users' requests in shadow (``serving.servers.routers.admin.experiments``).
+_EXPERIMENT_SAVES = frozenset({"experiments.create", "experiments.update"})
+_EXPERIMENT_SETTINGS = "experiments.settings"
 
 #: Settings whose change is dangerous: where alerts go, who may sign in or sign
 #: up and how, and which addresses the gateway believes. A change to any
@@ -288,19 +288,19 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
         if details.get("previous_role") == role:
             return None
         return f"gave an account the {role} role"
-    if action in _MIRROR_SAVES:
-        # A save that copies more of users' requests, or to somewhere new; one
-        # that narrows a test, or edits a stopped one, is routine.
+    if action in _EXPERIMENT_SAVES:
+        # A save that runs more of users' requests in shadow, or runs something
+        # new; one that narrows an experiment, or edits a stopped one, is routine.
         widened = details.get("widened")
         if not isinstance(widened, list) or not widened:
             return None
         if "start" in widened:
-            return "started a mirror test, which copies users' requests to another target"
-        return "widened what a mirror test copies"
-    if action == _MIRROR_SETTINGS and details.get("widened") is True:
-        if details.get("key") == "traffic_mirroring_enabled":
-            return "turned traffic mirroring on"
-        return f"raised the traffic mirroring setting {details.get('key')}"
+            return "started an experiment, which runs users' requests again in shadow"
+        return "widened what an experiment runs"
+    if action == _EXPERIMENT_SETTINGS and details.get("widened") is True:
+        if details.get("key") == "experiments_enabled":
+            return "turned experiments on"
+        return f"raised the experiment setting {details.get('key')}"
     if action in _SETTING_VERBS:
         key = str(details.get("key") or "").upper()
         secret = details.get("changed") is True or details.get("marked_secret") is True

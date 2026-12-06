@@ -9,7 +9,6 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -34,18 +33,19 @@ from serving.auto_mode import (
 from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
+from serving.experiments.edge import capture_for
 from serving.grant_auth import ledger_attribution
-from serving.mirroring.runner import ForkRequest
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import require_route_pricing
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
 from serving.protocols.request_limits import chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.schemas import (
-    CONTENT_BLOCK_MODALITY,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
+    block_modality,
+    required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency
@@ -176,42 +176,10 @@ def _find_unsupported_modality(
         else:
             continue
         for block in blocks:
-            required = _block_modality(block)
+            required = block_modality(block)
             if required and required not in supported:
                 return required
     return None
-
-
-def _block_modality(block: Any) -> str | None:
-    """The modality a content block declares, or None.
-
-    A ``type`` that is not a string declares none: a client's list or object
-    there raised ``TypeError`` on the lookup, a 500 for the client's mistake.
-    """
-    kind = block.get("type") if isinstance(block, dict) else None
-    return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
-
-
-def _required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
-    """Return the set of non-text input modalities the messages require.
-
-    Passed to the router so media is dispatched only to routes that declare the
-    modality, never to a text-only fallback of an otherwise-capable model.
-    """
-    required: set[str] = set()
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, dict):
-            blocks: list[Any] = [content]
-        elif isinstance(content, list):
-            blocks = content
-        else:
-            continue
-        for block in blocks:
-            modality = _block_modality(block)
-            if modality and modality != "text":
-                required.add(modality)
-    return frozenset(required)
 
 
 async def _should_force_chat_completions_streaming(
@@ -1030,11 +998,14 @@ async def chat_completions(
     cost_tracker: CostTracker = Depends(get_cost_tracker),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("chat"), scope="request"),
 ) -> dict[str, Any]:
     """Handle chat completion requests with routing and fallback.
 
     Reads the request and serves it through :func:`execute_chat`, which the
     Responses API, the compatibility routes and the batch worker call too.
+    An experiment takes its copy of the request before this runs, once it is
+    admitted (``serving.experiments.edge``).
     """
     try:
         body = await request.json()
@@ -1095,103 +1066,6 @@ async def serve_chat_http(
     if isinstance(outcome, ChatStream):
         streams.append(outcome)
     return await render_chat_http(outcome, request, http_response)
-
-
-def _mirror_surface(route_path: str) -> str:
-    """The API a request came in through, as a mirror test's results name it."""
-    path = route_path.rstrip("/")
-    if path.endswith("/responses"):
-        return "responses"
-    if path.endswith("/chat/completions"):
-        return "chat"
-    if path.endswith(("/completions", "/completion")):
-        return "completions"
-    return "chat"
-
-
-def _fork_traffic_mirror(
-    services: ChatServices,
-    ctx: ExecutionContext,
-    *,
-    request_id: str,
-    route: Any,
-    model: str,
-    messages: list[dict[str, Any]],
-    params: dict[str, Any],
-    stream: bool,
-    affinity_key: str | None,
-    session_id: str | None,
-    required_modalities: frozenset[str],
-    start_time: float,
-) -> dict[str, Any] | None:
-    """Copy the request to a running mirror test's target if one samples it.
-
-    Returns the tag for the request's ``api_logs`` metadata, or None. Never
-    raises and never awaits: the copy runs in a task of its own
-    (``serving/mirroring/runner.py``), and nothing here can change what the
-    caller gets.
-    """
-    mirror = getattr(services.app_services, "traffic_mirror", None)
-    if mirror is None:
-        return None
-    try:
-        source_model = route_canonical_model_id(route, model)
-        if not mirror.watches(source_model):
-            return None
-        user_ctx = ctx.user_ctx
-        check = spend_check_of(user_ctx)
-        return mirror.maybe_fork(
-            ForkRequest(
-                request_id=request_id,
-                source_model=source_model,
-                surface=_mirror_surface(ctx.origin.route_path),
-                messages=messages,
-                params=params,
-                stream=stream,
-                user_id=user_ctx.get("user_id"),
-                role=user_ctx.get("role"),
-                project_id=user_ctx.get("project_id"),
-                organization_id=getattr(check, "organization_id", None),
-                research_consent_at=user_ctx.get("research_consent_at"),
-                affinity_key=affinity_key,
-                session_id=session_id,
-                source="batch" if ctx.batch is not None else "interactive",
-                required_modalities=required_modalities,
-                primary_context=req_ctx.get(),
-                received_at=datetime.fromtimestamp(start_time, UTC),
-            )
-        )
-    except Exception:
-        logger.debug("Traffic mirror fork skipped for %s", request_id, exc_info=True)
-        return None
-
-
-def _note_unlogged_mirror_primary(
-    services: ChatServices,
-    metadata: dict[str, Any],
-    request_id: str,
-    *,
-    status_code: int,
-    error: str,
-    start_time: float,
-) -> None:
-    """Give a sampled request's row its user's arm when the request ends without logging.
-
-    Never raises and never awaits: it runs in the request's error paths, a
-    cancellation's among them.
-    """
-    if "traffic_mirror" not in metadata:
-        return
-    mirror = getattr(services.app_services, "traffic_mirror", None)
-    if mirror is None:
-        return
-    with contextlib.suppress(Exception):
-        mirror.note_primary_unlogged(
-            request_id,
-            status_code=status_code,
-            error=error,
-            latency_ms=int((time.time() - start_time) * 1000),
-        )
 
 
 async def execute_chat(
@@ -1276,7 +1150,9 @@ async def execute_chat(
             len(roles),
         )
 
-    request_id = f"req_{uuid.uuid4().hex}"
+    # A shadow keeps the id it was sampled under, so its row and routing
+    # observations are named as its experiment result is.
+    request_id = ctx.shadow.request_id if ctx.shadow is not None else f"req_{uuid.uuid4().hex}"
     start_time = time.time()
     is_authenticated = bool(user_ctx.get("authenticated"))
     provider = "router"
@@ -1671,35 +1547,6 @@ async def execute_chat(
         # options are still omitted for one-release custom-router compatibility.
         router_params["routing_options"] = routing_options
 
-    # A mirror test may copy the request to its target (serving/mirroring/):
-    # here, with every check passed and the request about to be sent, so both
-    # stream modes and every surface that runs through this function fork
-    # alike. Never a probe, a pinned request, the playground, or a request
-    # that logs no row to pair the copy with; a structured-output retry
-    # re-enters only ``_send`` below and is never copied again.
-    if (
-        log_store
-        and not is_synthetic_probe
-        and pin_provider is None
-        and not ctx.origin.route_path.startswith("/internal/")
-    ):
-        mirror_tag = _fork_traffic_mirror(
-            services,
-            ctx,
-            request_id=request_id,
-            route=route,
-            model=model,
-            messages=messages,
-            params=params,
-            stream=effective_stream,
-            affinity_key=affinity_key,
-            session_id=session_id,
-            required_modalities=required_modalities,
-            start_time=start_time,
-        )
-        if mirror_tag is not None:
-            metadata["traffic_mirror"] = mirror_tag
-
     # Streaming path
     if effective_stream:
         adapter_chunks = active_router.stream_chat_completion(
@@ -1941,29 +1788,14 @@ async def execute_chat(
         return ChatResponse(response, provider_header)
 
     except asyncio.CancelledError:
-        # TimeoutMiddleware's deadline, a batch item's, or the client gone. Not a
-        # failure of the upstream, which goes on with the request: billed and
-        # logged without awaiting anything, then the cancellation goes on.
-        timed_out = False
-        if timeout_fired is not None:
-            with contextlib.suppress(Exception):
-                timed_out = bool(timeout_fired())
-        if not bill_cancellation:
-            # The batch worker settles the attempt and logs no row for it, so a
-            # sampled item's mirror row is told how the user's arm ended.
-            _note_unlogged_mirror_primary(
-                services,
-                metadata,
-                request_id,
-                status_code=504 if timed_out else 499,
-                error=(
-                    "Request cancelled: the batch item's deadline passed"
-                    if timed_out
-                    else "Request cancelled before the response was ready"
-                ),
-                start_time=start_time,
-            )
-        elif not calls.settled:
+        # TimeoutMiddleware's deadline, or the client gone. Not a failure of the
+        # upstream, which goes on with the request: billed and logged without
+        # awaiting anything, then the cancellation goes on.
+        if bill_cancellation and not calls.settled:
+            timed_out = False
+            if timeout_fired is not None:
+                with contextlib.suppress(Exception):
+                    timed_out = bool(timeout_fired())
             _finalize_cancelled_reply(
                 calls,
                 timed_out=timed_out,
@@ -1996,16 +1828,6 @@ async def execute_chat(
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic
         # 500 server error.
-        #
-        # No row is logged here, so a sampled request's mirror row is told.
-        _note_unlogged_mirror_primary(
-            services,
-            metadata,
-            request_id,
-            status_code=503,
-            error=format_exception_for_db(exc),
-            start_time=start_time,
-        )
         raise HTTPException(
             status_code=503,
             detail=scrub_error_for_user(exc, request_id, 503),
