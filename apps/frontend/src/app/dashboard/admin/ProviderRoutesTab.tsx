@@ -2971,7 +2971,7 @@ export function ProviderRoutesTab() {
       )}
 
       {createFormOpen && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
+        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
           <div
             role="dialog"
             aria-modal="true"
@@ -3547,7 +3547,7 @@ export function ProviderRoutesTab() {
       )}
 
       {editingRoute && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
+        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
           <div
             role="dialog"
             aria-modal="true"
