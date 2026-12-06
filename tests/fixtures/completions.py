@@ -11,15 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
 
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.stream import done_sentinel, make_final_usage_chunk
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+
 
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
@@ -82,6 +83,21 @@ async def _wait_for_db_log_kwargs(mock_log_store, timeout: float = 2.0) -> dict[
 
 def _routing(model: str = "gpt-4") -> RoutingInfo:
     return RoutingInfo(request_id="rid-1", model=model)
+
+
+DEEPSEEK_PRICING = {"prompt": "2", "completion": "8"}
+
+
+def deepseek_pricing_lookup() -> PricingLookup:
+    """A route registry with one priced deepseek adapter for ``deepseek-chat``."""
+    config = SimpleNamespace(
+        provider="deepseek",
+        base_url="https://api.deepseek.example/v1",
+        endpoint_id="deepseek-chat:deepseek-api",
+        pricing=DEEPSEEK_PRICING,
+    )
+    route = SimpleNamespace(adapters=[(SimpleNamespace(config=config), 1.0)])
+    return PricingLookup(router=SimpleNamespace(routes={"deepseek-chat": route}))
 
 
 def _make_session(
