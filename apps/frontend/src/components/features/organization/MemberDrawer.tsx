@@ -85,7 +85,7 @@ export function MemberDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/40"
+      className="fixed inset-0 !m-0 z-40 flex justify-end bg-black/40"
       onMouseDown={(event) => {
         pressedOutside.current = event.target === event.currentTarget;
       }}
