@@ -385,6 +385,68 @@ async def test_run_rollup_excludes_embeddings(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
+async def test_run_rollup_leaves_out_model_queued_answers(db_logger: DatabaseLogger):
+    """A "model queued" 503 is a wait for capacity: no request and no error.
+
+    Any other 503 is still an error of the endpoint.
+    """
+    from serving.admin.provider_stats_rollup import run_rollup
+
+    assert db_logger.pool is not None
+    pool = db_logger.pool
+
+    hour = datetime(2026, 5, 3, 11, 0, tzinfo=UTC)
+    common = {
+        "provider": "on-demand",
+        "model_id": "queued-model",
+        "stream": False,
+        "ttft_ms": None,
+    }
+    await _insert_api_log(
+        pool,
+        request_id="r-ok",
+        timestamp=hour + timedelta(minutes=5),
+        latency_ms=2000,
+        completion_tokens=50,
+        **common,
+    )
+    await _insert_api_log(
+        pool,
+        request_id="r-queued",
+        timestamp=hour + timedelta(minutes=6),
+        latency_ms=40,
+        completion_tokens=None,
+        status_code=503,
+        error="UpstreamModelQueued: 503, message='Service Unavailable'",
+        **common,
+    )
+    await _insert_api_log(
+        pool,
+        request_id="r-503",
+        timestamp=hour + timedelta(minutes=7),
+        latency_ms=40,
+        completion_tokens=None,
+        status_code=503,
+        error="ClientResponseError: 503, message='Service Unavailable'",
+        **common,
+    )
+
+    written = await run_rollup(pool, start=hour, end=hour + timedelta(hours=1))
+    assert written == 1
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT request_count, error_count FROM provider_hourly_stats
+            WHERE provider='on-demand' AND model_id='queued-model'
+            """
+        )
+    assert row is not None
+    assert row["request_count"] == 2
+    assert row["error_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_run_rollup_excludes_router_placeholder_provider(db_logger: DatabaseLogger):
     """Synthetic labels are not upstream provider rollup buckets."""
     from serving.admin.provider_stats_rollup import run_rollup

@@ -126,6 +126,20 @@ def test_flag_form_reads_a_boolean_spelling_as_1_or_0() -> None:
     assert flag_form("enabled") == "enabled"
 
 
+def test_is_switch_agrees_with_every_entry_without_building_the_registry() -> None:
+    # Every setting read asks it, including while modules still import: logging
+    # reads LOG_LEVEL then. Building the registry at that point imported the
+    # provider adapters half way, and the gateway did not start.
+    registry.invalidate_config_registry()
+    assert registry.is_switch("BATCH_ENABLED")
+    assert not registry.is_switch("LOG_LEVEL")
+    assert not registry.is_switch("NOT_A_SETTING")
+    assert registry.static_entries.cache_info().currsize == 0
+    # Provider keys included: the registry adds them when it is built.
+    for entry in registry.static_entries():
+        assert registry.is_switch(entry.key) is entry.flag, entry.key
+
+
 def test_flags_the_spec_names() -> None:
     by_key = {entry.key: entry for entry in registry.static_entries()}
     assert by_key["JWT_SECRET_KEY"].generated and by_key["JWT_SECRET_KEY"].secret

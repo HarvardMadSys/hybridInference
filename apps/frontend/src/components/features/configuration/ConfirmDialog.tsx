@@ -89,9 +89,11 @@ export function ConfirmDialog({
       ? 'bg-red-600 hover:bg-red-700 focus:ring-red-600'
       : 'bg-gray-900 hover:bg-gray-700 focus:ring-gray-900';
 
+  // `!m-0`, as on every full-window overlay: callers render this inside
+  // `space-y-*` columns, whose top margin would push it down the window.
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="fixed inset-0 !m-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={() => {
         if (!busy) onCancel();
       }}

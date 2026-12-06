@@ -488,6 +488,9 @@ class OrganizationRequest(MoneyResponse):
     key_name: str | None = None
     model_id: str
     status_code: int | None = None
+    # The upstream answered "model queued" (a 503): the model waited for
+    # capacity and nothing ran. Shown as a wait, not as a failed request.
+    model_queued: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cost_usd: float = 0.0

@@ -157,11 +157,13 @@ What each source needs:
   in which several requests finished gives only their means and lists none of
   them, so a busy engine lists the requests that finished alone in their
   second. Neither engine needs any flag for this.
-- **DCGM (optional).** Tensor-core, DRAM and NVLink charts need NVIDIA's
-  dcgm-exporter, installed with the field list and override in
+- **DCGM (optional).** Tensor-core, warp-occupancy, DRAM and NVLink charts
+  need NVIDIA's dcgm-exporter, installed with the field list and override in
   `ops/openinfra/dcgm/`. The reporter reads `http://127.0.0.1:9400/metrics`
   when it answers. PCIe throughput comes from DCGM too, or from
-  `nvidia-smi dmon` without it.
+  `nvidia-smi dmon` without it. An exporter installed with an older field list
+  leaves warp occupancy empty until the new list is copied over and the
+  exporter restarted.
 - **On-demand engines**, which a proxy stops after a spell without requests and
   starts again on the next one, read as offline while stopped unless their
   entry names the proxy in `on_demand_url` and `on_demand_model`. They then
@@ -225,6 +227,10 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
   `<id>:<model>`.
 - An engine whose proxy has stopped it sends `"state": "idle"` in `server` and
   needs no figures. It is stored as idle, with none, and keeps no sample.
+- Beside `ttft_avg_s`, the mean time to first token since the last snapshot,
+  `metrics` may carry `ttft_n`, how many requests that mean is over. The
+  gateway weighs the mean by it wherever it averages samples, and a mean sent
+  without it, or with a count outside 0 to 100,000, as one request.
 - Unknown fields and values of the wrong type are ignored, so older reporters
   keep working. A body of the wrong shape is refused whole.
 - A body may carry up to 64 GPUs and 16 engines, and up to 2 MiB. Only the
@@ -267,8 +273,9 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
   it; `grain_ms` gives the spacing, from 5 seconds over 15 minutes to an hour
-  over 2 days or more. An engine's point also has `ttft_n`, the seconds in it
-  in which a request began answering: the page weighs the point's
+  over 2 days or more. An engine's point also has `ttft_n`, how many requests
+  began answering in it, and its `ttft_avg_s` is the mean over them; a sample
+  sent without a count counts as one. The page weighs the point's
   `ttft_avg_s` by it when it averages time to first token over a range, so a
   quiet minute with one slow prompt counts for less than a busy minute of
   fast ones. A `node` that has never reported answers `404`.
@@ -369,33 +376,6 @@ one into a table of the same shape:
 ```bash
 gunzip -c openinfra_gpu_samples.csv.gz | psql -c "\copy openinfra_gpu_samples FROM STDIN CSV HEADER"
 ```
-
-## Moving from the Cloudflare Worker
-
-These steps move OpenInfra from a Cloudflare Worker with a D1 database into the
-gateway. The snapshot format is the same; only the address changes.
-
-1. Deploy a gateway release that has OpenInfra and set
-   `OPENINFRA_INGEST_TOKEN`. If you reuse the Worker's `INGEST_TOKEN`, the
-   hosts need only the new address.
-2. On each host, replace the reporter with `ops/openinfra/reporter.py` (it posts
-   to `/internal/openinfra/ingest`, not `/api/ingest`) and point
-   `OPENINFRA_URL` at the gateway. Before publishing, check that snapshots
-   arrive with `GET /admin/openinfra/export?days=1`.
-3. Export the D1 database and import it from an environment with the gateway's
-   `DB_*` settings, such as the backend container:
-
-   ```bash
-   npx wrangler d1 export <database> --remote --output openinfra.sql
-   python -m serving.openinfra.import_d1 openinfra.sql --dry-run
-   python -m serving.openinfra.import_d1 openinfra.sql
-   ```
-
-   The import never overwrites what the gateway already holds and never writes
-   into an archived week, so you can run it after the switch, and again.
-4. List the engines the Worker had retired in `OPENINFRA_RETIRED_ENGINES`.
-5. Turn on `features.openinfra`, redirect the old dashboard's address to
-   `/openinfra`, and retire the Worker.
 
 ## Limitations
 

@@ -387,12 +387,12 @@ export interface DeploySummary {
 
 /**
  * The mean time to the first token of engine history rows. A row's
- * `ttft_avg_s` is the mean over the seconds in it in which a request began
- * answering, and its `ttft_n` counts those seconds, so each row weighs as much
- * as the requests behind it: a quiet minute with one slow prompt no longer
- * counts as much as a busy minute of fast ones, and the result follows the
- * engine's own mean. Rows from before there was a count (an older gateway, or
- * a rollup it wrote) leave every row weighing the same, as the mean did.
+ * `ttft_avg_s` is the mean over the requests that began answering in it, and
+ * its `ttft_n` counts them, so each row weighs as much as the requests behind
+ * it: a quiet minute with one slow prompt no longer counts as much as a busy
+ * minute of fast ones, and the result follows the engine's own mean. Rows from
+ * before there was a count (an older gateway, or a rollup it wrote) leave
+ * every row weighing the same, as the mean did.
  */
 export function meanTtft(rows: readonly OpenInfraHistoryRow[]): number | null {
   const values: number[] = [];

@@ -621,6 +621,12 @@ describe('RequestsTab client disconnect classification', () => {
     const other = screen.getByText('503');
     expect(other.className).toContain('red');
     expect(other.getAttribute('title')).toBeNull();
+
+    // Nor is the error line under the model drawn as a failure.
+    const queuedLine = screen.getByTitle(/^UpstreamModelQueued:/);
+    expect(queuedLine.className).toContain('violet');
+    expect(queuedLine.className).not.toContain('red');
+    expect(screen.getByTitle(/^ClientResponseError: 503/).className).toContain('red');
   });
 
   it('lists the model-queued rows on their own', async () => {
