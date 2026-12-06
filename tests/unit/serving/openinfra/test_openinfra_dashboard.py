@@ -122,11 +122,12 @@ def test_settings(monkeypatch):
 def test_the_field_lists_match_the_tables_the_migrations_created():
     migration = importlib.import_module("migrations.versions.0026_openinfra")
     added = importlib.import_module("migrations.versions.0037_openinfra_ttft_requests")
+    occupancy = importlib.import_module("migrations.versions.0038_openinfra_sm_occupancy")
     engine_columns = (*migration._ENGINE, *added._ENGINE)
     assert fields.CPU_FIELDS == migration._CPU
     assert engine_columns == fields.ENGINE_METRICS
-    assert fields.GPU_SAMPLE_FIELDS == migration._GPU_SAMPLE
-    assert fields.GPU_ROLLUP_FIELDS == migration._GPU_ROLLUP
+    assert (*migration._GPU_SAMPLE, *occupancy._GPU) == fields.GPU_SAMPLE_FIELDS
+    assert (*migration._GPU_ROLLUP, *occupancy._GPU) == fields.GPU_ROLLUP_FIELDS
     assert fields.CPU_HISTORY == migration._CPU_ROLLUP
     rollup = {name for name, _ in fields.ENGINE_HISTORY} | set(fields.ENGINE_SUMS)
     assert rollup == set(migration._ENGINE_ROLLUP)

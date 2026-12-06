@@ -1746,6 +1746,7 @@ def sglang_targets(args: argparse.Namespace) -> list[dict[str, Any]]:
 DCGM_FIELDS = {
     "DCGM_FI_PROF_PIPE_TENSOR_ACTIVE": "tensor_active",
     "DCGM_FI_PROF_DRAM_ACTIVE": "dram_active",
+    "DCGM_FI_PROF_SM_OCCUPANCY": "sm_occupancy",
     "DCGM_FI_PROF_PCIE_TX_BYTES": "pcie_tx_bps",
     "DCGM_FI_PROF_PCIE_RX_BYTES": "pcie_rx_bps",
     "DCGM_FI_PROF_NVLINK_TX_BYTES": "nvlink_tx_bps",
@@ -1869,7 +1870,7 @@ PCIE_MONITOR = PcieMonitor()
 
 
 def scrape_dcgm(url: str = "http://127.0.0.1:9400/metrics") -> dict[int, dict[str, float]]:
-    """Tensor, DRAM, PCIe and NVLink activity per GPU index, from DCGM's exporter."""
+    """Tensor, DRAM, warp occupancy, PCIe and NVLink activity per GPU index, from DCGM's exporter."""
     body = fetch(url)
     by_gpu: dict[int, dict[str, float]] = defaultdict(dict)
     for line in body.splitlines():
