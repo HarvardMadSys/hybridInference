@@ -155,6 +155,7 @@ def _gpu(gpu: dict[str, Any], node: dict[str, Any] | None) -> dict[str, Any]:
         "pcie_rx_bps": gpu["pcie_rx_bps"],
         "nvlink_tx_bps": gpu["nvlink_tx_bps"],
         "nvlink_rx_bps": gpu["nvlink_rx_bps"],
+        "sm_occupancy": gpu["sm_occupancy"],
     }
 
 

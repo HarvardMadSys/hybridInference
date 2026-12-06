@@ -157,11 +157,13 @@ What each source needs:
   in which several requests finished gives only their means and lists none of
   them, so a busy engine lists the requests that finished alone in their
   second. Neither engine needs any flag for this.
-- **DCGM (optional).** Tensor-core, DRAM and NVLink charts need NVIDIA's
-  dcgm-exporter, installed with the field list and override in
+- **DCGM (optional).** Tensor-core, warp-occupancy, DRAM and NVLink charts
+  need NVIDIA's dcgm-exporter, installed with the field list and override in
   `ops/openinfra/dcgm/`. The reporter reads `http://127.0.0.1:9400/metrics`
   when it answers. PCIe throughput comes from DCGM too, or from
-  `nvidia-smi dmon` without it.
+  `nvidia-smi dmon` without it. An exporter installed with an older field list
+  leaves warp occupancy empty until the new list is copied over and the
+  exporter restarted.
 - **On-demand engines**, which a proxy stops after a spell without requests and
   starts again on the next one, read as offline while stopped unless their
   entry names the proxy in `on_demand_url` and `on_demand_model`. They then
