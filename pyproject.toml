@@ -141,4 +141,5 @@ dev = [
   # Not imported here: a floor for the copy virtualenv (via pre-commit) pulls in
   # (CVE-2026-112940 and related advisories, fixed in 4.2.1, which needs Python 3.11).
   "filelock>=4.2.1",
+  "sphinx-llm>=1.1.0",
 ]
