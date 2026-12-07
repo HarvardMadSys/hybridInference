@@ -305,9 +305,9 @@ async def test_a_delete_is_refused_in_this_order_and_changes_nothing(
 ):
     from serving.config.settings import get_settings
 
-    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token")
+    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token-0123456789abc")
     get_settings.cache_clear()
-    token = {"Authorization": "Bearer org-itest-admin-token"}
+    token = {"Authorization": "Bearer org-itest-admin-token-0123456789abc"}
     state = await _organization(app, idp, store)
     root, headers, _ = state["root"]
     carol, carol_headers, _ = state["carol"]

@@ -468,6 +468,27 @@ _KEY_APPLICATION_COLUMN = (
     "THEN k.metadata->>'callback_host' END AS key_application"
 )
 
+
+def _keep_key_application(column: str, param: int) -> str:
+    """Return the SET clause writing metadata parameter *param* into *column*.
+
+    An account-wide update writes one metadata object to every live key of the
+    account; each key keeps the fields naming the application that created it
+    (``KEY_APPLICATION_METADATA_FIELDS``), if it has them. A key without them
+    takes the parameter as it is, NULL included.
+    """
+    from .base import KEY_APPLICATION_METADATA_FIELDS
+
+    names = ", ".join(f"'{name}'" for name in KEY_APPLICATION_METADATA_FIELDS)
+    kept = ", ".join(f"'{name}', {column}->'{name}'" for name in KEY_APPLICATION_METADATA_FIELDS)
+    return (
+        f"{column} = CASE WHEN {column} ?| ARRAY[{names}] "
+        f"THEN COALESCE(${param}::jsonb, '{{}}'::jsonb) "
+        f"|| jsonb_strip_nulls(jsonb_build_object({kept})) "
+        f"ELSE ${param}::jsonb END"
+    )
+
+
 #: What the auth lookups add about the presented key itself: its limits, how a
 #: refusal names it, and the application that created it.
 _AUTH_KEY_COLUMNS = (
@@ -3201,10 +3222,14 @@ class PostgresOperationalStore(
         Revoked rows are never touched: a user keeps old revoked rows after
         regenerating a key, and updating them would silently resurrect dead
         keys.
+
+        ``metadata`` replaces each key's metadata except the application that
+        created the key (:data:`~serving.storage.base.KEY_APPLICATION_METADATA_FIELDS`),
+        which every key keeps as it was and no write here sets.
         """
         if not fields:
             return
-        from .base import API_KEYS_MUTABLE_COLUMNS
+        from .base import API_KEYS_MUTABLE_COLUMNS, KEY_APPLICATION_METADATA_FIELDS
 
         invalid = set(fields) - API_KEYS_MUTABLE_COLUMNS.keys()
         if invalid:
@@ -3222,9 +3247,15 @@ class PostgresOperationalStore(
         params: list[Any] = [user_id]
         for idx, (key, val) in enumerate(fields.items(), start=2):
             col = API_KEYS_MUTABLE_COLUMNS[key]
-            if key == "metadata" and isinstance(val, dict):
-                # jsonb params must be JSON strings (no codec on this pool).
-                val = json.dumps(val)
+            if key == "metadata":
+                set_parts.append(_keep_key_application(col, idx))
+                if isinstance(val, dict):
+                    # jsonb params must be JSON strings (no codec on this pool).
+                    val = json.dumps(
+                        {k: v for k, v in val.items() if k not in KEY_APPLICATION_METADATA_FIELDS}
+                    )
+                params.append(val)
+                continue
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
         sql = (

@@ -315,9 +315,15 @@ msgstr "两步验证"
 
 #: ../developer/organizations.md
 msgid ""
-"Allowed. It adds a step to the sign-in. Turning it off is confirmed at "
-"the identity provider"
-msgstr "允许。它为登录多加一步。关闭它需要在身份提供方确认"
+"Not added here: adding an authenticator takes a password, and the "
+"identity provider asks for its own second factor. One added before the "
+"account joined stays, and removing it takes a recent code. No sign-in "
+"asks for a code; see [Requiring two-factor authentication of "
+"administrators](deployment.md#requiring-two-factor-authentication-of-"
+"administrators) for where one is asked"
+msgstr ""
+"不能在这里添加：添加验证器需要密码，而身份提供方会要求它自己的第二因素。账号加入机构前添加的验证器会保留，删除它需要一个最近的验证码。登录时不会要求验证码；验证码在哪些场合需要，见"
+"[要求管理员使用双因素认证](deployment.md#requiring-two-factor-authentication-of-administrators)。"
 
 #: ../developer/organizations.md
 msgid "Name and avatar"
@@ -1981,4 +1987,3 @@ msgstr "要重新开启机构功能，打开 **Organizations** 开关（这会�
 #~ "stop its members and to change "
 #~ "nothing else:"
 #~ msgstr "停用一个机构，就是让它的成员停下来，其他什么都不改："
-

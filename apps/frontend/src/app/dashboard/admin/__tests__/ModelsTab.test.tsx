@@ -303,9 +303,19 @@ describe('Admin → Routing → Models', () => {
     chooseOption('Runtime override for gpt-4o-mini', 'internal');
     expect(updateModelVisibility).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+    // Who may use a model is confirmed with the administrator's password.
+    const confirmation = screen.getByRole('dialog', { name: 'Change who may use gpt-4o-mini?' });
+    fireEvent.change(within(confirmation).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Save changes' }));
 
     await waitFor(() =>
-      expect(updateModelVisibility).toHaveBeenCalledWith('gpt-4o-mini', 'internal'),
+      expect(updateModelVisibility).toHaveBeenCalledWith(
+        'gpt-4o-mini',
+        'internal',
+        'admin-password',
+      ),
     );
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith('Updated visibility for gpt-4o-mini.'),

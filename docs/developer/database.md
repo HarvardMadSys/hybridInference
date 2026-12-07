@@ -279,8 +279,10 @@ reach it. The Compose file pins `dpage/pgadmin4:9.19`; a volume that ran
 Two checks protect pgAdmin, both on by default:
 
 - The console's route handler (`apps/frontend/src/app/pgadmin/[[...path]]/route.ts`)
-  admits only an admin session, verified by the backend, and refuses on any
-  error. pgAdmin publishes no host port, so this is the only way in.
+  admits only an admin session the Admin API would admit, verified by the
+  backend, and refuses on any error. With `ADMIN_TWO_FACTOR_REQUIRED` on, that
+  session must have given an authenticator code in the same browser. pgAdmin
+  publishes no host port, so this is the only way in.
 - pgAdmin's own login, `PGADMIN_EMAIL` and `PGADMIN_PASSWORD`, while
   `PGADMIN_CONFIG_SERVER_MODE` is `True` (the default). `False` means no login
   at all. Set the password before pgAdmin first starts: without one it refuses

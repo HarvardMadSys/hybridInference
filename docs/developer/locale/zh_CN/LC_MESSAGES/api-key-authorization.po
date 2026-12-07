@@ -164,8 +164,11 @@ msgid "A request reaches a reserved model when it carries both:"
 msgstr "请求同时带有以下两样，才能用到被保留的模型："
 
 #: ../developer/api-key-authorization.md:71
-msgid "an API key the application created through API key authorization, and"
-msgstr "该应用通过 API key 授权创建的 API key；"
+msgid ""
+"an API key the application created through API key authorization, which "
+"the exchange records on the key and an administrator's key metadata "
+"cannot, and"
+msgstr "该应用通过 API key 授权创建的 API key（由授权交换记录在 key 上，管理员设置的 key 元数据无法伪造这一记录）；"
 
 #: ../developer/api-key-authorization.md:72
 msgid "the application's secret, in the `X-Application-Secret` header."
@@ -519,4 +522,3 @@ msgstr ""
 #~ "保留只会收窄访问范围。应用的 key "
 #~ "仍然需要模型要求的角色，账号的配额、已停用的模型和各级允许列表也照常生效。要让该应用的所有用户都能用某个模型，就保留它并把它的 "
 #~ "`required_role` 设为 `free`。"
-

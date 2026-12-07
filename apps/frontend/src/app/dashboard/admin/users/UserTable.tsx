@@ -869,6 +869,7 @@ export function UserTable(props: UserTableProps) {
                               onRequestHardDelete={requestHardDelete}
                               onTagsChanged={refreshDetail}
                               onKeyRotated={refreshDetail}
+                              onPhoneRemoved={refreshDetail}
                             />
                           ) : null}
                         </div>

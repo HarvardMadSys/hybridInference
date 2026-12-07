@@ -6,13 +6,14 @@ import re
 from typing import Any
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
 from serving.audit import AuditActor, AuditTarget
 from serving.auth.signup_policy import invalidate_allowlist_cache
 from serving.schemas_admin import (
     AddSignupAllowedDomainRequest,
     ListSignupAllowedDomainsResponse,
+    RemoveSignupAllowedDomainRequest,
     SignupAllowedDomain,
 )
 from serving.servers.auth import log_admin_action
@@ -22,8 +23,14 @@ from serving.servers.deps import (
     get_operational_store,
     verify_admin_access,
 )
+from serving.servers.routers.admin.reauthentication import confirm_administrator
 
 router = APIRouter(prefix="/admin")
+
+
+def _entry_label(domain: str, is_wildcard: bool) -> str:
+    """How an allowlist entry reads in a confirmation: ``*.example.com`` or ``example.com``."""
+    return f"*.{domain}" if is_wildcard else domain
 
 
 # Domain label charset; matches RFC-1035 LDH plus the dot separator. Each
@@ -127,12 +134,24 @@ async def add_signup_allowed_domain_endpoint(
 
     Returns 409 if the (domain, is_wildcard) composite key already exists.
 
-    Requires: Admin authentication (JWT or ADMIN_TOKEN)
+    The allowlist decides which sign-ups are approved without an
+    administrator, so the signed-in administrator confirms the change
+    (:func:`confirm_administrator`, ``password`` or a recent authenticator
+    code); ``ADMIN_TOKEN`` cannot. An invalid domain is refused first, so it
+    spends no sign-in attempt.
+
+    Requires: a signed-in administrator who confirms.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
     domain, is_wildcard = _normalize_signup_domain(payload.domain)
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password,
+        action=f"Adding {_entry_label(domain, is_wildcard)} to the sign-up allowlist",
+    )
 
     # The signed-in admin's account id, from verify_admin_access. None for
     # ADMIN_TOKEN, which has no users row. (``admin_id`` is no key to look the
@@ -173,8 +192,10 @@ async def add_signup_allowed_domain_endpoint(
 
 @router.delete("/signup-domains/{domain}", status_code=204)
 async def remove_signup_allowed_domain_endpoint(
+    request: Request,
     domain: str,
     wildcard: bool = Query(False, description="True iff removing a *.suffix entry"),
+    payload: RemoveSignupAllowedDomainRequest | None = Body(None),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
 ) -> Response:
@@ -187,7 +208,13 @@ async def remove_signup_allowed_domain_endpoint(
 
     Returns 204 on success, 404 if the row doesn't exist.
 
-    Requires: Admin authentication (JWT or ADMIN_TOKEN)
+    Removing the last entry approves every sign-up again, so the signed-in
+    administrator confirms a removal as an addition (``password`` in the
+    optional JSON body, or a recent authenticator code); ``ADMIN_TOKEN``
+    cannot. An entry that is not on the allowlist is refused first, so it
+    spends no sign-in attempt.
+
+    Requires: a signed-in administrator who confirms.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
@@ -195,6 +222,26 @@ async def remove_signup_allowed_domain_endpoint(
     normalized = (domain or "").strip().lower()
     if not normalized:
         raise HTTPException(status_code=400, detail="Domain is required")
+
+    listed = await op_store.list_signup_allowed_domains()
+    if not any(
+        (row.get("domain") or "").lower() == normalized
+        and bool(row.get("is_wildcard")) == bool(wildcard)
+        for row in listed
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Domain '{normalized}' "
+                f"({'wildcard' if wildcard else 'exact'}) is not on the allowlist."
+            ),
+        )
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password if payload is not None else None,
+        action=f"Removing {_entry_label(normalized, bool(wildcard))} from the sign-up allowlist",
+    )
 
     removed = await op_store.remove_signup_allowed_domain(
         domain=normalized,

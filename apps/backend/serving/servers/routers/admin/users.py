@@ -54,6 +54,8 @@ from serving.schemas_admin import (
     ListUsersResponse,
     RejectUserRequest,
     RejectUserResponse,
+    RemoveUserPhoneRequest,
+    RemoveUserPhoneResponse,
     ResetUserTwoFactorRequest,
     ResetUserTwoFactorResponse,
     ResumeUserRequest,
@@ -98,7 +100,7 @@ from serving.servers.routers.admin._common import _serialize_for_audit
 from serving.servers.routers.admin.providers import _enumerate_routable_providers
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 from serving.servers.routers.admin.user_tags import tag_memberships_payload
-from serving.storage import sso as sso_store
+from serving.storage import phone_auth as phone_store, sso as sso_store
 from serving.utils import password as password_utils
 from serving.utils.jwt import generate_ulid
 
@@ -1583,6 +1585,65 @@ async def reset_user_two_factor(
         target=AuditTarget.user(user_id),
     )
     return ResetUserTwoFactorResponse(user_id=user_id, removed=removed)
+
+
+@router.post("/users/{user_id}/phone/remove", response_model=RemoveUserPhoneResponse)
+async def remove_user_phone(
+    request: Request,
+    user_id: str,
+    payload: RemoveUserPhoneRequest | None = None,
+    admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    op_store=Depends(get_operational_store),
+) -> RemoveUserPhoneResponse:
+    """Remove another account's phone number, which signs it in with a code alone.
+
+    For a number the owner lost, one that was given to someone else, or one
+    bound from a session that was not the owner's. Only the number goes: the
+    account's sessions and API keys are untouched, so this is not how access
+    is cut off (suspend the account for that). An account whose only way in
+    was the number has none until it is given another.
+
+    Asks the administrator to confirm (a recent code, or the password of an
+    account without an authenticator), like the other changes to how an
+    account signs in, and is refused for the admin token. Your own number is
+    removed from Settings: 409 here.
+    """
+    if not op_store:
+        raise HTTPException(500, "Database not configured")
+    if user_id == get_admin_user_id(request):
+        raise HTTPException(409, "Remove your own phone number from Settings.")
+    user_row = await op_store.get_user_by_id(user_id)
+    if not user_row:
+        raise HTTPException(404, f"User '{user_id}' not found")
+    phone = user_row.get("phone")
+    if not phone:
+        raise HTTPException(404, "This account has no phone number")
+
+    await confirm_administrator(
+        request,
+        op_store,
+        payload.password if payload else None,
+        action=f"Removing the phone number of {_user_label(user_row)}",
+    )
+    outcome = await op_store.unbind_user_phone(user_id, phone, keep_last_sign_in=False)
+    if outcome != phone_store.PHONE_UNBOUND:
+        # Removed or replaced by another request since the lookup above: this
+        # one did nothing, so it records nothing and does not say it did.
+        raise HTTPException(404, "This account has no phone number")
+    await log_admin_action(
+        op_store,
+        action="unbind_phone",
+        # Said, as the owner's own removal says how many it signed out: the
+        # row is the only trace that the account's sessions stayed.
+        details={"phone": phone, "sessions_revoked": 0},
+        actor=actor,
+        target=AuditTarget.user(user_id),
+    )
+    return RemoveUserPhoneResponse(
+        user_id=user_id,
+        message=f"Phone number removed from {_user_label(user_row)}.",
+    )
 
 
 @router.get("/audit-log/actions", response_model=ListAuditActionsResponse)

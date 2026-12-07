@@ -324,3 +324,18 @@ def alert_type_of(key: str) -> str:
 def get_alert_type(type_id: str) -> AlertType | None:
     """Return the catalog entry for ``type_id``, or None for an unknown type."""
     return _BY_ID.get(type_id)
+
+
+#: The administrator-activity monitor's own types
+#: (``serving.admin.admin_activity_monitor``). They watch what an administrator
+#: credential does, so that credential alone must not quiet them: muting one
+#: asks the signed-in administrator to confirm, for a bounded time, and only
+#: holds its findings back; the monitor reports them once the mute ends.
+ADMIN_ACTIVITY_ALERT_TYPES: frozenset[str] = frozenset(
+    {"admin_new_address", "admin_dangerous_action"}
+)
+
+#: The longest mute those types take, in seconds: well inside the monitor's
+#: catch-up window (``MAX_CATCH_UP``, a week), so what a mute held back is still
+#: reported when it ends.
+ADMIN_ACTIVITY_MAX_MUTE_SECONDS = 24 * 60 * 60

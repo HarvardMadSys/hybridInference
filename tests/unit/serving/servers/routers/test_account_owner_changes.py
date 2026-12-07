@@ -1,4 +1,8 @@
-"""Changing an account's sign-in email or giving it a first password needs its owner."""
+"""Changing how an account signs in needs its owner.
+
+Changing its sign-in email, giving it a first password, and binding or removing
+a phone number, which signs it in with a code alone.
+"""
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -6,7 +10,13 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import BackgroundTasks, HTTPException, Request
 
-from serving.schemas_auth import BindEmailRequest, ChangePasswordRequest, PhoneCodeRequest
+from serving.schemas_auth import (
+    BindEmailRequest,
+    ChangePasswordRequest,
+    PhoneBindRequest,
+    PhoneCodeRequest,
+    PhoneUnbindRequest,
+)
 from serving.servers.routers import auth_routes, phone_auth_routes, reauth, user_routes
 from serving.utils import password as password_utils
 
@@ -80,6 +90,12 @@ class Store:
         self.set_user_password = AsyncMock(return_value=True)
         self.revoke_user_sessions = AsyncMock(return_value=0)
         self.delete_user_reset_tokens = AsyncMock()
+        self.bind_user_phone = AsyncMock(return_value=True)
+        self.unbind_user_phone = AsyncMock(return_value="unbound")
+        # An account that confirms at its identity provider: no confirmation
+        # made yet, and no identity, until a test says otherwise.
+        self.consume_sso_reauth_proof = AsyncMock(return_value=False)
+        self.list_user_identities = AsyncMock(return_value=[])
 
 
 @pytest.fixture
@@ -416,3 +432,220 @@ async def test_owner_codes_go_only_to_the_accounts_own_number(
     )
     assert store.reserve_phone_code.call_args.kwargs["user_id"] == "owner"
     assert sender.await_count == (1 if sent else 0)
+
+
+# -- binding a phone ----------------------------------------------------------
+
+NEW_PHONE = "+8613900139000"
+SESSION = {"user_id": "owner", "sid": "sid-1"}
+
+
+@pytest.fixture
+def phone_audit(setup, monkeypatch):
+    """The phone routes' audit record, with mail on."""
+    audit = AsyncMock()
+    monkeypatch.setattr(phone_auth_routes, "log_admin_action", audit)
+    monkeypatch.setattr(phone_auth_routes, "is_email_enabled", lambda: True)
+    return audit
+
+
+async def bind_phone(store, password=None, tasks=None):
+    return await phone_auth_routes.bind_phone(
+        request(),
+        PhoneBindRequest(phone=NEW_PHONE, code="123456", password=password),
+        tasks or BackgroundTasks(),
+        SESSION,
+        store,
+        None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+async def test_binding_a_phone_without_the_password_spends_no_code_and_binds_nothing(
+    phone_audit, password
+):
+    store = Store(account())
+    with pytest.raises(HTTPException) as exc:
+        await bind_phone(store, password)
+    assert exc.value.status_code == 400
+    store.consume_phone_code.assert_not_awaited()
+    store.bind_user_phone.assert_not_awaited()
+    phone_audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_binding_a_phone_with_the_password_binds_it_and_tells_the_account(phone_audit):
+    store = Store(account())
+    tasks = BackgroundTasks()
+    result = await bind_phone(store, PASSWORD, tasks)
+
+    assert result == {"message": "Phone number bound successfully."}
+    kwargs = store.consume_phone_code.call_args.kwargs
+    assert (kwargs["phone"], kwargs["purpose"], kwargs["user_id"]) == (NEW_PHONE, "bind", "owner")
+    store.bind_user_phone.assert_awaited_once_with("owner", NEW_PHONE)
+    [task] = tasks.tasks
+    assert task.func is phone_auth_routes.send_phone_bound_email
+    assert task.args == ("owner@e2e-mail.org", NEW_PHONE)
+    assert phone_audit.await_args.kwargs["action"] == "bind_phone"
+
+
+@pytest.mark.asyncio
+async def test_guessing_the_password_to_bind_a_phone_counts_against_the_login_limit(
+    phone_audit, monkeypatch
+):
+    limiter = AsyncMock(return_value=(False, "account"))
+    monkeypatch.setattr(reauth, "check_and_record_login", limiter)
+    store = Store(account())
+    with pytest.raises(HTTPException) as exc:
+        await bind_phone(store, PASSWORD)
+    assert exc.value.status_code == 429
+    assert limiter.await_args.args[0] == "owner@e2e-mail.org"
+    assert limiter.await_args.kwargs["session_id"] == "sid-1"
+    store.consume_phone_code.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_code_after_the_password_binds_nothing(phone_audit):
+    store = Store(account())
+    store.consume_phone_code.return_value = "invalid"
+    with pytest.raises(HTTPException) as exc:
+        await bind_phone(store, PASSWORD)
+    assert exc.value.status_code == 400
+    store.bind_user_phone.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_notice_of_a_bound_phone_goes_to_an_unproven_address(phone_audit):
+    store = Store(account(email_verified=False))
+    tasks = BackgroundTasks()
+    await bind_phone(store, PASSWORD, tasks)
+    store.bind_user_phone.assert_awaited_once()
+    assert tasks.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_an_account_with_a_verified_phone_binds_no_other(phone_audit, monkeypatch):
+    limiter = AsyncMock(return_value=(True, None))
+    monkeypatch.setattr(reauth, "check_and_record_login", limiter)
+    store = Store(account(phone=PHONE, phone_verified=True))
+    with pytest.raises(HTTPException) as exc:
+        await bind_phone(store, PASSWORD)
+    assert exc.value.status_code == 409
+    limiter.assert_not_awaited()
+    store.consume_phone_code.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_account_without_a_password_binds_once_its_identity_provider_confirms(
+    phone_audit,
+):
+    store = Store(account(password_hash=None))
+    store.list_user_identities.return_value = [{"id": "identity-1"}]
+    with pytest.raises(HTTPException) as exc:
+        await bind_phone(store)
+    assert exc.value.status_code == 400
+    assert "organization's sign-in" in exc.value.detail
+    store.consume_phone_code.assert_not_awaited()
+
+    store.consume_sso_reauth_proof.return_value = True
+    await bind_phone(store)
+    proof = store.consume_sso_reauth_proof.await_args.kwargs
+    assert (proof["user_id"], proof["sid"], proof["purpose"]) == ("owner", "sid-1", "bind_phone")
+    store.bind_user_phone.assert_awaited_once_with("owner", NEW_PHONE)
+
+
+# -- removing a phone ---------------------------------------------------------
+
+
+async def unbind_phone(store, password=None):
+    return await phone_auth_routes.unbind_phone(
+        request(), PhoneUnbindRequest(password=password), SESSION, store, None
+    )
+
+
+def with_phone(**overrides):
+    return account(**{"phone": PHONE, "phone_verified": True} | overrides)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+async def test_removing_a_phone_needs_the_password_and_never_takes_a_code(phone_audit, password):
+    store = Store(with_phone())
+    with pytest.raises(HTTPException) as exc:
+        await unbind_phone(store, password)
+    assert exc.value.status_code == 400
+    store.consume_phone_code.assert_not_awaited()
+    store.unbind_user_phone.assert_not_awaited()
+    store.revoke_user_sessions.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_removing_a_phone_signs_every_other_session_out(phone_audit, monkeypatch):
+    # With SMS off the number signs nothing in, and it can still be removed.
+    monkeypatch.setattr(phone_auth_routes, "is_sms_enabled", lambda: False)
+    store = Store(with_phone())
+    store.revoke_user_sessions.return_value = 2
+    result = await unbind_phone(store, PASSWORD)
+
+    assert result == {"message": "Phone number removed."}
+    store.unbind_user_phone.assert_awaited_once_with("owner", PHONE, keep_last_sign_in=True)
+    store.revoke_user_sessions.assert_awaited_once_with("owner", except_sid="sid-1")
+    audit = phone_audit.await_args.kwargs
+    assert audit["action"] == "unbind_phone"
+    assert audit["details"] == {"phone": PHONE, "sessions_revoked": 2}
+
+
+@pytest.mark.asyncio
+async def test_an_account_whose_only_proof_is_its_phone_sets_a_password_first(
+    phone_audit, monkeypatch
+):
+    limiter = AsyncMock(return_value=(True, None))
+    monkeypatch.setattr(reauth, "check_and_record_login", limiter)
+    store = Store(phone_account())
+    with pytest.raises(HTTPException) as exc:
+        await unbind_phone(store)
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Set a password before removing your phone number."
+    store.consume_phone_code.assert_not_awaited()
+    store.unbind_user_phone.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_number_that_is_the_last_way_in_stays(phone_audit):
+    # A phone account that set a password but has no email or login name: the
+    # password signs nobody in, so the store finds the number its only way in.
+    store = Store(phone_account(password_hash=PASSWORD_HASH))
+    store.unbind_user_phone.return_value = "last_sign_in"
+    with pytest.raises(HTTPException) as exc:
+        await unbind_phone(store, PASSWORD)
+    assert exc.value.status_code == 409
+    assert exc.value.detail == phone_auth_routes.ONLY_WAY_IN
+    store.unbind_user_phone.assert_awaited_once_with("owner", PHONE, keep_last_sign_in=True)
+    store.revoke_user_sessions.assert_not_awaited()
+    phone_audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_member_confirms_the_removal_at_its_identity_provider(phone_audit):
+    # Its old password and its phone sign it in nowhere: its provider confirms.
+    store = Store(with_phone())
+    store.get_organization_membership = AsyncMock(return_value={"organization_id": "org-1"})
+    store.list_user_identities.return_value = [{"id": "identity-1"}]
+    with pytest.raises(HTTPException) as exc:
+        await unbind_phone(store, PASSWORD)
+    assert exc.value.status_code == 400
+    store.unbind_user_phone.assert_not_awaited()
+
+    store.consume_sso_reauth_proof.return_value = True
+    await unbind_phone(store)
+    assert store.consume_sso_reauth_proof.await_args.kwargs["purpose"] == "unbind_phone"
+    store.unbind_user_phone.assert_awaited_once_with("owner", PHONE, keep_last_sign_in=True)
+
+
+@pytest.mark.asyncio
+async def test_an_account_with_no_phone_has_nothing_to_remove(phone_audit):
+    store = Store(account())
+    with pytest.raises(HTTPException) as exc:
+        await unbind_phone(store, PASSWORD)
+    assert exc.value.status_code == 404

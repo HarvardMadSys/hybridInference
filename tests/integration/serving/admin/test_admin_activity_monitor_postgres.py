@@ -4,7 +4,8 @@ Seeds administrators' sign-ins and audited actions in a schema of their own
 and runs :func:`serving.admin.admin_activity_monitor.run_monitor` with the
 channel's post patched: what each card says, the ``admin_activity.alerted``
 audit rows that record what was reported, and that each finding is reported
-once, again after an undelivered card, and never while its type is muted.
+once, again after an undelivered card, and after its type's mute ends rather
+than never.
 """
 
 from __future__ import annotations
@@ -259,9 +260,11 @@ async def test_an_undelivered_card_is_reported_by_the_next_run(pool):
     }
 
 
-async def test_a_muted_type_is_recorded_without_a_card(pool, monkeypatch):
+async def test_a_muted_type_is_held_and_reported_when_the_mute_ends(pool, monkeypatch):
+    muted_types = {monitor.DANGEROUS_ACTION_ALERT}
+
     async def muted(alert_type: str) -> bool:
-        return alert_type == monitor.DANGEROUS_ACTION_ALERT
+        return alert_type in muted_types
 
     monkeypatch.setattr(monitor, "_type_muted", muted)
     with patch(
@@ -271,10 +274,28 @@ async def test_a_muted_type_is_recorded_without_a_card(pool, monkeypatch):
 
     assert reported == {"admin_new_address": 5, "admin_dangerous_action": 0}
     assert list(_posted(post)) == ["Administrator access from a new address"]
+    # Nothing records the muted type's findings as handled.
     rows = {row["target_id"]: row["details"] for row in await _alerted_rows(pool)}
-    assert rows["admin_dangerous_action"]["delivered"] is False
-    assert rows["admin_dangerous_action"]["reason"] == "muted"
+    assert "admin_dangerous_action" not in rows
+
+    # The mute ends; the next run, in another process, reports what it held.
+    muted_types.clear()
+    monitor._SCANNED_THROUGH.clear()
+    reset_dedupe_state()
+    with patch(
+        "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+    ) as post:
+        second = await monitor.run_monitor(pool, AdminActivity(), now=NOW + timedelta(hours=1))
+
+    assert second == {"admin_new_address": 0, "admin_dangerous_action": 6}
+    assert list(_posted(post)) == ["Dangerous administrator actions"]
+    rows = {row["target_id"]: row["details"] for row in await _alerted_rows(pool)}
+    assert rows["admin_dangerous_action"]["delivered"] is True
     assert rows["admin_dangerous_action"]["findings"] == 6
+    assert (
+        rows["admin_dangerous_action"]["since"]
+        == (NOW - monitor.SETTLE - monitor.FIRST_WINDOW).isoformat()
+    )
 
 
 async def test_a_shorter_lookback_forgets_old_addresses(pool):

@@ -18,6 +18,11 @@ if TYPE_CHECKING:
 OWNER_PURPOSES = ("delete_account", "bind_email", "set_password")
 _ACCOUNT_PURPOSES = ("bind", *OWNER_PURPOSES)
 
+#: What :meth:`PostgresPhoneAuthMixin.unbind_user_phone` did.
+PHONE_UNBOUND = "unbound"
+PHONE_NOT_FOUND = "not_found"
+PHONE_LAST_SIGN_IN = "last_sign_in"
+
 #: The ``phone_auth_attempts.ip`` of a request whose client address could not be
 #: resolved. Sends from such clients are counted together under it, against a
 #: budget of their own; verifications are recorded under it and not counted per
@@ -97,6 +102,37 @@ class PostgresPhoneAuthMixin:
             return row is not None
         except asyncpg.UniqueViolationError:
             return False
+
+    async def unbind_user_phone(self, user_id: str, phone: str, *, keep_last_sign_in: bool) -> str:
+        """Remove *phone* from an account.
+
+        Returns :data:`PHONE_UNBOUND`, :data:`PHONE_NOT_FOUND` when the account
+        no longer holds *phone*, or -- with *keep_last_sign_in* --
+        :data:`PHONE_LAST_SIGN_IN` when the number is the account's only way
+        in: no single sign-on identity, and no password with an email or login
+        name to sign in with it (a password alone signs nobody in). Decided
+        under a lock on the account, as an identity's removal is, so removing
+        the number and the last identity at once cannot each count the other
+        as the way in that remains.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            user = await conn.fetchrow(
+                "SELECT password_hash, email, login_name, phone FROM users WHERE id = $1 FOR UPDATE",
+                user_id,
+            )
+            if user is None or user["phone"] != phone:
+                return PHONE_NOT_FOUND
+            if keep_last_sign_in:
+                by_password = bool(user["password_hash"] and (user["email"] or user["login_name"]))
+                identities = await conn.fetchval(
+                    "SELECT COUNT(*) FROM user_identities WHERE user_id = $1", user_id
+                )
+                if not (by_password or identities):
+                    return PHONE_LAST_SIGN_IN
+            await conn.execute(
+                "UPDATE users SET phone = NULL, phone_verified = FALSE WHERE id = $1", user_id
+            )
+        return PHONE_UNBOUND
 
     async def bind_user_email(self, user_id: str, email: str) -> bool:
         """Bind or update a verified email atomically without merging identities."""

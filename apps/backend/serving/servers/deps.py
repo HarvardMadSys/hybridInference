@@ -21,6 +21,7 @@ from serving.auth.two_factor import admin_two_factor_required, require_session_t
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.user_tags import tag_context
+from serving.utils import shared_secrets
 from serving.utils.logging import get_logger
 from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip
@@ -676,17 +677,35 @@ async def verify_admin_access(
 
     try:
         payload = verify_access_token(token)
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+    except jwt.ExpiredSignatureError:
+        # Signed by this gateway (PyJWT checks the signature before the
+        # expiry): a console session that ran out, not a guess at the token.
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token.",
+        ) from None
+    except jwt.InvalidTokenError:
         pass
     else:
         return await admit_admin_session(request, op_store, payload)
 
     # Fall back to ADMIN_TOKEN
-    admin_token = get_settings().admin_token
+    admin_token = get_settings().admin_token.strip()
     if not admin_token:
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token.",
+        )
+
+    # The token is one string with no account to lock, so wrong guesses count
+    # against their source as wrong API keys do, and a blocked source is
+    # refused before the comparison: a right guess teaches it nothing either.
+    blocked = await shared_secrets.blocked_source(request)
+    if blocked is not None:
+        raise HTTPException(
+            status_code=429,
+            detail=blocked.message,
+            headers={"Retry-After": str(blocked.retry_after)},
         )
 
     import hmac as _hmac
@@ -694,6 +713,7 @@ async def verify_admin_access(
     # As bytes: compare_digest refuses two str with non-ASCII characters, and
     # the header can carry any byte -- a TypeError there was a 500, not a 401.
     if not _hmac.compare_digest(token.encode(), admin_token.encode()):
+        await shared_secrets.record_wrong_secret(request, "ADMIN_TOKEN")
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token.",

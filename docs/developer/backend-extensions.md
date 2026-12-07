@@ -102,7 +102,7 @@ Then the gateway, with the opt-in
 [quota registry](../../config/examples/models.routewise.quota.json):
 
 ```bash
-export DEMO_ADMIN_TOKEN=local-quota-demo-only
+export DEMO_ADMIN_TOKEN=local-quota-demo-only-not-for-production
 
 PYTHONPATH=.:apps/backend \
   PYTHON_DOTENV_DISABLED=1 \

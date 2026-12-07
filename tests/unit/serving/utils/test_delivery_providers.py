@@ -189,6 +189,7 @@ def test_account_events_preserve_rendered_bodies_and_template_data(
         (email.send_account_deleted_email, ("user@example.org",)),
         (email.send_email_changed_email, ("old@example.org", "new@example.org")),
         (email.send_password_changed_email, ("user@example.org",)),
+        (email.send_phone_bound_email, ("user@example.org", "+15550100")),
     ],
 )
 def test_notices_pass_rendered_body_to_extension(monkeypatch, function, args):

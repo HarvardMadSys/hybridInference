@@ -28,6 +28,22 @@ no published image; build it from source. Images published earlier carry
 `dev-<full-sha>` tags. The `0.1.0` in `pyproject.toml` and
 `apps/frontend/package.json` identifies no build.
 
+Each release run builds both images from source, even when its commit's tag
+already exists, and signs the build provenance of what it publishes. A tag, or
+the `org.opencontainers.image.revision` label inside an image, says only what
+whoever pushed it wrote. Before you pin a digest, check that this repository's
+CI built it from `main`:
+
+```bash
+gh attestation verify oci://ghcr.io/harvardmadsys/hybridinference-backend@sha256:<digest> \
+  --repo HarvardMadSys/hybridInference \
+  --signer-workflow HarvardMadSys/hybridInference/.github/workflows/ci.yml \
+  --source-ref refs/heads/main --source-digest <full-sha> \
+  --deny-self-hosted-runners
+```
+
+Images published before signing began have no signature to check.
+
 Report problems against the latest release when you can. Fixes land on `dev` and
 reach a later release; there is no LTS branch, backport window or response-time
 commitment. For an older version, include its exact revision and whether the

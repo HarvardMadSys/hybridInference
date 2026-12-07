@@ -7,6 +7,7 @@ appropriate HTTP responses with consistent error codes.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from typing import Any
@@ -526,6 +527,83 @@ def _reveals_upstream_quota(text: str) -> bool:
 
 
 # Upstream error string shapes we know how to unwrap into a bare message.
+# Addresses on the gateway's own network, which a user is never shown
+# (``_strip_internal_addresses``): a socket address as Python prints one,
+# ``('10.0.0.12', 12003)``; IP literals, bracketed or not, with a port or a zone;
+# ``localhost`` or a dotted host name with a port; a name only an internal
+# resolver answers; and the location part of an endpoint id (``local-12003``,
+# ``12-api``).
+#
+# A name without a dot is kept, with a port or without: by shape,
+# ``gpu-node-12:12003`` is also ``max_tokens:16384`` or the ``2026-12-07T10:30``
+# of a timestamp, which upstream limit messages quote and a user needs. It is
+# removed only where the words before it say it is a host: aiohttp's ``Cannot
+# connect to host engine-a:8000``, for a Compose or Kubernetes service, and an
+# upstream's ``connect to`` or ``upstream at``. A public name is kept too: only
+# suffixes no public resolver answers count as internal.
+_SOCKADDR_RE = re.compile(r"\(\s*'[^']*'\s*,\s*\d{1,5}(?:\s*,\s*\d+){0,2}\s*\)")
+_BRACKETED_IP_RE = re.compile(r"\[(?P<ip>[0-9A-Fa-f:.]+)(?:%[\w.-]+)?\](?::\d{1,5})?")
+_IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\.?\w)")
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[\w.-]+)?(?![\w:])"
+)
+_HOST_PORT_RE = re.compile(
+    # The last label starts with a letter, as a top-level domain does, so a
+    # model's version is not a host (``gpt-3.5-turbo:16385``). A sentence's
+    # full stop may follow the port.
+    r"(?<![\w.-])(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*):\d{2,5}(?!\.?\w)"
+)
+_NAMED_HOST_RE = re.compile(
+    r"(?:(?<=\bhost )|(?<=\bconnect to )|(?<=\bupstream at ))[A-Za-z][\w-]*:\d{2,5}(?!\.?\w)",
+    re.IGNORECASE,
+)
+_INTERNAL_HOSTNAME_RE = re.compile(
+    r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+"
+    r"(?:local|localdomain|internal|svc|lan|corp|intranet|home\.arpa)(?![\w-])",
+    re.IGNORECASE,
+)
+_ENDPOINT_LOCATION_RE = re.compile(r"(?<![\w-])(?:local-\d{2,5}|\d{1,3}-api)(?![\w-])")
+
+
+def _drop_ip_literal(match: re.Match[str]) -> str:
+    """Return "" for an IP literal, and the text unchanged for anything else.
+
+    The candidates are found by shape, which an index (``content[1]``) or a time
+    (``12:30:45``) can have too; only a real address is dropped.
+    """
+    candidate = (match.groupdict().get("ip") or match.group(0)).split("%", 1)[0]
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return match.group(0)
+    return ""
+
+
+def _strip_internal_addresses(text: str) -> str:
+    """Remove the addresses and internal names an error can quote.
+
+    A connection error names the host and port it tried, and an upstream on the
+    gateway's own network (a local engine, its proxy) can quote its own address
+    or another one behind it. None of it is the user's business. The removal is
+    by shape, so it is a backstop: the text it runs on is already an upstream's
+    message, never a gateway exception's own (:func:`scrub_error_for_user`,
+    :func:`user_safe_error_for_log`).
+    """
+    text = _AIOHTTP_URL_RE.sub("", text)
+    text = _URL_RE.sub("", text)
+    text = _SOCKADDR_RE.sub("", text)
+    text = _BRACKETED_IP_RE.sub(_drop_ip_literal, text)
+    text = _IPV4_RE.sub("", text)
+    text = _IPV6_CANDIDATE_RE.sub(_drop_ip_literal, text)
+    text = _HOST_PORT_RE.sub("", text)
+    text = _NAMED_HOST_RE.sub("", text)
+    text = _INTERNAL_HOSTNAME_RE.sub("", text)
+    text = _ENDPOINT_LOCATION_RE.sub("", text)
+    # What the removals leave between the words they stood among.
+    text = re.sub(r"\s+([\])])", r"\1", text)
+    return re.sub(r"([,;])(?:\s*[,;])+", r"\1", text)
+
+
 _UPSTREAM_BODY_MARKER = "upstream_body="
 _AIOHTTP_MESSAGE_RE = re.compile(r"message=(['\"])(?P<msg>.*?)\1(?:,\s*url=|$)", re.DOTALL)
 _CLAUDE_WRAPPER_PREFIX = "Upstream API error:"
@@ -632,7 +710,7 @@ def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | No
     # limit — fall back to the caller's generic status-based message instead.
     if _reveals_upstream_quota(extracted):
         return None
-    msg = scrub_provider_identity(extracted)
+    msg = scrub_provider_identity(_strip_internal_addresses(extracted))
     if not msg:
         return None
     if len(msg) > max_len:
@@ -722,22 +800,66 @@ def conceal_served_model(text: str) -> str:
     return text
 
 
+#: How ``utils.errors.format_exception_for_db`` starts the error it stores: the
+#: exception's class name, alone or followed by ``": "`` and the exception's text.
+_STORED_EXCEPTION_RE = re.compile(r"^(?P<type>[A-Za-z_]\w*)(?::\s|$)")
+#: How the text of an aiohttp ``ClientResponseError``, or of any subclass, starts:
+#: an upstream's answer, whose message the live response shows.
+_STORED_UPSTREAM_ANSWER_RE = re.compile(r"\d{3}, message=")
+#: The longest stored message a row shows.
+_LOG_MESSAGE_MAX_CHARS = 500
+
+
+def _class_names(base: type[BaseException]) -> set[str]:
+    """Return the names of *base* and of every subclass of it defined so far."""
+    names: set[str] = set()
+    pending: list[type[BaseException]] = [base]
+    seen: set[type[BaseException]] = set()
+    while pending:
+        cls = pending.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        names.add(cls.__name__)
+        pending.extend(cls.__subclasses__())
+    return names
+
+
 def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | None:
     """Return user-safe error text for a stored ``api_logs`` row.
 
     Used by log-display surfaces (e.g. the ``/user/recent-requests`` dashboard)
     that read the persisted operator error string rather than a live exception.
-    Returns ``None`` when the row carries no error. Otherwise surfaces the
-    scrubbed upstream message, falling back to a generic status-based message
-    when the message is empty or would reveal an upstream quota/balance limit —
-    so a failed row never renders with blank error text.
+    Returns ``None`` when the row carries no error.
+
+    The stored text is the operator's. ``format_exception_for_db`` writes
+    ``"<exception class>: <its text>"``, and the text of an exception from the
+    gateway's own code or its connections names internal hosts, ports and
+    endpoints. So a row shows what the live response showed
+    (:func:`scrub_error_for_user`): an upstream's message (an ``upstream_body``,
+    or the message of an aiohttp ``ClientResponseError``) with provider identity
+    and addresses removed, or a ``UserFacingError``'s own text. A row any other
+    exception wrote gets the generic message for its status, as does one whose
+    message is empty or would reveal an upstream quota/balance limit -- so a
+    failed row never renders blank. Text a handler stored itself, which has no
+    class name in front (``Model 'x' not found``), is shown scrubbed.
     """
     if not raw or not raw.strip():
         return None
-    msg = user_safe_upstream_error(raw)
-    if msg:
-        return msg
-    return generic_message_for_status(status_code) if status_code is not None else "Request failed"
+    generic = (
+        generic_message_for_status(status_code) if status_code is not None else "Request failed"
+    )
+    text = raw.strip()
+    stored = _STORED_EXCEPTION_RE.match(text)
+    if stored is not None and _UPSTREAM_BODY_MARKER not in text:
+        message = text[stored.end() :].strip()
+        if stored.group("type") in _class_names(UserFacingError):
+            if len(message) > _LOG_MESSAGE_MAX_CHARS:
+                message = message[: _LOG_MESSAGE_MAX_CHARS - 1].rstrip() + "…"
+            return message or generic
+        if not _STORED_UPSTREAM_ANSWER_RE.match(message):
+            return generic
+    return user_safe_upstream_error(text, max_len=_LOG_MESSAGE_MAX_CHARS) or generic
 
 
 def scrub_error_for_user(

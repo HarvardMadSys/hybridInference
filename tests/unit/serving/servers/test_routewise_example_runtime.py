@@ -282,7 +282,7 @@ import json, os, time
 from fastapi.testclient import TestClient
 from serving.servers.app import app
 
-headers = {"Authorization": "Bearer local-quota-demo-only"}
+headers = {"Authorization": "Bearer local-quota-demo-only-not-for-production"}
 expected = os.environ["QUOTA_EXAMPLE_EXPECT"]
 answers = []
 with TestClient(app) as client:
@@ -345,7 +345,7 @@ def test_neutral_quota_example_boots_and_routes(mode, tmp_path):
             "EXAMPLE_QUOTA_BASE_URL": f"http://127.0.0.1:{quota_port}",
             "DB_ENABLED": "false",
             "USER_AUTH_ENABLED": "false",
-            "ADMIN_TOKEN": "local-quota-demo-only",
+            "ADMIN_TOKEN": "local-quota-demo-only-not-for-production",
             "JWT_SECRET_KEY": "local-quota-demo-signing-secret-not-for-production",
             "PYTHON_DOTENV_DISABLED": "1",
             "QUOTA_EXAMPLE_EXPECT": expected,

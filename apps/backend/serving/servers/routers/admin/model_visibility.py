@@ -34,10 +34,7 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin.config import log_config_changes
-from serving.servers.routers.admin.reauthentication import (
-    confirm_administrator,
-    confirmed_by_two_factor,
-)
+from serving.servers.routers.admin.reauthentication import confirm_administrator
 
 router = APIRouter(prefix="/admin")
 
@@ -129,13 +126,21 @@ async def update_model_visibility(
     """Set or clear a per-model required_role override.
 
     Who may use a model is what every account's role is measured against: one
-    override opens a reserved model to everyone. An administrator with an
-    authenticator app therefore confirms the change with a recent code (403
-    ``TWO_FACTOR_REQUIRED`` until then). One without is not asked again here.
+    override opens a reserved model to everyone. The signed-in administrator
+    therefore confirms the change (:func:`confirm_administrator`): with a recent
+    code from an authenticator app (403 ``TWO_FACTOR_REQUIRED`` until then),
+    else with ``password`` or a fresh single sign-on. ``ADMIN_TOKEN`` has no
+    account to confirm and is refused. An unknown model is refused first, so a
+    mistyped id spends no sign-in attempt.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
-    await confirmed_by_two_factor(request, op_store, action=f"Changing who may use {model_id}")
+    route = _model_routes(services.router).get(model_id)
+    if route is None or not _is_canonical_model(model_id, route):
+        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+    await confirm_administrator(
+        request, op_store, payload.password, action=f"Changing who may use {model_id}"
+    )
 
     async with model_router_transition_lock(services, model_id):
         route = _model_routes(services.router).get(model_id)
