@@ -15,8 +15,6 @@ exchange (:mod:`serving.utils.key_exchange_rate_limit`).
 
 from __future__ import annotations
 
-from typing import Any
-
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
@@ -33,6 +31,7 @@ from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_db_logger, get_operational_store
 from serving.servers.routers import user_routes
+from serving.setup_state import refresh_setup_state
 from serving.utils.application_accounts import (
     account_applications,
     accounts_per_hour,
@@ -51,6 +50,7 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/v1/auth/application-accounts", tags=["API key authorization"])
 
+_NOT_SET_UP = "This deployment has not been set up yet."
 _NOT_CONFIGURED = "Application accounts are not offered on this deployment."
 _INVALID_CLIENT = "The application is not allowed here, or its secret is wrong."
 _INVALID_REQUEST = "Send a handle of 32 to 128 URL-safe characters."
@@ -82,30 +82,6 @@ class ApplicationAccountRequest(BaseModel):
 
     application: str | None = Field(default=None, max_length=256)
     handle: str | None = Field(default=None, max_length=256)
-
-
-async def _bound_account(store: Any, application: str, digest: str) -> tuple[str, bool]:
-    """The account the handle stands for, made now when there is none; and whether it was."""
-    user_id = await store.application_account_user(application=application, handle_hash=digest)
-    if user_id is not None:
-        return user_id, False
-    try:
-        return await store.create_application_account(
-            application=application,
-            handle_hash=digest,
-            user_id=generate_ulid(),
-            login_name=new_login_name(),
-            user_name=application,
-            per_hour=accounts_per_hour(),
-        )
-    except ApplicationAccountLimitReachedError as exc:
-        logger.warning("application_account_limit_reached", extra={"application": application})
-        raise _error(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "account_limit_reached",
-            _ACCOUNT_LIMIT,
-            headers={"Retry-After": "3600"},
-        ) from exc
 
 
 @router.post("")
@@ -140,8 +116,14 @@ async def application_account_key(
             ``invalid_client`` for an application not allowed here or a wrong
             secret; 403 ``access_denied`` for an account that may not create
             keys; 404 ``not_configured``; 409 ``key_limit_reached``; 429
-            ``rate_limited`` or ``account_limit_reached``.
+            ``rate_limited`` or ``account_limit_reached``; 503 while first-run
+            setup is pending, as sign-up answers.
     """
+    # As every route that can make an account: the first account must be the
+    # administrator that first-run setup makes, not one an application asked for.
+    if await refresh_setup_state():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_NOT_SET_UP)
+
     allowed = account_applications()
     if store is None or not allowed:
         raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
@@ -165,7 +147,27 @@ async def application_account_key(
     if not valid_handle(body.handle):
         raise _error(status.HTTP_400_BAD_REQUEST, "invalid_request", _INVALID_REQUEST)
 
-    user_id, made = await _bound_account(store, application, handle_hash(str(body.handle)))
+    digest = handle_hash(str(body.handle))
+    user_id = await store.application_account_user(application=application, handle_hash=digest)
+    made = False
+    if user_id is None:
+        try:
+            user_id, made = await store.create_application_account(
+                application=application,
+                handle_hash=digest,
+                user_id=generate_ulid(),
+                login_name=new_login_name(),
+                user_name=application,
+                per_hour=accounts_per_hour(),
+            )
+        except ApplicationAccountLimitReachedError as exc:
+            logger.warning("application_account_limit_reached", extra={"application": application})
+            raise _error(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "account_limit_reached",
+                _ACCOUNT_LIMIT,
+                headers={"Retry-After": "3600"},
+            ) from exc
     # Checked as the key exchange checks it, the organization without the
     # cache: a suspension of either takes effect before a key exists.
     user = await store.get_user_by_id(user_id)

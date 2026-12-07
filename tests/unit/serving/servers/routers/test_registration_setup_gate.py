@@ -46,6 +46,8 @@ ACCOUNT_INSERTS = {
     "serving.storage.phone_auth.PostgresPhoneAuthMixin.create_phone_user",
     # A first single sign-on creates the account with its identity.
     "serving.storage.sso.PostgresSsoMixin.create_sso_user",
+    # An account an allowed application has made for one of its users.
+    "serving.storage.postgres_operational.PostgresOperationalStore.create_application_account",
 }
 
 # Every caller of those methods outside the store, with the public route it
@@ -68,6 +70,11 @@ ACCOUNT_CREATORS: dict[str, str | None] = {
     # registration route, so it cannot be driven by a stranger while setup
     # is pending (tests/unit/serving/servers/routers/admin/test_admin_service_accounts.py).
     "serving.servers.routers.admin.users.create_service_account": None,
+    # An allowed application's server, with its secret; open to the network, so
+    # it waits for setup as sign-up does.
+    "serving.servers.routers.application_accounts.application_account_key": (
+        "/v1/auth/application-accounts"
+    ),
 }
 
 # A request each public registration route would otherwise accept. The phone
@@ -89,6 +96,7 @@ REGISTRATION_REQUESTS: dict[str, dict[str, Any]] = {
     },
     # Starts the sign-in whose callback may create an account.
     "/auth/sso/discover": {"email": "stranger@example.com"},
+    "/v1/auth/application-accounts": {"application": "agents.example.org", "handle": "h" * 43},
 }
 
 # ``INSERT INTO users`` in any case or spacing, schema-qualified or quoted, but

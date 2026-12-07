@@ -165,6 +165,9 @@ Errors are JSON in OAuth's shape:
 | 429 | `account_limit_reached` | The application made as many accounts this hour as it may |
 | 429 | `rate_limited` | Too many failed requests came from this address. Wait as long as `Retry-After` says |
 
+Until first-run setup has made the administrator, it answers 503, as sign-up
+does: the first account must be the administrator's.
+
 ## What the user sees
 
 The application sends the browser to the console's consent page,
