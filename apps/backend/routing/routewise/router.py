@@ -56,7 +56,7 @@ from routing.backends import LeafBackend
 from routing.dispatch import DispatchMismatchError, binding_for_adapter, execution_adapter
 from routing.endpoint_health import EndpointHealthRegistry, is_client_error_status
 from routing.endpoints import endpoint_id_for_adapter
-from routing.route_scope import adapter_in_endpoint_scope
+from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from routing.routers import (
     ROUTE_REFUSAL_CIRCUIT_OPEN,
     ROUTE_REFUSAL_NO_CAPACITY,
@@ -693,8 +693,11 @@ class RouteWiseRouter:
         # One resource manager per pool id, built from route-level policies.
         self.quota_pools: dict[str, QuotaPool] = {}
         self.concurrency_pools: dict[str, ConcurrencyManager] = {}
+        self._draining_concurrency_pools: dict[str, ConcurrencyManager] = {}
         self._endpoint_concurrency_pool: dict[str, str] = {}
         self._local_quota_fallback_pools: set[str] = set()
+        self._local_quota_fallback_limits: dict[QuotaSource, int] = {}
+        self._allow_uncalibrated_quota_only = False
         self.prefix_cache = PrefixCacheCoordinator(
             enabled=self.config.prefix_cache_cost_adjustment_enabled,
         )
@@ -826,6 +829,10 @@ class RouteWiseRouter:
                 ),
             )
 
+    def set_allow_uncalibrated_quota_only(self, allow: bool) -> None:
+        """Allow cold start with uncalibrated quota-only routes when a parent router serves locally."""
+        self._allow_uncalibrated_quota_only = bool(allow)
+
     def _rebuild_from_route_table(self) -> None:
         existing_latency_profiles = self._latency_profiles
         existing_latency_history_priors_ms = self._latency_history_priors_ms
@@ -839,6 +846,7 @@ class RouteWiseRouter:
         self._latency_profiles = {}
         self._latency_history_priors_ms = {}
         self._classify_all()
+        self._validate_routes()
         self._build_resource_pools()
         for model_id, candidates in self.route_candidates.items():
             if any(candidate.provider_type is ProviderType.QUOTA for candidate in candidates):
@@ -861,12 +869,58 @@ class RouteWiseRouter:
                         self._latency_history_priors_ms[endpoint_id] = (
                             existing_latency_history_priors_ms[endpoint_id]
                         )
-        self._validate_routes()
 
     def refresh_route_table(self) -> None:
-        """Refresh route-derived state while excluding concurrent decisions."""
+        """Rebuild under the decision lock, preserving prior valid state if validation fails."""
         with self._route_commit_lock:
-            self._rebuild_from_route_table()
+            prev_classified = self.classified
+            prev_route_candidates = self.route_candidates
+            prev_model_pools = self._model_routewise_pools
+            prev_adapter_provider_type = self._adapter_provider_type
+            prev_endpoint_adapter = self._endpoint_adapter
+            prev_endpoint_models = self._endpoint_models
+            prev_quota_bearing_models = self._quota_bearing_models
+            prev_latency_profiles = self._latency_profiles
+            prev_latency_priors = self._latency_history_priors_ms
+            prev_quota_pools = self.quota_pools
+            prev_concurrency_pools = self.concurrency_pools
+            prev_draining_concurrency = dict(self._draining_concurrency_pools)
+            prev_concurrency_limits = {
+                pool_id: manager.limit
+                for pool_id, manager in {
+                    **self._draining_concurrency_pools,
+                    **self.concurrency_pools,
+                }.items()
+            }
+            prev_endpoint_concurrency_pool = self._endpoint_concurrency_pool
+            prev_local_fallback_pools = self._local_quota_fallback_pools
+            prev_local_fallback_limits = dict(self._local_quota_fallback_limits)
+            try:
+                self._rebuild_from_route_table()
+            except Exception:
+                self.classified = prev_classified
+                self.route_candidates = prev_route_candidates
+                self._model_routewise_pools = prev_model_pools
+                self._adapter_provider_type = prev_adapter_provider_type
+                self._endpoint_adapter = prev_endpoint_adapter
+                self._endpoint_models = prev_endpoint_models
+                self._quota_bearing_models = prev_quota_bearing_models
+                self._latency_profiles = prev_latency_profiles
+                self._latency_history_priors_ms = prev_latency_priors
+                self.quota_pools = prev_quota_pools
+                self.concurrency_pools = prev_concurrency_pools
+                self._draining_concurrency_pools = prev_draining_concurrency
+                for pool_id, limit in prev_concurrency_limits.items():
+                    manager = self.concurrency_pools.get(
+                        pool_id
+                    ) or self._draining_concurrency_pools.get(pool_id)
+                    if manager is not None and manager.limit != limit:
+                        manager.update_limit(limit)
+                self._endpoint_concurrency_pool = prev_endpoint_concurrency_pool
+                self._local_quota_fallback_pools = prev_local_fallback_pools
+                self._local_quota_fallback_limits = prev_local_fallback_limits
+                self.quota_snapshots.configure_local_fallbacks(prev_local_fallback_limits)
+                raise
         self._ensure_quota_refresh_task()
 
     def _ensure_quota_refresh_task(self) -> None:
@@ -915,21 +969,31 @@ class RouteWiseRouter:
             self._validate_envelope_calibration()
             already_started = self._lifecycle_started
             self._lifecycle_started = True
-            if self.prefix_cache.enabled and (
-                self._prefix_cache_sweep_task is None or self._prefix_cache_sweep_task.done()
-            ):
-                self._prefix_cache_sweep_task = asyncio.create_task(
-                    self._sweep_pending_prefix_cache_loop(),
-                    name="RouteWiseRouter.sweep_pending_prefix_cache",
-                )
-            if self._quota_sources() and (
-                self._quota_refresh_task is None or self._quota_refresh_task.done()
-            ):
-                self._quota_refresh_task = asyncio.create_task(
-                    self._refresh_quota_snapshots_loop(),
-                    name="RouteWiseRouter.refresh_quota_snapshots",
-                )
-            await self.refresh_probe_task()
+            try:
+                if self.prefix_cache.enabled and (
+                    self._prefix_cache_sweep_task is None or self._prefix_cache_sweep_task.done()
+                ):
+                    self._prefix_cache_sweep_task = asyncio.create_task(
+                        self._sweep_pending_prefix_cache_loop(),
+                        name="RouteWiseRouter.sweep_pending_prefix_cache",
+                    )
+                self._ensure_quota_refresh_task()
+                await self.refresh_probe_task()
+            except BaseException:
+                if not already_started:
+                    # The caller never received ownership. Drain everything this
+                    # start created before releasing the lifecycle lock, even if
+                    # the caller is cancelled again while cleanup runs.
+                    cleanup = asyncio.gather(self._stop_locked(), return_exceptions=True)
+                    while not cleanup.done():
+                        try:
+                            await asyncio.shield(cleanup)
+                        except asyncio.CancelledError:
+                            continue
+                    (error,) = cleanup.result()
+                    if isinstance(error, BaseException):
+                        logger.error("RouteWise startup cleanup failed", exc_info=error)
+                raise
         return not already_started
 
     async def refresh_probe_task(self) -> None:
@@ -963,32 +1027,32 @@ class RouteWiseRouter:
     async def stop(self) -> None:
         """Stop periodic maintenance tasks."""
         async with self._lifecycle_lock:
-            # Mark retirement before awaiting any task cleanup. A concurrent
-            # settings refresh can then stop a probe but cannot replace it, and
-            # a concurrent start waits until every old maintenance task is gone.
-            self._lifecycle_started = False
-            background_tasks = [
-                task
-                for task in (
-                    self._prefix_cache_sweep_task,
-                    self._quota_refresh_task,
-                )
-                if task is not None
-            ]
-            self._prefix_cache_sweep_task = None
-            self._quota_refresh_task = None
-            for task in background_tasks:
-                task.cancel()
-            for task in background_tasks:
-                await _await_cancelled_child(task)
+            await self._stop_locked()
 
-            async with self._probe_task_reconcile_lock:
-                probe_task = self._probe_task
-                self._probe_task = None
-                self._probe_task_config = None
-                if probe_task is not None:
-                    probe_task.cancel()
-                    await _await_cancelled_child(probe_task)
+    async def _stop_locked(self) -> None:
+        # Mark retirement before awaiting any task cleanup. A concurrent
+        # settings refresh can then stop a probe but cannot replace it, and
+        # a concurrent start waits until every old maintenance task is gone.
+        self._lifecycle_started = False
+        background_tasks = [
+            task
+            for task in (self._prefix_cache_sweep_task, self._quota_refresh_task)
+            if task is not None
+        ]
+        self._prefix_cache_sweep_task = None
+        self._quota_refresh_task = None
+        for task in background_tasks:
+            task.cancel()
+        for task in background_tasks:
+            await _await_cancelled_child(task)
+
+        async with self._probe_task_reconcile_lock:
+            probe_task = self._probe_task
+            self._probe_task = None
+            self._probe_task_config = None
+            if probe_task is not None:
+                probe_task.cancel()
+                await _await_cancelled_child(probe_task)
 
     async def _sweep_pending_prefix_cache_loop(self) -> None:
         try:
@@ -1173,8 +1237,8 @@ class RouteWiseRouter:
             return []
 
         results = await asyncio.gather(*(self._probe_endpoint(endpoint) for endpoint in endpoints))
-        self._last_probe_results = list(results)
-        return list(results)
+        self._last_probe_results = [result for result in results if result is not None]
+        return list(self._last_probe_results)
 
     def _probe_targets(
         self,
@@ -1218,8 +1282,10 @@ class RouteWiseRouter:
             targets.append(current_endpoint)
         return targets
 
-    async def _probe_endpoint(self, endpoint_id: str) -> RouteWiseProbeResult:
-        adapter = self._endpoint_adapter[endpoint_id]
+    async def _probe_endpoint(self, endpoint_id: str) -> RouteWiseProbeResult | None:
+        adapter = self._endpoint_adapter.get(endpoint_id)
+        if adapter is None:
+            return None
         model_id = sorted(self._endpoint_models.get(endpoint_id) or {adapter.config.id})[0]
         # The gate caps provider traffic, so it spans the provider call and
         # nothing after it. Recording and persisting the sample outside it keeps
@@ -1228,6 +1294,10 @@ class RouteWiseRouter:
         # while no provider call is in flight at all.
         try:
             async with _probe_concurrency_gate().slot():
+                # A route edit may remove or replace the endpoint while this
+                # probe waits for the shared slot. Only probe the live adapter.
+                if self._endpoint_adapter.get(endpoint_id) is not adapter:
+                    return None
                 ttft_ms = await asyncio.wait_for(
                     self._measure_probe_ttft_ms(self._leaf_for_adapter(adapter, model_id)),
                     timeout=max(float(self.config.routewise_probe_timeout_sec), 1.0),
@@ -1494,17 +1564,30 @@ class RouteWiseRouter:
             )
         self.quota_pools = quota_pools
         self._local_quota_fallback_pools = local_quota_fallback_pools
+        self._local_quota_fallback_limits = dict(local_quota_fallbacks)
         self.quota_snapshots.configure_local_fallbacks(local_quota_fallbacks)
 
+        # Prune drained pools whose in-flight reservations have all completed.
+        self._draining_concurrency_pools = {
+            pool_id: manager
+            for pool_id, manager in self._draining_concurrency_pools.items()
+            if manager.active > 0
+        }
+        previous_concurrency_pools = self.concurrency_pools
         concurrency_pools: dict[str, ConcurrencyManager] = {}
         for pool_id, (policy, _endpoint) in concurrency_specs.items():
-            existing_c = self.concurrency_pools.get(pool_id)
+            existing_c = previous_concurrency_pools.get(
+                pool_id
+            ) or self._draining_concurrency_pools.pop(pool_id, None)
             if existing_c is not None:
                 if existing_c.limit != policy.limit:
                     existing_c.update_limit(policy.limit)
                 concurrency_pools[pool_id] = existing_c
             else:
                 concurrency_pools[pool_id] = ConcurrencyManager(policy.limit)
+        for pool_id, old_manager in previous_concurrency_pools.items():
+            if pool_id not in concurrency_pools and old_manager.active > 0:
+                self._draining_concurrency_pools[pool_id] = old_manager
         self.concurrency_pools = concurrency_pools
 
     @staticmethod
@@ -1624,7 +1707,7 @@ class RouteWiseRouter:
             if self.envelope.snapshot(pool) is not None:
                 continue
             entry = (pool, model_id, self.envelope.sample_count(pool))
-            has_fallback = any(
+            has_fallback = self._allow_uncalibrated_quota_only or any(
                 candidate.provider_type is not ProviderType.QUOTA for candidate in candidates
             )
             (degraded if has_fallback else unroutable).append(entry)
@@ -1803,6 +1886,41 @@ class RouteWiseRouter:
             self.reference_api_price,
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
+        )
+
+    def feasible_endpoints(
+        self, model_id: str, endpoint_scope: frozenset[str], *, prompt_tokens: int
+    ) -> frozenset[str]:
+        """Return the subset of ``endpoint_scope`` feasible right now without reserving capacity."""
+        model_id = self.canonical_model_id(model_id)
+        with self._route_commit_lock:
+            if model_id not in self.route_candidates:
+                return frozenset()
+            context = {"endpoint_scope": endpoint_scope}
+            candidates, _ = self._build_candidates(
+                model_id,
+                prompt_tokens=prompt_tokens,
+                predicted_output_tokens=self._predict_output(
+                    model_id, prompt_tokens, context
+                ).tokens,
+                envelope=self._selection_envelope(model_id),
+                now=time.time(),
+                context=context,
+            )
+            return CanonicalEndpointIds(candidate.endpoint_id for candidate in candidates)
+
+    def has_feasible_endpoint(
+        self, model_id: str, endpoint_scope: frozenset[str], *, prompt_tokens: int
+    ) -> bool:
+        """Check whether a scoped pool could take an offload without reserving a resource."""
+        return bool(self.feasible_endpoints(model_id, endpoint_scope, prompt_tokens=prompt_tokens))
+
+    def _selection_envelope(self, model_id: str) -> CostEnvelopeSnapshot | None:
+        # Only quota candidates need the rolling cost envelope.
+        return (
+            self.envelope.snapshot(self._routewise_pool(model_id))
+            if model_id in self._quota_bearing_models
+            else None
         )
 
     def _build_candidates(
@@ -2795,8 +2913,6 @@ class RouteWiseRouter:
         trace: RoutingTrace | None = None,
     ) -> RoutingDecision | None:
         model_id = self.canonical_model_id(model_id)
-        if model_id not in self.classified:
-            raise ValueError(f"RouteWiseRouter has no route for model '{model_id}'")
         request_id = context.get("request_id")
         if trace is None:
             trace = RoutingTrace(
@@ -2806,6 +2922,10 @@ class RouteWiseRouter:
             trace.request_id = str(request_id)
 
         with self._route_commit_lock:
+            if model_id not in self.classified:
+                if self._model_scope is not None and model_id in self._model_scope:
+                    return None
+                raise ValueError(f"RouteWiseRouter has no route for model '{model_id}'")
             return self._select_decision_locked(model_id, context, trace)
 
     def _select_decision_locked(
@@ -2816,11 +2936,7 @@ class RouteWiseRouter:
     ) -> RoutingDecision | None:
         prompt_tokens = self._prompt_tokens_from_context(context)
         prediction = self._predict_output(model_id, prompt_tokens, context)
-        pool = self._routewise_pool(model_id)
-        # Only quota candidates are priced off the envelope. Sorting a window of
-        # workload costs to reach three unread metadata fields is the whole cost
-        # of the snapshot for an on-demand-only model, so skip it.
-        envelope = self.envelope.snapshot(pool) if model_id in self._quota_bearing_models else None
+        envelope = self._selection_envelope(model_id)
         now = time.time()
 
         admission_refused: set[str] = set()

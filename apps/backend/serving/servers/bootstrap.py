@@ -23,7 +23,7 @@ from routing.dependencies import RouterBuildDependencies
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.manager import RoutingManager
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, ManagedRouter
 from serving import spend_ledger
 from serving.auto_mode import AutoMode, auto_mode_from_document
 from serving.batch.model_limits import BatchModelLimits
@@ -50,6 +50,7 @@ from serving.servers.routewise_compat import (
     RouteWiseRouter,
     RouteWiseSettingsResolver,
     apply_routewise_settings_to_router,
+    routewise_router_for,
 )
 from serving.setup_state import init_setup_state
 from serving.storage.accounting_schema import (
@@ -84,8 +85,6 @@ from .routewise_rebuild import rebuild_cached_routewise_routers
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-
-    from routing.routers import ManagedRouter
 
 logger = get_logger(__name__)
 
@@ -150,13 +149,14 @@ def _collect_routewise_routers(
     aliases_by_model = {info.model_id: list(info.aliases) for info in model_infos}
     managed_ids = {id(existing) for existing in managed_routers}
     for info in model_infos:
-        if model_router_registry.get_router_name(info.model_id) != "routewise":
+        strategy = model_router_registry.get_router_name(info.model_id)
+        if strategy not in ("routewise", "nimbus"):
             continue
-        routewise_router = model_router_registry.get_router(info.model_id)
-        if not isinstance(routewise_router, RouteWiseRouter):
+        owner = model_router_registry.get_router(info.model_id)
+        routewise_router = routewise_router_for(owner)
+        if routewise_router is None or not isinstance(owner, ManagedRouter):
             raise _RouteWiseRouterTypeError(
-                "routewise strategy returned "
-                f"{type(routewise_router).__name__} for model {info.model_id!r}"
+                f"{strategy} strategy returned {type(owner).__name__} for model {info.model_id!r}"
             )
         model_ids_by_router.setdefault(id(routewise_router), set()).update(
             [info.model_id, *info.aliases]
@@ -170,9 +170,9 @@ def _collect_routewise_routers(
                 overrides[donor_id] = info.model_id
         if all(id(existing) != id(routewise_router) for existing in routewise_routers):
             routewise_routers.append(routewise_router)
-        if id(routewise_router) not in managed_ids:
-            managed_routers.append(routewise_router)
-            managed_ids.add(id(routewise_router))
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
 
@@ -187,20 +187,21 @@ def _collect_routewise_runtime_routers(
     model_ids_by_router: dict[int, set[str]] = {}
     managed_ids = {id(existing) for existing in managed_routers}
     for model_id in sorted(model_ids):
-        routewise_router = model_router_registry.get_router(model_id)
-        if not isinstance(routewise_router, RouteWiseRouter):
+        owner = model_router_registry.get_router(model_id)
+        routewise_router = routewise_router_for(owner)
+        if routewise_router is None or not isinstance(owner, ManagedRouter):
             raise _RouteWiseRouterTypeError(
                 "restored routewise strategy returned "
-                f"{type(routewise_router).__name__} for model {model_id!r}"
+                f"{type(owner).__name__} for model {model_id!r}"
             )
         router_id = id(routewise_router)
         model_ids_by_router.setdefault(router_id, set()).add(model_id)
         if router_id not in routewise_router_ids:
             routewise_routers.append(routewise_router)
             routewise_router_ids.add(router_id)
-        if router_id not in managed_ids:
-            managed_routers.append(routewise_router)
-            managed_ids.add(router_id)
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router
 
 
@@ -501,8 +502,8 @@ async def _apply_cached_routewise_model_settings(
         seen_models.add(canonical_model_id)
         try:
             async with transition_locks.setdefault(canonical_model_id, asyncio.Lock()):
-                router_obj = registry.get_cached_router(canonical_model_id)
-                if not isinstance(router_obj, RouteWiseRouter):
+                router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
+                if router_obj is None:
                     continue
                 await apply_routewise_settings_to_router(
                     resolver,
@@ -1496,7 +1497,7 @@ async def initialize() -> AppServices:
     rw_models = [
         i.model_id
         for i in model_infos
-        if isinstance(model_router_registry.get_router(i.model_id), RouteWiseRouter)
+        if routewise_router_for(model_router_registry.get_router(i.model_id)) is not None
     ]
     if rw_models:
         logger.info(f"RouteWise initialized for {len(rw_models)} model(s): {rw_models}")

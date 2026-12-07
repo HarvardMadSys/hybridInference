@@ -30,12 +30,27 @@ if TYPE_CHECKING:
     from serving.adapters.base import BaseAdapter
 
 __all__ = [
+    "CanonicalEndpointIds",
     "ObservationScope",
     "RouteScopeView",
     "adapter_in_endpoint_scope",
     "endpoint_ids_in_view",
+    "freeze_endpoint_scope",
     "scope_view_for_endpoints",
 ]
+
+
+class CanonicalEndpointIds(frozenset[str]):
+    """A resolved grant whose entries name endpoints exclusively.
+
+    Provider labels and custom endpoint IDs share a namespace. Once a caller
+    has resolved its grant, treating an ID as a label can expand it again.
+    """
+
+
+def freeze_endpoint_scope(scope: Collection[str]) -> frozenset[str]:
+    """Freeze a declared range while preserving an already resolved grant."""
+    return scope if isinstance(scope, frozenset) else frozenset(scope)
 
 
 class ObservationScope:
@@ -69,7 +84,9 @@ class ObservationScope:
         *,
         adapters: Iterable[BaseAdapter] = (),
     ) -> None:
-        self._endpoints = frozenset(endpoint_scope) if endpoint_scope is not None else None
+        self._endpoints = (
+            freeze_endpoint_scope(endpoint_scope) if endpoint_scope is not None else None
+        )
         self._endpoint_providers: dict[str, str] = {}
         if self._endpoints is not None:
             self.prime(adapters)
@@ -110,6 +127,8 @@ class ObservationScope:
             return True
         if endpoint_id in endpoints:
             return True
+        if isinstance(endpoints, CanonicalEndpointIds):
+            return False
         provider = self._endpoint_providers.get(endpoint_id)
         return provider is not None and provider in endpoints
 
@@ -130,9 +149,9 @@ def adapter_in_endpoint_scope(
     """
     if not endpoint_scope:
         return False
-    return (
-        endpoint_id_for_adapter(adapter) in endpoint_scope
-        or getattr(adapter.config, "provider", None) in endpoint_scope
+    return endpoint_id_for_adapter(adapter) in endpoint_scope or (
+        not isinstance(endpoint_scope, CanonicalEndpointIds)
+        and getattr(adapter.config, "provider", None) in endpoint_scope
     )
 
 
@@ -158,7 +177,7 @@ def scope_view_for_endpoints(
     model_scope: Collection[str] | None = None,
 ) -> RouteScopeView:
     """Build the candidate-range view a scoped backend should be bound to."""
-    allowed = frozenset(endpoint_scope)
+    allowed = freeze_endpoint_scope(endpoint_scope)
     return RouteScopeView(
         source,
         filter=lambda adapter, _weight: adapter_in_endpoint_scope(adapter, allowed),
@@ -222,6 +241,14 @@ class RouteScopeView:
     def clear_cache(self) -> None:
         """Drop the projected snapshot so the next read re-filters the source."""
         self._cache = None
+
+    def snapshot_cache(self) -> tuple[EffectiveRoute, ...] | None:
+        """Return the currently cached projection so a failed refresh can restore it."""
+        return self._cache
+
+    def restore_cache(self, cached: tuple[EffectiveRoute, ...] | None) -> None:
+        """Restore a previously snapshotted projection after a rejected refresh."""
+        self._cache = cached
 
     def iter_effective_routes(self) -> tuple[EffectiveRoute, ...]:
         """Return the immutable, scope-filtered route snapshot."""

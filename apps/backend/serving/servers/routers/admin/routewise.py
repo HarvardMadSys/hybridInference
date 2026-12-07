@@ -8,7 +8,6 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from routing.routewise.router import RouteWiseRouter
 from serving.audit import AuditActor, AuditTarget
 from serving.config.routewise_model_settings import (
     ROUTEWISE_SETTING_KEYS,
@@ -48,6 +47,7 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routewise_compat import RouteWiseRouter, routewise_router_for
 from serving.utils.logging import get_logger
 
 router = APIRouter(prefix="/admin/routewise")
@@ -226,13 +226,14 @@ def _routewise_routers(
     seen: set[int] = set()
     routers: list[RouteWiseRouter] = []
     for active_model_id in model_ids:
-        if registry.get_router_name(active_model_id) != "routewise":
+        strategy = registry.get_router_name(active_model_id)
+        if strategy not in ("routewise", "nimbus"):
             continue
-        router_obj = registry.get_router(active_model_id)
-        if not isinstance(router_obj, RouteWiseRouter):
+        owner = registry.get_router(active_model_id)
+        router_obj = routewise_router_for(owner)
+        if router_obj is None:
             raise TypeError(
-                "routewise strategy returned "
-                f"{type(router_obj).__name__} for model {active_model_id!r}"
+                f"{strategy} strategy returned {type(owner).__name__} for model {active_model_id!r}"
             )
         if id(router_obj) in seen:
             continue
@@ -261,8 +262,8 @@ async def _refresh_live_routewise_routers(
             continue
         seen.add(canonical_model_id)
         async with model_router_transition_lock(services, canonical_model_id):
-            router_obj = registry.get_cached_router(canonical_model_id)
-            if not isinstance(router_obj, RouteWiseRouter):
+            router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
+            if router_obj is None:
                 continue
             await apply_routewise_settings_to_router(
                 resolver,
@@ -426,8 +427,8 @@ async def update_model_routewise_setting_endpoint(
         )
         resolver.set_override(canonical_model_id, key, value)
         resolved = await resolver.get_resolved(canonical_model_id, key)
-        router_obj = registry.get_cached_router(canonical_model_id)
-        if isinstance(router_obj, RouteWiseRouter):
+        router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
+        if router_obj is not None:
             try:
                 await apply_routewise_settings_to_router(
                     resolver,
@@ -497,8 +498,8 @@ async def reset_model_routewise_setting_endpoint(
         await op_store.delete_setting(setting_key)
         resolver.clear_override(canonical_model_id, key)
         resolved = await resolver.get_resolved(canonical_model_id, key)
-        router_obj = registry.get_cached_router(canonical_model_id)
-        if isinstance(router_obj, RouteWiseRouter):
+        router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
+        if router_obj is not None:
             try:
                 await apply_routewise_settings_to_router(
                     resolver,

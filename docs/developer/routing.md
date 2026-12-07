@@ -376,7 +376,7 @@ The algorithm is the MIT-licensed
 required dependency that does no network I/O and reads no credentials. The
 design is described in *RouteWise: Latency--Cost Optimization for
 Multi-Provider LLM Routing* (EuroSys '27). If the package is missing, the
-backend still starts unless a model selects `routewise`. A registry you can run
+backend still starts unless a model selects `routewise` or `nimbus`. A registry you can run
 unedited against two loopback providers is in
 [`config/examples/models.routewise.json`](../../config/examples/models.routewise.json),
 and {download}`config/examples/routewise-options.md <../../config/examples/routewise-options.md>`
@@ -505,6 +505,16 @@ The first route's `base_url` is the admission process, not the engine.
 |---|---|---|
 | `cloud_ttft` | required | The cloud's first-token time for an uncached prompt, as a line over the prompt's length: `fixed_ms` plus `per_input_token_ms` for each prompt token. The gateway sends it with the request, and the process counts the request's cutoff from it |
 | `cloud_max_input_tokens` | no limit | A request whose estimated prompt is longer goes to no cloud route. The process is told so, and one it still declines gets a 503 |
+| `routewise` | `{}` | Optional [RouteWise](#routewise) settings for this model's cloud pool, such as `{"budget_alpha": 0.4}`. |
+
+When Nimbus offloads a chat completion, the model's cloud-scoped RouteWise
+router chooses the provider. It selects, retries and probes within that pool.
+Cloud routes support `on_demand`, `quota` and `concurrency`.
+
+The native `/v1/messages` handler uses the same Nimbus admission plan. On
+offload it selects an eligible cloud adapter itself and forwards the native
+Messages body. Its requests do not appear in RouteWise decisions or consume
+RouteWise quota or concurrency reservations.
 
 The first-token budget and the margin before the cutoff are the process's own
 settings, not the gateway's.
@@ -745,10 +755,9 @@ owns its own selection, admission, retries and feedback. Once a router picks an
 endpoint, it executes it through a `LeafBackend`, which calls that one adapter
 with the adapter's own signature. `HybridRouter` selects nothing itself: it
 hands each attempt to a pool, a `TreeBackend` that holds a scoped router (which
-can be RouteWise). `NimbusRouter` ([Nimbus admission](#nimbus-admission)) works
-through pools too: one over the routes its admission process answers for and
-one over the model's cloud routes, both scoped views of the shared
-`FixedRouter`.
+can be RouteWise). `NimbusRouter` ([Nimbus admission](#nimbus-admission))
+uses the shared `FixedRouter` to reach its admission routes and delegates cloud
+selection to a `RouteWiseRouter` scoped to that model's provider APIs.
 
 ### Leaves, pools, and dispatch instructions
 
