@@ -648,6 +648,12 @@ python ops/admin/create_admin.py --email you@example.com
 It reads the `DB_*` settings from `.env` and prompts for the password when you
 omit `--password`. Any account created this way also completes first-run setup.
 
+Promoting an existing account shows the account and asks you to type its
+address (`--yes` skips the question). A promoted account keeps the password its
+owner chose, so the script refuses an account whose address was never verified,
+or that is not active, such as one waiting for approval. Pass
+`--promote-unverified` only for an account you know is yours.
+
 ### Resetting a forgotten password
 
 The setup administrator has no email, so reset its password where the backend

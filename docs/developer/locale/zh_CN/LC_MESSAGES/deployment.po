@@ -1605,6 +1605,19 @@ msgid ""
 "first-run setup."
 msgstr "它从 `.env` 读取 `DB_*` 设置，省略 `--password` 时会提示输入密码。用这种方式创建任何账号也会完成首次运行设置。"
 
+#: ../developer/deployment.md:651
+msgid ""
+"Promoting an existing account shows the account and asks you to type its "
+"address (`--yes` skips the question). A promoted account keeps the "
+"password its owner chose, so the script refuses an account whose address "
+"was never verified, or that is not active, such as one waiting for "
+"approval. Pass `--promote-unverified` only for an account you know is "
+"yours."
+msgstr ""
+"提升已有账号时，脚本会先显示该账号，并要求你输入它的邮箱地址确认（`--yes` "
+"可跳过此确认）。被提升的账号会保留其所有者设置的密码，因此脚本会拒绝邮箱从未验证过、或状态不是 active（例如仍在等待审批）的账号。只有确认账号属于你本人时，才可传入 "
+"`--promote-unverified`。"
+
 #: ../developer/deployment.md:646
 msgid "Resetting a forgotten password"
 msgstr "重置忘记的密码"
