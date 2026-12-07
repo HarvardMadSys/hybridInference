@@ -38,10 +38,28 @@ from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.schemas_auth import SsoIdentity, normalize_login_name
 from serving.schemas_organization import AccountOrganization
+from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
     MAX_WINDOW_HOURS as USER_TAG_MAX_WINDOW_HOURS,
     TAG_NAME_PATTERN as USER_TAG_NAME_PATTERN,
 )
+
+
+def _without_key_application(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Refuse key metadata that names the application that created a key.
+
+    API key authorization writes those fields
+    (``KEY_APPLICATION_METADATA_FIELDS``) into the keys an application creates,
+    and a model reserved for the application is served to those keys alone. An
+    administrator's metadata may hold anything else.
+    """
+    named = sorted(set(metadata or ()) & set(KEY_APPLICATION_METADATA_FIELDS))
+    if named:
+        raise ValueError(
+            f"metadata may not set {', '.join(named)}: API key authorization sets "
+            "them on the keys an application creates"
+        )
+    return metadata
 
 
 class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
@@ -70,6 +88,8 @@ class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
         description="The signed-in administrator's password: needed for a key for any account "
         "other than the caller's own",
     )
+
+    _metadata = field_validator("metadata")(_without_key_application)
     project_id: str | None = Field(
         None, description="Project to bind the key to; the user's Default when omitted"
     )
@@ -272,6 +292,8 @@ class UpdateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
 
     quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
     quota_monthly_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
+
+    _metadata = field_validator("metadata")(_without_key_application)
 
 
 class UpdateAPIKeyResponse(MoneyResponse):  # type: ignore[no-any-unimported]

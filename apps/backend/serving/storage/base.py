@@ -177,6 +177,14 @@ API_KEYS_MUTABLE_COLUMNS: dict[str, str] = {
     "account_id": "account_id",
 }
 
+#: The fields of a key's ``metadata`` that only API key authorization writes,
+#: naming the application that created the key
+#: (``serving.utils.key_authorization.key_metadata``). A model reserved for an
+#: application is served to that application's keys alone
+#: (``serving.reserved_models``), so no administrator's metadata may set them,
+#: and an account-wide metadata write keeps each key's own.
+KEY_APPLICATION_METADATA_FIELDS = ("created_by", "callback_host")
+
 
 # ---------------------------------------------------------------------------
 # OperationalStore — users, keys, sessions, tokens, audit
