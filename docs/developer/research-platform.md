@@ -119,6 +119,10 @@ sign in now, and whether it is an `administrator`, an active account with the
 answer carries nothing else of the account, for any account id: not its
 email address, role or status.
 
+openEval keeps the address from the account's latest sign-in: it learns of a
+changed address, or drops one no longer verified, only at the account's next
+sign-in.
+
 ## The research policy
 
 Every save of a research experiment keeps these values, whether openEval or

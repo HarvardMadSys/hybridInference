@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-07 19:52+0000\n"
+"POT-Creation-Date: 2026-12-07 23:34+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -254,10 +254,19 @@ msgstr ""
 "让这样的账号审核研究人员的申请。无论查询哪个账号 id，这个回答都不包含该账号的其他任何信息：没有邮箱地址、角色或状态。"
 
 #: ../developer/research-platform.md:122
+msgid ""
+"openEval keeps the address from the account's latest sign-in: it learns "
+"of a changed address, or drops one no longer verified, only at the "
+"account's next sign-in."
+msgstr ""
+"openEval 保存的是该账号最近一次登录时的邮箱地址：账号更改地址后，openEval 要到其下次登录才会得知新地址；地址不再经过验证时，openEval"
+" 也要到其下次登录才会删除该地址。"
+
+#: ../developer/research-platform.md:126
 msgid "The research policy"
 msgstr "研究策略"
 
-#: ../developer/research-platform.md:124
+#: ../developer/research-platform.md:128
 msgid ""
 "Every save of a research experiment keeps these values, whether openEval "
 "or an administrator makes it. A save that breaks one answers `422` and "
@@ -346,7 +355,7 @@ msgstr "已设置"
 msgid "Each experiment has a daily request cap"
 msgstr "每个实验都有每日请求上限"
 
-#: ../developer/research-platform.md:137
+#: ../developer/research-platform.md:141
 msgid ""
 "A deployment holds at most 20 research experiments, a limit that creates "
 "made at the same moment cannot pass together. Admin creates none: saving "
@@ -357,27 +366,27 @@ msgstr ""
 "一个部署最多保存 20 个研究实验，同时发起的多个创建也不能一起越过这个上限。Admin 不能创建研究实验：保存 id 以 `oe-` "
 "开头的新实验会返回 `400`。管理员可以按角色、用户、项目或机构收窄研究实验，openEval 之后的替换会保留这些过滤条件。"
 
-#: ../developer/research-platform.md:143
+#: ../developer/research-platform.md:147
 msgid "Targets"
 msgstr "目标"
 
-#: ../developer/research-platform.md:145
+#: ../developer/research-platform.md:149
 msgid "A research experiment sends its shadows to one route, either:"
 msgstr "研究实验把影子请求发往一条路由，可以是："
 
-#: ../developer/research-platform.md:147
+#: ../developer/research-platform.md:151
 msgid ""
 "a route your team runs, at weight `0`, of a model users reach, sharing no"
 " provider key or engine with a route that serves users; or"
 msgstr "你的团队运行的一条路由：属于用户可以访问的模型，权重为 `0`，并且不与服务用户的路由共用 provider key 或引擎；或者"
 
-#: ../developer/research-platform.md:149
+#: ../developer/research-platform.md:153
 msgid ""
 "the route of a model only administrators may use, registered for a "
 "researcher's own endpoint (see the warning at the top of this page)."
 msgstr "为研究人员自己的端点登记的、只有管理员可以使用的模型的路由（见本页开头的警告）。"
 
-#: ../developer/research-platform.md:152
+#: ../developer/research-platform.md:156
 msgid ""
 "`GET /internal/research/targets` lists the routes that qualify, and every"
 " route of an administrators-only chat model with the reason it cannot be "
@@ -388,30 +397,30 @@ msgstr ""
 "`GET /internal/research/targets` 列出符合条件的路由，以及只有管理员可用的 chat "
 "模型的每条路由；其中不能作为目标的路由会附上原因。审核人在 openEval 中把研究人员的端点关联到其中一条路由，研究人员再基于它提议实验。"
 
-#: ../developer/research-platform.md:157
+#: ../developer/research-platform.md:161
 msgid "Registering a researcher's endpoint"
 msgstr "登记研究人员的端点"
 
-#: ../developer/research-platform.md:159
+#: ../developer/research-platform.md:163
 msgid ""
 "Register an endpoint only after the researcher's application, data use "
 "agreement and ethics approval are accepted in openEval, and only once "
 "your terms allow it."
 msgstr "只有在研究人员的申请、数据使用协议和伦理审批都已在 openEval 中通过，并且你的条款允许之后，才可以登记端点。"
 
-#: ../developer/research-platform.md:163
+#: ../developer/research-platform.md:167
 msgid ""
 "In openEval, reveal the endpoint's key. openEval shows it once; the "
 "researcher's server must accept that key and no other."
 msgstr "在 openEval 中查看该端点的密钥。openEval 只显示一次；研究人员的服务器必须只接受这个密钥。"
 
-#: ../developer/research-platform.md:165
+#: ../developer/research-platform.md:169
 msgid ""
 "In **Admin → Providers**, add the endpoint as an OpenAI-compatible "
 "provider, with its Base URL and that key."
 msgstr "在 **Admin → Providers** 中，把该端点添加为 OpenAI 兼容的 provider，填入它的 Base URL 和这个密钥。"
 
-#: ../developer/research-platform.md:167
+#: ../developer/research-platform.md:171
 msgid ""
 "In **Admin → Routing → Create model**, create a model for the endpoint, "
 "such as `research-<name>`, with required role `admin` and one route on "
@@ -420,11 +429,11 @@ msgstr ""
 "在 **Admin → Routing → Create model** 中，为该端点创建一个模型，例如 "
 "`research-<name>`，要求角色设为 `admin`，并在这个 provider 上建一条路由，然后验证该路由。"
 
-#: ../developer/research-platform.md:170
+#: ../developer/research-platform.md:174
 msgid "In openEval, link the endpoint to that route."
 msgstr "在 openEval 中，把该端点关联到这条路由。"
 
-#: ../developer/research-platform.md:172
+#: ../developer/research-platform.md:176
 msgid ""
 "For each request an experiment copies, the endpoint receives what the "
 "gateway sends any OpenAI-compatible route: the messages, images included,"
@@ -438,17 +447,17 @@ msgstr ""
 "兼容路由的相同：消息（包括图片）、路由的上游模型名、采样参数、工具和响应格式，以及作为 bearer token 的端点密钥。客户端的 "
 "`user` 和 `metadata` 字段、它的 API key 和请求头都不会发送。端点的回答在测量之后即被丢弃，用户永远看不到。"
 
-#: ../developer/research-platform.md:179
+#: ../developer/research-platform.md:183
 msgid ""
 "When a researcher's access ends, openEval stops their experiments. Delete"
 " the model and the provider in Admin."
 msgstr "研究人员的访问权限结束时，openEval 会停止其实验。请在 Admin 中删除对应的模型和 provider。"
 
-#: ../developer/research-platform.md:182
+#: ../developer/research-platform.md:186
 msgid "Starting a research experiment"
 msgstr "启动研究实验"
 
-#: ../developer/research-platform.md:184
+#: ../developer/research-platform.md:188
 msgid ""
 "openEval saves every proposal stopped. In **Admin → Experiments** a "
 "research experiment is marked **Research (openEval)**. Check its source "
@@ -462,7 +471,7 @@ msgstr ""
 "标记。检查它的源模型、目标、比例和上限，然后像启动其他实验一样启动它：启动时会要求你确认（见[启动与停止](experiments.md"
 "#starting-and-stopping)）。与所有实验一样，实验总开关关闭时什么都不会运行。"
 
-#: ../developer/research-platform.md:190
+#: ../developer/research-platform.md:194
 msgid ""
 "While an experiment runs, openEval can stop or delete it but not replace "
 "it (`409`, `experiment_running`); a proposal that would start or widen an"
@@ -474,7 +483,7 @@ msgstr ""
 " `403`（`research_cannot_start`）。你自己的编辑同样要遵守研究策略。`ADMIN_TOKEN` "
 "可以像对待其他实验一样停止和删除研究实验。"
 
-#: ../developer/research-platform.md:196
+#: ../developer/research-platform.md:200
 msgid ""
 "Saves, stops and deletions by openEval are audited as "
 "`experiments.create`, `.update`, `.stop` and `.delete`, with the actor "
@@ -485,11 +494,11 @@ msgstr ""
 "`.delete`，操作者类型为 `service`，详情中带有凭据的 id。实验会把 `research:<credential id>` "
 "记录为最后一次保存它的账号。"
 
-#: ../developer/research-platform.md:201
+#: ../developer/research-platform.md:205
 msgid "What the research platform reads"
 msgstr "研究平台读取的内容"
 
-#: ../developer/research-platform.md:203
+#: ../developer/research-platform.md:207
 msgid ""
 "Experiments and their results reach openEval as allowlists of fields: "
 "each experiment's settings and state, its warnings and spend today; the "
@@ -502,7 +511,7 @@ msgstr ""
 "openEval：每个实验的设置和状态、警告以及今天的花费；汇总中的计数、结果、成功率、带置信区间的指标、相同回答数、费用、拒绝运行情况、影子请求状态、按"
 " API 和流式模式的细分，以及时间序列；以及每个样本两侧的测量值。"
 
-#: ../developer/research-platform.md:209
+#: ../developer/research-platform.md:213
 msgid ""
 "Never included: prompts or answers, user and credential owner ids, "
 "request ids, roles, the role, user, project and organization filters, "
@@ -513,11 +522,11 @@ msgstr ""
 "从不包含：提示词或回答、用户 id 和凭据所有者 id、请求 id、角色、按角色、用户、项目和机构的过滤条件、错误文本、请求元数据、管理员的账号 "
 "id、端点 id 和按端点的细分，以及抽样盐值。没有任何接口返回单个样本的文本。"
 
-#: ../developer/research-platform.md:214
+#: ../developer/research-platform.md:218
 msgid "Research API"
 msgstr "研究 API"
 
-#: ../developer/research-platform.md:216
+#: ../developer/research-platform.md:220
 #, python-brace-format
 msgid ""
 "Every endpoint is under `/internal/research` and needs the research "
@@ -634,7 +643,7 @@ msgstr ""
 "样本，从新到旧：`outcome`、`hours`、`version`、`limit` 和 `cursor`，与[管理 "
 "API](experiments.md#admin-api) 中相同"
 
-#: ../developer/research-platform.md:232
+#: ../developer/research-platform.md:236
 msgid ""
 "A `PUT` body holds `expected_version` (`null` to create), `name`, "
 "`notes`, `source_model`, `target` (`model` and `route_id`), `rate`, "
