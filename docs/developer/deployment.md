@@ -502,8 +502,9 @@ and sends up to two cards, each an alert type you can mute on its own:
   account has not signed in from is marked as such, because a stolen session
   cookie looks like that.
 - **Dangerous administrator actions** (`admin_dangerous_action`): deleting an
-  account, removing an account's authenticator or disconnecting its single
-  sign-on identity, creating a service account or rotating its API key,
+  account, removing an account's authenticator or mobile number or
+  disconnecting its single sign-on identity, creating a service account or
+  rotating its API key,
   revealing an API key, exporting request logs or reading a batch's prompts,
   downloading or restoring
   a configuration backup, adding, removing or changing provider keys and
@@ -514,8 +515,9 @@ and sends up to two cards, each an alert type you can mute on its own:
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or
-  removing an authenticator, making new recovery codes or connecting a single
-  sign-on identity. Refused attempts are listed as well.
+  removing an authenticator, making new recovery codes, connecting a single
+  sign-on identity, or adding or removing a mobile number. Refused attempts are
+  listed as well.
 
 Administrators are the accounts with the admin role; an internal account
 cannot open Admin, so it is not watched. An address is an IPv4 address or an

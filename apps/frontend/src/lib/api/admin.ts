@@ -392,6 +392,29 @@ export interface UserDetail {
 }
 
 /**
+ * Remove another account's mobile number, which signs it in with a code alone:
+ * one the owner lost, or one bound from a session that was not theirs. The
+ * account's sessions stay. Confirmed like any guarded change: by a recent
+ * code, or by `password` when the administrator's own account has no
+ * authenticator. 409 for the administrator's own account.
+ */
+export async function removeUserPhone(
+  userId: string,
+  password?: string,
+): Promise<{ user_id: string; message: string }> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/users/${encodeURIComponent(userId)}/phone/remove`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(password ? { password } : {}),
+    },
+  );
+  return readJson(resp);
+}
+
+/**
  * Remove another account's authenticator app and recovery codes, for someone
  * who lost their device. Confirmed like any guarded change: by a recent code,
  * or by `password` when the administrator's own account has no authenticator.

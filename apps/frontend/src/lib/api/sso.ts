@@ -58,6 +58,8 @@ export type SsoReauthPurpose =
   | 'set_password'
   | 'delete_account'
   | 'bind_email'
+  | 'bind_phone'
+  | 'unbind_phone'
   | 'link_sso'
   | 'unlink_sso'
   /** One guarded administrator change, in the Admin console. */
@@ -67,6 +69,8 @@ const SSO_REAUTH_PURPOSES: readonly string[] = [
   'set_password',
   'delete_account',
   'bind_email',
+  'bind_phone',
+  'unbind_phone',
   'link_sso',
   'unlink_sso',
   'admin_action',

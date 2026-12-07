@@ -23,6 +23,12 @@ import { fill } from '@/lib/utils/interpolate';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { NEUTRAL_AUTH_APPEARANCE, useAuthAppearance } from '@/site-ui/appearance';
+import { InputField } from '@/components/ui/InputField';
+import {
+  SsoReauthConfirm,
+  ssoReauthRequired,
+  type SsoReauth,
+} from '@/components/features/auth/SsoReauth';
 import { AuthField, AuthNotice } from './AuthForm';
 import { TurnstileChallenge } from './TurnstileChallenge';
 import { SignupDetailsHeading } from './SignupDetailsHeading';
@@ -35,7 +41,18 @@ type Props =
       researchConsent?: boolean;
     }
   | { purpose: 'login'; onLogin: (phone: string, code: string) => Promise<void> }
-  | { purpose: 'bind'; onSuccess: () => Promise<void> };
+  | {
+      purpose: 'bind';
+      onSuccess: () => Promise<void>;
+      /**
+       * A bound number signs the account in with a code alone, so its owner
+       * confirms: with the account's password, or, for an account that
+       * confirms through its identity provider (`useSsoReauth('bind_phone')`),
+       * by signing in there first.
+       */
+      hasPassword: boolean;
+      reauth: SsoReauth | null;
+    };
 
 export function PhoneAuthForm(props: Props) {
   const purpose: PhoneCodePurpose = props.purpose;
@@ -110,6 +127,8 @@ export function PhoneAuthForm(props: Props) {
   const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // The owner's password, when binding confirms with it.
+  const [password, setPassword] = useState('');
   const [deadline, setDeadline] = useState(0);
   const [seconds, setSeconds] = useState(0);
   const token = useRef<string | null>(null);
@@ -220,7 +239,29 @@ export function PhoneAuthForm(props: Props) {
       } else if (props.purpose === 'login') {
         await props.onLogin(canonicalPhone, data.code);
       } else {
-        const result = await bindPhone({ phone: canonicalPhone, code: data.code });
+        const { reauth, hasPassword } = props;
+        if (reauth) {
+          if (!reauth.confirmed) {
+            setError(ssoReauthRequired(t, reauth.provider));
+            return;
+          }
+        } else if (hasPassword && !password) {
+          setError(
+            t(
+              'auth.phone.bind_password_required',
+              'Enter your current password to confirm this change.',
+            ),
+          );
+          return;
+        }
+        const result = await bindPhone(
+          // Confirmed at the identity provider: the request carries no password.
+          !reauth && hasPassword
+            ? { phone: canonicalPhone, code: data.code, password }
+            : { phone: canonicalPhone, code: data.code },
+        );
+        reauth?.settle();
+        setPassword('');
         await props.onSuccess();
         setNotice(
           result.message === 'Phone number bound successfully.'
@@ -230,6 +271,7 @@ export function PhoneAuthForm(props: Props) {
         setValue('code', '');
       }
     } catch (err) {
+      if (props.purpose === 'bind') props.reauth?.settle(err);
       const suspensionMessage =
         err instanceof APIError && err.code === 'ACCOUNT_SUSPENDED'
           ? (err.details?.suspension_message as string | undefined)
@@ -290,6 +332,10 @@ export function PhoneAuthForm(props: Props) {
     <form onSubmit={handleSubmit(onSubmit)} className={formClassName} data-auth="form">
       {error && <AuthNotice tone="error">{error}</AuthNotice>}
       {notice && <AuthNotice tone="ok">{notice}</AuthNotice>}
+      {/* First: leaving for the provider takes nothing typed below with it. */}
+      {props.purpose === 'bind' && props.reauth && (
+        <SsoReauthConfirm reauth={props.reauth} disabled={loading} />
+      )}
       <AuthField
         id={`${purpose}-phone`}
         label={t('auth.phone.phone_label', 'Mobile number')}
@@ -611,6 +657,20 @@ export function PhoneAuthForm(props: Props) {
             />
           </AuthField>
         </>
+      )}
+      {props.purpose === 'bind' && !props.reauth && props.hasPassword && (
+        <InputField
+          label={t('auth.phone.current_password', 'Current password')}
+          type="password"
+          autoComplete="current-password"
+          hint={t('auth.phone.current_password_hint', 'Confirms that this change is yours.')}
+          value={password}
+          onChange={(event) => {
+            setPassword(event.target.value);
+            setError(null);
+          }}
+          disabled={loading}
+        />
       )}
       {branding.turnstileSiteKey && (
         <TurnstileChallenge

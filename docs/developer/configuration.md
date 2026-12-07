@@ -410,6 +410,14 @@ refused the login or TLS, or what a Cloudflare error code means), never
 including a credential. Broadcasts record the same reason for each recipient
 not reached.
 
+`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
+once an SMS provider is configured. A number an account binds in **Settings**
+signs it in with a code alone, so binding one also asks for the account's
+password, or a new sign-in at its identity provider, and the account's verified
+email is told. The owner removes a number the same way, which signs out the
+account's other sessions, unless it is the account's only way in; an
+administrator can remove one in **Admin → Users**.
+
 ### SMTP
 
 The backend checks the server's certificate before it sends the password. Port

@@ -827,6 +827,24 @@ class ResetUserTwoFactorResponse(BaseModel):
     removed: bool = Field(description="False when the account had none")
 
 
+class RemoveUserPhoneRequest(BaseModel):
+    """Remove another account's phone number."""
+
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when their own account has "
+        "no authenticator to confirm with",
+    )
+
+
+class RemoveUserPhoneResponse(BaseModel):
+    """What removing the phone number did."""
+
+    user_id: str
+    message: str
+
+
 class UpdateUserRequest(MoneyInput):
     """Request payload for updating user/key settings."""
 

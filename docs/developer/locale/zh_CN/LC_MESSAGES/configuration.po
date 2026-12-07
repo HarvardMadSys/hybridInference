@@ -927,6 +927,21 @@ msgstr ""
 "TLS 的 SMTP 服务器，或某个 Cloudflare 错误码的含义），且绝不包含凭据。群发会为每个未送达的收件人记录同样的原因。"
 
 #: ../developer/configuration.md:413
+msgid ""
+"`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile "
+"number once an SMS provider is configured. A number an account binds in "
+"**Settings** signs it in with a code alone, so binding one also asks for "
+"the account's password, or a new sign-in at its identity provider, and "
+"the account's verified email is told. The owner removes a number the "
+"same way, which signs out the account's other sessions, unless it is the"
+" account's only way in; an administrator can remove one in **Admin → "
+"Users**."
+msgstr ""
+"配置好短信服务后，`SMS_AUTH_ENABLED` 会开启用手机号注册、登录和绑定。账户在 **Settings** "
+"中绑定的号码仅凭验证码即可登录该账户，因此绑定时还需要输入账户密码，或在其身份提供方重新登录一次，并会通知账户已验证的邮箱。账户所有者用同样的方式移除号码，移除时该账户的其他会话会退出登录，但号码是账户唯一的登录方式时不能移除；管理员可以在"
+" **Admin → Users** 中移除号码。"
+
+#: ../developer/configuration.md:413
 msgid "SMTP"
 msgstr "SMTP"
 

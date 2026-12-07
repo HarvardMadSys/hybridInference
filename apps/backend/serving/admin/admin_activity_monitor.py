@@ -101,11 +101,13 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "delete_user": "deleted an account",
     "two_factor.reset": "removed an account's authenticator",
     "unlink_sso_identity": "disconnected an account's single sign-on identity",
+    "unbind_phone": "removed an account's mobile number",
     # An administrator's own sign-in, changed on its own account's routes.
     "two_factor.enable": "set up an authenticator",
     "two_factor.disable": "removed an authenticator",
     "two_factor.recovery_codes": "made new recovery codes",
     "link_sso_identity": "connected a single sign-on identity",
+    "bind_phone": "bound a mobile number",
     "create_service_account": "created a service account",
     "rotate_service_account_key": "rotated a service account's API key",
     "reveal_key": "revealed an API key",

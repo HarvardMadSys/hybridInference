@@ -803,6 +803,67 @@ and {contact} right away.
     return send_email(to_email, subject, html_body, text_body)
 
 
+def _phone_ending(phone: str) -> str:
+    """The last four digits of a number, the way a notice names it."""
+    digits = "".join(char for char in phone if char.isdigit())
+    return digits[-4:]
+
+
+def send_phone_bound_email(to_email: str, phone: str) -> bool:
+    """Tell an account's owner that a mobile number now signs in to it.
+
+    A bound number signs the account in with a code sent to it, so an owner
+    whose session was used to bind one hears about it. The notice names only
+    the number's last four digits.
+
+    Args:
+        to_email: The account's verified email address.
+        phone: The number that was bound, in canonical form.
+
+    Returns:
+        True if email sent successfully, False otherwise.
+    """
+    identity = get_site_identity()
+    site_name = identity.name
+    subject = f"A mobile number was added to your {site_name} account"
+    contact = (
+        f"contact {identity.support_email}"
+        if identity.support_email
+        else "contact the administrator"
+    )
+    ending = _phone_ending(phone)
+    settings_url = f"{settings.frontend_url}/dashboard/settings"
+    safe_contact = html_lib.escape(contact)
+    safe_settings_url = html_lib.escape(settings_url)
+
+    html_body = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #ef4444;">Mobile Number Added</h2>
+            <p>The mobile number ending in {ending} was added to your {site_name} account.
+               It can now sign in to the account with a code sent to it.</p>
+            <p>If you did not do this, remove it in your
+               <a href="{safe_settings_url}">account settings</a>
+               and {safe_contact} right away.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    text_body = f"""
+Mobile Number Added
+
+The mobile number ending in {ending} was added to your {site_name} account.
+It can now sign in to the account with a code sent to it.
+
+If you did not do this, remove it in your account settings at {settings_url}
+and {contact} right away.
+    """
+
+    return send_email(to_email, subject, html_body, text_body)
+
+
 def send_sso_sign_in_email(to_email: str, organization_name: str) -> bool:
     """Tell a member of an organization that asked for a reset link how its account signs in.
 

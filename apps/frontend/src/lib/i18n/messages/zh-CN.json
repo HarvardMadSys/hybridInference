@@ -655,6 +655,10 @@
     "source": "Phone number bound successfully.",
     "text": "手机号绑定成功。"
   },
+  "auth.phone.bind_password_required": {
+    "source": "Enter your current password to confirm this change.",
+    "text": "请输入当前密码，确认是你本人在操作。"
+  },
   "auth.phone.bound_number": {
     "source": "Verified mobile number: {phone}",
     "text": "已验证的手机号：{phone}"
@@ -686,6 +690,14 @@
   "auth.phone.country_search": {
     "source": "Search country or code",
     "text": "搜索国家、地区或代码"
+  },
+  "auth.phone.current_password": {
+    "source": "Current password",
+    "text": "当前密码"
+  },
+  "auth.phone.current_password_hint": {
+    "source": "Confirms that this change is yours.",
+    "text": "用来确认这次修改是你本人操作的。"
   },
   "auth.phone.email_method": {
     "source": "Email and password",
@@ -746,6 +758,34 @@
   "auth.phone.submitting": {
     "source": "Verifying…",
     "text": "验证中…"
+  },
+  "auth.phone.unbind": {
+    "source": "Remove number",
+    "text": "移除号码"
+  },
+  "auth.phone.unbind_cancel": {
+    "source": "Cancel",
+    "text": "取消"
+  },
+  "auth.phone.unbind_description": {
+    "source": "The number will no longer sign in to this account, and every other device signed in to it is signed out.",
+    "text": "移除后，这个号码将不能再登录此账号，其他已登录此账号的设备也会退出登录。"
+  },
+  "auth.phone.unbind_needs_password": {
+    "source": "To remove this number, set a password for this account first.",
+    "text": "要移除这个号码，请先为此账号设置密码。"
+  },
+  "auth.phone.unbind_password_required": {
+    "source": "Enter your current password to remove this number.",
+    "text": "请输入当前密码以移除这个号码。"
+  },
+  "auth.phone.unbind_submit": {
+    "source": "Remove number",
+    "text": "移除号码"
+  },
+  "auth.phone.unbind_success": {
+    "source": "Mobile number removed. Every other device was signed out.",
+    "text": "手机号已移除，其他设备已退出登录。"
   },
   "auth.reset.confirm_password_label": {
     "source": "Confirm New Password",

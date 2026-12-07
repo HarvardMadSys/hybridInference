@@ -15,6 +15,7 @@ vi.mock('@/components/providers', () => ({
 const api = vi.hoisted(() => ({
   bindEmail: vi.fn(),
   sendPhoneCode: vi.fn(),
+  unbindPhone: vi.fn(),
   updatePassword: vi.fn(),
 }));
 // The requests single sign-on makes; what reads a code or a refusal stays real.
@@ -44,6 +45,7 @@ vi.mock('@/lib/api/auth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/auth')>()),
   bindEmail: api.bindEmail,
   sendPhoneCode: api.sendPhoneCode,
+  unbindPhone: api.unbindPhone,
 }));
 vi.mock('@/lib/api/user', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/user')>()),
@@ -67,6 +69,7 @@ beforeEach(() => {
     email_verified: false,
   });
   api.sendPhoneCode.mockReset().mockResolvedValue({ message: 'sent', retry_after: 60 });
+  api.unbindPhone.mockReset().mockResolvedValue({ message: 'Phone number removed.' });
   api.updatePassword.mockReset().mockResolvedValue({ message: 'Password changed successfully.' });
   sso.listSsoIdentities.mockReset().mockResolvedValue([]);
   sso.onlyProvider = null;
@@ -152,6 +155,58 @@ describe('account phone binding', () => {
     expect(screen.getByRole('heading', { name: 'Change Nickname' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Change Password' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Bind mobile number' })).not.toBeInTheDocument();
+  });
+
+  it('asks a binding account for its current password', () => {
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    expect(within(phone).getByLabelText(/^Current password/)).toHaveAttribute('type', 'password');
+  });
+
+  it('removes a verified number once the owner gives its password, and says others were signed out', async () => {
+    user = { ...user, phone: '+8613812345678', phone_verified: true };
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    expect(
+      within(phone).getByText(/every other device signed in to it is signed out/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    expect(
+      await within(phone).findByText('Enter your current password to remove this number.'),
+    ).toBeInTheDocument();
+    expect(api.unbindPhone).not.toHaveBeenCalled();
+
+    fireEvent.change(within(phone).getByLabelText('Current password'), {
+      target: { value: 'current-password' },
+    });
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    await waitFor(() =>
+      expect(api.unbindPhone).toHaveBeenCalledExactlyOnceWith({ password: 'current-password' }),
+    );
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        'Mobile number removed. Every other device was signed out.',
+      ),
+    );
+    expect(refreshUser).toHaveBeenCalled();
+  });
+
+  it('asks a phone-only account to set a password before it removes its number', () => {
+    user = {
+      ...user,
+      email: null,
+      phone: '+8613812345678',
+      phone_verified: true,
+      has_password: false,
+    };
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    expect(
+      within(phone).getByText('To remove this number, set a password for this account first.'),
+    ).toBeInTheDocument();
+    expect(within(phone).queryByRole('button', { name: 'Remove number' })).not.toBeInTheDocument();
   });
 });
 

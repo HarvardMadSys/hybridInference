@@ -154,11 +154,32 @@ export async function bindEmail(data: {
   return jsonOrThrow(resp);
 }
 
+/**
+ * Bind a mobile number to the signed-in account with a code sent to it. The
+ * owner confirms with the account's `password`; an account without one
+ * confirms at its identity provider first (`bind_phone`) and sends none.
+ */
 export async function bindPhone(data: {
   phone: string;
   code: string;
+  password?: string;
 }): Promise<{ message: string }> {
   const resp = await fetchWithAuth(API_BASE, '/auth/phone/bind', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  return jsonOrThrow(resp);
+}
+
+/**
+ * Remove the signed-in account's mobile number, confirmed with its `password`,
+ * or, for a member of an organization, at its identity provider first
+ * (`unbind_phone`). Every other session of the account is signed out. Refused
+ * with 409 while the number is the account's only way to sign in.
+ */
+export async function unbindPhone(data: { password?: string }): Promise<{ message: string }> {
+  const resp = await fetchWithAuth(API_BASE, '/auth/phone/unbind', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),

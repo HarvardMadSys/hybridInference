@@ -19,6 +19,7 @@ import { APIError } from '@/lib/utils/errors';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import { AuthAppearanceProvider, NEUTRAL_AUTH_APPEARANCE } from '@/site-ui/appearance';
+import type { SsoReauth } from '@/components/features/auth/SsoReauth';
 import { PhoneAuthForm } from './PhoneAuthForm';
 
 function enterPhone(phone = '13812345678') {
@@ -32,6 +33,24 @@ function selectCountry(name: string) {
   // took seconds per call on a loaded CI runner -- past vitest's 5s timeout.
   fireEvent.change(screen.getByLabelText('Search country or code'), { target: { value: name } });
   fireEvent.click(screen.getByRole('option', { name: new RegExp(`^${name}\\s*\\+\\d+$`) }));
+}
+
+function enterPassword(password = 'current-password') {
+  // The field's label holds its hint too.
+  fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: password } });
+}
+
+/** An account that confirms at its identity provider, as `useSsoReauth` describes it. */
+function providerReauth(confirmed: boolean): SsoReauth {
+  return {
+    provider: { id: 'campus', name: 'Campus SSO' },
+    purpose: 'bind_phone',
+    confirmed,
+    draft: null,
+    settle: vi.fn(),
+    returnTo: '/dashboard/settings',
+    userId: 'sso-user',
+  };
 }
 
 function enterSignupDetails() {
@@ -65,10 +84,16 @@ describe('phone verification', () => {
     wording.messages['auth.phone.bind_success'] = '手机号绑定成功。';
     vi.mocked(bindPhone).mockResolvedValueOnce({ message: 'Phone number bound successfully.' });
     const first = render(
-      <PhoneAuthForm purpose="bind" onSuccess={vi.fn().mockResolvedValue(undefined)} />,
+      <PhoneAuthForm
+        purpose="bind"
+        hasPassword
+        reauth={null}
+        onSuccess={vi.fn().mockResolvedValue(undefined)}
+      />,
     );
     enterPhone();
     fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    enterPassword();
     fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
     expect(await screen.findByText('手机号绑定成功。')).toBeInTheDocument();
     first.unmount();
@@ -162,10 +187,62 @@ describe('phone verification', () => {
     expect(screen.getByLabelText('Verification code')).toHaveAttribute('aria-invalid', 'true');
   });
 
-  it('binds the existing account and refreshes its identity', async () => {
+  it('binds the existing account with its password and refreshes its identity', async () => {
     const onSuccess = vi.fn().mockResolvedValue(undefined);
     vi.mocked(bindPhone).mockResolvedValueOnce({ message: 'Phone bound.' });
-    render(<PhoneAuthForm purpose="bind" onSuccess={onSuccess} />);
+    render(<PhoneAuthForm purpose="bind" hasPassword reauth={null} onSuccess={onSuccess} />);
+    fireEvent.click(screen.getByLabelText('Country code'));
+    fireEvent.click(screen.getByText('United Kingdom'));
+    enterPhone('7911123456');
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    enterPassword('s3cret password');
+    fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
+    expect(await screen.findByText('Phone bound.')).toBeInTheDocument();
+    expect(bindPhone).toHaveBeenCalledWith({
+      phone: '+447911123456',
+      code: '123456',
+      password: 's3cret password',
+    });
+    expect(onSuccess).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText(/^Current password/)).toHaveValue('');
+  });
+
+  it('asks for the current password before a number is bound', async () => {
+    render(<PhoneAuthForm purpose="bind" hasPassword reauth={null} onSuccess={vi.fn()} />);
+    enterPhone();
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
+    expect(
+      await screen.findByText('Enter your current password to confirm this change.'),
+    ).toBeInTheDocument();
+    expect(bindPhone).not.toHaveBeenCalled();
+  });
+
+  it('asks an account that confirms at its identity provider to go there first', async () => {
+    const reauth = providerReauth(false);
+    render(
+      <PhoneAuthForm purpose="bind" hasPassword={false} reauth={reauth} onSuccess={vi.fn()} />,
+    );
+    expect(screen.getByRole('button', { name: 'Confirm with Campus SSO' })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Current password/)).not.toBeInTheDocument();
+    enterPhone();
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
+    expect(
+      await screen.findByText('Confirm your identity with Campus SSO to continue.'),
+    ).toBeInTheDocument();
+    expect(bindPhone).not.toHaveBeenCalled();
+    expect(reauth.settle).not.toHaveBeenCalled();
+  });
+
+  it('binds with no password once the identity provider has confirmed, spending it', async () => {
+    const reauth = providerReauth(true);
+    const onSuccess = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(bindPhone).mockResolvedValueOnce({ message: 'Phone bound.' });
+    render(
+      <PhoneAuthForm purpose="bind" hasPassword={false} reauth={reauth} onSuccess={onSuccess} />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Identity confirmed. You can continue.');
     fireEvent.click(screen.getByLabelText('Country code'));
     fireEvent.click(screen.getByText('United Kingdom'));
     enterPhone('7911123456');
@@ -173,7 +250,25 @@ describe('phone verification', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
     expect(await screen.findByText('Phone bound.')).toBeInTheDocument();
     expect(bindPhone).toHaveBeenCalledWith({ phone: '+447911123456', code: '123456' });
-    expect(onSuccess).toHaveBeenCalledOnce();
+    expect(reauth.settle).toHaveBeenCalledWith();
+  });
+
+  it('spends the provider confirmation when the gateway refuses the bind', async () => {
+    const reauth = providerReauth(true);
+    const refusal = new APIError('BAD_REQUEST', 'Invalid or expired verification code.', 400);
+    vi.mocked(bindPhone).mockRejectedValueOnce(refusal);
+    render(
+      <PhoneAuthForm purpose="bind" hasPassword={false} reauth={reauth} onSuccess={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByLabelText('Country code'));
+    fireEvent.click(screen.getByText('United Kingdom'));
+    enterPhone('7911123456');
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Invalid or expired verification code.',
+    );
+    expect(reauth.settle).toHaveBeenCalledWith(refusal);
   });
 
   it('renders request errors and allows another attempt', async () => {

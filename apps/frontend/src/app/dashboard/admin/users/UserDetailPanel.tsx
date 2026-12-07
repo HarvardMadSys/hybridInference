@@ -14,7 +14,12 @@ import { useMoney } from '@/lib/hooks/useMoney';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { hasRole } from '@/components/providers/AuthProvider';
 import { Select } from '@/components/ui/Select';
-import { getUserDetail, resetUserTwoFactor, rotateServiceAccountKey } from '@/lib/api/admin';
+import {
+  getUserDetail,
+  removeUserPhone,
+  resetUserTwoFactor,
+  rotateServiceAccountKey,
+} from '@/lib/api/admin';
 import type {
   AdminModelVisibilityItem,
   AdminUser,
@@ -712,6 +717,8 @@ interface UserDetailPanelProps {
   onTagsChanged?: () => Promise<void>;
   /** Re-read this user after its API key was rotated. */
   onKeyRotated?: () => Promise<void>;
+  /** Re-read this user after its mobile number was removed. */
+  onPhoneRemoved?: () => Promise<void>;
 }
 
 /**
@@ -776,6 +783,79 @@ function TwoFactorReset({
         className={BUTTON_DANGER}
       >
         Remove authenticator
+      </button>
+    </div>
+  );
+}
+
+/**
+ * A mobile number signs its account in with a code alone. Another
+ * administrator removes one the owner lost, or one bound from a session that
+ * was not theirs. Only the number goes: suspend the account to cut off access.
+ */
+function PhoneRemoval({
+  detail,
+  confirmation,
+  onRemoved,
+}: {
+  detail: UserDetail;
+  confirmation: ConfirmAction;
+  onRemoved?: () => Promise<void>;
+}) {
+  const [removed, setRemoved] = useState(false);
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
+  if (removed || !detail.phone) return null;
+  const phone = detail.phone;
+  const account = detail.email || detail.login_name || detail.id;
+
+  const request = () => {
+    password.current = '';
+    confirmation.request({
+      title: `Remove the mobile number of ${account}?`,
+      confirmLabel: 'Remove',
+      busyLabel: 'Removing…',
+      tone: 'danger',
+      body: (
+        <div className="space-y-2">
+          <p>
+            {phone} stops signing in to this account. Its sessions and API keys stay, so suspend the
+            account to cut off access; an account with no password or single sign-on has no way in
+            until it is given one.
+            {withoutPassword ? null : ' Confirm with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
+      ),
+      run: async () => {
+        const given = password.current;
+        if (!given && !withoutPassword)
+          throw new Error('Enter your password to remove the mobile number.');
+        await spendSso(() => removeUserPhone(detail.id, given || undefined));
+        password.current = '';
+        setRemoved(true);
+        await onRemoved?.();
+      },
+    });
+  };
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
+      <div>
+        <div className="text-[13px] font-medium text-gray-900">Mobile number</div>
+        <p className="text-[12px] text-gray-400">
+          {phone} signs in to this account with a code. Remove it if they lost the number or did not
+          add it.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={request}
+        disabled={confirmation.busy}
+        className={BUTTON_DANGER}
+      >
+        Remove mobile number
       </button>
     </div>
   );
@@ -915,6 +995,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
     onRequestHardDelete,
     onTagsChanged,
     onKeyRotated,
+    onPhoneRemoved,
   } = props;
   const busy = confirmation.busy;
 
@@ -1102,6 +1183,15 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
 
           {detail.two_factor_enabled && (
             <TwoFactorReset key={detail.id} detail={detail} confirmation={confirmation} />
+          )}
+
+          {detail.phone && (
+            <PhoneRemoval
+              key={`phone-${detail.id}`}
+              detail={detail}
+              confirmation={confirmation}
+              onRemoved={onPhoneRemoved}
+            />
           )}
 
           {/* Account lifecycle actions, kept apart from the everyday settings. */}

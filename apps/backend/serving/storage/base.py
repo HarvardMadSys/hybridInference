@@ -241,6 +241,10 @@ class OperationalStore(ABC):
         """Bind a verified phone atomically without replacing or merging identities."""
         raise RuntimeError("Phone authentication is unavailable in this store")
 
+    async def unbind_user_phone(self, user_id: str, phone: str, *, keep_last_sign_in: bool) -> str:
+        """Remove *phone* from an account, optionally keeping its last way in."""
+        raise RuntimeError("Phone authentication is unavailable in this store")
+
     async def bind_user_email(self, user_id: str, email: str) -> bool:
         """Bind or update a verified email atomically without merging identities."""
         raise RuntimeError("Email binding is unavailable in this store")
