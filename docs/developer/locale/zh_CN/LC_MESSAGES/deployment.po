@@ -1719,9 +1719,9 @@ msgstr ""
 
 #: ../developer/deployment.md:712
 msgid ""
-"a console session reaches the Admin API only after giving a code, and "
-"again when it appears in a different kind of client;"
-msgstr "控制台会话只有在提供验证码后才能访问 Admin API，出现在另一种客户端中时还要再次提供；"
+"a console session reaches the Admin API and pgAdmin only after giving a "
+"code, and again when it appears in a different kind of client;"
+msgstr "控制台会话只有在提供验证码后才能访问 Admin API 和 pgAdmin，出现在另一种客户端中时还要再次提供；"
 
 #: ../developer/deployment.md:714
 msgid ""

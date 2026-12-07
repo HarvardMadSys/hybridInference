@@ -712,8 +712,8 @@ a six-digit code. It gets ten recovery codes, shown once.
 administrator access. It is read from the environment only, so an administrator
 session cannot switch it off. With it on:
 
-- a console session reaches the Admin API only after giving a code, and again
-  when it appears in a different kind of client;
+- a console session reaches the Admin API and pgAdmin only after giving a
+  code, and again when it appears in a different kind of client;
 - an administrator without an authenticator has no administrator access until
   they add one, and only an account with one can be given the `admin` role;
 - `ADMIN_TOKEN` is read-only, so move automation that writes with it first.
