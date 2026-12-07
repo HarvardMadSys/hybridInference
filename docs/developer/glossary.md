@@ -75,6 +75,12 @@ Offload route
 : A route reserved for the requests a model's other routes cannot start in
   time. See [Queue-wait offload](routing.md#queue-wait-offload).
 
+Experiment
+: A sampled share of one model's requests run again, in shadow, with one part
+  of the gateway changed (the experiment's variant). The shadows' answers are
+  thrown away and their outcomes compared with what users got. See
+  [Experiments](experiments.md).
+
 Routing file
 : The optional `ROUTING_POLICY` setting: the default router, health-probe
   settings and a local/remote weight split. See

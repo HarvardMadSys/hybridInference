@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:22+0000\n"
+"POT-Creation-Date: 2026-12-03 18:52+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/add-local-model.md:1
 msgid "Adding a New Local Model"
@@ -496,8 +496,12 @@ msgstr ""
 "`upstream_timeout` 的 `504`。调用方会看到它，但它同样不计入熔断，所以一个调用方的长时间生成不会让所有人都用不了这个模型。"
 
 #: ../developer/add-local-model.md:471
-msgid "To see the queue, have the proxy publish its status and give the gateway the address in **Admin → Settings → Providers → Advanced settings**:"
-msgstr "要查看队列，让代理发布自己的状态，并在 **Admin → Settings → Providers → Advanced settings** 中把地址告诉网关："
+msgid ""
+"To see the queue, have the proxy publish its status and give the gateway "
+"the address in **Admin → Settings → Providers → Advanced settings**:"
+msgstr ""
+"要查看队列，让代理发布自己的状态，并在 **Admin → Settings → Providers → Advanced settings** "
+"中把地址告诉网关："
 
 #: ../developer/add-local-model.md
 msgid "Setting"
@@ -643,17 +647,30 @@ msgid ""
 "vLLM and SGLang download any image, video or audio URL in a request from "
 "the machine they run on. On a self-hosted route the gateway fetches those"
 " URLs itself and sends the engine a `data:` URL, so a caller cannot make "
-"your server read addresses on its own network. A route is self-hosted "
-"with `deployment_type: self_hosted`, or under `auto` when its host is a "
-"loopback or Docker-host address. Declare it for an engine on a LAN "
-"address, which `auto` treats as a provider API."
+"your server read addresses on its own network. This covers `/v1/messages`"
+" too: on such a route an Anthropic image with a URL source is sent as "
+"base64, and a document with a URL source gets a `400`."
 msgstr ""
 "vLLM 和 SGLang 会在它们所在的机器上下载请求中的任何图像、视频或音频 URL。在自托管路由上，网关会自己获取这些 URL，再以 "
-"`data:` URL 发给引擎，这样调用方就无法让你的服务器访问它所在网络中的地址。设置了 `deployment_type: "
-"self_hosted` 的路由属于自托管；在 `auto` 下，主机为回环地址或 Docker "
-"宿主机地址的路由也属于自托管。局域网地址上的引擎要显式声明，因为 `auto` 会把它当作 provider API。"
+"`data:` URL 发给引擎，这样调用方就无法让你的服务器访问它所在网络中的地址。`/v1/messages` "
+"也是如此：在这样的路由上，来源为 URL 的 Anthropic 图像会以 base64 发送，来源为 URL 的文档则返回 `400`。"
 
-#: ../developer/add-local-model.md:609
+#: ../developer/add-local-model.md:608
+msgid ""
+"A route counts as self-hosted here when it says `deployment_type: "
+"self_hosted`. Under `auto`, it also counts when its host is a loopback or"
+" Docker-host address, when its provider is `vllm` or `sglang`, or when "
+"its host is not a public address: a LAN or cluster address, or a name "
+"that resolves to one or does not resolve. Declare `self_hosted` for an "
+"engine on a public address under any other provider label; `provider_api`"
+" turns this off for a proxy that forwards to a provider."
+msgstr ""
+"在这里，声明了 `deployment_type: self_hosted` 的路由算作自托管。在 `auto` 下，以下路由也算：主机为回环地址或 "
+"Docker 宿主机地址，provider 为 `vllm` 或 `sglang`，或主机不是公网地址，即局域网或集群地址，或者解析到这类地址、"
+"无法解析的主机名。公网地址上的引擎如果用的是其他 provider 标签，要声明 `self_hosted`；对转发到 provider "
+"的代理，`provider_api` 会关闭这一行为。"
+
+#: ../developer/add-local-model.md:616
 msgid ""
 "The gateway fetches only `http` and `https` URLs on public addresses, up "
 "to 20 MiB per file and 32 MiB per request within 30 seconds; anything "
@@ -665,11 +682,11 @@ msgstr ""
 "秒；其他情况返回 `400`，并指出是哪条消息的哪个部分。这需要出站互联网访问，且不经过 HTTP 代理。`data:` URL "
 "原样通过，provider 路由则照常转发 URL。"
 
-#: ../developer/add-local-model.md:615
+#: ../developer/add-local-model.md:622
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../developer/add-local-model.md:617
+#: ../developer/add-local-model.md:624
 msgid ""
 "**Model missing from `/v1/models`.** See [Troubleshooting](adding-"
 "models.md#troubleshooting) for the startup log lines to check."
@@ -677,37 +694,37 @@ msgstr ""
 "**模型没有出现在 `/v1/models` 中**。要检查的启动日志见[故障排查](adding-"
 "models.md#troubleshooting)。"
 
-#: ../developer/add-local-model.md:621
+#: ../developer/add-local-model.md:628
 msgid "**Gateway cannot reach the server.**"
 msgstr "**网关无法访问服务器**。"
 
-#: ../developer/add-local-model.md:623
+#: ../developer/add-local-model.md:630
 msgid "From Docker, use `host.docker.internal`, not `localhost`."
 msgstr "在 Docker 中使用 `host.docker.internal`，而不是 `localhost`。"
 
-#: ../developer/add-local-model.md:624
+#: ../developer/add-local-model.md:631
 msgid ""
 "A server reached from a container must listen on `0.0.0.0`, not only "
 "`127.0.0.1`."
 msgstr "需要从容器访问的服务器必须监听 `0.0.0.0`，不能只监听 `127.0.0.1`。"
 
-#: ../developer/add-local-model.md:626
+#: ../developer/add-local-model.md:633
 msgid "Run `curl <base_url>/v1/models` from the same environment as the backend."
 msgstr "在与后端相同的环境中运行 `curl <base_url>/v1/models`。"
 
-#: ../developer/add-local-model.md:628
+#: ../developer/add-local-model.md:635
 msgid "**Requests fail after registration.**"
 msgstr "**注册后请求失败**。"
 
-#: ../developer/add-local-model.md:630
+#: ../developer/add-local-model.md:637
 msgid "`provider_model_id` must match the name the runtime serves."
 msgstr "`provider_model_id` 必须与运行时提供的名称一致。"
 
-#: ../developer/add-local-model.md:631
+#: ../developer/add-local-model.md:638
 msgid "Drop parameters the runtime rejects from `supported_params`."
 msgstr "从 `supported_params` 中去掉运行时不接受的参数。"
 
-#: ../developer/add-local-model.md:632
+#: ../developer/add-local-model.md:639
 msgid ""
 "Set `supports_tools` and `supports_structured_output` only if the runtime"
 " supports them."

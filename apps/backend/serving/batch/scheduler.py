@@ -79,8 +79,10 @@ from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoad
 from serving.batch.validation import validate_file_batch
 from serving.batch.webhooks import deliver_due_events
 from serving.config.batch_routes import (
+    BATCH_PAUSED_RETRY_SECONDS,
     BATCH_ROUTE_UNAVAILABLE,
     batch_route_available,
+    batch_route_paused,
     batch_route_refusal,
 )
 from serving.observability import detached_tasks
@@ -321,6 +323,13 @@ class BatchScheduler:
         # and those whose hold ended: one item of theirs is tried before more.
         self._owner_held: dict[str, float] = {}
         self._owner_probing: set[str] = set()
+        # Each owner's project concurrency cap as last looked up (shared with
+        # their interactive requests), and the owners whose quota or project
+        # had no slot free here a moment ago, until when: their items are not
+        # claimed or looked up meanwhile, rather than claimed and handed back
+        # round after round.
+        self._owner_scope_caps: dict[str, int] = {}
+        self._owner_slot_held: dict[str, float] = {}
         self._failure_streak: Counter[str] = Counter()
         self._cooldown_until: dict[str, float] = {}
         # Why each model in _cooldown_until is held: "failures" (failed
@@ -787,8 +796,16 @@ class BatchScheduler:
     async def _top_up(
         self, model_id: str, cfg: BatchConfig, now: float, interactive: dict[str, int] | None
     ) -> None:
-        """Claim as many of *model_id*'s items as its cap leaves room for."""
+        """Claim as many of *model_id*'s items as its cap leaves room for.
+
+        None while the model is paused for want of a lab machine
+        (``batch_route_paused``): each item claimed would only be handed back,
+        a claim and an attempt row apiece. Asked again every round, so claims
+        resume on the round after a machine is switched back on.
+        """
         if self._cooling_down(model_id, now):
+            return
+        if batch_route_paused(self._services, model_id):
             return
         cap = cfg.default_model_concurrency
         if self._limits is not None:
@@ -828,8 +845,19 @@ class BatchScheduler:
             if self._stopping or self._paused:
                 # Stopping, or paused, while the claim was in flight: hand them
                 # straight back, unstarted, for another process to run.
-                await self._release(entry)
-                self._forget(entry)
+                try:
+                    await self._release(entry)
+                except Exception:
+                    logger.warning(
+                        "batch item %s: handing it back failed; left to its lease",
+                        entry.item_id,
+                        extra={"event": "batch_release_failed", "model": entry.model_id},
+                        exc_info=True,
+                    )
+                finally:
+                    # Forgotten even so: counted as running here, its lease would
+                    # be renewed by every heartbeat and never run out.
+                    self._forget(entry)
                 continue
             entry.task = asyncio.create_task(
                 self._run_item(entry, item),
@@ -967,12 +995,27 @@ class BatchScheduler:
             cap = self._owner_cap(owner, cfg)
             if cap is not None:
                 rooms[owner] = max(0, cap - self._owner_running[owner])
+        for owner, scope_cap in self._owner_scope_caps.items():
+            # The project's slots are shared deployment-wide and with the
+            # owner's interactive requests, so this is only an upper bound; a
+            # slot refused after all holds the owner for a moment (_attempt).
+            room = max(0, scope_cap - self._owner_running[owner])
+            rooms[owner] = min(rooms.get(owner, room), room)
         held = self._held_owners()
         for owner in self._owner_probing:
             rooms[owner] = 0 if self._owner_running[owner] else 1
         for owner in held:
             rooms[owner] = 0
+        for owner in self._slot_held_owners():
+            rooms[owner] = 0
         return rooms
+
+    def _slot_held_owners(self) -> list[str]:
+        """The owners with no slot of their quota or project free here a moment ago."""
+        now = self._clock()
+        for owner in [o for o, until in self._owner_slot_held.items() if until <= now]:
+            del self._owner_slot_held[owner]
+        return list(self._owner_slot_held)
 
     def _held_owners(self) -> list[str]:
         """The owners held back here for a moment, moving those whose hold ended to probing."""
@@ -989,12 +1032,18 @@ class BatchScheduler:
         role = user_ctx.get("role", "free") or "free"
         self._owner_roles.pop(owner, None)
         self._owner_roles[owner] = (role, bool(user_ctx.get("is_admin", False)))
+        scope_caps = [capacity for _scope, _slot, capacity in scope_concurrency_limits(user_ctx)]
+        if scope_caps:
+            self._owner_scope_caps[owner] = min(scope_caps)
+        else:
+            self._owner_scope_caps.pop(owner, None)
         if len(self._owner_roles) > _MAX_REMEMBERED_OWNERS:
             # Forget the owner seen longest ago with nothing running here; it
             # is looked up again on its next item.
             for stale in self._owner_roles:
                 if not self._owner_running[stale]:
                     del self._owner_roles[stale]
+                    self._owner_scope_caps.pop(stale, None)
                     break
 
     def _results_full(self, batch_id: str, cfg: BatchConfig) -> bool:
@@ -1004,9 +1053,12 @@ class BatchScheduler:
         return bool(budget) and spent is not None and spent(batch_id, budget)
 
     def _owner_at_cap(self, owner: str, cfg: BatchConfig) -> bool:
-        """Whether every slot of the owner's batch quota is taken here, as last known."""
+        """Whether every slot of the owner's batch quota, or project, is taken here, as last known."""
         cap = self._owner_cap(owner, cfg)
-        return cap is not None and self._owner_slots[owner] >= cap
+        if cap is not None and self._owner_slots[owner] >= cap:
+            return True
+        scope_cap = self._owner_scope_caps.get(owner)
+        return scope_cap is not None and self._owner_slots[owner] >= scope_cap
 
     def _model_failed(self, model_id: str) -> None:
         streak = self._failure_streak[model_id] + 1
@@ -1014,7 +1066,12 @@ class BatchScheduler:
             self._failure_streak[model_id] = streak
             return
         self._failure_streak.pop(model_id, None)
-        self._cooldown_until[model_id] = self._clock() + self._timings.cooldown_seconds
+        until = self._clock() + self._timings.cooldown_seconds
+        if until <= self._cooldown_until.get(model_id, 0.0):
+            # Held longer already, as its upstream asked when it queued the
+            # model: that hold, and the reason shown for it, stand.
+            return
+        self._cooldown_until[model_id] = until
         self._hold_reasons[model_id] = "failures"
         logger.info(
             "batch: model %s failed %d times in a row; no new claims for %.0fs",
@@ -1170,9 +1227,9 @@ class BatchScheduler:
                 cost_status="not_billed",
             )
             return
-        if self._owner_at_cap(entry.user_id, cfg):
-            # Every slot of the owner's quota is taken here: no use looking the
-            # owner up only to find that out.
+        if self._owner_at_cap(entry.user_id, cfg) or entry.user_id in self._slot_held_owners():
+            # Every slot of the owner's quota or project is taken here, or was
+            # a moment ago: no use looking the owner up only to find that out.
             await self._defer_for_slot(entry)
             return
         if entry.user_id in self._held_owners():
@@ -1226,6 +1283,13 @@ class BatchScheduler:
             return
 
         target = item.get("target") or TARGET_CHAT
+        if target != TARGET_EMBEDDINGS and batch_route_paused(self._services, entry.model_id):
+            # Its only batch routes are lab routes an administrator switched
+            # off: not a failure of the item or the model. It goes back, its
+            # attempt unspent, to wait for a machine to be switched back on;
+            # the model is neither held nor counted as failing.
+            await self._release(entry, delay=BATCH_PAUSED_RETRY_SECONDS)
+            return
         if not batch_route_available(
             self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS
         ):
@@ -1247,6 +1311,10 @@ class BatchScheduler:
         dispatch_body = self._dispatch_body(item, entry, target)
         give_back = await self._take_user_slot(user_ctx, entry.model_id, owner=entry.user_id)
         if give_back is None:
+            # No slot of the owner's quota, or of their project's cap (which
+            # their interactive requests share), is free: their other items
+            # wait, unclaimed and not looked up, until one may have ended.
+            self._owner_slot_held[entry.user_id] = self._clock() + self._timings.slot_retry_seconds
             await self._defer_for_slot(entry)
             return
         reservation = None
@@ -1491,6 +1559,12 @@ class BatchScheduler:
                 cached_tokens=result.cached_tokens,
                 max_batch_result_bytes=cfg.max_results_per_batch_bytes or None,
             )
+            return
+        if result.paused:
+            # Its lab routes were switched off after the check in _attempt: the
+            # item goes back as it would have there, the model neither held nor
+            # counted as failing.
+            await self._release(entry, delay=result.requeue_after or BATCH_PAUSED_RETRY_SECONDS)
             return
         requeue = result.requeue_after
         if requeue is not None:

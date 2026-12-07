@@ -23,7 +23,5 @@ Modules:
 - :mod:`~serving.openinfra.dashboard`: the documents the routes serve;
 - :mod:`~serving.openinfra.config`: the settings;
 - :mod:`~serving.openinfra.maintenance`: the scheduled job;
-- :mod:`~serving.openinfra.archive`: the weekly archives and the retention;
-- :mod:`~serving.openinfra.import_d1`: a one-off import of the Cloudflare D1
-  database the dashboard used before it moved into the gateway.
+- :mod:`~serving.openinfra.archive`: the weekly archives and the retention.
 """

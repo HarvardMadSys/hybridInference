@@ -8,8 +8,13 @@ they work on, and any notable usage patterns. Sampling at random (rather than
 taking the latest N) keeps the report from being dominated by whatever a user
 happened to be doing in their most recent session.
 
-The analysis provider is this gateway's own OpenAI-compatible API. The API key and model are configured once in Admin → Settings (stored
-in ``site_settings`` and read server-side), not supplied per request. The
+The analysis engine is this gateway's own OpenAI-compatible API (the API key
+and model) or, when an administrator picks one, an agent CLI on the host
+reached through its agent bridge (:mod:`serving.admin.usage_insights_engine`).
+Both are configured once in Admin → Settings (stored in ``site_settings`` and
+read server-side), not supplied per request. GET ``/admin/usage-insights/agents``
+lists the agents the bridge detects and POST ``.../agents/test`` sends each a
+one-word prompt. The
 analyze action runs site-wide from the Usage Insights tab or scoped to one user
 from that user's admin detail panel. POST ``/admin/usage-insights/samples``
 returns the same random draw (user-turn text only, not assistant/tool turns)
@@ -26,10 +31,14 @@ from datetime import UTC, datetime
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException
 
+from serving.admin import usage_insights_engine as engines
 from serving.audit import AuditActor, AuditTarget
 from serving.config.site_identity import get_site_identity
 from serving.http import AsyncHTTPClient
 from serving.schemas_admin import (
+    UsageInsightsAgents,
+    UsageInsightsAgentTestRequest,
+    UsageInsightsAgentTestResponse,
     UsageInsightsRequest,
     UsageInsightsResponse,
     UsageInsightsSample,
@@ -345,17 +354,32 @@ def _message_text(message: dict) -> str:
     return ""
 
 
-async def _call_analysis_model(api_key: str, model: str, content: str) -> str:
-    """Call the OpenAI-compatible chat-completions endpoint and return the text."""
+async def _call_analysis_model(
+    api_key: str,
+    model: str,
+    content: str,
+    *,
+    system_prompt: str = _SYSTEM_PROMPT,
+    max_tokens: int = _MAX_OUTPUT_TOKENS,
+    timeout_sec: float = _ANALYSIS_TIMEOUT_SEC,
+    user_agent: str = "hybridinference-usage-insights/1.0",
+) -> str:
+    """Call the OpenAI-compatible chat-completions endpoint and return the text.
+
+    The keyword arguments let the daily user portraits
+    (:mod:`serving.admin.user_portraits`), which run off the request path,
+    use their own instructions, output budget and a longer timeout. Every
+    failure is an :class:`HTTPException` with an administrator-readable detail.
+    """
     url = _analysis_base_url().rstrip("/") + "/chat/completions"
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ],
         "temperature": 0.3,
-        "max_tokens": _MAX_OUTPUT_TOKENS,
+        "max_tokens": max_tokens,
         "stream": False,
     }
     headers = {
@@ -365,14 +389,14 @@ async def _call_analysis_model(api_key: str, model: str, content: str) -> str:
         # synthetic probe keeps it out of api_logs (so a later report can't
         # re-sample it) and off the admin's quota.
         "X-Probe": "synthetic",
-        "User-Agent": "hybridinference-usage-insights/1.0",
+        "User-Agent": user_agent,
     }
     try:
         data = await AsyncHTTPClient.shared().json_post(
             url,
             json=body,
             headers=headers,
-            timeout=aiohttp.ClientTimeout(total=_ANALYSIS_TIMEOUT_SEC),
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
         )
     except aiohttp.ClientResponseError as e:
         # The upstream is the gateway's own trusted domain; surface a bounded
@@ -388,7 +412,7 @@ async def _call_analysis_model(api_key: str, model: str, content: str) -> str:
         # aiohttp's timeout. Return a clean JSON 504 before the edge proxy would
         # cut the request with a non-JSON 5xx (which the client shows as a
         # generic "Network error").
-        logger.warning("usage-insights analysis timed out after %ss", _ANALYSIS_TIMEOUT_SEC)
+        logger.warning("usage-insights analysis timed out after %ss", timeout_sec)
         raise HTTPException(
             504,
             "The analysis model took too long to respond. Try a smaller sample "
@@ -416,11 +440,24 @@ async def get_usage_insights_settings(
     """Return the stored analysis-provider config (never the raw API key)."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
+    return await _settings_view(op_store)
+
+
+async def _settings_view(op_store) -> UsageInsightsSettings:
     api_key, model = await _load_provider(op_store)
+    engine = await engines.from_store(op_store)
+    agent = await _read_setting(op_store, engines.SETTING_AGENT)
+    agent_model = await _read_setting(op_store, engines.SETTING_AGENT_MODEL)
     return UsageInsightsSettings(
         configured=bool(api_key),
         api_key_hint=_mask_key(api_key) if api_key else None,
         model=model,
+        engine="agent" if engine.kind == "agent" else "gateway",
+        agent=agent,
+        agent_model=agent_model,
+        agents_configured=engines.agents_configured(),
+        effective=engine.label,
+        problem=engine.problem,
     )
 
 
@@ -444,6 +481,18 @@ async def update_usage_insights_settings(
         if not model_value:
             raise HTTPException(400, "Model name cannot be empty or whitespace only.")
 
+    agent_value = payload.agent.strip() if payload.agent is not None else None
+    if agent_value and not engines.AGENT_ID_RE.match(agent_value):
+        raise HTTPException(400, "An agent id is lowercase letters, digits, '-' and '_'.")
+    agent_model_value = payload.agent_model.strip() if payload.agent_model is not None else None
+    if payload.engine == "agent":
+        await _check_agent_choice(
+            op_store,
+            agent_value
+            if agent_value is not None
+            else await _read_setting(op_store, engines.SETTING_AGENT),
+        )
+
     if payload.api_key is not None:
         key = payload.api_key.strip()
         if key:
@@ -452,6 +501,17 @@ async def update_usage_insights_settings(
             await op_store.delete_setting(_SETTING_API_KEY)
     if model_value is not None:
         await op_store.set_setting(_SETTING_MODEL, model_value, "str", admin_id)
+    for key, value in (
+        (engines.SETTING_ENGINE, payload.engine),
+        (engines.SETTING_AGENT, agent_value),
+        (engines.SETTING_AGENT_MODEL, agent_model_value),
+    ):
+        if value is None:
+            continue
+        if value:
+            await op_store.set_setting(key, value, "str", admin_id)
+        else:
+            await op_store.delete_setting(key)
 
     await log_admin_action(
         op_store,
@@ -459,16 +519,24 @@ async def update_usage_insights_settings(
         details={
             "api_key_changed": payload.api_key is not None,
             "model_changed": payload.model is not None,
+            **({"engine": payload.engine} if payload.engine is not None else {}),
+            **({"agent": agent_value} if agent_value is not None else {}),
+            **({"agent_model": agent_model_value} if agent_model_value is not None else {}),
         },
         actor=actor,
     )
+    return await _settings_view(op_store)
 
-    api_key, model = await _load_provider(op_store)
-    return UsageInsightsSettings(
-        configured=bool(api_key),
-        api_key_hint=_mask_key(api_key) if api_key else None,
-        model=model,
-    )
+
+async def _check_agent_choice(op_store, agent: str | None) -> None:
+    """Refuse to switch to an agent this deployment cannot reach or does not have."""
+    if not engines.agents_configured():
+        raise HTTPException(400, engines.NO_BRIDGE)
+    if not agent:
+        raise HTTPException(400, "Choose the agent to run Usage Insights with.")
+    listing = await engines.list_agents()
+    if not any(a.get("id") == agent for a in listing["agents"]):
+        raise HTTPException(400, f"The agent bridge has no agent {agent!r}.")
 
 
 async def _collect_samples(
@@ -529,14 +597,9 @@ async def admin_analyze_usage(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
-    api_key, model = await _load_provider(op_store)
-    if not api_key:
-        raise HTTPException(
-            400,
-            "No analysis API key configured. The analysis runs through this "
-            "gateway, so add one of its own API keys in "
-            "Admin → Settings → Usage Insights.",
-        )
+    engine = await engines.from_store(op_store)
+    if engine.problem:
+        raise HTTPException(400, engine.problem)
 
     async with db_logger.pool.acquire() as conn:
         samples, user_id, scope = await _collect_samples(conn, payload)
@@ -547,20 +610,57 @@ async def admin_analyze_usage(
         f"(scope: {scope}). Analyze how the gateway is being used.\n\n{rendered}"
     )
 
-    analysis = await _call_analysis_model(api_key, model, content)
+    analysis = await engines.call(
+        engine,
+        content,
+        system_prompt=_SYSTEM_PROMPT,
+        max_tokens=_MAX_OUTPUT_TOKENS,
+        timeout_sec=_ANALYSIS_TIMEOUT_SEC,
+        interactive=True,
+        user_agent="hybridinference-usage-insights/1.0",
+    )
 
     await log_admin_action(
         db_logger,
         action="usage_insights_analyze",
-        details={"sampled_requests": used, "model": model, "scope": scope},
+        details={"sampled_requests": used, "model": engine.label, "scope": scope},
         actor=actor,
         target=AuditTarget.user(user_id) if user_id else None,
     )
 
     return UsageInsightsResponse(
         analysis=analysis,
-        model=model,
+        model=engine.label,
         sampled_requests=used,
         scope=scope,
         generated_at=datetime.now(UTC),
     )
+
+
+@router.get("/usage-insights/agents", response_model=UsageInsightsAgents)
+async def list_usage_insights_agents(
+    refresh: bool = False,
+    _admin_id: str = Depends(verify_admin_access),
+) -> UsageInsightsAgents:
+    """The agent CLIs the host's agent bridge detects, and whether each can run."""
+    return UsageInsightsAgents.model_validate(await engines.list_agents(refresh=refresh))
+
+
+@router.post("/usage-insights/agents/test", response_model=UsageInsightsAgentTestResponse)
+async def test_usage_insights_agents(
+    payload: UsageInsightsAgentTestRequest,
+    _admin_id: str = Depends(verify_admin_access),
+    op_store=Depends(get_operational_store),
+) -> UsageInsightsAgentTestResponse:
+    """Send every detected agent (or those named) a one-word prompt, no user data.
+
+    The agent Usage Insights runs with is tested with its configured model.
+    """
+    models: dict[str, str] = {}
+    if op_store:
+        agent = await _read_setting(op_store, engines.SETTING_AGENT)
+        agent_model = await _read_setting(op_store, engines.SETTING_AGENT_MODEL)
+        if agent and agent_model:
+            models[agent] = agent_model
+    results = await engines.test_agents(payload.agents, models=models)
+    return UsageInsightsAgentTestResponse.model_validate({"results": results})

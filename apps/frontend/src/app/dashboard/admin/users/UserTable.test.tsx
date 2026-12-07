@@ -61,6 +61,10 @@ vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   // The projects panel loads on its own; these tests are about the rest.
   getUserProjects: vi.fn(() => new Promise(() => {})),
+  getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
+  getUserPortraitDays: vi.fn(() => new Promise(() => {})),
+  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
+  writeUserPortraitMonth: vi.fn(),
   listModelVisibility: vi.fn(),
   resetUserTwoFactor: vi.fn(),
   rotateServiceAccountKey: vi.fn(),
@@ -445,6 +449,66 @@ function detailFixture(overrides: Partial<UserDetail> = {}): UserDetail {
     ...overrides,
   };
 }
+
+describe('UserTable portrait labels', () => {
+  afterEach(cleanup);
+
+  const userLabels = {
+    'user-1': {
+      day: '2026-12-03',
+      labels: ['graduate student', 'agentic coding', 'compilers', 'night owl', 'python'],
+    },
+  };
+
+  it('shows the first labels on their own line in the comfortable view, counting the rest', () => {
+    renderTable(baseUser, { userLabels, density: 'comfortable' });
+    const line = screen.getByLabelText('Labels');
+    expect(within(line).getByText('graduate student')).toBeVisible();
+    expect(within(line).getByText('compilers')).toBeVisible();
+    expect(within(line).queryByText('night owl')).toBeNull();
+    expect(within(line).getByText('+2')).toHaveAttribute('title', 'night owl, python');
+  });
+
+  it('shows no labels in the compact view', () => {
+    renderTable(baseUser, { userLabels, density: 'compact' });
+    expect(screen.queryByLabelText('Labels')).toBeNull();
+    expect(screen.queryByText('graduate student')).toBeNull();
+  });
+
+  it('shows tags in both views, and labels on a line of their own in the comfortable one', () => {
+    const tagged = { ...baseUser, tags: ['unattended'] };
+    renderTable(tagged, { userLabels, density: 'compact' });
+    expect(screen.getByText('unattended')).toBeVisible();
+    cleanup();
+    renderTable(tagged, { userLabels, density: 'comfortable' });
+    expect(screen.getByText('unattended')).toBeVisible();
+    expect(within(screen.getByLabelText('Labels')).queryByText('unattended')).toBeNull();
+  });
+});
+
+describe('UserTable service accounts', () => {
+  afterEach(cleanup);
+
+  const service: UserRow = {
+    ...baseUser,
+    email: null,
+    login_name: 'usage-insight',
+    user_name: 'Usage Insights',
+    role: 'internal',
+    is_service_account: true,
+  };
+
+  it.each(['compact', 'comfortable'] as const)('shows the Name in the %s view', (density) => {
+    renderTable(service, { density });
+    expect(screen.getByText('usage-insight')).toBeVisible();
+    expect(screen.getByText('Usage Insights')).toBeVisible();
+  });
+
+  it("keeps an ordinary account's display name out of the compact view", () => {
+    renderTable({ ...baseUser, user_name: 'Ada Lovelace' }, { density: 'compact' });
+    expect(screen.queryByText('Ada Lovelace')).toBeNull();
+  });
+});
 
 describe('UserTable phone-only identity', () => {
   afterEach(() => {

@@ -11,6 +11,7 @@ import textwrap
 import pytest
 import yaml
 
+from serving.batch.config import batch_config
 from serving.config import app_config
 from serving.config.app_config_registry import static_entries
 from serving.config.settings import get_settings
@@ -1572,6 +1573,86 @@ async def test_an_environment_value_outside_the_limits_is_imported_but_skipped(
     assert entries["STREAM_MAX_IDLE_S"]["invalid"] == "must be at least 1"
     # Skipping the row leaves the environment in charge, as before the import.
     assert app_config.config_value("STREAM_MAX_IDLE_S") == "0"
+
+
+# --- switches spelled as words ------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_switch_spelled_as_a_word_in_the_environment_reads_as_the_word_says(
+    config_env, monkeypatch
+) -> None:
+    # Every reader of a switch compares it with "0", and the environment value
+    # is imported into a row as written: "false" once turned these on, letting
+    # webhooks reach the gateway's own network and leaving batches enabled.
+    monkeypatch.setenv("BATCH_WEBHOOK_ALLOW_PRIVATE_TARGETS", "false")
+    monkeypatch.setenv("BATCH_ENABLED", "Off")
+    monkeypatch.setenv("ROUTING_AFFINITY_ENABLED", "no")
+    monkeypatch.setenv("BATCH_YIELD_TO_INTERACTIVE", "yes")
+    store = FakeAppConfigStore()
+
+    await _boot(store)
+
+    assert app_config.config_value("BATCH_WEBHOOK_ALLOW_PRIVATE_TARGETS") == "0"
+    assert app_config.config_value("BATCH_ENABLED") == "0"
+    assert app_config.config_value("ROUTING_AFFINITY_ENABLED", "1") == "0"
+    assert app_config.config_value("BATCH_YIELD_TO_INTERACTIVE") == "1"
+    cfg = batch_config()
+    assert not cfg.webhook_allow_private
+    assert not cfg.enabled
+    assert cfg.yield_to_interactive
+    # The Settings tab shows each switch as it is read.
+    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
+    assert entries["BATCH_WEBHOOK_ALLOW_PRIVATE_TARGETS"]["value"] is False
+    assert entries["BATCH_ENABLED"]["value"] is False
+    assert entries["BATCH_YIELD_TO_INTERACTIVE"]["value"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_switch_stored_as_a_word_reads_as_the_word_says(config_env) -> None:
+    # A row imported before switches were read this way keeps its word.
+    store = FakeAppConfigStore(
+        [
+            row("BATCH_ENABLED", "false"),
+            row("BATCH_SHARED_INTERACTIVE_LOAD", "0"),
+            row("BATCH_YIELD_TO_INTERACTIVE", "1"),
+            row("COOKIE_SECURE", "false"),
+        ]
+    )
+
+    await _boot(store)
+
+    assert app_config.config_value("BATCH_ENABLED") == "0"
+    assert app_config.config_value("BATCH_SHARED_INTERACTIVE_LOAD") == "0"
+    assert app_config.config_value("BATCH_YIELD_TO_INTERACTIVE") == "1"
+    # A boolean that is not a switch is read with parse_bool, and kept as written.
+    assert app_config.config_value("COOKIE_SECURE") == "false"
+
+
+def test_an_extension_switch_spelled_as_a_word_reads_as_the_word_says(
+    config_env, extension_registry, monkeypatch
+) -> None:
+    from serving.config import app_config_registry as registry
+
+    registry.register_config_entries(
+        [
+            registry.ConfigEntry(
+                "SAMPLE_FEATURE_ENABLED",
+                "integrations",
+                "Extension switch.",
+                type="bool",
+                default="1",
+                flag=True,
+            ),
+            registry.ConfigEntry("SAMPLE_FEATURE_MODE", "integrations", "Extension text."),
+        ]
+    )
+    monkeypatch.setenv("SAMPLE_FEATURE_ENABLED", "off")
+    monkeypatch.setenv("SAMPLE_FEATURE_MODE", "off")
+
+    assert app_config.config_value("SAMPLE_FEATURE_ENABLED") == "0"
+    # A setting that is not a switch keeps the word as written.
+    assert app_config.config_value("SAMPLE_FEATURE_MODE") == "off"
 
 
 # --- environment names Settings matches case-insensitively -------------------

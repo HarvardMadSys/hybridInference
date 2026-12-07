@@ -10,6 +10,7 @@ import { bandStyle } from './lib/automation';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { ROLE_STYLE, STATUS_STYLE } from './ui';
 import { NoteIcon } from './UserDetailPanel';
+import { LabelChip } from '@/components/features/admin/LabelChip';
 import { TagChip } from './TagChip';
 import type {
   UserAskQuestionFraction,
@@ -26,6 +27,8 @@ interface UserRowProps {
   turns: UserTurnAverages | undefined;
   askQuestion: UserAskQuestionFraction | undefined;
   automation: UserAutomationScore | undefined;
+  /** The model-written labels (Users → Portraits); not tags. */
+  labels?: string[];
   scoreState: 'idle' | 'loading' | 'loaded';
   pageMedianToday: number;
   density: Density;
@@ -83,6 +86,7 @@ export function UserRow({
   turns,
   askQuestion,
   automation,
+  labels,
   scoreState,
   pageMedianToday,
   density,
@@ -161,7 +165,13 @@ export function UserRow({
           </svg>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="truncate text-[13px] font-medium text-gray-900" title={label}>
+              {/* The chips beside it do not shrink, so the name keeps a floor
+                  of its own: with a role and a Service chip it was truncated
+                  to a bare ellipsis. */}
+              <span
+                className="min-w-[5.5rem] truncate text-[13px] font-medium text-gray-900"
+                title={label}
+              >
                 {label}
               </span>
               {user.role !== 'free' && (
@@ -186,7 +196,9 @@ export function UserRow({
                 </span>
               )}
             </div>
-            {!compact && user.user_name && (
+            {/* A service account's Name is what the admin called it (the row's
+                label is its login name), so it shows in the compact view too. */}
+            {(!compact || user.is_service_account) && user.user_name && (
               <div className="truncate text-[12px] text-gray-500" title={user.user_name}>
                 {user.user_name}
               </div>
@@ -211,6 +223,10 @@ export function UserRow({
             <TagChip key={tag} name={tag} />
           ))}
         </div>
+        {/* Model-written labels only in the comfortable view, on a line of
+            their own under the status, as the name has its username under it;
+            the compact view keeps rows to one line. */}
+        {!compact && labels && labels.length > 0 && <RowLabels labels={labels} />}
         {/* Labelled buttons beside the pill on wide screens, under it when the
             column is narrow; compact rows keep one line with icon buttons. */}
         {user.status === 'pending_approval' && (
@@ -402,6 +418,30 @@ export function UserRow({
 
 function Dash() {
   return <span className="text-gray-300">—</span>;
+}
+
+/** The most labels a row shows; the rest are counted, and named on hover. */
+export const ROW_LABEL_LIMIT = 3;
+
+/** An account's labels as the second line of its status cell. */
+function RowLabels({ labels }: { labels: string[] }) {
+  const shown = labels.slice(0, ROW_LABEL_LIMIT);
+  const rest = labels.slice(ROW_LABEL_LIMIT);
+  return (
+    <div className="mt-0.5 flex items-center gap-1" aria-label="Labels">
+      {shown.map((label) => (
+        <LabelChip key={`label-${label}`} label={label} />
+      ))}
+      {rest.length > 0 && (
+        <span
+          className="inline-flex items-center rounded-full border border-dashed border-violet-300 px-1.5 py-0.5 text-[11px] font-medium text-violet-600"
+          title={rest.join(', ')}
+        >
+          +{rest.length}
+        </span>
+      )}
+    </div>
+  );
 }
 
 /** An all-time token total, compact, with the exact count on hover. */

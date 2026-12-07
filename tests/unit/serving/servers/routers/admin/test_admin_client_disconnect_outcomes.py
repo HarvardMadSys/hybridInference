@@ -226,6 +226,7 @@ async def test_request_metrics_counts_disconnects_apart_from_errors():
             "AND l.metadata->>'terminal_state' = 'client_disconnect') IS NOT TRUE",
         ),
         ("errors", "l.error IS NOT NULL"),
+        ("model_queued", "(l.error LIKE 'UpstreamModelQueued:%')"),
     ],
 )
 async def test_list_outcome_filter_reaches_both_queries(
@@ -243,6 +244,23 @@ async def test_list_outcome_filter_reaches_both_queries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query", ["outcome=errors", "outcome=errors_excluding_disconnects", "errors_only=true"]
+)
+async def test_error_outcomes_leave_model_queued_rows_out(admin_client_capture, query: str):
+    """A "model queued" 503 is a wait for capacity, not an error.
+
+    The batch worker puts the item back without spending its attempt, so an hour
+    of a model queued would otherwise fill the error list with one batch's waits.
+    """
+    client, calls = admin_client_capture
+    resp = await client.get(f"/admin/recent-requests?{query}")
+    assert resp.status_code == 200, resp.text
+    select_query, _ = calls["fetch"][0]
+    assert "(l.error LIKE 'UpstreamModelQueued:%') IS NOT TRUE" in select_query
+
+
+@pytest.mark.asyncio
 async def test_list_outcome_all_applies_no_predicate(admin_client_capture):
     client, calls = admin_client_capture
     resp = await client.get("/admin/recent-requests?outcome=all")
@@ -254,11 +272,12 @@ async def test_list_outcome_all_applies_no_predicate(admin_client_capture):
 
 @pytest.mark.asyncio
 async def test_list_errors_only_still_includes_disconnects(admin_client_capture):
-    """``errors_only`` keeps its old meaning — the whole non-success set.
+    """``errors_only`` keeps its meaning — ``outcome=errors``, disconnects included.
 
-    Bookmarked admin URLs and any external caller still get exactly the rows
-    they got before the outcome vocabulary existed; narrowing that predicate
-    would silently change what an unchanged request returns.
+    Bookmarked admin URLs and any external caller still get the rows
+    ``outcome=errors`` lists; narrowing that predicate to leave the disconnects
+    out would silently change what an unchanged request returns. ("Model
+    queued" answers are left out of both, as a wait and not an error.)
     """
     client, calls = admin_client_capture
     resp = await client.get("/admin/recent-requests?errors_only=true")

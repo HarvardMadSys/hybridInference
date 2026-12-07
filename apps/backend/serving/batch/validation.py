@@ -233,19 +233,17 @@ async def validate_file_batch(
             batch.get("key_hash"), getattr(services, "operational_store", None), check_quota=False
         )
     except StoredKeyRejected as exc:
+        # Not a problem in the input, which is never judged: the batch fails
+        # with ``error`` saying why, as one whose key is revoked later does
+        # (BatchScheduler._fail_batch), and lists no ``errors``.
         await store.fail_validation(
             batch_id=batch_id,
             worker_id=worker_id,
-            errors=_errors(
-                [
-                    {
-                        "code": "owner_unauthorized",
-                        "message": f"The batch's API key no longer authenticates its owner: {exc.reason}.",
-                        "param": None,
-                        "line": None,
-                    }
-                ]
-            ),
+            errors=None,
+            error={
+                "code": "owner_unauthorized",
+                "message": f"The batch's API key no longer authenticates its owner: {exc.reason}.",
+            },
         )
         return "failed"
     except StoredKeyOrganizationSuspended:

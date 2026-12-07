@@ -1,12 +1,13 @@
 """Pydantic schemas for admin API endpoints."""
 
 import math
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, ClassVar, Literal
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     EmailStr,
     Field,
     SecretStr,
@@ -27,6 +28,12 @@ from serving.accounting_api import (
     native_amount,
 )
 from serving.adapters.reasoning_effort import stored_effort_map, validate_effort_map
+from serving.config.lab_machines import (
+    MAX_LABEL_LENGTH as MAX_LAB_MACHINE_LABEL_LENGTH,
+    MAX_STATUS_URL_LENGTH as MAX_LAB_MACHINE_STATUS_URL_LENGTH,
+    validate_label as validate_lab_machine_label,
+    validate_status_url as validate_lab_machine_status_url,
+)
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.schemas_auth import SsoIdentity, normalize_login_name
@@ -1520,12 +1527,23 @@ class UsageInsightsSettings(BaseModel):
     """Stored analysis-provider configuration (GET /admin/usage-insights/settings).
 
     The raw API key is never returned; ``api_key_hint`` is a masked tail shown for
-    recognition only and ``configured`` reports whether a key is set.
+    recognition only and ``configured`` reports whether a key is set. ``engine``
+    says what runs every Usage Insights analysis: ``gateway`` (this gateway's API,
+    with the key and ``model``) or ``agent`` (``agent`` with ``agent_model``,
+    '' for its default, through the host's agent bridge). ``effective`` names the
+    engine as results record it; ``problem`` says why it cannot run, if it cannot.
     """
 
     configured: bool
     api_key_hint: str | None = None
     model: str
+    engine: Literal["gateway", "agent"] = "gateway"
+    agent: str | None = None
+    agent_model: str | None = None
+    #: Whether this deployment has an agent bridge (its URL and token are set).
+    agents_configured: bool = False
+    effective: str = ""
+    problem: str | None = None
 
 
 class UsageInsightsSettingsUpdate(BaseModel):
@@ -1538,6 +1556,59 @@ class UsageInsightsSettingsUpdate(BaseModel):
 
     api_key: str | None = Field(None, description="New API key; '' clears it, omit to keep current")
     model: str | None = Field(None, min_length=1, max_length=200, description="Analysis model id")
+    engine: Literal["gateway", "agent"] | None = Field(
+        None, description="What runs the analyses: this gateway's API or an external agent"
+    )
+    agent: str | None = Field(None, max_length=32, description="Agent id; '' clears it")
+    agent_model: str | None = Field(
+        None, max_length=200, description="The agent's model; '' uses its default"
+    )
+
+
+class UsageInsightsAgent(BaseModel):
+    """An agent CLI the host's agent bridge knows, and whether it can run."""
+
+    id: str
+    label: str | None = None
+    installed: bool = False
+    signed_in: bool = False
+    version: str | None = None
+    models: list[str] = Field(default_factory=list)
+    default_model: str | None = None
+    #: Why it cannot run, when it cannot.
+    detail: str | None = None
+
+
+class UsageInsightsAgents(BaseModel):
+    """GET /admin/usage-insights/agents: the agents detected on the host.
+
+    ``configured`` is false when this deployment has no agent bridge.
+    """
+
+    configured: bool
+    agents: list[UsageInsightsAgent] = Field(default_factory=list)
+    checked_at: str | None = None
+
+
+class UsageInsightsAgentTestRequest(BaseModel):
+    """Body for POST /admin/usage-insights/agents/test: the agents to test, else all."""
+
+    agents: list[str] | None = Field(None, max_length=20)
+
+
+class UsageInsightsAgentTestResult(BaseModel):
+    """One agent's connectivity test: a one-word prompt through the bridge."""
+
+    agent: str
+    model: str | None = None
+    ok: bool
+    latency_ms: int | None = None
+    reply: str | None = None
+    error: str | None = None
+
+
+class UsageInsightsAgentTestResponse(BaseModel):
+    results: list[UsageInsightsAgentTestResult]
 
 
 class UsageInsightsResponse(BaseModel):
@@ -1568,6 +1639,194 @@ class UsageInsightsSamplesResponse(BaseModel):
     samples: list[UsageInsightsSample]
     sampled_requests: int
     scope: str
+
+
+class UserPortraitSettings(BaseModel):
+    """The user-portrait sweep's settings (GET /admin/user-portraits/settings)."""
+
+    enabled: bool
+    #: An account is portrayed once its spend for the UTC day reaches this (USD).
+    min_daily_cost: float
+    #: The most accounts portrayed per day.
+    max_users: int
+    model_override: str | None = None
+    #: What writes the portraits, as results record it: the override, else the
+    #: Usage Insights model, or ``agent:model`` when an external agent does.
+    effective_model: str
+    #: Whether the Usage Insights engine can run (its key, or its agent, is set).
+    api_key_configured: bool
+    #: The Usage Insights engine: this gateway's API or an external agent.
+    engine: Literal["gateway", "agent"] = "gateway"
+    #: Why the engine cannot run, when it cannot.
+    engine_problem: str | None = None
+
+
+class UserPortraitSettingsUpdate(BaseModel):
+    """Body for PUT /admin/user-portraits/settings; an omitted field is kept.
+
+    ``model_override``: an empty string clears it (the Usage Insights model is used).
+    """
+
+    enabled: bool | None = None
+    min_daily_cost: float | None = Field(None, ge=0.01, le=10_000)
+    max_users: int | None = Field(None, ge=1, le=1_000)
+    model_override: str | None = Field(None, max_length=200)
+
+
+class UserPortraitRun(BaseModel):
+    """The latest sweep of one day, as ``user_portrait_runs`` records it.
+
+    ``users_total``: accounts over the spend line that day (within the daily
+    cap); ``users_done``: those portrayed; ``users_failed``: those whose latest
+    attempt failed.
+    """
+
+    day: date
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    users_total: int = 0
+    users_done: int = 0
+    users_failed: int = 0
+    triggered_by: str | None = None
+    error: str | None = None
+
+
+class UserPortrait(BaseModel):
+    """One account's portrait for one UTC day."""
+
+    user_id: str
+    email: str | None = None
+    user_name: str | None = None
+    day: date
+    status: str  # ok | no_content | error
+    stats: dict[str, Any] = Field(default_factory=dict)
+    portrait: str | None = None
+    summary: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    #: The model's labels for the account itself (not user tags).
+    labels: list[str] = Field(default_factory=list)
+    risk: str | None = None
+    concerns: str | None = None
+    model: str | None = None
+    sampled_requests: int = 0
+    error: str | None = None
+    generated_at: datetime | None = None
+
+
+class UserPortraitDaySummary(BaseModel):
+    """One day of an account's portraits, in brief (its detail panel's day list)."""
+
+    day: date
+    status: str  # ok | no_content | error
+    risk: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    requests: int = 0
+    cost_usd: float = 0.0
+
+
+class UserPortraitTopicDays(BaseModel):
+    """A topic of an account's daily portraits, and on how many days it came up."""
+
+    topic: str
+    days: int
+
+
+class UserPortraitModelRequests(BaseModel):
+    """A model an account used on its portrayed days, and how many requests."""
+
+    model: str
+    requests: int
+
+
+class UserPortraitMonthStats(BaseModel):
+    """An account's numbers for the past 30 UTC days.
+
+    ``active_days``, ``cost_usd`` and ``requests`` cover every day (from
+    ``user_daily_cost``); the rest come from the days with a portrait.
+    ``risk_days`` counts the portraits with content at each risk level.
+    """
+
+    active_days: int = 0
+    cost_usd: float = 0.0
+    requests: int = 0
+    portrayed_days: int = 0
+    risk_days: dict[str, int] = Field(default_factory=dict)
+    topics: list[UserPortraitTopicDays] = Field(default_factory=list)
+    models: list[UserPortraitModelRequests] = Field(default_factory=list)
+
+
+class UserPortraitMonthSummary(BaseModel):
+    """The model-written summary of an account's month, as last written."""
+
+    period_start: date
+    period_end: date
+    #: The daily portraits the model read.
+    days: int
+    overview: str
+    summary: str | None = None
+    risk: str | None = None
+    concerns: str | None = None
+    model: str | None = None
+    #: The administrator who asked for it.
+    generated_by: str | None = None
+    generated_at: datetime
+
+
+class UserPortraitMonth(BaseModel):
+    """GET/POST /admin/user-portraits/users/{user_id}/month.
+
+    ``newer_days``: the period's portraits written after the summary, so an
+    administrator can tell when it is out of date.
+    """
+
+    period_start: date
+    period_end: date
+    stats: UserPortraitMonthStats
+    summary: UserPortraitMonthSummary | None = None
+    newer_days: int = 0
+
+
+class UserLabels(BaseModel):
+    """One account's current labels: those of its latest portrait."""
+
+    labels: list[str]
+    day: date
+
+
+class UserLabelsResponse(BaseModel):
+    """GET /admin/user-portraits/labels: current labels by account id.
+
+    An account without a portrait is left out.
+    """
+
+    labels: dict[str, UserLabels]
+
+
+class UserPortraitDay(BaseModel):
+    """GET /admin/user-portraits: every portrait of one day, and its run."""
+
+    day: date
+    run: UserPortraitRun | None = None
+    portraits: list[UserPortrait]
+
+
+class UserPortraitRunRequest(BaseModel):
+    """Body for POST /admin/user-portraits/run.
+
+    ``day`` defaults to today (UTC). The accounts over the spend line that day
+    without a portrait, or whose attempts failed, are portrayed; ``force``
+    writes the portrayed ones again too.
+    """
+
+    day: date | None = None
+    force: bool = False
+
+
+class UserPortraitRunStarted(BaseModel):
+    """Response for POST /admin/user-portraits/run: the sweep runs in the background."""
+
+    day: date
+    started: bool
 
 
 # ========================================
@@ -2180,6 +2439,147 @@ class ModelQueueResponse(BaseModel):
     failed_nodes: list[ModelQueueFailedNode] = Field(default_factory=list)
 
 
+class LabProxyGpu(BaseModel):
+    """One GPU of a lab machine, as its proxy reports it: counts, never whose processes."""
+
+    index: int | None = None
+    memory_used_mib: float | None = None
+    memory_total_mib: float | None = None
+    foreign_processes: int | None = Field(
+        None, description="Compute processes on it that are not the proxy's own engines."
+    )
+    held: bool | None = Field(None, description="Whether a lab member's hold file holds it.")
+    clean_since: str | float | None = Field(
+        None, description="Since when the proxy has seen it free of foreign processes and holds."
+    )
+
+
+class LabProxyPreempted(BaseModel):
+    """Why and when a lab machine's proxy took an engine's GPUs back."""
+
+    reason: str | None = None
+    at: str | float | None = None
+
+
+class LabProxyBackend(BaseModel):
+    """One engine a lab machine's proxy runs or can run."""
+
+    model: str | None = None
+    preemptible: bool | None = None
+    state: str | None = None
+    gpus: list[int] | None = None
+    in_flight: int | None = None
+    last_activity: str | float | None = None
+    preempted: LabProxyPreempted | None = None
+
+
+class LabProxyStatus(BaseModel):
+    """A lab machine's proxy status (``GET /admin/status``), the fields this gateway reads.
+
+    Any other field the proxy sends is dropped, so nothing it adds reaches the page.
+    """
+
+    proxy: str | None = None
+    preemptible_enabled: bool | None = Field(
+        None, description="Whether the proxy starts preemptible (batch) engines at all."
+    )
+    time: str | float | None = None
+    gpus: list[LabProxyGpu] = Field(default_factory=list)
+    backends: list[LabProxyBackend] = Field(default_factory=list)
+
+
+class LabMachineRouteItem(BaseModel):
+    """One lab route on a machine, and whether batch work may use it now."""
+
+    model_id: str = Field(..., description="The model's canonical id.")
+    route_id: str
+    base_url: str | None = None
+    batch_allowed: bool = Field(
+        ..., description="Whether batch work may use it now: both switches on, then its choice."
+    )
+    batch_choice: bool | None = Field(
+        None, description="The route's stored batch choice; null when it has none (allowed)."
+    )
+
+
+class LabMachineBatchItem(BaseModel):
+    """Batch requests of one model with a route on a lab machine."""
+
+    model_id: str
+    queued: int | None = Field(None, description="Waiting to run; null when unknown.")
+    running: int | None = Field(None, description="Running now, on any route; null when unknown.")
+
+
+class LabMachineItem(BaseModel):
+    """One lab machine: its switch, its lab routes, its batch work and its proxy's status."""
+
+    id: str
+    label: str | None = None
+    enabled: bool = Field(..., description="The machine's own switch; false when not configured.")
+    configured: bool = Field(..., description="Whether the switches hold an entry for it.")
+    status_url: str | None = None
+    routes: list[LabMachineRouteItem] = Field(default_factory=list)
+    batch: list[LabMachineBatchItem] = Field(default_factory=list)
+    status: LabProxyStatus | None = None
+    status_error: str | None = Field(None, description="Why the proxy's status could not be read.")
+
+
+class LabMachineSyncResult(BaseModel):
+    """Whether a lab machine's proxy took a switch change (``POST /admin/preemptible``)."""
+
+    machine: str
+    ok: bool
+    error: str | None = None
+
+
+class LabMachinesResponse(BaseModel):
+    """The lab machines batch work may use, for Admin -> Batches -> Lab machines."""
+
+    enabled: bool = Field(
+        ..., description="The global switch: off, no lab machine runs batch work."
+    )
+    ready: bool = Field(
+        ..., description="Whether the switches were read; false, every machine counts as off."
+    )
+    machines: list[LabMachineItem] = Field(default_factory=list)
+    proxy_sync: list[LabMachineSyncResult] = Field(
+        default_factory=list,
+        description="After a write: each proxy told of its machine's new state, and how it went.",
+    )
+
+
+class UpdateLabMachinesRequest(BaseModel):
+    """Turn every lab machine's batch work on or off."""
+
+    enabled: StrictBool
+
+
+class PutLabMachineRequest(BaseModel):
+    """Configure one lab machine: its switch, label and proxy status address."""
+
+    enabled: StrictBool
+    label: str | None = Field(
+        None, description=f"At most {MAX_LAB_MACHINE_LABEL_LENGTH} characters."
+    )
+    status_url: str | None = Field(
+        None,
+        description=(
+            f"The proxy's http(s) status address, at most {MAX_LAB_MACHINE_STATUS_URL_LENGTH} "
+            "characters, with no user name or password."
+        ),
+    )
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, value: str | None) -> str | None:
+        return validate_lab_machine_label(value)
+
+    @field_validator("status_url")
+    @classmethod
+    def _status_url(cls, value: str | None) -> str | None:
+        return validate_lab_machine_status_url(value)
+
+
 class RouteWeightItem(BaseModel):
     """Current route weight state for one model endpoint."""
 
@@ -2726,6 +3126,480 @@ class UpdateOffloadRouteRequest(BaseModel):
     max_input_tokens: StrictInt | None = Field(default=None, ge=1)
 
 
+# -- experiments (serving.config.experiments) ---------------------------------
+#
+# The models below carry types only. Each range, length and rule lives once, in
+# the experiment's own dataclasses, and a value they refuse answers 400 with
+# their reason.
+
+#: The APIs an experiment can take requests from, as ``filters.surfaces`` names them.
+ExperimentSurface = Literal["chat", "completions", "responses", "messages"]
+
+
+class ExperimentTargetSpec(BaseModel):
+    """Where an engine variant sends the shadow.
+
+    ``route``: the route ``route_id`` of ``model``, whatever its weight. Without
+    a ``route_id`` (only for a model other than the source), each shadow takes
+    a weighted pick among that model's routes with a weight above 0.
+    ``router``: ``model``'s own router picks, as for that model's own traffic;
+    ``model`` must then be another model, one only administrators may use, whose
+    routes share no endpoint id with a route users reach. A router target takes
+    no Messages requests: that API is served without a router.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["route", "router"]
+    model: str
+    route_id: str | None = None
+
+
+class ExperimentVariantSpec(BaseModel):
+    """What the shadow changes: a kind, and that kind's fields.
+
+    ``engine``, the one kind so far, sends the shadow to ``target``; everything
+    before the upstream call runs as it did for the user's request.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["engine"]
+    target: ExperimentTargetSpec
+
+
+class ExperimentFiltersSpec(BaseModel):
+    """Which sampled requests an experiment may run in shadow.
+
+    ``surfaces`` names the APIs whose requests may: ``chat``, ``completions``,
+    ``responses`` and ``messages``. Left out, it is every API the variant can
+    serve: all four, or all but ``messages`` for a router target. An empty
+    ``include_roles`` takes every role. ``research_consent_only`` takes only
+    requests made after their user consented to research use. ``source``
+    ``interactive`` leaves batch requests out.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    include_roles: list[str] = Field(default_factory=list)
+    exclude_roles: list[str] = Field(default_factory=list)
+    exclude_users: list[str] = Field(default_factory=list)
+    exclude_projects: list[str] = Field(default_factory=list)
+    exclude_organizations: list[str] = Field(default_factory=list)
+    research_consent_only: StrictBool = False
+    stream: Literal["any", "stream", "non_stream"] = "any"
+    source: Literal["interactive", "batch", "any"] = "interactive"
+    max_prompt_chars: StrictInt | None = None
+    surfaces: list[ExperimentSurface] | None = None
+
+
+class ExperimentCapsSpec(BaseModel):
+    """How much an experiment may run in shadow; ``null`` is no cap.
+
+    ``max_in_flight`` counts the shadows one process runs at once. The daily
+    caps count the shadows of the current UTC day across processes.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_in_flight: StrictInt = 4
+    daily_budget_usd: float | None = Field(default=10.0, allow_inf_nan=False)
+    daily_requests: StrictInt | None = None
+    timeout_s: float = Field(default=300.0, allow_inf_nan=False)
+
+
+class SaveExperimentRequest(BaseModel):
+    """Create or replace one experiment.
+
+    ``expected_version`` is the version the edit started from, or ``null`` to
+    create an experiment that does not exist yet; a save that lost a race
+    answers 409. A ``null`` ``salt`` keeps the stored one (a new experiment gets
+    a fresh one), and so does a ``null`` ``expires_at`` (a new experiment runs
+    for 7 days). A save that runs more, or something else, than the stored
+    experiment asks the signed-in administrator to confirm with ``password``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: StrictInt | None = None
+    name: str
+    notes: str = ""
+    source_model: str
+    variant: ExperimentVariantSpec
+    rate: float = Field(..., allow_inf_nan=False)
+    sample_by: Literal["conversation", "caller", "request"] = "conversation"
+    salt: str | None = None
+    filters: ExperimentFiltersSpec = Field(default_factory=ExperimentFiltersSpec)
+    caps: ExperimentCapsSpec = Field(default_factory=ExperimentCapsSpec)
+    priority: Literal["lowest", "faithful"] = "lowest"
+    store_text: StrictBool = False
+    state: Literal["running", "stopped"] = "stopped"
+    expires_at: datetime | None = None
+    allow_shared_capacity: StrictBool = False
+    password: str | None = None
+
+
+class ExperimentSpend(BaseModel):
+    """An experiment's shadows since the start of the current UTC day."""
+
+    cost_usd: float
+    copied: int
+
+
+class ExperimentItem(BaseModel):
+    """One experiment as stored, and what the gateway does with it now.
+
+    ``active`` is whether this process runs the experiment's samples in shadow
+    now; when it does not, ``inactive_reason`` says why: ``stopped``,
+    ``expired``, ``experiments_disabled`` (the kill switch is off),
+    ``variant_unavailable`` (``variant_problem`` says what is wrong with the
+    variant) or ``snapshot_stale`` (this process has not read the experiments
+    for a minute). ``shadow_endpoints`` are the endpoint ids a shadow may be
+    sent to. ``applied_here`` is whether this process runs the stored version:
+    another process's save reaches it within seconds. ``warnings`` name what an
+    administrator should know before running it: ``new_upstream``,
+    ``staging_target``, ``text_not_stored``, ``circuit_open`` and
+    ``unpriced_target``. ``isolation_breaches`` counts, by kind, the writes of
+    the experiment's shadows that this process's isolation guards stopped
+    since it started (``api_log``, ``spend``, ``shared_spend``,
+    ``response_save``, ``rejection``): a wiring fault to report, which each
+    process also logs once per kind as ``experiment_isolation_breach``.
+    """
+
+    experiment_id: str
+    name: str
+    notes: str
+    source_model: str
+    variant: ExperimentVariantSpec
+    rate: float
+    sample_by: str
+    salt: str
+    filters: ExperimentFiltersSpec
+    caps: ExperimentCapsSpec
+    priority: str
+    store_text: bool
+    state: str
+    expires_at: datetime
+    allow_shared_capacity: bool
+    version: int
+    created_at: datetime | None = None
+    created_by: str | None = None
+    updated_at: datetime | None = None
+    updated_by: str | None = None
+    active: bool
+    inactive_reason: str | None = None
+    variant_problem: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    shadow_endpoints: list[str] = Field(default_factory=list)
+    effective_max_in_flight: int
+    applied_here: bool
+    isolation_breaches: dict[str, int] = Field(default_factory=dict)
+    spend_today: ExperimentSpend | None = None
+
+
+class UnreadableExperiment(BaseModel):
+    """A stored experiment this release cannot read. It never runs; delete it."""
+
+    experiment_id: str
+    reason: str
+    updated_at: datetime | None = None
+    updated_by: str | None = None
+
+
+class ExperimentSettings(BaseModel):
+    """The global experiment settings: the kill switch and two limits."""
+
+    enabled: bool
+    max_in_flight: int
+    retention_days: int
+
+
+class UpdateExperimentSettingsRequest(BaseModel):
+    """Change some of the global experiment settings; a ``null`` one is left as it is.
+
+    Turning experiments on, or raising a limit, asks the signed-in administrator
+    to confirm with ``password``; turning them off or lowering one never does.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool | None = None
+    max_in_flight: StrictInt | None = None
+    retention_days: StrictInt | None = None
+    password: str | None = None
+
+
+class ExperimentLimits(BaseModel):
+    """What an experiment may be set to, for the console's form."""
+
+    max_experiments: int
+    max_running_per_source: int
+    default_expiry_days: int
+    max_expiry_days: int
+    max_in_flight: int
+    shared_capacity_max_in_flight: int
+    max_timeout_s: float
+    text_storage_available: bool
+
+
+class ListExperimentsResponse(BaseModel):
+    """Every experiment, the global settings, and the experiments that cannot be read."""
+
+    settings: ExperimentSettings
+    snapshot_fresh: bool
+    experiments: list[ExperimentItem]
+    unreadable: list[UnreadableExperiment] = Field(default_factory=list)
+    limits: ExperimentLimits
+
+
+class DeleteExperimentResponse(BaseModel):
+    """What a delete removed.
+
+    ``results_deleted`` is false when the experiment had more results than one
+    request deletes in time; the hourly retention job removes the rest.
+    """
+
+    experiment_id: str
+    deleted: bool
+    results_deleted: bool
+
+
+class ExperimentArmStats(BaseModel):
+    """One arm's distribution of a measurement."""
+
+    n: int
+    mean: float | None = None
+    p50: float | None = None
+    p90: float | None = None
+    p99: float | None = None
+
+
+class ExperimentDeltaStats(BaseModel):
+    """The paired difference, shadow minus primary, over the samples both served."""
+
+    n: int
+    mean: float | None = None
+    median: float | None = None
+    ci95_low: float | None = None
+    ci95_high: float | None = None
+
+
+class ExperimentMetric(BaseModel):
+    """One measurement compared arm against arm."""
+
+    primary: ExperimentArmStats
+    shadow: ExperimentArmStats
+    delta: ExperimentDeltaStats
+
+
+class ExperimentCounts(BaseModel):
+    """How many samples the window holds, how many ran in shadow, and how many lack an arm."""
+
+    sampled: int
+    declined: int
+    copied: int
+    primary_missing: int
+    shadow_missing: int
+
+
+class ExperimentOutcomes(BaseModel):
+    """The two-by-two table of the arms' outcomes, plus the aborted samples."""
+
+    both_ok: int
+    primary_ok_shadow_failed: int
+    primary_failed_shadow_ok: int
+    both_failed: int
+    aborted: int
+
+
+class ExperimentSuccess(BaseModel):
+    """Each arm's success rate over the comparable samples, and the paired difference."""
+
+    n: int
+    primary_rate: float | None = None
+    shadow_rate: float | None = None
+    delta: float | None = None
+    ci95_low: float | None = None
+    ci95_high: float | None = None
+
+
+class ExperimentAnswers(BaseModel):
+    """How often the two answers were the same text, of the samples both served."""
+
+    compared: int
+    identical: int
+    finish_reasons_differ: int
+
+
+class ExperimentCost(BaseModel):
+    """What each arm cost over the window (the shadows' cost was never charged)."""
+
+    shadow_usd: float
+    primary_usd: float
+
+
+class ExperimentDeclineCount(BaseModel):
+    """How many samples did not run in shadow for one reason."""
+
+    reason: str | None = None
+    count: int
+
+
+class ExperimentStatusCount(BaseModel):
+    """How many shadows ended one way."""
+
+    status: str | None = None
+    error_class: str | None = None
+    count: int
+
+
+class ExperimentBreakdownRow(BaseModel):
+    """The samples of one value of a breakdown dimension."""
+
+    key: str | None = None
+    samples: int
+    both_ok: int
+    primary_failed: int
+    shadow_failed: int
+    declined: int
+    latency_delta_ms: float | None = None
+    ttft_delta_ms: float | None = None
+
+
+class ExperimentBucket(BaseModel):
+    """The samples of one time bucket."""
+
+    start: datetime
+    samples: int
+    declined: int
+    shadow_ok: int
+    shadow_failed: int
+    primary_failed: int
+    both_ok: int
+    primary_latency_p50: float | None = None
+    shadow_latency_p50: float | None = None
+    primary_ttft_p50: float | None = None
+    shadow_ttft_p50: float | None = None
+
+
+class ExperimentVersionCount(BaseModel):
+    """How many samples of a window one version of the experiment took."""
+
+    version: int
+    samples: int
+    first_at: datetime
+    last_at: datetime
+
+
+class ExperimentSummaryResponse(BaseModel):
+    """The comparison of one experiment's two arms over a window.
+
+    The window starts ``hours`` ago, or when the experiment was created if that
+    is later, so an experiment id used again never shows an earlier
+    experiment's samples. With ``version``, only the samples taken under that
+    version count; ``versions`` lists every version the window holds samples
+    of, newest first, whatever ``version`` is. ``generated_at`` says how old a
+    cached summary is.
+    """
+
+    experiment_id: str
+    version: int | None = None
+    versions: list[ExperimentVersionCount] = Field(default_factory=list)
+    hours: int
+    since: datetime
+    until: datetime
+    bucket_seconds: int
+    generated_at: datetime
+    counts: ExperimentCounts
+    outcomes: ExperimentOutcomes
+    success: ExperimentSuccess
+    metrics: dict[str, ExperimentMetric]
+    answers: ExperimentAnswers
+    cost: ExperimentCost
+    declines: list[ExperimentDeclineCount]
+    shadow_statuses: list[ExperimentStatusCount]
+    breakdowns: dict[str, list[ExperimentBreakdownRow]]
+    buckets: list[ExperimentBucket]
+
+
+class ExperimentPrimaryArm(BaseModel):
+    """What the primary did for one sample: the answer the user got."""
+
+    status_code: int | None = None
+    endpoint_id: str | None = None
+    served_model_id: str | None = None
+    latency_ms: int | None = None
+    ttft_ms: int | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cost_usd: float | None = None
+    finish_reason: str | None = None
+    error: str | None = None
+    response_chars: int | None = None
+
+
+class ExperimentShadowArm(ExperimentPrimaryArm):
+    """What the shadow did for one sample; ``status`` is how it ended."""
+
+    status: str | None = None
+    error_class: str | None = None
+    started_after_ms: int | None = None
+
+
+class ExperimentSampleText(BaseModel):
+    """The prompt and both answers, where the experiment and the deployment kept them."""
+
+    prompt: str | None = None
+    primary_response: str | None = None
+    shadow_response: str | None = None
+
+
+class ExperimentSample(BaseModel):
+    """One sampled request, both arms side by side.
+
+    ``shadow_request_id`` names the sample; ``primary_request_id`` is the id of
+    the user's request in the request log, null until it is known.
+    ``answers_identical`` compares the two answers' keyed hashes; it is null
+    unless both arms answered. ``text`` is returned only by the single-sample
+    endpoint; ``has_text`` says whether there is any.
+    """
+
+    id: int
+    created_at: datetime
+    experiment_version: int
+    variant_kind: str
+    shadow_request_id: str
+    primary_request_id: str | None = None
+    source_model: str
+    surface: str
+    stream: bool
+    request_source: str | None = None
+    user_id: str | None = None
+    credential_owner_id: str | None = None
+    role: str | None = None
+    prompt_chars: int | None = None
+    decline_reason: str | None = None
+    target_mode: str | None = None
+    target_model: str | None = None
+    target_route_id: str | None = None
+    primary: ExperimentPrimaryArm
+    shadow: ExperimentShadowArm
+    answers_identical: bool | None = None
+    has_text: bool = False
+    text: ExperimentSampleText | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExperimentSamplesResponse(BaseModel):
+    """A page of an experiment's samples, newest first; ``next_cursor`` fetches the next."""
+
+    experiment_id: str
+    samples: list[ExperimentSample]
+    next_cursor: str | None = None
+
+
 # Rebuild models to ensure forward references are resolved when imported via FastAPI
 __all__ = [
     "APIKeyDetailResponse",
@@ -2770,9 +3644,36 @@ __all__ = [
     "CreateProviderDefinitionRequest",
     "CreateProviderRouteModelRequest",
     "CreateProviderRouteRequest",
+    "DeleteExperimentResponse",
     "DeleteProviderDefinitionResponse",
     "DeleteUserRequest",
     "DeleteUserResponse",
+    "ExperimentAnswers",
+    "ExperimentArmStats",
+    "ExperimentBreakdownRow",
+    "ExperimentBucket",
+    "ExperimentCapsSpec",
+    "ExperimentCost",
+    "ExperimentCounts",
+    "ExperimentDeclineCount",
+    "ExperimentDeltaStats",
+    "ExperimentFiltersSpec",
+    "ExperimentItem",
+    "ExperimentLimits",
+    "ExperimentMetric",
+    "ExperimentOutcomes",
+    "ExperimentPrimaryArm",
+    "ExperimentSample",
+    "ExperimentSampleText",
+    "ExperimentSamplesResponse",
+    "ExperimentSettings",
+    "ExperimentShadowArm",
+    "ExperimentSpend",
+    "ExperimentStatusCount",
+    "ExperimentSuccess",
+    "ExperimentTargetSpec",
+    "ExperimentVariantSpec",
+    "ExperimentVersionCount",
     "HardDeleteUserRequest",
     "HardDeleteUserResponse",
     "ListAPIKeysResponse",
@@ -2781,6 +3682,7 @@ __all__ = [
     "ListAuditActionsResponse",
     "ListAuditLogResponse",
     "ListBatchModelLimitsResponse",
+    "ListExperimentsResponse",
     "ListModelVisibilityResponse",
     "ListOffloadRoutesResponse",
     "ListOpenRouterProviderOptionsResponse",
@@ -2828,13 +3730,16 @@ __all__ = [
     "RunRoutewiseProbeRequest",
     "RunRoutewiseProbeResponse",
     "RuntimeSettingItem",
+    "SaveExperimentRequest",
     "SparklineBucket",
     "StatusCounts",
     "SummaryCard",
     "SummaryUserItem",
+    "UnreadableExperiment",
     "UpdateAPIKeyRequest",
     "UpdateAPIKeyResponse",
     "UpdateBatchModelLimitRequest",
+    "UpdateExperimentSettingsRequest",
     "UpdateModelVisibilityRequest",
     "UpdateOffloadRouteRequest",
     "UpdateProviderDefinitionRequest",

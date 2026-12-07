@@ -24,6 +24,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from serving.experiments import isolation
 from serving.grant_auth import ledger_attribution
 from serving.storage.bounded_log import (
     LOGGED_ERROR_MAX_CHARS,
@@ -517,7 +518,13 @@ async def log_rejection_from(
     model_id: str = "",
     prompt: list[dict[str, Any]] | str = "",
 ) -> None:
-    """:func:`log_rejection` for a request known only by its :class:`RejectionSource`."""
+    """:func:`log_rejection` for a request known only by its :class:`RejectionSource`.
+
+    Nothing is written under an experiment's shadow, which logs no row
+    (:mod:`serving.experiments.isolation`).
+    """
+    if isolation.breach(isolation.REJECTION):
+        return
     log_store = source.log_store
     if not await _logging_enabled(source, status_code=status_code, user=user):
         return

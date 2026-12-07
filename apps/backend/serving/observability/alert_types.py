@@ -76,7 +76,8 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         label="Client-error burst relayed from upstream",
         description=(
             "Client errors relayed from upstreams, which bypass the circuit breaker, piled "
-            "up within the window."
+            "up within the window. Held for the daily report unless daily_report.report_only "
+            "leaves out client_error."
         ),
         group="Request errors",
         key_pattern="client_error_burst",

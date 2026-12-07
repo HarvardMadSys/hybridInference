@@ -278,3 +278,49 @@ describe('RecentRequests with several keys', () => {
     expect(screen.queryByRole('combobox', { name: 'Filter by API key' })).not.toBeInTheDocument();
   });
 });
+
+describe('RecentRequests model-queued answers', () => {
+  it('shows a model-queued 503 as a wait, and any other 503 as an error', async () => {
+    // The user's error text is scrubbed of the class name; the flag says it.
+    const { useRecentRequests } = await import('@/lib/hooks');
+    vi.mocked(useRecentRequests).mockReturnValue({
+      data: {
+        requests: [
+          makeRequest({
+            request_id: 'req_queued',
+            model_id: 'queued-model',
+            status_code: 503,
+            error: 'The model is waiting for a GPU. Retry shortly.',
+            model_queued: true,
+          }),
+          makeRequest({
+            request_id: 'req_failed',
+            model_id: 'failed-model',
+            status_code: 503,
+            error: 'Service unavailable',
+          }),
+        ],
+        total: 2,
+        limit: 20,
+        offset: 0,
+      },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useRecentRequests>);
+
+    render(<RecentRequests />);
+
+    const queued = screen.getByText('503 · queued');
+    expect(queued.className).toContain('violet');
+    expect(queued.className).not.toContain('red');
+    expect(screen.getByText('503').className).toContain('red');
+
+    const queuedLine = screen.getByTitle('The model is waiting for a GPU. Retry shortly.');
+    expect(queuedLine.className).toContain('violet');
+    expect(screen.getByTitle('Service unavailable').className).toContain('red');
+
+    fireEvent.click(screen.getByText('queued-model'));
+    expect(screen.getByText('Model queued')).toBeInTheDocument();
+    expect(screen.queryByText('Request Error')).not.toBeInTheDocument();
+  });
+});

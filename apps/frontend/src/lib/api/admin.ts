@@ -1076,11 +1076,16 @@ export interface AdminRecentRequestsResponse {
 // included, which is what the backend's older `errors_only` flag has always
 // meant. The other two split that set so a burst of disconnects can be read on
 // its own, or kept out of the way while triaging real failures.
+// `model_queued` is an on-demand model's upstream answering that the model waits
+// for capacity (a 503 whose error starts `UpstreamModelQueued:`). Nothing ran and
+// the batch worker retries it with the attempt unspent, so it is in neither
+// error class; this lists those rows on their own.
 export type RequestOutcome =
   | 'all'
   | 'errors'
   | 'errors_excluding_disconnects'
-  | 'client_disconnect';
+  | 'client_disconnect'
+  | 'model_queued';
 
 // Who ran a logged request. `interactive` is every request a caller made
 // directly (API, console, Playground) and is what Recent Requests lists;
@@ -1715,16 +1720,84 @@ export async function sampleUsageInsights(
 
 // Stored analysis-provider config. The raw key is never returned — only whether
 // one is set and a masked tail hint.
+/** What runs every Usage Insights analysis: this gateway's API or an agent on the host. */
+export type UsageInsightsEngine = 'gateway' | 'agent';
+
 export interface UsageInsightsSettings {
   configured: boolean;
   api_key_hint: string | null;
   model: string;
+  engine: UsageInsightsEngine;
+  agent: string | null;
+  /** The agent's model; null for its default. */
+  agent_model: string | null;
+  /** Whether this deployment has an agent bridge to reach the host's agents. */
+  agents_configured: boolean;
+  /** The engine as results record it: the model, or `agent:model`. */
+  effective: string;
+  /** Why the engine cannot run, when it cannot. */
+  problem: string | null;
 }
 
 interface UsageInsightsSettingsUpdate {
   // Omit api_key to keep the current one; '' clears it; any other value replaces it.
   api_key?: string;
   model?: string;
+  engine?: UsageInsightsEngine;
+  /** '' clears it. */
+  agent?: string;
+  /** '' uses the agent's default model. */
+  agent_model?: string;
+}
+
+/** An agent CLI the host's agent bridge knows about. */
+export interface UsageInsightsAgent {
+  id: string;
+  label: string | null;
+  installed: boolean;
+  signed_in: boolean;
+  version: string | null;
+  models: string[];
+  default_model: string | null;
+  /** Why it cannot run, when it cannot. */
+  detail: string | null;
+}
+
+export interface UsageInsightsAgents {
+  /** False when this deployment has no agent bridge. */
+  configured: boolean;
+  agents: UsageInsightsAgent[];
+  checked_at: string | null;
+}
+
+export interface UsageInsightsAgentTestResult {
+  agent: string;
+  model: string | null;
+  ok: boolean;
+  latency_ms: number | null;
+  reply: string | null;
+  error: string | null;
+}
+
+/** The agents the host's agent bridge detects; `refresh` re-detects them. */
+export async function getUsageInsightsAgents(refresh = false): Promise<UsageInsightsAgents> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/usage-insights/agents${refresh ? '?refresh=true' : ''}`,
+  );
+  return jsonOrThrow<UsageInsightsAgents>(resp);
+}
+
+/** Send each detected agent (or those named) a one-word prompt; no user data. */
+export async function testUsageInsightsAgents(
+  agents?: string[],
+): Promise<UsageInsightsAgentTestResult[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/usage-insights/agents/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(agents ? { agents } : {}),
+  });
+  return (await jsonOrThrow<{ results: UsageInsightsAgentTestResult[] }>(resp)).results;
 }
 
 export async function getUsageInsightsSettings(): Promise<UsageInsightsSettings> {
@@ -1741,6 +1814,232 @@ export async function updateUsageInsightsSettings(
     body: JSON.stringify(patch),
   });
   return jsonOrThrow<UsageInsightsSettings>(resp);
+}
+
+// User portraits: a model-written picture of each account whose UTC-day spend
+// reaches a line. Administrators only: an account never sees its own.
+export interface UserPortraitStats {
+  requests?: number;
+  errors?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cost_usd?: number;
+  /** Requests whose conversation carries tool calls. */
+  tool_requests?: number;
+  /** The most tool calls any one request's conversation held. */
+  max_conversation_tool_calls?: number;
+  sessions?: number;
+  active_hours?: number;
+  first_at?: string | null;
+  last_at?: string | null;
+  models?: { model: string; requests: number }[];
+  clients?: { client: string; requests: number }[];
+}
+
+export type UserPortraitRisk = 'none' | 'low' | 'medium' | 'high';
+
+export interface UserPortrait {
+  user_id: string;
+  email: string | null;
+  user_name: string | null;
+  day: string;
+  status: 'ok' | 'no_content' | 'error';
+  stats: UserPortraitStats;
+  portrait: string | null;
+  summary: string | null;
+  topics: string[];
+  /** The model's labels for the account itself (not user tags). */
+  labels: string[];
+  risk: UserPortraitRisk | null;
+  concerns: string | null;
+  model: string | null;
+  sampled_requests: number;
+  error: string | null;
+  generated_at: string | null;
+}
+
+export interface UserPortraitRun {
+  day: string;
+  started_at: string | null;
+  finished_at: string | null;
+  users_total: number;
+  users_done: number;
+  users_failed: number;
+  triggered_by: string | null;
+  error: string | null;
+}
+
+export interface UserPortraitDay {
+  day: string;
+  run: UserPortraitRun | null;
+  portraits: UserPortrait[];
+}
+
+export interface UserPortraitSettings {
+  enabled: boolean;
+  /** An account is portrayed once its spend for the UTC day reaches this (USD). */
+  min_daily_cost: number;
+  max_users: number;
+  model_override: string | null;
+  /** What writes the portraits: the model, or `agent:model`. */
+  effective_model: string;
+  /** Whether the Usage Insights engine can run. */
+  api_key_configured: boolean;
+  engine?: UsageInsightsEngine;
+  /** Why the engine cannot run, when it cannot. */
+  engine_problem?: string | null;
+}
+
+export interface UserPortraitSettingsUpdate {
+  enabled?: boolean;
+  min_daily_cost?: number;
+  max_users?: number;
+  /** '' clears the override, so the Usage Insights model is used. */
+  model_override?: string;
+}
+
+export async function getUserPortraitSettings(): Promise<UserPortraitSettings> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/settings');
+  return jsonOrThrow<UserPortraitSettings>(resp);
+}
+
+export async function updateUserPortraitSettings(
+  patch: UserPortraitSettingsUpdate,
+): Promise<UserPortraitSettings> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return jsonOrThrow<UserPortraitSettings>(resp);
+}
+
+export async function listUserPortraitRuns(limit = 30): Promise<UserPortraitRun[]> {
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits/runs?limit=${limit}`);
+  return jsonOrThrow<UserPortraitRun[]>(resp);
+}
+
+/** Every portrait of one UTC day (YYYY-MM-DD); the latest scanned day when omitted. */
+export async function getUserPortraitDay(day?: string): Promise<UserPortraitDay> {
+  const query = day ? `?day=${encodeURIComponent(day)}` : '';
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits${query}`);
+  return jsonOrThrow<UserPortraitDay>(resp);
+}
+
+export async function getUserPortraitHistory(userId: string, limit = 14): Promise<UserPortrait[]> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}?limit=${limit}`,
+  );
+  return jsonOrThrow<UserPortrait[]>(resp);
+}
+
+/** One day of an account's portraits, in brief: no texts. */
+export interface UserPortraitDaySummary {
+  day: string;
+  status: UserPortrait['status'];
+  risk: UserPortraitRisk | null;
+  topics: string[];
+  requests: number;
+  cost_usd: number;
+}
+
+/** Every day the account has a portrait, newest first. */
+export async function getUserPortraitDays(userId: string): Promise<UserPortraitDaySummary[]> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}/days`,
+  );
+  return jsonOrThrow<UserPortraitDaySummary[]>(resp);
+}
+
+/**
+ * An account's numbers for the past 30 UTC days. `active_days`, `cost_usd`
+ * and `requests` cover every day; the rest come from the days with a portrait.
+ * `risk_days` counts the portraits with content at each risk level.
+ */
+export interface UserPortraitMonthStats {
+  active_days: number;
+  cost_usd: number;
+  requests: number;
+  portrayed_days: number;
+  risk_days: Partial<Record<UserPortraitRisk, number>>;
+  topics: { topic: string; days: number }[];
+  models: { model: string; requests: number }[];
+}
+
+/** The model-written summary of an account's month, as last written. */
+export interface UserPortraitMonthSummary {
+  period_start: string;
+  period_end: string;
+  /** The daily portraits the model read. */
+  days: number;
+  overview: string;
+  summary: string | null;
+  risk: UserPortraitRisk | null;
+  concerns: string | null;
+  model: string | null;
+  generated_by: string | null;
+  generated_at: string;
+}
+
+export interface UserPortraitMonth {
+  period_start: string;
+  period_end: string;
+  stats: UserPortraitMonthStats;
+  summary: UserPortraitMonthSummary | null;
+  /** The period's portraits written after the summary. */
+  newer_days: number;
+}
+
+/** The account's past 30 days: its numbers, and its summary if one was written. */
+export async function getUserPortraitMonth(userId: string): Promise<UserPortraitMonth> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}/month`,
+  );
+  return jsonOrThrow<UserPortraitMonth>(resp);
+}
+
+/** Write the account's month summary now (the analysis model reads its daily portraits). */
+export async function writeUserPortraitMonth(userId: string): Promise<UserPortraitMonth> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/user-portraits/users/${encodeURIComponent(userId)}/month`,
+    { method: 'POST' },
+  );
+  return jsonOrThrow<UserPortraitMonth>(resp);
+}
+
+export interface UserLabels {
+  labels: string[];
+  /** The day of the portrait the labels come from. */
+  day: string;
+}
+
+/**
+ * The current labels (those of the latest portrait) of up to 200 accounts.
+ * Accounts without a portrait are left out. Labels are not user tags.
+ */
+export async function getBulkUserLabels(
+  userIds: string[],
+): Promise<{ labels: Record<string, UserLabels> }> {
+  const params = new URLSearchParams();
+  for (const id of userIds) params.append('user_ids', id);
+  const resp = await fetchWithAuth(API_BASE, `/admin/user-portraits/labels?${params.toString()}`);
+  return jsonOrThrow<{ labels: Record<string, UserLabels> }>(resp);
+}
+
+/** Starts a background sweep of one UTC day (today when omitted). */
+export async function runUserPortraits(
+  req: { day?: string; force?: boolean } = {},
+): Promise<{ day: string; started: boolean }> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/user-portraits/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return jsonOrThrow<{ day: string; started: boolean }>(resp);
 }
 
 // ========================================
@@ -3029,6 +3328,536 @@ export async function clearOffloadRoute(modelId: string): Promise<ModelOffloadRo
   return jsonOrThrow<ModelOffloadRouteResponse>(resp);
 }
 
+// ========================================
+// Experiments — run a sampled share of a model's requests a second time, in
+// shadow, with one part of the gateway changed, and compare the two outcomes
+// ========================================
+
+const EXPERIMENTS_PATH = '/admin/experiments';
+
+/**
+ * Where an engine variant sends the shadow. `route`: the route `route_id` of
+ * `model`, whatever its weight; without a `route_id` (only for a model other
+ * than the source) each shadow takes a weighted pick among the model's routes
+ * with a weight above 0. `router`: `model`'s own router picks, as for its own
+ * traffic; `model` must then be another model, one only administrators may
+ * use, none of whose routes shares an endpoint id with a route users reach.
+ */
+export interface ExperimentTarget {
+  mode: 'route' | 'router';
+  model: string;
+  route_id: string | null;
+}
+
+/**
+ * What an experiment's shadow changes: a kind, and that kind's fields.
+ * `engine`, the one kind so far, sends the shadow to `target`; everything
+ * before the upstream call runs as it did for the user's request.
+ */
+export interface ExperimentVariant {
+  kind: 'engine';
+  target: ExperimentTarget;
+}
+
+export type ExperimentSampleBy = 'conversation' | 'caller' | 'request';
+export type ExperimentStreamFilter = 'any' | 'stream' | 'non_stream';
+export type ExperimentSourceFilter = 'interactive' | 'batch' | 'any';
+
+/** The APIs an experiment may copy requests from, in the order the console lists them. */
+export const EXPERIMENT_SURFACES = ['chat', 'completions', 'messages', 'responses'] as const;
+export type ExperimentSurface = (typeof EXPERIMENT_SURFACES)[number];
+
+/**
+ * The APIs whose requests a target of this mode can take. The Messages API
+ * sends each request to one route, without a router, so a router target
+ * takes requests from every API but Messages.
+ */
+export function surfacesServedBy(mode: ExperimentTarget['mode']): ExperimentSurface[] {
+  return EXPERIMENT_SURFACES.filter((surface) => mode !== 'router' || surface !== 'messages');
+}
+
+/**
+ * Which sampled requests an experiment may run in shadow. An empty
+ * `include_roles` takes every role; `surfaces` names the APIs whose requests
+ * may be copied.
+ */
+export interface ExperimentFilters {
+  include_roles: Role[];
+  exclude_roles: Role[];
+  exclude_users: string[];
+  exclude_projects: string[];
+  exclude_organizations: string[];
+  research_consent_only: boolean;
+  stream: ExperimentStreamFilter;
+  source: ExperimentSourceFilter;
+  max_prompt_chars: number | null;
+  surfaces: ExperimentSurface[];
+}
+
+/**
+ * How much an experiment may run in shadow; `null` is no cap. `max_in_flight`
+ * counts the shadows one gateway process runs at once; the daily caps count
+ * the shadows of the current UTC day across processes.
+ */
+export interface ExperimentCaps {
+  max_in_flight: number;
+  daily_budget_usd: number | null;
+  daily_requests: number | null;
+  timeout_s: number;
+}
+
+/** An experiment's shadows since the start of the current UTC day. */
+export interface ExperimentSpend {
+  cost_usd: number;
+  copied: number;
+}
+
+/**
+ * Why an experiment runs nothing in shadow now: `stopped`, `expired`,
+ * `experiments_disabled` (the kill switch is off), `variant_unavailable`
+ * (`variant_problem` says why) or `snapshot_stale` (the process has not read
+ * the experiments for a minute).
+ */
+export type ExperimentInactiveReason =
+  | 'stopped'
+  | 'expired'
+  | 'experiments_disabled'
+  | 'variant_unavailable'
+  | 'snapshot_stale';
+
+/** One experiment as stored, and what the gateway does with it now. */
+export interface Experiment {
+  experiment_id: string;
+  name: string;
+  notes: string;
+  source_model: string;
+  variant: ExperimentVariant;
+  rate: number;
+  sample_by: ExperimentSampleBy;
+  salt: string;
+  filters: ExperimentFilters;
+  caps: ExperimentCaps;
+  priority: 'lowest' | 'faithful';
+  store_text: boolean;
+  state: 'running' | 'stopped';
+  expires_at: string;
+  allow_shared_capacity: boolean;
+  version: number;
+  created_at: string | null;
+  created_by: string | null;
+  updated_at: string | null;
+  updated_by: string | null;
+  /** Whether the process that answered runs the experiment's samples in shadow now. */
+  active: boolean;
+  inactive_reason: ExperimentInactiveReason | string | null;
+  variant_problem: string | null;
+  /**
+   * What to know before running it: `new_upstream`, `staging_target`,
+   * `text_not_stored`, `circuit_open` and `unpriced_target`.
+   */
+  warnings: string[];
+  /** The endpoint ids a shadow may be sent to now. */
+  shadow_endpoints: string[];
+  /** The per-process in-flight cap the experiment runs with (2 at most with shared capacity). */
+  effective_max_in_flight: number;
+  /** Whether the process that answered runs the stored version. */
+  applied_here: boolean;
+  /**
+   * The writes of the experiment's shadows that the answering process's
+   * isolation guards stopped since it started, by kind (`api_log`, `spend`,
+   * `shared_spend`, `response_save`, `rejection`). Each is a wiring fault to
+   * report; none should ever happen.
+   */
+  isolation_breaches: Record<string, number>;
+  /** Null when the spend could not be read. */
+  spend_today: ExperimentSpend | null;
+}
+
+/** A stored experiment this release cannot read. It never runs; delete it. */
+export interface UnreadableExperiment {
+  experiment_id: string;
+  reason: string;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+/** The global experiment settings: the kill switch and two limits. */
+export interface ExperimentSettings {
+  enabled: boolean;
+  /** Shadows one gateway process runs at once, over every experiment. */
+  max_in_flight: number;
+  /** How many days results are kept. */
+  retention_days: number;
+}
+
+/** What an experiment may be set to, for the form. */
+export interface ExperimentLimits {
+  max_experiments: number;
+  max_running_per_source: number;
+  default_expiry_days: number;
+  max_expiry_days: number;
+  max_in_flight: number;
+  shared_capacity_max_in_flight: number;
+  max_timeout_s: number;
+  /** Whether the deployment keeps full content, without which no text is stored. */
+  text_storage_available: boolean;
+}
+
+export interface ListExperimentsResponse {
+  settings: ExperimentSettings;
+  /** False when the process that answered has not read the experiments for a minute. */
+  snapshot_fresh: boolean;
+  experiments: Experiment[];
+  unreadable: UnreadableExperiment[];
+  limits: ExperimentLimits;
+}
+
+/**
+ * Create or replace one experiment. `expected_version` is the version the edit
+ * started from, or `null` to create an experiment that does not exist yet. A
+ * `null` `salt` or `expires_at` keeps the stored one (a new experiment gets a
+ * fresh salt and runs for the default expiry).
+ */
+export interface SaveExperimentPayload {
+  expected_version: number | null;
+  name: string;
+  notes: string;
+  source_model: string;
+  variant: ExperimentVariant;
+  rate: number;
+  sample_by: ExperimentSampleBy;
+  salt: string | null;
+  filters: ExperimentFilters;
+  caps: ExperimentCaps;
+  priority: 'lowest' | 'faithful';
+  store_text: boolean;
+  state: 'running' | 'stopped';
+  expires_at: string | null;
+  allow_shared_capacity: boolean;
+}
+
+export interface DeleteExperimentResponse {
+  experiment_id: string;
+  deleted: boolean;
+  /** False when the experiment had more results than one request deletes; the retention job removes the rest. */
+  results_deleted: boolean;
+}
+
+/** One arm's distribution of a measurement. */
+export interface ExperimentArmStats {
+  n: number;
+  mean: number | null;
+  p50: number | null;
+  p90: number | null;
+  p99: number | null;
+}
+
+/** The paired difference, shadow minus the user's request, over the samples both served. */
+export interface ExperimentDeltaStats {
+  n: number;
+  mean: number | null;
+  median: number | null;
+  ci95_low: number | null;
+  ci95_high: number | null;
+}
+
+export interface ExperimentMetric {
+  primary: ExperimentArmStats;
+  shadow: ExperimentArmStats;
+  delta: ExperimentDeltaStats;
+}
+
+export interface ExperimentBreakdownRow {
+  key: string | null;
+  samples: number;
+  both_ok: number;
+  primary_failed: number;
+  shadow_failed: number;
+  declined: number;
+  latency_delta_ms: number | null;
+  ttft_delta_ms: number | null;
+}
+
+export interface ExperimentBucket {
+  start: string;
+  samples: number;
+  declined: number;
+  shadow_ok: number;
+  shadow_failed: number;
+  primary_failed: number;
+  both_ok: number;
+  primary_latency_p50: number | null;
+  shadow_latency_p50: number | null;
+  primary_ttft_p50: number | null;
+  shadow_ttft_p50: number | null;
+}
+
+/** How many samples one version of an experiment took, and when. */
+export interface ExperimentVersionCount {
+  version: number;
+  samples: number;
+  first_at: string;
+  last_at: string;
+}
+
+/** The windows a summary covers, in hours. */
+export const EXPERIMENT_SUMMARY_HOURS = [1, 6, 24, 168, 720] as const;
+export type ExperimentSummaryHours = (typeof EXPERIMENT_SUMMARY_HOURS)[number];
+
+/**
+ * The comparison of one experiment's two arms over a window. The window starts
+ * `hours` ago, or when the experiment was created if that is later.
+ * `generated_at` says how old a cached summary is. `version` is the version
+ * the summary was narrowed to, or null for every version; `versions` lists the
+ * versions that took samples in the window.
+ */
+export interface ExperimentSummary {
+  experiment_id: string;
+  version: number | null;
+  versions: ExperimentVersionCount[];
+  hours: number;
+  since: string;
+  until: string;
+  bucket_seconds: number;
+  generated_at: string;
+  counts: {
+    sampled: number;
+    declined: number;
+    copied: number;
+    primary_missing: number;
+    shadow_missing: number;
+  };
+  outcomes: {
+    both_ok: number;
+    primary_ok_shadow_failed: number;
+    primary_failed_shadow_ok: number;
+    both_failed: number;
+    aborted: number;
+  };
+  success: {
+    n: number;
+    primary_rate: number | null;
+    shadow_rate: number | null;
+    delta: number | null;
+    ci95_low: number | null;
+    ci95_high: number | null;
+  };
+  /** By measurement: `latency_ms`, `ttft_ms`, `completion_tokens`, `response_chars`, `cost_usd`. */
+  metrics: Record<string, ExperimentMetric>;
+  answers: { compared: number; identical: number; finish_reasons_differ: number };
+  cost: { shadow_usd: number; primary_usd: number };
+  declines: Array<{ reason: string | null; count: number }>;
+  shadow_statuses: Array<{ status: string | null; error_class: string | null; count: number }>;
+  /** By dimension: `surface`, `stream`, `primary_endpoint`, `shadow_endpoint`. */
+  breakdowns: Record<string, ExperimentBreakdownRow[]>;
+  buckets: ExperimentBucket[];
+}
+
+/** What a page of samples can be narrowed to. */
+export type ExperimentOutcomeFilter =
+  | 'all'
+  | 'both_ok'
+  | 'shadow_failed'
+  | 'primary_failed'
+  | 'both_failed'
+  | 'declined'
+  | 'aborted'
+  | 'incomplete'
+  | 'answers_differ';
+
+/** What the user's request did for one sample: the answer the user got. */
+export interface ExperimentPrimaryArm {
+  status_code: number | null;
+  endpoint_id: string | null;
+  served_model_id: string | null;
+  latency_ms: number | null;
+  ttft_ms: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  reasoning_tokens: number | null;
+  cache_read_tokens: number | null;
+  cost_usd: number | null;
+  finish_reason: string | null;
+  error: string | null;
+  response_chars: number | null;
+}
+
+/** What the shadow did for one sample; `status` is how it ended. */
+export interface ExperimentShadowArm extends ExperimentPrimaryArm {
+  status: string | null;
+  error_class: string | null;
+  started_after_ms: number | null;
+}
+
+/**
+ * One sampled request, both arms side by side. `shadow_request_id` names the
+ * sample; `primary_request_id` is the user's request id in the request log,
+ * null until it is known. `target_*` describe an engine variant's target, as
+ * the sample ran it.
+ */
+export interface ExperimentSample {
+  id: number;
+  created_at: string;
+  experiment_version: number;
+  variant_kind: string;
+  shadow_request_id: string;
+  primary_request_id: string | null;
+  source_model: string;
+  surface: string;
+  stream: boolean;
+  request_source: string | null;
+  user_id: string | null;
+  credential_owner_id: string | null;
+  role: string | null;
+  prompt_chars: number | null;
+  decline_reason: string | null;
+  target_mode: string | null;
+  target_model: string | null;
+  target_route_id: string | null;
+  primary: ExperimentPrimaryArm;
+  shadow: ExperimentShadowArm;
+  /** Compares the two answers' keyed hashes; null unless both arms answered. */
+  answers_identical: boolean | null;
+  has_text: boolean;
+  /** Returned only by {@link getExperimentPair}, where any text was kept. */
+  text?: {
+    prompt: string | null;
+    primary_response: string | null;
+    shadow_response: string | null;
+  } | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface ExperimentSamplesResponse {
+  experiment_id: string;
+  samples: ExperimentSample[];
+  next_cursor: string | null;
+}
+
+function experimentPath(experimentId: string, rest = ''): string {
+  return `${EXPERIMENTS_PATH}/${encodeURIComponent(experimentId)}${rest}`;
+}
+
+/** The password, only when one was given: an empty one says a code or a fresh single sign-on confirms. */
+function withPassword(password: string | undefined): { password?: string } {
+  return password !== undefined ? { password } : {};
+}
+
+/** Every experiment, the global settings, the unreadable rows, and the form's limits. */
+export async function listExperiments(): Promise<ListExperimentsResponse> {
+  const resp = await fetchWithAuth(API_BASE, EXPERIMENTS_PATH);
+  return jsonOrThrow<ListExperimentsResponse>(resp);
+}
+
+/**
+ * Change some of the global settings. Turning experiments on, or raising a
+ * limit, answers `ADMIN_CONFIRMATION_REQUIRED` until it is sent with `password`.
+ */
+export async function updateExperimentSettings(
+  changes: Partial<ExperimentSettings>,
+  password?: string,
+): Promise<ExperimentSettings> {
+  const resp = await fetchWithAuth(API_BASE, `${EXPERIMENTS_PATH}/settings`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...changes, ...withPassword(password) }),
+  });
+  return jsonOrThrow<ExperimentSettings>(resp);
+}
+
+export async function getExperiment(experimentId: string): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId));
+  return jsonOrThrow<Experiment>(resp);
+}
+
+/**
+ * Create an experiment, or replace the version `payload.expected_version` names
+ * (409 when it changed). A save that starts the experiment, or runs more, or
+ * something else, in shadow answers `ADMIN_CONFIRMATION_REQUIRED` until it is
+ * sent with `password`.
+ */
+export async function saveExperiment(
+  experimentId: string,
+  payload: SaveExperimentPayload,
+  password?: string,
+): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, ...withPassword(password) }),
+  });
+  return jsonOrThrow<Experiment>(resp);
+}
+
+/** Stop an experiment; never asks for confirmation. */
+export async function stopExperiment(experimentId: string): Promise<Experiment> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, '/stop'), {
+    method: 'POST',
+  });
+  return jsonOrThrow<Experiment>(resp);
+}
+
+/** Delete an experiment (or an unreadable row) and its results; never asks for confirmation. */
+export async function deleteExperiment(experimentId: string): Promise<DeleteExperimentResponse> {
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId), { method: 'DELETE' });
+  return jsonOrThrow<DeleteExperimentResponse>(resp);
+}
+
+/**
+ * Compare an experiment's two arms over the last `hours`. `version` counts only
+ * the samples taken under that version; `refresh` skips the 20-second cache.
+ */
+export async function getExperimentSummary(
+  experimentId: string,
+  {
+    hours = 24,
+    version = null,
+    refresh = false,
+  }: { hours?: ExperimentSummaryHours; version?: number | null; refresh?: boolean } = {},
+): Promise<ExperimentSummary> {
+  const params = new URLSearchParams({ hours: String(hours) });
+  if (version !== null) params.set('version', String(version));
+  if (refresh) params.set('refresh', 'true');
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/summary?${params}`));
+  return jsonOrThrow<ExperimentSummary>(resp);
+}
+
+/** A page of an experiment's samples, newest first, without their text. */
+export async function listExperimentPairs(
+  experimentId: string,
+  {
+    outcome = 'all',
+    limit,
+    cursor,
+    hours,
+    version = null,
+  }: {
+    outcome?: ExperimentOutcomeFilter;
+    limit?: number;
+    cursor?: string | null;
+    hours?: number;
+    version?: number | null;
+  } = {},
+): Promise<ExperimentSamplesResponse> {
+  const params = new URLSearchParams({ outcome });
+  if (limit !== undefined) params.set('limit', String(limit));
+  if (cursor) params.set('cursor', cursor);
+  if (hours !== undefined) params.set('hours', String(hours));
+  if (version !== null) params.set('version', String(version));
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/pairs?${params}`));
+  return jsonOrThrow<ExperimentSamplesResponse>(resp);
+}
+
+/** One sample, by its shadow's request id, with its text if any was kept. */
+export async function getExperimentPair(
+  experimentId: string,
+  shadowRequestId: string,
+): Promise<ExperimentSample> {
+  const params = new URLSearchParams({ shadow_request_id: shadowRequestId });
+  const resp = await fetchWithAuth(API_BASE, experimentPath(experimentId, `/pair?${params}`));
+  return jsonOrThrow<ExperimentSample>(resp);
+}
+
 export async function listRoutewiseSettings(
   modelId: string,
 ): Promise<ListRoutewiseSettingsResponse> {
@@ -3304,7 +4133,13 @@ interface UpdateProviderRoutePayload {
   concurrency_limit?: number | null;
 }
 
+/**
+ * A routing policy the console can set. A model's `strategy` can also name a
+ * router only its catalog entry sets (`nimbus`), which the console shows but
+ * does not set.
+ */
 export type ProviderRouteStrategy = 'fixed' | 'routewise';
+
 export type ProviderRouteType = 'quota' | 'concurrency' | 'on_demand';
 
 interface CreateProviderRoutePayload {

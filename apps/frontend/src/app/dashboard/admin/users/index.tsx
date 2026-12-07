@@ -31,6 +31,7 @@ import { useBulkCostHistory } from './hooks/useUserCostHistory';
 import { useBulkTurnAverages } from './hooks/useUserTurnAverages';
 import { useBulkAskQuestionFractions } from './hooks/useUserAskQuestionFractions';
 import { useBulkAutomationScores } from './hooks/useUserAutomationScores';
+import { useBulkUserLabels } from './hooks/useUserLabels';
 import { compareByScore } from './lib/automation';
 import { DEFAULT_FILTER_STATE, filterStateFromUrl, filterStateToUrl } from './lib/filterTypes';
 import { useOrganizations } from './hooks/useOrganizations';
@@ -261,6 +262,9 @@ export default function UsersTab() {
   const turnAverages = turnQuery.data ?? {};
   const askQuestionQuery = useBulkAskQuestionFractions(userIds);
   const askQuestionFractions = askQuestionQuery.data ?? {};
+  // Labels show only in the comfortable view, so the compact one need not fetch them.
+  const labelsQuery = useBulkUserLabels(userIds, density === 'comfortable');
+  const userLabels = labelsQuery.data ?? {};
 
   // Automation score (human vs. script) is computed on demand: the admin clicks
   // the "Automation" column header to run it for the current page, then can
@@ -385,7 +389,7 @@ export default function UsersTab() {
   };
 
   return (
-    <div className="mt-6 space-y-4">
+    <div className="space-y-4">
       <SummaryCards onCardClick={onCardClick} activeView={filterState.view} />
 
       <UserTagsPanel
@@ -471,6 +475,7 @@ export default function UsersTab() {
               turnAverages={turnAverages}
               askQuestionFractions={askQuestionFractions}
               automationScores={automationScores}
+              userLabels={userLabels}
               scoreState={scoreState}
               scoreSortDir={scoreSortDir}
               onScoreHeader={onScoreHeader}

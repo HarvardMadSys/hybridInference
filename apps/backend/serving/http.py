@@ -241,6 +241,26 @@ async def read_body(resp: Any, limit: int | None = None) -> bytes:
     return b"".join(chunks)
 
 
+async def read_at_most(resp: Any, limit: int) -> bytes:
+    """Read a response body to its end, but no more than ``limit + 1`` bytes.
+
+    For a caller that refuses a body longer than ``limit`` itself, after it has
+    looked at the status: a result longer than ``limit`` says the body was.
+    ``StreamReader.read(n)`` alone is not enough, because it returns what has
+    arrived so far, which is only the start of a body that arrives in several
+    reads.
+    """
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in resp.content.iter_chunked(_READ_CHUNK_BYTES):
+        piece = chunk[: limit + 1 - size]
+        chunks.append(piece)
+        size += len(piece)
+        if size > limit:
+            break
+    return b"".join(chunks)
+
+
 async def read_error_text(resp: Any, limit: int | None = None) -> str:
     """Return the start of an error response's body as text: at most ``limit`` bytes.
 
@@ -582,6 +602,33 @@ class AsyncHTTPClient:
         async with session.post(
             url,
             json=json,
+            headers=headers,
+            timeout=connect_bounded(timeout) if timeout is not None else _aiohttp_sentinel,
+        ) as resp:
+            if resp.status >= 400:
+                from contextlib import suppress
+
+                error_body = ""
+                with suppress(Exception):
+                    error_body = await read_error_text(resp)
+                raise _upstream_status_error(resp, error_body)
+            from typing import cast
+
+            body = await read_body(resp, max_body_bytes)
+            return cast("dict[str, Any]", await _json_from_body(resp, body))
+
+    async def json_get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: aiohttp.ClientTimeout | None = None,
+        max_body_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Send a GET request and return its JSON body; errors as in :meth:`json_post`."""
+        session = await self._ensure_session()
+        async with session.get(
+            url,
             headers=headers,
             timeout=connect_bounded(timeout) if timeout is not None else _aiohttp_sentinel,
         ) as resp:

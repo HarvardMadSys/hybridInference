@@ -211,6 +211,7 @@ class ConfigEntry:
     minimum: float | None = None
     maximum: float | None = None
     #: A switch read as ``value != "0"``: stored as ``1``/``0``, not ``true``/``false``.
+    #: Values from elsewhere (the environment) are read through :func:`flag_form`.
     flag: bool = False
     #: The key whose value applies while this one is empty.
     fallback_key: str | None = None
@@ -242,6 +243,23 @@ def parse_bool(raw: str) -> bool:
     if word in FALSE_WORDS:
         return False
     raise ValueError(raw)
+
+
+def flag_form(raw: str) -> str:
+    """Return a switch's value as its readers compare it, ``value != "0"``.
+
+    A switch (``ConfigEntry.flag``) is stored as ``1``/``0``, but a value from
+    the environment, and the row imported from it, is spelled as the operator
+    wrote it: compared with ``"0"``, ``false``, ``off`` or ``no`` turned the
+    switch on. A boolean spelling becomes ``1`` or ``0``; any other value is
+    returned unchanged.
+    """
+    word = raw.strip().lower()
+    if word in FALSE_WORDS:
+        return "0"
+    if word in TRUE_WORDS:
+        return "1"
+    return raw
 
 
 def _auth_secret_required(context: RequirementContext) -> bool:
@@ -2093,6 +2111,25 @@ def register_config_entries(entries: Iterable[ConfigEntry]) -> None:
 def extension_entry(key: str) -> ConfigEntry | None:
     """Read an extension declaration without importing providers or configuration."""
     return _EXTENSION_ENTRIES.get(key)
+
+
+_STATIC_SWITCHES = frozenset(entry.key for entry in _STATIC_ENTRIES if entry.flag)
+
+
+def is_switch(key: str) -> bool:
+    """Return whether *key* is a switch (``ConfigEntry.flag``), without building the registry.
+
+    Every setting read asks this, including the ones read while modules are still
+    importing: logging reads ``LOG_LEVEL`` and ``LOG_FORMAT`` when the first module
+    asks for a logger. :func:`static_entries` imports the provider adapters, which
+    ask for a logger themselves, so building it then left
+    ``serving.adapters.dynamic_keys`` half imported and the gateway did not start.
+    A switch is a built-in entry or an extension's. The provider key entries
+    :func:`static_entries` adds are never switches, and an extension cannot take a
+    built-in key.
+    """
+    entry = _EXTENSION_ENTRIES.get(key)
+    return entry.flag if entry is not None else key in _STATIC_SWITCHES
 
 
 @lru_cache(maxsize=1)

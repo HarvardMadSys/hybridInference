@@ -62,11 +62,12 @@ items from here, so whatever coordinates the processes lives in SQL:
   insert happen in one transaction, so concurrent creates cannot pass a cap
   together.
 - **Lock order**: claims, heartbeats and user deletes take model advisory locks
-  in sorted order before row locks; a claim then takes per-user claim locks in
-  sorted order. Admission takes the user admission lock before any row lock.
-  Worker writes lock a batch before its item, and several batch rows in id
-  order. No transaction reverses a shared lock order, so two transactions
-  cannot wait on each other in a cycle.
+  in sorted order before row locks; a claim then locks the batches it serves
+  in id order, and the users' ``batch_user_state`` rows in user id order.
+  Admission takes the user admission lock before any row lock. Worker writes
+  lock a batch before its item, and several batch rows in id order. No
+  transaction reverses a shared lock order, so two transactions cannot wait on
+  each other in a cycle.
 
 The tables come from the schema migrations (:mod:`migrations`).
 """
@@ -78,6 +79,7 @@ import base64
 import contextlib
 import json
 import math
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -274,8 +276,10 @@ ACTIVE_BATCH_STATUSES: frozenset[str] = frozenset({"validating", "in_progress", 
 #: Item error codes that may pass when the request is sent again. The rest
 #: (``invalid_request``, ``forbidden``, ``model_not_found``, ``batch_failed``,
 #: ``batch_expired``) would fail the same way, or never ran at all.
+#: ``model_queued`` is a request whose model was still waiting for capacity
+#: upstream when the batch's window closed.
 RETRYABLE_ITEM_ERROR_CODES: frozenset[str] = frozenset(
-    {"timeout", "upstream_error", "service_unavailable", "rate_limited"}
+    {"timeout", "upstream_error", "service_unavailable", "model_queued", "rate_limited"}
 )
 
 #: How long an idempotency record outlives the batch's end (or its deletion).
@@ -377,10 +381,14 @@ def display_status_sql(alias: str) -> str:
     status matches exactly the batches listed with it: a file batch is
     ``validating`` until its input is checked, ``finalizing`` (or
     ``cancelling``) while its result files are sealed, and shows its final
-    status only once they are published; any other batch shows its status.
+    status only once they are published; any other batch shows its status,
+    except ``in_progress`` while requests run after it expired or failed.
     """
     return f"""(CASE
-        WHEN {alias}.api_surface <> '{SURFACE_OPENAI_FILE}' THEN {alias}.status
+        WHEN {alias}.api_surface <> '{SURFACE_OPENAI_FILE}' THEN
+            CASE WHEN {alias}.phase = '{PHASE_RUNNABLE}' AND {alias}.schema_version >= 2
+                      AND {alias}.status IN ('expired', 'failed')
+                 THEN 'in_progress' ELSE {alias}.status END
         WHEN {alias}.phase = '{PHASE_VALIDATING}' THEN
             CASE WHEN {alias}.status = 'cancelling' THEN 'cancelling' ELSE 'validating' END
         WHEN {alias}.phase = '{PHASE_SEALING}' THEN
@@ -705,11 +713,14 @@ _CLAIM_TOUCH_USERS_SQL = """
 
 _NEXT_SEQ_SQL = "SELECT nextval('batch_claim_seq') AS seq FROM generate_series(1, $1)"
 
-# The batch of an item, locked before the item itself (see the lock order).
+# The batch of an item, locked before the item itself (see the lock order). A
+# batch being deleted is not found: a worker's late write to it is a no-op, as
+# it is once the rows are gone, and never seals it or queues its webhook.
 _LOCK_ITEM_BATCH_SQL = """
     SELECT id, status, user_id
     FROM batch_jobs
     WHERE id = (SELECT batch_id FROM batch_items WHERE id = $1)
+      AND delete_requested_at IS NULL
     FOR NO KEY UPDATE
 """
 
@@ -2168,6 +2179,15 @@ class BatchStore:
                 "WHERE adopted_by_batch_id = $1 AND deleted_at IS NULL",
                 batch_id,
             )
+            # So do its output and error files (manifests, no bytes): hidden now,
+            # not when the rows are finally removed, which a download or a large
+            # batch can put off. A sealer publishing new ones checks the mark
+            # under this batch's lock.
+            await conn.execute(
+                "UPDATE batch_files SET deleted_at = now() "
+                "WHERE batch_id = $1 AND kind IN ('output', 'error') AND deleted_at IS NULL",
+                batch_id,
+            )
             reading = await conn.fetchval(
                 "SELECT (SELECT read_lease_until > clock_timestamp() FROM batch_jobs WHERE id = $1) "
                 "OR EXISTS (SELECT 1 FROM batch_read_leases "
@@ -2446,8 +2466,7 @@ class BatchStore:
             )
             await conn.execute(
                 _CLAIM_TOUCH_USERS_SQL,
-                users_in_order,
-                seqs[len(batches_in_order) :],
+                *_users_in_lock_order(users_in_order, seqs[len(batches_in_order) :]),
             )
         return [
             {
@@ -3390,15 +3409,22 @@ class BatchStore:
         return _batch_row(row)
 
     async def fail_validation(
-        self, *, batch_id: str, worker_id: str | None, errors: dict[str, Any]
+        self,
+        *,
+        batch_id: str,
+        worker_id: str | None,
+        errors: dict[str, Any] | None,
+        error: dict[str, Any] | None = None,
     ) -> bool:
         """Fail a batch whose input did not validate: nothing of it ever runs.
 
         Its staged items are removed, it counts no request, and it is final
-        (``failed``) with ``validation_error`` holding the problems found. A
-        batch cancelled or expired while it was validated ends that way
-        instead (``errors`` is then ignored). With ``worker_id`` None, as from
-        the sweep, any lease is taken over.
+        (``failed``) with ``validation_error`` holding the problems found, or
+        with ``error`` saying why the whole batch failed when the input was
+        never judged (its key no longer authenticates). A batch cancelled or
+        expired while it was validated ends that way instead (``errors`` and
+        ``error`` are then ignored). With ``worker_id`` None, as from the
+        sweep, any lease is taken over.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
@@ -3421,12 +3447,15 @@ class BatchStore:
                 SET request_count = 0, completed_count = 0, failed_count = 0,
                     cancelled_count = 0, expired_count = 0,
                     validation_error = CASE WHEN $2 = 'failed' THEN $3::jsonb END,
+                    error = CASE WHEN $2 = 'failed' THEN COALESCE($4::jsonb, error)
+                                 ELSE error END,
                     phase = 'runnable', work_owner = NULL, work_expires_at = NULL
                 WHERE id = $1
                 """,
                 batch_id,
                 final,
                 _dump_json(errors),
+                _dump_json(error),
             )
             await self._finalize(conn, batch_id, final)
         return True
@@ -4356,11 +4385,21 @@ def _dump_json(value: Any) -> str | None:
 
     Ordinary values retain their JSONB shape. A value containing a NUL uses a
     versioned JSON-array envelope because PostgreSQL JSONB cannot represent
-    U+0000, even as an escape.
+    U+0000, even as an escape. An unpaired UTF-16 surrogate, which PostgreSQL
+    refuses too, is replaced by U+FFFD.
     """
     if value is None:
         return None
     encoded = json.dumps(value)
+    # ``json.dumps`` escapes a character beyond the BMP as a surrogate pair, so
+    # text without ``\ud`` holds no surrogate. A lone one comes from text cut
+    # inside a pair -- a provider's error message truncated in UTF-16 units --
+    # and would make the write fail, leaving the request to run again at every
+    # lease. Such a character is replaced, as a UTF-8 decoder replaces an
+    # invalid sequence.
+    if "\\ud" in encoded and _has_lone_surrogate(value):
+        value = _without_lone_surrogates(value)
+        encoded = json.dumps(value)
     # ``json.dumps`` writes a U+0000 anywhere in the value as the escape
     # ``\u0000``, so text without that escape holds none: walking the value
     # (slow, for a large result) is needed only when the text has it.
@@ -4368,6 +4407,55 @@ def _dump_json(value: Any) -> str | None:
         payload = base64.b64encode(encoded.encode("utf-8")).decode("ascii")
         return json.dumps([_JSON_ENVELOPE_MARKER, payload])
     return encoded
+
+
+#: A surrogate code point. ``json.loads`` joins an escaped pair into one
+#: character, so one left in a decoded string is unpaired.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _has_lone_surrogate(value: Any) -> bool:
+    """Whether a string anywhere in *value*, a key included, holds an unpaired surrogate."""
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _SURROGATE.search(current):
+                return True
+        elif isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+        elif isinstance(current, list | tuple):
+            stack.extend(current)
+    return False
+
+
+def _without_lone_surrogates(value: Any) -> Any:
+    """A copy of *value* with every unpaired surrogate in its strings replaced by U+FFFD."""
+    if isinstance(value, str):
+        return _SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {
+            _without_lone_surrogates(key): _without_lone_surrogates(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return [_without_lone_surrogates(item) for item in value]
+    return value
+
+
+def _users_in_lock_order(users_in_order: list[str], seqs: list[int]) -> tuple[list[str], list[int]]:
+    """The users a claim served, by user id, each with the seq of its place in the service order.
+
+    Their ``batch_user_state`` rows are locked in the order they are upserted.
+    Claims for different models run at once and may serve the same users in
+    opposite orders: in service order, each could hold one user's row while
+    waiting for another's that the other holds, and PostgreSQL would fail one
+    of them as a deadlock. The seqs still record the service order.
+    """
+    seq_of = dict(zip(users_in_order, seqs, strict=True))
+    ordered = sorted(seq_of)
+    return ordered, [seq_of[user] for user in ordered]
 
 
 def _dump_request(item: dict[str, Any]) -> str | None:

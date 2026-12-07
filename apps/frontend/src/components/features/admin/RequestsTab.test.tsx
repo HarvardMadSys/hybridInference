@@ -228,7 +228,7 @@ describe('RequestsTab row expansion', () => {
     await screen.findByText('gpt-4o-mini');
     expect(getRecentRequestsPerformance).toHaveBeenCalledWith({
       // The panel's own window, not the tab's 7d default.
-      days: 1,
+      hours: 1,
       userId: undefined,
       modelId: undefined,
       requestType: undefined,
@@ -238,7 +238,7 @@ describe('RequestsTab row expansion', () => {
     });
 
     // The lookback re-scopes the list but not the summary: TTFT and decode
-    // throughput are read over the panel's fixed day whatever the tab shows.
+    // throughput are read over the panel's own hour whatever the tab shows.
     chooseOption('Lookback window', '30d');
     await waitFor(() =>
       // days is the 7th positional argument of listRecentRequests.
@@ -250,7 +250,7 @@ describe('RequestsTab row expansion', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() =>
       expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
-        expect.objectContaining({ days: 1, refresh: true }),
+        expect.objectContaining({ hours: 1, refresh: true }),
       ),
     );
   });
@@ -587,6 +587,56 @@ describe('RequestsTab client disconnect classification', () => {
     expect(unmarked).toHaveLength(1);
     expect(unmarked[0].className).toContain('red');
     expect(unmarked[0].className).not.toContain('amber');
+  });
+
+  it('badges a model-queued 503 as a wait, and any other 503 as an error', async () => {
+    // An on-demand model waiting for a GPU answers 503 "model queued": nothing
+    // ran and the batch worker retries it with the attempt unspent. A batch
+    // waiting an hour logged a red row per try and read as a failing batch.
+    vi.mocked(listRecentRequests).mockResolvedValue({
+      requests: [
+        makeRequest({
+          request_id: 'req_queued',
+          status_code: 503,
+          error:
+            'UpstreamModelQueued: 503, message=\'Service Unavailable\' | upstream_body={"error": {}}',
+        }),
+        makeRequest({
+          request_id: 'req_other_503',
+          status_code: 503,
+          error: "ClientResponseError: 503, message='Service Unavailable'",
+        }),
+      ],
+      total: 2,
+      limit: 50,
+      offset: 0,
+    });
+    render(<RequestsTab />);
+
+    const queued = await screen.findByTitle(/^Model queued for capacity/);
+    expect(queued).toHaveTextContent('503 · queued');
+    expect(queued.className).toContain('violet');
+    expect(queued.className).not.toContain('red');
+
+    const other = screen.getByText('503');
+    expect(other.className).toContain('red');
+    expect(other.getAttribute('title')).toBeNull();
+
+    // Nor is the error line under the model drawn as a failure.
+    const queuedLine = screen.getByTitle(/^UpstreamModelQueued:/);
+    expect(queuedLine.className).toContain('violet');
+    expect(queuedLine.className).not.toContain('red');
+    expect(screen.getByTitle(/^ClientResponseError: 503/).className).toContain('red');
+  });
+
+  it('lists the model-queued rows on their own', async () => {
+    render(<RequestsTab />);
+    await screen.findAllByText('gpt-4o-mini');
+
+    chooseOption('Filter by outcome', 'Model queued');
+    await waitFor(() =>
+      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
+    );
   });
 });
 

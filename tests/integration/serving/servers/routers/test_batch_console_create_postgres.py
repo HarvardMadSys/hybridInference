@@ -917,6 +917,33 @@ async def test_a_disabled_or_hidden_model_is_refused_like_an_unknown_one(gateway
     assert (await preflight(gw, bob, bob_file["id"])).json()["valid"] is True
 
 
+async def test_the_check_reads_model_access_as_the_run_key_does(gateway):
+    # The key a batch runs under may narrow the account's models (its own
+    # allowlist, its project's). The check and the model list read the
+    # account's alone, so they passed a model the submission then refused.
+    gw, alice = gateway, gateway.users["alice"]
+    async with gw.pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE api_keys SET allowed_models = $2 WHERE key_hash = $1",
+            alice["key_hash"],
+            [gw.chat.config.id],
+        )
+    try:
+        source = await upload(gw, alice, jsonl([chat_row("a-1", gw.other.config.id)]))
+        report = (await preflight(gw, alice, source["id"])).json()
+        assert report["valid"] is False
+        assert [e["code"] for e in report["errors"]] == ["model_not_found"]
+        catalog = {m["id"] for m in (await context(gw, alice))["models"]["chat"]}
+        assert gw.chat.config.id in catalog
+        assert gw.other.config.id not in catalog
+    finally:
+        async with gw.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE api_keys SET allowed_models = NULL WHERE key_hash = $1",
+                alice["key_hash"],
+            )
+
+
 async def test_access_lost_after_the_preflight_refuses_the_submission(gateway):
     gw, alice = gateway, gateway.users["alice"]
     source = await upload(gw, alice, jsonl([chat_row("r-1", gw.other.config.id)]))

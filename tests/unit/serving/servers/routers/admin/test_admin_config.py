@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,6 +16,13 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
+from serving.config.experiments import (
+    EngineTarget,
+    EngineVariant,
+    Experiment,
+    encode_experiment,
+    setting_key,
+)
 from serving.config.settings import get_settings, settings
 from serving.servers import restart
 from serving.servers.deps import AppServices, verify_admin_access
@@ -1047,6 +1055,112 @@ async def test_a_restore_confirms_every_guarded_runtime_setting(
 
     assert preview.status_code == 200
     assert f"site_settings:{key}" in preview.json()["security_changes"]
+
+
+def _experiment_row(
+    experiment_id: str = "cand",
+    *,
+    key: str | None = None,
+    expires_in: timedelta = timedelta(days=3),
+) -> dict[str, Any]:
+    """A running experiment of ``chat``, as a backup holds its ``site_settings`` row."""
+    experiment = Experiment(
+        experiment_id=experiment_id,
+        name="Candidate",
+        source_model="chat",
+        variant=EngineVariant(EngineTarget(mode="route", model="chat", route_id="candidate")),
+        rate=0.1,
+        salt="salt-1",
+        expires_at=datetime.now(UTC) + expires_in,
+        state="running",
+    )
+    return {
+        "key": key or setting_key(experiment_id),
+        "value": encode_experiment(experiment),
+        "value_type": "json",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"key": "experiments_enabled", "value": "true", "value_type": "bool"},
+        {"key": "experiments_max_in_flight", "value": "256", "value_type": "int"},
+        {"key": "experiments_retention_days", "value": "365", "value_type": "int"},
+        _experiment_row(),
+    ],
+)
+async def test_a_restore_confirms_experiments_and_their_settings(console_admin, setting) -> None:
+    """A backup may not start an experiment unless the administrator confirms."""
+    client, _store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_settings = AsyncMock(return_value=[])
+    bundle = {**_security_bundle(), "site_settings": [setting]}
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.status_code == 200, preview.text
+    assert f"site_settings:{setting['key']}" in preview.json()["security_changes"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "detail"),
+    [
+        ({**_experiment_row(), "value": '{"v": 9}'}, "experiment:cand"),
+        (_experiment_row("elsewhere", key="experiment:cand"), "holds experiment 'elsewhere'"),
+        (_experiment_row(key="experiment:"), "holds experiment 'cand'"),
+    ],
+)
+def test_a_restored_experiment_is_read_as_the_gateway_reads_it(setting, detail) -> None:
+    """A row the gateway could not run is refused, not restored as one that does nothing."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    readable = _experiment_row()
+    assert _validate_site_setting(ConfigBackupSiteSetting(**readable)) == (
+        readable["key"],
+        readable["value"],
+        "json",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(**setting))
+    assert exc_info.value.status_code == 400
+    assert detail in exc_info.value.detail
+
+
+def test_a_restored_experiment_that_would_run_ends_as_a_save_requires() -> None:
+    """A backup cannot start an experiment for longer than a save may; an ended one restores."""
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    for_a_year = _experiment_row(expires_in=timedelta(days=365))
+    with pytest.raises(HTTPException) as exc_info:
+        _validate_site_setting(ConfigBackupSiteSetting(**for_a_year))
+    assert exc_info.value.status_code == 400
+    assert "at most 30 days" in exc_info.value.detail
+
+    # One whose time is up runs nothing, so an older backup restores as it was.
+    ended = _experiment_row(expires_in=-timedelta(days=1))
+    assert _validate_site_setting(ConfigBackupSiteSetting(**ended))[0] == ended["key"]
+
+
+@pytest.mark.asyncio
+async def test_a_restore_reloads_the_experiments() -> None:
+    """What a restore wrote is what runs, not what this process held before."""
+    from serving.servers.routers.admin.config_backup import _refresh_live_caches
+
+    resolver = MagicMock()
+    resolver.load_all = AsyncMock(return_value=True)
+
+    await _refresh_live_caches(AppServices(router=None, experiment_resolver=resolver), None)
+
+    resolver.load_all.assert_awaited_once_with()
 
 
 def refused_detail(response) -> str:

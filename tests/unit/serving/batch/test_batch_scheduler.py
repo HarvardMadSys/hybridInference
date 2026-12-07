@@ -478,6 +478,36 @@ async def test_notify_wakes_an_idle_loop(worker):
     await until(lambda: store.count("completed") == 3)
 
 
+async def test_a_failed_hand_back_while_pausing_leaves_nothing_counted_as_running(worker):
+    # Paused while its claim was in flight, the worker hands the claimed items
+    # straight back. One whose hand-back failed stayed counted as running here:
+    # every heartbeat renewed its lease and this process never claimed it
+    # again, so it never ran while the process lived. Forgotten, its lease runs
+    # out and another claim takes it.
+    scheduler: BatchScheduler | None = None
+
+    class PausingStore(FakeStore):
+        async def claim_items(self, **options):
+            claimed = await super().claim_items(**options)
+            scheduler.pause_claims()
+            return claimed
+
+        async def release_item(self, **options):
+            self.calls["release_item"] += 1
+            raise ConnectionError("the store is unreachable")
+
+    store = PausingStore()
+    store.add(2)
+    scheduler = worker(store)
+
+    await scheduler._top_up("m1", batch_config_module.batch_config(), scheduler._clock(), None)
+
+    assert store.calls["release_item"] == 2
+    assert scheduler._in_flight == {}
+    assert not scheduler._running
+    assert not scheduler._owner_running
+
+
 async def test_runs_no_more_than_the_models_cap(worker, dispatch):
     store = FakeStore()
     store.add(6)
@@ -1224,6 +1254,139 @@ async def test_an_item_whose_model_has_a_batch_route_runs(worker, dispatch):
     await until(lambda: store.count("completed") == 1)
 
     assert len(dispatch.calls) == 1
+
+
+# -- lab routes switched off: paused, not unavailable ----------------------------------
+
+
+def _lab_route_table(model: str, *, on: bool, choice: bool | None = None) -> Any:
+    """A router whose only route for *model* is a lab route on machine ``lab-a``."""
+    from routing.routers import FixedRouter
+    from serving.adapters.base import ModelConfig
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachineResolver
+
+    adapter = types.SimpleNamespace(
+        config=ModelConfig(
+            id=model,
+            name=model,
+            provider="p",
+            base_url="http://localhost:19301",
+            endpoint_id=f"{model}:local-19301",
+            route_metadata={"lab_machine": "lab-a"},
+        )
+    )
+    router = FixedRouter()
+    router.register_route(model, [(adapter, 1.0)])
+    resolver = BatchRouteResolver(store=None, lab_machines=LabMachineResolver(store=None))
+    if choice is not None:
+        resolver.set_choice(model, f"{model}:local-19301", choice)
+    router.batch_route_resolver = resolver
+    _switch(router, on=on)
+    return router
+
+
+def _switch(router: Any, *, on: bool) -> None:
+    from serving.config.lab_machines import LabMachine, LabMachinesDocument
+
+    router.batch_route_resolver.lab_machines.set_document(
+        LabMachinesDocument(enabled=on, machines={"lab-a": LabMachine(enabled=True)})
+    )
+
+
+async def test_a_model_whose_lab_routes_are_off_is_not_claimed_until_one_is_on(worker, dispatch):
+    """Claiming items only to hand each back would cost a claim and an attempt row apiece."""
+    store = FakeStore()
+    store.add(2)
+    router = _lab_route_table("m1", on=False)
+    timings = dataclasses.replace(SLOW, poll_seconds=0.005)
+    scheduler = worker(store, caps={"m1": 4}, router=router, timings=timings)
+
+    scheduler.start()
+    await until(lambda: store.calls["active_models"] >= 3)
+
+    assert store.claims == []
+    assert dispatch.calls == []
+    assert store.count("queued") == 2
+    assert scheduler.status_snapshot()["model_holds"] == []
+
+    _switch(router, on=True)
+    await until(lambda: store.count("completed") == 2)
+    assert len(dispatch.calls) == 2
+
+
+async def test_an_item_whose_lab_routes_go_off_after_its_claim_waits_unspent(worker, dispatch):
+    """Released with a delay, its attempt given back; no hold, no failure streak, no failure."""
+    router = _lab_route_table("m1", on=True)
+
+    class SwitchingStore(FakeStore):
+        async def claim_items(self, **kwargs):
+            claimed = await super().claim_items(**kwargs)
+            # An administrator switches the machine off as the claim lands.
+            _switch(router, on=False)
+            return claimed
+
+    store = SwitchingStore()
+    store.add(1)
+    scheduler = worker(store, caps={"m1": 1}, router=router)
+
+    before = datetime.now(UTC)
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] == 1)
+
+    item = store.items[1]
+    assert (item["status"], item["attempts"], item["error"]) == ("queued", 0, None)
+    assert item["next_attempt_at"] >= before + timedelta(seconds=299)
+    assert dispatch.calls == []
+    assert store.calls["mark_dispatched"] == 0
+    assert store.calls["complete_item"] == 0
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["model_holds"] == []
+    assert snapshot["failure_streaks"] == {}
+
+
+async def test_an_attempt_paused_during_dispatch_is_released_without_holding_the_model(
+    worker, dispatch
+):
+    from serving.config.batch_routes import BATCH_ROUTE_PAUSED
+
+    dispatch.results["m1"] = DispatchResult(
+        status_code=503,
+        error={"code": BATCH_ROUTE_PAUSED, "message": "paused", "status": 503},
+        retryable=True,
+        requeue_after=300.0,
+        paused=True,
+    )
+    store = FakeStore()
+    store.add(1)
+    scheduler = worker(store, caps={"m1": 1}, router=_route_table("m1", "http://localhost:8000"))
+
+    before = datetime.now(UTC)
+    scheduler.start()
+    await until(lambda: store.calls["release_item"] == 1)
+
+    item = store.items[1]
+    assert (item["status"], item["attempts"], item["error"]) == ("queued", 0, None)
+    assert item["next_attempt_at"] >= before + timedelta(seconds=299)
+    assert store.calls["retry_item"] == 0
+    snapshot = scheduler.status_snapshot()
+    assert snapshot["model_holds"] == []
+    assert snapshot["failure_streaks"] == {}
+    assert "m1" not in scheduler._queued_probing
+
+
+async def test_a_lab_route_forbidden_by_its_choice_leaves_the_item_unavailable(worker, dispatch):
+    """Switching a machine on would not help, so the item fails as it always has."""
+    store = FakeStore()
+    store.add(1)
+    router = _lab_route_table("m1", on=False, choice=False)
+    scheduler = worker(store, caps={"m1": 1}, router=router)
+
+    scheduler.start()
+    await until(lambda: store.count("failed") == 1)
+
+    assert dispatch.calls == []
+    assert store.items[1]["error"]["code"] == "batch_route_unavailable"
 
 
 async def test_an_item_past_its_last_attempt_fails_with_its_last_error(worker, dispatch):
@@ -2040,6 +2203,37 @@ async def test_no_result_budget_when_it_is_turned_off(worker, dispatch, settings
     assert store.items[1]["max_batch_result_bytes"] is None
 
 
+async def test_a_failure_streak_does_not_cut_short_a_longer_queued_hold(worker):
+    # The upstream queued the model for ten minutes; requests claimed before
+    # that then failed five times in a row. Their three-minute hold replaced
+    # the upstream's, and claims resumed seven minutes early, labelled failures.
+    clock = [100.0]
+    scheduler = worker(FakeStore())
+    scheduler._clock = lambda: clock[0]
+    scheduler._hold_model("m1", 600)
+
+    for _ in range(scheduler._timings.cooldown_failures):
+        scheduler._model_failed("m1")
+
+    assert scheduler._cooldown_until["m1"] == 700.0
+    assert scheduler._hold_reasons["m1"] == "queued"
+
+
+async def test_a_failure_streak_outlasting_a_short_queued_hold_holds_the_model_for_failures(
+    worker,
+):
+    clock = [100.0]
+    scheduler = worker(FakeStore())
+    scheduler._clock = lambda: clock[0]
+    scheduler._hold_model("m1", 30)
+
+    for _ in range(scheduler._timings.cooldown_failures):
+        scheduler._model_failed("m1")
+
+    assert scheduler._cooldown_until["m1"] == 100.0 + scheduler._timings.cooldown_seconds
+    assert scheduler._hold_reasons["m1"] == "failures"
+
+
 async def test_after_a_spend_hold_one_item_tries_the_limit_before_the_rest(worker, settings):
     clock = [100.0]
     store = FakeStore()
@@ -2054,6 +2248,38 @@ async def test_after_a_spend_hold_one_item_tries_the_limit_before_the_rest(worke
     # Once one of theirs is admitted, the owner is claimed as usual again.
     scheduler._owner_probing.discard(OWNER)
     assert scheduler._owner_rooms(cfg) == {}
+
+
+async def test_a_project_cap_below_the_batch_quota_does_not_churn_the_owners_items(
+    worker, dispatch, auth
+):
+    # The owner's project runs one request at a time; their role's batch quota
+    # allows many. Once one of their items runs, the rest wait for the project's
+    # slot. They were claimed, looked up and handed back round after round
+    # instead: some thirty a second, each a released batch_attempts row.
+    auth.outcome = _owner_ctx(project_id="proj_1", project_max_concurrent_requests=1)
+    store = FakeStore()
+    store.add(40)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, caps={"m1": 64}, timings=BUSY)
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    await asyncio.sleep(0.05)
+    # The first round could not know the project's cap before looking the
+    # owner up; it hands back what it claimed past the cap, without looking
+    # the owner up again for each.
+    assert len(auth.calls) <= 2
+    released, looked_up = store.calls["release_item"], len(auth.calls)
+    await asyncio.sleep(0.3)  # some sixty rounds at BUSY's poll
+
+    assert dispatch.running["m1"] == 1
+    assert store.calls["release_item"] - released <= 1
+    assert len(auth.calls) - looked_up <= 1
+    assert all(claim["user_rooms"].get(OWNER) == 0 for claim in store.claims[-3:])
+    gate.set()
+    await until(lambda: store.count("completed") == 40, timeout=10)
+    assert dispatch.peak["m1"] == 1
 
 
 @pytest.mark.asyncio

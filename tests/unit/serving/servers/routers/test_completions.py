@@ -2776,6 +2776,28 @@ async def image_gate_app(monkeypatch, mock_db_logger, mock_log_store) -> FastAPI
         [(DummyAdapter(mixed_text), 0.5), (DummyAdapter(mixed_vision), 0.5)],
     )
 
+    # Model whose only image-capable route is a lab route, which serves batch
+    # work only: an interactive request cannot reach it.
+    lab_text = ModelConfig(
+        id="lab-vision-model",
+        name="Lab Vision Text",
+        provider="text-p",
+        base_url="http://text.test",
+        input_modalities=["text"],
+    )
+    lab_vision = ModelConfig(
+        id="lab-vision-model",
+        name="Lab Vision",
+        provider="lab-p",
+        base_url="http://lab.test",
+        input_modalities=["text", "image"],
+        route_metadata={"lab_machine": "lab-a"},
+    )
+    router.register_route(
+        "lab-vision-model",
+        [(DummyAdapter(lab_vision), 0.5), (DummyAdapter(lab_text), 0.5)],
+    )
+
     app = FastAPI(title="Image Gate Test App")
     app.state.services = AppServices(
         router=router,
@@ -2801,6 +2823,28 @@ async def test_image_rejected_for_text_only_model(image_gate_client: AsyncClient
         "/v1/chat/completions",
         json={
             "model": "text-model",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is this?"},
+                        {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}},
+                    ],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 400
+    assert "does not support image" in resp.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_image_rejected_when_only_a_lab_route_takes_it(image_gate_client: AsyncClient):
+    """A lab route's media support is no interactive request's: 400, not a retryable 503."""
+    resp = await image_gate_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "lab-vision-model",
             "messages": [
                 {
                     "role": "user",

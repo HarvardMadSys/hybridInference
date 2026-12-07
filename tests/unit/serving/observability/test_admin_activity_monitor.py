@@ -206,6 +206,47 @@ def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, de
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "experiments.create",
+            {"widened": ["start"]},
+            "started an experiment, which runs users' requests again in shadow",
+        ),
+        (
+            "experiments.update",
+            {"widened": ["rate", "text"]},
+            "widened what an experiment runs",
+        ),
+        # Creating a stopped experiment, narrowing a running one: routine.
+        ("experiments.create", {"widened": []}, None),
+        ("experiments.update", {"widened": []}, None),
+        ("experiments.update", None, None),
+        ("experiments.stop", {"widened": ["start"]}, None),
+        (
+            "experiments.settings",
+            {"key": "experiments_enabled", "new_value": True, "widened": True},
+            "turned experiments on",
+        ),
+        (
+            "experiments.settings",
+            {"key": "experiments_retention_days", "new_value": 90, "widened": True},
+            "raised the experiment setting experiments_retention_days",
+        ),
+        (
+            "experiments.settings",
+            {"key": "experiments_enabled", "new_value": False, "widened": False},
+            None,
+        ),
+    ],
+)
+def test_running_more_of_users_requests_in_shadow_is_dangerous(
+    action, details, description
+) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key", "site_update_create"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None

@@ -59,6 +59,10 @@ _UPSTREAM_499 = "req-upstream-499"
 _NULL_STATUS = "req-null-status"
 _SERVER_ERROR = "req-500"
 _SUCCESS = "req-ok"
+# An on-demand model's upstream answered that it waits for capacity: a wait,
+# not an error, and in no count. Any other 503 stays an error.
+_MODEL_QUEUED = "req-model-queued"
+_OTHER_503 = "req-other-503"
 
 
 @pytest.fixture(scope="session")
@@ -137,6 +141,14 @@ async def _seed(conn: asyncpg.Connection) -> None:
         (_NULL_STATUS, None, "no response from upstream", "{}"),
         (_SERVER_ERROR, 500, "boom", "{}"),
         (_SUCCESS, 200, None, "{}"),
+        (
+            _MODEL_QUEUED,
+            503,
+            "UpstreamModelQueued: 503, message='Service Unavailable' | upstream_body="
+            '{"error": {"type": "model_queued", "code": "model_queued"}}',
+            "{}",
+        ),
+        (_OTHER_503, 503, "ClientResponseError: 503, message='Service Unavailable'", "{}"),
     ]
     await conn.executemany(
         """
@@ -186,13 +198,20 @@ async def test_upstream_499_survives_in_errors_excluding_disconnects(client: Asy
         _UPSTREAM_499,
         _NULL_STATUS,
         _SERVER_ERROR,
+        _OTHER_503,
     }
 
 
 @pytest.mark.asyncio
 async def test_errors_still_covers_every_failure_including_disconnects(client: AsyncClient):
     """``outcome=errors`` keeps the meaning ``errors_only`` always had."""
-    every_failure = {_GATEWAY_DISCONNECT, _UPSTREAM_499, _NULL_STATUS, _SERVER_ERROR}
+    every_failure = {
+        _GATEWAY_DISCONNECT,
+        _UPSTREAM_499,
+        _NULL_STATUS,
+        _SERVER_ERROR,
+        _OTHER_503,
+    }
     assert await _ids(client, "errors") == every_failure
     # The legacy flag is the same predicate, so it selects the same rows.
     resp = await client.get("/admin/recent-requests?errors_only=true&days=1")
@@ -208,7 +227,23 @@ async def test_all_outcome_lists_every_row(client: AsyncClient):
         _NULL_STATUS,
         _SERVER_ERROR,
         _SUCCESS,
+        _MODEL_QUEUED,
+        _OTHER_503,
     }
+
+
+@pytest.mark.asyncio
+async def test_model_queued_rows_are_their_own_outcome(client: AsyncClient):
+    """A "model queued" 503 is listed on its own, and in neither error list.
+
+    The batch worker puts the item back without spending its attempt, so a
+    model queued for an hour would otherwise fill the error list with one
+    batch's waits. A 503 for any other reason stays an error.
+    """
+    assert await _ids(client, "model_queued") == {_MODEL_QUEUED}
+    assert _MODEL_QUEUED not in await _ids(client, "errors")
+    assert _MODEL_QUEUED not in await _ids(client, "errors_excluding_disconnects")
+    assert _OTHER_503 in await _ids(client, "errors")
 
 
 @pytest.mark.asyncio
@@ -233,11 +268,12 @@ async def test_metrics_counts_only_the_marked_row_as_a_disconnect(client: AsyncC
     assert resp.status_code == 200, resp.text
     hour = next(w for w in resp.json()["windows"] if w["key"] == "1h")
 
-    assert hour["total_requests"] == 5
+    # The "model queued" wait is in no count (``request_volume``); the other 503 is.
+    assert hour["total_requests"] == 6
     assert hour["success_requests"] == 1
     assert hour["client_disconnect_requests"] == 1
-    # upstream 499 + NULL status + 500.
-    assert hour["error_requests"] == 3
+    # upstream 499 + NULL status + 500 + the other 503.
+    assert hour["error_requests"] == 4
     # Together they account for the window, with nothing counted twice.
     assert (
         hour["success_requests"] + hour["error_requests"] + hour["client_disconnect_requests"]

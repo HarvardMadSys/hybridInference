@@ -21,6 +21,16 @@ from serving.auth.signup_policy import (
     invalidate_signup_policy_cache,
 )
 from serving.config import app_config
+from serving.config.experiments import (
+    EXPERIMENT_SETTING_PREFIX,
+    EXPERIMENT_SETTINGS_KEYS,
+    EXPERIMENT_VALUE_TYPE,
+    decode_experiment,
+    id_from_setting_key,
+    inactive_reason,
+    validate_for_save,
+)
+from serving.config.lab_machines import LAB_MACHINES_SETTING_KEY
 from serving.config.offload_routes import (
     MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
     OFFLOAD_ROUTE_VALUE_TYPE,
@@ -131,18 +141,23 @@ _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
 # ``site_settings``, every runtime setting its registry marks security-relevant
 # (:func:`runtime_setting_security_relevant`, which ``PATCH /admin/settings``
 # guards too), these keys and the keys under these prefixes: a runtime
-# model's required role, and an alert type's mute. The plan also lists a
-# change to who may use a model or a provider key, and to where and how a
-# route sends requests and keys (:func:`_restore_plan`).
+# model's required role, an alert type's mute, and the experiments and their
+# global settings, which run users' requests again in shadow. The plan also
+# lists a change to who may use a model or a provider key, and to where and how
+# a route sends requests and keys (:func:`_restore_plan`).
 _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         SNOOZE_SETTING_KEY,
+        # Whether batch work goes to lab machines, and their proxies' addresses.
+        LAB_MACHINES_SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
+        *EXPERIMENT_SETTINGS_KEYS,
     }
 )
 _SECURITY_SITE_SETTING_PREFIXES: tuple[str, ...] = (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
     alert_mutes.MUTE_SETTING_PREFIX,
+    EXPERIMENT_SETTING_PREFIX,
 )
 
 #: The longest a restored alert snooze may run: what ``POST /admin/alerts/snooze``
@@ -273,6 +288,26 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
         return key, value, OFFLOAD_ROUTE_VALUE_TYPE
+
+    if key.startswith(EXPERIMENT_SETTING_PREFIX):
+        # Read as the gateway reads it: a row it could not read would never run,
+        # and is refused here rather than restored as an experiment that silently
+        # does nothing. An experiment that would run must end in time, as a save
+        # requires; one already expired runs nothing and restores as it was.
+        experiment_id = id_from_setting_key(key)
+        try:
+            experiment = decode_experiment(value)
+            now = datetime.now(UTC)
+            if inactive_reason(experiment, now) is None:
+                validate_for_save(experiment, now=now)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
+        if experiment.experiment_id != experiment_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{key}: the row holds experiment {experiment.experiment_id!r}",
+            )
+        return key, value, EXPERIMENT_VALUE_TYPE
 
     if key.startswith(MODEL_ROUTER_STRATEGY_SETTING_PREFIX):
         model_id = key[len(MODEL_ROUTER_STRATEGY_SETTING_PREFIX) :]
@@ -1554,6 +1589,10 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     if batch_route_resolver is not None:
         await _call_store(batch_route_resolver, "load_all")
 
+    lab_machine_resolver = getattr(services, "lab_machine_resolver", None)
+    if lab_machine_resolver is not None:
+        await _call_store(lab_machine_resolver, "load_all")
+
     weight_resolver = getattr(services, "weight_override_resolver", None)
     if weight_resolver is not None:
         await _call_store(weight_resolver, "load_all")
@@ -1565,6 +1604,10 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     offload_resolver = getattr(services, "offload_route_resolver", None)
     if offload_resolver is not None:
         await _call_store(offload_resolver, "load_all")
+
+    experiment_resolver = getattr(services, "experiment_resolver", None)
+    if experiment_resolver is not None:
+        await _call_store(experiment_resolver, "load_all")
 
     if op_store is not None and getattr(services, "router", None) is not None:
         try:

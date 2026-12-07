@@ -60,7 +60,13 @@ from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
 from serving.batch.attempts import observing
 from serving.batch.targets import TARGET_PATHS
+from serving.config.batch_routes import (
+    BATCH_PAUSED_RETRY_SECONDS,
+    BATCH_ROUTE_PAUSED,
+    BatchRoutesPaused,
+)
 from serving.exceptions import model_queued_cause, safe_detail_text, scrub_error_for_user
+from serving.experiments.edge import batch_copy
 from serving.pricing import get_pricing_snapshot
 from serving.schemas import ChatCompletionResponse, EmbeddingRequest
 from serving.servers.auth import publish_caller_role
@@ -104,6 +110,14 @@ MODEL_QUEUED_RETRY_SECONDS = 120.0
 #: Keep upstream hints within the longest supported batch window. A bogus
 #: header must not overflow datetime arithmetic or hold a model forever.
 MAX_MODEL_QUEUED_RETRY_SECONDS = 168 * 3600.0
+
+#: A provider's statuses that refuse this gateway's own account, never the
+#: owner's request, so a later attempt can succeed once an operator fixes it:
+#: the unambiguous credential challenges (401, 407; see
+#: ``routing.endpoint_health._AUTH_MISCONFIG_STATUSES``) and an account out of
+#: credit (402). Not 403, which providers also answer to one request (content
+#: policy, a safety block, a region) that no retry would change.
+_PROVIDER_ACCOUNT_STATUSES = frozenset({401, 402, 407})
 
 _ERROR_CODES: dict[int, str] = {
     400: "invalid_request",
@@ -153,7 +167,10 @@ class DispatchResult:
     again, without the attempt counting. ``timed_out`` says the attempt ran out
     of time (a 504, the upstream call's own timeout, or the item's deadline):
     the request is generating longer than any limit allows, and sent again it
-    most likely would again.
+    most likely would again. ``paused`` says the model's only batch routes are
+    lab routes switched off (``serving.config.batch_routes``): nothing was sent,
+    and the item waits ``requeue_after`` seconds without the attempt counting,
+    and without holding the model as a queued upstream does.
     """
 
     status_code: int
@@ -170,6 +187,7 @@ class DispatchResult:
     cached_tokens: int | None = None
     requeue_after: float | None = None
     timed_out: bool = False
+    paused: bool = False
 
 
 async def dispatch_item(
@@ -283,17 +301,43 @@ async def _dispatch(
                 # owner's batch quota, the model's capacity, the lease) holds it.
                 admission=UNTRACKED,
                 batch=BatchAttribution(batch_id, item_id, attempt),
-                timeout_probe=None,
+                # Whether the item's own deadline cut it off: what an online
+                # request's probe says of ``TimeoutMiddleware``'s.
+                timeout_probe=lambda: deadline.cancel_called,
             )
             with deadline:
-                result = await executor(
-                    services, ctx, request_body, app=app, protocol_profile=protocol_profile
-                )
+                # An experiment may copy the item (serving.experiments.edge),
+                # in its own scope and as its owner, as it copies a request.
+                async with batch_copy(
+                    services,
+                    target=target,
+                    body=request_body,
+                    raw_body=lambda: json.dumps(request_body).encode(),
+                    origin=ctx.origin,
+                    user_ctx=user_ctx,
+                    batch=ctx.batch,
+                    timed_out=lambda: deadline.cancel_called,
+                ):
+                    result = await executor(
+                        services, ctx, request_body, app=app, protocol_profile=protocol_profile
+                    )
         except HTTPException as exc:
             if deadline.cancel_called:
                 outcome, uncertain = _TIMED_OUT, True
+            elif isinstance(exc.__cause__, BatchRoutesPaused):
+                outcome = _paused(_detail_message(exc.detail, exc.status_code))
             elif (queued := model_queued_cause(exc)) is not None:
                 outcome = _model_queued(queued, _detail_message(exc.detail, exc.status_code))
+            elif (refused := _upstream_refused_account(exc)) is not None:
+                # The model's provider refused the operator's account (a
+                # revoked provider key, no credit): never the owner's key,
+                # which authenticated. Retried, so a batch outlives the account
+                # being fixed rather than failing whole at once, beyond
+                # retry-failed's reach.
+                outcome = _failure(
+                    502,
+                    f"The model's provider refused this gateway's account (HTTP {refused}).",
+                )
             elif _caused_by_timeout(exc):
                 # The surface answers its upstream call's own timeout with the
                 # status it finds on the exception, 500 when there is none, and
@@ -551,6 +595,26 @@ def _error_code(status_code: int) -> str:
     return "upstream_error" if status_code >= 500 else "invalid_request"
 
 
+def _upstream_refused_account(exc: BaseException) -> int | None:
+    """The status of the upstream's refusal of the operator's account behind *exc*, if any.
+
+    One of ``_PROVIDER_ACCOUNT_STATUSES`` the provider answered (an
+    ``aiohttp.ClientResponseError`` the route raised its ``HTTPException``
+    from), as opposed to a refusal the gateway answers itself.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if (
+            isinstance(current, aiohttp.ClientResponseError)
+            and current.status in _PROVIDER_ACCOUNT_STATUSES
+        ):
+            return current.status
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _failure(
     status_code: int, message: str, *, anthropic: dict[str, Any] | None = None
 ) -> DispatchResult:
@@ -611,6 +675,22 @@ def _model_queued(exc: BaseException, message: str) -> DispatchResult:
     )
 
 
+def _paused(message: str) -> DispatchResult:
+    """Return an attempt whose model waits for a lab machine to be switched back on.
+
+    Its only batch routes are lab routes an administrator switched off after
+    the worker checked. Nothing ran: the item goes back, its attempt unspent,
+    as one the worker finds paused before dispatch does.
+    """
+    return DispatchResult(
+        status_code=503,
+        error={"code": BATCH_ROUTE_PAUSED, "message": message, "status": 503},
+        retryable=True,
+        requeue_after=BATCH_PAUSED_RETRY_SECONDS,
+        paused=True,
+    )
+
+
 # An attempt abandoned at its deadline.
 _TIMED_OUT = _failure(504, "The request did not complete in time.")
 
@@ -656,6 +736,17 @@ def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
     )
 
     if isinstance(result, MessagesError):
+        if result.queued is not None:
+            # The model waits for capacity upstream, as the other targets'
+            # executions say by raising: the item goes back, its attempt unspent.
+            return _model_queued(result.queued, result.message)
+        if result.upstream_status is not None:
+            # Classified by the provider's own status, as on the other
+            # targets: the surface answers a provider's 401, 402 and 403 alike
+            # as 502 for the Anthropic SDK, which would retry a prompt the
+            # provider refused (403) until the window closes.
+            status = result.upstream_status
+            return (502 if status in _PROVIDER_ACCOUNT_STATUSES else status), result.body()
         return result.status, result.body()
     if isinstance(result, MessagesResponse):
         encoded = json.dumps(

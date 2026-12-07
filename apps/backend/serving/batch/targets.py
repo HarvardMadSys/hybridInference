@@ -44,9 +44,12 @@ from serving.batch.profiles import AnthropicProfile, profile_violation
 from serving.config.batch_routes import (
     BATCH_ROUTE_UNAVAILABLE,
     any_batch_route,
+    batch_lab_routes,
     batch_route_refusal,
     embedding_backends,
     route_batch_allowed,
+    route_batch_paused,
+    routes_paused,
 )
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.protocols.request_limits import (
@@ -203,8 +206,9 @@ class AdmissionContext:
     #: An embedding model with no gate here is refused, as /v1/embeddings does.
     embedding_routes: dict[str, Any] | None = None
     #: The per-route batch choices (``FixedRouter.batch_route_resolver``). A
-    #: model none of whose routes batch work may use is refused; without a
-    #: resolver every route follows its locality.
+    #: model none of whose routes batch work may use is refused, unless it is
+    #: paused for a lab machine; without a resolver every route follows its
+    #: locality and lab routes are off.
     batch_routes: Any = None
     _models: dict[tuple[str, str], str] = field(default_factory=dict)
 
@@ -396,6 +400,16 @@ def _route_adapters(route: Any) -> list[Any]:
     return [entry[0] for entry in getattr(route, "adapters", None) or []]
 
 
+def _lab_routes(ctx: AdmissionContext, canonical: str) -> bool:
+    """Whether *canonical*'s lab routes may take its batch work (``batch_lab_routes``)."""
+    services = ctx.services
+    return batch_lab_routes(
+        getattr(services, "router", None),
+        getattr(services, "model_router_registry", None),
+        canonical,
+    )
+
+
 async def _admit_route_model(
     model: Any,
     ctx: AdmissionContext,
@@ -436,9 +450,15 @@ async def _admit_route_model(
             param="model",
         )
     canonical = route_canonical_model_id(route, lookup)
-    if not any_batch_route(ctx.batch_routes, canonical, _route_adapters(route)):
+    adapters = _route_adapters(route)
+    lab_routes = _lab_routes(ctx, canonical)
+    if not any_batch_route(
+        ctx.batch_routes, canonical, adapters, lab_routes=lab_routes
+    ) and not routes_paused(ctx.batch_routes, canonical, adapters, lab_routes=lab_routes):
         # Refused now rather than queued to wait for a route that never comes;
-        # an item already queued fails with the same reason (scheduler).
+        # an item already queued fails with the same reason (scheduler). A
+        # model whose only batch routes are lab routes switched off is accepted:
+        # its items wait for a machine to be switched back on.
         raise ItemRejected(
             BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(model), status=400, param="model"
         )
@@ -612,11 +632,18 @@ async def _admit_messages(body: dict[str, Any], ctx: AdmissionContext) -> str:
     canonical, route = await _cached_route_model(
         body["model"], ctx, TARGET_MESSAGES, resolve_anthropic_alias
     )
-    # Only the routes batch work may use can serve it.
+    # Only the routes batch work may use can serve it: while the model is
+    # paused, the lab routes it waits for.
+    lab_routes = _lab_routes(ctx, canonical)
+    adapters = _route_adapters(route)
     allowed = [
         adapter
-        for adapter in _route_adapters(route)
-        if route_batch_allowed(ctx.batch_routes, canonical, adapter)
+        for adapter in adapters
+        if route_batch_allowed(ctx.batch_routes, canonical, adapter, lab_routes=lab_routes)
+    ] or [
+        adapter
+        for adapter in adapters
+        if route_batch_paused(ctx.batch_routes, canonical, adapter, lab_routes=lab_routes)
     ]
     if not allowed:
         raise ItemRejected(

@@ -1059,9 +1059,11 @@ async def admin_list_recent_requests(
       ``outcome=errors``; kept for existing callers and bookmarked URLs
     - outcome: Outcome class to show — ``"all"``, ``"errors"`` (every non-2xx/3xx
       or errored row, client disconnects included), ``"client_disconnect"``
-      (status 499 only) or ``"errors_excluding_disconnects"`` (real failures,
-      with the 499s filtered out). Wins over ``errors_only``; an unrecognized
-      value is a 422 rather than a silently unfiltered page
+      (status 499 only), ``"errors_excluding_disconnects"`` (real failures,
+      with the 499s filtered out) or ``"model_queued"`` (an on-demand model's
+      upstream answering that it waits for capacity: a wait, so in neither
+      error class). Wins over ``errors_only``; an unrecognized value is a 422
+      rather than a silently unfiltered page
     - request_type: ``"embedding"`` to show only embedding requests, ``"chat"``
       to exclude them; any other value (or omission) applies no type filter
     - source: ``"interactive"`` for the requests callers made directly,
@@ -1536,7 +1538,8 @@ async def _load_request_offloads(
 
     No outcome is excluded, unlike the performance summary: an offloaded request
     that failed on the offload route was still offloaded. ``failed_count`` counts
-    those, leaving client disconnects out as the table's outcome filter does.
+    those, leaving client disconnects and "model queued" answers out as the
+    table's outcome filter does.
     """
     where_clauses, params, needs_user_join = _build_recent_requests_filters(
         days=days,

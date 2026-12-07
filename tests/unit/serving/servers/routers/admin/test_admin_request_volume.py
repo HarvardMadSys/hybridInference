@@ -589,11 +589,22 @@ def test_average_latency_is_over_the_rows_that_recorded_one():
 
 
 def test_counts_use_the_outcome_filters():
-    """The rollup's error and disconnect columns are the list's outcome filters."""
-    from serving.servers.routers.admin._common import REQUEST_OUTCOME_FILTERS
+    """The rollup's error and disconnect columns are the list's outcome filters.
+
+    The list's error filter leaves "model queued" rows out itself; the rollup
+    leaves them out of every count with ``_RAN`` and keeps the error text its
+    stored hours were counted under, so the two select the same rows.
+    """
+    from serving.servers.routers.admin._common import (
+        NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL,
+        REQUEST_OUTCOME_FILTERS,
+    )
 
     sql = request_volume._RANGE_COUNTS_SQL
-    assert REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"] in sql
+    assert f"{request_volume._RAN} AND {NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL}" in sql
+    assert REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"].startswith(
+        f"({NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL} AND (l.error LIKE 'UpstreamModelQueued:%')"
+    )
     assert REQUEST_OUTCOME_FILTERS["client_disconnect"] in sql
     # The fill writes exactly what the live path reads.
     assert request_volume._RANGE_COUNTS_SQL in request_volume._FILL_SQL

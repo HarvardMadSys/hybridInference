@@ -1071,6 +1071,13 @@ describe('Admin → Settings sub-tabs', () => {
     const concurrency = screen.getByRole('region', { name: 'Per-User Concurrency' });
     expect(within(concurrency).getByLabelText('user_concurrency_free value')).toBeInTheDocument();
     expect(concurrency).toHaveTextContent('Usage limits');
+    // A section with its own API is found by its name too, and says where it lives.
+    expect(screen.getByText(/and 1 section matches by name/)).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Batch Concurrency' })).toBeVisible();
+    expect(
+      screen.getByRole('region', { name: 'Batch Concurrency' }).parentElement?.parentElement,
+    ).toHaveTextContent(/^Batches/);
+    expect(screen.queryByRole('region', { name: 'Usage Insights' })).not.toBeInTheDocument();
 
     // And a setting by the plain name it is shown under.
     fireEvent.change(screen.getByLabelText('Search settings'), {
@@ -1082,6 +1089,27 @@ describe('Admin → Settings sub-tabs', () => {
         'New-account notification emails',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('finds a section with its own API by its name, which has no settings to search', async () => {
+    await renderLoaded();
+
+    fireEvent.change(screen.getByLabelText('Search settings'), {
+      target: { value: 'Usage insight' },
+    });
+    expect(
+      screen.getByText(/0 settings match, from every tab, and 1 section matches by name/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No settings match.')).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Usage Insights' })).toBeVisible();
+    expect(
+      screen.getByRole('region', { name: 'Usage Insights' }).parentElement?.parentElement,
+    ).toHaveTextContent(/^Analytics/);
+    expect(screen.queryByRole('region', { name: 'Batch Concurrency' })).not.toBeInTheDocument();
+
+    // Nothing in such a section is ever missing.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Missing only' }));
+    expect(screen.queryByRole('region', { name: 'Usage Insights' })).not.toBeInTheDocument();
   });
 
   it('finds settings under Advanced with a search, says where they live, and keeps a change made there', async () => {

@@ -276,6 +276,31 @@ class UpstreamModelQueued(aiohttp.ClientResponseError):
     retry_after: float | None = None
 
 
+#: How the ``api_logs.error`` of a request answered :class:`UpstreamModelQueued`
+#: starts: ``utils.errors.format_exception_for_db`` prefixes the class name. Any
+#: other 503 starts otherwise and is still an error.
+MODEL_QUEUED_ERROR_PREFIX = f"{UpstreamModelQueued.__name__}:"
+
+
+def is_model_queued_log_error(error: str | None) -> bool:
+    """Return whether a stored ``api_logs.error`` is a "model queued" answer.
+
+    Such a request waited for capacity and nothing ran: a log display shows it
+    as a wait, not as a failed request.
+    """
+    return error is not None and error.startswith(MODEL_QUEUED_ERROR_PREFIX)
+
+
+def not_model_queued_log_sql(column_prefix: str = "") -> str:
+    """Return SQL that is true for an ``api_logs`` row not logged from a "model queued" answer.
+
+    ``column_prefix`` is the table alias with its dot (``"l."``), or empty. A row
+    with no ``error`` is not one.
+    """
+    error = f"{column_prefix}error"
+    return f"({error} IS NULL OR {error} NOT LIKE '{MODEL_QUEUED_ERROR_PREFIX}%')"
+
+
 #: The error ``code`` an on-demand deployment's proxy answers 504 with when the
 #: backend took longer than the proxy waits for one request. See
 #: :class:`UpstreamRequestTimedOut`.

@@ -954,3 +954,165 @@ export async function getModelQueue(): Promise<ModelQueue> {
   const resp = await fetchWithAuth(API_BASE, '/admin/batch/model-queue');
   return jsonOrThrow<ModelQueue>(resp);
 }
+
+// ----------------------------------------------------------------------------
+// Lab machines — lab GPUs that run batch work only, and give it up on demand (Admin → Batches)
+// ----------------------------------------------------------------------------
+
+/** A gateway route that names a lab machine (`route_metadata.lab_machine` in the catalog). */
+export interface LabMachineRoute {
+  model_id: string;
+  route_id: string;
+  base_url: string | null;
+  /**
+   * Whether batch work may use the route now: both switches and the route's own
+   * choice, and only for a model routed with the fixed strategy.
+   */
+  batch_allowed: boolean;
+  /** The choice stored for the route on Admin → Routing; null when none is stored. */
+  batch_choice: boolean | null;
+}
+
+/** Batch requests of one of the machine's models, on any of the model's routes. */
+export interface LabMachineBatch {
+  model_id: string;
+  /** Waiting to run; null when the gateway could not count them. */
+  queued: number | null;
+  /** Running now; null when the gateway could not count them. */
+  running: number | null;
+}
+
+/** One GPU as the machine's proxy reports it: counts only, never who uses it. */
+export interface LabProxyGpu {
+  /** The host's GPU index. */
+  index: number;
+  memory_used_mib: number | null;
+  memory_total_mib: number | null;
+  /** Compute processes on it that are not the proxy's own engines. */
+  foreign_processes: number;
+  /** Whether a lab member's hold file keeps batch engines off it. */
+  held: boolean;
+  /** Since when the proxy has seen it with no other process and no hold (ISO 8601); null if not. */
+  clean_since: string | null;
+}
+
+/** Why the proxy stopped a batch engine, and when. */
+export interface LabProxyPreemption {
+  reason: string;
+  /** ISO 8601, or epoch seconds. */
+  at: string | number | null;
+}
+
+/** One engine (model server) the proxy runs or can start. */
+export interface LabProxyBackend {
+  model: string;
+  /** A batch engine, which gives its GPUs up on demand. */
+  preemptible: boolean;
+  /** Usually `stopped`, `starting` or `ready`. */
+  state: string;
+  gpus: number[];
+  in_flight: number;
+  /** ISO 8601, or epoch seconds. */
+  last_activity: string | number | null;
+  preempted: LabProxyPreemption | null;
+}
+
+/**
+ * The machine proxy's `GET /admin/status`, passed through as it came. The page
+ * reads only these fields and checks each one's type, since another host sent it.
+ */
+export interface LabProxyStatus {
+  proxy?: string | null;
+  /** Whether the proxy starts batch engines at all. */
+  preemptible_enabled?: boolean;
+  /** The proxy's clock when it answered (ISO 8601). */
+  time?: string | null;
+  gpus?: LabProxyGpu[];
+  backends?: LabProxyBackend[];
+}
+
+export interface LabMachine {
+  /** The id routes name in `route_metadata.lab_machine`. */
+  id: string;
+  label: string | null;
+  /** The machine's own switch; batch work runs on it only while the global switch is on too. */
+  enabled: boolean;
+  /** Whether the gateway has settings for it; a machine only routes name is off. */
+  configured: boolean;
+  /** The proxy's status address, which the gateway reads with its local key. */
+  status_url: string | null;
+  routes: LabMachineRoute[];
+  batch: LabMachineBatch[];
+  /** The proxy's status; null without a status URL or when it could not be read. */
+  status: LabProxyStatus | null;
+  /** Why the status could not be read. */
+  status_error: string | null;
+}
+
+export interface LabMachines {
+  /** The global switch: whether lab machines run batch work at all. */
+  enabled: boolean;
+  /** False while the gateway could not read the switches; every machine then counts as off. */
+  ready: boolean;
+  /** The machines routes name, and those the gateway has settings for. */
+  machines: LabMachine[];
+}
+
+/** Whether the gateway could tell one machine's proxy that its switch changed. */
+export interface LabMachineProxySync {
+  machine: string;
+  ok: boolean;
+  error: string | null;
+}
+
+/** What a lab machine write answers; the page reads the machines again after it. */
+export interface LabMachinesWriteResult {
+  /** One entry per machine whose batch work started or stopped and that has a status URL. */
+  proxy_sync?: LabMachineProxySync[];
+}
+
+/** The settings a lab machine is saved with. */
+export interface LabMachineSettings {
+  enabled: boolean;
+  label: string | null;
+  status_url: string | null;
+}
+
+const LAB_MACHINES = '/admin/batch/lab-machines';
+
+/** The lab machines with their switches, routes, batch requests and live proxy status. */
+export async function getLabMachines(): Promise<LabMachines> {
+  const resp = await fetchWithAuth(API_BASE, LAB_MACHINES);
+  return jsonOrThrow<LabMachines>(resp);
+}
+
+/** Turn batch work on lab machines on or off, for every machine at once. */
+export async function setLabMachinesEnabled(enabled: boolean): Promise<LabMachinesWriteResult> {
+  const resp = await fetchWithAuth(API_BASE, LAB_MACHINES, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  return jsonOrThrow<LabMachinesWriteResult>(resp);
+}
+
+/** Save one machine's settings, creating them if it has none. */
+export async function saveLabMachine(
+  machineId: string,
+  settings: LabMachineSettings,
+): Promise<LabMachinesWriteResult> {
+  const resp = await fetchWithAuth(API_BASE, `${LAB_MACHINES}/${encodeURIComponent(machineId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+  return jsonOrThrow<LabMachinesWriteResult>(resp);
+}
+
+/** Remove one machine's settings, which turns it off. */
+export async function deleteLabMachine(machineId: string): Promise<LabMachinesWriteResult> {
+  const resp = await fetchWithAuth(API_BASE, `${LAB_MACHINES}/${encodeURIComponent(machineId)}`, {
+    method: 'DELETE',
+  });
+  return jsonOrThrow<LabMachinesWriteResult>(resp);
+}

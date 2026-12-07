@@ -31,6 +31,7 @@ import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
+import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { Select } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
@@ -1070,9 +1071,10 @@ export function RequestsTab({
               { value: 'errors', label: 'Errors' },
               { value: 'errors_excluding_disconnects', label: 'Errors, no disconnects' },
               { value: 'client_disconnect', label: 'Client disconnects' },
+              { value: 'model_queued', label: 'Model queued' },
             ]}
             aria-label="Filter by outcome"
-            title="A client disconnect is the caller hanging up mid-stream. It is logged with an error string, so “Errors” includes it — the other two options read those rows on their own, or hold them out of the way. An upstream that answers 499 stays an error."
+            title="A client disconnect is the caller hanging up mid-stream. It is logged with an error string, so “Errors” includes it — the other two options read those rows on their own, or hold them out of the way. An upstream that answers 499 stays an error. “Model queued” is an on-demand model waiting for a GPU: nothing ran and a batch retries it, so it is not an error."
             className="w-44"
           />
         </label>
@@ -1295,8 +1297,8 @@ export function RequestsTab({
       )}
 
       {/* Per-endpoint latency/throughput summary. Takes the filters below it but
-          not the lookback: it has its own window selector (24h by default, down
-          to 1h), since TTFT and decode throughput average away over a week. */}
+          not the lookback: it has its own window selector (1h by default, up
+          to 7d), since TTFT and decode throughput average away over a week. */}
       {isBatch ? null : (
         <RequestPerformancePanel
           userFilter={debouncedUserFilter}
@@ -1405,6 +1407,8 @@ export function RequestsTab({
                   // so an upstream's own 499 still reads as the error it is.
                   const isClientDisconnect =
                     req.terminal_state === CLIENT_DISCONNECT_TERMINAL_STATE;
+                  // Not a failure either: the model was waiting for capacity.
+                  const isModelQueued = isModelQueuedRequest(req);
                   const isExpanded = reqExpandedId === req.request_id;
                   const cachedTokens = req.cache_read_tokens ?? null;
                   const routewiseDecision = formatRouteWiseDecision(req);
@@ -1432,7 +1436,13 @@ export function RequestsTab({
                             )}
                           </div>
                           <div className="text-[11px] text-gray-400">{req.provider}</div>
-                          {req.error && <InlineErrorText message={req.error} size="xs" />}
+                          {req.error && (
+                            <InlineErrorText
+                              message={req.error}
+                              size="xs"
+                              tone={isModelQueued ? 'queued' : 'error'}
+                            />
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] font-mono text-gray-500">
                           {req.user_id ? (
@@ -1554,17 +1564,22 @@ export function RequestsTab({
                               title={
                                 isClientDisconnect
                                   ? 'Client disconnected before the stream completed'
-                                  : undefined
+                                  : isModelQueued
+                                    ? 'Model queued for capacity: nothing ran, and a batch retries it without spending an attempt'
+                                    : undefined
                               }
                               className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${
                                 isSuccess
                                   ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20'
                                   : isClientDisconnect
                                     ? 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/20'
-                                    : 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20'
+                                    : isModelQueued
+                                      ? 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-600/20'
+                                      : 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-600/20'
                               }`}
                             >
                               {req.status_code}
+                              {isModelQueued ? ' · queued' : ''}
                             </span>
                           ) : (
                             <span className="text-gray-300">—</span>
@@ -1785,7 +1800,14 @@ export function RequestsTab({
                               })()}
                               {req.error && (
                                 <div className="col-span-full mt-1">
-                                  <span className="text-red-600">Error: {req.error}</span>
+                                  {isModelQueued ? (
+                                    <span className="text-violet-700">
+                                      Model queued (waiting for capacity, not a failure):{' '}
+                                      <span className="text-gray-600">{req.error}</span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-red-600">Error: {req.error}</span>
+                                  )}
                                 </div>
                               )}
                             </div>

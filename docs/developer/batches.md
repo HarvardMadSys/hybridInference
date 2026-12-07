@@ -143,7 +143,7 @@ Poll `GET /v1/batches/{id}` until `status` is `completed`, `failed`, `expired` o
 | Status | Meaning |
 |---|---|
 | `validating` | Stored; no request has started yet |
-| `in_progress` | Requests are running |
+| `in_progress` | Requests are running. A batch that expired or failed while requests were running stays `in_progress` until they finish, so their results are in it when it shows `expired` or `failed` |
 | `finalizing` | A file batch: every request has finished and its output files are being written |
 | `completed` | Every request has finished, successfully or not. Read each one's outcome in the results |
 | `failed` | The creating key or account is no longer valid (`error` is `owner_unauthorized`), and unstarted requests fail with `batch_failed`. A file batch also fails when its input is invalid; nothing runs and `errors` lists the problems |
@@ -215,7 +215,8 @@ A finished request is `completed`, with its endpoint's response in `response.bod
 | `rate_limited` | Still rate-limited after every retry (`429`) |
 | `timeout` | Ran out of time (`504`); not retried |
 | `service_unavailable` | No endpoint could serve it after every retry (`503`) |
-| `upstream_error` | Another server error after every retry |
+| `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
+| `upstream_error` | Another server error after every retry, such as the model's provider refusing this gateway's own key or account (`401`, `402`) |
 | `result_too_large` | The response was larger than one request may store, or the batch's responses had reached their storage limit (the requests still to run then fail without running) |
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the completion window closed |
@@ -267,7 +268,7 @@ while True:
 
 ## Retry the failed requests
 
-`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
+`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests that failed with `timeout`, `service_unavailable`, `model_queued`, `upstream_error` or `rate_limited` into a new batch of direct requests, with their original `custom_id` and body, in submission order. Requests that failed with any other code would fail the same way and are skipped. Completed requests are not rerun or billed again, and the source batch is unchanged.
 
 ```json
 {
@@ -541,6 +542,40 @@ Two cases to check:
 
 - A self-hosted engine on a LAN or cluster address counts as cloud unless its route says `deployment_type: self_hosted`.
 - A proxy on the gateway host that forwards to a cloud API counts as local unless its route says `deployment_type: provider_api`, or batch work is forbidden on it.
+
+A model whose only batch routes are lab routes that are switched off is the one exception to the refusal above, as the next section explains.
+
+### Lab machines
+
+A lab machine is a GPU host whose owners lend it to batch work and take its GPUs back whenever they need them. Its routes serve batch work only. A catalog route becomes a lab route when its `route_metadata` names the machine:
+
+```json
+{"kind": "sglang", "base_url": "${LAB_A_URL}", "weight": 1.0,
+ "api_key": "${LOCAL_API_KEY}", "route_metadata": {"lab_machine": "lab-a"}}
+```
+
+A machine id is 1 to 32 lowercase letters, digits and dashes, starting with a letter or digit. The catalog check refuses any other value, and it refuses `lab_machine` on an embedding model, whose routes serve `/v1/embeddings` without going through the router. It also refuses `lab_machine` written on the model or the route instead of inside `route_metadata`, because registration ignores it there and the route would serve interactive traffic. Routing still treats any value that is not empty or false as a lab route, so a typo that reaches it makes the route serve nothing rather than interactive traffic. Only catalog routes can be lab routes, because a route added under **Routing** cannot carry `lab_machine`. A catalog route that an administrator retargets keeps its `lab_machine`.
+
+A lab route needs an endpoint id that no other route of its model has. Batch work is narrowed to a model's batch-allowed routes by endpoint id, so a switched-off lab route that shared an id with an allowed route would still take batch work, and registration refuses such a catalog. The id comes from the route's host and port, and two addresses can give the same one. `sglang` routes at `192.0.2.7` and `192.0.2.9` both get `m:192-api`, and `localhost:19301` and `host.docker.internal:19301` both get `m:local-19301`. Reach the lab route at another host name or port. The **Routing** tab already refuses a shared id for the routes it adds or retargets.
+
+A lab route never serves an interactive request, whatever its weight and whatever its machine's state. The fixed router weighs it 0 for every dispatch except a batch item's, so interactive selection and fallback never reach it, `/health/deep` lists it among the route exclusions with the reason `batch_only`, and the console's guard against disabling a model's last route does not count it. A weight override that `/admin/routing/weights` sets or clears on an interactive route must leave the model's interactive routes a total weight above 0, whatever weight its lab routes have. For an interactive chat request, the check that refuses media no route accepts ignores lab routes, and `/v1/models` describes a model by its first route that is not a lab route. Only models routed by the fixed strategy run batch work on lab routes. Under RouteWise, the hybrid composition or the nimbus router, a lab route serves nothing at all.
+
+Two switches decide whether lab routes take batch work: one for every lab machine and one per machine. Both are off by default. A lab route is batch-allowed only while both are on, and then by its per-route batch choice, which allows it when none is stored. Its locality is not asked. The switches are kept in one `site_settings` row, `batch_lab_machines`, which the gateway rereads every ten seconds. A missing or unreadable row, an invalid entry and a machine that routes name but the row lacks all count as off.
+
+The console sets them under **Batches → Lab machines**, through these endpoints:
+
+| Endpoint | Does |
+|---|---|
+| `GET /admin/batch/lab-machines` | Lists every machine that a route names or the switches hold, with its switch, label, lab routes, the queued and running batch requests of their models, and the live status its proxy reports at `status_url` |
+| `PATCH /admin/batch/lab-machines` | Sets the switch for every machine, `{"enabled": true}` or `false` |
+| `PUT /admin/batch/lab-machines/{machine_id}` | Configures one machine, `{"enabled": true, "label": "...", "status_url": "http://.../admin/status"}` |
+| `DELETE /admin/batch/lab-machines/{machine_id}` | Removes a machine's entry, which switches it off |
+
+Each write is audited and takes effect at once in the process that served it, and in the others within ten seconds. A configuration restore that changes `batch_lab_machines` asks the administrator to confirm with the account's password, as it does for every setting that decides where the gateway sends requests or credentials. When a write turns a machine's batch work on or off, the gateway posts `{"enabled": ...}` to `/admin/preemptible` at the origin of the machine's `status_url`, signed with `LOCAL_API_KEY`, so its proxy starts or stops its batch engines right away. The response's `proxy_sync` says how each proxy answered. A proxy that cannot be reached does not undo the switch, because routing has already stopped sending it batch work and its idle timeout frees the GPUs later. Both proxy calls carry `LOCAL_API_KEY`, so the gateway makes them only to the scheme, host and port of one of the machine's own lab routes. Any administrator credential, the admin token included, can store a `status_url` without a confirmation, while the catalog that points lab routes at a proxy needs one. A `status_url` elsewhere is not called at all, and `status_error` or `proxy_sync` says why. The calls follow no redirect and time out after ten seconds, and a failure appears as `status_error` or in `proxy_sync` rather than as an error response.
+
+A model whose batch routes are all lab routes that are switched off is paused, not unavailable. A new batch for it is accepted, and its queued requests wait without being claimed until a machine is switched on. A request claimed just before the switch went off goes back to the queue for five minutes, with its attempt given back, and the model is neither held nor counted as failing. A model is unavailable, with `batch_route_unavailable` as before, only when no switch could give it a batch route, for example when its lab routes' batch choice forbids them.
+
+The lab machine's proxy takes a GPU back by stopping the engine on it. It answers the requests that engine was serving, and new ones until it may start the engine again, with `503` and the error code `model_queued` plus a `Retry-After`, which batch work already treats as a wait, so the request goes back to the queue without spending an attempt. A connection the proxy drops without that answer is retried like any other upstream failure and spends an attempt. The gateway does not read a dropped connection as a preemption, because an engine that crashes on one bad request would then retry that request forever.
 
 ### Upgrading a deployment
 

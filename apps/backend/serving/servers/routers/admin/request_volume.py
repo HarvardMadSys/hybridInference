@@ -57,6 +57,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from serving.servers.routers.admin._common import (
+    NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL,
     REQUEST_OUTCOME_FILTERS,
     REQUEST_SOURCE_FILTERS,
 )
@@ -102,7 +103,10 @@ _TICK = timedelta(microseconds=1)
 # lives in this text, which :data:`DEFINITION` hashes, so an hour stored before
 # the exclusion is counted again.
 _SUCCESS = "l.status_code >= 200 AND l.status_code < 400"
-_ERROR = REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
+# Not ``REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]``, which leaves the
+# queued rows out on its own now: ``_RAN`` does that here, and the text the
+# stored hours were counted under stays the same.
+_ERROR = NOT_SUCCEEDED_EXCLUDING_DISCONNECTS_SQL
 _DISCONNECT = REQUEST_OUTCOME_FILTERS["client_disconnect"]
 _BATCH = REQUEST_SOURCE_FILTERS["batch"]
 _RAN = "(l.error IS NULL OR l.error NOT LIKE 'UpstreamModelQueued:%')"

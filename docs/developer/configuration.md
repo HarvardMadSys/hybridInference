@@ -11,6 +11,7 @@ reads no model, routing, alert, distribution or branding YAML at runtime.
 | Model catalog (`MODEL_CATALOG`) | **Admin → Routing → Models** |
 | Other application documents and settings (`app_config`) | **Admin → Settings** |
 | Providers, credentials, live routes and overrides | **Admin → Providers** and **Admin → Routing** (operational store) |
+| [Experiments](experiments.md) and the three settings they share | **Admin → Experiments** |
 | Database connection, host ports and container networking | `.env` and Compose; `.env.example` lists them |
 | Persistent lifecycle options | `.ops.env`, copied from `.ops.env.example` |
 
@@ -223,6 +224,17 @@ upstream, and **Use default effort settings** clears the effort override while
 keeping other capability changes. In the API, omitting `reasoning_effort_map`
 keeps the override and `null` clears it. See
 [Mapping reasoning-effort levels on a route](adding-models.md#mapping-reasoning-effort-levels-on-a-route).
+
+### Experiments tab
+
+**Admin → Experiments** holds the experiments, which run a sampled share of a
+model's requests again in shadow, with one part of the gateway changed, to
+compare it with production. **Experiments** has the kill switch, the two limits
+every experiment shares and the experiments themselves; **Results** compares
+each experiment's two arms and lists its samples. Starting an experiment, or
+running more, asks you to confirm with a code, your password or a new single
+sign-on, as for the other guarded changes.
+See [Experiments](experiments.md#the-experiments-tab).
 
 ### Settings tab
 

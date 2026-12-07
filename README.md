@@ -130,7 +130,7 @@ its sources in [`docs/developer/`](docs/developer/), not a copy.
 | Add a model, a local server, or a new provider | [Adding a New Model](docs/developer/adding-models.md) |
 | Operate one in production | [Deployment Guide](docs/developer/deployment.md) |
 | Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
-| Send a change | [Contributing](docs/developer/contributing.md) |
+| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md) |
 
 Report bugs and ask questions in the
 [issue tracker](https://github.com/HarvardMadSys/hybridInference/issues);

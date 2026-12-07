@@ -267,6 +267,48 @@ async def test_a_request_for_an_auto_model_shows_the_auto_model_only():
     assert "mid-b" not in (auto.error or "")
 
 
+@pytest.mark.asyncio
+async def test_a_model_queued_answer_is_marked_though_its_error_is_scrubbed():
+    """The dashboard shows a "model queued" 503 as a wait; any other 503 stays an error."""
+    conn = AsyncMock()
+    conn.fetchrow = AsyncMock(return_value={"total": 3})
+    conn.fetch = AsyncMock(
+        return_value=[
+            _row(
+                request_id="req-queued",
+                status_code=503,
+                error=(
+                    "UpstreamModelQueued: 503, message='Service Unavailable', "
+                    "url='http://upstream.internal:8010/v1/chat/completions' | upstream_body="
+                    '{"error": {"message": "The model is waiting for a GPU. Retry shortly.", '
+                    '"type": "model_queued", "code": "model_queued"}}'
+                ),
+            ),
+            _row(
+                request_id="req-503",
+                status_code=503,
+                error="ClientResponseError: 503, message='Service Unavailable'",
+            ),
+            _row(request_id="req-ok"),
+        ]
+    )
+    page = await user_routes.get_recent_requests(
+        limit=50,
+        offset=0,
+        model_id=None,
+        key_prefix=None,
+        current_user={"user_id": "user-1"},
+        db_logger=_db_logger(conn),
+        op_store=None,
+    )
+
+    queued, failed, ok = page.requests
+    assert (queued.model_queued, failed.model_queued, ok.model_queued) == (True, False, False)
+    # The flag is what says so: the user's error text is scrubbed of the class name.
+    assert "UpstreamModelQueued" not in (queued.error or "")
+    assert "upstream.internal" not in (queued.error or "")
+
+
 def _db_logger(conn):
     """A logger whose pool hands out *conn*, with the transaction the reads run in."""
     transaction = MagicMock()

@@ -3087,7 +3087,9 @@ class LogStore(ABC):
         An "error" row matches the same predicate the admin Recent Requests
         ``outcome=errors`` filter uses: ``error IS NOT NULL`` OR a status code
         that is missing or outside the 2xx/3xx success range — which includes
-        client disconnects (status 499). Returns the number of deleted rows.
+        client disconnects (status 499) — less the upstream's "model queued"
+        answers (``error`` starting ``UpstreamModelQueued:``), which are a wait,
+        not an error. Returns the number of deleted rows.
 
         *batch* narrows it by who ran the request, as the list's ``source``
         filter does: None deletes every source's errors, False only those of
@@ -3106,9 +3108,10 @@ class LogStore(ABC):
     async def hard_delete_user_data(self, user_id: str) -> dict[str, int]:
         """Permanently delete LogStore-owned rows for a user.
 
-        Wipes ``api_logs`` and ``email_broadcast_recipients`` rows referencing
-        *user_id*.  Returns ``{table_name: row_count}`` (implementations that
-        cannot return per-statement counts may return ``{}``).
+        Wipes ``api_logs``, ``experiment_results`` and
+        ``email_broadcast_recipients`` rows referencing *user_id*.  Returns
+        ``{table_name: row_count}`` (implementations that cannot return
+        per-statement counts may return ``{}``).
 
         Must establish the erasure fence (issue #1421) **before or atomically
         with** the destructive log purge, so once this method returns there is

@@ -417,6 +417,92 @@ async def test_rollups_keep_the_means_of_their_samples_and_the_rate_sums(pool):
     assert served["day"]["decode_tokens"] == 12_600
 
 
+async def test_ttft_is_weighed_by_the_requests_that_began_answering(pool):
+    """A sample's mean is over the requests its ``ttft_n`` counts, so a bucket weighs it by them."""
+    # In the first 20 minutes, three fast first tokens in one second, a slower
+    # one in the next, a slow one, and a second without any; in the next, a
+    # time sent without a count, which weighs one request.
+    for offset, ttft, n in (
+        (0, 0.2, 3),
+        (1_000, 0.4, 1),
+        (2_000, 20, 1),
+        (3_000, None, None),
+        (20 * MINUTE, 2.0, None),
+    ):
+        await ingest(pool, body(engines=[engine(ttft_avg_s=ttft, ttft_n=n)]), T0 + offset)
+    now = T0 + 21 * MINUTE
+    async with pool.acquire() as conn:
+        minutes = await store.load_history(conn, 2, now=now)
+        await store.refresh_rollups(conn, now)
+        # The second refresh computes the hour from its 20-minute rollups.
+        await store.refresh_rollups(conn, now)
+        twenty = await store.load_history(conn, 24, now=now)
+    samples = await fetch(pool, "SELECT ttft_n FROM openinfra_engine_samples ORDER BY ts")
+    assert [r["ttft_n"] for r in samples] == [3, 1, 1, None, None]
+    # (3 * 0.2 + 0.4 + 20) / 5, where weighing each second once gives (0.2 + 0.4 + 20) / 3.
+    for history in (minutes, twenty):
+        assert [(r["ts"], r["ttft_avg_s"], r["ttft_n"]) for r in history["sglang"]] == [
+            (T0, pytest.approx(4.2), 5),
+            (T0 + 20 * MINUTE, pytest.approx(2.0), 1),
+        ]
+    hour = await fetch(
+        pool,
+        "SELECT samples, ttft_avg_s, ttft_n FROM openinfra_engine_rollups WHERE grain = $1",
+        store.GRAIN_1H,
+    )
+    # (5 * 4.2 + 1 * 2) / 6.
+    assert hour == [{"samples": 5, "ttft_avg_s": pytest.approx(23 / 6), "ttft_n": 6}]
+
+
+async def test_a_ttft_sent_without_a_count_weighs_one_request(pool):
+    """As every sample did before reporters sent the count, and as one read from the logs does."""
+    # Three fast first tokens and a second without one in the first 20 minutes,
+    # one slow first token in the next.
+    for offset, ttft in ((0, 0.2), (1_000, 0.2), (2_000, 0.2), (3_000, None), (20 * MINUTE, 20)):
+        await ingest(pool, body(engines=[engine(ttft_avg_s=ttft)]), T0 + offset)
+    now = T0 + 21 * MINUTE
+    async with pool.acquire() as conn:
+        minutes = await store.load_history(conn, 2, now=now)
+        await store.refresh_rollups(conn, now)
+        # The second refresh computes the hour from its 20-minute rollups.
+        await store.refresh_rollups(conn, now)
+        twenty = await store.load_history(conn, 24, now=now)
+    assert [(r["ts"], r["ttft_avg_s"], r["ttft_n"]) for r in minutes["sglang"]] == [
+        (T0, pytest.approx(0.2), 3),
+        (T0 + 20 * MINUTE, 20.0, 1),
+    ]
+    assert [(r["ts"], r["ttft_n"]) for r in twenty["sglang"]] == [
+        (T0, 3),
+        (T0 + 20 * MINUTE, 1),
+    ]
+    hour = await fetch(
+        pool,
+        "SELECT samples, ttft_avg_s, ttft_n FROM openinfra_engine_rollups WHERE grain = $1",
+        store.GRAIN_1H,
+    )
+    # (3 * 0.2 + 1 * 20) / 4, where weighing by samples would give (4 * 0.2 + 20) / 5.
+    assert hour == [{"samples": 5, "ttft_avg_s": pytest.approx(5.15), "ttft_n": 4}]
+
+
+async def test_an_hour_with_a_rollup_from_before_the_count_weighs_by_samples(pool):
+    for offset, ttft in ((0, 0.2), (1_000, 0.2), (2_000, 0.2), (3_000, None), (20 * MINUTE, 20)):
+        await ingest(pool, body(engines=[engine(ttft_avg_s=ttft)]), T0 + offset)
+    async with pool.acquire() as conn:
+        await store.refresh_rollups(conn, T0 + 21 * MINUTE)
+        await conn.execute(
+            "UPDATE openinfra_engine_rollups SET ttft_n = NULL WHERE grain = $1 AND bucket_ts = $2",
+            store.GRAIN_20M,
+            T0,
+        )
+        await conn.execute(store._HOURLY_FROM_20M["engine"], store.GRAIN_1H, store.GRAIN_20M, T0)
+    hour = await fetch(
+        pool,
+        "SELECT ttft_avg_s, ttft_n FROM openinfra_engine_rollups WHERE grain = $1",
+        store.GRAIN_1H,
+    )
+    assert hour == [{"ttft_avg_s": pytest.approx(4.16), "ttft_n": None}]
+
+
 async def test_a_late_flush_is_counted_by_the_next_refresh(pool):
     await ingest(pool, body(engines=[engine(req_per_min=6)]), T0)
     async with pool.acquire() as conn:
@@ -510,7 +596,7 @@ async def test_the_scheduled_trim_works_through_a_backlog(pool, monkeypatch):
     monkeypatch.setattr(store, "REQUESTS_KEPT", 3)
     monkeypatch.setattr(store, "TRIM_BATCH", 4)
     async with pool.acquire() as conn:
-        # Written before the cap, as a release without it did, or the D1 import does.
+        # Written before the cap, as a release without it did.
         await conn.executemany(
             "INSERT INTO openinfra_request_events (engine_id, ts, input_len) VALUES ($1, $2, $3)",
             [("chat-a", T0 + i, i) for i in range(12)] + [("code-a", T0 + i, i) for i in range(2)],

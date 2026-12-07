@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 
 from routing.endpoint_health import http_status_of
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.prefill_load import conversation_fingerprint
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, ProviderPinError, TargetUnavailableError
@@ -30,9 +30,17 @@ from serving.auto_mode import (
     openai_features,
     session_key,
 )
-from serving.config.batch_routes import batch_endpoint_scope, batch_route_refusal
+from serving.config.batch_routes import (
+    BatchRoutesPaused,
+    batch_endpoint_scope,
+    batch_lab_routes,
+    batch_route_paused_message,
+    batch_route_refusal,
+    batch_scope_paused,
+)
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
+from serving.experiments.edge import capture_for
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import require_route_pricing
@@ -40,10 +48,11 @@ from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_resp
 from serving.protocols.request_limits import chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.schemas import (
-    CONTENT_BLOCK_MODALITY,
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
+    block_modality,
+    required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency
@@ -174,42 +183,10 @@ def _find_unsupported_modality(
         else:
             continue
         for block in blocks:
-            required = _block_modality(block)
+            required = block_modality(block)
             if required and required not in supported:
                 return required
     return None
-
-
-def _block_modality(block: Any) -> str | None:
-    """The modality a content block declares, or None.
-
-    A ``type`` that is not a string declares none: a client's list or object
-    there raised ``TypeError`` on the lookup, a 500 for the client's mistake.
-    """
-    kind = block.get("type") if isinstance(block, dict) else None
-    return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
-
-
-def _required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
-    """Return the set of non-text input modalities the messages require.
-
-    Passed to the router so media is dispatched only to routes that declare the
-    modality, never to a text-only fallback of an otherwise-capable model.
-    """
-    required: set[str] = set()
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, dict):
-            blocks: list[Any] = [content]
-        elif isinstance(content, list):
-            blocks = content
-        else:
-            continue
-        for block in blocks:
-            modality = _block_modality(block)
-            if modality and modality != "text":
-                required.add(modality)
-    return frozenset(required)
 
 
 async def _should_force_chat_completions_streaming(
@@ -1028,11 +1005,14 @@ async def chat_completions(
     cost_tracker: CostTracker = Depends(get_cost_tracker),
     _concurrency_slot=Depends(enforce_user_concurrency),
     _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    _experiment: None = Depends(capture_for("chat"), scope="request"),
 ) -> dict[str, Any]:
     """Handle chat completion requests with routing and fallback.
 
     Reads the request and serves it through :func:`execute_chat`, which the
     Responses API, the compatibility routes and the batch worker call too.
+    An experiment takes its copy of the request before this runs, once it is
+    admitted (``serving.experiments.edge``).
     """
     try:
         body = await request.json()
@@ -1177,7 +1157,9 @@ async def execute_chat(
             len(roles),
         )
 
-    request_id = f"req_{uuid.uuid4().hex}"
+    # A shadow keeps the id it was sampled under, so its row and routing
+    # observations are named as its experiment result is.
+    request_id = ctx.shadow.request_id if ctx.shadow is not None else f"req_{uuid.uuid4().hex}"
     start_time = time.time()
     is_authenticated = bool(user_ctx.get("authenticated"))
     provider = "router"
@@ -1479,10 +1461,14 @@ async def execute_chat(
     # A model "supports" a modality if ANY of its routes declares it (the union
     # across routes). The modality-aware router then dispatches media only to
     # the routes that actually accept it, so this 400 fires only when no route
-    # can handle the modality at all.
+    # can handle the modality at all. A lab route serves batch work only, so
+    # what it accepts counts for a batch item alone: an interactive request
+    # that only a lab route could take would pass here and fail as a 503.
     supported_modalities: set[str] = set()
     if route_config and route_config.adapters:
         for _route_adapter, _ in route_config.adapters:
+            if ctx.batch is None and is_lab_route(_route_adapter):
+                continue
             supported_modalities.update(_route_adapter.config.input_modalities or ["text"])
     unsupported_modality = _find_unsupported_modality(messages, sorted(supported_modalities))
     if unsupported_modality:
@@ -1536,9 +1522,29 @@ async def execute_chat(
     # leaves the owner's affinity pin alone, so a batch on the local routes does
     # not re-pin the owner's interactive requests there. A model with no such
     # route is refused before anything runs (the batch worker fails such items
-    # before dispatch; this is the backstop).
-    batch_scope = batch_endpoint_scope(router_exec, model) if ctx.batch is not None else None
+    # before dispatch; this is the backstop). Lab routes serve batch work only,
+    # and only for a model the shared FixedRouter routes: ``lab_routes`` both
+    # lets them into the range and tells that router they may be selected. A
+    # model whose only batch routes are lab routes switched off since the worker
+    # looked is paused, not refused: the worker gives the item back to wait.
+    # An experiment's shadow of a batch item cannot ask which router serves the
+    # model, since its registry answers with the shadow's dispatch, so it takes
+    # the item's lab routes as served: the item already ran under this gate, and
+    # the dispatch drops these routing options, or clears ``batch`` and the
+    # range, before any router reads them (serving.experiments.variants).
+    lab_routes = ctx.batch is not None and (
+        ctx.shadow is not None or batch_lab_routes(router_exec, model_router_registry, model)
+    )
+    batch_scope = (
+        batch_endpoint_scope(router_exec, model, lab_routes=lab_routes)
+        if ctx.batch is not None
+        else None
+    )
     if batch_scope is not None and not batch_scope:
+        if batch_scope_paused(router_exec, model, lab_routes=lab_routes):
+            raise HTTPException(
+                status_code=503, detail=batch_route_paused_message(model)
+            ) from BatchRoutesPaused(model)
         raise HTTPException(status_code=400, detail=batch_route_refusal(model))
 
     # Per-model routing strategy via ModelRouterRegistry. Pinned requests still
@@ -1550,6 +1556,7 @@ async def execute_chat(
             required_modalities=required_modalities,
             endpoint_scope=batch_scope,
             affinity=ctx.batch is None,
+            batch=lab_routes,
         )
         if pin_provider or required_modalities or ctx.batch is not None
         else None

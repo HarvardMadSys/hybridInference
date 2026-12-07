@@ -15,10 +15,12 @@ from serving.analytics.duplicate_accounts import (
     ScannedWindow,
     gather_duplicate_scan,
 )
+from serving.experiments import isolation
 from serving.storage import (
     admin_view_results,
     alert_history_store,
     daily_activity_rollup,
+    experiment_store,
     user_usage_rollup,
 )
 from serving.storage.base import LogStore, Row
@@ -254,7 +256,12 @@ class PostgresLogStore(LogStore):
         diverges from the client-requested ``model_id`` (aliasing / rerouting).
         Defaults to ``model_id``. The served endpoint is recovered from the
         routing ``metadata`` and stored alongside it.
+
+        Nothing is written under an experiment's shadow, which keeps its row
+        (:mod:`serving.experiments.isolation`).
         """
+        if isolation.breach(isolation.API_LOG):
+            return
         normalized_usage = normalize_usage(usage)
         usage = normalized_usage if normalized_usage is not None else usage
 
@@ -1156,8 +1163,10 @@ class PostgresLogStore(LogStore):
         The error predicate mirrors the admin Recent Requests ``outcome=errors``
         filter (``admin_list_recent_requests``) so this clears exactly the rows
         that filter surfaces — client disconnects (status 499) included, since
-        that outcome class carries them. *batch* narrows it as the list's
-        ``source`` filter does (see :meth:`LogStore.delete_recent_error_requests`).
+        that outcome class carries them, and "model queued" answers left out,
+        as it leaves them (``_common.MODEL_QUEUED_ERROR_PREFIX``). *batch*
+        narrows it as the list's ``source`` filter does (see
+        :meth:`LogStore.delete_recent_error_requests`).
         Returns the deleted row count.
 
         The days of ``user_usage_daily`` and ``daily_activity`` the deleted rows
@@ -1184,6 +1193,7 @@ class PostgresLogStore(LogStore):
                     WHERE timestamp >= NOW() - make_interval(hours => $1::int)
                       AND (error IS NOT NULL OR status_code IS NULL
                            OR status_code < 200 OR status_code >= 400)
+                      AND (error IS NULL OR error NOT LIKE 'UpstreamModelQueued:%')
                       {source_sql}
                     RETURNING timestamp
                 )
@@ -1237,7 +1247,9 @@ class PostgresLogStore(LogStore):
         active, so those days are dropped too, to be counted again without them
         (:func:`daily_activity_rollup.invalidate_days`), and the admin views'
         stored results, computed over every row, are dropped
-        (:func:`admin_view_results.clear`).  ``email_broadcast_recipients`` is created
+        (:func:`admin_view_results.clear`).  Experiment results naming the
+        account as caller or credential owner are deleted too
+        (:func:`experiment_store.purge_user`).  ``email_broadcast_recipients`` is created
         by ``DatabaseLogger.initialize`` (``database.py``) — when the
         broadcast subsystem hasn't been provisioned, that DELETE is skipped
         via a savepoint and the key is omitted from the result.
@@ -1343,6 +1355,16 @@ class PostgresLogStore(LogStore):
                     history_count = await alert_history_store.purge_subject(conn, _fence_key)
             except _asyncpg.UndefinedTableError:
                 history_count = None
+            # Experiment results name the account as the caller or the
+            # credential's owner, as api_logs rows do; their writes check the
+            # tombstone under its lock (experiment_store), so one still in
+            # flight committed before the fence and goes here, or writes nothing.
+            experiment_count: int | None
+            try:
+                async with conn.transaction():
+                    experiment_count = await experiment_store.purge_user(conn, user_id)
+            except _asyncpg.UndefinedTableError:
+                experiment_count = None
             # Language and client checkpoints name the account only by digest.
             # A missing table means the stats job has never run.
             retained_count: int | None
@@ -1377,6 +1399,8 @@ class PostgresLogStore(LogStore):
             counts["user_usage_daily"] = usage_count
         if history_count is not None:
             counts["alert_history_events"] = history_count
+        if experiment_count is not None:
+            counts["experiment_results"] = experiment_count
         if retained_count:
             counts["api_log_retained"] = retained_count
         if recipients_count is not None:

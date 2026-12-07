@@ -138,6 +138,16 @@ describe('members and requests', () => {
     expect(requestStatus({ status_code: 403 }, t).label).toBe('403 Refused');
     expect(requestStatus({ status_code: null }, t).label).toBe('—');
   });
+
+  it('shows a model-queued 503 as a wait, not a failure', () => {
+    // The model was waiting for a GPU and nothing ran; any other 503 failed.
+    const queued = requestStatus({ status_code: 503, model_queued: true }, t);
+    expect(queued.label).toBe('503 Model queued');
+    expect(queued.pill).not.toContain('red');
+    const failed = requestStatus({ status_code: 503, model_queued: false }, t);
+    expect(failed.label).toBe('503 Upstream error');
+    expect(failed.pill).toContain('red');
+  });
 });
 
 describe('audit rows', () => {

@@ -27,15 +27,20 @@ from its three 20-minute rollups. A grain with no rollups yet, or that has
 fallen behind, starts from its backfill horizon instead, and an hour older
 than the 20-minute horizon is computed from its samples. A rollup keeps the
 means of its bucket's samples, the number of samples, and for engines the
-sums of the request, cached-prefill, uncached-prefill and decode rates. A
-bucket whose samples have been deleted (:func:`serving.openinfra.archive.prune`)
-is never recomputed, so its rollup stays as it was.
+sums of the request, cached-prefill, uncached-prefill and decode rates and
+``ttft_n``, how many requests began answering in its samples. A sample's
+``ttft_avg_s`` is the mean over the requests its own ``ttft_n`` counts, so a
+bucket's mean weighs each sample by them (one for a sample sent without a
+count), an hour weighs its 20-minute rollups by theirs, and the page weighs
+history points the same way. A bucket whose samples have been deleted
+(:func:`serving.openinfra.archive.prune`) is never recomputed, so its rollup
+stays as it was.
 
 **Request events.** Each engine keeps only its newest :data:`REQUESTS_KEPT`
 request events: a snapshot that brings some deletes those of its engines past
 that, in the same transaction (:func:`trim_request_events`), and the
-scheduled maintenance trims every engine, for events written before the cap
-or by the D1 import. They are the page's recent requests, not a history.
+scheduled maintenance trims every engine, for events written before the cap.
+They are the page's recent requests, not a history.
 
 **Retired engines** (:func:`serving.openinfra.config.retired_engines`) stay
 out of every read: live rows, served totals, history and request events.
@@ -737,8 +742,8 @@ async def _served_from_rollups(
     last (or the bucket's end), and up to *now* for the bucket still filling.
     A reporter that started or stopped inside a bucket is counted for the time
     it reported, and no bucket is extrapolated past *now*. A rollup without a
-    recorded span (one imported from the dashboard's D1 database) covers its
-    whole bucket.
+    recorded span (the history imported from the old dashboard has none)
+    covers its whole bucket.
     """
     rows = await conn.fetch(
         "SELECT r.engine_id AS server_id, sv.name, "
@@ -826,7 +831,23 @@ _GPU_MEANS = (
     "AVG(CASE WHEN s.memory_total_mb > 0 THEN 100.0 * s.memory_used_mb / s.memory_total_mb END)",
     *(f"AVG(s.{name})" for name in GPU_ROLLUP_FIELDS[2:]),
 )
-_ENGINE_MEANS = tuple(f"AVG(s.{source})" for _, source in ENGINE_HISTORY)
+#: An engine sample's weight in its bucket's time to first token (alias ``s``):
+#: the requests that began answering in it, whose mean its ``ttft_avg_s`` is.
+#: A sample sent without that count (by an older reporter, or with a time read
+#: from the engine's logs) counts once, as every sample did before.
+_TTFT_WEIGHT = "GREATEST(s.ttft_n, 1)"
+#: How many requests began answering in a bucket's engine samples: the weight
+#: of the bucket's ``ttft_avg_s`` in a mean over buckets, so a quiet bucket of
+#: one slow request counts as one request rather than as much as a busy one.
+_TTFT_COUNT = f"COALESCE(SUM({_TTFT_WEIGHT}) FILTER (WHERE s.ttft_avg_s IS NOT NULL), 0)::int"
+#: A bucket's ``ttft_avg_s``: its samples' means, each weighed by its requests.
+_TTFT_MEAN = (
+    f"SUM(s.ttft_avg_s * {_TTFT_WEIGHT}) "
+    f"/ NULLIF(SUM({_TTFT_WEIGHT}) FILTER (WHERE s.ttft_avg_s IS NOT NULL), 0)"
+)
+_ENGINE_MEANS = tuple(
+    _TTFT_MEAN if source == "ttft_avg_s" else f"AVG(s.{source})" for _, source in ENGINE_HISTORY
+)
 _CPU_MEANS = tuple(f"AVG(s.{name})" for name in CPU_HISTORY)
 
 
@@ -841,7 +862,9 @@ async def _history_from_samples(
 ) -> dict[str, list[dict[str, Any]]]:
     """One point per GPU, engine and host and *bucket_ms* bucket: the means of its samples.
 
-    A point's ``ts`` is its bucket's start.
+    A point's ``ts`` is its bucket's start. An engine's point also has
+    ``ttft_n``, how many requests began answering in it, which its
+    ``ttft_avg_s`` is the mean over.
     """
     lower = since // SAMPLE_MS
     gpu = await conn.fetch(
@@ -860,7 +883,8 @@ async def _history_from_samples(
     engine = await conn.fetch(
         "SELECT sv.node_id, sv.id AS server_id, sv.name, h.* FROM ("
         "SELECT s.engine_id AS id, s.ts / $5 * $5 AS ts, "
-        f"{_named(_ENGINE_MEANS, (name for name, _ in ENGINE_HISTORY))} "
+        f"{_named(_ENGINE_MEANS, (name for name, _ in ENGINE_HISTORY))}, "
+        f"{_TTFT_COUNT} AS ttft_n "
         "FROM openinfra_engine_samples s "
         f"WHERE s.engine_id = ANY({_ENGINE_IDS}) AND s.bucket >= $1 AND s.ts >= $2 "
         "GROUP BY s.engine_id, s.ts / $5"
@@ -895,7 +919,10 @@ async def _history_from_samples(
 async def _history_from_rollups(
     conn: Any, grain: int, since: int, node: str, retired: Sequence[str]
 ) -> dict[str, list[dict[str, Any]]]:
-    """One point per GPU, engine and host and *grain* bucket, from the rollups."""
+    """One point per GPU, engine and host and *grain* bucket, from the rollups.
+
+    An engine's ``ttft_n`` is NULL for a rollup written before there was one.
+    """
     gpu = await conn.fetch(
         "SELECT g.node_id, g.gpu_index, r.gpu_id, r.bucket_ts AS ts, "
         f"{_columns(f'r.{name}' for name in GPU_ROLLUP_FIELDS)} "
@@ -908,7 +935,7 @@ async def _history_from_rollups(
     )
     engine = await conn.fetch(
         "SELECT sv.node_id, r.engine_id AS server_id, sv.name, r.bucket_ts AS ts, "
-        f"{_columns(f'r.{name}' for name, _ in ENGINE_HISTORY)} "
+        f"{_columns(f'r.{name}' for name, _ in ENGINE_HISTORY)}, r.ttft_n "
         "FROM openinfra_engine_rollups r JOIN openinfra_engines sv ON sv.id = r.engine_id "
         "WHERE r.grain = $1 AND r.bucket_ts >= $2 AND ($3 = '' OR sv.node_id = $3) "
         "AND NOT (sv.id = ANY($4::text[])) "
@@ -984,7 +1011,9 @@ async def load_history(
 ) -> dict[str, Any]:
     """The time series of the last *hours*, with ``grain_ms``, the spacing of their points.
 
-    Each point is the mean of the samples in it. The spacing is *grain* (one
+    Each point is the mean of the samples in it; an engine's ``ttft_n`` says
+    how many requests began answering in them, the weight of its
+    ``ttft_avg_s`` in a mean over points. The spacing is *grain* (one
     of :data:`HISTORY_GRAIN_CHOICES`) when given, else the window's own
     (:func:`history_grain`). Points 20 minutes or an hour apart come from the
     rollups; while those hold nothing for the window, they are computed from
@@ -1019,7 +1048,8 @@ _ENGINE_ROLLUP_SUMS = (
 
 #: A grain's buckets in [$2, $3) (sample buckets), from their samples: the
 #: means of each bucket's samples and their count, for engines also the four
-#: rate sums and the span the samples cover.
+#: rate sums, the count of samples with a time to first token and the span
+#: the samples cover.
 _FROM_SAMPLES: dict[str, str] = {
     "gpu": (
         "INSERT INTO openinfra_gpu_rollups "
@@ -1035,15 +1065,16 @@ _FROM_SAMPLES: dict[str, str] = {
     "engine": (
         "INSERT INTO openinfra_engine_rollups "
         f"(grain, bucket_ts, engine_id, samples, {_columns(_ENGINE_ROLLUP_COLUMNS)}, "
-        "first_ts, last_ts) "
+        "ttft_n, first_ts, last_ts) "
         "SELECT $1, s.ts / $1 * $1, s.engine_id, COUNT(*)::int, "
-        f"{_columns((*_ENGINE_MEANS, *_ENGINE_ROLLUP_SUMS))}, MIN(s.ts), MAX(s.ts) "
+        f"{_columns((*_ENGINE_MEANS, *_ENGINE_ROLLUP_SUMS))}, {_TTFT_COUNT}, "
+        "MIN(s.ts), MAX(s.ts) "
         "FROM openinfra_engine_samples s "
         "WHERE s.engine_id = ANY(ARRAY(SELECT id FROM openinfra_engines)) "
         "AND s.bucket >= $2 AND s.bucket < $3 "
         "GROUP BY s.engine_id, s.ts / $1 "
         "ON CONFLICT (grain, bucket_ts, engine_id) DO UPDATE SET samples = EXCLUDED.samples, "
-        + _excluded((*_ENGINE_ROLLUP_COLUMNS, "first_ts", "last_ts"))
+        + _excluded((*_ENGINE_ROLLUP_COLUMNS, "ttft_n", "first_ts", "last_ts"))
     ),
     "cpu": (
         "INSERT INTO openinfra_cpu_rollups "
@@ -1065,30 +1096,54 @@ def _hourly(
     values: tuple[str, ...],
     sums: tuple[str, ...] = (),
     *,
+    counts: dict[str, str] | None = None,
     spans: bool = False,
 ) -> str:
     """Hours from bucket $3 on, from their 20-minute rollups ($2): their means, weighted by samples.
 
-    A value's mean counts only the rollups that have it. The samples are the
-    20-minute rollups' sum, as are the rate sums; with *spans*, the hour's span
-    runs from its first rollup's first sample to its last rollup's last.
+    A value's mean counts only the rollups that have it. A value in *counts*
+    is weighted instead by the column it names, how many of a rollup's samples
+    have that value, and the hour keeps their sum there; while one of its
+    rollups has the value without that count (written before there was one),
+    the hour weighs the value by samples and leaves the count NULL. The samples
+    are the 20-minute rollups' sum, as are the rate sums; with *spans*, the
+    hour's span runs from its first rollup's first sample to its last rollup's
+    last.
     """
+    counts = counts or {}
     aggregated = (*sums, *(("first_ts", "last_ts") if spans else ()))
     aggregate = {"first_ts": "MIN", "last_ts": "MAX"}
-    means = (
-        f"SUM({name} * samples) / NULLIF(SUM(samples) FILTER (WHERE {name} IS NOT NULL), 0)"
+
+    def by_samples(name: str) -> str:
+        return f"SUM({name} * samples) / NULLIF(SUM(samples) FILTER (WHERE {name} IS NOT NULL), 0)"
+
+    def all_counted(name: str, count: str) -> str:
+        return f"COUNT(*) FILTER (WHERE {name} IS NOT NULL AND {count} IS NULL) = 0"
+
+    means = [
+        by_samples(name)
+        if name not in counts
+        else (
+            f"CASE WHEN {all_counted(name, counts[name])} THEN SUM({name} * {counts[name]}) / "
+            f"NULLIF(SUM({counts[name]}) FILTER (WHERE {name} IS NOT NULL), 0) "
+            f"ELSE {by_samples(name)} END"
+        )
         for name in values
-    )
-    totals = (f"{aggregate.get(name, 'SUM')}({name})" for name in aggregated)
+    ]
+    count_sums = [
+        f"CASE WHEN {all_counted(name, count)} THEN SUM(COALESCE({count}, 0))::int END"
+        for name, count in counts.items()
+    ]
+    totals = [f"{aggregate.get(name, 'SUM')}({name})" for name in aggregated]
+    columns = (*values, *counts.values(), *aggregated)
     return (
-        f"INSERT INTO {table} (grain, bucket_ts, {key}, samples, "
-        f"{_columns((*values, *aggregated))}) "
+        f"INSERT INTO {table} (grain, bucket_ts, {key}, samples, {_columns(columns)}) "
         f"SELECT $1, bucket_ts / $1 * $1, {key}, SUM(samples)::int, "
-        f"{_columns((*means, *totals))} "
+        f"{_columns((*means, *count_sums, *totals))} "
         f"FROM {table} WHERE grain = $2 AND bucket_ts >= $3 "
         f"GROUP BY {key}, bucket_ts / $1 "
         f"ON CONFLICT (grain, bucket_ts, {key}) DO UPDATE SET samples = EXCLUDED.samples, "
-        + _excluded((*values, *aggregated))
+        + _excluded(columns)
     )
 
 
@@ -1099,6 +1154,7 @@ _HOURLY_FROM_20M: dict[str, str] = {
         "engine_id",
         tuple(name for name, _ in ENGINE_HISTORY),
         ENGINE_SUMS,
+        counts={"ttft_avg_s": "ttft_n"},
         spans=True,
     ),
     "cpu": _hourly("openinfra_cpu_rollups", "node_id", CPU_HISTORY),

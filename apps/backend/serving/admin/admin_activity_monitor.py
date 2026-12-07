@@ -16,9 +16,10 @@ sends up to two cards to the configured Slack or WeCom channel
   admin role are watched: an internal account cannot reach the admin routes.
 * **Dangerous administrator actions** (``admin_dangerous_action``): an audited
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
-  role it did not have, or a change to a setting in :data:`SENSITIVE_SETTINGS`
-  or to a secret one, by an administrator or the admin token. Refused attempts
-  count too.
+  role it did not have, a change to a setting in :data:`SENSITIVE_SETTINGS`
+  or to a secret one, or an experiment started or widened, or experiments
+  turned on or their limits raised, by an administrator or the admin token.
+  Refused attempts count too.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -121,6 +122,11 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "auth_blocks.clear": "lifted an auth-failure block",
     "system.restart": "restarted the gateway",
 }
+
+#: Experiment saves and global setting changes, dangerous when they run more of
+#: users' requests in shadow (``serving.servers.routers.admin.experiments``).
+_EXPERIMENT_SAVES = frozenset({"experiments.create", "experiments.update"})
+_EXPERIMENT_SETTINGS = "experiments.settings"
 
 #: Settings whose change is dangerous: where alerts go, who may sign in or sign
 #: up and how, and which addresses the gateway believes. A change to any
@@ -282,6 +288,19 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
         if details.get("previous_role") == role:
             return None
         return f"gave an account the {role} role"
+    if action in _EXPERIMENT_SAVES:
+        # A save that runs more of users' requests in shadow, or runs something
+        # new; one that narrows an experiment, or edits a stopped one, is routine.
+        widened = details.get("widened")
+        if not isinstance(widened, list) or not widened:
+            return None
+        if "start" in widened:
+            return "started an experiment, which runs users' requests again in shadow"
+        return "widened what an experiment runs"
+    if action == _EXPERIMENT_SETTINGS and details.get("widened") is True:
+        if details.get("key") == "experiments_enabled":
+            return "turned experiments on"
+        return f"raised the experiment setting {details.get('key')}"
     if action in _SETTING_VERBS:
         key = str(details.get("key") or "").upper()
         secret = details.get("changed") is True or details.get("marked_secret") is True

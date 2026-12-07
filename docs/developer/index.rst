@@ -128,6 +128,7 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    provider-adapters
    claude-code-setup
    batches
+   experiments
    rag-chat
    sso
    api-key-authorization
@@ -153,6 +154,8 @@ tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
    accounting
    trusted-proxies-and-client-ips
    automation-score
+   usage-insights
+   user-portraits
    user-tags
    duplicate-accounts
 

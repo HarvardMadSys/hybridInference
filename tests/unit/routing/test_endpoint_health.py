@@ -42,6 +42,31 @@ async def test_registry_circuit_lifecycle(monkeypatch):
         await asyncio.sleep(0)
 
 
+async def test_circuit_state_is_a_pure_read(monkeypatch):
+    """Asking about a route no request used registers nothing and moves nothing."""
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "1")
+    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
+    endpoint_id = "openai:api.example.com:443"
+    registry = EndpointHealthRegistry()
+
+    assert registry.circuit_state(endpoint_id) is None
+    assert registry.snapshot() == {}
+
+    registry.ensure(endpoint_id)
+    assert registry.circuit_state(endpoint_id) == _CircuitState.CLOSED
+
+    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
+        registry.record_failure(endpoint_id, reason="upstream_502")
+        # The cooldown is over, yet reading leaves the move to half-open to the
+        # next dispatch.
+        assert registry.circuit_state(endpoint_id) == _CircuitState.OPEN
+        assert registry.circuit_state(endpoint_id) == _CircuitState.OPEN
+        assert registry.begin_dispatch(endpoint_id) is not None
+        assert registry.circuit_state(endpoint_id) == _CircuitState.HALF_OPEN
+        await asyncio.sleep(0)
+
+
 def test_snapshot_is_independent_from_registry_state():
     endpoint_id = "openai:api.example.com:443"
     registry = EndpointHealthRegistry()

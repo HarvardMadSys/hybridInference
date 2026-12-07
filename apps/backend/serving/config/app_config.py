@@ -226,8 +226,21 @@ def config_value(key: str, default: str | None = None) -> str | None:
         # A live group's publication, never the boot rows or the latest read.
         # A key it leaves unset resolves to *default*, as before it applied.
         managed = _STATE.managed[key]
-        return managed if managed is not None else default
+        return _switch(key, managed) if managed is not None else default
     return boot_value(key, default)
+
+
+def _switch(key: str, value: str) -> str:
+    """Return *value* as the readers of *key* compare it, when *key* is a switch.
+
+    Every reader of a switch compares it with ``"0"``. The Settings tab stores
+    ``1``/``0``, but the environment, and rows imported from it, hold what the
+    operator wrote: ``BATCH_WEBHOOK_ALLOW_PRIVATE_TARGETS=false`` let webhooks
+    reach the gateway's own network, and ``BATCH_ENABLED=off`` left batches on.
+    Every setting read comes through here, so it never builds the registry
+    (:func:`registry.is_switch`).
+    """
+    return registry.flag_form(value) if registry.is_switch(key) else value
 
 
 def boot_raw(key: str) -> str | None:
@@ -254,7 +267,7 @@ def boot_value(key: str, default: str | None = None) -> str | None:
     """
     row = _STATE.effective.get(key)
     if row is not None:
-        return row.value
+        return _switch(key, row.value)
     entry = registry.extension_entry(key)
     fallback = default if default is not None else (entry.default if entry is not None else None)
     value = _environ_value(key, entry)
@@ -264,7 +277,7 @@ def boot_value(key: str, default: str | None = None) -> str | None:
     checked = entry if entry is not None else _document_entry(key)
     if checked is not None and _value_problem(checked, value):
         return fallback
-    return value if value is not None else fallback
+    return _switch(key, value) if value is not None else fallback
 
 
 def cleared_by_admin(key: str) -> bool:
@@ -360,7 +373,7 @@ def _typed(entry: ConfigEntry, raw: str | None) -> Any:
         return None
     try:
         if entry.type == "bool":
-            return raw != "0" if entry.flag else _parse_bool(raw)
+            return registry.flag_form(raw) != "0" if entry.flag else _parse_bool(raw)
         if entry.type == "int":
             return int(raw.strip())
         return float(raw.strip())

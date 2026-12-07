@@ -95,6 +95,191 @@ async def test_each_target_is_billed_once_and_the_attempt_sees_that_charge(targe
     assert result.request_id == row["request_id"]
 
 
+def _model_queued_answer(retry_after: float) -> BaseException:
+    """The upstream's "model queued" 503, as ``serving.http`` raises it."""
+    from unittest.mock import MagicMock
+
+    from serving.exceptions import UpstreamModelQueued
+
+    error = UpstreamModelQueued(
+        request_info=MagicMock(), history=(), status=503, message="Service Unavailable"
+    )
+    error.retry_after = retry_after
+    error.error_body = (
+        '{"error": {"message": "the model is queued on the cluster, waiting for a GPU.",'
+        ' "type": "model_queued", "code": "model_queued"}}'
+    )
+    return error
+
+
+@pytest.mark.parametrize("status", [401, 402, 407])
+@pytest.mark.parametrize("target", ["chat", "messages", "responses"])
+async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_target(target, status):
+    # The model's provider refused the operator's account (a revoked provider
+    # key, no credit): never the owner's key, which authenticated. Chat and
+    # Responses failed every request of the batch at once (`forbidden` or
+    # `invalid_request`), which retry-failed never copies; now each is a
+    # retryable upstream error, so a batch outlives the account being fixed.
+    from unittest.mock import MagicMock
+
+    import aiohttp
+
+    app, services, upstream, _ = _setup()
+
+    async def refuse(messages: list[dict[str, Any]], **params: Any) -> dict:
+        upstream.calls.append({"messages": messages, "params": params})
+        raise aiohttp.ClientResponseError(
+            request_info=MagicMock(), history=(), status=status, message="Unauthorized"
+        )
+
+    upstream.chat_completion = refuse  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-auth",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert len(upstream.calls) == 1
+    assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
+    assert result.retryable is True
+
+
+@pytest.mark.parametrize("status", [401, 402, 407])
+async def test_an_embedding_provider_refusing_the_gateways_account_is_retried(status):
+    # The same refusal on the embeddings target, which relays the provider's
+    # status as "Embedding service error".
+    from unittest.mock import MagicMock
+
+    import aiohttp
+
+    app, services, _, embedder = _setup()
+
+    async def refuse(inputs: Any, **params: Any) -> dict:
+        embedder.calls.append(inputs)
+        raise aiohttp.ClientResponseError(
+            request_info=MagicMock(), history=(), status=status, message="Unauthorized"
+        )
+
+    embedder.embeddings = refuse  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES["embeddings"],
+        batch_id="batch-auth",
+        target="embeddings",
+        protocol_profile=None,
+    )
+
+    assert len(embedder.calls) == 1
+    assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
+    assert result.retryable is True
+
+
+@pytest.mark.parametrize("target", ["chat", "messages", "responses", "embeddings"])
+async def test_a_providers_403_stays_final_on_every_target(target):
+    # Providers also answer 403 to one request (content policy, a safety
+    # block, a region), which no retry changes: it fails the request at once on
+    # every target. The Messages surface answers it as 502 for its SDK, which
+    # retried such a request until the batch's window closed.
+    from unittest.mock import MagicMock
+
+    import aiohttp
+
+    app, services, upstream, embedder = _setup()
+
+    def refusal() -> aiohttp.ClientResponseError:
+        return aiohttp.ClientResponseError(
+            request_info=MagicMock(), history=(), status=403, message="Forbidden"
+        )
+
+    async def refuse_chat(messages: list[dict[str, Any]], **params: Any) -> dict:
+        raise refusal()
+
+    async def refuse_embedding(inputs: Any, **params: Any) -> dict:
+        raise refusal()
+
+    upstream.chat_completion = refuse_chat  # type: ignore[method-assign]
+    embedder.embeddings = refuse_embedding  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-403",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert (result.status_code, result.error["code"]) == (403, "forbidden"), result.error
+    assert result.retryable is False
+
+
+async def test_the_gateways_own_refusal_stays_final():
+    # A 403 the gateway itself answers (the owner may not use the model) is the
+    # owner's to fix: it fails the request at once, as before.
+    from fastapi import HTTPException
+
+    app, services, upstream, _ = _setup()
+
+    async def refuse(messages: list[dict[str, Any]], **params: Any) -> dict:
+        raise HTTPException(403, "Model access denied")
+
+    upstream.chat_completion = refuse  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES["chat"],
+        batch_id="batch-auth",
+        target="chat",
+        protocol_profile=None,
+    )
+
+    assert (result.status_code, result.error["code"]) == (403, "forbidden"), result.error
+    assert result.retryable is False
+
+
+@pytest.mark.parametrize("target", ["chat", "messages", "responses"])
+async def test_a_model_queued_answer_requeues_the_item_on_every_generative_target(target):
+    # Waiting for capacity spends no attempt on any target. The Messages surface
+    # answers an upstream failure with a value rather than raising, and once
+    # dropped the signal: its items failed as service_unavailable, spent an
+    # attempt each and counted toward the model's failure streak.
+    app, services, upstream, _ = _setup()
+
+    async def queued(messages: list[dict[str, Any]], **params: Any) -> dict:
+        upstream.calls.append({"messages": messages, "params": params})
+        raise _model_queued_answer(600.0)
+
+    upstream.chat_completion = queued  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-q",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert len(upstream.calls) == 1
+    assert result.status_code == 503
+    assert result.error["code"] == "model_queued", result.error
+    assert result.requeue_after == 600.0
+    assert result.retryable is True
+    assert result.cost_status == "not_billed"
+
+
 async def test_the_targets_answer_in_their_own_shapes():
     app, services, _upstream, _embedder = _setup()
 

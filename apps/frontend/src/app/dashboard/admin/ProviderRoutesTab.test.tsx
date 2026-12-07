@@ -393,6 +393,89 @@ describe('ProviderRoutesTab', () => {
     expect(screen.queryByTestId('offload-route-panel')).not.toBeInTheDocument();
   });
 
+  describe('a router the model catalog sets (nimbus)', () => {
+    // A self-hosted route behind Nimbus admission and a cloud route beside it.
+    const localRoute = {
+      ...route,
+      strategy: 'nimbus',
+      route_type: 'on_demand',
+      provider: 'local',
+      upstream_provider: 'local',
+      key_provider: 'local',
+      base_url: 'http://127.0.0.1:30000/v1',
+    };
+    const cloudRoute = {
+      ...localRoute,
+      route_id: 'minimax-fast:openrouter-api',
+      provider: 'openrouter',
+      upstream_provider: 'openrouter',
+      key_provider: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      endpoint_id: 'minimax-fast:openrouter-api',
+    };
+
+    beforeEach(() => {
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [localRoute, cloudRoute],
+      });
+    });
+
+    it('shows the router as it is and offers no switch away from it', async () => {
+      render(<ProviderRoutesTab />);
+      await screen.findByLabelText(`Runtime weight for ${localRoute.endpoint_id}`);
+
+      const policy = screen.getByLabelText('Routing policy');
+      // Not "fixed": the page used to show any router but routewise as fixed.
+      expect(policy).toHaveTextContent('nimbus (catalog)');
+      expect(policy).not.toHaveTextContent(/^fixed$/);
+      // Picking fixed there made a draft that Save wrote, taking the model off
+      // Nimbus with no way back from this page; the select is read-only.
+      expect(policy).toBeDisabled();
+      expect(policy.getAttribute('title')).toMatch(/model catalog sets the nimbus router/);
+      expect(
+        screen.queryByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      ).not.toBeInTheDocument();
+      fireEvent.click(policy);
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+      expect(updateProviderRouteStrategy).not.toHaveBeenCalled();
+    });
+
+    it('does not say fixed weights decide the split, and keeps the weights editable', async () => {
+      render(<ProviderRoutesTab />);
+      const weight = await screen.findByLabelText(`Runtime weight for ${localRoute.endpoint_id}`);
+
+      const note = screen.getByTestId('route-weights-note');
+      expect(note).not.toHaveTextContent('Fixed weights decide');
+      expect(note).toHaveTextContent(
+        "Nimbus admission at the engine decides which of minimax-fast's requests stay on its self-hosted routes",
+      );
+      // Weights still pick among the self-hosted routes and among the cloud ones.
+      fireEvent.change(weight, { target: { value: '3' } });
+      expect(
+        screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }),
+      ).toBeEnabled();
+    });
+
+    it('shows no offload panel, though the model has a second route', async () => {
+      render(<ProviderRoutesTab />);
+      await screen.findByLabelText(`Runtime weight for ${localRoute.endpoint_id}`);
+      await waitFor(() => expect(listOffloadRoutes).toHaveBeenCalled());
+      // Offload routes need fixed routing; the gateway refuses one for nimbus.
+      expect(screen.queryByTestId('offload-route-panel')).not.toBeInTheDocument();
+    });
+
+    it('labels an added route’s weight as a weight, not a fixed weight', async () => {
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
+      render(<ProviderRoutesTab />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+
+      expect(screen.getByLabelText('Weight')).toHaveValue(1);
+      expect(screen.queryByLabelText('Fixed weight')).not.toBeInTheDocument();
+    });
+  });
+
   it('still shows a stored offload policy on a fixed model left with one route', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,
