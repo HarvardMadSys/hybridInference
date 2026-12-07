@@ -17,7 +17,11 @@ research platform never receives:
 - the accounts of the administrators who changed an experiment;
 - endpoint ids (``shadow_endpoints``, each arm's ``endpoint_id``, and the
   ``primary_endpoint`` and ``shadow_endpoint`` breakdowns), the model id an
-  upstream reported, the sampling salt, and the isolation guards' counters.
+  upstream reported, the sampling salt, and the isolation guards' counters;
+- when a request was sampled, finer than the minute: each sample's
+  ``created_at``, and a summary's ``first_at`` and ``last_at``, are cut to the
+  minute, and the cursor of a page of samples is sealed
+  (:mod:`serving.servers.routers.research`).
 """
 
 from __future__ import annotations
@@ -406,7 +410,11 @@ class ResearchBucket(BaseModel):
 
 
 class ResearchVersionCount(BaseModel):
-    """How many samples of a window one version of the experiment took."""
+    """How many samples of a window one version of the experiment took.
+
+    ``first_at`` and ``last_at``, its first and newest sample, are to the
+    minute, as each sample's ``created_at`` is.
+    """
 
     version: int
     samples: int
@@ -471,6 +479,9 @@ class ResearchSample(BaseModel):
     """One sampled request's measurements, both arms side by side, and nothing of who sent it.
 
     ``id`` is the sample's row in the results, which nothing outside them names.
+    ``created_at`` is the minute the request was sampled in, its seconds cut:
+    with the size, API and stream mode of a request, an exact time could single
+    out who sent it.
     """
 
     id: int
@@ -492,7 +503,12 @@ class ResearchSample(BaseModel):
 
 
 class ResearchSamplesResponse(BaseModel):
-    """A page of a research experiment's samples, newest first."""
+    """A page of a research experiment's samples, newest first.
+
+    ``next_cursor`` asks for the next page, passed back unchanged. It is
+    sealed, so it tells nothing, a sample's time included, and the gateway
+    refuses one that was changed or issued for another experiment (400).
+    """
 
     experiment_id: str
     samples: list[ResearchSample]
@@ -512,6 +528,11 @@ def _pick(model: type[_M], source: Any, **values: Any) -> _M:
     """
     picked = {name: getattr(source, name) for name in model.model_fields if name not in values}
     return model(**picked, **values)
+
+
+def _to_the_minute(moment: datetime) -> datetime:
+    """*moment* without its seconds: when a sample was taken, as the research platform learns it."""
+    return moment.replace(second=0, microsecond=0)
 
 
 def _updated_by(updated_by: str | None, platform_name: str | None) -> str | None:
@@ -549,7 +570,15 @@ def project_summary(summary: ExperimentSummaryResponse) -> ResearchSummary:
     return _pick(
         ResearchSummary,
         summary,
-        versions=[_pick(ResearchVersionCount, row) for row in summary.versions],
+        versions=[
+            _pick(
+                ResearchVersionCount,
+                row,
+                first_at=_to_the_minute(row.first_at),
+                last_at=_to_the_minute(row.last_at),
+            )
+            for row in summary.versions
+        ],
         counts=_pick(ResearchCounts, summary.counts),
         outcomes=_pick(ResearchOutcomes, summary.outcomes),
         success=_pick(ResearchSuccess, summary.success),
@@ -575,10 +604,11 @@ def project_summary(summary: ExperimentSummaryResponse) -> ResearchSummary:
 
 
 def project_sample(sample: ExperimentSample) -> ResearchSample:
-    """What the research platform sees of one sample."""
+    """What the research platform sees of one sample: its time to the minute."""
     return _pick(
         ResearchSample,
         sample,
+        created_at=_to_the_minute(sample.created_at),
         primary=_pick(ResearchPrimaryArm, sample.primary, errored=sample.primary.error is not None),
         shadow=_pick(ResearchShadowArm, sample.shadow, errored=sample.shadow.error is not None),
     )
