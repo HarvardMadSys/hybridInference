@@ -44,8 +44,8 @@ PREVIOUS = "0021_sso_identities"
 #: the compatibility floor and the one that dropped the bridges.
 BRIDGED = "0029_orgs"
 #: The release that stopped writing ``organizations``, whose bridge function this
-#: revision replaces; ``0034_drop_legacy_orgs`` drops the table. It leaves the floor at
-#: ``0018_projects_owned_by_accounts``, below this revision; ``0034`` raises it above.
+#: revision replaces; ``0040_drop_legacy_orgs`` drops the table. It leaves the floor at
+#: ``0018_projects_owned_by_accounts``, below this revision; ``0040`` raises it above.
 KEPT = "0030_legacy_orgs_unused"
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate")
 VERSION_TABLE = "hybridinference_alembic_version"
@@ -289,7 +289,7 @@ async def test_the_bridges_behave_as_before_on_a_usd_ledger():
 async def test_an_applied_migration_shuts_out_code_that_keeps_only_usd(monkeypatch):
     """On a database whose floor is below this revision, as ``0030`` leaves it.
 
-    ``0034_drop_legacy_orgs`` raises the floor above this revision, so there the
+    ``0040_drop_legacy_orgs`` raises the floor above this revision, so there the
     migration has none to raise.
     """
     async with database(KEPT) as (_name, conn):

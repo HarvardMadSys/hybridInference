@@ -73,8 +73,8 @@ returns the same columns; its hard delete skips ``organizations`` once the
 table is gone, in a savepoint of its own; and its 409 recognizes
 ``idx_projects_user_name``.
 
-Revision ID: 0034_drop_legacy_orgs
-Revises: 0033_signup_consent
+Revision ID: 0040_drop_legacy_orgs
+Revises: 0039_experiments
 Create Date: 2026-11-28
 """
 
@@ -84,8 +84,8 @@ from alembic import op
 
 from migrations.compat import raise_compat_floor
 
-revision = "0034_drop_legacy_orgs"
-down_revision = "0033_signup_consent"
+revision = "0040_drop_legacy_orgs"
+down_revision = "0039_experiments"
 branch_labels = None
 depends_on = None
 compatibility = "contract"

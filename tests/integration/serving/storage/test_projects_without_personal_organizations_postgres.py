@@ -2,7 +2,7 @@
 
 Since ``0030_legacy_orgs_unused`` nothing writes ``organizations``,
 ``org_members``, ``projects.org_id`` or ``api_keys.org_id``, and
-``0034_drop_legacy_orgs`` drops them. The store under test is this release's.
+``0040_drop_legacy_orgs`` drops them. The store under test is this release's.
 It writes none of them on a database at ``BEFORE_THE_DROP``, and it runs on
 the head the real revisions migrate to, also with the plans it prepared before
 that migration.
@@ -27,9 +27,9 @@ from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
-#: The last revision with the organizations, the one before ``0034_drop_legacy_orgs``.
+#: The last revision with the organizations, the one before ``0040_drop_legacy_orgs``.
 #: The code of this release needs every revision before it, ``0030`` included.
-BEFORE_THE_DROP = "0033_signup_consent"
+BEFORE_THE_DROP = "0039_experiments"
 
 #: Every way an account comes to exist, and the one that holds the first key.
 ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
@@ -39,7 +39,7 @@ ACCOUNTS = ("u-admin", "u-password", "u-service", "u-phone", "u-sso", "u-bare")
 async def database(request):
     """A store on a scratch database at ``request.param``, ``BEFORE_THE_DROP`` or ``"head"``.
 
-    For the head, where ``0034_drop_legacy_orgs`` dropped the organizations, the
+    For the head, where ``0040_drop_legacy_orgs`` dropped the organizations, the
     store's one pooled connection first runs every project query at
     ``BEFORE_THE_DROP``, so it holds their prepared statements when the real
     revisions migrate the database on.
