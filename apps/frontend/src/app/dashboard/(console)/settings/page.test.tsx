@@ -193,6 +193,26 @@ describe('account phone binding', () => {
     expect(refreshUser).toHaveBeenCalled();
   });
 
+  it("says why the number stays when it is the account's only way in", async () => {
+    user = { ...user, phone: '+8613812345678', phone_verified: true };
+    const onlyWayIn =
+      'This phone number is the only way to sign in to this account. Add an email ' +
+      'address and a password, or connect single sign-on, before removing it.';
+    // What jsonOrThrow makes of a 409: the code is the sign-up one.
+    api.unbindPhone.mockRejectedValueOnce(new APIError('USER_ALREADY_EXISTS', onlyWayIn, 409));
+    vi.mocked(toast.success).mockClear();
+    renderSettings(true);
+    const phone = screen.getByRole('heading', { name: 'Mobile Number' }).closest('section')!;
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    fireEvent.change(within(phone).getByLabelText('Current password'), {
+      target: { value: 'current-password' },
+    });
+    fireEvent.click(within(phone).getByRole('button', { name: 'Remove number' }));
+    expect(await within(phone).findByText(onlyWayIn)).toBeInTheDocument();
+    expect(within(phone).queryByText('This email is already registered')).not.toBeInTheDocument();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
   it('asks a phone-only account to set a password before it removes its number', () => {
     user = {
       ...user,

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { unbindPhone } from '@/lib/api/auth';
-import { getErrorMessage } from '@/lib/utils/errors';
+import { conflictMessage, getErrorMessage } from '@/lib/utils/errors';
 import { useT } from '@/components/providers/useT';
 import { Button } from '@/components/ui/Button';
 import { InputField } from '@/components/ui/InputField';
@@ -85,7 +85,8 @@ export function PhoneUnbind({
       await onSuccess();
     } catch (err) {
       reauth?.settle(err);
-      setError(getErrorMessage(err));
+      // The number is the account's only way in: the gateway's sentence says so.
+      setError(conflictMessage(err) ?? getErrorMessage(err));
     } finally {
       setLoading(false);
     }

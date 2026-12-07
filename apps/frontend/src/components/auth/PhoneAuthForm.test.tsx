@@ -271,6 +271,24 @@ describe('phone verification', () => {
     expect(reauth.settle).toHaveBeenCalledWith(refusal);
   });
 
+  it('says why the gateway refused a bind with 409, not that an email is registered', async () => {
+    vi.mocked(bindPhone).mockRejectedValueOnce(
+      // What jsonOrThrow makes of a 409: the code is the sign-up one.
+      new APIError('USER_ALREADY_EXISTS', 'This account already has a verified phone number.', 409),
+    );
+    render(<PhoneAuthForm purpose="bind" hasPassword reauth={null} onSuccess={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText('Country code'));
+    fireEvent.click(screen.getByText('United Kingdom'));
+    enterPhone('7911123456');
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+    enterPassword('s3cret password');
+    fireEvent.click(screen.getByRole('button', { name: 'Bind mobile number' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'This account already has a verified phone number.',
+    );
+    expect(screen.queryByText('This email is already registered')).not.toBeInTheDocument();
+  });
+
   it('renders request errors and allows another attempt', async () => {
     vi.mocked(sendPhoneCode).mockRejectedValueOnce(new Error('SMS unavailable.'));
     render(<PhoneAuthForm purpose="login" onLogin={vi.fn()} />);

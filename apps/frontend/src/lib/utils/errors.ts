@@ -97,3 +97,14 @@ export function refusalCode(error: unknown): string | null {
   const code = error.details?.refusal;
   return typeof code === 'string' ? code : null;
 }
+
+/**
+ * The gateway's own sentence for a 409, or null. It says which rule refused
+ * (a number already bound, the account's only way in), where the console's
+ * text for the status, meant for sign-up, reads "already registered".
+ */
+export function conflictMessage(error: unknown): string | null {
+  return error instanceof APIError && error.statusCode === 409 && error.message
+    ? error.message
+    : null;
+}

@@ -17,7 +17,7 @@ import {
   normalizePhoneWithCountry,
   type PhoneSignupFormData,
 } from '@/lib/schemas/auth';
-import { APIError, getErrorMessage } from '@/lib/utils/errors';
+import { APIError, conflictMessage, getErrorMessage } from '@/lib/utils/errors';
 import { PHONE_COUNTRY_CODES, phoneCountryForNumber } from '@/lib/phone-countries';
 import { fill } from '@/lib/utils/interpolate';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
@@ -276,7 +276,12 @@ export function PhoneAuthForm(props: Props) {
         err instanceof APIError && err.code === 'ACCOUNT_SUSPENDED'
           ? (err.details?.suspension_message as string | undefined)
           : undefined;
-      setError(suspensionMessage || getErrorMessage(err));
+      setError(
+        suspensionMessage ||
+          // A number already bound, or taken: the gateway's sentence says which.
+          (props.purpose === 'bind' ? conflictMessage(err) : null) ||
+          getErrorMessage(err),
+      );
     } finally {
       submittingRef.current = false;
       setLoading(false);
