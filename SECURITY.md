@@ -42,11 +42,14 @@ API keys and sign administrator tokens, so protect database access and backups.
   after the administrator confirms each change; check what a file changes first.
 - The same confirmation guards changing or resetting those settings on the
   Settings tab, raising an account's role, creating an API key for another
-  account, and changing who may use a model. Depending on the account, the
-  administrator confirms with an authenticator code, the password, or a new
-  single sign-on login (see
+  account, changing who may use a model, changing the sign-up allowlist or the
+  tiers a provider key serves, and muting the administrator-activity alerts.
+  Depending on the account, the administrator confirms with an authenticator
+  code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#on-the-settings-tab)).
-  `ADMIN_TOKEN` cannot confirm, so it can do none of these. On the host,
+  `ADMIN_TOKEN` cannot confirm, so it can do none of these. The
+  administrator-activity alerts are muted for at most 24 hours, and what they
+  find while muted is reported when the mute ends. On the host,
   `python -m serving.config.manage` can still change any setting. Give it a
   secret on standard input (`set KEY --value-file -`): a value passed as an
   argument is visible in the process list and stays in shell history.
@@ -54,8 +57,9 @@ API keys and sign administrator tokens, so protect database access and backups.
   the scheme, host and port of the provider's own base URL or of one its routes
   uses. Saving a route that would send them anywhere else, plain http or another
   port on the provider's host included, needs the same confirmation first, so
-  `ADMIN_TOKEN` cannot do it. The audit log records every check, Verify's and a
-  save's, a failed one too, and every refused confirmation.
+  `ADMIN_TOKEN` cannot do it; so does changing a custom provider's base URL,
+  which moves its stored keys. The audit log records every check, Verify's and
+  a save's, a failed one too, and every refused confirmation.
 - Without a database, secrets come from the environment. While user
   authentication is enabled, an empty or whitespace-only secret stops the
   gateway before it opens stores or starts background tasks; only a gateway
@@ -66,6 +70,12 @@ API keys and sign administrator tokens, so protect database access and backups.
   [Installation](docs/developer/installation.md) covers setup and what rotation
   affects. A blank `ADMIN_TOKEN` disables only the optional legacy admin-token
   path.
+- `ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN`
+  are shared tokens with no account behind them. A set one must be at least 32
+  printable characters without spaces: Admin refuses a shorter one, and the
+  gateway does not start on one from the environment. A wrong guess at any of
+  them counts against its source as a wrong API key does, and a blocked source
+  is refused before the token is compared.
 
 ### First administrator
 

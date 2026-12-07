@@ -118,14 +118,21 @@ type Verdict = 'admin' | 'unauthenticated' | 'forbidden';
  * Every outcome that is not an explicit 200 denies. A backend that is down,
  * slow, or answering something unexpected is not a reason to hand out a
  * database console, and this is the only check standing in front of one.
+ *
+ * The browser's User-Agent goes along: where administrators must give an
+ * authenticator code, the backend admits a session only from the kind of
+ * client it gave its code in, and this server-side fetch would otherwise
+ * present its own.
  */
-async function verifyAdmin(cookie: string | null): Promise<Verdict> {
+async function verifyAdmin(cookie: string | null, userAgent: string | null): Promise<Verdict> {
   if (!cookie) return 'unauthenticated';
 
+  const headers: Record<string, string> = { cookie };
+  if (userAgent) headers['user-agent'] = userAgent;
   let response: Response;
   try {
     response = await fetch(`${BACKEND_INTERNAL_URL}/internal/verify-admin`, {
-      headers: { cookie },
+      headers,
       cache: 'no-store',
       signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
     });
@@ -521,7 +528,10 @@ async function pgAdminUpstream(): Promise<PgAdminUpstream> {
 }
 
 async function handle(request: NextRequest): Promise<Response> {
-  const verdict = await verifyAdmin(request.headers.get('cookie'));
+  const verdict = await verifyAdmin(
+    request.headers.get('cookie'),
+    request.headers.get('user-agent'),
+  );
   if (verdict !== 'admin') return denied(request, verdict);
 
   // The console mounts this route at the same prefix pgAdmin serves itself

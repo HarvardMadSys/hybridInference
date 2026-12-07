@@ -1,5 +1,7 @@
 """Unit tests for user-facing error scrubbing."""
 
+import json
+
 import aiohttp
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -457,3 +459,215 @@ def test_user_safe_upstream_error_truncates_long_messages():
     out = user_safe_upstream_error("x" * 5000)
     assert out is not None
     assert len(out) <= 500
+
+
+# ---------------------------------------------------------------------------
+# A stored row shows the user what the live response showed, and no address.
+#
+# ``api_logs.error`` keeps the operator's text: ``format_exception_for_db``
+# writes "<exception class>: <its text>", and a connection or routing error
+# names internal hosts, ports and endpoints. The user's log view
+# (``user_safe_error_for_log``) used to scrub that text and show the rest.
+# ---------------------------------------------------------------------------
+
+INTERNAL_TOKENS = ("10.0.0.12", "12003", "local-12003", "12-api", "svc.cluster", "zai")
+
+
+@pytest.mark.parametrize(
+    ("raw", "status", "shown"),
+    [
+        (
+            "ClientConnectorError: Cannot connect to host 10.0.0.12:12003 ssl:default "
+            "[Connect call failed ('10.0.0.12', 12003)]",
+            502,
+            "Internal server error",
+        ),
+        (
+            "ClientConnectorDNSError: Cannot connect to host "
+            "vllm-glm.default.svc.cluster.local:8000 ssl:default [Name or service not known]",
+            500,
+            "Internal server error",
+        ),
+        (
+            "RuntimeError: every candidate failed: glm-4.6:local-12003 (timeout), "
+            "glm-4.6:12-api (502)",
+            500,
+            "Internal server error",
+        ),
+        ("KeyPoolExhausted: All 1 keys for provider 'zai' are muted", 429, "Rate limit exceeded"),
+        ("HTTPException: 400: messages must not be empty", 400, "Invalid request"),
+        ("TimeoutError", 504, "Internal server error"),
+        ("ValidationError: 1 validation error for EmbeddingResponse", None, "Request failed"),
+    ],
+    ids=["connect", "dns", "router", "key-pool", "http-exception", "bare", "no-status"],
+)
+def test_a_stored_gateway_exception_shows_the_generic_message(raw, status, shown):
+    from serving.exceptions import user_safe_error_for_log
+
+    assert user_safe_error_for_log(raw, status) == shown
+
+
+@pytest.mark.parametrize(
+    ("raw", "shown"),
+    [
+        (
+            "ClientResponseError: 502, message='Bad Gateway', "
+            "url='http://10.0.0.12:12003/v1/chat/completions'",
+            "Bad Gateway",
+        ),
+        (
+            "ClientResponseError: 400, message='Bad Request', "
+            "url='http://10.0.0.12:12003/v1/chat/completions' | upstream_body="
+            '{"error": {"message": "This model\'s maximum context length is 8192 tokens"}}',
+            "This model's maximum context length is 8192 tokens",
+        ),
+        (
+            # A subclass this module does not import is still an upstream answer.
+            "UpstreamRedirectRefused: 502, message='upstream answered with a redirect "
+            "(HTTP 307), which is not followed', url='http://10.0.0.12:12003/v1'",
+            "upstream answered with a redirect (HTTP 307), which is not followed",
+        ),
+        (
+            # The body is the upstream's, whatever class carried it.
+            "UpstreamStreamError: stream failed | upstream_body="
+            '{"error": {"message": "Request rejected by safety system"}}',
+            "Request rejected by safety system",
+        ),
+    ],
+    ids=["status", "body", "subclass", "body-any-class"],
+)
+def test_a_stored_upstream_answer_shows_its_message(raw, shown):
+    from serving.exceptions import user_safe_error_for_log
+
+    assert user_safe_error_for_log(raw, 502) == shown
+
+
+def test_a_stored_user_facing_error_shows_its_own_text():
+    from serving.exceptions import user_safe_error_for_log
+
+    assert user_safe_error_for_log("QuotaExceededError: Daily cost quota exceeded", 429) == (
+        "Daily cost quota exceeded"
+    )
+    assert user_safe_error_for_log("QuotaExceededError: " + "q" * 600, 429) == "q" * 499 + "…"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Model 'gpt-x' not found",
+        "Request cancelled: gateway request timeout exceeded",
+        "Organization suspended",
+        "502 Bad Gateway",
+    ],
+)
+def test_text_a_handler_stored_itself_is_shown(raw):
+    from serving.exceptions import user_safe_error_for_log
+
+    assert user_safe_error_for_log(raw, 500) == raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # A row written before the class name was stored.
+        "Cannot connect to host 10.0.0.12:12003 ssl:default "
+        "[Connect call failed ('10.0.0.12', 12003)]",
+        # An upstream proxy quoting what is behind it.
+        '{"error": {"message": "no healthy upstream at gpu-node-12.lab:12003, '
+        'vllm-glm.default.svc.cluster.local and [fd00:ec2::254]:8080"}}',
+        '{"error": {"message": "backend glm-4.6:local-12003 via 12-api refused at 10.0.0.12"}}',
+        '{"error": {"message": "proxy localhost:12003 and 2001:db8::5 and host.docker.internal"}}',
+        # A port at the end of a sentence.
+        '{"error": {"message": "no route to worker7.lab:8000."}}',
+        # A Compose or Kubernetes service name: no dot, so only the words
+        # before it say it is a host.
+        "Cannot connect to host engine-a:8000 ssl:default "
+        "[Connect call failed ('172.18.0.5', 8000)]",
+        '{"error": {"message": "failed to connect to engine-a:8000; no healthy upstream at router-b:8001"}}',
+    ],
+    ids=[
+        "legacy-row",
+        "proxy-names",
+        "endpoint-ids",
+        "localhost-and-v6",
+        "full-stop",
+        "service-name",
+        "named-hosts",
+    ],
+)
+def test_internal_addresses_never_reach_the_user(raw):
+    from serving.exceptions import user_safe_error_for_log
+
+    shown = user_safe_error_for_log(raw, 502)
+    live = user_safe_upstream_error(raw)
+
+    for text in (shown, live):
+        assert text
+        for token in (
+            *INTERNAL_TOKENS,
+            "gpu-node-12",
+            "worker7",
+            "engine-a",
+            "router-b",
+            "172.18",
+            "8000",
+            "8001",
+            "localhost",
+            "fd00:ec2",
+            "2001:db8",
+            "docker",
+        ):
+            assert token not in text, f"{token!r} leaked in {text!r}"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # A timestamp's date and hour are no host, and its minutes no port.
+        "Too many requests, try again after 2026-12-07T10:30:00Z.",
+        # Nor is a parameter with its value, whichever way it is spelled.
+        "max_tokens:16384 is more than this model allows",
+        "retry-after:60",
+        # A model's version is no host name.
+        "gpt-3.5-turbo:16385 is not available",
+        # A public name is not an internal one.
+        "see api.example.edu for the terms",
+    ],
+    ids=["timestamp", "key-number", "header-number", "model-version", "public-name"],
+)
+def test_a_limit_message_keeps_its_numbers_and_names(message):
+    from serving.exceptions import user_safe_error_for_log
+
+    raw = json.dumps({"error": {"message": message}})
+
+    assert user_safe_upstream_error(raw) == message
+    assert user_safe_error_for_log(raw, 429) == message
+
+
+def test_what_merely_looks_like_an_address_is_kept():
+    out = user_safe_upstream_error(
+        "qwen2.5:14b and llama3:8b answered status:502 at 12:30:45 for gpt-4.1"
+    )
+
+    assert out == "qwen2.5:14b and llama3:8b answered status:502 at 12:30:45 for gpt-4.1"
+
+
+def test_the_live_response_drops_an_address_an_upstream_quoted():
+    exc = _make_client_response_error(
+        502,
+        message="Bad Gateway",
+        url="http://10.0.0.12:12003/v1/chat/completions",
+        error_body='{"error": {"message": "upstream 10.0.0.12:12003 is not answering"}}',
+    )
+
+    msg = scrub_error_for_user(exc, "req_a", 502)
+
+    assert msg == "upstream is not answering (request_id: req_a)"
+
+
+def test_an_index_in_brackets_is_not_an_address():
+    out = user_safe_upstream_error(
+        "messages[0].content[1].image_url is invalid; see [::1]:8080 and [10.0.0.12]"
+    )
+
+    assert out == "messages[0].content[1].image_url is invalid; see and"

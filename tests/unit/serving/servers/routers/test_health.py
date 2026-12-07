@@ -26,7 +26,7 @@ from routing.routers import RouteConfig
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 #: The test app's ADMIN_TOKEN (tests/fixtures/server_app.py).
-ADMIN = {"Authorization": "Bearer test-admin-token"}
+ADMIN = {"Authorization": "Bearer test-admin-token-of-at-least-32-chars"}
 
 
 async def _set_store_health(store, healthy: bool) -> None:

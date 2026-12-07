@@ -359,7 +359,9 @@ class TestAdminEndpoints:
 
     async def test_signup_domain_records_the_admin_account(self, client, op_store):
         resp = await client.post(
-            "/admin/signup-domains", headers=_admin_headers(), json={"domain": "example.org"}
+            "/admin/signup-domains",
+            headers=_admin_headers(),
+            json={"domain": "example.org", "password": PASSWORD},
         )
 
         assert resp.status_code == 201, resp.text

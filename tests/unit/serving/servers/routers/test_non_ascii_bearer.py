@@ -21,7 +21,7 @@ NON_ASCII = [b"Bearer \xe9\xe9\xe9", b"Bearer secret\xff", "Bearer sécret".enco
 
 @pytest.fixture
 def dispatch_app(monkeypatch) -> TestClient:
-    monkeypatch.setenv(internal_auth.ENV_DISPATCH_TOKEN, "s3cret-dispatch-token-value")
+    monkeypatch.setenv(internal_auth.ENV_DISPATCH_TOKEN, "s3cret-dispatch-token-value-0123456789")
     app = FastAPI()
 
     @app.get("/probe", dependencies=[Depends(internal_auth.require_dispatch_token)])
@@ -40,7 +40,7 @@ def test_a_non_ascii_dispatch_token_is_a_401(dispatch_app, header):
 
 def test_the_right_dispatch_token_still_passes(dispatch_app):
     response = dispatch_app.get(
-        "/probe", headers={"Authorization": "Bearer s3cret-dispatch-token-value"}
+        "/probe", headers={"Authorization": "Bearer s3cret-dispatch-token-value-0123456789"}
     )
 
     assert response.status_code == 200

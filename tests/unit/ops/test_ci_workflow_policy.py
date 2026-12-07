@@ -1,5 +1,6 @@
 """Regression tests for CI filtering and CD trigger safety."""
 
+import hashlib
 import os
 import re
 import subprocess
@@ -27,6 +28,15 @@ SELF_HOSTED_X64 = (
 #: runner; a push, a schedule, a dispatch or a pull request from one of the
 #: repository's own branches needs write access to it.
 SELF_HOSTED_TRIGGERS = frozenset({"pull_request", "push", "schedule", "workflow_dispatch"})
+#: ci.yml's release pipeline: per image, two native halves and the stitch.
+PUBLISH_JOBS = (
+    "publish-backend-arm64",
+    "publish-backend-amd64",
+    "publish-backend",
+    "publish-console-arm64",
+    "publish-console-amd64",
+    "publish-console",
+)
 
 
 def _workflow(name: str) -> dict:
@@ -72,19 +82,7 @@ def test_no_trigger_is_path_filtered_so_every_sha_gets_a_run() -> None:
     assert triggers["schedule"]
 
 
-@pytest.mark.parametrize(
-    "job_name",
-    [
-        "publish-backend-precheck",
-        "publish-backend-arm64",
-        "publish-backend-amd64",
-        "publish-backend",
-        "publish-console-precheck",
-        "publish-console-arm64",
-        "publish-console-amd64",
-        "publish-console",
-    ],
-)
+@pytest.mark.parametrize("job_name", PUBLISH_JOBS)
 def test_publish_gate_survives_skipped_ancestors(job_name: str) -> None:
     """Publishing must depend on ci-gate's verdict, not on ancestor luck.
 
@@ -103,19 +101,7 @@ def test_publish_gate_survives_skipped_ancestors(job_name: str) -> None:
     assert "needs.ci-gate.result == 'success'" in job["if"]
 
 
-@pytest.mark.parametrize(
-    "job_name",
-    [
-        "publish-backend-precheck",
-        "publish-backend-arm64",
-        "publish-backend-amd64",
-        "publish-backend",
-        "publish-console-precheck",
-        "publish-console-arm64",
-        "publish-console-amd64",
-        "publish-console",
-    ],
-)
+@pytest.mark.parametrize("job_name", PUBLISH_JOBS)
 def test_images_are_published_only_for_releases(job_name: str) -> None:
     """Only main's run publishes: a release is a move of main.
 
@@ -141,12 +127,7 @@ def test_publish_stitch_requires_both_native_halves(image: str) -> None:
     """
     job = _workflow("ci.yml")["jobs"][f"publish-{image}"]
 
-    assert set(job["needs"]) == {
-        "ci-gate",
-        f"publish-{image}-precheck",
-        f"publish-{image}-arm64",
-        f"publish-{image}-amd64",
-    }
+    assert set(job["needs"]) == {"ci-gate", f"publish-{image}-arm64", f"publish-{image}-amd64"}
     assert f"needs.publish-{image}-arm64.result == 'success'" in job["if"]
     assert f"needs.publish-{image}-amd64.result == 'success'" in job["if"]
 
@@ -179,66 +160,189 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
 
 @pytest.mark.parametrize("image", ["backend", "console"])
 def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
-    """Release images carry sha-<sha>; the precheck looks up the same tag.
+    """Release images carry sha-<sha>.
 
     The dev-<sha> name belonged to per-dev-push candidates and survives only
     on images published before releases became the sole trigger.
     """
     jobs = _workflow("ci.yml")["jobs"]
     stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")
-    lookup = next(
-        step for step in jobs[f"publish-{image}-precheck"]["steps"] if step.get("id") == "existing"
-    )
 
     assert ':sha-${GITHUB_SHA}"' in stitch["run"]
     assert ':sha-${short}"' in stitch["run"]
-    assert '\\"sha-${GITHUB_SHA}\\"' in lookup["run"]
-    assert "dev-" not in stitch["run"] + lookup["run"]
+    assert "dev-" not in stitch["run"]
 
 
 @pytest.mark.parametrize("image", ["backend", "console"])
-def test_publish_existence_verdict_has_a_single_source(image: str) -> None:
-    """One Packages API query, shared by every publish job.
+def test_a_release_run_never_adopts_an_image_already_under_its_tag(image: str) -> None:
+    """Every release run builds both halves from source and tags its own build.
 
-    Independent per-job existence queries can disagree only through a
-    transient API error (nothing mints the tag between them), and a
-    disagreement wedges the pipeline: one side builds, the other skips,
-    and the stitch has neither a digest pair nor a verdict it trusts.
-    Every downstream job must therefore read the precheck's output, and no
-    publish job other than the precheck may query the Packages API itself.
+    A precheck used to look the ``sha-<sha>`` tag up and, when it existed,
+    skip both builds and report that image as the candidate. Anyone who could
+    push to the package could put an image there first, with the revision
+    label a consumer checks, and the release run then vouched for it. Now no
+    publish job reads the Packages API or skips a step, and the stitch
+    replaces a tag it finds (``test_the_stitch_replaces_a_tag_it_finds``).
     """
     jobs = _workflow("ci.yml")["jobs"]
-    verdict = f"needs.publish-{image}-precheck.outputs.existing"
 
-    for name in (f"publish-{image}-arm64", f"publish-{image}-amd64"):
-        assert f"publish-{image}-precheck" in jobs[name]["needs"], name
-        gated = [step for step in jobs[name]["steps"] if step.get("if") == f"{verdict} == ''"]
-        assert gated, f"{name}: no step obeys the precheck verdict"
-        assert not any(
-            "/packages/container/" in str(step.get("run", "")) for step in jobs[name]["steps"]
-        ), f"{name}: runs its own existence query"
-
+    assert f"publish-{image}-precheck" not in jobs
+    for name in (f"publish-{image}-arm64", f"publish-{image}-amd64", f"publish-{image}"):
+        job = jobs[name]
+        assert set(job["needs"]) <= {"ci-gate", f"publish-{image}-arm64", f"publish-{image}-amd64"}
+        for step in job["steps"]:
+            # Only the step that removes the registry login has a condition.
+            assert step.get("if") in (None, "always()"), (name, step.get("name"))
+            assert "/packages/container/" not in str(step.get("run", "")), name
     stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")
-    assert stitch["env"]["EXISTING"] == "${{ " + verdict + " }}"
+    assert "exit 0" not in stitch["run"]
+
+
+def _run_stitch(tmp_path: Path, image: str, *, tagged: str | None) -> tuple[str, list[str], str]:
+    """Run *image*'s stitch with a recorder in place of docker.
+
+    The registry holds *tagged* under the commit's tag before the stitch, or
+    nothing. Once the stitch has pushed, the tag holds an image someone else
+    pushed straight after it, so a stitch that read the tag back would sign
+    that. Returns what the step printed, the docker commands it ran and what it
+    wrote to ``GITHUB_OUTPUT``.
+    """
+    jobs = _workflow("ci.yml")["jobs"]
+    stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")
+    calls = tmp_path / "calls"
+    output = tmp_path / "output"
+    # Functions, not executables on PATH, as in the gitleaks test below.
+    recorder = r"""
+index_json() { printf '{"manifests": ["%s", "%s"]}' "${ARM_DIGEST}" "${AMD_DIGEST}"; }
+docker() {
+  printf '%s\n' "docker $*" >> "${CALLS}"
+  case "$*" in
+    "buildx imagetools create --dry-run "*) index_json; echo ;;
+    "buildx imagetools create "*)
+      echo "sha256:$(index_json | sha256sum | cut -d' ' -f1)" > "${CALLS}.pushed" ;;
+    "buildx imagetools inspect --raw "*)
+      ref="${*: -1}"
+      [ -e "${CALLS}.pushed" ] && [ "${ref##*@}" = "$(cat "${CALLS}.pushed")" ] ;;
+    "buildx imagetools inspect "*)
+      if [ -e "${CALLS}.pushed" ]; then echo '"sha256:raced"'
+      elif [ -n "${TAGGED}" ]; then echo "\"${TAGGED}\""
+      else echo "ERROR: not found" >&2; return 1
+      fi ;;
+    *) return 1 ;;
+  esac
+}
+"""
+    env = {key: value for key, value in os.environ.items() if key != "BASH_ENV"}
+    env.update(
+        CALLS=str(calls),
+        GITHUB_OUTPUT=str(output),
+        GITHUB_SHA=STITCHED_SHA,
+        ARM_DIGEST="sha256:arm",
+        AMD_DIGEST="sha256:amd",
+        TAGGED=tagged or "",
+    )
+    run = subprocess.run(
+        ["bash", "-c", recorder + stitch["run"]],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return run.stdout, calls.read_text().splitlines(), output.read_text()
+
+
+STITCHED_SHA = "0123456789abcdef" * 2 + "01234567"
+#: The digest of the index the recorder's imagetools pushes.
+STITCHED_INDEX = (
+    "sha256:" + hashlib.sha256(b'{"manifests": ["sha256:arm", "sha256:amd"]}').hexdigest()
+)
 
 
 @pytest.mark.parametrize("image", ["backend", "console"])
-def test_publish_precheck_discards_packages_api_error_payload(image: str) -> None:
-    """A Packages API error body must never masquerade as an image digest.
+def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
+    """A tag already there is moved to this run's build, with a warning.
 
-    ``gh api`` writes its JSON error body to stdout. The first console publish
-    therefore treated a 404 ``Package not found`` body as a non-empty digest
-    when ``|| true`` erased the command failure, and skipped both native builds.
-    ``pipefail`` plus an explicit failure branch must clear that payload.
+    A re-run of a release finds its own earlier build; anything else was
+    pushed by someone else, and the warning names what the tag held.
     """
-    job = _workflow("ci.yml")["jobs"][f"publish-{image}-precheck"]
-    lookup = next(step for step in job["steps"] if step.get("id") == "existing")["run"]
+    img = f"ghcr.io/harvardmadsys/hybridinference-{image}"
 
-    assert "set -euo pipefail" in lookup
-    assert 'if ! digest="$(gh api ' in lookup
-    assert "|| true" not in lookup
-    assert 'digest=""' in lookup
-    assert "Package lookup failed" in lookup
+    printed, calls, output = _run_stitch(tmp_path, image, tagged="sha256:planted")
+
+    (create,) = [call for call in calls if "imagetools create -t" in call]
+    assert create == (
+        f"docker buildx imagetools create -t {img}:sha-{STITCHED_SHA} "
+        f"-t {img}:sha-{STITCHED_SHA[:8]} {img}@sha256:arm {img}@sha256:amd"
+    )
+    assert "tag replaced::" in printed
+    assert "sha256:planted" in printed
+    assert output == f"digest={STITCHED_INDEX}\n"
+
+
+@pytest.mark.parametrize("image", ["backend", "console"])
+def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
+    tmp_path: Path, image: str
+) -> None:
+    """Someone who moves the tag straight after the push gets nothing signed.
+
+    The digest handed to the signing step is the index's own, from the bytes
+    imagetools pushed, and the stitch reads it back by digest.
+    """
+    printed, calls, output = _run_stitch(tmp_path, image, tagged=None)
+
+    assert "::warning" not in printed
+    assert output == f"digest={STITCHED_INDEX}\n"
+    assert calls[-1].endswith(
+        f"inspect --raw ghcr.io/harvardmadsys/hybridinference-{image}@{STITCHED_INDEX}"
+    )
+
+
+@pytest.mark.parametrize("image", ["backend", "console"])
+def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> None:
+    """A revision label is whatever its builder wrote; a signature says who built it.
+
+    ``actions/attest-build-provenance`` binds the index digest to this
+    workflow, the ref and the commit, which a consumer checks with
+    ``gh attestation verify --signer-workflow
+    HarvardMadSys/hybridInference/.github/workflows/ci.yml --source-ref
+    refs/heads/main``. Only the two stitches may sign.
+    """
+    workflow = _workflow("ci.yml")
+    job = workflow["jobs"][f"publish-{image}"]
+    steps = job["steps"]
+    (sign,) = [
+        step for step in steps if "actions/attest-build-provenance@" in str(step.get("uses"))
+    ]
+    stitch = next(step for step in steps if step.get("id") == "stitch")
+
+    assert sign["with"] == {
+        "subject-name": f"ghcr.io/harvardmadsys/hybridinference-{image}",
+        "subject-digest": "${{ steps.stitch.outputs.digest }}",
+    }
+    assert steps.index(sign) > steps.index(stitch)
+    assert job["permissions"]["id-token"] == "write"
+    assert job["permissions"]["attestations"] == "write"
+    signers = sorted(
+        name
+        for name, other in workflow["jobs"].items()
+        if {"id-token", "attestations"} & set(other.get("permissions") or {})
+    )
+    assert signers == ["publish-backend", "publish-console"]
+
+
+def test_release_images_are_built_and_signed_on_hosted_runners() -> None:
+    """No part of a release image is built or signed on a machine other jobs share.
+
+    A self-hosted runner keeps its state between jobs, those of pull requests
+    from the repository's own branches included, so code one job left there
+    could change what a later publish built, under a signature naming this
+    workflow and main. A hosted runner is discarded with its job.
+    """
+    jobs = _workflow("ci.yml")["jobs"]
+
+    for name in PUBLISH_JOBS:
+        assert jobs[name]["runs-on"] in ("ubuntu-latest", "ubuntu-24.04-arm"), name
 
 
 def test_console_candidate_build_has_no_distribution_identity_inputs() -> None:
@@ -291,7 +395,7 @@ def test_publish_builds_are_native_never_emulated() -> None:
     combined multi-platform build segfaulted `uv sync` instantly (observed
     on dev@2e4edfa4, exit code 139). The dispatch-only Build Candidate Images
     tool picks the hosted runner native to its platform input. The amd64 half
-    runs on an X64 runner: hosted, or the self-hosted ``hybridInference`` one.
+    runs on a hosted X64 runner.
     """
     for workflow, name, job, _ in _jobs():
         for step in job.get("steps") or []:
@@ -301,7 +405,7 @@ def test_publish_builds_are_native_never_emulated() -> None:
     jobs = _workflow("ci.yml")["jobs"]
     for image in ("backend", "console"):
         assert jobs[f"publish-{image}-arm64"]["runs-on"] == "ubuntu-24.04-arm"
-        assert jobs[f"publish-{image}-amd64"]["runs-on"] in ("ubuntu-latest", SELF_HOSTED_X64)
+        assert jobs[f"publish-{image}-amd64"]["runs-on"] == "ubuntu-latest"
     diagnostic = _workflow("build-candidates.yml")["jobs"]["build"]["runs-on"]
     assert diagnostic == (
         "${{ inputs.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}"
@@ -760,7 +864,7 @@ def test_only_trusted_events_reach_the_self_hosted_runner() -> None:
             assert "ubuntu-" in runs_on, (workflow, name, runs_on)
     assert not (ROOT / ".github" / "actionlint.yaml").exists()
     # CI, the publish jobs, the diagnostic build and the release.
-    assert len(jobs) >= 20
+    assert len(jobs) >= 19
 
 
 def test_gitleaks_installs_into_runner_temp_and_onto_the_path(tmp_path: Path) -> None:

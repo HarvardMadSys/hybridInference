@@ -2,10 +2,11 @@
 
 A bearer token proves a session, not a person: a token lifted from a shared
 computer or a script on the page holds it for its lifetime. Deleting the
-account, changing its sign-in email and giving it a first password each ask
-again, the way the account signs in -- its password, or a code sent to its
-verified phone when it has none, or a fresh sign-in at its identity provider
-when it has neither.
+account, changing its sign-in email, giving it a first password and binding a
+phone each ask again, the way the account signs in -- its password, or a code
+sent to its verified phone when it has none, or a fresh sign-in at its identity
+provider when it has neither. Removing the phone asks for the password, or the
+identity provider of a member, never a code sent to that phone.
 """
 
 from __future__ import annotations

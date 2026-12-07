@@ -9,7 +9,7 @@ import time
 import uuid
 from urllib.parse import parse_qsl, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
@@ -26,7 +26,13 @@ from serving.observability.alert_snooze import (
     get_snooze_until,
     set_snooze_until,
 )
-from serving.observability.alert_types import ALERT_TYPES, AlertType, get_alert_type
+from serving.observability.alert_types import (
+    ADMIN_ACTIVITY_ALERT_TYPES,
+    ADMIN_ACTIVITY_MAX_MUTE_SECONDS,
+    ALERT_TYPES,
+    AlertType,
+    get_alert_type,
+)
 from serving.observability.alerts import AlertSeverity, SlackSink, WeComSink
 from serving.schemas_admin import (
     AlertMuteListResponse,
@@ -39,6 +45,7 @@ from serving.schemas_admin import (
 )
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_admin_audit_actor, get_operational_store, verify_admin_access
+from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 
 router = APIRouter(prefix="/admin")
 logger = logging.getLogger(__name__)
@@ -313,6 +320,7 @@ async def clear_alert_snooze_endpoint(
 def _mute_status(alert_type: AlertType, mute: AlertMute | None, now: float) -> AlertTypeMuteStatus:
     """Describe one alert type and the mute on it, if that mute is still active."""
     active = mute if mute is not None and mute.is_active(now) else None
+    admin_activity = alert_type.id in ADMIN_ACTIVITY_ALERT_TYPES
     return AlertTypeMuteStatus(
         alert_type=alert_type.id,
         label=alert_type.label,
@@ -323,6 +331,8 @@ def _mute_status(alert_type: AlertType, mute: AlertMute | None, now: float) -> A
         muted_until=active.until if active else None,
         muted_by=active.muted_by if active else None,
         muted_at=active.muted_at if active else None,
+        max_mute_seconds=ADMIN_ACTIVITY_MAX_MUTE_SECONDS if admin_activity else None,
+        mute_needs_confirmation=admin_activity,
     )
 
 
@@ -359,6 +369,7 @@ async def list_alert_mutes_endpoint(
 
 @router.put("/alerts/mutes/{alert_type}", response_model=AlertTypeMuteStatus)
 async def mute_alert_type_endpoint(
+    request: Request,
     alert_type: str,
     payload: MuteAlertTypeRequest,
     admin_id: str = Depends(verify_admin_access),
@@ -370,11 +381,33 @@ async def mute_alert_type_endpoint(
     Replaces any mute already on the type. Other types, and the global snooze,
     are unaffected.
 
-    Requires: Admin authentication (JWT or ADMIN_TOKEN)
+    The administrator-activity types (:data:`ADMIN_ACTIVITY_ALERT_TYPES`) report
+    what administrator credentials do, so muting one takes a duration of at
+    most :data:`ADMIN_ACTIVITY_MAX_MUTE_SECONDS` and the signed-in
+    administrator's confirmation (asked for with 403
+    ``ADMIN_CONFIRMATION_REQUIRED``; ``ADMIN_TOKEN`` cannot confirm). The
+    monitor holds their findings while muted and reports them when the mute
+    ends.
+
+    Requires: Admin authentication (JWT or ADMIN_TOKEN); a signed-in
+    administrator who confirms, for an administrator-activity type.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
     entry = _catalog_entry(alert_type)
+    if entry.id in ADMIN_ACTIVITY_ALERT_TYPES:
+        if (
+            payload.duration_seconds is None
+            or payload.duration_seconds > ADMIN_ACTIVITY_MAX_MUTE_SECONDS
+        ):
+            raise HTTPException(
+                400,
+                f"{entry.label} can be muted for at most "
+                f"{ADMIN_ACTIVITY_MAX_MUTE_SECONDS // 3600} hours, and not until unmuted.",
+            )
+        await ask_then_confirm_administrator(
+            request, op_store, payload.password, action=f"Muting {entry.label.lower()}"
+        )
 
     now = time.time()
     until = now + payload.duration_seconds if payload.duration_seconds is not None else None

@@ -226,6 +226,38 @@ def guarded_socket(*, allow_private: bool) -> Any:
     return factory
 
 
+def delivery_failure(exc: BaseException) -> str:
+    """What a delivery that could not complete says, without the client library's text.
+
+    The text is stored as the event's ``last_error`` and shown to the webhook's
+    owner, who controls what its host resolves to. aiohttp's connection errors
+    quote the address the gateway connected to, or was refused: for a name that
+    resolves into the gateway's own network, that address. So a failure is
+    named by its kind alone, as :mod:`serving.adapters.remote_media` names one;
+    :func:`deliver` logs the full error for operators.
+    """
+    if isinstance(exc, aiohttp.ClientConnectorCertificateError):
+        return "The receiver's TLS certificate could not be verified."
+    if isinstance(exc, aiohttp.ClientSSLError):
+        return "The TLS handshake with the receiver failed."
+    if isinstance(exc, aiohttp.ClientConnectorDNSError):
+        return "The webhook host does not resolve."
+    if isinstance(exc, aiohttp.ClientConnectorError):
+        refused = getattr(exc.os_error, "errno", None) == errno.EACCES
+    else:
+        refused = isinstance(exc, OSError) and exc.errno == errno.EACCES
+    if refused:
+        # The socket guard's refusal (guarded_socket).
+        return "The webhook host resolves to an address that is not allowed."
+    if isinstance(exc, aiohttp.ClientConnectorError):
+        return "Could not connect to the receiver."
+    if isinstance(exc, TimeoutError):
+        return f"The receiver did not answer within {REQUEST_TIMEOUT_SECONDS:g} seconds."
+    if isinstance(exc, aiohttp.ServerDisconnectedError):
+        return "The receiver closed the connection without answering."
+    return f"The delivery failed ({type(exc).__name__})."
+
+
 async def deliver(
     *,
     url: str,
@@ -279,7 +311,18 @@ async def deliver(
                     return False, status, f"HTTP {status}"
             return False, None, "too many redirects"
     except (aiohttp.ClientError, OSError, TimeoutError) as exc:
-        return False, None, f"{type(exc).__name__}: {exc}"[:300]
+        logger.info(
+            "batch webhook delivery of %s failed: %s: %s",
+            event_id,
+            type(exc).__name__,
+            exc,
+            extra={
+                "event": "batch_webhook_delivery_failed",
+                "event_id": event_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return False, None, delivery_failure(exc)
 
 
 def next_attempt_at(attempts: int) -> datetime | None:

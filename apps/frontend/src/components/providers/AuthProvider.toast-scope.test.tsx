@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import toast from 'react-hot-toast';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ProviderKeysTab } from '@/app/dashboard/admin/ProviderKeysTab';
@@ -122,7 +122,13 @@ async function startAdminMutation() {
   chooseValue(selector, 'internal');
   expect(api.setProviderKeyMinRole).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Save changes to zai key tiers' }));
-  expect(api.setProviderKeyMinRole).toHaveBeenCalledWith('key-1', 'internal');
+  // A key's tier is confirmed with the administrator's password.
+  const confirmation = screen.getByRole('dialog');
+  fireEvent.change(within(confirmation).getByLabelText('Your password'), {
+    target: { value: 'admin-password' },
+  });
+  fireEvent.click(within(confirmation).getByRole('button', { name: 'Save changes' }));
+  expect(api.setProviderKeyMinRole).toHaveBeenCalledWith('key-1', 'internal', 'admin-password');
   return pending;
 }
 
