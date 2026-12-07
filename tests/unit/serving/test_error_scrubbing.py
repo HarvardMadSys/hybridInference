@@ -1,5 +1,7 @@
 """Unit tests for user-facing error scrubbing."""
 
+import json
+
 import aiohttp
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -571,12 +573,14 @@ def test_text_a_handler_stored_itself_is_shown(raw):
         "Cannot connect to host 10.0.0.12:12003 ssl:default "
         "[Connect call failed ('10.0.0.12', 12003)]",
         # An upstream proxy quoting what is behind it.
-        '{"error": {"message": "no healthy upstream at gpu-node-12:12003, '
+        '{"error": {"message": "no healthy upstream at gpu-node-12.lab:12003, '
         'vllm-glm.default.svc.cluster.local and [fd00:ec2::254]:8080"}}',
         '{"error": {"message": "backend glm-4.6:local-12003 via 12-api refused at 10.0.0.12"}}',
-        '{"error": {"message": "proxy node12:12003 and 2001:db8::5 and host.docker.internal"}}',
+        '{"error": {"message": "proxy localhost:12003 and 2001:db8::5 and host.docker.internal"}}',
+        # A port at the end of a sentence.
+        '{"error": {"message": "no route to worker7.lab:8000."}}',
     ],
-    ids=["legacy-row", "proxy-names", "endpoint-ids", "bare-names"],
+    ids=["legacy-row", "proxy-names", "endpoint-ids", "localhost-and-v6", "full-stop"],
 )
 def test_internal_addresses_never_reach_the_user(raw):
     from serving.exceptions import user_safe_error_for_log
@@ -586,8 +590,41 @@ def test_internal_addresses_never_reach_the_user(raw):
 
     for text in (shown, live):
         assert text
-        for token in (*INTERNAL_TOKENS, "gpu-node-12", "node12", "fd00:ec2", "2001:db8", "docker"):
+        for token in (
+            *INTERNAL_TOKENS,
+            "gpu-node-12",
+            "worker7",
+            "8000",
+            "localhost",
+            "fd00:ec2",
+            "2001:db8",
+            "docker",
+        ):
             assert token not in text, f"{token!r} leaked in {text!r}"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # A timestamp's date and hour are no host, and its minutes no port.
+        "Too many requests, try again after 2026-12-07T10:30:00Z.",
+        # Nor is a parameter with its value, whichever way it is spelled.
+        "max_tokens:16384 is more than this model allows",
+        "retry-after:60",
+        # A model's version is no host name.
+        "gpt-3.5-turbo:16385 is not available",
+        # A public name is not an internal one.
+        "see api.example.edu for the terms",
+    ],
+    ids=["timestamp", "key-number", "header-number", "model-version", "public-name"],
+)
+def test_a_limit_message_keeps_its_numbers_and_names(message):
+    from serving.exceptions import user_safe_error_for_log
+
+    raw = json.dumps({"error": {"message": message}})
+
+    assert user_safe_upstream_error(raw) == message
+    assert user_safe_error_for_log(raw, 429) == message
 
 
 def test_what_merely_looks_like_an_address_is_kept():

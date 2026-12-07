@@ -530,8 +530,14 @@ def _reveals_upstream_quota(text: str) -> bool:
 # Addresses on the gateway's own network, which a user is never shown
 # (``_strip_internal_addresses``): a socket address as Python prints one,
 # ``('10.0.0.12', 12003)``; IP literals, bracketed or not, with a port or a zone;
-# a host and port; a name only an internal resolver answers; and the location
-# part of an endpoint id (``local-12003``, ``12-api``).
+# ``localhost`` or a dotted host name with a port; a name only an internal
+# resolver answers; and the location part of an endpoint id (``local-12003``,
+# ``12-api``).
+#
+# A name without a dot is kept, with a port or without: by shape,
+# ``gpu-node-12:12003`` is also ``max_tokens:16384`` or the ``2026-12-07T10:30``
+# of a timestamp, which upstream limit messages quote and a user needs. A public
+# name is kept too: only suffixes no public resolver answers count as internal.
 _SOCKADDR_RE = re.compile(r"\(\s*'[^']*'\s*,\s*\d{1,5}(?:\s*,\s*\d+){0,2}\s*\)")
 _BRACKETED_IP_RE = re.compile(r"\[(?P<ip>[0-9A-Fa-f:.]+)(?:%[\w.-]+)?\](?::\d{1,5})?")
 _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\.?\w)")
@@ -539,16 +545,14 @@ _IPV6_CANDIDATE_RE = re.compile(
     r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%[\w.-]+)?(?![\w:])"
 )
 _HOST_PORT_RE = re.compile(
-    r"(?<![\w.-])(?:"
-    # A name that reads as a host (dotted, hyphenated, localhost), any port...
-    r"(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+):\d{2,5}"
-    # ...or any name with a port of four or five digits (not ``status:502``).
-    r"|[A-Za-z][\w-]*:\d{4,5}"
-    r")(?![\w.])"
+    # The last label starts with a letter, as a top-level domain does, so a
+    # model's version is not a host (``gpt-3.5-turbo:16385``). A sentence's
+    # full stop may follow the port.
+    r"(?<![\w.-])(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*):\d{2,5}(?!\.?\w)"
 )
 _INTERNAL_HOSTNAME_RE = re.compile(
     r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+"
-    r"(?:local|localdomain|internal|svc|lan|corp|intranet|home\.arpa|edu)(?![\w-])",
+    r"(?:local|localdomain|internal|svc|lan|corp|intranet|home\.arpa)(?![\w-])",
     re.IGNORECASE,
 )
 _ENDPOINT_LOCATION_RE = re.compile(r"(?<![\w-])(?:local-\d{2,5}|\d{1,3}-api)(?![\w-])")
