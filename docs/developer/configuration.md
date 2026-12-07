@@ -198,6 +198,12 @@ instance metadata addresses are always refused, in every spelling. A failed
 probe shows the upstream's error message only when it is in the OpenAI error
 format.
 
+The gateway follows no redirect from an upstream, since following one would
+send the request, and the provider key with it, wherever the upstream pointed.
+Verification reports a redirect, and a request an upstream answers with one
+fails as on any other upstream error, with `502`. Set the Base URL to the
+address the redirect names.
+
 To keep Admin off the gateway's own network, set
 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Network**). Base
 URLs saved or probed in Admin, and the model queue status address, must then resolve to public addresses, at validation and at every

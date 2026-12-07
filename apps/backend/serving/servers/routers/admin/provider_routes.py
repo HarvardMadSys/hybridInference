@@ -3948,8 +3948,8 @@ def _verification_error_detail(exc: BaseException, *, secrets: Sequence[str] = (
         # Not followed, and where it points is not shown: it may name an
         # internal address the administrator never typed.
         return (
-            f"Provider answered with a redirect (HTTP {exc.status}), which verification does "
-            "not follow. Use the Base URL it redirects to."
+            f"Provider answered with a redirect (HTTP {exc.redirect_status}), which verification "
+            "does not follow. Use the Base URL it redirects to."
         )
     if isinstance(exc, aiohttp.ClientResponseError):
         message = error_message(getattr(exc, "error_body", ""), secrets=secrets)

@@ -513,6 +513,18 @@ msgstr ""
 
 #: ../developer/configuration.md:201
 msgid ""
+"The gateway follows no redirect from an upstream, since following one "
+"would send the request, and the provider key with it, wherever the "
+"upstream pointed. Verification reports a redirect, and a request an "
+"upstream answers with one fails as on any other upstream error, with "
+"`502`. Set the Base URL to the address the redirect names."
+msgstr ""
+"网关不会跟随上游返回的任何重定向，因为跟随重定向会把请求连同 provider "
+"密钥一起发往上游指向的任意地址。验证时会报告重定向；如果上游对某个请求返回重定向，该请求会像遇到其他上游错误一样失败，返回 "
+"`502`。请把 Base URL 设为重定向所指向的地址。"
+
+#: ../developer/configuration.md:201
+msgid ""
 "To keep Admin off the gateway's own network, set "
 "`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → "
 "Network**). Base URLs saved or probed in Admin, and the model queue "
