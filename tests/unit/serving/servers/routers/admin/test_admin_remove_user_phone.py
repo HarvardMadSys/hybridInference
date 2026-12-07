@@ -103,7 +103,8 @@ async def test_a_confirmed_removal_takes_the_number_even_when_it_was_the_last_wa
     op_store.unbind_user_phone.assert_awaited_once_with(TARGET, PHONE, keep_last_sign_in=False)
     record = audit.await_args.kwargs
     assert record["action"] == "unbind_phone"
-    assert record["details"] == {"phone": PHONE}
+    # Its sessions stay, and the row, their only trace, says so.
+    assert record["details"] == {"phone": PHONE, "sessions_revoked": 0}
     assert record["target"].id == TARGET
     assert record["actor"].id == ADMIN_USER_ID
 

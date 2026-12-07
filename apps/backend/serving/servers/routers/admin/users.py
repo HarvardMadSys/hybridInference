@@ -1634,7 +1634,9 @@ async def remove_user_phone(
     await log_admin_action(
         op_store,
         action="unbind_phone",
-        details={"phone": phone},
+        # Said, as the owner's own removal says how many it signed out: the
+        # row is the only trace that the account's sessions stayed.
+        details={"phone": phone, "sessions_revoked": 0},
         actor=actor,
         target=AuditTarget.user(user_id),
     )
