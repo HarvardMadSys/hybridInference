@@ -496,7 +496,9 @@ async def execute_embeddings(
                 response=None,
                 usage=None,
                 pricing=None,
-                error=f"invalid embedding response: {exc}",
+                # The class name in front keeps the text out of the user's
+                # log view (``user_safe_error_for_log``).
+                error=format_exception_for_db(exc),
             )
             raise HTTPException(500, "Embedding service error") from exc
 
@@ -601,7 +603,7 @@ async def execute_embeddings(
             response=None,
             usage=None,
             pricing=None,
-            error=str(exc),
+            error=format_exception_for_db(exc),
         )
         raise HTTPException(429, "Embedding service error") from exc
     except Exception as exc:
@@ -617,6 +619,6 @@ async def execute_embeddings(
             response=None,
             usage=None,
             pricing=None,
-            error=str(exc),
+            error=format_exception_for_db(exc),
         )
         raise HTTPException(500, "Embedding service error") from exc
