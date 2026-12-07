@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,9 +37,10 @@ from serving.utils.application_accounts import (
 from serving.utils.request_ip import ClientIpInfo
 
 APP = "agents.example.org"
-SECRET = "0123456789abcdef" * 4
+#: Drawn per run: a fixed value here would read as a committed credential.
+SECRET = secrets.token_hex(32)
 OTHER_APP = "other.example.org"
-OTHER_SECRET = "fedcba9876543210" * 4
+OTHER_SECRET = secrets.token_hex(32)
 HANDLE = "h" * 43
 OTHER_HANDLE = "k" * 43
 
