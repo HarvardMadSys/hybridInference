@@ -584,6 +584,26 @@ def test_text_a_handler_stored_itself_is_shown(raw):
         "Cannot connect to host engine-a:8000 ssl:default "
         "[Connect call failed ('172.18.0.5', 8000)]",
         '{"error": {"message": "failed to connect to engine-a:8000; no healthy upstream at router-b:8001"}}',
+        # urllib3, and requests on top of it, names the host as a keyword: in
+        # the pool's text, and again in the connection's. The port is kept.
+        json.dumps(
+            {
+                "detail": "HTTPConnectionPool(host='engine-a', port=80): Max retries exceeded "
+                'with url: /v1/chat/completions (Caused by NewConnectionError("HTTPConnection('
+                "host='engine-a', port=80): Failed to establish a new connection: "
+                '[Errno 111] Connection refused"))'
+            }
+        ),
+        json.dumps(
+            {
+                "error": {
+                    "message": 'HTTPSConnectionPool(host="router-b", port=443): '
+                    "Read timed out. (read timeout=600)"
+                }
+            }
+        ),
+        # A Host header.
+        '{"error": {"message": "no route for Host: engine-a:8000"}}',
     ],
     ids=[
         "legacy-row",
@@ -593,6 +613,9 @@ def test_text_a_handler_stored_itself_is_shown(raw):
         "full-stop",
         "service-name",
         "named-hosts",
+        "connection-pool",
+        "connection-pool-https",
+        "host-header",
     ],
 )
 def test_internal_addresses_never_reach_the_user(raw):
