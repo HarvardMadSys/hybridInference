@@ -777,4 +777,14 @@ describe('RoutewiseSettingsPanel probe run', () => {
     expect(screen.queryByText('No RouteWise router found')).not.toBeInTheDocument();
     expect(runRoutewiseProbe).toHaveBeenCalledTimes(2);
   });
+
+  it('shows an error banner when a probe returns no endpoints', async () => {
+    vi.mocked(runRoutewiseProbe).mockResolvedValue({ results: [] });
+    render(<RoutewiseSettingsPanel modelId="model-a" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run probe' }));
+    expect(await screen.findByText('No probeable endpoints available')).toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledWith('No probeable endpoints available');
+    expect(screen.queryByText(/probes succeeded/i)).not.toBeInTheDocument();
+  });
 });

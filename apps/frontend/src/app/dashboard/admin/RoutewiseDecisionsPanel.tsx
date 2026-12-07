@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -24,6 +24,7 @@ import { getErrorMessage } from '@/lib/utils/errors';
 interface RoutewiseDecisionsPanelProps {
   modelId: string;
   quotaRoutes?: ProviderRoute[];
+  embedded?: boolean;
 }
 
 const RANGES: { key: RoutewiseDecisionsRange; label: string }[] = [
@@ -293,23 +294,28 @@ function DistributionTooltip(props: {
 export function RoutewiseDecisionsPanel({
   modelId,
   quotaRoutes = [],
+  embedded = false,
 }: RoutewiseDecisionsPanelProps) {
   const [range, setRange] = useState<RoutewiseDecisionsRange>('24h');
   const [decisions, setDecisions] = useState<RoutewiseDecisionsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
     if (!modelId) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const decisionsResp = await getRoutewiseDecisions(modelId, range);
+      if (loadSeqRef.current !== seq) return;
       setDecisions(decisionsResp);
     } catch (e) {
+      if (loadSeqRef.current !== seq) return;
       setError(getErrorMessage(e));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [modelId, range]);
 
@@ -395,9 +401,18 @@ export function RoutewiseDecisionsPanel({
   const hasHedgeChart = serverBucketCount > 0;
 
   return (
-    <section className="rounded-lg border border-gray-200 bg-white p-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-[14px] font-semibold text-gray-900">RouteWise decisions</h2>
+    <section
+      aria-label="RouteWise decisions"
+      className={embedded ? 'bg-white p-4' : 'rounded-lg border border-gray-200 bg-white p-4'}
+    >
+      <div
+        className={`flex flex-wrap items-center gap-3 ${
+          embedded ? 'justify-end' : 'justify-between'
+        }`}
+      >
+        {!embedded && (
+          <h2 className="text-[14px] font-semibold text-gray-900">RouteWise decisions</h2>
+        )}
         <div className="flex items-center gap-2">
           <div className="flex gap-1">
             {RANGES.map(({ key, label }) => (

@@ -394,18 +394,24 @@ describe('ProviderRoutesTab', () => {
   });
 
   describe('a router the model catalog sets (nimbus)', () => {
-    // A self-hosted route behind Nimbus admission and a cloud route beside it.
-    const localRoute = {
+    const localRoute: ProviderRoute = {
       ...route,
       strategy: 'nimbus',
+      admission: 'nimbus',
+      self_hosted: true,
+      route_id: 'engine',
+      endpoint_id: 'engine',
       route_type: 'on_demand',
+      concurrency_limit: null,
       provider: 'local',
       upstream_provider: 'local',
       key_provider: 'local',
-      base_url: 'http://127.0.0.1:30000/v1',
+      base_url: 'http://localhost/v1',
     };
     const cloudRoute = {
       ...localRoute,
+      admission: null,
+      self_hosted: false,
       route_id: 'minimax-fast:openrouter-api',
       provider: 'openrouter',
       upstream_provider: 'openrouter',
@@ -414,65 +420,261 @@ describe('ProviderRoutesTab', () => {
       endpoint_id: 'minimax-fast:openrouter-api',
     };
 
-    beforeEach(() => {
+    const showRoutes = (routes: ProviderRoute[]) => {
       vi.mocked(listProviderRoutes).mockResolvedValue({
         provider_options: providerOptions,
         openrouter_provider_options: openRouterProviderOptions,
-        routes: [localRoute, cloudRoute],
+        routes,
       });
-    });
-
-    it('shows the router as it is and offers no switch away from it', async () => {
       render(<ProviderRoutesTab />);
-      await screen.findByLabelText(`Runtime weight for ${localRoute.endpoint_id}`);
+    };
 
-      const policy = screen.getByLabelText('Routing policy');
-      // Not "fixed": the page used to show any router but routewise as fixed.
-      expect(policy).toHaveTextContent('nimbus (catalog)');
-      expect(policy).not.toHaveTextContent(/^fixed$/);
-      // Picking fixed there made a draft that Save wrote, taking the model off
-      // Nimbus with no way back from this page; the select is read-only.
-      expect(policy).toBeDisabled();
-      expect(policy.getAttribute('title')).toMatch(/model catalog sets the nimbus router/);
-      expect(
-        screen.queryByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
-      ).not.toBeInTheDocument();
-      fireEvent.click(policy);
-      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-      expect(updateProviderRouteStrategy).not.toHaveBeenCalled();
-    });
-
-    it('does not say fixed weights decide the split, and keeps the weights editable', async () => {
-      render(<ProviderRoutesTab />);
-      const weight = await screen.findByLabelText(`Runtime weight for ${localRoute.endpoint_id}`);
-
-      const note = screen.getByTestId('route-weights-note');
-      expect(note).not.toHaveTextContent('Fixed weights decide');
-      expect(note).toHaveTextContent(
-        "Nimbus admission at the engine decides which of minimax-fast's requests stay on its self-hosted routes",
+    const cardHeaders = (card: HTMLElement) =>
+      Array.from(
+        within(card).getByText('Actions').parentElement!.children,
+        (cell) => cell.textContent,
       );
-      // Weights still pick among the self-hosted routes and among the cloud ones.
-      fireEvent.change(weight, { target: { value: '3' } });
-      expect(
-        screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }),
-      ).toBeEnabled();
-    });
 
-    it('shows no offload panel, though the model has a second route', async () => {
-      render(<ProviderRoutesTab />);
-      await screen.findByLabelText(`Runtime weight for ${localRoute.endpoint_id}`);
+    it('renders Local (Nimbus) and Remote (RouteWise) cards with collapsible RouteWise decisions', async () => {
+      showRoutes([localRoute, cloudRoute]);
+
+      const policy = await screen.findByLabelText('Routing policy');
+      expect(policy).toHaveTextContent('nimbus (catalog)');
+      expect(policy).toBeDisabled();
+      expect(screen.queryByLabelText('Cloud policy')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('route-weights-note')).not.toBeInTheDocument();
+
+      const localCard = screen.getByTestId('nimbus-local-card');
+      expect(within(localCard).getByRole('heading', { name: 'Local' })).toBeVisible();
+      expect(within(localCard).getByText('Nimbus')).toBeVisible();
+      expect(cardHeaders(localCard)).toEqual(['Target', 'API key', 'Status', 'Actions']);
+      expect(within(localCard).getByText(localRoute.endpoint_id)).toBeInTheDocument();
+      expect(within(localCard).queryByText('Deployment')).not.toBeInTheDocument();
+      expect(within(localCard).queryByLabelText(/weight/i)).not.toBeInTheDocument();
+
+      const remoteCard = screen.getByTestId('nimbus-remote-card');
+      expect(within(remoteCard).getByRole('heading', { name: 'Remote' })).toBeVisible();
+      expect(within(remoteCard).getByText('RouteWise')).toBeVisible();
+      expect(screen.getAllByRole('button', { name: 'Add provider' })).toHaveLength(1);
+      expect(within(remoteCard).getByRole('button', { name: 'Add provider' })).toBeVisible();
+      expect(cardHeaders(remoteCard)).toEqual([
+        'Candidate',
+        'Target',
+        'API key',
+        'Limit',
+        'Status',
+        'Actions',
+      ]);
+      const cloudRow = within(
+        within(remoteCard).getByText(cloudRoute.endpoint_id).closest<HTMLElement>('.grid')!,
+      );
+      expect(cloudRow.getByText('Limit').parentElement).toHaveTextContent('Unlimited');
+      expect(screen.queryByLabelText(/weight/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('1 / 1')).not.toBeInTheDocument();
+
+      // RouteWise decisions stays collapsed inside Remote by default; parameters live on Settings.
+      const decisionsToggle = within(remoteCard).getByRole('button', {
+        name: /RouteWise decisions/i,
+      });
+      expect(decisionsToggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByRole('region', { name: 'RouteWise decisions' })).not.toBeInTheDocument();
+      expect(
+        within(remoteCard).queryByRole('button', { name: /RouteWise parameters/i }),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByLabelText('Cost budget alpha value')).not.toBeInTheDocument();
+      expect(listRoutewiseSettings).not.toHaveBeenCalled();
+
+      fireEvent.click(decisionsToggle);
+      expect(decisionsToggle).toHaveAttribute('aria-expanded', 'true');
+      expect(
+        await within(remoteCard).findByRole('region', { name: 'RouteWise decisions' }),
+      ).toBeVisible();
+
       await waitFor(() => expect(listOffloadRoutes).toHaveBeenCalled());
-      // Offload routes need fixed routing; the gateway refuses one for nimbus.
       expect(screen.queryByTestId('offload-route-panel')).not.toBeInTheDocument();
     });
 
-    it('labels an added route’s weight as a weight, not a fixed weight', async () => {
-      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-      render(<ProviderRoutesTab />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+    it('shows Weight editing only on Local when a Nimbus model has multiple local engines', async () => {
+      const localTwo: ProviderRoute = {
+        ...localRoute,
+        route_id: 'engine-2',
+        endpoint_id: 'engine-2',
+        base_url: 'http://localhost:12004/v1',
+      };
+      vi.mocked(setRouteWeight).mockResolvedValue({
+        model_id: 'minimax-fast',
+        endpoint_id: 'engine',
+        strategy: 'nimbus',
+        provider: 'local',
+        base_url: 'http://localhost/v1',
+        yaml_weight: 1,
+        override_weight: 2,
+        effective_weight: 2,
+      });
+      showRoutes([localRoute, localTwo, cloudRoute]);
 
-      expect(screen.getByLabelText('Weight')).toHaveValue(1);
-      expect(screen.queryByLabelText('Fixed weight')).not.toBeInTheDocument();
+      const localCard = await screen.findByTestId('nimbus-local-card');
+      const remoteCard = screen.getByTestId('nimbus-remote-card');
+      expect(cardHeaders(localCard)).toEqual(['Target', 'API key', 'Weight', 'Status', 'Actions']);
+      expect(cardHeaders(remoteCard)).toEqual([
+        'Candidate',
+        'Target',
+        'API key',
+        'Limit',
+        'Status',
+        'Actions',
+      ]);
+      expect(within(remoteCard).queryByLabelText(/weight/i)).not.toBeInTheDocument();
+
+      const weightInput = within(localCard).getByLabelText('Runtime weight for engine');
+      expect(weightInput).toHaveValue(1);
+      fireEvent.change(weightInput, { target: { value: '2' } });
+      expect(screen.getByLabelText('Selected model')).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
+      await waitFor(() => expect(setRouteWeight).toHaveBeenCalledWith('minimax-fast', 'engine', 2));
+      await waitFor(() => expect(screen.getByLabelText('Selected model')).toBeEnabled());
+    });
+
+    it('shows cloud quota, saves a cloud concurrency limit, and clears stale drafts on modal edit', async () => {
+      const concurrency = {
+        ...cloudRoute,
+        route_id: 'concurrency-api',
+        endpoint_id: 'concurrency-api',
+        openrouter_provider: 'deepinfra',
+        route_type: 'concurrency',
+        concurrency_limit: 4,
+        source: 'runtime' as const,
+      };
+      const removed = {
+        ...concurrency,
+        route_id: 'removed',
+        endpoint_id: 'removed',
+        removed: true,
+      };
+      showRoutes([
+        localRoute,
+        cloudRoute,
+        concurrency,
+        { ...quotaRoute, strategy: 'nimbus' },
+        removed,
+      ]);
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
+      vi.mocked(updateProviderRouteCandidate)
+        .mockResolvedValueOnce({
+          ...concurrency,
+          concurrency_limit: 6,
+        })
+        .mockResolvedValueOnce({
+          ...concurrency,
+          concurrency_limit: 9,
+        });
+
+      const remoteCard = await screen.findByTestId('nimbus-remote-card');
+      const quotaRow = within(
+        within(remoteCard).getByText(quotaRoute.endpoint_id).closest<HTMLElement>('.grid')!,
+      );
+      expect(quotaRow.getByText('4,877 left')).toBeInTheDocument();
+      expect(quotaRow.getByText('of 5,000 today')).toBeInTheDocument();
+
+      fireEvent.click(within(remoteCard).getByRole('button', { name: /RouteWise decisions/i }));
+      expect(await within(remoteCard).findByTestId('routewise-quota-summary')).toHaveTextContent(
+        '4,877 left / 5,000',
+      );
+
+      const removedRow = within(
+        within(remoteCard).getByText(removed.endpoint_id).closest<HTMLElement>('.grid')!,
+      );
+      expect(removedRow.getByText('Limit').parentElement).toHaveTextContent('—');
+      expect(removedRow.queryByRole('spinbutton')).not.toBeInTheDocument();
+      const limit = within(remoteCard).getByLabelText(
+        `Concurrency limit for ${concurrency.endpoint_id}`,
+      );
+      expect(limit).toHaveValue(4);
+      fireEvent.change(limit, { target: { value: '6' } });
+      expect(screen.getByLabelText('Selected model')).toBeDisabled();
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: `Save changes to ${concurrency.endpoint_id} concurrency limit`,
+        }),
+      );
+      await waitFor(() => expect(screen.getByLabelText('Selected model')).toBeEnabled());
+      expect(updateProviderRouteCandidate).toHaveBeenCalledWith(
+        concurrency.model_id,
+        concurrency.route_id,
+        { concurrency_limit: 6 },
+      );
+      expect(limit).toHaveValue(6);
+      expect(setRouteWeight).not.toHaveBeenCalled();
+
+      // An inline concurrency draft is cleared after saving the same route in the Edit modal.
+      fireEvent.change(limit, { target: { value: '7' } });
+      const concurrencyRow = within(limit.closest<HTMLElement>('.grid')!);
+      fireEvent.click(concurrencyRow.getByRole('button', { name: 'Edit' }));
+      const dialog = within(await screen.findByRole('dialog'));
+      fireEvent.change(dialog.getByLabelText('Local concurrency limit'), {
+        target: { value: '9' },
+      });
+      fireEvent.click(dialog.getByRole('button', { name: /^Save changes/ }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(limit).toHaveValue(9);
+      expect(screen.getByLabelText('Selected model')).toBeEnabled();
+    });
+
+    it('describes inactive Nimbus routes and restoring their saved settings', async () => {
+      const removed = { ...cloudRoute, route_id: 'removed', endpoint_id: 'removed', removed: true };
+      showRoutes([localRoute, { ...cloudRoute, disabled: true }, removed]);
+      expect(await screen.findByText('Disabled')).toHaveAttribute(
+        'title',
+        'This route is excluded from routing.',
+      );
+      expect(screen.getByText('Deleted')).toHaveAttribute(
+        'title',
+        'This route stays deleted after restarts. Restore returns it with its saved settings and enabled state.',
+      );
+      expect(screen.queryByTitle(/weight/i)).not.toBeInTheDocument();
+
+      const row = within(screen.getByText(localRoute.endpoint_id).closest<HTMLElement>('.grid')!);
+      fireEvent.click(row.getByRole('button', { name: 'Delete' }));
+      const dialog = screen.getByRole('dialog');
+      expect(dialog).toHaveTextContent('saved settings');
+      expect(dialog).not.toHaveTextContent(/weight/i);
+    });
+
+    it('offers cloud resource types, defaults to provider_api, and hides deployment and weight when adding a provider', async () => {
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'chutes', keys: [] });
+      vi.mocked(createProviderRouteCandidate).mockResolvedValue({
+        ...cloudRoute,
+        route_id: 'minimax-fast:chutes-api',
+        endpoint_id: 'minimax-fast:chutes-api',
+        provider: 'chutes',
+        upstream_provider: 'chutes',
+        key_provider: 'chutes',
+        base_url: 'https://llm.chutes.ai/v1',
+        deployment_type: 'provider_api',
+        source: 'runtime',
+      });
+      showRoutes([localRoute, cloudRoute]);
+      const remoteCard = await screen.findByTestId('nimbus-remote-card');
+      fireEvent.click(within(remoteCard).getByRole('button', { name: 'Add provider' }));
+      const dialog = within(screen.getByRole('dialog'));
+      expect(dialog.queryByLabelText(/weight/i)).not.toBeInTheDocument();
+      expect(dialog.queryByLabelText('Deployment type')).not.toBeInTheDocument();
+      const options = within(openOptions(dialog.getByLabelText('Route type')));
+      for (const name of ['on_demand', 'quota', 'concurrency']) {
+        expect(options.getByRole('option', { name })).toBeInTheDocument();
+      }
+      fireEvent.keyDown(document, { key: 'Escape' });
+
+      fireEvent.change(dialog.getByLabelText('Provider model ID'), {
+        target: { value: 'MiniMaxAI/MiniMax-M2.5' },
+      });
+      fireEvent.click(dialog.getByRole('button', { name: 'Add' }));
+      await waitFor(() =>
+        expect(createProviderRouteCandidate).toHaveBeenCalledWith(
+          'minimax-fast',
+          expect.objectContaining({ deployment_type: 'provider_api' }),
+        ),
+      );
     });
   });
 
