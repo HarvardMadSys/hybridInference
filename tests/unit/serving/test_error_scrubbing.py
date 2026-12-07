@@ -579,8 +579,21 @@ def test_text_a_handler_stored_itself_is_shown(raw):
         '{"error": {"message": "proxy localhost:12003 and 2001:db8::5 and host.docker.internal"}}',
         # A port at the end of a sentence.
         '{"error": {"message": "no route to worker7.lab:8000."}}',
+        # A Compose or Kubernetes service name: no dot, so only the words
+        # before it say it is a host.
+        "Cannot connect to host engine-a:8000 ssl:default "
+        "[Connect call failed ('172.18.0.5', 8000)]",
+        '{"error": {"message": "failed to connect to engine-a:8000; no healthy upstream at router-b:8001"}}',
     ],
-    ids=["legacy-row", "proxy-names", "endpoint-ids", "localhost-and-v6", "full-stop"],
+    ids=[
+        "legacy-row",
+        "proxy-names",
+        "endpoint-ids",
+        "localhost-and-v6",
+        "full-stop",
+        "service-name",
+        "named-hosts",
+    ],
 )
 def test_internal_addresses_never_reach_the_user(raw):
     from serving.exceptions import user_safe_error_for_log
@@ -594,7 +607,11 @@ def test_internal_addresses_never_reach_the_user(raw):
             *INTERNAL_TOKENS,
             "gpu-node-12",
             "worker7",
+            "engine-a",
+            "router-b",
+            "172.18",
             "8000",
+            "8001",
             "localhost",
             "fd00:ec2",
             "2001:db8",

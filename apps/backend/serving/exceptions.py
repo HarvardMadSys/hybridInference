@@ -536,8 +536,11 @@ def _reveals_upstream_quota(text: str) -> bool:
 #
 # A name without a dot is kept, with a port or without: by shape,
 # ``gpu-node-12:12003`` is also ``max_tokens:16384`` or the ``2026-12-07T10:30``
-# of a timestamp, which upstream limit messages quote and a user needs. A public
-# name is kept too: only suffixes no public resolver answers count as internal.
+# of a timestamp, which upstream limit messages quote and a user needs. It is
+# removed only where the words before it say it is a host: aiohttp's ``Cannot
+# connect to host engine-a:8000``, for a Compose or Kubernetes service, and an
+# upstream's ``connect to`` or ``upstream at``. A public name is kept too: only
+# suffixes no public resolver answers count as internal.
 _SOCKADDR_RE = re.compile(r"\(\s*'[^']*'\s*,\s*\d{1,5}(?:\s*,\s*\d+){0,2}\s*\)")
 _BRACKETED_IP_RE = re.compile(r"\[(?P<ip>[0-9A-Fa-f:.]+)(?:%[\w.-]+)?\](?::\d{1,5})?")
 _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\.?\w)")
@@ -549,6 +552,10 @@ _HOST_PORT_RE = re.compile(
     # model's version is not a host (``gpt-3.5-turbo:16385``). A sentence's
     # full stop may follow the port.
     r"(?<![\w.-])(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*):\d{2,5}(?!\.?\w)"
+)
+_NAMED_HOST_RE = re.compile(
+    r"(?:(?<=\bhost )|(?<=\bconnect to )|(?<=\bupstream at ))[A-Za-z][\w-]*:\d{2,5}(?!\.?\w)",
+    re.IGNORECASE,
 )
 _INTERNAL_HOSTNAME_RE = re.compile(
     r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+"
@@ -589,6 +596,7 @@ def _strip_internal_addresses(text: str) -> str:
     text = _IPV4_RE.sub("", text)
     text = _IPV6_CANDIDATE_RE.sub(_drop_ip_literal, text)
     text = _HOST_PORT_RE.sub("", text)
+    text = _NAMED_HOST_RE.sub("", text)
     text = _INTERNAL_HOSTNAME_RE.sub("", text)
     text = _ENDPOINT_LOCATION_RE.sub("", text)
     # What the removals leave between the words they stood among.
