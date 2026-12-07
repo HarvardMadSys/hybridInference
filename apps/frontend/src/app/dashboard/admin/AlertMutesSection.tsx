@@ -2,6 +2,11 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { AlertTypeMute, listAlertMutes, muteAlertType, unmuteAlertType } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
@@ -27,6 +32,16 @@ const MUTE_OPTIONS: { value: string; label: string; seconds: number | null }[] =
   { value: '7d', label: '7 days', seconds: 7 * 24 * 60 * 60 },
   { value: 'forever', label: 'Until unmuted', seconds: null },
 ];
+
+/**
+ * The durations a type can be muted for: within its `max_mute_seconds`, and
+ * never until unmuted when it has one.
+ */
+function muteOptionsFor(type: AlertTypeMute) {
+  const max = type.max_mute_seconds;
+  if (max == null) return MUTE_OPTIONS;
+  return MUTE_OPTIONS.filter((option) => option.seconds !== null && option.seconds <= max);
+}
 
 // A mute can run for 30 days, but setTimeout fires at once for any delay past
 // 2^31-1 ms (~24.8 days), so the check for a lapsed mute waits in bounded steps.
@@ -68,6 +83,9 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
   const [error, setError] = useState<string | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
   const writes = useConfirmAction();
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
 
   // Same guard as AlertSnoozeSection: a reload still in flight when the
   // section unmounts must not land its setState on a torn-down tree.
@@ -125,17 +143,53 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
   };
 
   const onMute = (type: AlertTypeMute, optionValue: string) => {
-    const option = MUTE_OPTIONS.find((o) => o.value === optionValue);
+    const option = muteOptionsFor(type).find((o) => o.value === optionValue);
     if (!option) return;
-    void apply(async () => {
-      const updated = await muteAlertType(type.alert_type, option.seconds);
-      if (!mounted.current) return;
+    const muted = (updated: AlertTypeMute) => {
       replaceRow(updated);
       onToast(
         option.seconds === null
           ? `Muted "${type.label}" until unmuted`
           : `Muted "${type.label}" for ${option.label}`,
       );
+    };
+    if (!type.mute_needs_confirmation) {
+      void apply(async () => {
+        const updated = await muteAlertType(type.alert_type, option.seconds);
+        if (!mounted.current) return;
+        muted(updated);
+      });
+      return;
+    }
+    // These alerts report what administrator credentials do, so whoever holds
+    // one cannot quietly switch them off: the administrator confirms a mute.
+    setWriteError(null);
+    password.current = '';
+    writes.request({
+      title: `Mute "${type.label}" for ${option.label}?`,
+      confirmLabel: 'Mute',
+      busyLabel: 'Muting…',
+      body: (
+        <div className="space-y-2">
+          <p>
+            These alerts report what administrator credentials do. While the mute lasts they are
+            held, and what was found is reported once it ends.
+            {withoutPassword ? null : ' Confirm the mute with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
+      ),
+      run: async () => {
+        const given = password.current;
+        if (!given && !withoutPassword) throw new Error('Enter your password to mute.');
+        // '' says a code or a fresh single sign-on confirms instead of a password.
+        const updated = await spendSso(() =>
+          muteAlertType(type.alert_type, option.seconds, withoutPassword ? '' : given),
+        );
+        password.current = '';
+        if (!mounted.current) return;
+        muted(updated);
+      },
     });
   };
 
@@ -240,7 +294,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                               aria-label={`Mute ${type.label}`}
                               value=""
                               placeholder={type.muted ? 'Change…' : 'Mute for…'}
-                              options={MUTE_OPTIONS}
+                              options={muteOptionsFor(type)}
                               disabled={isSaving}
                               onValueChange={(value) => onMute(type, value)}
                               className="w-36"
@@ -266,6 +320,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
           </table>
         </div>
       )}
+      {writes.dialog}
     </AdminSection>
   );
 }

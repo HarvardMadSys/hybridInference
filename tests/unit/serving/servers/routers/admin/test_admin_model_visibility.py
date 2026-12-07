@@ -12,6 +12,9 @@ from routing.routers import FixedRouter
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
+from tests.fixtures.console_admin import PASSWORD, sign_in_console_admin
+
+ADMIN_TOKEN = {"Authorization": "Bearer test-admin"}
 
 
 def _model_by_id(models: list[dict], model_id: str) -> dict:
@@ -85,6 +88,8 @@ async def admin_client(monkeypatch):
         "serving.servers.routers.admin.model_visibility.log_admin_action",
         AsyncMock(),
     )
+    # Changing who may use a model is confirmed by a signed-in administrator.
+    sign_in_console_admin(app, op_store, monkeypatch)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -117,13 +122,13 @@ async def test_patch_model_visibility_sets_override(admin_client):
 
     response = await client.patch(
         "/admin/models/public-model/visibility",
-        json={"required_role": "admin"},
+        json={"required_role": "admin", "password": PASSWORD},
         headers={"Authorization": "Bearer test-admin"},
     )
 
     assert response.status_code == 200
     op_store.set_model_visibility_override.assert_awaited_once_with(
-        "public-model", "admin", "admin-token"
+        "public-model", "admin", "admin@example.com"
     )
 
 
@@ -133,13 +138,13 @@ async def test_patch_model_visibility_supports_embedding_models(admin_client):
 
     response = await client.patch(
         "/admin/models/public-embedding/visibility",
-        json={"required_role": "admin"},
+        json={"required_role": "admin", "password": PASSWORD},
         headers={"Authorization": "Bearer test-admin"},
     )
 
     assert response.status_code == 200
     op_store.set_model_visibility_override.assert_awaited_once_with(
-        "public-embedding", "admin", "admin-token"
+        "public-embedding", "admin", "admin@example.com"
     )
 
 
@@ -149,13 +154,13 @@ async def test_patch_model_visibility_supports_slash_model_ids(admin_client):
 
     response = await client.patch(
         "/admin/models/provider/model/visibility",
-        json={"required_role": "admin"},
+        json={"required_role": "admin", "password": PASSWORD},
         headers={"Authorization": "Bearer test-admin"},
     )
 
     assert response.status_code == 200
     op_store.set_model_visibility_override.assert_awaited_once_with(
-        "provider/model", "admin", "admin-token"
+        "provider/model", "admin", "admin@example.com"
     )
 
 
@@ -165,7 +170,7 @@ async def test_patch_model_visibility_on_alias_returns_404(admin_client):
 
     response = await client.patch(
         "/admin/models/public-model-alias/visibility",
-        json={"required_role": "admin"},
+        json={"required_role": "admin"},  # no password: an unknown model is refused first
         headers={"Authorization": "Bearer test-admin"},
     )
 
@@ -178,7 +183,7 @@ async def test_patch_model_visibility_with_null_clears_override(admin_client):
 
     response = await client.patch(
         "/admin/models/public-model/visibility",
-        json={"required_role": None},
+        json={"required_role": None, "password": PASSWORD},
         headers={"Authorization": "Bearer test-admin"},
     )
 
@@ -192,7 +197,7 @@ async def test_list_model_visibility_reflects_override_after_patch(admin_client)
 
     patch_response = await client.patch(
         "/admin/models/public-model/visibility",
-        json={"required_role": "admin"},
+        json={"required_role": "admin", "password": PASSWORD},
         headers={"Authorization": "Bearer test-admin"},
     )
     assert patch_response.status_code == 200
@@ -260,8 +265,39 @@ async def test_ambiguous_visibility_write_fences_cached_role(admin_client):
     with pytest.raises(RuntimeError, match="connection dropped after commit"):
         await client.patch(
             "/admin/models/public-model/visibility",
-            json={"required_role": "admin"},
+            json={"required_role": "admin", "password": PASSWORD},
             headers={"Authorization": "Bearer test-admin"},
         )
 
     assert await resolver.get_effective_required_role("public-model", "admin") == "admin"
+
+
+@pytest.mark.asyncio
+async def test_the_admin_token_cannot_change_who_may_use_a_model(admin_client):
+    client, op_store = admin_client
+    client.app.dependency_overrides.clear()  # back to ADMIN_TOKEN
+
+    response = await client.patch(
+        "/admin/models/public-model/visibility",
+        json={"required_role": "free", "password": PASSWORD},
+        headers=ADMIN_TOKEN,
+    )
+
+    assert response.status_code == 403
+    assert "admin token cannot confirm" in response.json()["detail"]
+    op_store.set_model_visibility_override.assert_not_awaited()
+    op_store.delete_model_visibility_override.assert_not_awaited()
+
+
+@pytest.mark.parametrize("password", [None, "guess"])
+@pytest.mark.asyncio
+async def test_a_missing_or_wrong_password_changes_nothing(admin_client, password):
+    client, op_store = admin_client
+
+    response = await client.patch(
+        "/admin/models/public-model/visibility",
+        json={"required_role": "free", "password": password},
+    )
+
+    assert response.status_code == 400
+    op_store.set_model_visibility_override.assert_not_awaited()

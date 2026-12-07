@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   SignupAllowedDomain,
   addSignupAllowedDomain,
@@ -22,6 +22,11 @@ import {
   ROW_ACTION_DANGER,
   TABLE_HEAD_CELL,
 } from '@/components/features/admin/adminStyles';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import type { ConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { getErrorMessage } from '@/lib/utils/errors';
 
@@ -50,8 +55,10 @@ function relTime(iso: string | null): string {
 /**
  * The signup allowlist: signups from a listed domain are approved at once.
  *
- * `confirmation` is the page's, shared with its other confirmed writes, so
- * only one of them is ever asked for at a time.
+ * It decides which accounts need no administrator's approval, so adding or
+ * removing a domain is confirmed with the administrator's password, a code or
+ * a fresh sign-on. `confirmation` is the page's, shared with its other
+ * confirmed writes, so only one of them is ever asked for at a time.
  */
 export function SignupPolicySection({
   id,
@@ -64,6 +71,9 @@ export function SignupPolicySection({
   onToast: (msg: string) => void;
 }) {
   const addingNow = confirmation.savingKey === ADD_DOMAIN;
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [domains, setDomains] = useState<SignupAllowedDomain[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -88,18 +98,43 @@ export function SignupPolicySection({
     loadDomains();
   }, [loadDomains]);
 
-  // A domain the administrator typed is added at once; a failure stays under the input.
-  const onAddDomain = async () => {
+  // A domain the administrator typed is checked here, then added once they
+  // confirm; a failure stays in the confirmation, with the domain still typed.
+  const onAddDomain = () => {
     setInputError(null);
     const validated = validateSignupDomainInput(input);
     if (!validated.ok) {
       setInputError(validated.error);
       return;
     }
-    const failure = await confirmation.perform({
+    const typed = input.trim();
+    const shownDomain = validated.isWildcard ? `*.${validated.domain}` : validated.domain;
+    // The first domain stops approving every other signup.
+    const first = domains.length === 0;
+    password.current = '';
+    confirmation.request({
       key: ADD_DOMAIN,
+      title: `Add ${shownDomain} to the signup allowlist?`,
+      confirmLabel: 'Add',
+      busyLabel: 'Adding…',
+      body: (
+        <div className="space-y-2">
+          <p className="[overflow-wrap:anywhere]">
+            Signups from <code className="rounded bg-gray-100 px-1">{shownDomain}</code> will be
+            approved with no administrator&apos;s review.
+            {first
+              ? ' It is the first allowed domain: signups from every other domain will then need approval.'
+              : null}
+            {withoutPassword ? null : ' Confirm the change with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
+      ),
       run: async () => {
-        await addSignupAllowedDomain(input.trim());
+        const given = password.current;
+        if (!given && !withoutPassword) throw new Error('Enter your password to add the domain.');
+        await spendSso(() => addSignupAllowedDomain(typed, given || undefined));
+        password.current = '';
         setInput('');
         setAddingDomain(false);
         onToast(
@@ -110,36 +145,47 @@ export function SignupPolicySection({
         await loadDomains();
       },
     });
-    if (failure) setInputError(failure);
   };
 
   const onRemove = (row: SignupAllowedDomain) => {
     const shownDomain = row.is_wildcard ? `*.${row.domain}` : row.domain;
     // The last domain empties the list, and an empty list approves every signup.
     const last = domains.length === 1;
+    password.current = '';
     confirmation.request({
       title: `Remove ${shownDomain} from the signup allowlist?`,
       confirmLabel: 'Remove',
       busyLabel: 'Removing…',
       tone: 'danger',
       body: (
-        <p className="[overflow-wrap:anywhere]">
-          {last ? (
-            <>
-              It is the last allowed domain. With the list empty, every signup is approved
-              automatically.
-            </>
-          ) : (
-            <>
-              Future signups from <code className="rounded bg-gray-100 px-1">{shownDomain}</code>{' '}
-              will require admin approval.
-            </>
-          )}{' '}
-          Existing users keep their current status.
-        </p>
+        <div className="space-y-2">
+          <p className="[overflow-wrap:anywhere]">
+            {last ? (
+              <>
+                It is the last allowed domain. With the list empty, every signup is approved
+                automatically.
+              </>
+            ) : (
+              <>
+                Future signups from <code className="rounded bg-gray-100 px-1">{shownDomain}</code>{' '}
+                will require admin approval.
+              </>
+            )}{' '}
+            Existing users keep their current status.
+            {withoutPassword ? null : ' Confirm the change with your password.'}
+          </p>
+          <ReauthPassword valueRef={password} label="Your password" />
+        </div>
       ),
       run: async () => {
-        await removeSignupAllowedDomain(row.domain, row.is_wildcard);
+        const given = password.current;
+        if (!given && !withoutPassword) {
+          throw new Error('Enter your password to remove the domain.');
+        }
+        await spendSso(() =>
+          removeSignupAllowedDomain(row.domain, row.is_wildcard, given || undefined),
+        );
+        password.current = '';
         onToast(row.is_wildcard ? `Removed wildcard *.${row.domain}.` : `Removed ${row.domain}.`);
         await loadDomains();
       },
@@ -165,7 +211,7 @@ export function SignupPolicySection({
           className="mb-4 flex max-w-xl flex-col gap-1.5"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!confirmation.busy) void onAddDomain();
+            if (!confirmation.busy) onAddDomain();
           }}
         >
           <div className="flex flex-wrap items-center gap-2">

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import type {
   ProviderDefinitionItem,
@@ -19,6 +19,11 @@ import {
 import { getErrorMessage } from '@/lib/utils/errors';
 import { diffFields } from '@/components/features/admin/confirm/ChangeList';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import { ProviderToggle } from '@/components/features/admin/ProviderToggle';
@@ -422,6 +427,10 @@ interface EditProviderModalProps {
 function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalProps) {
   const toast = useAccountToast();
   const writes = useConfirmAction();
+  // A new Base URL receives the provider's stored keys: the administrator confirms it.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [displayName, setDisplayName] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -440,6 +449,7 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
     setProbeResult(null);
     setVerifiedSignature(null);
     setSaveError(null);
+    password.current = '';
   }, [provider]);
 
   const resetProbe = () => {
@@ -513,6 +523,11 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       setSaveError('Probe the new Base URL with an API key and probe model before saving.');
       return;
     }
+    const given = password.current;
+    if (baseUrlChanged && !given && !withoutPassword) {
+      setSaveError('Enter your password to change the Base URL.');
+      return;
+    }
     setSaveError(null);
     const payload: UpdateProviderDefinitionPayload = {
       display_name: displayName.trim(),
@@ -521,12 +536,18 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
       payload.default_base_url = baseUrl.trim();
       payload.api_key = apiKey.trim();
       payload.probe_model_id = probeModelId.trim();
+      // Sent with the change, so the gateway need not ask: '' when a code or a
+      // fresh single sign-on confirms instead of the password.
+      payload.password = withoutPassword ? '' : given;
     }
     const failure = await writes.perform({
       run: async () => {
-        await updateProviderDefinition(provider.provider, payload).catch((err: unknown) => {
-          throw new Error(withoutSecret(getErrorMessage(err), payload.api_key ?? ''));
-        });
+        await spendSso(() => updateProviderDefinition(provider.provider, payload)).catch(
+          (err: unknown) => {
+            throw new Error(withoutSecret(getErrorMessage(err), payload.api_key ?? ''));
+          },
+        );
+        password.current = '';
         toast.success('Provider updated');
         await onUpdated();
         onClose();
@@ -675,6 +696,13 @@ function EditProviderModal({ provider, onClose, onUpdated }: EditProviderModalPr
                 <p className="text-[11px] leading-5 text-gray-400">
                   The new Base URL is probed with this key and model; neither is stored.
                 </p>
+                <div className="space-y-1">
+                  <p className="text-[12px] text-gray-700">
+                    Requests with the provider&apos;s stored API keys go to the new Base URL.
+                    {withoutPassword ? null : ' Confirm the change with your password.'}
+                  </p>
+                  <ReauthPassword valueRef={password} label="Your password" />
+                </div>
                 <div className="flex justify-end">
                   <button
                     type="button"

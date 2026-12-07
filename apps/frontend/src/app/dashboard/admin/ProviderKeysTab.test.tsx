@@ -88,8 +88,15 @@ async function renderTiers() {
   await screen.findAllByRole('combobox', { name: /^Reserved tier for key / });
 }
 
+const PASSWORD = 'admin-password';
+
+/** Save the tier changes, and confirm with the administrator's password. */
 function saveTiers() {
   fireEvent.click(screen.getByRole('button', { name: 'Save changes to zai key tiers' }));
+  fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+    target: { value: PASSWORD },
+  });
+  clickInDialog('Save changes');
 }
 
 async function openAddForm() {
@@ -378,14 +385,26 @@ describe('ProviderKeysTab tier reservation', () => {
     expect(screen.getByLabelText('Selected provider')).toBeEnabled();
   });
 
-  it('re-tiers a key through the endpoint on Save, with no confirmation', async () => {
+  it('re-tiers a key through the endpoint once the administrator confirms with a password', async () => {
     await renderTiers();
     chooseValue(screen.getByLabelText(`Reserved tier for key ${dbKey.key_prefix}`), 'internal');
     expect(setProviderKeyMinRole).not.toHaveBeenCalled();
 
-    saveTiers();
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(vi.mocked(setProviderKeyMinRole).mock.calls).toEqual([['key-1', 'internal']]);
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to zai key tiers' }));
+    expect(dialog()).toHaveAccessibleName(
+      'Reserve sk-zai...1234 (paid plan) for internal and above?',
+    );
+    // Nothing is sent without the password.
+    clickInDialog('Save changes');
+    expect(await within(dialog()).findByText('Enter your password to save.')).toBeVisible();
+    expect(setProviderKeyMinRole).not.toHaveBeenCalled();
+
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+      target: { value: PASSWORD },
+    });
+    clickInDialog('Save changes');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(vi.mocked(setProviderKeyMinRole).mock.calls).toEqual([['key-1', 'internal', PASSWORD]]);
     // Nothing is left unsaved, so the save bar goes and, once the keys are
     // reloaded, the provider is free again.
     await waitFor(() => expect(screen.getByLabelText('Selected provider')).toBeEnabled());
@@ -419,7 +438,9 @@ describe('ProviderKeysTab tier reservation', () => {
     finish({ provider: 'zai', id: envKey.id, disabled: true, pools_updated: 1 } as never);
     await waitFor(() => expect(save).toBeEnabled());
     saveTiers();
-    await waitFor(() => expect(setProviderKeyMinRole).toHaveBeenCalledWith('key-1', 'internal'));
+    await waitFor(() =>
+      expect(setProviderKeyMinRole).toHaveBeenCalledWith('key-1', 'internal', PASSWORD),
+    );
   });
 
   it('drafts a tier only on a deliberate choice of a different tier, and never writes from the select', async () => {
@@ -455,7 +476,7 @@ describe('ProviderKeysTab tier reservation', () => {
 
     await waitFor(() => {
       // Env keys are addressed by provider + env id, not by row id.
-      expect(setProviderEnvKeyMinRole).toHaveBeenCalledWith('zai', 'env:abc', 'pro');
+      expect(setProviderEnvKeyMinRole).toHaveBeenCalledWith('zai', 'env:abc', 'pro', PASSWORD);
     });
     expect(setProviderEnvKeyMinRole).toHaveBeenCalledTimes(1);
     expect(setProviderKeyMinRole).not.toHaveBeenCalled();
@@ -477,8 +498,10 @@ describe('ProviderKeysTab tier reservation', () => {
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith('Updated reserved tiers for 2 keys'),
     );
-    expect(vi.mocked(setProviderKeyMinRole).mock.calls).toEqual([['key-1', 'free']]);
-    expect(vi.mocked(setProviderEnvKeyMinRole).mock.calls).toEqual([['zai', 'env:abc', 'admin']]);
+    expect(vi.mocked(setProviderKeyMinRole).mock.calls).toEqual([['key-1', 'free', PASSWORD]]);
+    expect(vi.mocked(setProviderEnvKeyMinRole).mock.calls).toEqual([
+      ['zai', 'env:abc', 'admin', PASSWORD],
+    ]);
     expect(toast.error).toHaveBeenCalledWith(
       'Saved, but no live pool holds env-zai...5678 right now — the new tier applies once it is back in rotation.',
     );
@@ -517,10 +540,10 @@ describe('ProviderKeysTab tier reservation', () => {
     chooseValue(screen.getByLabelText(`Reserved tier for key ${dbKey.key_prefix}`), 'internal');
     saveTiers();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
+    // The confirmation stays open with the error, so the save can be retried in place.
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
       'sk-zai...1234 (paid plan) could not be saved: write failed',
     );
-    expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByLabelText(`Reserved tier for key ${dbKey.key_prefix}`)).toHaveAttribute(
       'data-value',
       'internal',
@@ -529,7 +552,7 @@ describe('ProviderKeysTab tier reservation', () => {
     // Nothing was written, so nothing is reloaded.
     expect(listProviderKeys).toHaveBeenCalledTimes(1);
 
-    saveTiers();
+    clickInDialog('Save changes');
     await waitFor(() => expect(screen.getByLabelText('Selected provider')).toBeEnabled());
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
@@ -546,15 +569,15 @@ describe('ProviderKeysTab tier reservation', () => {
     expect(
       await screen.findByText(/env-zai\.\.\.5678 could not be saved: write failed/),
     ).toHaveTextContent('1 change was saved; the rest are still unsaved.');
-    expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByText('1 unsaved change')).toBeVisible();
 
-    saveTiers();
+    // Retried from the same confirmation: the key already written is not sent again.
+    clickInDialog('Save changes');
     await waitFor(() => expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull());
     expect(setProviderKeyMinRole).toHaveBeenCalledTimes(1);
     expect(vi.mocked(setProviderEnvKeyMinRole).mock.calls).toEqual([
-      ['zai', 'env:abc', 'pro'],
-      ['zai', 'env:abc', 'pro'],
+      ['zai', 'env:abc', 'pro', PASSWORD],
+      ['zai', 'env:abc', 'pro', PASSWORD],
     ]);
   });
 

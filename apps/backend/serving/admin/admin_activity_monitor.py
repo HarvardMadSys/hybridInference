@@ -26,9 +26,12 @@ take turns, and starts where the last report ended: once a card is delivered,
 an ``admin_activity.alerted`` audit row (actor ``system``) records how far it
 covered. A card the channel did not take (it refused it, or alerts are
 snoozed) is not recorded, so the next run reports it again with whatever
-followed. A muted alert type is recorded as handled, without a card. Nothing
-older than :data:`MAX_CATCH_UP`, the longest snooze the admin API accepts, is
-reported. The first run ever covers the last hour, and records that it started
+followed. A muted alert type is treated the same way: its findings are held,
+not recorded, and reported once the mute ends. The admin API mutes these types
+only for a bounded time and only for a signed-in administrator who confirms
+(``ADMIN_ACTIVITY_MAX_MUTE_SECONDS``), so the credential they watch cannot
+silence them. Nothing older than :data:`MAX_CATCH_UP`, the longest snooze the
+admin API accepts, is reported. The first run ever covers the last hour, and records that it started
 there (an ``admin_activity.started`` row), so every later run in any process
 starts from a recorded point.
 
@@ -514,17 +517,14 @@ async def _record(
     since: datetime,
     until: datetime,
     findings: int,
-    delivered: bool,
 ) -> None:
-    """Write the audit row that says a card of *alert_type* covered through *until*."""
+    """Write the audit row that says a delivered card of *alert_type* covered through *until*."""
     details: dict[str, Any] = {
         "since": since.isoformat(),
         "through": until.isoformat(),
         "findings": findings,
-        "delivered": delivered,
+        "delivered": True,
     }
-    if not delivered:
-        details["reason"] = "muted"
     await _write(conn, ALERTED_ACTION, alert_type, details)
 
 
@@ -649,15 +649,22 @@ async def _report(
     until: datetime,
     config: AdminActivity,
 ) -> int:
-    """Send the card for *findings*, and record it once it is delivered or muted."""
+    """Send the card for *findings*, and record it once it is delivered.
+
+    While *alert_type* is muted the findings are held like an undelivered
+    card's: nothing is recorded, so the first run after the mute ends reports
+    them with whatever followed.
+    """
     if not findings:
         _SCANNED_THROUGH[alert_type] = until
         return 0
     if await _type_muted(alert_type):
-        await _record(
-            conn, alert_type, since=since, until=until, findings=len(findings), delivered=False
+        logger.info(
+            "admin_activity_monitor: %s is muted; its %d finding(s) are reported when the "
+            "mute ends",
+            alert_type,
+            len(findings),
         )
-        _SCANNED_THROUGH[alert_type] = until
         return 0
     lookback_days = config.lookback_days if alert_type == NEW_ADDRESS_ALERT else None
     context = card(findings, since=since, until=until, lookback_days=lookback_days)
@@ -670,9 +677,7 @@ async def _report(
         )
         return 0
     try:
-        await _record(
-            conn, alert_type, since=since, until=until, findings=len(findings), delivered=True
-        )
+        await _record(conn, alert_type, since=since, until=until, findings=len(findings))
     except Exception:
         # Delivered, but not recorded: the next run starts where the last
         # record ends, so it sends these findings again rather than lose them.

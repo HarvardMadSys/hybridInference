@@ -483,10 +483,11 @@ arrived on. Counts marked `(capped)` are lower bounds.
 **Admin → Settings → Alerts** has two controls, neither of which changes
 `ALERT_RULES`. **Alert Notifications** snoozes every alert for up to 24 hours
 (the admin API accepts up to seven days). **Alert Types** mutes one type, such
-as `auth_ip_blocked`, for an hour, a day, a week or until unmuted. Mutes are
-stored in the database and reach every process within seconds. An incident that
-opens while muted or snoozed closes without a recovery message; one posted
-before still gets its recovery.
+as `auth_ip_blocked`, for an hour, a day, a week or until unmuted; the two
+administrator-activity types below take a mute of at most a day, which the
+signed-in administrator confirms. Mutes are stored in the database and reach
+every process within seconds. An incident that opens while muted or snoozed
+closes without a recovery message; one posted before still gets its recovery.
 
 ### Administrator activity
 
@@ -525,8 +526,10 @@ Each finding is reported once. When a card is delivered, the backend writes an
 `admin_activity.alerted` row to the audit log saying how far it covered, and
 the next check starts there, whichever replica runs it. A card that is not
 delivered, because the channel refused it or alerts are snoozed, goes out with
-the next check's findings, for up to seven days. A muted type is recorded as
-handled without a card. The first check covers the hour before it and records
+the next check's findings, for up to seven days. A muted type is held the same
+way: its findings go out with the first check after the mute ends. Muting one
+takes at most 24 hours and the signed-in administrator's confirmation, which
+`ADMIN_TOKEN` cannot give. The first check covers the hour before it and records
 an `admin_activity.started` row.
 
 The check reads nothing while no notification channel is set. It needs the

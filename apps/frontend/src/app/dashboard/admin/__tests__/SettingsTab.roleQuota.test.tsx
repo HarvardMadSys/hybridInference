@@ -200,9 +200,14 @@ describe('SettingsTab role quota', () => {
       screen.getByRole('dialog', { name: 'Remove example.com from the signup allowlist?' }),
     ).toHaveTextContent('Existing users keep their current status.');
     expect(remove).toHaveTextContent('Remove');
+    fireEvent.change(within(review).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     fireEvent.click(remove);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(vi.mocked(api.removeSignupAllowedDomain).mock.calls).toEqual([['example.com', false]]);
+    expect(vi.mocked(api.removeSignupAllowedDomain).mock.calls).toEqual([
+      ['example.com', false, 'admin-password'],
+    ]);
     expect(api.applyRoleQuota).not.toHaveBeenCalled();
 
     // Applying was not queued behind it: it needs its own click and review.

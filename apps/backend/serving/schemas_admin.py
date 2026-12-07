@@ -2093,8 +2093,16 @@ class MuteAlertTypeRequest(BaseModel):
         le=30 * 24 * 60 * 60,
         description=(
             "How long to mute this alert type, in seconds (max 30 days). "
-            "Omit or send null to mute it until it is unmuted."
+            "Omit or send null to mute it until it is unmuted. The administrator-activity "
+            "types take at most 24 hours and no open-ended mute."
         ),
+    )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, confirming a mute of an "
+        "administrator-activity type; empty when an authenticator code or a fresh single "
+        "sign-on confirms instead",
     )
 
 
@@ -2112,6 +2120,12 @@ class AlertTypeMuteStatus(BaseModel):
     muted_by: str | None = None
     #: Epoch seconds the mute was set, when known.
     muted_at: float | None = None
+    #: The longest mute the type takes, in seconds; None for no limit, in which
+    #: case a mute may also last until lifted. Absent from an older gateway.
+    max_mute_seconds: int | None = None
+    #: Whether muting the type needs the signed-in administrator's confirmation
+    #: (password, authenticator code or fresh single sign-on).
+    mute_needs_confirmation: bool = False
 
 
 class AlertMuteListResponse(BaseModel):
@@ -2303,6 +2317,8 @@ class UpdateModelVisibilityRequest(BaseModel):
     """Request payload for updating a model visibility override."""
 
     required_role: Literal["free", "pro", "internal", "admin"] | None
+    #: The signed-in administrator's password: who may use a model is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class ModelConcurrencyItem(BaseModel):
@@ -4030,6 +4046,15 @@ class AddSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimporte
     """Request body for ``POST /admin/signup-domains``."""
 
     domain: str = Field(..., min_length=1, max_length=255)
+    #: The signed-in administrator's password: the allowlist decides who signs up.
+    password: str | None = Field(None, max_length=1024)
+
+
+class RemoveSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for ``DELETE /admin/signup-domains/{domain}``."""
+
+    #: The signed-in administrator's password: the allowlist decides who signs up.
+    password: str | None = Field(None, max_length=1024)
 
 
 # ---------------------------------------------------------------------------
@@ -4102,6 +4127,9 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
+    #: The signed-in administrator's password, confirming a new Base URL; empty
+    #: when an authenticator code or a fresh single sign-on confirms instead.
+    password: str | None = Field(None, max_length=1024)
 
 
 class DeleteProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimported]
@@ -4277,6 +4305,8 @@ class SetProviderApiKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimpor
     """Request body for ``POST /admin/provider-keys/{id}/min-role``."""
 
     min_role: Literal["free", "pro", "internal", "admin"]
+    #: The signed-in administrator's password: which roles a key serves is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class SetProviderEnvKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimported]
@@ -4289,6 +4319,8 @@ class SetProviderEnvKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimpor
     provider: str = Field(..., min_length=1, max_length=64)
     env_key_id: str = Field(..., min_length=1, max_length=128)
     min_role: Literal["free", "pro", "internal", "admin"]
+    #: The signed-in administrator's password: which roles a key serves is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class SetProviderApiKeyMinRoleResponse(BaseModel):  # type: ignore[no-any-unimported]
