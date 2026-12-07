@@ -141,8 +141,12 @@ _NESTED_ENV = "DOCS_NESTED_BUILD"
 llms_txt_enabled = os.environ.get(_NESTED_ENV) != "1"
 llms_txt_full_build = True
 llms_txt_suffix_mode = "replace"
-# Files the pages offer through {download} (configs, READMEs, design records)
-# are copied under _downloads/ but are not pages.
+# One index at the site root, as contributing.md documents; sphinx-llm would
+# otherwise add a scoped llms.txt to every page subdirectory.
+llms_txt_nested_enabled = False
+# The Markdown build copies {download} targets into its output too, and
+# sphinx-llm reads every .md it finds as a page. Each one is written back over
+# its identical _downloads/ copy, but kept out of llms.txt and llms-full.txt.
 llms_txt_exclude = ["_downloads/**"]
 llms_txt_description = (
     "HybridInference is an open-source LLM inference gateway: one OpenAI-compatible "
