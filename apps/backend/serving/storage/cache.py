@@ -1797,6 +1797,45 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.consume_api_key_authorization_code(code_hash)
 
+    # -- application accounts (never cached) ---------------------------------
+
+    async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
+        """Delegate to wrapped store."""
+        return await self._store.application_account_user(
+            application=application, handle_hash=handle_hash
+        )
+
+    async def create_application_account(
+        self,
+        *,
+        application: str,
+        handle_hash: str,
+        user_id: str,
+        login_name: str,
+        user_name: str,
+        per_hour: int,
+    ) -> tuple[str, bool]:
+        """Delegate to wrapped store."""
+        return await self._store.create_application_account(
+            application=application,
+            handle_hash=handle_hash,
+            user_id=user_id,
+            login_name=login_name,
+            user_name=user_name,
+            per_hour=per_hour,
+        )
+
+    async def revoke_older_application_keys(
+        self, *, user_id: str, application: str, newer_than: int
+    ) -> int:
+        """Delegate then invalidate auth caches: a revoked key must stop at once."""
+        revoked = await self._store.revoke_older_application_keys(
+            user_id=user_id, application=application, newer_than=newer_than
+        )
+        if revoked:
+            await self.invalidate_user_auth_caches(user_id)
+        return revoked
+
     # -- inference grants (never cached) -------------------------------------
     #
     # A grant's whole job is to stop authorizing the moment it is revoked or

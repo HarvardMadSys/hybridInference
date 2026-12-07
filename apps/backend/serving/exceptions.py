@@ -180,6 +180,14 @@ class APIKeyLimitReachedError(UserFacingError):
         super().__init__(f"An account may hold at most {limit} active API keys")
 
 
+class ApplicationAccountLimitReachedError(UserFacingError):
+    """The application made as many accounts in the last hour as the deployment allows."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        super().__init__(f"An application may make at most {limit} accounts an hour")
+
+
 class KeyOwnerSuspendedError(UserFacingError):
     """The account is suspended, so it gets no new API key."""
 

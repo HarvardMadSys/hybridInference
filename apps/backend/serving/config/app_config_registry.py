@@ -348,6 +348,13 @@ def _reserved_models_validator(text: str) -> None:
     validate_reserved_models_setting(text)
 
 
+def _account_applications_validator(text: str) -> None:
+    """Refuse an application that may have accounts made but is not named by a callback host."""
+    from serving.utils.application_accounts import validate_account_applications_setting
+
+    validate_account_applications_setting(text)
+
+
 def _application_secrets_validator(text: str) -> None:
     """Refuse an application secret that is too short or names no application."""
     from serving.reserved_models import validate_application_secrets_setting
@@ -1719,6 +1726,29 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "reaches no reserved model.",
         secret=True,
         validator=_application_secrets_validator,
+    ),
+    ConfigEntry(
+        "API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS",
+        "integrations",
+        "Comma-separated applications, each named by the host of its API key authorization "
+        "callback, that may have this gateway make accounts for their own users: its server "
+        "sends POST /v1/auth/application-accounts with its secret and a random handle per user, "
+        "and gets an API key on the account that handle stands for, made the first time. Such "
+        "an account has no email, password or phone, and is reached only through its handle, "
+        "never matched by email. The application needs a secret in "
+        "API_KEY_AUTHORIZATION_APPLICATION_SECRETS. Empty turns this off.",
+        type="list",
+        validator=_account_applications_validator,
+    ),
+    ConfigEntry(
+        "API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR",
+        "integrations",
+        "How many accounts each application listed in "
+        "API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS may have made in an hour. Accounts it "
+        "already made still get keys past it. 0 makes no new account.",
+        type="int",
+        default="60",
+        minimum=0,
     ),
     ConfigEntry(
         "GATEWAY_GRANT_DISPATCH_TOKEN",

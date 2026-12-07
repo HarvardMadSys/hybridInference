@@ -604,6 +604,8 @@ class IssuedKey:
     #: The project the key belongs to.
     project: dict[str, Any]
     created_at: datetime
+    #: The key's row id; ``None`` only from a store that does not answer it.
+    key_id: int | None = None
 
 
 async def issue_account_key(
@@ -667,6 +669,7 @@ async def issue_account_key(
         key_prefix=key_prefix,
         project=project,
         created_at=created_at or datetime.now(UTC),
+        key_id=row.get("id") if isinstance(row, dict) else None,
     )
 
 
