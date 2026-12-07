@@ -540,12 +540,13 @@ def _reveals_upstream_quota(text: str) -> bool:
 # removed only where the words before it say it is a host: aiohttp's ``Cannot
 # connect to host engine-a:8000``, for a Compose or Kubernetes service, an
 # upstream's ``connect to`` or ``upstream at``, and a ``Host: engine-a:8000``
-# header. A public name is kept too: only suffixes no public resolver answers
-# count as internal.
+# header, with or without the space. A public name is kept too: only suffixes
+# no public resolver answers count as internal.
 #
 # urllib3, and requests on top of it, names the host as a keyword in a pool's
 # text and again in a connection's: ``HTTPConnectionPool(host='engine-a',
-# port=8000)``. That quoted value is blanked, whatever it holds; the port is kept.
+# port=8000)``. That quoted value is blanked, whatever it holds, also where JSON
+# or ``repr()`` escaped its quotes; the port is kept.
 _SOCKADDR_RE = re.compile(r"\(\s*'[^']*'\s*,\s*\d{1,5}(?:\s*,\s*\d+){0,2}\s*\)")
 _BRACKETED_IP_RE = re.compile(r"\[(?P<ip>[0-9A-Fa-f:.]+)(?:%[\w.-]+)?\](?::\d{1,5})?")
 _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\.?\w)")
@@ -559,12 +560,12 @@ _HOST_PORT_RE = re.compile(
     r"(?<![\w.-])(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*):\d{2,5}(?!\.?\w)"
 )
 _NAMED_HOST_RE = re.compile(
-    r"(?:(?<=\bhost )|(?<=\bhost: )|(?<=\bconnect to )|(?<=\bupstream at ))"
+    r"(?:(?<=\bhost )|(?<=\bhost: )|(?<=\bhost:)|(?<=\bconnect to )|(?<=\bupstream at ))"
     r"[A-Za-z][\w-]*:\d{2,5}(?!\.?\w)",
     re.IGNORECASE,
 )
 _URLLIB3_HOST_RE = re.compile(
-    r"(?:(?<=Connection\(host=)|(?<=ConnectionPool\(host=))(['\"])[^'\"]*\1"
+    r"(?:(?<=Connection\(host=)|(?<=ConnectionPool\(host=))(\\?['\"])[^'\"\\]*\1"
 )
 _INTERNAL_HOSTNAME_RE = re.compile(
     r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+"
