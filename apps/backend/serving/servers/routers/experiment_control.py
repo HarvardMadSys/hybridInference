@@ -6,15 +6,17 @@ platform's internal API (:mod:`serving.servers.routers.research`), through which
 an outside service proposes experiments for gateway administrators to start.
 Both describe, list, save, stop and delete experiments and read their results
 through the functions here, so they apply the same rules: optimistic saves, the
-limits on how many experiments exist and run, a usable variant for a running
-experiment, and a confirmation for every save that runs more, or something
-else, than the stored experiment did (:func:`~serving.config.experiments.widens`).
+limits on how many experiments exist (held against creates that race each
+other) and run, a usable variant for a running experiment, and a confirmation
+for every save that runs more, or something else, than the stored experiment
+did (:func:`~serving.config.experiments.widens`).
 
 What differs between the two is passed in, never imported back from either:
 who acts (:class:`Actor`: the name a save records in ``created_by`` and
 ``updated_by``, and the audit row each change writes), how a save that widens
-is confirmed (:data:`Confirm`), and any rule of its own a save must also pass
-(:data:`Vet`). This module is shared by the two routers, as
+is confirmed (:data:`Confirm`), any rule of its own a save must also pass
+(:data:`Vet`), and any limit of its own on how many experiments exist
+(:class:`Limit`). This module is shared by the two routers, as
 :mod:`~serving.servers.routers.internal_auth` is, so that neither imports the
 other's private names. It defines no routes.
 
@@ -50,6 +52,7 @@ from serving.audit import AuditTarget
 from serving.config.experiments import (
     DEFAULT_EXPIRY,
     EXPERIMENT_ID_RE,
+    EXPERIMENT_SETTING_PREFIX,
     EXPERIMENT_VALUE_TYPE,
     EXPERIMENTS_ENABLED_KEY,
     MAX_EXPERIMENTS,
@@ -105,11 +108,12 @@ from serving.schemas_admin import (
     SaveExperimentRequest,
     UnreadableExperiment,
 )
+from serving.storage.base import SettingsLimitReached
 from serving.storage.experiment_store import OUTCOME_FILTERS
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
     from serving.storage.experiment_store import ExperimentStore
 
@@ -211,6 +215,39 @@ class Stored:
 #: every stored row. It raises an ``HTTPException`` to refuse the save, after
 #: the fields are checked and before any confirmation is asked for.
 Vet = Callable[[Experiment | None, Experiment, "Mapping[str, Stored]"], None]
+
+
+@dataclass(frozen=True, slots=True)
+class Limit:
+    """How many experiments whose id starts with ``prefix`` may exist.
+
+    It holds the creates of ids with that prefix. One that would pass it is
+    refused twice over: against the rows the save reads first, before any
+    confirmation is asked for, and again as the row is inserted, in one step
+    with every other create
+    (:meth:`~serving.storage.base.OperationalStore.insert_setting_within_limits`),
+    so creates that race each other cannot pass it together.
+
+    Attributes:
+        prefix: The ids it counts; empty for every experiment.
+        most: How many may exist.
+        refusal: Makes the refusal of a create that would pass it.
+    """
+
+    prefix: str
+    most: int
+    refusal: Callable[[], HTTPException]
+
+
+def _too_many_experiments() -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail=f"There are already {MAX_EXPERIMENTS} experiments; delete one first",
+    )
+
+
+#: The gateway's own limit, which every create is held to.
+ALL_EXPERIMENTS = Limit(prefix="", most=MAX_EXPERIMENTS, refusal=_too_many_experiments)
 
 
 def _decode_row(experiment_id: str, row: Mapping[str, Any]) -> Stored:
@@ -641,16 +678,19 @@ async def save_experiment(
     actor: Actor,
     confirm: Confirm,
     vet: Vet | None = None,
+    limits: Sequence[Limit] = (),
 ) -> ExperimentItem:
     """Create an experiment, or replace the version ``expected_version`` names.
 
     Everything is checked before any confirmation is asked for, so a save that
-    would be refused never spends a confirmation: the fields (400), *vet*, and
-    for an experiment that runs, its variant and the limits on how many
-    experiments run (422). A save that runs more, or something else, than the
-    stored experiment did is then put to *confirm*. 409 when the stored
-    experiment changed since ``expected_version`` was read, or cannot be read.
-    ``payload.password`` is read only by the caller's *confirm*.
+    would be refused never spends a confirmation: for a new experiment,
+    :data:`ALL_EXPERIMENTS` and *limits*; the fields (400); *vet*; and for an
+    experiment that runs, its variant and the limits on how many experiments
+    run (422). A save that runs more, or something else, than the stored
+    experiment did is then put to *confirm*. 409 when the stored experiment
+    changed since ``expected_version`` was read, or cannot be read.
+    ``payload.password`` is read only by the caller's *confirm*. A create that
+    raced another past a limit is refused as it is written, after *confirm*.
     """
     resolver, store = require_experiments(services)
     if not is_experiment_id(experiment_id):
@@ -683,11 +723,15 @@ async def save_experiment(
                 else f"The experiment {experiment_id!r} changed since it was loaded; reload it"
             ),
         )
-    if old is None and len(stored_experiments) >= MAX_EXPERIMENTS:
-        raise HTTPException(
-            status_code=422,
-            detail=f"There are already {MAX_EXPERIMENTS} experiments; delete one first",
-        )
+    held = tuple(
+        limit for limit in (ALL_EXPERIMENTS, *limits) if experiment_id.startswith(limit.prefix)
+    )
+    if old is None:
+        for limit in held:
+            if sum(1 for other in stored_experiments if other.startswith(limit.prefix)) >= (
+                limit.most
+            ):
+                raise limit.refusal()
 
     now = datetime.now(UTC)
     recorded = actor.recorded
@@ -741,14 +785,24 @@ async def save_experiment(
         await confirm(widened, action)
 
     token = resolver.write_token()
+    key, value = setting_key(experiment_id), encode_experiment(experiment)
+    by_prefix = {f"{EXPERIMENT_SETTING_PREFIX}{limit.prefix}": limit for limit in held}
     try:
-        written = await op_store.compare_and_set_setting(
-            setting_key(experiment_id),
-            stored.raw if stored is not None else None,
-            encode_experiment(experiment),
-            EXPERIMENT_VALUE_TYPE,
-            recorded,
-        )
+        if stored is None:
+            written = await op_store.insert_setting_within_limits(
+                key,
+                value,
+                EXPERIMENT_VALUE_TYPE,
+                recorded,
+                [(prefix, limit.most) for prefix, limit in by_prefix.items()],
+            )
+        else:
+            written = await op_store.compare_and_set_setting(
+                key, stored.raw, value, EXPERIMENT_VALUE_TYPE, recorded
+            )
+    except SettingsLimitReached as exc:
+        # Another create took the last place after this save read the rows.
+        raise by_prefix[exc.prefix].refusal() from exc
     except BaseException:
         # The write may have committed before the transport failed. Run
         # nothing for the experiment until the next reload reads the durable value.

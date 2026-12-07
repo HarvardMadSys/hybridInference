@@ -2004,6 +2004,19 @@ class CachedOperationalStore(OperationalStore):
             key, expected, value, value_type, updated_by
         )
 
+    async def insert_setting_within_limits(
+        self,
+        key: str,
+        value: str,
+        value_type: str,
+        updated_by: str | None,
+        limits: Sequence[tuple[str, int]],
+    ) -> bool:
+        """Delegate the atomic insert without a process-local cache."""
+        return await self._store.insert_setting_within_limits(
+            key, value, value_type, updated_by, limits
+        )
+
     async def list_settings(self) -> list[Row]:
         """Delegate to wrapped store."""
         return await self._store.list_settings()

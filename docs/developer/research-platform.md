@@ -110,11 +110,14 @@ redeemed by openEval, nor the other way round. The Cloud Agent's access policy
 decides which accounts may use the cloud agent; it does not limit who signs in
 to openEval.
 
-openEval then reads the account at `GET /internal/research/users/{user_id}`:
-whether it exists and may sign in now, its role, and its email address if it
-is verified. An active account with the `admin` role is reported as an
-`administrator`, and openEval lets such accounts review researchers'
-applications.
+openEval's token also carries the account's email address, if it is
+verified, so openEval learns an address only when its owner signs in; the
+cloud agent's tokens carry the account id alone. openEval then reads the
+account at `GET /internal/research/users/{user_id}`: whether it exists and may
+sign in now, and whether it is an `administrator`, an active account with the
+`admin` role, which openEval lets review researchers' applications. That
+answer carries nothing else of the account, for any account id: not its
+email address, role or status.
 
 ## The research policy
 
@@ -131,7 +134,8 @@ field.
 | `variant.target` | `mode: route`, with a `route_id` | Shadows go to one named route |
 | `caps.daily_requests` | set | Each experiment has a daily request cap |
 
-A deployment holds at most 20 research experiments. Admin creates none: saving
+A deployment holds at most 20 research experiments, a limit that creates made
+at the same moment cannot pass together. Admin creates none: saving
 a new experiment whose id starts `oe-` answers `400`. An administrator can
 narrow a research experiment, by role, user, project or organization, and a
 later replacement from openEval keeps those filters.
@@ -215,9 +219,9 @@ credential. Errors answer as `{"error": {"type": ..., "message": ...}}`.
 | Endpoint | Purpose |
 |---|---|
 | `GET /status` | Whether the gateway takes research experiments (`research_consent_collected`), whether experiments are on, how many research experiments it holds and runs, and the limits |
-| `GET /users/{user_id}` | An account: whether it exists and may sign in, its status and role, whether it is an `administrator`, and its verified email |
+| `GET /users/{user_id}` | An account: whether it exists and may sign in now, and whether it is an `administrator` |
 | `GET /models` | The chat models users reach, which an experiment may copy |
-| `GET /targets` | The routes an experiment may send shadows to |
+| `GET /targets` | The routes an experiment may send shadows to, by model and route id, never where they go |
 | `GET /experiments` | Every research experiment, whether it runs now and why not |
 | `GET` / `PUT /experiments/{experiment_id}` | Read one; create a stopped one, or replace a stopped one |
 | `POST /experiments/{experiment_id}/stop` | Stop one |

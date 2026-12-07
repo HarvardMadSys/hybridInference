@@ -16,8 +16,8 @@ and acts only on research experiments, whose id starts ``oe-``
 - ``POST .../stop`` and ``DELETE`` stop and delete research experiments,
   never asking for confirmation, as Admin does.
 - The rest reads: whether the gateway takes research experiments
-  (``/status``), an account for the platform's sign-in and its reviewers
-  (``/users/{id}``), the models and routes an experiment could use
+  (``/status``), whether an account may sign in to the platform and review
+  there (``/users/{id}``), the models and routes an experiment could use
   (``/models``, ``/targets``), research experiments, and their results.
 
 Results reach the platform as allowlist projections
@@ -35,7 +35,6 @@ from __future__ import annotations
 import contextlib
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
 
@@ -53,6 +52,7 @@ from serving.config.experiments import (
 from serving.exceptions import generic_message_for_status
 from serving.experiments.research_policy import (
     MAX_RESEARCH_EXPERIMENTS,
+    RESEARCH_ID_PREFIX,
     is_research_id,
     research_problems,
 )
@@ -247,11 +247,13 @@ async def research_user(
     user_id: str = Path(min_length=1, max_length=128),
     op_store=Depends(get_operational_store),
 ) -> ResearchUser:
-    """Whether an account exists and may sign in, its role, and its verified email.
+    """Whether an account exists and may sign in, and whether it is an active administrator.
 
-    The research platform asks this for the account its sign-in named, and
-    again for each reviewer's action: an active administrator is a reviewer.
-    An unknown account is a 200 with ``exists`` false.
+    The research platform asks this for the account its sign-in named, again
+    for each reviewer's action, and for the owners of running experiments. An
+    unknown account is a 200 with ``exists`` false. Never the account's email,
+    role or status: the platform learns an email only from the identity token
+    of that account's own sign-in (:func:`~serving.utils.identity_tokens.mint_identity_token`).
     """
     store = require_store(op_store)
     user = await store.get_user_by_id(user_id)
@@ -260,31 +262,17 @@ async def research_user(
     # Read fresh: a suspension, of the account or its organization, applies to
     # the reviewer's next action, not after a cache expires.
     active = await organizations.account_available(store, user, fresh=True)
-    account_status = user.get("status")
-    if account_status == "active" and not active:
-        account_status = "suspended"
-    role = user.get("role") or "free"
     return ResearchUser(
         user_id=user["id"],
         exists=True,
         active=active,
-        status=account_status,
-        role=role,
-        administrator=active and role == "admin",
-        email=user.get("email") if user.get("email_verified") else None,
+        administrator=active and user.get("role") == "admin",
     )
 
 
 def _model_type(routes: list[Any]) -> str:
     adapter = routes[0].adapter if routes else None
     return getattr(getattr(adapter, "config", None), "model_type", _CHAT) or _CHAT
-
-
-def _host(adapter: Any) -> str:
-    try:
-        return (urlsplit(getattr(adapter.config, "base_url", "") or "").hostname or "").lower()
-    except (AttributeError, ValueError):
-        return ""
 
 
 @router.get("/models", response_model=ResearchModelsResponse)
@@ -314,7 +302,8 @@ async def research_targets(
     Every route of a chat model only administrators may use, with why it
     cannot be a target now if it cannot, and the routes of models users reach
     that can be one: weight 0, and no provider key or engine shared with a
-    route serving users.
+    route serving users. Named by model and route id only: where a route goes
+    is not the platform's to know.
     """
     store = _store(op_store)
     inventory = await load_inventory(services.router, store)
@@ -337,7 +326,6 @@ async def research_targets(
                 ResearchTargetCandidate(
                     model=model_id,
                     route_id=route.route_id,
-                    host=_host(route.adapter),
                     weight=route.weight,
                     admin_only=admin_only,
                     problem=problem,
@@ -436,20 +424,28 @@ def _running(experiment_id: str) -> HTTPException:
     )
 
 
+def _too_many_research_experiments() -> HTTPException:
+    return error(
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        "research_experiment_limit",
+        f"There are already {MAX_RESEARCH_EXPERIMENTS} research experiments; delete one first.",
+    )
+
+
+#: How many research experiments may exist, besides the gateway's own limit.
+_RESEARCH_EXPERIMENTS = control.Limit(
+    prefix=RESEARCH_ID_PREFIX,
+    most=MAX_RESEARCH_EXPERIMENTS,
+    refusal=_too_many_research_experiments,
+)
+
+
 def _keep_research_rules(
-    old: Experiment | None, experiment: Experiment, stored: Mapping[str, control.Stored]
+    old: Experiment | None, experiment: Experiment, _stored: Mapping[str, control.Stored]
 ) -> None:
     """What a research save must also pass, checked against the row it replaces."""
     if old is not None and old.state == "running":
         raise _running(experiment.experiment_id)
-    if old is None and sum(1 for other in stored if is_research_id(other)) >= (
-        MAX_RESEARCH_EXPERIMENTS
-    ):
-        raise error(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "research_experiment_limit",
-            f"There are already {MAX_RESEARCH_EXPERIMENTS} research experiments; delete one first.",
-        )
     if old is not None and any(
         getattr(old.filters, name) != getattr(experiment.filters, name) for name in _ADMIN_FILTERS
     ):
@@ -533,6 +529,7 @@ async def save_research_experiment(
             actor=_actor(caller, store),
             confirm=_refuse_widening,
             vet=_keep_research_rules,
+            limits=(_RESEARCH_EXPERIMENTS,),
         )
     return _project(item)
 

@@ -581,6 +581,42 @@ def test_the_research_platform_signs_in_with_a_token_of_its_own(
     assert claims["sub"] == "user_1"
 
 
+def test_only_the_research_platform_s_token_carries_an_email(both_clients) -> None:
+    research = identity_tokens.mint_identity_token(
+        user_id="user_1", client_id=OPENEVAL_CLIENT_ID, email="a@b.test"
+    )
+    agent = identity_tokens.mint_identity_token(
+        user_id="user_1", client_id=CLOUD_AGENT_CLIENT_ID, email="a@b.test"
+    )
+    research_without = identity_tokens.mint_identity_token(
+        user_id="user_1", client_id=OPENEVAL_CLIENT_ID
+    )
+
+    assert _claims(research, OPENEVAL_CLIENT_ID)["email"] == "a@b.test"
+    assert set(_claims(agent, CLOUD_AGENT_CLIENT_ID)) == {"iss", "aud", "sub", "iat", "exp"}
+    assert "email" not in _claims(research_without, OPENEVAL_CLIENT_ID)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_a_sign_in_tells_the_research_platform_a_verified_email_alone(
+    client: TestClient, store: FakeStore, both_clients, verified: bool
+) -> None:
+    store.users["user_1"]["email_verified"] = verified
+    research_code = _request_code(
+        client, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    ).json()["code"]
+    agent_code = _request_code(client).json()["code"]
+
+    research = _exchange(
+        client, research_code, client_id=OPENEVAL_CLIENT_ID, redirect_uri=OPENEVAL_REDIRECT
+    )
+    agent = _exchange(client, agent_code)
+
+    research_claims = _claims(research.json()["access_token"], OPENEVAL_CLIENT_ID)
+    assert research_claims.get("email") == ("a@b.test" if verified else None)
+    assert "email" not in _claims(agent.json()["access_token"], CLOUD_AGENT_CLIENT_ID)
+
+
 @pytest.mark.parametrize(
     ("issued_for", "exchanged_by"),
     [

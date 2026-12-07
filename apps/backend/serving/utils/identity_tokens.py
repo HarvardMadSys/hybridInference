@@ -25,7 +25,8 @@ What is deliberately absent:
 clients and the setting that lists each one's callbacks. A code is delivered
 only to one of its own client's callbacks, exchanged only by that client, and
 redeemed for a token whose ``aud`` is that client's id, so a token minted for
-one service is refused by the other.
+one service is refused by the other. A token names the account (``sub``);
+only the clients in :data:`EMAIL_CLIENTS` also get its verified email.
 
 The code is random and stored **hashed**, so a read of the table does not yield
 usable codes. It is claimed with a single atomic statement rather than
@@ -97,6 +98,13 @@ IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(
         OPENEVAL_CLIENT_ID: ENV_OPENEVAL_REDIRECTS,
     }
 )
+
+#: The clients whose tokens also carry the account's verified email, as the
+#: ``email`` claim of an OpenID Connect ID token does: the research platform,
+#: whose reviewers need to know who applied. It learns an email only so, at
+#: that account's own sign-in; the research API never gives one out. The cloud
+#: agent's tokens carry the account id alone, as before.
+EMAIL_CLIENTS: frozenset[str] = frozenset({OPENEVAL_CLIENT_ID})
 
 
 class IdentityNotConfigured(Exception):
@@ -261,13 +269,18 @@ def expires_at(*, seconds: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=seconds)
 
 
-def mint_identity_token(*, user_id: str, client_id: str = CLOUD_AGENT_CLIENT_ID) -> str:
+def mint_identity_token(
+    *, user_id: str, client_id: str = CLOUD_AGENT_CLIENT_ID, email: str | None = None
+) -> str:
     """Mint the identity token handed to the consuming service.
 
     Args:
         user_id: The gateway's user identifier, carried as ``sub``.
         client_id: The client the token is for, carried as ``aud``; the cloud
             agent by default.
+        email: The account's email, if it is verified. Carried as ``email``
+            only for a client in :data:`EMAIL_CLIENTS`; any other client's token
+            never carries it.
 
     Returns:
         A signed RS256 JWT.
@@ -287,6 +300,8 @@ def mint_identity_token(*, user_id: str, client_id: str = CLOUD_AGENT_CLIENT_ID)
         "iat": now,
         "exp": now + timedelta(seconds=TOKEN_TTL_SECONDS),
     }
+    if email and client_id in EMAIL_CLIENTS:
+        claims["email"] = email
     return jwt.encode(
         claims,
         signing_key(),

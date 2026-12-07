@@ -18,6 +18,7 @@ as a deployment configures it. They cover:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.config import app_config
 from serving.config.experiments import (
+    MAX_EXPERIMENTS,
     EngineTarget,
     EngineVariant,
     Experiment,
@@ -66,9 +68,12 @@ from serving.servers.routers.research_schemas import (
     ResearchSample,
     ResearchShadowArm,
     ResearchSummary,
+    ResearchTargetCandidate,
+    ResearchUser,
     project_experiment,
     project_sample,
 )
+from serving.storage.base import SettingsLimitReached
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -199,12 +204,26 @@ def _operational_store(rows: dict[str, dict[str, Any]]) -> MagicMock:
         put(key, value, value_type, updated_by)
         return True
 
+    async def insert_setting_within_limits(key, value, value_type, updated_by, limits):
+        # One step, as the database's is: no other call runs between the counts and the insert.
+        for prefix, most in limits:
+            if (
+                key.startswith(prefix)
+                and sum(1 for other in rows if other.startswith(prefix)) >= most
+            ):
+                raise SettingsLimitReached(prefix, most)
+        if key in rows:
+            return False
+        put(key, value, value_type, updated_by)
+        return True
+
     async def delete_setting(key):
         return rows.pop(key, None) is not None
 
     store.get_setting = AsyncMock(side_effect=get_setting)
     store.list_settings = AsyncMock(side_effect=list_settings)
     store.compare_and_set_setting = AsyncMock(side_effect=compare_and_set_setting)
+    store.insert_setting_within_limits = AsyncMock(side_effect=insert_setting_within_limits)
     store.delete_setting = AsyncMock(side_effect=delete_setting)
     store.list_model_visibility_overrides = AsyncMock(return_value=[])
     store.get_user_by_id = AsyncMock(return_value=None)
@@ -522,7 +541,7 @@ async def test_status_says_whether_proposals_are_taken(api):
     assert body["research_consent_collected"] is False
 
 
-async def test_a_user_lookup_names_reviewers_and_verified_emails_only(api):
+async def test_a_user_lookup_says_whether_an_account_signs_in_and_reviews_and_nothing_else(api):
     users = {
         "u-admin": {
             "id": "u-admin",
@@ -531,12 +550,13 @@ async def test_a_user_lookup_names_reviewers_and_verified_emails_only(api):
             "email": "admin@example.org",
             "email_verified": True,
         },
-        "u-researcher": {
-            "id": "u-researcher",
+        # Any account the credential names, one that never used the platform included.
+        "u-anyone": {
+            "id": "u-anyone",
             "status": "active",
-            "role": "free",
-            "email": "unverified@example.org",
-            "email_verified": False,
+            "role": "pro",
+            "email": "anyone@example.org",
+            "email_verified": True,
         },
         "u-suspended": {
             "id": "u-suspended",
@@ -548,15 +568,28 @@ async def test_a_user_lookup_names_reviewers_and_verified_emails_only(api):
     }
     api.op_store.get_user_by_id = AsyncMock(side_effect=lambda user_id: users.get(user_id))
 
-    admin = (await api.client.get(f"{BASE}/users/u-admin", headers=AUTH)).json()
-    researcher = (await api.client.get(f"{BASE}/users/u-researcher", headers=AUTH)).json()
-    suspended = (await api.client.get(f"{BASE}/users/u-suspended", headers=AUTH)).json()
-    unknown = (await api.client.get(f"{BASE}/users/u-nobody", headers=AUTH)).json()
+    answers = {
+        user_id: (await api.client.get(f"{BASE}/users/{user_id}", headers=AUTH)).json()
+        for user_id in ("u-admin", "u-anyone", "u-suspended", "u-nobody")
+    }
 
-    assert (admin["administrator"], admin["email"]) == (True, "admin@example.org")
-    assert (researcher["administrator"], researcher["email"]) == (False, None)
-    assert (suspended["active"], suspended["administrator"]) == (False, False)
-    assert (unknown["exists"], unknown["active"]) == (False, False)
+    assert answers == {
+        "u-admin": {"user_id": "u-admin", "exists": True, "active": True, "administrator": True},
+        "u-anyone": {"user_id": "u-anyone", "exists": True, "active": True, "administrator": False},
+        "u-suspended": {
+            "user_id": "u-suspended",
+            "exists": True,
+            "active": False,
+            "administrator": False,
+        },
+        "u-nobody": {
+            "user_id": "u-nobody",
+            "exists": False,
+            "active": False,
+            "administrator": False,
+        },
+    }
+    assert set(ResearchUser.model_fields) == {"user_id", "exists", "active", "administrator"}
 
 
 async def test_models_are_the_chat_models_users_reach(api):
@@ -573,7 +606,6 @@ async def test_targets_are_admin_only_routes_and_users_routes_that_compete_with_
     assert targets[(LAB, "lab")] == {
         "model": LAB,
         "route_id": "lab",
-        "host": "lab.example.edu",
         "weight": 1.0,
         "admin_only": True,
         "problem": None,
@@ -581,6 +613,15 @@ async def test_targets_are_admin_only_routes_and_users_routes_that_compete_with_
     assert targets[(MODEL, "candidate")]["admin_only"] is False
     assert "SENTINEL" not in json.dumps(body)
     assert "endpoint" not in json.dumps(body)
+    # Where a route goes is not the platform's to know.
+    assert "example" not in json.dumps(body)
+    assert set(ResearchTargetCandidate.model_fields) == {
+        "model",
+        "route_id",
+        "weight",
+        "admin_only",
+        "problem",
+    }
 
 
 # -- proposals ----------------------------------------------------------------
@@ -760,6 +801,47 @@ async def test_the_research_platform_has_a_share_of_experiments(api):
         f"{BASE}/experiments/oe-study-0", headers=AUTH, json=_proposal(expected_version=1)
     )
     assert replaced.status_code == 200, replaced.text
+
+
+@pytest.mark.parametrize(
+    ("seeded", "error_type"),
+    [
+        (
+            [f"oe-study-{n}" for n in range(MAX_RESEARCH_EXPERIMENTS - 1)],
+            "research_experiment_limit",
+        ),
+        ([f"admin-{n}" for n in range(MAX_EXPERIMENTS - 1)], "unprocessable_experiment"),
+    ],
+    ids=["research", "gateway"],
+)
+async def test_creates_that_race_cannot_pass_a_limit_together(api, seeded, error_type):
+    for experiment_id in seeded:
+        api.seed(_experiment(experiment_id))
+    read = api.op_store.list_settings.side_effect
+    both_read = asyncio.Barrier(2)
+    reads = 0
+
+    async def read_alongside_the_other():
+        # Each create reads the rows, and sees one place left, before either writes.
+        nonlocal reads
+        reads += 1
+        rows = await read()
+        if reads <= 2:
+            await asyncio.wait_for(both_read.wait(), timeout=5)
+        return rows
+
+    api.op_store.list_settings.side_effect = read_alongside_the_other
+
+    first, second = await asyncio.gather(
+        api.client.put(f"{BASE}/experiments/oe-first", headers=AUTH, json=_proposal()),
+        api.client.put(f"{BASE}/experiments/oe-second", headers=AUTH, json=_proposal()),
+    )
+
+    assert sorted([first.status_code, second.status_code]) == [200, 422]
+    refused = first if first.status_code == 422 else second
+    assert refused.json()["error"]["type"] == error_type
+    assert len(api.rows) == len(seeded) + 1
+    api.audit.assert_awaited_once()
 
 
 async def test_an_expiry_past_the_limit_is_refused(api):

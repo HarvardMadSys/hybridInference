@@ -139,20 +139,19 @@ class ResearchStatus(BaseModel):
 
 
 class ResearchUser(BaseModel):
-    """One account, for the research platform's sign-in and its reviewers.
+    """Whether an account may sign in to the research platform, and whether it may review there.
 
-    ``administrator`` is an active account with the administrator role: a
-    reviewer. ``email`` is given only once verified. A member of a suspended
-    organization is reported as a suspended account is.
+    ``active``: it may sign in now; a member of a suspended organization may
+    not. ``administrator``: it is active and has the administrator role, so it
+    reviews. Nothing else of the account: not its email, which reaches the
+    platform only in the identity token of the account's own sign-in, nor its
+    role or status.
     """
 
     user_id: str
     exists: bool
     active: bool
-    status: str | None = None
-    role: str | None = None
     administrator: bool = False
-    email: str | None = None
 
 
 class ResearchModel(BaseModel):
@@ -173,12 +172,11 @@ class ResearchTargetCandidate(BaseModel):
     ``admin_only``: its model is one only administrators may use, such as the
     model an administrator registered for a researcher's endpoint. ``problem``
     says why it cannot be a target now; a route of a model users reach is
-    listed only when it can be one.
+    listed only when it can be one. Not where the route goes: no host or URL.
     """
 
     model: str
     route_id: str
-    host: str
     weight: float
     admin_only: bool
     problem: str | None = None

@@ -46,6 +46,7 @@ from serving.storage.base import (
     ProviderKeyRow,
     ResetRedemption,
     Row,
+    SettingsLimitReached,
     SignupConsent,
 )
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
@@ -385,6 +386,12 @@ _ISO_TIMESTAMP_PATTERN = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d
 # The identity columns the API-key and browser-session lookups take from the
 # joined users row.
 _JOINED_USER_IDENTITY = "u.email, u.login_name, u.phone, u.phone_verified"
+
+# Serializes the inserts that count site_settings rows against a limit, across
+# every process sharing the database (insert_setting_within_limits).
+_SETTINGS_LIMITS_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('hybridinference:settings-limits', 0))"
+)
 
 # Serializes first-run setup claims across every process sharing the database.
 _FIRST_RUN_SETUP_LOCK_SQL = (
@@ -4407,6 +4414,39 @@ class PostgresOperationalStore(
                     updated_by,
                 )
         return result is not None
+
+    async def insert_setting_within_limits(
+        self,
+        key: str,
+        value: str,
+        value_type: str,
+        updated_by: str | None,
+        limits: Sequence[tuple[str, int]],
+    ) -> bool:
+        """Insert a new row unless *key* exists or the row would pass one of *limits*.
+
+        Every call takes one transaction-scoped advisory lock before it counts,
+        so each count sees the rows of every call that held the lock before it.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(_SETTINGS_LIMITS_LOCK_SQL)
+            for prefix, most in limits:
+                if not key.startswith(prefix):
+                    continue
+                held = await conn.fetchval(
+                    "SELECT count(*) FROM site_settings WHERE starts_with(key, $1)", prefix
+                )
+                if held >= most:
+                    raise SettingsLimitReached(prefix, most)
+            inserted = await conn.fetchval(
+                "INSERT INTO site_settings (key, value, value_type, updated_at, updated_by) "
+                "VALUES ($1, $2, $3, NOW(), $4) ON CONFLICT (key) DO NOTHING RETURNING key",
+                key,
+                value,
+                value_type,
+                updated_by,
+            )
+        return inserted is not None
 
     async def list_settings(self) -> list[Row]:
         """Return all site_settings rows ordered by key."""

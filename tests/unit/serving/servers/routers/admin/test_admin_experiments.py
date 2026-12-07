@@ -52,6 +52,7 @@ from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import experiments, reauthentication
+from serving.storage.base import SettingsLimitReached
 from serving.storage.experiment_store import DailySpend, _summary
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
@@ -196,6 +197,19 @@ def _operational_store(rows: dict[str, dict[str, Any]]) -> MagicMock:
         put(key, value, value_type, updated_by)
         return True
 
+    async def insert_setting_within_limits(key, value, value_type, updated_by, limits):
+        # One step, as the database's is: no other call runs between the counts and the insert.
+        for prefix, most in limits:
+            if (
+                key.startswith(prefix)
+                and sum(1 for other in rows if other.startswith(prefix)) >= most
+            ):
+                raise SettingsLimitReached(prefix, most)
+        if key in rows:
+            return False
+        put(key, value, value_type, updated_by)
+        return True
+
     async def delete_setting(key):
         return rows.pop(key, None) is not None
 
@@ -203,6 +217,7 @@ def _operational_store(rows: dict[str, dict[str, Any]]) -> MagicMock:
     store.list_settings = AsyncMock(side_effect=list_settings)
     store.set_settings = AsyncMock(side_effect=set_settings)
     store.compare_and_set_setting = AsyncMock(side_effect=compare_and_set_setting)
+    store.insert_setting_within_limits = AsyncMock(side_effect=insert_setting_within_limits)
     store.delete_setting = AsyncMock(side_effect=delete_setting)
     store.list_model_visibility_overrides = AsyncMock(return_value=[])
     store.get_user_by_id = AsyncMock(return_value=None)

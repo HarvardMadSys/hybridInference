@@ -57,9 +57,12 @@ setting that lists its callbacks: `cloud-agent` to
 code request is checked against its own client's callbacks only, and the code
 is bound to the client, so the exchange refuses a code issued for another
 client and burns it. `mint_identity_token(client_id=)` sets `aud` to the
-client, so a token for one is never accepted by the other.
-`assert_issuance_configured(client_id)` checks the named client's callbacks;
-the cloud agent behaves as before.
+client, so a token for one is never accepted by the other. A client in
+`EMAIL_CLIENTS`, openEval alone, also gets the account's email in its token,
+once verified, as an OpenID Connect ID token's `email` claim: its reviewers
+need to know who applied, and it learns an address only at that account's own
+sign-in. `assert_issuance_configured(client_id)` checks the named client's
+callbacks; the cloud agent behaves as before, its tokens without an email.
 
 The console's `/authorize` page knows `openeval` by name. It used to apply the
 Cloud Agent's access policy to every client, which would have refused openEval
@@ -67,9 +70,11 @@ sign-ins to accounts without agent access; that policy now applies to the
 cloud agent only.
 
 openEval reads an account's state at `GET /internal/research/users/{id}` on
-sign-in and before each reviewer action: whether it exists and may sign in,
-read fresh so a suspension applies at once; its role; whether it is an active
-administrator; and its email only if verified.
+sign-in, before each reviewer action and for the owners of running
+experiments: whether it exists and may sign in, read fresh so a suspension
+applies at once, and whether it is an active administrator. Nothing else of
+any account, so the research credential cannot turn account ids into email
+addresses, roles or statuses.
 
 ## 3. The research credential
 
@@ -102,7 +107,7 @@ and `deploy/public-paths.json`).
 |---|---|
 | `GET /status` | Whether the deployment collects research consent, the kill switch, counts and limits |
 | `GET /users/{id}` | Section 2 |
-| `GET /models`, `GET /targets` | The chat models users reach; the routes that can be a target now, and every route of an administrators-only chat model with its problem |
+| `GET /models`, `GET /targets` | The chat models users reach; the routes that can be a target now, and every route of an administrators-only chat model with its problem, by model and route id: never a route's host or URL |
 | `GET /experiments`, `GET /experiments/{id}` | Research experiments only |
 | `PUT /experiments/{id}` | Create or replace a stopped research experiment |
 | `POST /experiments/{id}/stop`, `DELETE /experiments/{id}` | As Admin's, never asking to confirm |
@@ -128,10 +133,10 @@ project and organization filters, which belong to administrators. It refuses, in
 (`404`), a deployment that does not collect research consent (`409`), an
 expiry out of range (`400`), an unreadable stored row or a stale
 `expected_version` (`409`), and a stored experiment that runs (`409`,
-`experiment_running`). The vet then refuses a running row once more (a start
-may land between the read and the write), a new id beyond 20 research
-experiments (`422`), administrator filters that changed since the handler read
-them (`409`), and a policy break (`422`).
+`experiment_running`). A new id beyond 20 research experiments is refused
+(`422`), and the vet then refuses a running row once more (a start may land
+between the read and the write), administrator filters that changed since the
+handler read them (`409`), and a policy break (`422`).
 
 ## 5. The research policy
 
@@ -147,7 +152,11 @@ names each broken rule by field.
 | `caps.daily_requests` set | A bound per day on what a target receives, besides the budget |
 
 At most 20 research experiments exist at once, below the deployment's 50, so
-openEval can never fill the table. Admin creates no `oe-` id (`400`): the
+openEval can never fill the table. Both limits hold against creates that race
+each other: `experiment_control.Limit` checks them on the rows a save reads,
+and the operational store's `insert_setting_within_limits` checks them again
+as it inserts, counting and inserting under one advisory lock that every
+create takes. Admin creates no `oe-` id (`400`): the
 research API acts on that namespace, and an administrator's own experiment
 there would be openEval's to stop, delete and read. Every Admin save of an
 existing `oe-` experiment keeps the policy (`422`), so a start or an edit in

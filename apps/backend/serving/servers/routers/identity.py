@@ -329,8 +329,14 @@ async def exchange_authorization_code(
 
     try:
         # The claim's client, which the caller's matched above: a token for
-        # another client's audience is never minted from this code.
-        token = mint_identity_token(user_id=user["id"], client_id=claim["client_id"])
+        # another client's audience is never minted from this code. The email
+        # goes only into the tokens of the clients that take it, and only once
+        # verified.
+        token = mint_identity_token(
+            user_id=user["id"],
+            client_id=claim["client_id"],
+            email=user.get("email") if user.get("email_verified") else None,
+        )
     except (IdentityNotConfigured, IdentityKeyUnavailable) as exc:
         _log_identity_fault("token", exc)
         raise _error(
