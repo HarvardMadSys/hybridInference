@@ -103,7 +103,7 @@ gateway handles each action a member can take on its own account this way:
 | Delete the account (`POST /auth/delete-account`) | Refused (403). An organization administrator removes the member instead |
 | Confirm a sensitive action | At a connection of its organization only. A password or a phone code does not confirm |
 | Bind a phone | Allowed. The phone signs nothing in and confirms nothing |
-| Two-factor authentication | Allowed. It adds a step to the sign-in. Turning it off is confirmed at the identity provider |
+| Two-factor authentication | Not added here: adding an authenticator takes a password, and the identity provider asks for its own second factor. One added before the account joined stays, and removing it takes a recent code. No sign-in asks for a code; see [Requiring two-factor authentication of administrators](deployment.md#requiring-two-factor-authentication-of-administrators) for where one is asked |
 | Name and avatar | Allowed |
 | API keys, projects | Allowed. The organization sees the keys by name and can revoke one |
 | Sign out, switch accounts | Allowed |
