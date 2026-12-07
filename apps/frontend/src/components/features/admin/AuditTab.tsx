@@ -121,6 +121,7 @@ const ACTOR_LABELS: Partial<Record<string, string>> = {
   anonymous: 'Anonymous registration',
   bootstrap: 'Initial setup',
   system: 'System',
+  service: 'Service credential',
 };
 
 /**
@@ -243,7 +244,7 @@ function ActorCell({ entry }: { entry: AuditLogEntry }) {
         <span className={CELL_ID} title={entry.actor_id}>
           {entry.actor_id}
         </span>
-      ) : entry.actor_type === 'admin_token' ? (
+      ) : entry.actor_type === 'admin_token' || entry.actor_type === 'service' ? (
         <span className="block truncate text-[11px] leading-4 text-gray-400">No account</span>
       ) : null}
     </>

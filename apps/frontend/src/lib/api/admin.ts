@@ -718,7 +718,9 @@ export async function hardDeleteUser(
 /**
  * Who made a change. `admin` and `user` are signed-in accounts with a stable
  * `actor_id`; `admin_token` is the shared admin token, which names no account;
- * `anonymous` is a registration, `bootstrap` the first-run setup.
+ * `anonymous` is a registration, `bootstrap` the first-run setup; `service` is
+ * another service with a credential of its own, such as the research platform,
+ * whose credential the entry's details name.
  */
 export type AuditActorType =
   | 'admin'
@@ -726,7 +728,8 @@ export type AuditActorType =
   | 'admin_token'
   | 'anonymous'
   | 'bootstrap'
-  | 'system';
+  | 'system'
+  | 'service';
 
 /** What a change was made to. The list is open: a newer gateway may add kinds. */
 export type AuditTargetType =

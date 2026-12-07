@@ -48,6 +48,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 from serving.config.settings import VALID_ROLES
+from serving.exceptions import UserFacingError
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -127,8 +128,18 @@ _STREAM_SETS = {"stream": {True}, "non_stream": {False}, "any": {True, False}}
 # -- field checks -------------------------------------------------------------
 
 
+class ExperimentFieldError(UserFacingError, ValueError):
+    """An experiment, or one of its fields, broke a rule this module checks.
+
+    Its message is written here: it names the field and the rule, quoting only
+    the value the caller gave, so it may be shown to whoever sent the field;
+    :func:`serving.exceptions.scrub_error_for_user` passes it through. Any other
+    ``ValueError`` is not ours to show.
+    """
+
+
 def _fail(message: str) -> None:
-    raise ValueError(message)
+    raise ExperimentFieldError(message)
 
 
 def _text(value: Any, name: str, max_chars: int, *, allow_empty: bool = False) -> str:
@@ -501,7 +512,7 @@ class Experiment:
 def setting_key(experiment_id: str) -> str:
     """The ``site_settings`` key holding one experiment."""
     if not experiment_id:
-        raise ValueError("experiment_id must not be empty")
+        raise ExperimentFieldError("experiment_id must not be empty")
     return f"{EXPERIMENT_SETTING_PREFIX}{experiment_id}"
 
 
@@ -610,7 +621,7 @@ def encode_experiment(experiment: Experiment) -> str:
 
 
 def _refuse_constant(name: str) -> Any:
-    raise ValueError(f"{name} is not a number an experiment can hold")
+    raise ExperimentFieldError(f"{name} is not a number an experiment can hold")
 
 
 def _object(value: Any, name: str, keys: frozenset[str]) -> dict[str, Any]:
@@ -633,7 +644,7 @@ def _parse_moment(value: Any, name: str, *, optional: bool = False) -> datetime 
     try:
         moment = datetime.fromisoformat(value)
     except ValueError as exc:
-        raise ValueError(f"{name} must be an ISO 8601 date and time") from exc
+        raise ExperimentFieldError(f"{name} must be an ISO 8601 date and time") from exc
     return _moment(moment, name)
 
 
@@ -653,7 +664,7 @@ def decode_experiment(raw: Any) -> Experiment:
             else raw
         )
     except json.JSONDecodeError as exc:
-        raise ValueError("experiment setting is not valid JSON") from exc
+        raise ExperimentFieldError("experiment setting is not valid JSON") from exc
     payload = _object(payload, "experiment", _EXPERIMENT_KEYS)
     version = payload["v"]
     if isinstance(version, bool) or version != SCHEMA_VERSION:

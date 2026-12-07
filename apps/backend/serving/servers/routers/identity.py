@@ -1,8 +1,10 @@
 """Identity endpoints for cross-service single sign-on.
 
-The gateway issues identity tokens that detached services — starting with the
-cloud agent — verify without holding any secret of ours: OAuth 2.0 authorization
-code with PKCE, and a public key published for verification.
+The gateway issues identity tokens that detached services — the cloud agent and
+the research platform — verify without holding any secret of ours: OAuth 2.0
+authorization code with PKCE, and a public key published for verification. Each
+service is its own client, with its own callbacks and its own token audience
+(:data:`~serving.utils.identity_tokens.IDENTITY_CLIENTS`).
 
 Three endpoints, in the order they are used:
 
@@ -210,7 +212,7 @@ async def create_authorization_code(
         # allowlist without a usable signing key would otherwise mint a code that
         # /token consumes and then cannot redeem — and the failed exchange burns
         # it, so the caller retries into the same wall with nothing to go on.
-        assert_issuance_configured()
+        assert_issuance_configured(body.client_id)
         validate_authorization_request(
             client_id=body.client_id,
             redirect_uri=body.redirect_uri,
@@ -275,9 +277,10 @@ async def exchange_authorization_code(
     # exchange wrong; it must not also be the price of *this* deployment being
     # misconfigured. A code consumed here could not have been redeemed anyway,
     # and destroying it would deny the retry that works once someone fixes the
-    # configuration.
+    # configuration. Of the client the caller names: the code itself, and so
+    # the client it was issued for, is not read until it is claimed.
     try:
-        assert_issuance_configured()
+        assert_issuance_configured(body.client_id)
     except (IdentityNotConfigured, IdentityKeyUnavailable) as exc:
         _log_identity_fault("token", exc)
         raise _error(
@@ -325,7 +328,9 @@ async def exchange_authorization_code(
         )
 
     try:
-        token = mint_identity_token(user_id=user["id"])
+        # The claim's client, which the caller's matched above: a token for
+        # another client's audience is never minted from this code.
+        token = mint_identity_token(user_id=user["id"], client_id=claim["client_id"])
     except (IdentityNotConfigured, IdentityKeyUnavailable) as exc:
         _log_identity_fault("token", exc)
         raise _error(

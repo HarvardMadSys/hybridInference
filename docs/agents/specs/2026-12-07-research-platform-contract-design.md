@@ -114,7 +114,10 @@ takes an `actor` (name and audit writer), a `confirm` callback for a widening
 and a `vet` callback that runs with the stored rows, after every other check.
 Admin passes its administrator confirmation; the research API passes one that
 refuses every widening (`403`, `research_cannot_start`). One implementation
-means the two cannot drift on what a widening is.
+means the two cannot drift on what a widening is. The research API is not an
+operator's surface, so every refusal it passes on carries a message the gateway
+wrote: the shared operations' own, or a field check's (`ExperimentFieldError`,
+which `scrub_error_for_user` lets through), never another exception's text.
 
 A `PUT` takes only the fields a researcher chooses: name, notes, source model,
 target (`model`, `route_id`), rate, sampling unit, stream, source, prompt

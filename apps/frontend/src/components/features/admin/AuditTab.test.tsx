@@ -196,6 +196,7 @@ describe('AuditTab', () => {
     ['anonymous', 'Anonymous registration', null],
     ['bootstrap', 'Initial setup', null],
     ['system', 'System', null],
+    ['service', 'Service credential', null],
   ] as const)(
     'renders the recorded %s actor without inventing an account',
     async (type, label, id) => {
@@ -215,7 +216,9 @@ describe('AuditTab', () => {
       const { actor, source } = cellsOf(await rowOf('Create user'));
       expect(actor).toHaveTextContent(label);
       if (id) expect(actor).toHaveTextContent(id);
-      if (type === 'admin_token') expect(actor).toHaveTextContent('No account');
+      if (type === 'admin_token' || type === 'service') {
+        expect(actor).toHaveTextContent('No account');
+      }
       expect(source).toHaveTextContent('Not recorded');
       expect(source).not.toHaveTextContent('Legacy record');
       const details = openDetails('Create user');

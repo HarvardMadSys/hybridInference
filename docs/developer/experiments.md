@@ -21,6 +21,12 @@ Administrators run experiments from **Admin → Experiments**
 ([The Experiments tab](#the-experiments-tab)), or through the
 [Admin API](#admin-api).
 
+Outside researchers propose experiments through the research platform,
+openEval. Their ids start `oe-`, which no experiment created in Admin may use;
+each keeps a stricter policy (only consenting users' requests, no text, one
+named route as the target), and only an administrator starts one. See
+[Research Platform](research-platform.md).
+
 ## Variants
 
 A variant says what the shadow changes, and its `kind` says which part of the

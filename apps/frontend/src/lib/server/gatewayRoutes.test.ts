@@ -64,6 +64,11 @@ const ROUTES: Array<[file: string, mount: string, load: () => Promise<unknown>]>
     () => import('@/app/internal/agent-grants/[[...path]]/route'),
   ],
   [
+    'internal/research/[[...path]]',
+    '/internal/research',
+    () => import('@/app/internal/research/[[...path]]/route'),
+  ],
+  [
     'internal/alert-history/events',
     '/internal/alert-history/events',
     () => import('@/app/internal/alert-history/events/route'),

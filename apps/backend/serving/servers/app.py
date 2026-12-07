@@ -51,6 +51,7 @@ from .routers import (
     public_stats,
     qdrant_proxy,
     rag,
+    research,
     responses,
     retired_message_batches,
     setup,
@@ -209,6 +210,7 @@ def create_app() -> FastAPI:
     app.include_router(key_authorization.router)
     app.include_router(agent_grants.router)
     app.include_router(internal_lookups.router)
+    app.include_router(research.router)
     app.include_router(alert_history_ingest.router)
 
     # Override HTTPException handler to emit Anthropic-format errors on

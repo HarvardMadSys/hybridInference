@@ -35,8 +35,11 @@ from typing import Literal, get_args
 # ``admin_token`` is the shared ADMIN_TOKEN, which belongs to no account;
 # ``anonymous`` is an unauthenticated request (registration); ``bootstrap`` is
 # first-run setup, authorized by the one-time setup code rather than an
-# account; ``system`` is the gateway itself, acting on no request.
-ActorType = Literal["admin", "admin_token", "user", "anonymous", "bootstrap", "system"]
+# account; ``system`` is the gateway itself, acting on no request; ``service``
+# is another service calling an internal API with a credential of its own (the
+# research platform), which belongs to no account either: the row's details
+# name the credential.
+ActorType = Literal["admin", "admin_token", "user", "anonymous", "bootstrap", "system", "service"]
 
 # What can be acted on. Add a type here before writing it. A model's routes,
 # weights and offload policy are its own settings, so they target the model
@@ -127,6 +130,14 @@ class AuditActor:
     def system(cls) -> AuditActor:
         """The gateway itself, acting on no request."""
         return cls("system", None, None)
+
+    @classmethod
+    def service(cls, source_ip: str | None) -> AuditActor:
+        """Another service calling an internal API with its own credential, no one's account.
+
+        The audit row's details name the credential, since the actor carries no id.
+        """
+        return cls("service", None, source_ip)
 
 
 @dataclass(frozen=True, slots=True)

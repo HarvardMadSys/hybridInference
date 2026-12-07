@@ -149,6 +149,25 @@ describe('ExperimentsTab', () => {
     expect(screen.queryByText('Isolation breach')).not.toBeInTheDocument();
   });
 
+  it('marks the experiments the research platform proposed', async () => {
+    vi.mocked(listExperiments).mockResolvedValue(
+      makeExperimentList({
+        experiments: [
+          makeExperiment(),
+          makeExperiment({ experiment_id: 'oe-latency-study', name: 'Latency study' }),
+        ],
+      }),
+    );
+    const table = await renderTab();
+    const [own, research] = rows(table);
+
+    expect(within(own).queryByText('Research (openEval)')).not.toBeInTheDocument();
+    expect(within(research).getByText('Research (openEval)')).toHaveAttribute(
+      'title',
+      expect.stringContaining('consented to research use'),
+    );
+  });
+
   it('links each experiment to its results in the Results section', async () => {
     const table = await renderTab();
 

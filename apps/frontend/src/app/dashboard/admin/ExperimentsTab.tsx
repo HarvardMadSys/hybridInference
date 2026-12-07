@@ -67,6 +67,17 @@ import { APIError, getErrorMessage } from '@/lib/utils/errors';
 
 import { ExperimentEditor, type ExperimentSaveHooks } from './ExperimentEditor';
 
+/**
+ * The id prefix of the experiments the research platform (openEval) proposes.
+ * An administrator starts them here, and every save keeps the research policy.
+ */
+export const RESEARCH_ID_PREFIX = 'oe-';
+
+const RESEARCH_NOTE =
+  'Proposed by the research platform (openEval). It takes only the requests of users who ' +
+  "consented to research use, keeps no text and shares no capacity with users' requests; " +
+  'every save keeps those rules.';
+
 /** The gateway's own sentence: the shared mapping reads any 409 as a sign-up conflict. */
 export function experimentErrorMessage(err: unknown): string {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
@@ -831,6 +842,14 @@ function ExperimentsTable({
                   <div className="font-medium text-gray-900">{experiment.name}</div>
                   <code className="text-[11px] text-gray-500">{id}</code>
                   <span className="ml-1.5 text-[11px] text-gray-400">v{experiment.version}</span>
+                  {id.startsWith(RESEARCH_ID_PREFIX) ? (
+                    <span
+                      className={`${PILL} ml-1.5 bg-teal-50 text-teal-700`}
+                      title={RESEARCH_NOTE}
+                    >
+                      Research (openEval)
+                    </span>
+                  ) : null}
                   {experiment.notes ? (
                     <p
                       className="mt-0.5 max-w-xs truncate text-[11px] text-gray-500"

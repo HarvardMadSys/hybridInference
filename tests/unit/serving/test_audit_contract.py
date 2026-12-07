@@ -20,9 +20,9 @@ class TestAuditActor:
         with pytest.raises(ValueError, match="user id"):
             AuditActor(kind, None, "192.0.2.1")
 
-    @pytest.mark.parametrize("kind", ["admin_token", "anonymous", "bootstrap", "system"])
+    @pytest.mark.parametrize("kind", ["admin_token", "anonymous", "bootstrap", "service", "system"])
     def test_a_non_account_actor_cannot_claim_an_account(self, kind):
-        """The shared token, a registration or setup has no account to name."""
+        """The shared token, a registration, setup or a service has no account to name."""
         with pytest.raises(ValueError, match="no account id"):
             AuditActor(kind, "u-1", "192.0.2.1")
 

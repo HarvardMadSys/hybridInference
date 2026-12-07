@@ -38,6 +38,8 @@ from serving.config.experiments import (
     EngineTarget,
     EngineVariant,
     Experiment,
+    ExperimentCaps,
+    ExperimentFilters,
     ExperimentResolver,
     decode_experiment,
     encode_experiment,
@@ -1539,3 +1541,90 @@ async def test_one_pair_comes_with_its_text(api):
     assert (sample["experiment_version"], sample["variant_kind"]) == (1, "engine")
     assert missing.status_code == 404
     assert api.store.get_sample.call_args.kwargs["since"] == experiment.created_at
+
+
+# -- research experiments -----------------------------------------------------
+
+
+def _research(**changes: Any) -> Experiment:
+    """Research experiment ``oe-study`` as the research platform proposed it: stopped."""
+    fields: dict[str, Any] = {
+        "variant": EngineVariant(EngineTarget(mode="route", model=LAB, route_id="lab")),
+        "filters": ExperimentFilters(research_consent_only=True),
+        "caps": ExperimentCaps(max_in_flight=2, daily_requests=500),
+        "created_by": "research:openeval-1",
+        "updated_by": "research:openeval-1",
+    }
+    fields.update(changes)
+    return _experiment("oe-study", **fields)
+
+
+def _research_body(**changes: Any) -> dict[str, Any]:
+    """An administrator's save of ``oe-study`` that keeps the research policy."""
+    body = _body(
+        expected_version=1,
+        variant=_engine("route", LAB, "lab"),
+        filters={"research_consent_only": True},
+        caps={"max_in_flight": 2, "daily_requests": 500},
+    )
+    body.update(changes)
+    return body
+
+
+async def test_an_administrator_creates_no_research_experiment(console_admin):
+    response = await console_admin.client.put(
+        f"{PATH}/oe-new", json=_research_body(expected_version=None)
+    )
+
+    assert response.status_code == 400
+    assert "'oe-'" in response.json()["detail"]
+    assert setting_key("oe-new") not in console_admin.rows
+
+
+async def test_an_administrator_starts_a_research_experiment_that_keeps_its_policy(console_admin):
+    console_admin.seed(_research())
+
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study", json=_research_body(state="running", password=PASSWORD)
+    )
+
+    assert response.status_code == 200, response.text
+    stored = console_admin.stored("oe-study")
+    assert stored.state == "running"
+    assert stored.filters.research_consent_only is True
+    assert (stored.created_by, stored.updated_by) == ("research:openeval-1", "admin@example.com")
+    assert _audited(console_admin)["details"]["widened"] == ["start"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"filters": {"research_consent_only": False}},
+        {"store_text": True},
+        {"allow_shared_capacity": True},
+        {"priority": "faithful"},
+        {"variant": _engine("route", LAB)},
+        {"caps": {"max_in_flight": 2, "daily_requests": None}},
+    ],
+)
+async def test_no_save_of_a_research_experiment_breaks_its_policy(console_admin, changes):
+    console_admin.seed(_research())
+
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study", json=_research_body(**changes, state="running", password=PASSWORD)
+    )
+
+    assert response.status_code == 422, response.text
+    assert "research policy" in response.json()["detail"]
+    assert console_admin.stored("oe-study").state == "stopped"
+
+
+async def test_an_administrator_stops_and_deletes_a_research_experiment(api):
+    api.seed(_research(state="running"))
+
+    stopped = await api.client.post(f"{PATH}/oe-study/stop", headers=ADMIN_TOKEN)
+    deleted = await api.client.delete(f"{PATH}/oe-study", headers=ADMIN_TOKEN)
+
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["state"] == "stopped"
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True

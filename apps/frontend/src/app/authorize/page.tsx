@@ -14,7 +14,7 @@
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/components/providers';
-import { switchAccount as accountToken } from '@/lib/api/auth';
+import { switchAccount as accountToken, type AccountSummary } from '@/lib/api/auth';
 import { createAuthorizationCode } from '@/lib/api/identity';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { navigateTo } from '@/lib/utils/navigation';
@@ -31,7 +31,16 @@ import type { Translate } from '@/lib/i18n/translate';
 // an attacker-chosen application name to the user.
 const KNOWN_CLIENTS: Record<string, string> = {
   'cloud-agent': 'Cloud Agent',
+  openeval: 'openEval',
 };
+
+/**
+ * The applications this deployment's Cloud Agent access policy governs: an
+ * account the policy denies is not offered to them. Every other application
+ * decides for itself whom it lets in (openEval checks each account with the
+ * gateway), so the policy rules nobody out there.
+ */
+const AGENT_ACCESS_CLIENTS = new Set(['cloud-agent']);
 
 interface AuthorizeRequest {
   clientId: string;
@@ -98,7 +107,10 @@ function AuthorizeContent() {
   const here = `${pathname}?${searchParams.toString()}`;
 
   // Accounts that can be handed to the application now, without a password.
-  const usable = accounts.filter((account) => account.signed_in && account.agent_access !== false);
+  const agentGated = typeof request !== 'string' && AGENT_ACCESS_CLIENTS.has(request.clientId);
+  const deniedByAgentPolicy = (account: AccountSummary) =>
+    agentGated && account.agent_access === false;
+  const usable = accounts.filter((account) => account.signed_in && !deniedByAgentPolicy(account));
   // OIDC's own vocabulary: the application may ask for the chooser outright,
   // or name the account it expects.
   const loginHint = searchParams.get('login_hint');
@@ -215,7 +227,7 @@ function AuthorizeContent() {
               onPick={setPicked}
               signInAgainHref={(account) => addAccount(account.email || account.login_name)}
               unavailableNote={(account) =>
-                account.agent_access === false
+                deniedByAgentPolicy(account)
                   ? t('auth.authorize.no_agent_access', 'No access to this application')
                   : null
               }
