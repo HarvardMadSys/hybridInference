@@ -70,6 +70,12 @@ API keys and sign administrator tokens, so protect database access and backups.
   [Installation](docs/developer/installation.md) covers setup and what rotation
   affects. A blank `ADMIN_TOKEN` disables only the optional legacy admin-token
   path.
+- `ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN`
+  are shared tokens with no account behind them. A set one must be at least 32
+  printable characters without spaces: Admin refuses a shorter one, and the
+  gateway does not start on one from the environment. A wrong guess at any of
+  them counts against its source as a wrong API key does, and a blocked source
+  is refused before the token is compared.
 
 ### First administrator
 

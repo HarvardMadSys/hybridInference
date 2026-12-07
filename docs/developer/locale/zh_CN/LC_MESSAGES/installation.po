@@ -322,8 +322,10 @@ msgid "`ADMIN_TOKEN`"
 msgstr ""
 
 #: ../developer/installation.md:71
-msgid "Optional legacy bearer token for `/admin/*`; blank disables it"
-msgstr "可选的旧式 `/admin/*` Bearer 令牌；留空即禁用"
+msgid ""
+"Optional legacy bearer token for `/admin/*`, at least 32 printable "
+"characters without spaces; blank disables it"
+msgstr "可选的旧式 `/admin/*` Bearer 令牌，至少 32 个不含空格的可打印字符；留空即禁用"
 
 #: ../developer/installation.md:71
 msgid "`PROVIDER_ROUTE_TYPES`"
@@ -501,4 +503,3 @@ msgstr "端口已被占用"
 #: ../developer/installation.md:71
 msgid "Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env`"
 msgstr "在 `.env` 中改用其他 `BACKEND_PORT`、`FRONTEND_PORT` 或 `DB_PORT`"
-

@@ -481,9 +481,9 @@ async def test_the_admin_token_reads_the_pages_and_its_writes_name_no_account(
 ):
     from serving.config.settings import get_settings
 
-    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token")
+    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token-0123456789abc")
     get_settings.cache_clear()
-    token = {"Authorization": "Bearer org-itest-admin-token"}
+    token = {"Authorization": "Bearer org-itest-admin-token-0123456789abc"}
     state = await _organization_with_an_administrator(app, idp, store)
     organization_id, bob_id = state["organization_id"], state["bob"][2]
     prefix = f"/admin/organizations/{organization_id}"

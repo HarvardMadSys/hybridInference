@@ -284,6 +284,23 @@ def _reset_password_work_state():
 
 
 @pytest.fixture(autouse=True)
+def _reset_auth_failure_block():
+    """Give each test an empty auth-failure blocklist.
+
+    A wrong API key, admin token or internal token counts against its source
+    in a process-wide table (``serving.utils.auth_failure_blocklist``), and
+    the test client is one source: without this, the failures one test sends
+    on purpose add up across the tests sharing its worker, until an unrelated
+    one is answered 429.
+    """
+    from serving.utils.auth_failure_blocklist import reset_auth_failure_block_state
+
+    reset_auth_failure_block_state()
+    yield
+    reset_auth_failure_block_state()
+
+
+@pytest.fixture(autouse=True)
 def _reset_request_context():
     """Start each test with an empty request context, and restore it afterwards.
 

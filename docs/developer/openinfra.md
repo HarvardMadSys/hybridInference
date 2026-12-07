@@ -34,8 +34,8 @@ engine does not read these metrics.
 
 ## Turning it on
 
-1. **Collect.** Set `OPENINFRA_INGEST_TOKEN` to a long random string, such as
-   the output of `openssl rand -hex 32`. While it is empty,
+1. **Collect.** Set `OPENINFRA_INGEST_TOKEN` to a random string of at least 32
+   characters, such as the output of `openssl rand -hex 32`. While it is empty,
    `POST /internal/openinfra/ingest` answers `404` and nothing is collected.
 2. **Install a reporter** on each GPU host, as described in
    [Running a reporter on a GPU host](#running-a-reporter-on-a-gpu-host).
@@ -52,7 +52,7 @@ within seconds:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present |
+| `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present, at least 32 printable characters without spaces |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
 | `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours. See [What the page reads](#what-the-page-reads) |

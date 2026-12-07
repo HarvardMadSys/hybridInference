@@ -26,7 +26,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import internal_lookups
 from serving.servers.routers.internal_auth import ENV_DISPATCH_TOKEN
 
-DISPATCH = "dispatch-secret-value"
+DISPATCH = "dispatch-secret-value-0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {DISPATCH}"}
 
 
