@@ -817,7 +817,9 @@ takes precedence. With any other C library the backend changes nothing.
 `Too many authentication failures from this IP. Temporarily blocked.` is the
 gateway's own abuse defense. A source with `AUTH_FAILURE_BLOCK_THRESHOLD`
 failed authentications within `AUTH_FAILURE_BLOCK_WINDOW_SEC` (200 in a day by
-default) is refused for `AUTH_FAILURE_BLOCK_DURATION_SEC` (a day).
+default) is refused for `AUTH_FAILURE_BLOCK_DURATION_SEC` (a day). A wrong
+`ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` or `OPENINFRA_INGEST_TOKEN` is a
+failed authentication too.
 
 It usually hits a caller you own whose key was rotated or revoked. The block is
 checked before the key, so fixing the credential does not lift it, and the 429
@@ -842,10 +844,34 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   http://localhost:8080/admin/auth-blocks/clear
 ```
 
-`cleared: false` means nothing was blocked. To exempt a source permanently, list
-it in `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-separated addresses or CIDRs). The
-blocklist lives in each process's memory: a restart clears it, and with several
-workers each keeps its own.
+`cleared: false` means nothing was blocked. A blocked source cannot use the
+admin token either, so send these requests from another address. To exempt a
+source, list it in `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-separated addresses
+or CIDRs) in **Admin → Settings → Sign-in & security**: its failures no longer
+count, and a block it already has stops applying. The blocklist lives in each
+process's memory: a restart clears it, and with several workers each keeps its
+own.
+
+### Changing a shared token
+
+`ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN` are
+each one value that all of its callers present: your scripts and monitors, the
+cloud agent's control plane and the OpenInfra reporters. Once the gateway has a
+new value, a caller still presenting the old one fails every time it calls, and
+the failures count against its address. At `AUTH_FAILURE_BLOCK_THRESHOLD`
+failures the address is blocked, together with every API key used from it. To
+change a token:
+
+1. Add the callers' addresses to `AUTH_FAILURE_BLOCK_EXEMPT_IPS`, keeping the
+   entries already there.
+2. Set the new value on the gateway and on every caller.
+3. Once every caller succeeds again, remove the addresses you added.
+
+A caller whose address the gateway cannot resolve counts instead toward one
+brief block that every unresolved caller of a process shares (200 failures in a
+minute by default), and no entry can exempt it. To exempt such a caller, first
+have the gateway resolve its address; see
+[Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md).
 
 ### Resetting the stack
 
