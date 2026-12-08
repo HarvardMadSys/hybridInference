@@ -532,7 +532,7 @@ At the top of the tab, **Batch processing now** (`GET /admin/batch/health`) show
 
 ### Which routes batch work may use
 
-A batch is work nobody waits on, so by default it runs only on servers the gateway runs itself and never spends a cloud provider's quota or money. A route is local when its `deployment_type` is `self_hosted`, or, for `auto` (the default), when its host is `localhost`, `127.0.0.1`, `0.0.0.0` or `host.docker.internal`.
+A batch is work nobody waits on, so by default it runs only on servers the gateway runs itself and never spends a cloud provider's quota or money. A route is local when its `deployment_type` is `self_hosted`; when `deployment_type` is omitted in the model catalog, boot infers `self_hosted` only when its host is `localhost`, `127.0.0.1`, `0.0.0.0` or `host.docker.internal`.
 
 An administrator can allow or forbid batch work on any route with `PATCH /admin/routing/provider-route-batch/{model_id}/{route_id}` and `{"batch_allowed": true}` or `false`, or `null` to follow locality again. The choice is kept in `provider_route_batch_policies` by canonical model id and route id; `GET /admin/routing/provider-routes` reports each route's `batch_allowed`, `batch_allowed_default` and `batch_allowed_choice`.
 

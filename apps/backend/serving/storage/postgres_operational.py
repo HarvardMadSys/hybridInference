@@ -16,6 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from serving import quota
 from serving.accounting import AccountingPolicy, get_accounting_policy, money_decimal
+from serving.adapters.upstream_limiter import (
+    infer_deployment_type,
+    resolve_deployment_classification,
+)
 from serving.audit import AuditTarget, audit_columns
 from serving.config.settings import (
     ROLE_RANK,
@@ -4726,7 +4730,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, created_at, updated_at, "
-                "updated_by, deployment_type "
+                "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
@@ -4738,7 +4742,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, created_at, updated_at, "
-                "updated_by, deployment_type "
+                "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs ORDER BY model_id, route_id"
             )
         return [dict(r) for r in rows]
@@ -4756,15 +4760,25 @@ class PostgresOperationalStore(
         concurrency_limit: int | None,
         updated_by: str | None,
         deployment_type: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a runtime provider route override row."""
+        if deployment_type == "auto":
+            normalized_deployment_type: str | None = infer_deployment_type(base_url)
+            normalized_inferred = True
+        elif deployment_type is None:
+            normalized_deployment_type = None
+            normalized_inferred = False
+        else:
+            normalized_deployment_type = deployment_type
+            normalized_inferred = bool(deployment_type_inferred)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_route_configs "
                 "(model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, created_at, updated_at, "
-                "updated_by, deployment_type) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW(), $10, $11) "
+                "updated_by, deployment_type, deployment_type_inferred) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW(), $10, $11, $12) "
                 "ON CONFLICT (model_id, route_id) DO UPDATE SET "
                 "provider = EXCLUDED.provider, "
                 "openrouter_sort = EXCLUDED.openrouter_sort, "
@@ -4775,7 +4789,8 @@ class PostgresOperationalStore(
                 "concurrency_limit = EXCLUDED.concurrency_limit, "
                 "updated_at = NOW(), "
                 "updated_by = EXCLUDED.updated_by, "
-                "deployment_type = EXCLUDED.deployment_type",
+                "deployment_type = EXCLUDED.deployment_type, "
+                "deployment_type_inferred = EXCLUDED.deployment_type_inferred",
                 model_id,
                 route_id,
                 provider,
@@ -4786,7 +4801,8 @@ class PostgresOperationalStore(
                 quota_limit,
                 concurrency_limit,
                 updated_by,
-                deployment_type,
+                normalized_deployment_type,
+                normalized_inferred,
             )
 
     async def delete_provider_route_config(self, model_id: str, route_id: str) -> bool:
@@ -4805,7 +4821,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, weight, pricing, capabilities, "
-                "created_at, updated_at, updated_by, deployment_type, endpoint_id "
+                "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
@@ -4817,7 +4833,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, weight, pricing, capabilities, "
-                "created_at, updated_at, updated_by, deployment_type, endpoint_id "
+                "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates ORDER BY model_id, route_id"
             )
         return [dict(r) for r in rows]
@@ -4838,18 +4854,22 @@ class PostgresOperationalStore(
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a DB-backed runtime provider route candidate row."""
+        normalized_deployment_type, normalized_inferred = resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_route_candidates "
                 "(model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, weight, pricing, capabilities, "
-                "created_at, updated_at, updated_by, deployment_type, endpoint_id) "
+                "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, "
-                "NOW(), NOW(), $14, $15, $16) "
+                "NOW(), NOW(), $14, $15, $16, $17) "
                 "ON CONFLICT (model_id, route_id) DO UPDATE SET "
                 "route_type = EXCLUDED.route_type, "
                 "provider = EXCLUDED.provider, "
@@ -4869,6 +4889,7 @@ class PostgresOperationalStore(
                 "updated_at = NOW(), "
                 "updated_by = EXCLUDED.updated_by, "
                 "deployment_type = EXCLUDED.deployment_type, "
+                "deployment_type_inferred = EXCLUDED.deployment_type_inferred, "
                 "endpoint_id = EXCLUDED.endpoint_id",
                 model_id,
                 route_id,
@@ -4884,7 +4905,8 @@ class PostgresOperationalStore(
                 json.dumps(pricing) if pricing is not None else None,
                 json.dumps(capabilities) if capabilities is not None else None,
                 updated_by,
-                deployment_type,
+                normalized_deployment_type,
+                normalized_inferred,
                 endpoint_id,
             )
 
@@ -4906,16 +4928,20 @@ class PostgresOperationalStore(
         endpoint_id: str | None,
         previous_endpoint_id: str,
         updated_by: str | None,
+        deployment_type_inferred: bool = False,
     ) -> datetime | None:
         """Edit one runtime provider route candidate in place, moving its weight override."""
         new_endpoint_id = endpoint_id or route_id
+        normalized_deployment_type, normalized_inferred = resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         async with self._pool.acquire() as conn, conn.transaction():
             updated_at = await conn.fetchval(
                 "UPDATE provider_route_candidates SET "
                 "provider = $4, openrouter_sort = $5, base_url = $6, api_key_id = $7, "
                 "provider_model_id = $8, quota_limit = $9, concurrency_limit = $10, "
-                "pricing = $11::jsonb, deployment_type = $12, endpoint_id = $13, "
-                "updated_at = clock_timestamp(), updated_by = $14 "
+                "pricing = $11::jsonb, deployment_type = $12, deployment_type_inferred = $13, "
+                "endpoint_id = $14, updated_at = clock_timestamp(), updated_by = $15 "
                 "WHERE model_id = $1 AND route_id = $2 AND updated_at = $3 "
                 "RETURNING updated_at",
                 model_id,
@@ -4929,7 +4955,8 @@ class PostgresOperationalStore(
                 quota_limit,
                 concurrency_limit,
                 json.dumps(pricing) if pricing is not None else None,
-                deployment_type,
+                normalized_deployment_type,
+                normalized_inferred,
                 endpoint_id,
                 updated_by,
             )

@@ -60,6 +60,7 @@ def test_provider_route_config_signatures():
         "concurrency_limit",
         "updated_by",
         "deployment_type",
+        "deployment_type_inferred",
     ]
     assert list(inspect.signature(OperationalStore.delete_provider_route_config).parameters) == [
         "self",
@@ -96,6 +97,7 @@ def test_provider_route_candidate_signatures():
         "updated_by",
         "deployment_type",
         "endpoint_id",
+        "deployment_type_inferred",
     ]
     assert list(inspect.signature(OperationalStore.delete_provider_route_candidate).parameters) == [
         "self",

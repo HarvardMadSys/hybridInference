@@ -1850,3 +1850,120 @@ async def test_organizations_can_be_turned_off_once_none_exists(console_admin) -
     assert response.status_code == 200, response.text
     assert {stored.key for stored in store.writes[-1]} == {"SITE_CONFIGURATION"}
     op_store.list_organization_names.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restore_normalizes_legacy_auto_deployment_types_in_catalog_and_routes(
+    console_admin,
+) -> None:
+    """Backups created before explicit deployment types still preview and restore cleanly."""
+    client, store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_candidate = AsyncMock()
+    op_store.upsert_provider_route_config = AsyncMock()
+
+    legacy_catalog = {
+        "models": [
+            {
+                "id": "chat-legacy",
+                "name": "Chat Legacy",
+                "provider": "openai_compat",
+                "route": [
+                    {
+                        "kind": "vllm",
+                        "base_url": "http://localhost:8000/v1",
+                        "deployment_type": "auto",
+                    },
+                    {
+                        "kind": "openrouter",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "deployment_type": "auto",
+                    },
+                    {
+                        "kind": "openai_compat",
+                        "base_url": "http://10.0.0.5:8000/v1",
+                        "deployment_type": "auto",
+                    },
+                    {
+                        "kind": "openai_compat",
+                        "base_url": "${EXAMPLE_UPSTREAM_BASE_URL}",
+                        "deployment_type": "auto",
+                    },
+                ],
+            }
+        ]
+    }
+    bundle = await _exported(client)
+    bundle["app_config"] = [r for r in bundle["app_config"] if r["key"] != "MODEL_CATALOG"] + [
+        {
+            "key": "MODEL_CATALOG",
+            "value": json.dumps(legacy_catalog),
+            "secret": False,
+            "source": "admin",
+        }
+    ]
+    bundle["provider_route_candidates"] = [
+        {
+            "model_id": "chat-legacy",
+            "route_id": "r-lan",
+            "route_type": "on_demand",
+            "provider": "openai_compat",
+            "openrouter_sort": None,
+            "deployment_type": "auto",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key_id": None,
+            "provider_model_id": "served",
+            "quota_limit": None,
+            "concurrency_limit": None,
+            "weight": 1.0,
+            "pricing": None,
+            "capabilities": None,
+            "endpoint_id": None,
+        }
+    ]
+    bundle["provider_route_configs"] = [
+        {
+            "model_id": "chat-legacy",
+            "route_id": "r-override",
+            "provider": "openai_compat",
+            "openrouter_sort": None,
+            "deployment_type": "auto",
+            "base_url": "http://10.0.0.6:8000/v1",
+            "api_key_id": None,
+            "provider_model_id": "served",
+            "quota_limit": None,
+            "concurrency_limit": None,
+        }
+    ]
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    security_changes = preview.json()["security_changes"]
+
+    response = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={
+            **bundle,
+            "confirm_security_changes": security_changes,
+            "password": ADMIN_PASSWORD,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    stored_catalog = json.loads(store.rows["MODEL_CATALOG"].value)
+    routes = stored_catalog["models"][0]["route"]
+    assert routes[0]["deployment_type"] == "self_hosted"
+    assert routes[1]["deployment_type"] == "provider_api"
+    assert "deployment_type" not in routes[2]
+    assert "deployment_type" not in routes[3]
+
+    cand_kwargs = op_store.upsert_provider_route_candidate.await_args.kwargs
+    assert cand_kwargs["deployment_type"] == "provider_api"
+    assert cand_kwargs["deployment_type_inferred"] is True
+
+    cfg_kwargs = op_store.upsert_provider_route_config.await_args.kwargs
+    assert cfg_kwargs["deployment_type"] == "provider_api"
+    assert cfg_kwargs["deployment_type_inferred"] is True
