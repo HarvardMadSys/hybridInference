@@ -20,8 +20,12 @@ research platform never receives:
   upstream reported, the sampling salt, and the isolation guards' counters;
 - when a request was sampled, finer than the minute: each sample's
   ``created_at``, and a summary's ``first_at`` and ``last_at``, are cut to the
-  minute, and the cursor of a page of samples is sealed
-  (:mod:`serving.servers.routers.research`).
+  minute. Nor does anything else in a page of samples tell a finer time, or
+  how many results were written in between
+  (:mod:`serving.servers.routers.research`). Each sample's ``id`` is a keyed
+  hash, not its row id (a table-wide sequence, drawn as results are written);
+  the samples of a minute run in the order of those ids, not of time; and
+  the cursor is sealed.
 """
 
 from __future__ import annotations
@@ -34,6 +38,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from serving.schemas_admin import ExperimentSurface  # noqa: TC001 -- read at runtime, as above
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from serving.schemas_admin import (
         ExperimentItem,
         ExperimentSample,
@@ -478,13 +484,15 @@ class ResearchShadowArm(ResearchPrimaryArm):
 class ResearchSample(BaseModel):
     """One sampled request's measurements, both arms side by side, and nothing of who sent it.
 
-    ``id`` is the sample's row in the results, which nothing outside them names.
     ``created_at`` is the minute the request was sampled in, its seconds cut:
     with the size, API and stream mode of a request, an exact time could single
-    out who sent it.
+    out who sent it. ``id`` is opaque: a keyed hash of the experiment and the
+    sample's row, the same on every page while the gateway keeps its
+    ``JWT_SECRET_KEY``. Two ids tell neither which sample was taken first nor
+    how many results the gateway wrote between them, as row ids would.
     """
 
-    id: int
+    id: str
     created_at: datetime
     experiment_version: int
     variant_kind: str
@@ -503,11 +511,13 @@ class ResearchSample(BaseModel):
 
 
 class ResearchSamplesResponse(BaseModel):
-    """A page of a research experiment's samples, newest first.
+    """A page of a research experiment's samples, newest minute first.
 
-    ``next_cursor`` asks for the next page, passed back unchanged. It is
-    sealed, so it tells nothing, a sample's time included, and the gateway
-    refuses one that was changed or issued for another experiment (400).
+    Within a minute the samples run by ``id``, highest first, not in the
+    order they were taken. ``next_cursor`` asks for the next page, passed
+    back unchanged. It is sealed, so it tells nothing, a sample's time
+    included, and the gateway refuses one that was changed or issued for
+    another experiment (400).
     """
 
     experiment_id: str
@@ -603,21 +613,30 @@ def project_summary(summary: ExperimentSummaryResponse) -> ResearchSummary:
     )
 
 
-def project_sample(sample: ExperimentSample) -> ResearchSample:
-    """What the research platform sees of one sample: its time to the minute."""
+def project_sample(sample: ExperimentSample, *, sample_id: Callable[[int], str]) -> ResearchSample:
+    """What the research platform sees of one sample: its time to the minute, and an opaque id.
+
+    Args:
+        sample: The sample as Admin describes it.
+        sample_id: The research id of a sample of this experiment, from its row
+            id (:func:`serving.servers.routers.research._sample_ids`).
+    """
     return _pick(
         ResearchSample,
         sample,
+        id=sample_id(sample.id),
         created_at=_to_the_minute(sample.created_at),
         primary=_pick(ResearchPrimaryArm, sample.primary, errored=sample.primary.error is not None),
         shadow=_pick(ResearchShadowArm, sample.shadow, errored=sample.shadow.error is not None),
     )
 
 
-def project_samples(page: ExperimentSamplesResponse) -> ResearchSamplesResponse:
-    """What the research platform sees of a page of samples."""
+def project_samples(
+    page: ExperimentSamplesResponse, *, sample_id: Callable[[int], str]
+) -> ResearchSamplesResponse:
+    """What the research platform sees of a page of samples; *sample_id* as for one."""
     return ResearchSamplesResponse(
         experiment_id=page.experiment_id,
-        samples=[project_sample(sample) for sample in page.samples],
+        samples=[project_sample(sample, sample_id=sample_id) for sample in page.samples],
         next_cursor=page.next_cursor,
     )
