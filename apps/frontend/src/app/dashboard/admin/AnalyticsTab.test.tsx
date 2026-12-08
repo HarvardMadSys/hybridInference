@@ -157,7 +157,9 @@ describe('AnalyticsTab overview', () => {
         sections[i - 1].compareDocumentPosition(sections[i]) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     }
-    for (const fetch of Object.values(SECTION_FETCHES)) expect(fetch).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      for (const fetch of Object.values(SECTION_FETCHES)) expect(fetch).toHaveBeenCalledTimes(1);
+    });
   });
 
   it.each([false, 'true'])(
