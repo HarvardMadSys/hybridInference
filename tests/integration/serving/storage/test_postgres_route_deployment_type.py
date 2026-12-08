@@ -72,7 +72,7 @@ async def test_route_deployment_type_round_trip_and_legacy_defaults():
             == "provider_api"
         )
 
-        # Old writers/rows leave overrides unspecified, while new candidates are auto.
+        # Old writers/rows leave overrides unspecified, while candidates resolve from host.
         await store.upsert_provider_route_config(
             model_id,
             "yaml-route",
@@ -104,9 +104,55 @@ async def test_route_deployment_type_round_trip_and_legacy_defaults():
         assert (await store.list_provider_route_configs_for_model(model_id))[0][
             "deployment_type"
         ] is None
-        assert (await store.list_provider_route_candidates_for_model(model_id))[0][
-            "deployment_type"
-        ] == "auto"
+        assert (await store.list_provider_route_configs_for_model(model_id))[0][
+            "deployment_type_inferred"
+        ] is False
+        inferred_lan = (await store.list_provider_route_candidates_for_model(model_id))[0]
+        assert inferred_lan["deployment_type"] == "provider_api"
+        assert inferred_lan["deployment_type_inferred"] is True
+
+        # Loopback candidate without an explicit declaration resolves to self_hosted (inferred).
+        await store.upsert_provider_route_candidate(
+            model_id,
+            "runtime-route",
+            "on_demand",
+            "engine",
+            None,
+            "http://localhost:8000/v1",
+            None,
+            "served-model",
+            None,
+            None,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        inferred_local = (await store.list_provider_route_candidates_for_model(model_id))[0]
+        assert inferred_local["deployment_type"] == "self_hosted"
+        assert inferred_local["deployment_type_inferred"] is True
+
+        # Explicit provider_api clears deployment_type_inferred back to False.
+        await store.upsert_provider_route_candidate(
+            model_id,
+            "runtime-route",
+            "on_demand",
+            "engine",
+            None,
+            "http://10.0.0.5:8000/v1",
+            None,
+            "served-model",
+            None,
+            None,
+            1.0,
+            None,
+            None,
+            None,
+            deployment_type="provider_api",
+        )
+        explicit_lan = (await store.list_provider_route_candidates_for_model(model_id))[0]
+        assert explicit_lan["deployment_type"] == "provider_api"
+        assert explicit_lan["deployment_type_inferred"] is False
     finally:
         await store.delete_provider_route_config(model_id, "yaml-route")
         await store.delete_provider_route_candidate(model_id, "runtime-route")

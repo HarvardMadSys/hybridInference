@@ -2152,6 +2152,7 @@ class CachedOperationalStore(OperationalStore):
         concurrency_limit: int | None,
         updated_by: str | None,
         deployment_type: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Delegate to wrapped store."""
         await self._store.upsert_provider_route_config(
@@ -2166,6 +2167,7 @@ class CachedOperationalStore(OperationalStore):
             concurrency_limit,
             updated_by,
             deployment_type=deployment_type,
+            deployment_type_inferred=deployment_type_inferred,
         )
 
     async def delete_provider_route_config(self, model_id: str, route_id: str) -> bool:
@@ -2196,8 +2198,9 @@ class CachedOperationalStore(OperationalStore):
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Delegate to wrapped store."""
         await self._store.upsert_provider_route_candidate(
@@ -2217,6 +2220,7 @@ class CachedOperationalStore(OperationalStore):
             updated_by,
             deployment_type=deployment_type,
             endpoint_id=endpoint_id,
+            deployment_type_inferred=deployment_type_inferred,
         )
 
     async def update_provider_route_candidate(
@@ -2237,6 +2241,7 @@ class CachedOperationalStore(OperationalStore):
         endpoint_id: str | None,
         previous_endpoint_id: str,
         updated_by: str | None,
+        deployment_type_inferred: bool = False,
     ) -> datetime | None:
         """Delegate to wrapped store."""
         return await self._store.update_provider_route_candidate(
@@ -2255,6 +2260,7 @@ class CachedOperationalStore(OperationalStore):
             endpoint_id=endpoint_id,
             previous_endpoint_id=previous_endpoint_id,
             updated_by=updated_by,
+            deployment_type_inferred=deployment_type_inferred,
         )
 
     async def list_all_provider_route_states(self) -> list[Row]:

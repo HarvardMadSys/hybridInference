@@ -932,8 +932,8 @@ function RoutesSection({
                   id={`${rid}-deployment_type`}
                   label="Deployment"
                   value={stringAt(route, 'deployment_type')}
-                  options={DEPLOYMENT_TYPES.filter((type) => type !== 'auto')}
-                  defaultLabel="auto (from host)"
+                  options={DEPLOYMENT_TYPES}
+                  defaultLabel="Infer from host at boot"
                   onChange={(value) => set('deployment_type', value === '' ? undefined : value)}
                 />
                 <div className="flex items-end pb-1.5">

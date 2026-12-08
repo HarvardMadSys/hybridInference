@@ -36,7 +36,7 @@ export const ADAPTER_KINDS = [
   'cliproxy',
 ] as const;
 
-export const DEPLOYMENT_TYPES = ['auto', 'self_hosted', 'provider_api'] as const;
+export const DEPLOYMENT_TYPES = ['self_hosted', 'provider_api'] as const;
 export const ROUTERS = ['fixed', 'routewise'] as const;
 export const MODEL_TYPES = ['chat', 'embedding'] as const;
 
