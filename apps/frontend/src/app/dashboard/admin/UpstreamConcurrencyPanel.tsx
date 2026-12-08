@@ -5,29 +5,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { getUpstreamConcurrency } from '@/lib/api/admin';
 import type { UpstreamConcurrencyResponse } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { useNarrow } from '@/components/features/admin/useNarrow';
 
 // The gateway learns these limits from live 429s and successes, so a stale view
 // is a misleading one. Matches the 10s cadence AlertSnoozeSection polls at —
 // fast enough to watch a limit walk down under pressure, slow enough that an
 // idle admin tab is not a traffic source of its own.
 const REFRESH_INTERVAL_MS = 10_000;
-
-// Tailwind's `sm` breakpoint. The counters that say whether a key is saturated
-// do not fit the desktop table on a phone, so below it each key is a card.
-const NARROW_QUERY = '(max-width: 639px)';
-
-function useNarrow(): boolean {
-  const [narrow, setNarrow] = useState(false);
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return undefined;
-    const query = window.matchMedia(NARROW_QUERY);
-    const update = () => setNarrow(query.matches);
-    update();
-    query.addEventListener('change', update);
-    return () => query.removeEventListener('change', update);
-  }, []);
-  return narrow;
-}
 
 export function UpstreamConcurrencyPanel() {
   const narrow = useNarrow();

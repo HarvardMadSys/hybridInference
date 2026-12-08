@@ -2,7 +2,7 @@
 
 // Loaded via next/dynamic from AnalyticsTab — do not import statically, or the
 // recharts bundle lands back in the tab's initial chunk.
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -18,6 +18,7 @@ import {
 import { AdminAnalyticsResponse, AnalyticsPeriod } from '@/lib/api/admin';
 import { userAccountLabel } from '@/lib/utils/userLabel';
 import { Select } from '@/components/ui/Select';
+import { useNarrow } from '@/components/features/admin/useNarrow';
 import { ChartTooltipCard } from './ChartTooltip';
 
 const CHART_COLORS = [
@@ -47,20 +48,6 @@ function colorFor(name: string, index: number): string {
 
 function pct(fraction: number): string {
   return `${(fraction * 100).toFixed(1)}%`;
-}
-
-/** The Top Users labels take less of a phone's width. */
-function useNarrowChart(): boolean {
-  const [narrow, setNarrow] = useState(false);
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return undefined;
-    const query = window.matchMedia('(max-width: 639px)');
-    const update = () => setNarrow(query.matches);
-    update();
-    query.addEventListener('change', update);
-    return () => query.removeEventListener('change', update);
-  }, []);
-  return narrow;
 }
 
 function fmtBucketTime(iso: string): string {
@@ -257,7 +244,7 @@ function DonutCard({
 }
 
 function TopUsersCard({ entries }: { entries: AdminAnalyticsResponse['top_users'] }) {
-  const narrow = useNarrowChart();
+  const narrow = useNarrow();
   const maxLabel = narrow ? 16 : 30;
   const chartData = entries.map((e) => {
     // Named `email` for the chart's data key; an account without one shows

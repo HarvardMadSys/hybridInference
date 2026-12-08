@@ -9,28 +9,12 @@ import {
   type LiveGroupStatus,
 } from '@/lib/api/config';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { useNarrow } from '@/components/features/admin/useNarrow';
 
 import { PILL, TABLE_CELL, TABLE_HEAD_CELL } from '../admin/adminStyles';
 
 /** How often the panel re-reads the status while it is on screen. */
 const POLL_MS = 5_000;
-
-// Tailwind's `sm` breakpoint. Below it the process table scrolls sideways and
-// puts Heartbeat and Notes off screen, so each process becomes a labelled card.
-const NARROW_QUERY = '(max-width: 639px)';
-
-function useNarrow(): boolean {
-  const [narrow, setNarrow] = useState(false);
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return undefined;
-    const query = window.matchMedia(NARROW_QUERY);
-    const update = () => setNarrow(query.matches);
-    update();
-    query.addEventListener('change', update);
-    return () => query.removeEventListener('change', update);
-  }, []);
-  return narrow;
-}
 
 type Tone = 'ok' | 'busy' | 'warn' | 'bad' | 'idle';
 
