@@ -15,7 +15,9 @@ as a deployment configures it. They cover:
 - that what the platform reads is an allowlist: sentinel values in every
   field it must not see appear nowhere in what it gets;
 - that it learns no sample's time finer than the minute: not from a sample,
-  a summary, or the cursor that pages through samples, which is sealed.
+  a summary, or the cursor that pages through samples, which is sealed; nor
+  from a sample's id or the order of a minute's samples, which follow a keyed
+  hash rather than the time or the row id.
 """
 
 from __future__ import annotations
@@ -117,6 +119,8 @@ SENTINELS = {
     "answer": "SENTINEL-ANSWER-TEXT",
     "shadow_answer": "SENTINEL-SHADOW-ANSWER",
     "metadata": "SENTINEL-METADATA",
+    # A sample's row id in the results: a table-wide sequence.
+    "row_id": "918273645",
 }
 
 
@@ -309,7 +313,7 @@ def _summary() -> dict[str, Any]:
 def _sample_row() -> dict[str, Any]:
     """One sample as the results store reads it, every field filled."""
     row: dict[str, Any] = {
-        "id": 7,
+        "id": int(SENTINELS["row_id"]),
         "created_at": datetime.now(UTC),
         "experiment_version": 1,
         "variant_kind": "engine",
@@ -364,6 +368,7 @@ def _results_store() -> MagicMock:
     store.delete_experiment_results = AsyncMock(return_value=True)
     store.summary = AsyncMock(side_effect=lambda *a, **k: _summary())
     store.list_samples = AsyncMock(return_value=([_sample_row()], None))
+    store.list_samples_by_minute = AsyncMock(return_value=([_sample_row()], None))
     store.get_sample = AsyncMock(return_value=_sample_row())
     return store
 
@@ -1019,7 +1024,7 @@ async def test_there_is_no_single_sample_endpoint(api):
 # -- when a sample was taken --------------------------------------------------
 
 #: Samples whose times differ by seconds and microseconds, two of them taken in
-#: the same microsecond: newest first, as the results store pages them.
+#: the same microsecond: newest first, as Admin's pages run.
 PAGED = [
     (datetime(2026, 12, 7, 12, 34, 56, 789012, tzinfo=UTC), 50),
     (datetime(2026, 12, 7, 12, 34, 56, 789012, tzinfo=UTC), 49),
@@ -1027,21 +1032,91 @@ PAGED = [
     (datetime(2026, 12, 7, 12, 33, 7, 250000, tzinfo=UTC), 48),
     (datetime(2026, 12, 7, 11, 59, 59, 999999, tzinfo=UTC), 47),
 ]
+#: Ten samples of one minute, each row id drawn after the one before, as the
+#: results table draws them: time order and row id order agree.
+ONE_MINUTE = [
+    (datetime(2026, 12, 7, 12, 34, second, 1000 * second, tzinfo=UTC), 7000 + second)
+    for second in range(0, 60, 6)
+]
+#: Samples over three minutes: two in one microsecond, row ids out of time
+#: order, and a gap in the row ids where other experiments wrote results.
+SPREAD = [
+    *PAGED,
+    *ONE_MINUTE,
+    (datetime(2026, 12, 7, 12, 33, 59, 999999, tzinfo=UTC), 7100),
+    (datetime(2026, 12, 7, 12, 33, 0, tzinfo=UTC), 46),
+    (datetime(2026, 12, 7, 12, 33, 30, tzinfo=UTC), 900_000),
+]
 PAIRS = f"{BASE}/experiments/oe-study/pairs"
 
 
-def _page_through(api: _Api) -> None:
-    """Have the results store hold :data:`PAGED`, and page through it as it does."""
-    rows = [{**_sample_row(), "id": row_id, "created_at": taken} for taken, row_id in PAGED]
-    rows.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+def _to_the_minute(moment: datetime) -> datetime:
+    return moment.replace(second=0, microsecond=0)
+
+
+def _store_holds(api: _Api, held: list[tuple[datetime, int]]) -> None:
+    """Have the results store hold samples taken at these times with these row ids.
+
+    It pages through them as the store does: by exact time for Admin, by
+    minute and the given rank for the research API. Each sample's
+    ``prompt_chars`` is its index in *held*, so a test can tell which it is.
+    """
+    rows = [
+        {**_sample_row(), "id": row_id, "created_at": taken, "prompt_chars": index}
+        for index, (taken, row_id) in enumerate(held)
+    ]
+
+    def exact(row: dict[str, Any]) -> tuple[datetime, int]:
+        return row["created_at"], row["id"]
 
     async def list_samples(experiment_id, *, since, outcome, limit, before, version):
-        after = [row for row in rows if before is None or (row["created_at"], row["id"]) < before]
+        after = sorted(
+            (row for row in rows if before is None or exact(row) < before), key=exact, reverse=True
+        )
         page = after[:limit]
-        end = (page[-1]["created_at"], page[-1]["id"]) if len(after) > limit else None
-        return page, end
+        return page, exact(page[-1]) if len(after) > limit else None
+
+    async def list_samples_by_minute(
+        experiment_id, *, rank, since, outcome, limit, before, version
+    ):
+        def order(row: dict[str, Any]) -> tuple[datetime, bytes, int]:
+            return _to_the_minute(row["created_at"]), rank(row["id"]), row["id"]
+
+        after = sorted(rows, key=order, reverse=True)
+        if before is not None:
+            position = (before[0], rank(before[1]), before[1])
+            after = [row for row in after if order(row) < position]
+        page = after[:limit]
+        return page, (order(page[-1])[0], page[-1]["id"]) if len(after) > limit else None
 
     api.store.list_samples = AsyncMock(side_effect=list_samples)
+    api.store.list_samples_by_minute = AsyncMock(side_effect=list_samples_by_minute)
+
+
+def _page_through(api: _Api) -> None:
+    """Have the results store hold :data:`PAGED`."""
+    _store_holds(api, PAGED)
+
+
+async def _read_pages(
+    api: _Api, *, limit: int, path: str = PAIRS, **params: Any
+) -> list[dict[str, Any]]:
+    """Every page of samples, from the first, each read with the cursor the one before gave."""
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    for _ in range(256):
+        query = {"limit": limit, **params, **({"cursor": cursor} if cursor else {})}
+        response = await api.client.get(path, headers=AUTH, params=query)
+        assert response.status_code == 200, response.text
+        pages.append(response.json())
+        cursor = pages[-1]["next_cursor"]
+        if cursor is None:
+            return pages
+    raise AssertionError("the pages never ended")
+
+
+def _samples(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [sample for page in pages for sample in page["samples"]]
 
 
 async def _next_cursor(api: _Api, **params: Any) -> str:
@@ -1050,8 +1125,14 @@ async def _next_cursor(api: _Api, **params: Any) -> str:
     return response.json()["next_cursor"]
 
 
-def _to_the_minute(moment: datetime) -> datetime:
-    return moment.replace(second=0, microsecond=0)
+def _format_1_cursor(experiment_id: str, position: tuple[datetime, int]) -> str:
+    """A cursor as the research API sealed them while its pages ran by exact time."""
+    micros = (position[0] - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(microseconds=1)
+    nonce = bytes(12)
+    sealed = research._keys().cursors.encrypt(
+        nonce, struct.pack(">qq", micros, position[1]), b"\x01" + experiment_id.encode()
+    )
+    return base64.urlsafe_b64encode(b"\x01" + nonce + sealed).decode().rstrip("=")
 
 
 def _time_forms(moment: datetime) -> set[bytes]:
@@ -1108,11 +1189,14 @@ async def test_pairs_date_each_sample_to_the_minute_and_admin_keeps_the_time(api
     assert response.status_code == 200, response.text
     dated = [datetime.fromisoformat(sample["created_at"]) for sample in response.json()["samples"]]
     assert dated == [_to_the_minute(taken) for taken, _ in PAGED]
-    # Admin's own samples keep their exact time, and Admin's cursor writes it.
+    # Admin's own samples keep their exact time and row id, in the order they
+    # were taken, and Admin's cursor writes the exact position.
     (sample,) = admin.samples
-    assert sample.created_at == PAGED[0][0]
+    assert (sample.created_at, sample.id) == PAGED[0]
     assert admin.next_cursor is not None
     assert _held(admin.next_cursor).endswith(f"\n{PAGED[0][0].isoformat()}|{PAGED[0][1]}".encode())
+    assert api.store.list_samples.await_count == 1
+    assert api.store.list_samples_by_minute.await_count == 1
 
 
 async def test_the_summary_dates_a_versions_first_and_newest_sample_to_the_minute(api):
@@ -1135,33 +1219,112 @@ async def test_a_cursor_pages_through_every_sample_and_holds_no_time(api):
     api.seed(_experiment())
     _page_through(api)
 
-    seen: list[int] = []
-    cursors: list[str] = []
-    cursor = None
-    while True:
-        params: dict[str, Any] = {"limit": 2, **({"cursor": cursor} if cursor else {})}
-        response = await api.client.get(PAIRS, headers=AUTH, params=params)
-        assert response.status_code == 200, response.text
-        seen += [sample["id"] for sample in response.json()["samples"]]
-        cursor = response.json()["next_cursor"]
-        if cursor is None:
-            break
-        cursors.append(cursor)
+    pages = await _read_pages(api, limit=2)
 
-    assert seen == [row_id for _, row_id in PAGED]
-    # Each page starts where the one before ended, to the microsecond.
-    befores = [call.kwargs["before"] for call in api.store.list_samples.await_args_list]
-    assert befores == [None, PAGED[1], PAGED[3]]
+    held = [PAGED[sample["prompt_chars"]] for sample in _samples(pages)]
+    assert sorted(held) == sorted(PAGED)
+    # Each page starts where the one before ended: the minute of its last
+    # sample, and that sample's row id.
+    befores = [call.kwargs["before"] for call in api.store.list_samples_by_minute.await_args_list]
+    ends = [PAGED[page["samples"][-1]["prompt_chars"]] for page in pages[:-1]]
+    assert befores == [None, *((_to_the_minute(taken), row_id) for taken, row_id in ends)]
+    api.store.list_samples.assert_not_awaited()
     # Every cursor is as long as any other, whatever its position.
+    cursors = [page["next_cursor"] for page in pages[:-1]]
     assert len(cursors) == 2 and len({len(cursor) for cursor in cursors}) == 1
     assert all(len(cursor) <= 512 for cursor in cursors)
     for cursor in cursors:
-        held = _held(cursor)
         for taken, _ in PAGED:
-            assert [form for form in _time_forms(taken) if form in held] == [], cursor
+            assert [form for form in _time_forms(taken) if form in _held(cursor)] == [], cursor
     # Admin's cursor for the same position would have been caught.
-    admin = control.ADMIN_CURSORS.encode("oe-study", PAGED[1])
+    admin = control.ADMIN_PAGING.encode("oe-study", PAGED[1])
     assert any(form in _held(admin) for form in _time_forms(PAGED[1][0]))
+
+
+async def test_paging_returns_every_sample_exactly_once(api):
+    api.seed(_experiment())
+    _store_holds(api, SPREAD)
+
+    orders = {}
+    for limit in (1, 2, 3, 4, 7, 10, 50):
+        samples = _samples(await _read_pages(api, limit=limit))
+        orders[limit] = [sample["prompt_chars"] for sample in samples]
+        # Every sample once, none twice, newest minute first.
+        assert sorted(orders[limit]) == list(range(len(SPREAD))), limit
+        minutes = [datetime.fromisoformat(sample["created_at"]) for sample in samples]
+        assert minutes == sorted(minutes, reverse=True), limit
+    # The pages split one order, whatever their size.
+    assert len({tuple(order) for order in orders.values()}) == 1
+
+
+async def test_the_order_within_a_minute_follows_neither_time_nor_row_id(api, monkeypatch):
+    api.seed(_experiment())
+
+    async def row_ids(held: list[tuple[datetime, int]]) -> list[int]:
+        """The row ids of one page of *held*, in the order the research API lists them."""
+        _store_holds(api, held)
+        response = await api.client.get(PAIRS, headers=AUTH, params={"limit": 50})
+        assert response.status_code == 200, response.text
+        return [held[sample["prompt_chars"]][1] for sample in response.json()["samples"]]
+
+    listed = await row_ids(ONE_MINUTE)
+    # Time order and row id order agree in ONE_MINUTE; the page follows neither.
+    in_time_order = [row_id for _, row_id in sorted(ONE_MINUTE)]
+    assert sorted(listed) == in_time_order
+    assert listed not in (in_time_order, in_time_order[::-1])
+    # The same samples taken the other way round within the minute keep their order.
+    times = [taken for taken, _ in ONE_MINUTE]
+    retimed = [(taken, row_id) for taken, (_, row_id) in zip(times[::-1], ONE_MINUTE, strict=True)]
+    assert await row_ids(retimed) == listed
+    # A gateway with another JWT_SECRET_KEY orders them otherwise: the order is
+    # set by a key, which no caller holds.
+    monkeypatch.setenv("JWT_SECRET_KEY", "another-" + JWT_SECRET)
+    get_settings.cache_clear()
+    assert sorted(await row_ids(ONE_MINUTE)) == in_time_order
+    assert await row_ids(ONE_MINUTE) != listed
+
+
+async def test_ids_are_opaque_and_stable_across_pages(api, monkeypatch):
+    api.seed(_experiment())
+    api.seed(_experiment("oe-other"))
+    _store_holds(api, SPREAD)
+
+    def ids_of(pages: list[dict[str, Any]]) -> dict[int, str]:
+        return {sample["prompt_chars"]: sample["id"] for sample in _samples(pages)}
+
+    one_page = ids_of(await _read_pages(api, limit=50))
+    one_by_one = ids_of(await _read_pages(api, limit=1))
+    again = ids_of(await _read_pages(api, limit=3))
+
+    # The same id for a sample on every page, whatever the page size.
+    assert one_page == one_by_one == again
+    assert len(set(one_page.values())) == len(SPREAD)
+    for index, sample_id in one_page.items():
+        row_id = SPREAD[index][1]
+        assert isinstance(sample_id, str) and len(sample_id) == 22, sample_id
+        raw = base64.urlsafe_b64decode(sample_id + "==")
+        assert len(raw) == 16
+        # No form of the row id.
+        held = sample_id.encode() + b"\n" + raw
+        forms = {str(row_id).encode()} | {
+            struct.pack(f"{order}{size}", row_id) for order in "<>" for size in "qI"
+        }
+        assert [form for form in forms if form in held] == [], (row_id, sample_id)
+    # Within a minute the samples run by id, highest first, so their order
+    # tells no more than the ids do.
+    minutes: dict[str, list[str]] = {}
+    for sample in _samples(await _read_pages(api, limit=50)):
+        minutes.setdefault(sample["created_at"], []).append(sample["id"])
+    assert max(len(ids) for ids in minutes.values()) >= len(ONE_MINUTE)
+    assert all(ids == sorted(ids, reverse=True) for ids in minutes.values())
+    # The same rows read as another experiment's have other ids.
+    other = ids_of(await _read_pages(api, limit=50, path=f"{BASE}/experiments/oe-other/pairs"))
+    assert set(other.values()).isdisjoint(one_page.values())
+    # Another JWT_SECRET_KEY gives every sample a new id.
+    monkeypatch.setenv("JWT_SECRET_KEY", "another-" + JWT_SECRET)
+    get_settings.cache_clear()
+    rotated = ids_of(await _read_pages(api, limit=50))
+    assert set(rotated.values()).isdisjoint(one_page.values())
 
 
 async def test_a_cursor_is_new_every_time_and_each_continues_alike(api):
@@ -1173,9 +1336,10 @@ async def test_a_cursor_is_new_every_time_and_each_continues_alike(api):
         (await api.client.get(PAIRS, headers=AUTH, params={"limit": 1, "cursor": cursor})).json()
         for cursor in (first, again)
     ]
+    both = (await api.client.get(PAIRS, headers=AUTH, params={"limit": 2})).json()["samples"]
 
     assert first != again
-    assert [page["samples"][0]["id"] for page in pages] == [PAGED[1][1], PAGED[1][1]]
+    assert [page["samples"][0]["id"] for page in pages] == [both[1]["id"], both[1]["id"]]
 
 
 @pytest.mark.parametrize(
@@ -1192,15 +1356,16 @@ async def test_a_cursor_is_new_every_time_and_each_continues_alike(api):
             lambda _cursor: research._seal_cursor("oe-other", PAGED[0]), id="another_experiment"
         ),
         pytest.param(
-            lambda _cursor: control.ADMIN_CURSORS.encode("oe-study", PAGED[0]), id="admins"
+            lambda _cursor: control.ADMIN_PAGING.encode("oe-study", PAGED[0]), id="admins"
         ),
+        pytest.param(lambda _cursor: _format_1_cursor("oe-study", PAGED[0]), id="format_1"),
     ],
 )
 async def test_a_tampered_cursor_answers_400(api, tamper):
     api.seed(_experiment())
     _page_through(api)
     cursor = await _next_cursor(api)
-    api.store.list_samples.reset_mock()
+    api.store.list_samples_by_minute.reset_mock()
 
     response = await api.client.get(
         PAIRS, headers=AUTH, params={"limit": 1, "cursor": tamper(cursor)}
@@ -1208,6 +1373,7 @@ async def test_a_tampered_cursor_answers_400(api, tamper):
 
     assert response.status_code == 400, response.text
     assert response.json()["error"] == {"type": "invalid_request", "message": "Invalid cursor"}
+    api.store.list_samples_by_minute.assert_not_awaited()
     api.store.list_samples.assert_not_awaited()
 
 
@@ -1224,16 +1390,19 @@ async def test_a_cursor_from_before_the_jwt_secret_changed_answers_400(api, monk
     assert response.json()["error"]["type"] == "invalid_request"
 
 
-async def test_without_a_jwt_secret_samples_are_not_paged(api, monkeypatch):
+async def test_without_a_jwt_secret_no_sample_is_read(api, monkeypatch):
     api.seed(_experiment())
     _page_through(api)
     monkeypatch.setenv("JWT_SECRET_KEY", "")
     get_settings.cache_clear()
 
-    response = await api.client.get(PAIRS, headers=AUTH, params={"limit": 1})
+    # Even a first page: the samples' ids and order need the key.
+    response = await api.client.get(PAIRS, headers=AUTH)
 
     assert response.status_code == 503, response.text
     assert response.json()["error"]["type"] == "unavailable"
+    api.store.list_samples_by_minute.assert_not_awaited()
+    api.store.list_samples.assert_not_awaited()
 
 
 # -- the projections ----------------------------------------------------------
@@ -1339,11 +1508,19 @@ def test_a_samples_projection_carries_nothing_denied():
         ),
         metadata={"note": SENTINELS["metadata"]},
     )
+    given: list[int] = []
 
-    projected = project_sample(sample)
+    def opaque(row_id: int) -> str:
+        given.append(row_id)
+        return "OPAQUE-SAMPLE-ID"
+
+    projected = project_sample(sample, sample_id=opaque)
 
     assert _leaks(projected.model_dump(mode="json")) == []
     assert projected.shadow.error_class == "upstream_timeout"
+    # The id is the one the router gives for the row, never the row id itself.
+    assert given == [int(SENTINELS["row_id"])]
+    assert projected.id == "OPAQUE-SAMPLE-ID"
 
 
 def test_a_samples_projection_has_no_seconds():
@@ -1361,7 +1538,7 @@ def test_a_samples_projection_has_no_seconds():
         shadow=ExperimentShadowArm(),
     )
 
-    projected = project_sample(sample)
+    projected = project_sample(sample, sample_id=lambda _row_id: "opaque")
 
     assert projected.created_at == datetime(2026, 12, 7, 12, 34, tzinfo=UTC)
     assert (projected.created_at.second, projected.created_at.microsecond) == (0, 0)
@@ -1388,7 +1565,9 @@ def test_a_field_admin_gains_later_is_not_copied():
         shadow=ExperimentShadowArm(),
     )
 
-    assert _leaks(project_sample(sample).model_dump(mode="json")) == []
+    projected = project_sample(sample, sample_id=lambda _row_id: "opaque")
+
+    assert _leaks(projected.model_dump(mode="json")) == []
 
 
 def test_the_allowlists_are_these_fields():
@@ -1411,6 +1590,8 @@ def test_the_allowlists_are_these_fields():
         "shadow",
         "answers_identical",
     }
+    # A sample's id is opaque text, never the results' integer row id.
+    assert ResearchSample.model_fields["id"].annotation is str
     assert set(ResearchPrimaryArm.model_fields) == {
         "status_code",
         "latency_ms",

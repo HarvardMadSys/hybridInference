@@ -220,12 +220,22 @@ request was sampled in, and so are a summary's `first_at` and `last_at`, the
 first and newest sample of each version: with a request's size, API and stream
 mode, an exact time could single out who sent it. Admin shows the exact times.
 
+Nothing else in a page of samples tells a finer time. A sample's `id` is
+opaque: a string the gateway derives from the experiment and the sample under
+a key of its own. It names the same sample on every page, but two ids tell
+neither which sample was taken first nor how many results the gateway wrote
+between them, as the row ids Admin shows would. Pages run newest minute first
+and, within a minute, from the highest id to the lowest, not by time. Without
+`JWT_SECRET_KEY` the gateway reads no samples and answers `503`
+(`unavailable`).
+
 The cursor that pages through samples is sealed: the gateway encrypts and
-authenticates it under a key it derives from `JWT_SECRET_KEY`, so it reveals
-nothing, a sample's time included, and openEval passes it back unchanged. A
-cursor that was changed, or issued for another experiment, answers `400`
-(`invalid_request`), as does one issued before `JWT_SECRET_KEY` changed; start
-again from the first page.
+authenticates it under another key it derives from `JWT_SECRET_KEY`, so it
+reveals nothing, a sample's time included, and openEval passes it back
+unchanged. A cursor that was changed, or issued for another experiment,
+answers `400` (`invalid_request`), as does one issued before `JWT_SECRET_KEY`
+changed or by a gateway that ordered samples otherwise; start again from the
+first page. Changing `JWT_SECRET_KEY` also gives every sample a new id.
 
 ## Research API
 
@@ -243,7 +253,7 @@ credential. Errors answer as `{"error": {"type": ..., "message": ...}}`.
 | `POST /experiments/{experiment_id}/stop` | Stop one |
 | `DELETE /experiments/{experiment_id}` | Delete one and its results |
 | `GET /experiments/{experiment_id}/summary` | The comparison of its two arms: `hours` (`1`, `6`, `24`, `168` or `720`) and `version` |
-| `GET /experiments/{experiment_id}/pairs` | Samples, newest first, each dated to the minute: `outcome`, `hours`, `version` and `limit` as in the [Admin API](experiments.md#admin-api), and a sealed `cursor` |
+| `GET /experiments/{experiment_id}/pairs` | Samples, newest minute first, each dated to the minute and named by an opaque `id`: `outcome`, `hours`, `version` and `limit` as in the [Admin API](experiments.md#admin-api), and a sealed `cursor` |
 
 A `PUT` body holds `expected_version` (`null` to create), `name`, `notes`,
 `source_model`, `target` (`model` and `route_id`), `rate`, `sample_by`,

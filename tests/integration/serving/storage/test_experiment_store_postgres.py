@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -494,6 +495,131 @@ async def test_results_can_be_read_for_one_version_of_the_experiment(world):
     )
     assert [row["shadow_request_id"] for row in first_page] == ["shd-b", "shd-a"]
     assert {row["experiment_version"] for row in first_page} == {1}
+
+
+def _rank(row_id: int) -> bytes:
+    """A rank that follows neither time nor row id, as the research API's does."""
+    return hashlib.sha256(row_id.to_bytes(8, "big")).digest()[:16]
+
+
+def _minute(moment: datetime) -> datetime:
+    return moment.astimezone(UTC).replace(second=0, microsecond=0)
+
+
+async def _write_at(store, pool, experiment_id: str, stamps, *, fields) -> None:
+    """One sample per offset from HOUR, written in that order: row ids follow it."""
+    for index, offset in enumerate(stamps):
+        shadow_id = f"shd-{index}"
+        assert await store.record(_sample(experiment_id, shadow_id, **fields(index)))
+        await _stamp(pool, experiment_id, shadow_id, HOUR + offset)
+
+
+async def _by_minute(store, experiment_id: str, *, limit: int, **narrowing) -> list[str]:
+    """Every sample, page by page, checking each page and cursor on the way."""
+    seen: list[str] = []
+    cursor = None
+    for _ in range(64):
+        page, cursor = await store.list_samples_by_minute(
+            experiment_id, rank=_rank, limit=limit, before=cursor, **narrowing
+        )
+        seen += [row["shadow_request_id"] for row in page]
+        assert len(seen) == len(set(seen)), "a sample came twice"
+        assert all("primary_response" not in row for row in page)
+        if cursor is None:
+            return seen
+        # A page is full until the last, and its cursor names its last sample.
+        assert len(page) == limit
+        assert cursor == (_minute(page[-1]["created_at"]), page[-1]["id"])
+    raise AssertionError("the pages never ended")
+
+
+async def _ordered(pool, experiment_id: str, **where) -> list[str]:
+    """The samples newest minute first, then by rank: the order the pages must follow."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, created_at, shadow_request_id, experiment_version, shadow_status "
+            "FROM experiment_results WHERE experiment_id = $1",
+            experiment_id,
+        )
+    kept = [row for row in rows if all(row[name] == value for name, value in where.items())]
+    kept.sort(key=lambda row: (_minute(row["created_at"]), _rank(row["id"]), row["id"]))
+    return [row["shadow_request_id"] for row in reversed(kept)]
+
+
+async def test_samples_page_by_minute_then_rank_through_every_sample_once(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+    # Written in this order, so row ids follow it and times do not. Minute 3
+    # holds seven samples, two of them in one microsecond.
+    offsets = [
+        timedelta(minutes=minute, seconds=second, microseconds=micro)
+        for minute, second, micro in (
+            (3, 5, 0),
+            (1, 59, 999999),
+            (3, 5, 0),
+            (2, 0, 0),
+            (3, 59, 1),
+            (1, 0, 0),
+            (3, 30, 0),
+            (2, 30, 0),
+            (3, 0, 0),
+            (2, 59, 999999),
+            (3, 12, 0),
+            (3, 45, 0),
+            (0, 10, 0),
+        )
+    ]
+    await _write_at(store, pool, experiment_id, offsets, fields=lambda _i: {"primary": _ok(10)})
+
+    expected = await _ordered(pool, experiment_id)
+    by_time = [f"shd-{i}" for i in sorted(range(len(offsets)), key=lambda i: (offsets[i], i))]
+    # Within a minute the order is the rank's: not time order, nor row id order.
+    assert expected != by_time[::-1]
+    assert sorted(expected) == sorted(by_time)
+    for limit in range(1, len(offsets) + 2):
+        assert await _by_minute(store, experiment_id, since=HOUR, limit=limit) == expected, limit
+    # Exact time order is still Admin's.
+    admin, _ = await store.list_samples(experiment_id, since=HOUR, limit=50)
+    assert [row["shadow_request_id"] for row in admin] == by_time[::-1]
+
+
+async def test_samples_by_minute_narrow_by_outcome_version_and_window(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+    offsets = [timedelta(minutes=1, seconds=second) for second in (5, 20, 35, 50)] + [
+        timedelta(minutes=2, seconds=second) for second in (1, 15, 30, 45, 59)
+    ]
+
+    def fields(index: int) -> dict:
+        failed = index % 2 == 1
+        return {
+            "version": 1 + index % 3 // 2,
+            "primary": _ok(10),
+            "shadow": _shadow("error" if failed else "ok", latency=12),
+        }
+
+    await _write_at(store, pool, experiment_id, offsets, fields=fields)
+
+    failed = await _ordered(pool, experiment_id, shadow_status="error")
+    assert await _by_minute(store, experiment_id, since=HOUR, limit=1, outcome="shadow_failed") == (
+        failed
+    )
+    second = await _ordered(pool, experiment_id, experiment_version=2)
+    assert await _by_minute(store, experiment_id, since=HOUR, limit=2, version=2) == second
+    # A window that starts within a minute keeps only that minute's later samples.
+    since = HOUR + timedelta(minutes=1, seconds=30)
+    later = [
+        sample
+        for sample in await _ordered(pool, experiment_id)
+        if offsets[int(sample.removeprefix("shd-"))] >= since - HOUR
+    ]
+    assert len(later) == 7
+    for limit in (1, 3, 50):
+        assert await _by_minute(store, experiment_id, since=since, limit=limit) == later
+    with pytest.raises(ValueError):
+        await store.list_samples_by_minute(experiment_id, rank=_rank, since=HOUR, outcome="no")
 
 
 async def test_spend_counts_the_utc_day_since_the_experiment_was_created(world):

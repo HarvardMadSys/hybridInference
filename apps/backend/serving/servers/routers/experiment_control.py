@@ -16,8 +16,8 @@ who acts (:class:`Actor`: the name a save records in ``created_by`` and
 ``updated_by``, and the audit row each change writes), how a save that widens
 is confirmed (:data:`Confirm`), any rule of its own a save must also pass
 (:data:`Vet`), any limit of its own on how many experiments exist
-(:class:`Limit`), and how a page of samples writes its cursor
-(:class:`Cursors`). This module is shared by the two routers, as
+(:class:`Limit`), and how the pages of samples run and write their cursors
+(:class:`Paging`). This module is shared by the two routers, as
 :mod:`~serving.servers.routers.internal_auth` is, so that neither imports the
 other's private names. It defines no routes.
 
@@ -1017,30 +1017,42 @@ async def experiment_summary(
         return response
 
 
-#: Where a page of samples ends: its last sample's ``created_at`` and row id,
-#: the key the results store pages by, newest first.
+#: Where a page of samples ends: its last sample's time and row id. The time
+#: is the sample's ``created_at`` when the pages run by exact time, and the
+#: minute it falls in when they run by minute (:attr:`Paging.rank`).
 Position = tuple[datetime, int]
 
 
 @dataclass(frozen=True, slots=True)
-class Cursors:
-    """How a page of an experiment's samples writes the cursor of the page after it.
+class Paging:
+    """How the pages of an experiment's samples run, and how each writes the cursor of the next.
 
-    The results store pages by each sample's ``created_at`` and row id
-    (:data:`Position`). :data:`ADMIN_CURSORS` writes that position as it is,
-    since Admin shows each sample's time anyway; the research API seals it
-    (:mod:`serving.servers.routers.research`), so that its cursors tell no
-    sample's time.
+    Without a ``rank``, the results store pages newest first by each sample's
+    ``created_at`` and row id
+    (:meth:`~serving.storage.experiment_store.ExperimentStore.list_samples`).
+    :data:`ADMIN_PAGING` pages that way and writes the position as it is,
+    since Admin shows each sample's time and row id anyway.
+
+    With a ``rank``, the store pages newest minute first, and within a minute
+    by the rank of each sample
+    (:meth:`~serving.storage.experiment_store.ExperimentStore.list_samples_by_minute`).
+    The research API pages that way (:mod:`serving.servers.routers.research`).
+    Its rank is each sample's research id, a keyed hash that no caller can
+    compute, and its cursors are sealed, so neither the order of a minute's
+    samples nor a cursor tells when a sample was taken.
 
     Attributes:
         encode: The cursor after a page of an experiment, from the experiment's
             id and the position the page ends at.
         decode: The position a cursor of that experiment names. Raises
             ``ValueError`` for a cursor it did not write.
+        rank: From an experiment's id, the rank of each of its samples within
+            a minute, from the sample's row id; None pages by exact time.
     """
 
     encode: Callable[[str, Position], str]
     decode: Callable[[str, str], Position]
+    rank: Callable[[str], Callable[[int], bytes]] | None = None
 
 
 def _encode_cursor(_experiment_id: str, position: Position) -> str:
@@ -1054,23 +1066,27 @@ def _decode_cursor(_experiment_id: str, cursor: str) -> Position:
     return datetime.fromisoformat(moment), int(row_id)
 
 
-#: Admin's cursors: unpadded base64url of ``<created_at ISO>|<row id>``.
-ADMIN_CURSORS = Cursors(encode=_encode_cursor, decode=_decode_cursor)
+#: Admin's pages: by exact time, each cursor the unpadded base64url of
+#: ``<created_at ISO>|<row id>``.
+ADMIN_PAGING = Paging(encode=_encode_cursor, decode=_decode_cursor)
 
 
-def _read_cursor(cursors: Cursors, experiment_id: str, cursor: str | None) -> Position | None:
+def _read_cursor(paging: Paging, experiment_id: str, cursor: str | None) -> Position | None:
     """Where the page before *cursor* ended; None for the first page, 400 for a bad cursor."""
     if not cursor:
         return None
     try:
-        created_at, row_id = cursors.decode(experiment_id, cursor)
-        if created_at.tzinfo is None:
+        moment, row_id = paging.decode(experiment_id, cursor)
+        if moment.tzinfo is None:
             raise ValueError("naive")
         if not 0 < row_id <= _MAX_ROW_ID:
             raise ValueError("row id out of range")
         # Converted here, where an offset past the range of datetime is a bad
         # cursor, rather than where asyncpg binds it.
-        return created_at.astimezone(UTC), row_id
+        moment = moment.astimezone(UTC)
+        if paging.rank is not None and (moment.second, moment.microsecond) != (0, 0):
+            raise ValueError("not a minute")
+        return moment, row_id
     except (ValueError, OverflowError, binascii.Error, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
@@ -1126,36 +1142,42 @@ async def list_pairs(
     cursor: str | None,
     hours: int | None,
     version: int | None,
-    cursors: Cursors = ADMIN_CURSORS,
+    paging: Paging = ADMIN_PAGING,
 ) -> ExperimentSamplesResponse:
     """A page of an experiment's samples, newest first, without their text.
 
     ``outcome`` filters them (``all``, ``both_ok``, ``shadow_failed``,
     ``primary_failed``, ``both_failed``, ``declined``, ``aborted``,
     ``incomplete``, ``answers_differ``); ``hours`` keeps the last hours only,
-    and ``version`` the samples taken under that version. ``cursor`` is the
-    ``next_cursor`` of the page before, which *cursors* wrote: one they cannot
-    read answers 400.
+    and ``version`` the samples taken under that version. *paging* orders the
+    pages, by exact time or by minute, and writes their cursors: ``cursor``
+    is the ``next_cursor`` of the page before, and one it cannot read answers
+    400.
     """
     _resolver, store = require_experiments(services)
     if outcome not in OUTCOME_FILTERS:
         raise HTTPException(
             status_code=400, detail=f"outcome must be one of {', '.join(OUTCOME_FILTERS)}"
         )
-    before = _read_cursor(cursors, experiment_id, cursor)
+    before = _read_cursor(paging, experiment_id, cursor)
     experiment = await require_experiment(op_store, experiment_id)
-    page, end = await store.list_samples(
-        experiment_id,
-        since=_window_start(experiment, datetime.now(UTC), hours),
-        outcome=outcome,
-        limit=limit,
-        before=before,
-        version=version,
-    )
+    window: dict[str, Any] = {
+        "since": _window_start(experiment, datetime.now(UTC), hours),
+        "outcome": outcome,
+        "limit": limit,
+        "before": before,
+        "version": version,
+    }
+    if paging.rank is None:
+        page, end = await store.list_samples(experiment_id, **window)
+    else:
+        page, end = await store.list_samples_by_minute(
+            experiment_id, rank=paging.rank(experiment_id), **window
+        )
     return ExperimentSamplesResponse(
         experiment_id=experiment_id,
         samples=[_sample_item(row, with_text=False) for row in page],
-        next_cursor=None if end is None else cursors.encode(experiment_id, end),
+        next_cursor=None if end is None else paging.encode(experiment_id, end),
     )
 
 

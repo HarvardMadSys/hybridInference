@@ -36,6 +36,15 @@ Outcomes
     abort that says nothing about the variant. Success rates and the paired
     comparisons use only samples whose two arms each succeeded or failed.
 
+Pages
+    A page of samples runs newest first, in one of two orders.
+    :meth:`ExperimentStore.list_samples` follows each sample's exact time and
+    row id, as Admin shows them. :meth:`ExperimentStore.list_samples_by_minute`
+    follows the minute alone, and within a minute a rank its caller derives
+    from the row id, so that the order of the samples of one minute tells
+    neither when each was taken nor which row came first. The research API
+    pages that way.
+
 Deletion
     An account's hard delete removes the rows naming it, in the transaction
     that establishes its tombstone (:func:`purge_user`). An hourly job deletes
@@ -101,6 +110,9 @@ CLIENT_CLOSED_STATUS = 499
 
 #: Rows a page of samples holds at most.
 MAX_PAGE_SIZE = 200
+
+#: What :meth:`ExperimentStore.list_samples_by_minute` orders samples by first.
+_MINUTE = timedelta(minutes=1)
 
 #: Groups a breakdown lists at most, the largest first.
 BREAKDOWN_LIMIT = 20
@@ -961,6 +973,100 @@ class ExperimentStore:
             cursor = (last["created_at"], last["id"])
         return page, cursor
 
+    async def list_samples_by_minute(
+        self,
+        experiment_id: str,
+        *,
+        rank: Callable[[int], bytes],
+        since: datetime,
+        outcome: str = "all",
+        limit: int = 50,
+        before: tuple[datetime, int] | None = None,
+        version: int | None = None,
+    ) -> tuple[list[dict[str, Any]], tuple[datetime, int] | None]:
+        """A page of the experiment's samples since *since*, newest minute first, without their text.
+
+        Within a minute the samples run by ``rank(row id)``, highest first, and
+        by row id where two ranks are equal: never by their time, which
+        :meth:`list_samples` pages by. *before* is the cursor a previous page
+        returned: the minute of its last sample and that sample's row id.
+        *version* keeps the samples taken under that version only. Returns the
+        page and the cursor of the next one, or None when this is the last.
+
+        Each minute is read whole, through
+        ``idx_experiment_results_experiment_time``: the minute *before* is in,
+        then the newest rows older than it until the page is full, and the rest
+        of the oldest minute those reach. So a page reads at most two minutes
+        beyond the rows it holds, all in one read-only snapshot.
+        """
+        condition = OUTCOME_FILTERS.get(outcome)
+        if condition is None:
+            raise ValueError(f"unknown outcome filter {outcome!r}")
+        limit = max(1, min(int(limit), MAX_PAGE_SIZE))
+        args: list[Any] = [experiment_id]
+        narrowing = ""
+        if version is not None:
+            args.append(version)
+            narrowing = f"AND experiment_version = ${len(args)} "
+        select = (
+            f"SELECT {_LIST_COLUMNS} FROM {TABLE} "
+            f"WHERE experiment_id = $1 {narrowing}AND {condition} "
+        )
+
+        def order(row: Any) -> tuple[datetime, bytes, int]:
+            return _minute_of(row["created_at"]), rank(row["id"]), row["id"]
+
+        async def fetch(
+            conn: Any, lower: datetime, upper: tuple[datetime, int] | None, newest: int | None
+        ) -> list[Any]:
+            """The rows from *lower* on and before *upper*: only the *newest* when given."""
+            params = [*args, lower]
+            sql = f"{select}AND created_at >= ${len(params)} "
+            if upper is not None:
+                params += [upper[0], upper[1]]
+                sql += f"AND (created_at, id) < (${len(params) - 1}, ${len(params)}) "
+            if newest is not None:
+                params.append(newest)
+                sql += f"ORDER BY created_at DESC, id DESC LIMIT ${len(params)}"
+            return list(await conn.fetch(sql, *params))
+
+        ranked: list[tuple[tuple[datetime, bytes, int], Any]] = []
+        async with (
+            self._connection() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            older_than: tuple[datetime, int] | None = None
+            if before is not None:
+                # The cursor's minute, every row of it ranked: those after the
+                # cursor start the page. No row id is 0, so (minute, 0) is
+                # before every row of a minute.
+                minute = _minute_of(before[0])
+                position = (minute, rank(before[1]), before[1])
+                rows = await fetch(conn, max(since, minute), (minute + _MINUTE, 0), None)
+                keyed = [(order(row), row) for row in rows]
+                ranked += [item for item in keyed if item[0] < position]
+                older_than = (minute, 0)
+            wanted = limit + 1 - len(ranked)
+            if wanted > 0:
+                rows = await fetch(conn, since, older_than, wanted)
+                if len(rows) == wanted:
+                    # The rest of the oldest minute these reach.
+                    last = rows[-1]
+                    rows += await fetch(
+                        conn,
+                        max(since, _minute_of(last["created_at"])),
+                        (last["created_at"], last["id"]),
+                        None,
+                    )
+                ranked += [(order(row), row) for row in rows]
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        page = ranked[:limit]
+        cursor = None
+        if len(ranked) > limit:
+            minute, _rank, row_id = page[-1][0]
+            cursor = (minute, row_id)
+        return [_sample_dict(row) for _, row in page], cursor
+
     async def get_sample(
         self, experiment_id: str, shadow_request_id: str, *, since: datetime
     ) -> dict[str, Any] | None:
@@ -1170,6 +1276,11 @@ def _sample_dict(row: Any) -> dict[str, Any]:
         if sample.get(key) is not None:
             sample[key] = float(sample[key])
     return sample
+
+
+def _minute_of(moment: datetime) -> datetime:
+    """The UTC minute *moment* falls in, as its start: its seconds cut."""
+    return moment.astimezone(UTC).replace(second=0, microsecond=0)
 
 
 # -- deletion -----------------------------------------------------------------

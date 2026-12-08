@@ -23,9 +23,10 @@ and acts only on research experiments, whose id starts ``oe-``
 Results reach the platform as allowlist projections
 (:mod:`serving.servers.routers.research_schemas`): measurements, never text or
 anything that names a user, a request or an endpoint, and no sample's time
-finer than the minute; the cursor of a page of samples is sealed, so that it
-does not tell one either. There is no endpoint for one sample's text. The work
-of each endpoint is in
+finer than the minute. Nothing else in a page of samples tells a finer time:
+each sample's id is a keyed hash in place of its row id, the samples of a
+minute run in the order of those ids, and the cursor is sealed. There is
+no endpoint for one sample's text. The work of each endpoint is in
 :mod:`serving.servers.routers.experiment_control`, which Admin shares, so the
 two apply the same rules. Errors answer in the internal API's envelope.
 Changes are audited as ``experiments.*`` with a ``service`` actor and the
@@ -41,6 +42,7 @@ import hashlib
 import hmac
 import os
 import struct
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -102,7 +104,7 @@ from serving.storage.experiment_store import MAX_PAGE_SIZE
 from serving.utils.jwt import get_jwt_secret
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from serving.audit import AuditTarget
     from serving.config.experiments import Experiment
@@ -585,26 +587,50 @@ async def delete_research_experiment(
 
 # -- results ------------------------------------------------------------------
 
-#: Domain separation: no other use of JWT_SECRET_KEY derives this key.
+#: Domain separation: no other use of JWT_SECRET_KEY derives these keys.
 _CURSOR_KEY_LABEL = b"hybridinference/research-samples-cursor/v1"
-#: A sealed cursor's first byte: its format.
-_CURSOR_FORMAT = b"\x01"
+_SAMPLE_ID_KEY_LABEL = b"hybridinference/research-sample-id/v1"
+#: The bytes of its keyed hash a sample's id keeps: with 128 bits, two samples'
+#: ids never collide in practice.
+_SAMPLE_ID_BYTES = 16
+#: A sealed cursor's first byte: its format. Format 1 sealed a sample's exact
+#: time, before the pages ran by minute; it opens no more.
+_CURSOR_FORMAT = b"\x02"
 _CURSOR_NONCE_BYTES = 12
-#: What a cursor seals: the time of its position, in microseconds since the
-#: epoch, and its row id.
+#: What a cursor seals: the minute of its position, counted in minutes since
+#: the epoch, and its row id.
 _CURSOR_POSITION = struct.Struct(">qq")
 #: The length of every sealed cursor: format, nonce, position and AES-GCM's tag.
 _CURSOR_BYTES = len(_CURSOR_FORMAT) + _CURSOR_NONCE_BYTES + _CURSOR_POSITION.size + 16
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_MICROSECOND = timedelta(microseconds=1)
+_MINUTE = timedelta(minutes=1)
 
 
-def _cursor_cipher() -> AESGCM:
-    """The cipher of the samples' cursors, under a key derived from ``JWT_SECRET_KEY``.
+@dataclass(frozen=True, slots=True)
+class _Keys:
+    """The keys of the samples' cursors and ids, each derived from ``JWT_SECRET_KEY``."""
 
-    Every process of the gateway derives the same key, so any of them reads a
-    cursor another issued. Changing ``JWT_SECRET_KEY`` voids the cursors issued
-    before.
+    cursors: AESGCM
+    sample_ids: bytes
+
+
+@functools.lru_cache(maxsize=1)
+def _derive_keys(secret: str) -> _Keys:
+    """The HMAC-SHA256 of *secret* under each key's label; a new secret replaces the entry."""
+
+    def derive(label: bytes) -> bytes:
+        return hmac.new(secret.encode(), label, hashlib.sha256).digest()
+
+    return _Keys(cursors=AESGCM(derive(_CURSOR_KEY_LABEL)), sample_ids=derive(_SAMPLE_ID_KEY_LABEL))
+
+
+def _keys() -> _Keys:
+    """The keys of the samples' cursors and ids, or 503 without a ``JWT_SECRET_KEY``.
+
+    Every process of the gateway derives the same keys, so any of them reads a
+    cursor another issued and gives a sample the same id. Changing
+    ``JWT_SECRET_KEY`` voids the cursors issued before and gives every sample a
+    new id.
     """
     try:
         secret = get_jwt_secret()
@@ -612,19 +638,34 @@ def _cursor_cipher() -> AESGCM:
         raise error(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "unavailable",
-            "Samples cannot be paged on this gateway right now.",
+            "Samples cannot be read on this gateway right now.",
         ) from None
-    return _cipher_under(secret)
+    return _derive_keys(secret)
 
 
-@functools.lru_cache(maxsize=1)
-def _cipher_under(secret: str) -> AESGCM:
-    """The cursors' cipher under *secret*, kept while it is the secret in use.
+def _sample_ids(experiment_id: str) -> Callable[[int], str]:
+    """The research id of each sample of *experiment_id*, from the sample's row id.
 
-    Keyed by the secret itself, so a changed ``JWT_SECRET_KEY`` takes the
-    cached cipher's place at once.
+    The HMAC-SHA256 of the row id and the experiment's id, under a key of its
+    own, cut to 128 bits and written in unpadded base64url. Without the key,
+    two ids tell neither which row came first nor how many rows lie between
+    them, so they stand in for the row id, and within a minute the research
+    pages run by them (:func:`_sample_ranks`).
     """
-    return AESGCM(hmac.new(secret.encode(), _CURSOR_KEY_LABEL, hashlib.sha256).digest())
+    key = _keys().sample_ids
+    experiment = experiment_id.encode()
+
+    def sample_id(row_id: int) -> str:
+        digest = hmac.digest(key, row_id.to_bytes(8, "big") + experiment, "sha256")
+        return base64.urlsafe_b64encode(digest[:_SAMPLE_ID_BYTES]).decode().rstrip("=")
+
+    return sample_id
+
+
+def _sample_ranks(experiment_id: str) -> Callable[[int], bytes]:
+    """Each sample's rank within its minute: its research id, so that a minute runs by id."""
+    sample_id = _sample_ids(experiment_id)
+    return lambda row_id: sample_id(row_id).encode()
 
 
 def _cursor_text(raw: bytes) -> str:
@@ -634,14 +675,15 @@ def _cursor_text(raw: bytes) -> str:
 def _seal_cursor(experiment_id: str, position: control.Position) -> str:
     """The cursor after a page that ends at *position*, sealed for *experiment_id*.
 
+    *position* is the minute of the page's last sample and its row id.
     Encrypted and authenticated (AES-GCM, a fresh nonce every time), with the
     experiment's id bound to it: it tells nothing of the position, two cursors
     for one position differ, and every cursor is as long as any other.
     """
-    created_at, row_id = position
+    minute, row_id = position
     nonce = os.urandom(_CURSOR_NONCE_BYTES)
-    plain = _CURSOR_POSITION.pack((created_at - _EPOCH) // _MICROSECOND, row_id)
-    sealed = _cursor_cipher().encrypt(nonce, plain, _CURSOR_FORMAT + experiment_id.encode())
+    plain = _CURSOR_POSITION.pack((minute - _EPOCH) // _MINUTE, row_id)
+    sealed = _keys().cursors.encrypt(nonce, plain, _CURSOR_FORMAT + experiment_id.encode())
     return _cursor_text(_CURSOR_FORMAT + nonce + sealed)
 
 
@@ -649,8 +691,9 @@ def _open_cursor(experiment_id: str, cursor: str) -> control.Position:
     """The position a cursor :func:`_seal_cursor` sealed for *experiment_id* names.
 
     Raises:
-        ValueError: It is not one: changed by as much as a character, or sealed
-            for another experiment or under another ``JWT_SECRET_KEY``.
+        ValueError: It is not one: changed by as much as a character, sealed
+            for another experiment or under another ``JWT_SECRET_KEY``, or of
+            another format.
     """
     raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
     if (
@@ -661,15 +704,16 @@ def _open_cursor(experiment_id: str, cursor: str) -> control.Position:
         raise ValueError("not a research cursor")
     nonce, sealed = raw[1 : 1 + _CURSOR_NONCE_BYTES], raw[1 + _CURSOR_NONCE_BYTES :]
     try:
-        plain = _cursor_cipher().decrypt(nonce, sealed, _CURSOR_FORMAT + experiment_id.encode())
+        plain = _keys().cursors.decrypt(nonce, sealed, _CURSOR_FORMAT + experiment_id.encode())
     except InvalidTag:
         raise ValueError("not a cursor this gateway sealed for this experiment") from None
-    micros, row_id = _CURSOR_POSITION.unpack(plain)
-    return _EPOCH + micros * _MICROSECOND, row_id
+    minutes, row_id = _CURSOR_POSITION.unpack(plain)
+    return _EPOCH + minutes * _MINUTE, row_id
 
 
-#: The research API's cursors: sealed, so that none tells when a sample was taken.
-_CURSORS = control.Cursors(encode=_seal_cursor, decode=_open_cursor)
+#: The research API's pages: by minute, and within a minute by each sample's
+#: research id, never by time; the cursors sealed, so that none tells a position.
+_PAGING = control.Paging(encode=_seal_cursor, decode=_open_cursor, rank=_sample_ranks)
 
 
 @router.get("/experiments/{experiment_id}/summary", response_model=ResearchSummary)
@@ -705,14 +749,17 @@ async def list_research_experiment_pairs(
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ResearchSamplesResponse:
-    """A page of a research experiment's samples, newest first: measurements only.
+    """A page of a research experiment's samples, newest minute first: measurements only.
 
     The filters are Admin's: ``outcome`` (``all``, ``both_ok``,
     ``shadow_failed``, ``primary_failed``, ``both_failed``, ``declined``,
     ``aborted``, ``incomplete``, ``answers_differ``), ``hours`` and ``version``.
-    Each sample's ``created_at`` is to the minute. The pages run in Admin's
-    order, but ``next_cursor`` is sealed (:func:`_seal_cursor`): a cursor that
-    was changed, or issued for another experiment, answers 400.
+    Each sample's ``created_at`` is to the minute, and its ``id`` is a keyed
+    hash (:func:`_sample_ids`), never its row id. Within a minute the samples
+    run by ``id``, highest first, not in the order they were taken, as Admin
+    shows them.
+    ``next_cursor`` is sealed (:func:`_seal_cursor`): a cursor that was
+    changed, or issued for another experiment, answers 400.
     """
     _require_research_id(experiment_id)
     store = _store(op_store)
@@ -726,6 +773,6 @@ async def list_research_experiment_pairs(
             cursor=cursor,
             hours=hours,
             version=version,
-            cursors=_CURSORS,
+            paging=_PAGING,
         )
-    return project_samples(page)
+    return project_samples(page, sample_id=_sample_ids(experiment_id))
