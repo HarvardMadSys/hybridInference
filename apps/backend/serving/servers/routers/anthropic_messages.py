@@ -1637,7 +1637,7 @@ def _schedule_log_store_task(
             if value is not None or key == "total_tokens"
         }
 
-    log_payload = {
+    log_payload: dict[str, Any] = {
         "request_id": request_id,
         "model_id": model_id,
         "provider": provider,
@@ -1650,10 +1650,11 @@ def _schedule_log_store_task(
         "metadata": metadata,
         "pricing": pricing,
         "ttft_ms": ttft_ms,
-        "upstream_cost_usd": upstream_cost_usd,
         "error": error,
         "request_payload": request_payload,
     }
+    if upstream_cost_usd is not None:
+        log_payload["upstream_cost_usd"] = upstream_cost_usd
     if completions_logger is not None:
         # Same bounded, shutdown-drained queue as every other api_logs surface.
         # The quota-authoritative cost increment remains separate below.
