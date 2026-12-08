@@ -6,8 +6,8 @@ transport are the MCP SDK's, run stateless with JSON responses: every request
 gets one JSON response and no session or SSE stream.
 
 The route in ``serving/servers/routers/rag.py`` authenticates the caller, then
-puts the index the tools read on ``request.state`` (:data:`INDEX_STATE`) before
-handing the request to the transport.
+puts the index the tools read on ``request.state.docs_index`` before handing
+the request to the transport.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Protocol
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -24,11 +25,8 @@ from pydantic import Field
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-
     from serving.rag.store import Record
 
-INDEX_STATE = "docs_index"
 MAX_SEARCH_LIMIT = 20
 INSTRUCTIONS = (
     "This deployment's user documentation. Call search_docs with a question, "
@@ -99,20 +97,19 @@ async def transport() -> AsyncIterator[StreamableHTTPSessionManager]:
     The host check is off: the gateway serves this on its public hostnames, and
     every request is authenticated before it reaches the transport.
     """
-    # Building the app makes a fresh session manager, which runs only once; the
-    # route hands requests to the manager, so the Starlette app is not mounted.
-    server.streamable_http_app(
+    # A manager runs only once, so each application lifespan gets its own.
+    manager = StreamableHTTPSessionManager(
+        app=server._lowlevel_server,
         json_response=True,
-        stateless_http=True,
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        stateless=True,
+        security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    manager = server.session_manager
     async with manager.run():
         yield manager
 
 
 def _index(ctx: Context) -> DocsIndex:
-    return getattr(ctx.request_context.request.state, INDEX_STATE)
+    return ctx.request_context.request.state.docs_index
 
 
 def _passage(record: Record) -> str:

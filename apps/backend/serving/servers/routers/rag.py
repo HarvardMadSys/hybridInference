@@ -570,7 +570,7 @@ async def rag_mcp(
     # Searches embed through the gateway on the caller's account, as chat does
     # for the signed-in user; with user auth off there is no account to name.
     on_behalf_of = user.get("user_id") if user.get("authenticated") else None
-    setattr(request.state, docs_mcp.INDEX_STATE, _IndexedDocs(store, settings, on_behalf_of))
+    request.state.docs_index = _IndexedDocs(store, settings, on_behalf_of)
     return _TransportResponse(manager)
 
 
