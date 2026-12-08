@@ -566,6 +566,16 @@ def test_text_a_handler_stored_itself_is_shown(raw):
     assert user_safe_error_for_log(raw, 500) == raw
 
 
+# urllib3's text for a refused connection, which requests raises as well. It
+# names the host as a keyword: in the pool's text, and again in the connection's.
+URLLIB3_REFUSED = (
+    "HTTPConnectionPool(host='engine-a', port=80): Max retries exceeded with url: "
+    '/v1/chat/completions (Caused by NewConnectionError("HTTPConnection('
+    "host='engine-a', port=80): Failed to establish a new connection: "
+    '[Errno 111] Connection refused"))'
+)
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -584,6 +594,29 @@ def test_text_a_handler_stored_itself_is_shown(raw):
         "Cannot connect to host engine-a:8000 ssl:default "
         "[Connect call failed ('172.18.0.5', 8000)]",
         '{"error": {"message": "failed to connect to engine-a:8000; no healthy upstream at router-b:8001"}}',
+        # urllib3's host keyword, with single or double quotes. The port is kept.
+        json.dumps({"detail": URLLIB3_REFUSED}),
+        json.dumps(
+            {
+                "error": {
+                    "message": 'HTTPSConnectionPool(host="router-b", port=443): '
+                    "Read timed out. (read timeout=600)"
+                }
+            }
+        ),
+        # The same with its quotes escaped: JSON under a key no message is read
+        # from, and the repr() of the exception.
+        json.dumps(
+            {
+                "error": {
+                    "details": 'HTTPSConnectionPool(host="router-b", port=443): Read timed out.'
+                }
+            }
+        ),
+        json.dumps({"detail": f"MaxRetryError({URLLIB3_REFUSED!r})"}),
+        # A Host header, with or without the space.
+        '{"error": {"message": "no route for Host: engine-a:8000"}}',
+        '{"error": {"message": "no route for Host:router-b:8001"}}',
     ],
     ids=[
         "legacy-row",
@@ -593,6 +626,12 @@ def test_text_a_handler_stored_itself_is_shown(raw):
         "full-stop",
         "service-name",
         "named-hosts",
+        "connection-pool",
+        "connection-pool-https",
+        "escaped-json",
+        "escaped-repr",
+        "host-header",
+        "host-header-no-space",
     ],
 )
 def test_internal_addresses_never_reach_the_user(raw):
@@ -618,6 +657,17 @@ def test_internal_addresses_never_reach_the_user(raw):
             "docker",
         ):
             assert token not in text, f"{token!r} leaked in {text!r}"
+
+
+@pytest.mark.parametrize("wrap", [str, repr], ids=["plain", "repr"])
+def test_urllib3_text_loses_only_its_host(wrap):
+    from serving.exceptions import user_safe_error_for_log
+
+    raw = json.dumps({"detail": wrap(URLLIB3_REFUSED)})
+    shown = wrap(URLLIB3_REFUSED.replace("'engine-a'", "''"))
+
+    assert user_safe_upstream_error(raw) == shown
+    assert user_safe_error_for_log(raw, 502) == shown
 
 
 @pytest.mark.parametrize(
