@@ -566,7 +566,7 @@ describe('RoutewiseSettingsPanel model settings', () => {
     expect(resetRoutewiseSetting).toHaveBeenCalledTimes(1);
 
     finish(setting());
-    expect(await screen.findByText('Source: models.yaml')).toBeInTheDocument();
+    expect(await screen.findByText('Source: Model catalog')).toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: 'Reset Cost budget alpha' }),
     ).not.toBeInTheDocument();
@@ -601,7 +601,7 @@ describe('RoutewiseSettingsPanel model settings', () => {
     expect(screen.getByLabelText('Cost budget alpha value')).toHaveValue(0.4);
 
     fireEvent.click(screen.getByRole('button', { name: 'Reset Cost budget alpha' }));
-    expect(await screen.findByText('Source: models.yaml')).toBeInTheDocument();
+    expect(await screen.findByText('Source: Model catalog')).toBeInTheDocument();
     expect(resetRoutewiseSetting).toHaveBeenCalledTimes(2);
   });
 
@@ -715,7 +715,7 @@ describe('RoutewiseSettingsPanel model settings', () => {
     // The old write ends: the fields are free again, and nothing of it reaches this view.
     await waitFor(() => expect(screen.getByLabelText('Cost budget alpha value')).toBeEnabled());
     expect(screen.getByLabelText('Cost budget alpha value')).toHaveValue(0.7);
-    expect(screen.getByText('Source: models.yaml')).toBeInTheDocument();
+    expect(screen.getByText('Source: Model catalog')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(toast.success).not.toHaveBeenCalled();
     expect(updateRoutewiseSetting).toHaveBeenCalledTimes(1);
