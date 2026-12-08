@@ -304,54 +304,17 @@ async def _embed_query(
     return await _gateway_embed(settings, store.embed_model, query, on_behalf_of)
 
 
-def _ensure_rag_enabled() -> None:
-    """Refuse when the deployment turns RAG off or its configuration is invalid."""
+def _require_rag_enabled(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Authenticate the caller, then enforce the deployment's RAG restriction."""
     try:
         distribution = get_active_distribution_config()
     except DistributionConfigError:
         raise HTTPException(status_code=503, detail="RAG configuration is unavailable.") from None
     if distribution is not None and distribution.features.rag is False:
         raise HTTPException(status_code=403, detail="RAG is disabled for this deployment.")
-
-
-def _require_rag_enabled(
-    user: dict[str, Any] = Depends(get_current_user),
-) -> dict[str, Any]:
-    """Authenticate the caller, then enforce the deployment's RAG restriction."""
-    _ensure_rag_enabled()
     return user
-
-
-async def _require_loaded_store() -> VectorStore:
-    store = await _load_store()
-    if store is None:
-        raise HTTPException(
-            status_code=503,
-            detail="RAG index not built. Run `python -m serving.rag.ingest` first.",
-        )
-    return store
-
-
-async def _retrieve(
-    store: VectorStore,
-    query: str,
-    top_k: int,
-    settings: RagSettings,
-    on_behalf_of: str | None,
-) -> list[tuple[Record, float]]:
-    """Embed the query and return the ``top_k`` closest chunks."""
-    query_vec = await _embed_query(store, query, settings, on_behalf_of)
-    if store.dim and len(query_vec) != store.dim:
-        # Fail loud instead of letting cosine_similarity silently return 0.0 for
-        # every record (which would yield plausible-looking but garbage sources).
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Query embedding dimension {len(query_vec)} does not match index "
-                f"dimension {store.dim}; rebuild the index."
-            ),
-        )
-    return store.search(query_vec, top_k)
 
 
 @router.get("/status")
@@ -450,7 +413,12 @@ async def rag_chat(
     # end user, so their api_logs / cost / quota / concurrency attribute to the
     # real user rather than to the shared RAG_API_KEY service account.
     on_behalf_of = user.get("user_id")
-    store = await _require_loaded_store()
+    store = await _load_store()
+    if store is None:
+        raise HTTPException(
+            status_code=503,
+            detail="RAG index not built. Run `python -m serving.rag.ingest` first.",
+        )
 
     # The query is the most recent user turn; history is every turn strictly
     # before it, so the query is never duplicated into history when the request
@@ -466,7 +434,19 @@ async def rag_chat(
         raise HTTPException(status_code=400, detail="Empty user message.")
     history = [m.model_dump() for m in body.messages[:query_idx]]
 
-    results = await _retrieve(store, query, body.top_k or settings.top_k, settings, on_behalf_of)
+    query_vec = await _embed_query(store, query, settings, on_behalf_of)
+    if store.dim and len(query_vec) != store.dim:
+        # Fail loud instead of letting cosine_similarity silently return 0.0 for
+        # every record (which would yield plausible-looking but garbage sources).
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"Query embedding dimension {len(query_vec)} does not match index "
+                f"dimension {store.dim}; rebuild the index."
+            ),
+        )
+    top_k = body.top_k or settings.top_k
+    results = store.search(query_vec, top_k)
     messages = build_messages(query, results, history)
     sources = sources_payload(results)
     # The generation model is fixed server-side (not client-selectable) so this
@@ -528,9 +508,12 @@ class _IndexedDocs:
 
     async def search(self, query: str, limit: int) -> list[tuple[Record, float]]:
         try:
-            return await _retrieve(self._store, query, limit, self._settings, self._on_behalf_of)
+            query_vec = await _embed_query(self._store, query, self._settings, self._on_behalf_of)
         except HTTPException as exc:
             raise ToolError(str(exc.detail)) from None
+        if self._store.dim and len(query_vec) != self._store.dim:
+            raise ToolError("The query embedding does not match the index; rebuild the index.")
+        return self._store.search(query_vec, limit)
 
     async def read(self, name: str) -> str:
         # Only a page the index names is read, so the name never walks the disk.
@@ -561,12 +544,14 @@ async def rag_mcp(
     user: dict[str, Any] = Depends(verify_api_key),
 ) -> Response:
     """Serve the docs index over MCP's streamable HTTP transport."""
-    _ensure_rag_enabled()
+    _require_rag_enabled(user)
     manager: StreamableHTTPSessionManager | None = getattr(request.app.state, MCP_STATE, None)
     if manager is None:
         raise HTTPException(status_code=503, detail="The docs MCP server is not running.")
     settings = load_rag_settings()
-    store = await _require_loaded_store()
+    store = await _load_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="RAG index not built.")
     # Searches embed through the gateway on the caller's account, as chat does
     # for the signed-in user; with user auth off there is no account to name.
     on_behalf_of = user.get("user_id") if user.get("authenticated") else None
