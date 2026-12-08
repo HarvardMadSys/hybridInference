@@ -33,7 +33,8 @@ Decisions:
 - **What changes**: engine variants first: another route of the same model
   (including a new engine on a weight-0 route), another model, another router,
   and a staging gateway. A variant has a `kind`, and later kinds change other
-  parts of the gateway (section 8).
+  parts of the gateway (section 8). The second kind, `prompt`, adds text to
+  the shadow's prompt (section 8.1).
 - **Where the copy is taken**: after authentication and admission, before any
   other part of the request path runs (section 4).
 - **What the copy runs**: this gateway's own pipeline, in process, with the
@@ -319,8 +320,8 @@ One row per sampled request in `experiment_results`, never in `api_logs`
 (about 26 modules read that table), keyed by `(experiment_id,
 shadow_request_id)`: the shadow's id is given when the copy is taken, and the
 primary's request id is filled in once it is known. Each row records
-`experiment_version` and `variant_kind`; the `target_*` columns describe an
-engine variant and stay empty for other kinds. Declined samples get a row with
+`experiment_version` and `variant_kind`; the `target_*` columns describe the
+engine target of an engine or a prompt variant and stay empty for other kinds. Declined samples get a row with
 a `decline_reason`.
 
 - **Both arms from one row builder**: each arm is read from the would-be
@@ -359,16 +360,17 @@ delete and re-create, stage 2 stamps a row's `created_at` with the time the
 copy was taken. Reads can be narrowed to one version, and the summary always
 lists the versions its window holds, so the console can offer them.
 
-## 8. Future kinds
+## 8. Other kinds
 
 A kind can act at three explicit points: **before replay**, transforming the
 captured body; on the **services**, replacing one as `engine` replaces the
-dispatcher; and in a **pipeline stage** that reads `ctx.shadow.variant`. None
-is built yet.
+dispatcher; and in a **pipeline stage** that reads `ctx.shadow.variant`.
+`prompt` (section 8.1) is built and acts before replay; the others are not
+built yet.
 
 | Kind | Changes | Acts |
 |---|---|---|
-| `request` | Request parameters or the system prompt | Before replay |
+| `request` | Request parameters, such as `temperature` or `max_tokens` | Before replay |
 | `auto_mode` | Another auto mode tier or policy | In the auto mode stage |
 | `gateway` | Forwards the raw captured request to another deployment, such as staging | On the services: the replay itself is replaced |
 | `pipeline_stage` | One stage of the request path, behind its own switch | In that stage |
@@ -376,6 +378,61 @@ is built yet.
 Each needs its own decode, checks, widening rules and isolation review before
 it ships; the strict decode keeps it from running on a release that does not
 have it.
+
+### 8.1 `prompt`: text added to the shadow's prompt
+
+Accepted 2026-12-08 (issue #2027), so that research can change a prompt (add
+"Be concise.", say) and compare the answers with the users'. A prompt variant
+is an engine target plus a change:
+`{"kind": "prompt", "target": <engine target>, "system": <edit> | null,
+"user": <edit> | null}`, at least one edit set. An edit is
+`{"at": "start" | "end", "text"}`, 1 to 2,000 characters and not only
+whitespace, kept as written (`PromptVariant`, `PromptEdit` in
+`serving/config/experiments.py`).
+
+- **Only adding text.** `system` adds to the system prompt and `user` to the
+  last user message. Replacing or deleting part of a prompt is not built, and
+  request parameters remain `request`'s. A shadow must go somewhere and is
+  never handed the user's routers, so the change does not come without a
+  target.
+- **Where each API keeps it** (`serving/experiments/prompts.py`): chat and
+  `/completion` in the leading `system`/`developer` messages (`start` the
+  first, `end` the last, else a new first `system` message) and the last
+  `user` message; `/v1/completions` as chat, once its prompt is one user
+  message; Responses in `instructions` and in `input` (text, or the last
+  `user` message item); Messages in `system` and the last `user` turn, where
+  text at the start goes after the `tool_result` blocks that must lead it.
+  Text joins text by a blank line; content made of parts gets a part of its
+  own (`input_text` for Responses).
+- **Acts before replay.** `replay` parses the captured bytes, turns a legacy
+  prompt into a chat message, then applies `change_prompt`, in the shadow's
+  own task and on its own parse. The copy point computes the change only to
+  size the shadow's prompt for the target's context window
+  (`ExperimentRunner._shadow_needs`): `change_prompt` copies the containers on
+  the way to what it changes and mutates nothing, so the user's handler reads
+  the body unchanged.
+- **The whole change or no shadow.** A request with no place for the change
+  (no user message, or a part of the prompt of a shape no API takes) is
+  declined as `prompt_not_editable`. A replay that still finds none ends
+  `not_sent` with that error class, which never backs the target off.
+- **Checks**: an engine target's, with one difference: a route target on the
+  source model may name no route (a weighted pick among the source's own live
+  routes). For an engine variant that is an A/A test; here the prompts differ.
+  Those routes serve users, so a running experiment needs
+  `allow_shared_capacity`. Any change of the variant, its text included, is a
+  `variant` widening.
+- **The comparison** is the existing paired one: the user's arm is the
+  control, and the summary and the samples keep their shape. The change shows
+  in completion tokens, answer length, latency, cost, identical answers and
+  finish reasons; the shadow's prompt tokens include the added text.
+- **Research** keeps the research policy unchanged, for both kinds, and the
+  research API carries the change both ways (the research platform contract,
+  section 4). The text is the researcher's own and is read back as it was
+  proposed. The administrator who starts the experiment reads it first:
+  Admin's table shows it, and the start confirmation shows it in full.
+- **Compatibility**: no schema change and no new setting. An older release
+  reads a `prompt` row as unreadable and never runs it, so a rollback stops
+  prompt experiments and Admin lists them for deletion.
 
 ## 9. Control
 

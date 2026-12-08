@@ -73,6 +73,8 @@ from serving.config.experiments import (
     ExperimentFieldError,
     ExperimentFilters,
     ExperimentResolver,
+    PromptEdit,
+    PromptVariant,
     Variant,
     decode_experiment,
     encode_experiment,
@@ -96,6 +98,7 @@ from serving.schemas_admin import (
     ExperimentItem,
     ExperimentLimits,
     ExperimentPrimaryArm,
+    ExperimentPromptEditSpec,
     ExperimentSample,
     ExperimentSamplesResponse,
     ExperimentSampleText,
@@ -422,25 +425,48 @@ async def _spend(
     }
 
 
+def _edit_spec(edit: PromptEdit | None) -> ExperimentPromptEditSpec | None:
+    return None if edit is None else ExperimentPromptEditSpec(at=edit.at, text=edit.text)
+
+
 def _variant_spec(variant: Variant) -> ExperimentVariantSpec:
     """The API's form of a stored variant."""
     target = variant.target
-    return ExperimentVariantSpec(
+    spec = ExperimentVariantSpec(
         kind=variant.kind,
         target=ExperimentTargetSpec(mode=target.mode, model=target.model, route_id=target.route_id),
     )
+    if isinstance(variant, PromptVariant):
+        spec.system = _edit_spec(variant.system)
+        spec.user = _edit_spec(variant.user)
+    return spec
+
+
+def _edit_from_spec(spec: ExperimentPromptEditSpec | None) -> PromptEdit | None:
+    return None if spec is None else PromptEdit(at=spec.at, text=spec.text)
 
 
 def _variant_from_spec(spec: ExperimentVariantSpec) -> Variant:
     """The variant a save stores.
 
     Raises:
-        ValueError: A field is out of range.
+        ValueError: A field is out of range, or an engine variant names a
+            change to the prompt.
     """
     target = spec.target
-    return EngineVariant(
-        target=EngineTarget(mode=target.mode, model=target.model, route_id=target.route_id)
-    )
+    engine_target = EngineTarget(mode=target.mode, model=target.model, route_id=target.route_id)
+    if spec.kind == PromptVariant.kind:
+        return PromptVariant(
+            target=engine_target,
+            system=_edit_from_spec(spec.system),
+            user=_edit_from_spec(spec.user),
+        )
+    if spec.system is not None or spec.user is not None:
+        raise ExperimentFieldError(
+            "an engine variant changes no prompt: variant.system and variant.user belong to "
+            "the prompt kind"
+        )
+    return EngineVariant(target=engine_target)
 
 
 def _item(
@@ -743,7 +769,7 @@ async def save_experiment(
         # any other error is answered with the generic message for a 400.
         raise HTTPException(status_code=400, detail=scrub_error_for_user(exc, None, 400)) from exc
     models = [(experiment.source_model, "The source model")]
-    if isinstance(experiment.variant, EngineVariant):
+    if isinstance(experiment.variant, EngineVariant | PromptVariant):
         models.append((experiment.variant.target.model, "The target model"))
     for model_id, label in models:
         problem = _canonical_problem(services, model_id, label)

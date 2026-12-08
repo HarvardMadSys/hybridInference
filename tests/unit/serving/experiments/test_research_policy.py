@@ -19,6 +19,8 @@ from serving.config.experiments import (
     Experiment,
     ExperimentCaps,
     ExperimentFilters,
+    PromptEdit,
+    PromptVariant,
 )
 from serving.experiments.research_policy import (
     MAX_RESEARCH_EXPERIMENTS,
@@ -83,6 +85,15 @@ def test_research_cannot_take_up_every_experiment():
             "variant.target.mode",
         ),
         ({"caps": ExperimentCaps(max_in_flight=2, daily_requests=None)}, "caps.daily_requests"),
+        (
+            {
+                "variant": PromptVariant(
+                    EngineTarget(mode="route", model="chat-a"),
+                    user=PromptEdit(at="end", text="Be concise."),
+                )
+            },
+            "variant.target.mode",
+        ),
     ],
 )
 def test_each_rule_names_the_field_to_change(changes, field):
@@ -90,6 +101,18 @@ def test_each_rule_names_the_field_to_change(changes, field):
 
     assert len(problems) == 1
     assert field in problems[0]
+
+
+def test_a_prompt_experiment_keeps_the_same_policy():
+    """The text a researcher adds to the shadows' prompts is theirs; no rule reads it."""
+    variant = PromptVariant(
+        EngineTarget(mode="route", model="research-lab", route_id="lab"),
+        system=PromptEdit(at="start", text="Answer in one paragraph."),
+        user=PromptEdit(at="end", text="Be concise."),
+    )
+
+    assert research_problems(_research(variant=variant)) == []
+    assert len(research_problems(_research(variant=variant, store_text=True))) == 1
 
 
 def test_every_broken_rule_is_reported():

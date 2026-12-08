@@ -1,7 +1,9 @@
 """Replaying a sampled request in shadow mode: the gateway's own execution, writing nothing.
 
 A shadow is a sampled request run a second time, with its experiment's variant
-applied. :func:`replay` runs it through the execution of the API it came in
+applied: a prompt variant's change is made to the shadow's own parse of the
+body (:mod:`serving.experiments.prompts`), and the variant's target serves it.
+:func:`replay` runs it through the execution of the API it came in
 through -- ``execute_chat`` for chat and the legacy completions,
 ``execute_responses`` for Responses, ``execute_messages`` for Messages -- in
 process and with no HTTP request, as the batch worker runs an item: under an
@@ -54,6 +56,7 @@ from typing import TYPE_CHECKING, Any
 from starlette.exceptions import HTTPException
 
 from serving.config.experiments import SURFACE_MESSAGES
+from serving.experiments.prompts import change_prompt
 from serving.servers.routers.anthropic_messages import (
     MessagesConstraints,
     MessagesError,
@@ -80,6 +83,7 @@ from serving.surfaces.context import UNTRACKED, ExecutionContext, read_only
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from serving.config.experiments import PromptVariant
     from serving.surfaces.context import BatchAttribution, ClientOrigin, ShadowRun
 
 #: The API whose execution a ``responses`` sample replays through.
@@ -106,6 +110,10 @@ class ShadowRequest:
     #: The batch attempt it copies, for a batch item.
     batch: BatchAttribution | None = None
     shadow: ShadowRun
+    #: The prompt variant whose change the shadow's body takes before it runs,
+    #: when the experiment's variant is one; the copy point checked that the
+    #: request has a place for it.
+    prompt: PromptVariant | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -318,6 +326,10 @@ async def replay(
 ) -> None:
     """Run *request* through the execution of its API with *services*, reading all of it.
 
+    The body is parsed from the bytes the copy point kept, turned into its chat
+    form for ``/v1/completions``, and changed by the request's prompt variant,
+    if it has one, before the execution reads it.
+
     Raises what the execution raises (``HTTPException`` for a request it
     refuses or a failure it answers with a status; the Messages execution's
     error answer is raised as one), and lets a cancellation through; the row
@@ -330,6 +342,10 @@ async def replay(
             the execution tells a timeout from a cancellation.
     """
     body = json.loads(request.body)
+    if request.legacy_prompt and isinstance(body, dict):
+        body = legacy_prompt_to_chat(body)
+    if request.prompt is not None:
+        body = change_prompt(request.surface, body, request.prompt)
     ctx = ExecutionContext(
         user_ctx=read_only(request.user_ctx),
         origin=request.origin,
@@ -358,8 +374,6 @@ async def replay(
         if isinstance(result, ResponsesStream):
             await _drain_responses(result)
         return
-    if request.legacy_prompt and isinstance(body, dict):
-        body = legacy_prompt_to_chat(body)
     options = (
         ChatOptions.batch()
         if request.batch is not None

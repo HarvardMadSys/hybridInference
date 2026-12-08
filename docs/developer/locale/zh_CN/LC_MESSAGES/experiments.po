@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-07 18:31+0000\n"
+"POT-Creation-Date: 2026-12-08 15:14+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -82,13 +82,14 @@ msgstr "变体"
 #, python-brace-format
 msgid ""
 "A variant says what the shadow changes, and its `kind` says which part of"
-" the gateway that is. This release has one kind, `engine`, which serves "
-"the shadow somewhere else: `{\"kind\": \"engine\", \"target\": "
-"<target>}`, with one of four kinds of target."
+" the gateway that is. This release has two kinds. `engine` serves the "
+"shadow somewhere else: `{\"kind\": \"engine\", \"target\": <target>}`, "
+"with one of four kinds of target. `prompt` also adds text to the shadow's"
+" prompt ([Prompt variants](#prompt-variants))."
 msgstr ""
-"变体说明影子请求改动了什么，它的 `kind` 说明改动的是网关的哪一部分。本版本只有一个种类，即 "
-"`engine`，它让影子请求在别处得到服务：`{\"kind\": \"engine\", \"target\": "
-"<target>}`，目标有以下四种。"
+"变体说明影子请求改动了什么，它的 `kind` 说明改动的是网关的哪一部分。本版本有两个种类。`engine` "
+"让影子请求在别处得到服务：`{\"kind\": \"engine\", \"target\": "
+"<target>}`，目标有以下四种。`prompt` 还会在影子请求的提示词中加入文字（见[提示词变体](#prompt-variants)）。"
 
 #: ../developer/experiments.md:12
 msgid "To compare"
@@ -145,7 +146,7 @@ msgstr ""
 "`{\"mode\": \"router\", \"model\": <other>}`：由另一个模型自己的 router "
 "挑选，与处理它自身的流量一样"
 
-#: ../developer/experiments.md:44
+#: ../developer/experiments.md:45
 msgid ""
 "A `route_id` names a route as the provider routes API lists it (`GET "
 "/admin/routing/provider-routes`): the id the route was given there, or "
@@ -154,7 +155,7 @@ msgstr ""
 "`route_id` 指名的路由与 provider 路由 API（`GET /admin/routing/provider-"
 "routes`）列出的一致：使用在那里为该路由指定的 ID；没有指定时，使用它的端点 ID，例如 `glm-4.6:local-12003`。"
 
-#: ../developer/experiments.md:48
+#: ../developer/experiments.md:49
 msgid ""
 "A router target must be a model only administrators may use (required "
 "role `admin`), with its own routes and router: its router learns from the"
@@ -177,7 +178,141 @@ msgstr ""
 "router，把每个请求直接发往其模型的一条路由；因此，无论实验是否在运行，在其 `surfaces` 中列出 `messages` "
 "的保存都会被拒绝。"
 
-#: ../developer/experiments.md:60
+#: ../developer/experiments.md:61
+msgid "Prompt variants"
+msgstr "提示词变体"
+
+#: ../developer/experiments.md:63
+msgid ""
+"A prompt variant adds text to the shadow's prompt, such as \"Be "
+"concise.\" after the user's message, and sends the shadow to a target as "
+"an engine variant does. Only the shadow changes: the user's request runs "
+"as they sent it, and its outcome is what the shadow is compared with."
+msgstr ""
+"提示词变体在影子请求的提示词中加入文字，例如在用户消息之后加上 “Be "
+"concise.”，并像引擎变体一样把影子请求发往一个目标。只有影子请求会改变：用户的请求按其发送时的原样运行，它的结果就是影子请求的比较对象。"
+
+#: ../developer/experiments.md:75
+#, python-brace-format
+msgid ""
+"`system` adds to the system prompt and `user` to the last user message. "
+"At least one is set, and one that is not is `null`. Each is `{\"at\": "
+"\"start\" | \"end\", \"text\": ...}`: 1 to 2,000 characters, not only "
+"whitespace, added exactly as written. Each API keeps those parts in its "
+"own place:"
+msgstr ""
+"`system` 加在系统提示词上，`user` 加在最后一条用户消息上。至少设置其中一个，未设置的为 `null`。每个都是 `{\"at\":"
+" \"start\" | \"end\", \"text\": ...}`：1 到 2,000 个字符，不能只有空白，按原样加入。各个 API "
+"把这两部分放在各自的位置："
+
+#: ../developer/experiments.md:12
+msgid "API"
+msgstr ""
+
+#: ../developer/experiments.md:12
+msgid "`system` adds to"
+msgstr "`system` 加在"
+
+#: ../developer/experiments.md:12
+msgid "`user` adds to"
+msgstr "`user` 加在"
+
+#: ../developer/experiments.md:12
+msgid "`chat`, `/completion`"
+msgstr ""
+
+#: ../developer/experiments.md:12
+msgid ""
+"The leading `system` or `developer` messages: `start` the first, `end` "
+"the last; a new first `system` message when there is none"
+msgstr ""
+"开头的 `system` 或 `developer` 消息：`start` 加在第一条，`end` 加在最后一条；没有时新建第一条 "
+"`system` 消息"
+
+#: ../developer/experiments.md:12
+msgid "The last `user` message"
+msgstr "最后一条 `user` 消息"
+
+#: ../developer/experiments.md:12
+msgid "`/v1/completions`"
+msgstr ""
+
+#: ../developer/experiments.md:12
+msgid "As chat, once its prompt is served as one user message"
+msgstr "同 chat，其提示词先作为一条用户消息提供"
+
+#: ../developer/experiments.md:12
+msgid "That message"
+msgstr "这条消息"
+
+#: ../developer/experiments.md:12
+msgid "`responses`"
+msgstr ""
+
+#: ../developer/experiments.md:12
+msgid "`instructions`, set when there are none"
+msgstr "`instructions`，没有时会新设"
+
+#: ../developer/experiments.md:12
+msgid "`input` when it is text, else its last `user` message item"
+msgstr "`input` 为文本时加在它上面，否则加在它最后一个 `user` 消息项上"
+
+#: ../developer/experiments.md:12
+msgid "`messages`"
+msgstr ""
+
+#: ../developer/experiments.md:12
+msgid "`system`, set when there is none"
+msgstr "`system`，没有时会新设"
+
+#: ../developer/experiments.md:12
+msgid ""
+"The last `user` turn; text at its `start` goes after its `tool_result` "
+"blocks, which must lead the turn"
+msgstr "最后一个 `user` 轮次；加在其 `start` 的文字放在它的 `tool_result` 块之后，因为这些块必须位于该轮次的开头"
+
+#: ../developer/experiments.md:88
+msgid ""
+"Text is joined to what is there by a blank line. Content made of parts, "
+"such as text beside an image, gets the text as a part of its own: `text`,"
+" or `input_text` for Responses. A sampled request with no place for the "
+"change, such as one without a user message, is declined as "
+"`prompt_not_editable`; it is never run with only part of the change. The "
+"copy point sizes the shadow's prompt with the text added, so a target "
+"whose context window it would pass declines it as `capability`."
+msgstr ""
+"文字与已有内容之间以一个空行相隔。由多个部分组成的内容（例如图片旁的文字）会把文字作为单独的一部分加入：`text`，对 Responses 则为"
+" `input_text`。被抽中的请求如果没有放置改动的位置（例如没有用户消息），会以 `prompt_not_editable` "
+"拒绝运行；它绝不会只带着部分改动运行。复制点按加入文字之后的提示词估算影子请求的长度，因此如果它会超出目标的上下文窗口，就会以 "
+"`capability` 拒绝运行。"
+
+#: ../developer/experiments.md:96
+msgid ""
+"The target follows the rules of an engine target, with one difference. A "
+"route target on the source model may leave out the `route_id`, for a "
+"weighted pick among the source's own live routes: the prompts differ, so "
+"this is a comparison and not an A/A test. Those routes serve users, so a "
+"running experiment needs `allow_shared_capacity` ([Engine targets"
+"](#engine-targets))."
+msgstr ""
+"目标遵循引擎目标的规则，只有一点不同：指向源模型的路由目标可以省略 "
+"`route_id`，在源模型自己的在线路由中按权重挑选；由于提示词不同，这是一次比较，而不是 A/A "
+"测试。这些路由在为用户服务，因此运行中的实验需要 `allow_shared_capacity`（见[引擎目标](#engine-"
+"targets)）。"
+
+#: ../developer/experiments.md:102
+msgid ""
+"The comparison is the usual one ([Results](#results)). The change shows "
+"in completion tokens, answer length, latency, cost, identical answers and"
+" finish reasons. The shadow's `prompt_tokens` include the text it added. "
+"Only adding text is built: a variant cannot replace or remove part of a "
+"prompt, or change a parameter such as `temperature`."
+msgstr ""
+"比较方式与平常相同（见[结果](#results)）。改动体现在补全 token 数、回答长度、延迟、费用、相同回答和结束原因上。影子请求的 "
+"`prompt_tokens` 包含它加入的文字。目前只实现了加入文字：变体不能替换或删除提示词的某一部分，也不能更改 `temperature`"
+" 之类的参数。"
+
+#: ../developer/experiments.md:108
 msgid ""
 "A row whose `kind` a process does not know is unreadable there and never "
 "runs, so an older release never runs a variant it only half understands. "
@@ -189,11 +324,11 @@ msgstr ""
 "是某个进程不认识的，这一行在该进程中就无法读取，也永远不会运行，因此旧版本永远不会运行一个它只理解一半的变体。设计记录列出了之后可能加入的种类，例如请求参数、Auto"
 " 模式的某个档位或另一个网关，以及每种种类作用的位置。"
 
-#: ../developer/experiments.md:65
+#: ../developer/experiments.md:113
 msgid "An experiment"
 msgstr "单个实验"
 
-#: ../developer/experiments.md:67
+#: ../developer/experiments.md:115
 msgid ""
 "Each experiment is a `site_settings` row, `experiment:<experiment_id>`, "
 "holding JSON that the gateway reads strictly: a row it cannot read never "
@@ -388,7 +523,7 @@ msgstr ""
 msgid "Raised by every save. Each result records the version it ran under"
 msgstr "每次保存都会递增。每条结果都记录它运行时所在的版本"
 
-#: ../developer/experiments.md:88
+#: ../developer/experiments.md:136
 msgid ""
 "Three settings apply to every experiment. The Experiments tab and the "
 "endpoints below change them; they are not on the Settings page."
@@ -436,7 +571,7 @@ msgstr ""
 msgid "Days a result is kept (at most 365)"
 msgstr "结果保留的天数（最多 365）"
 
-#: ../developer/experiments.md:97
+#: ../developer/experiments.md:145
 msgid ""
 "In-flight caps count per process, so N processes run up to N times as "
 "many shadows. The daily caps add up every process's shadows through the "
@@ -449,33 +584,33 @@ msgstr ""
 "并发上限按进程计算，所以 N 个进程最多会运行 N "
 "倍的影子请求。每日上限通过结果表汇总所有进程的影子请求，每个进程每分钟读取一次结果表，所以一个实验可能超出每日上限，超出的量是其他进程在两次读取之间运行的影子请求。保存会立即在执行保存的进程中生效，并在约十秒内在其他进程中生效。一个进程如果一分钟内都无法重新加载实验，会把所有实验都视为已停止。"
 
-#: ../developer/experiments.md:104
+#: ../developer/experiments.md:152
 msgid "Engine targets"
 msgstr "引擎目标"
 
-#: ../developer/experiments.md:106
+#: ../developer/experiments.md:154
 msgid ""
 "A running experiment is saved only if its target can take shadows without"
 " competing with users. The save answers `422`, naming the reason, when:"
 msgstr "只有当目标能够接收影子请求而不与用户争用资源时，运行中的实验才会被保存。出现以下情况时，保存会返回 `422` 并说明原因："
 
-#: ../developer/experiments.md:109
+#: ../developer/experiments.md:157
 msgid ""
 "the source or target model, or the named route, does not exist, or "
 "several of the model's routes share the `route_id`;"
 msgstr "源模型、目标模型或指定的路由不存在，或者该模型有多条路由使用同一个 `route_id`；"
 
-#: ../developer/experiments.md:111
+#: ../developer/experiments.md:159
 msgid "an administrator disabled the route or its provider;"
 msgstr "管理员禁用了该路由或它的 provider；"
 
-#: ../developer/experiments.md:112
+#: ../developer/experiments.md:160
 msgid ""
 "the route sends each request to several endpoints (a hedged route): name "
 "one of them instead;"
 msgstr "该路由会把每个请求发往多个端点（对冲路由）：请改为指定其中一个端点；"
 
-#: ../developer/experiments.md:114
+#: ../developer/experiments.md:162
 msgid ""
 "the route already serves users' requests (a weight above `0` on a model "
 "users may use), or shares a provider key, or a self-hosted engine (by "
@@ -484,17 +619,17 @@ msgstr ""
 "该路由已经在服务用户的请求（在用户可以使用的模型上权重大于 `0`），或者与这样的路由共用 provider key "
 "或自托管引擎（按主机和端口判断）；"
 
-#: ../developer/experiments.md:117
+#: ../developer/experiments.md:165
 msgid ""
 "a router target is a model users may use, or one of its routes has the "
 "endpoint id of a route of a model users reach;"
 msgstr "router 目标是用户可以使用的模型，或者它的某条路由与用户可以访问的模型的某条路由使用相同的端点 ID；"
 
-#: ../developer/experiments.md:119
+#: ../developer/experiments.md:167
 msgid "the target names no route and its model has none with a weight above `0`."
 msgstr "目标没有指定路由，而它的模型没有权重大于 `0` 的路由。"
 
-#: ../developer/experiments.md:121
+#: ../developer/experiments.md:169
 msgid ""
 "`allow_shared_capacity` accepts a target that serves users or shares "
 "their key or engine, for an experiment that must run on production's own "
@@ -509,7 +644,7 @@ msgstr ""
 "的一个出站名额，或给引擎增加负载。已停止的实验可以指定任何目标；列表会在 `variant_problem` "
 "中报告目标的问题。运行中的实验如果目标不再符合条件（比如该路由被赋予了权重），会被列为未生效，原因为 `variant_unavailable`。"
 
-#: ../developer/experiments.md:129
+#: ../developer/experiments.md:177
 msgid "A saved experiment also carries `warnings`:"
 msgstr "保存后的实验还带有 `warnings`："
 
@@ -561,11 +696,11 @@ msgid ""
 "as free"
 msgstr "设置了每日预算，但目标没有价格，所以它的影子请求按免费计算"
 
-#: ../developer/experiments.md:139
+#: ../developer/experiments.md:187
 msgid "Starting and stopping"
 msgstr "启动与停止"
 
-#: ../developer/experiments.md:141
+#: ../developer/experiments.md:189
 msgid ""
 "A save that runs more, or something else, than the stored experiment asks"
 " the signed-in administrator to confirm: it answers `403` with "
@@ -590,7 +725,7 @@ msgstr ""
 " 和提高任一上限同样需要确认。停止、删除、收窄、编辑已停止的实验、关闭开关和降低上限都不需要确认，因此 `ADMIN_TOKEN` "
 "总能停止实验，但永远不能启动实验。其他检查都会先运行，所以会被拒绝的保存不会消耗密码尝试次数。"
 
-#: ../developer/experiments.md:155
+#: ../developer/experiments.md:203
 msgid ""
 "Saves are optimistic. A save names the `version` it edits in "
 "`expected_version`, or `null` to create an experiment, and answers `409` "
@@ -600,7 +735,7 @@ msgstr ""
 "保存采用乐观并发控制。保存时在 `expected_version` 中给出所编辑的 `version`，创建实验时给 "
 "`null`；如果已存储的实验在此之后发生了变化，就返回 `409`。停止操作如果与另一次保存发生竞争，会自动重试。"
 
-#: ../developer/experiments.md:160
+#: ../developer/experiments.md:208
 msgid ""
 "Saves, stops, deletions and setting changes are audited as "
 "`experiments.create`, `.update`, `.stop`, `.delete` and `.settings`; "
@@ -617,11 +752,11 @@ msgstr ""
 "#administrator-activity)上报。实验和这三个设置项都包含在配置备份中，恢复它们属于与安全相关的变更。恢复后会运行的实验必须在"
 " 30 天内结束，与保存时的要求相同。"
 
-#: ../developer/experiments.md:169
+#: ../developer/experiments.md:217
 msgid "How a request is copied"
 msgstr "请求如何被复制"
 
-#: ../developer/experiments.md:171
+#: ../developer/experiments.md:219
 msgid ""
 "A request is copied as it arrives, once it is authenticated and admitted "
 "(its key, its quota and its concurrency), before any of its own handling "
@@ -635,7 +770,7 @@ msgstr ""
 "路由都把复制点（`capture_for`，位于 "
 "`serving/experiments/edge.py`）声明为最后一个依赖，排在准入请求的那些依赖之后。"
 
-#: ../developer/experiments.md:178
+#: ../developer/experiments.md:226
 msgid ""
 "An experiment copies the requests that name its source model, an alias "
 "read as the model it names; on `/v1/messages`, an Anthropic model name "
@@ -657,7 +792,7 @@ msgstr ""
 " `X-Route-Pin` 固定了 provider 的请求、不是指名模型的 JSON 对象的请求体（该请求照常应答）、playground 和"
 " embeddings。进程如果已有一分钟没有读取路由表，或已有 4,096 个样本在等待某一侧的结果，也不会复制请求。"
 
-#: ../developer/experiments.md:191
+#: ../developer/experiments.md:239
 msgid ""
 "The shadow runs in a task of its own, apart from the user's request: "
 "their answer never waits for it, and neither a disconnect nor the "
@@ -669,16 +804,20 @@ msgid ""
 "user, and a Responses request reads its `previous_response_id` history as"
 " its owner. What differs is the variant's part, and the services the "
 "replay is handed, which write nothing of the user's (see [What a shadow "
-"can change for users](#what-a-shadow-can-change-for-users)). It runs:"
+"can change for users](#what-a-shadow-can-change-for-users)). A prompt "
+"variant's change is made to the shadow's own reading of those bytes, "
+"after a legacy prompt becomes a chat message; the body the user's request"
+" is served from is never changed. It runs:"
 msgstr ""
 "影子请求在自己的任务中运行，与用户的请求分开：用户的回答从不等待它，客户端断开或网关超时都不会结束它，只有实验的 `timeout_s` "
 "会。它在进程内、像批处理 worker 运行条目那样，通过网关对该 API "
 "的原有处理重放请求：请求体从客户端发送的原始字节重新读取，使用相同的流式模式，经过相同的检查和转换。旧式 prompt "
 "像对用户一样变成一条聊天消息，Responses 请求以其所有者身份读取 `previous_response_id` "
 "的历史。不同的只有变体负责的部分，以及交给重放的服务，这些服务不写入任何属于用户的数据（见[影子请求会给用户带来什么变化](#what-a"
-"-shadow-can-change-for-users)）。它运行时："
+"-shadow-can-change-for-users)）。提示词变体的改动作用于影子请求自己对这些字节的解读，在旧式 prompt "
+"变成聊天消息之后进行；用户请求所用的请求体从不改变。它运行时："
 
-#: ../developer/experiments.md:203
+#: ../developer/experiments.md:254
 msgid ""
 "under a request id of its own, `shd_` and 24 hex digits, which the user's"
 " `api_logs` row records in `metadata.experiment` with the experiment's id"
@@ -687,7 +826,7 @@ msgstr ""
 "使用自己的请求 ID：`shd_` 加 24 位十六进制数字，用户的 `api_logs` 行会把它连同实验的 ID 和版本记录在 "
 "`metadata.experiment` 中；"
 
-#: ../developer/experiments.md:206
+#: ../developer/experiments.md:257
 msgid ""
 "as the user, with their id, role (`free` when there is none) and access, "
 "so its access checks answer as the user's did; but named `experiment "
@@ -699,14 +838,14 @@ msgstr ""
 "`experiment <experiment_id>`，并且由用户 key "
 "派生的亲和键被移到实验自己的命名空间中，因此同一会话的影子请求会固定在目标的同一个 key 和端点上，而不与用户共用；"
 
-#: ../developer/experiments.md:211
+#: ../developer/experiments.md:262
 msgid ""
 "without a spend check, project, spend reservation or concurrency slot: "
 "nothing is billed or counted against the user, and its would-be cost is "
 "worked out from the target's price;"
 msgstr "没有花费检查、项目、花费预留或并发名额：不会计费，也不计入用户的额度，它本应产生的费用按目标的价格计算；"
 
-#: ../developer/experiments.md:214
+#: ../developer/experiments.md:265
 msgid ""
 "at the lowest upstream priority, or with `faithful` at the user's, and "
 "without waiting for an upstream slot: a shadow that finds none free ends "
@@ -715,7 +854,7 @@ msgstr ""
 "使用最低的上游优先级，设置 `faithful` 时使用用户请求的优先级，并且不等待上游名额：找不到空闲名额的影子请求以 "
 "`no_capacity` 结束。"
 
-#: ../developer/experiments.md:218
+#: ../developer/experiments.md:269
 msgid ""
 "A route target runs on exactly that route, whatever its weight, outside "
 "every router: it records no endpoint health and changes no routing state."
@@ -737,7 +876,7 @@ msgstr ""
 "`metadata.upstream_priority` "
 "是影子请求所要求的优先级。无论目标是什么，影子请求的记录行都写明目标的模型和端点，并按目标的价格计价。"
 
-#: ../developer/experiments.md:230
+#: ../developer/experiments.md:281
 msgid ""
 "A request to `/v1/messages` (or `/anthropic/v1/messages`) picks one route"
 " of its model itself and keeps that route's endpoint health, prefill load"
@@ -761,7 +900,7 @@ msgstr ""
 "请求头。小请求改道可能把其发往另一个模型的 Messages 请求不会以影子方式运行（见下文的 "
 "`rerouted`），因为它的回答可能根本不是源模型给出的。"
 
-#: ../developer/experiments.md:242
+#: ../developer/experiments.md:293
 msgid ""
 "A batch item is copied the same way when its experiment's `source` filter"
 " takes batch items: a chat or Responses item naming a model (a Messages "
@@ -774,7 +913,7 @@ msgstr ""
 "执行该条目的前后被复制。它的影子请求像批处理条目一样运行，经过相同的检查，并且没有已存储的 Responses "
 "历史；用户一侧的结果取自该条目的记录行。"
 
-#: ../developer/experiments.md:249
+#: ../developer/experiments.md:300
 msgid "A sample the gateway does not run is declined, and its row says why:"
 msgstr "网关没有运行的样本会被拒绝运行，其记录行会说明原因："
 
@@ -816,11 +955,21 @@ msgstr ""
 #: ../developer/experiments.md:12
 msgid ""
 "The target lacks what the request uses: tools, structured output, an "
-"input modality, a context window as long as the prompt, or, for a route "
-"behind an admission process, which serves only streams, a request that "
-"goes upstream as a stream. A target naming no route picks among the "
-"routes that have it"
-msgstr "目标缺少请求用到的能力：工具、结构化输出、某种输入模态、能容纳整个提示词的上下文窗口；或者，对位于准入进程之后、只服务流式请求的路由，请求没有以流式发往上游。未指定路由的目标会在具备这些能力的路由中挑选"
+"input modality, a context window as long as the prompt (with a prompt "
+"variant's text added), or, for a route behind an admission process, which"
+" serves only streams, a request that goes upstream as a stream. A target "
+"naming no route picks among the routes that have it"
+msgstr "目标缺少请求用到的能力：工具、结构化输出、某种输入模态、能容纳整个提示词（包括提示词变体加入的文字）的上下文窗口；或者，对位于准入进程之后、只服务流式请求的路由，请求没有以流式发往上游。未指定路由的目标会在具备这些能力的路由中挑选"
+
+#: ../developer/experiments.md:12
+msgid "`prompt_not_editable`"
+msgstr ""
+
+#: ../developer/experiments.md:12
+msgid ""
+"A prompt variant's request has no place for its change: no user message, "
+"or a part of the prompt of a shape no API takes"
+msgstr "提示词变体的请求没有放置改动的位置：没有用户消息，或者提示词的某一部分是任何 API 都不接受的形式"
 
 #: ../developer/experiments.md:12
 msgid "`backoff`"
@@ -854,7 +1003,7 @@ msgid ""
 "or to this shared-capacity target"
 msgstr "已有足够多的影子请求在运行：在本进程中、属于本实验，或发往这个共享容量的目标"
 
-#: ../developer/experiments.md:260
+#: ../developer/experiments.md:312
 msgid "A shadow that ran ends with one of these statuses:"
 msgstr "运行过的影子请求以下列状态之一结束："
 
@@ -905,9 +1054,12 @@ msgstr ""
 #: ../developer/experiments.md:12
 msgid ""
 "The gateway would not send it, for a reason of the request's own: its "
-"media, or keys kept for roles above its caller's. The target is not "
+"media, keys kept for roles above its caller's, or a prompt with no place "
+"for a prompt variant's change (`prompt_not_editable`). The target is not "
 "backed off"
-msgstr "网关因请求本身的原因不会发送它：请求中的媒体，或只留给高于调用方角色使用的 key。目标不会因此进入退避"
+msgstr ""
+"网关因请求本身的原因不会发送它：请求中的媒体、只留给高于调用方角色使用的 "
+"key，或者提示词中没有放置提示词变体改动的位置（`prompt_not_editable`）。目标不会因此进入退避"
 
 #: ../developer/experiments.md:12
 msgid "`cancelled`"
@@ -923,7 +1075,7 @@ msgstr ""
 "说明原因：`experiment_stopped`、`experiment_expired`、`experiment_deleted`、`experiments_off`、`config_stale`、`draining`"
 " 或 `shutdown`"
 
-#: ../developer/experiments.md:271
+#: ../developer/experiments.md:323
 msgid ""
 "Shadows stop within about a second when their experiment is stopped, "
 "expires or is deleted, when experiments are switched off, and when the "
@@ -934,11 +1086,11 @@ msgid ""
 "(`experiments_unwritten`), but never for a row that was dropped."
 msgstr "当实验被停止、过期或删除，当实验功能被关闭，以及当进程已有一分钟没有重新加载实验时，影子请求会在大约一秒内停止。为发布而排空的进程不再复制任何请求，并在五秒后取消仍在运行的影子请求；正在关闭的进程给它们两秒。发布会等到每个影子请求都已结束、每一行都已写入（`experiments_unwritten`），但从不等待已被丢弃的行。"
 
-#: ../developer/experiments.md:279
+#: ../developer/experiments.md:331
 msgid "What a shadow can change for users"
 msgstr "影子请求会给用户带来什么变化"
 
-#: ../developer/experiments.md:281
+#: ../developer/experiments.md:333
 msgid ""
 "Its answer, status and errors never reach the user: theirs come from "
 "their own request alone, and a shadow that fails becomes its row. A "
@@ -953,7 +1105,7 @@ msgid ""
 " chooses to share, described at the end of this section."
 msgstr "影子请求的回答、状态和错误永远不会到达用户：用户得到的这些只来自他们自己的请求，失败的影子请求只会变成它的记录行。影子请求在网关自己的进程中处理，因此处理它（而非等待它的目标）带来的负载与它所复制的请求大致相当；在一次本地测试中，一个模型的每个请求都被复制时，用户请求的中位耗时增加了一两毫秒。缓慢或挂起的目标让每个影子请求占用一个上游连接，直到实验的超时；一旦达到并发上限，新的样本会被拒绝运行，而不是排队，因此负载不会随着变慢而增长。除此之外，影子请求只会通过其实验选择共享的容量影响用户，见本节末尾。"
 
-#: ../developer/experiments.md:292
+#: ../developer/experiments.md:344
 msgid ""
 "The replay is handed services built for the one shadow from the live ones"
 " (`serving/experiments/shadow.py`): they read what the user's request "
@@ -1028,7 +1180,7 @@ msgstr "由它的错误日志触发告警"
 msgid "Raises none"
 msgstr "不触发"
 
-#: ../developer/experiments.md:306
+#: ../developer/experiments.md:358
 msgid ""
 "Router mode is the one exception, by design: the target model's router "
 "learns from its shadows, and its circuit alerts fire as for any use of "
@@ -1038,7 +1190,7 @@ msgstr ""
 "router 模式是唯一的例外，这是有意为之：目标模型的 router 会从它的影子请求中学习，它的熔断告警也会像任何使用一样触发。因此 "
 "router 目标必须是只有管理员使用的模型，并且它的任何路由都不能与用户可达的路由共用端点 ID。"
 
-#: ../developer/experiments.md:311
+#: ../developer/experiments.md:363
 msgid ""
 "Each store a shadow must never write checks as well: a write made in a "
 "shadow is skipped, counted, and logged once per experiment and kind as "
@@ -1055,7 +1207,7 @@ msgstr ""
 "`isolation_breaches` 报告本进程中的计数，按类型分为 "
 "`api_log`、`spend`、`shared_spend`、`response_save` 和 `rejection`。"
 
-#: ../developer/experiments.md:319
+#: ../developer/experiments.md:371
 msgid ""
 "An experiment that sets `allow_shared_capacity` accepts two effects. On a"
 " shared provider key, a shadow holds one of the key's outbound slots "
@@ -1068,11 +1220,11 @@ msgstr ""
 " 的一个出站名额，它收到的 429 或失败会像任何请求一样降低该 key 的共享上限或静默该 "
 "key。在共享的引擎上，影子请求会增加负载，受限于每个进程两个影子请求的上限，并且在按优先级调度的引擎上使用最低优先级。"
 
-#: ../developer/experiments.md:326
+#: ../developer/experiments.md:378
 msgid "Results"
 msgstr "结果"
 
-#: ../developer/experiments.md:328
+#: ../developer/experiments.md:380
 msgid ""
 "Each sample leaves one row in `experiment_results`, never in `api_logs`, "
 "so nothing that bills, rolls up or alerts on requests counts a shadow. "
@@ -1088,7 +1240,7 @@ msgstr ""
 "数、费用、结束原因和错误。被拒绝运行的样本同样会留下一行，带有它的 [`decline_reason`](#how-a-request-is-"
 "copied)，这样负载下被丢弃的样本仍然可见。"
 
-#: ../developer/experiments.md:336
+#: ../developer/experiments.md:388
 msgid ""
 "A row is keyed by the shadow's request id, given when the sample is "
 "taken; the user's request id (`primary_request_id`) is filled in once it "
@@ -1100,7 +1252,7 @@ msgstr ""
 "ID（`primary_request_id`）在得知后补上。这一行还记录取样时实验的 `version` 和变体的 "
 "`kind`，因此可以只读取某一个版本的结果，例如上次编辑之后的结果。"
 
-#: ../developer/experiments.md:342
+#: ../developer/experiments.md:394
 msgid ""
 "Both arms are read from the `api_logs` row the same code builds: the "
 "user's from the row their request logs, the shadow's from the row its "
@@ -1119,7 +1271,7 @@ msgstr ""
 " `shadow_started_after_ms` 中。没有记录日志行就结束的请求，按它应答时的状态记录，例如没有路由能接收它时为 "
 "`503`；中途被截断的批处理条目由它所属的批处理结算，到达条目的截止时间时记为 `504`，否则为 `499`。"
 
-#: ../developer/experiments.md:353
+#: ../developer/experiments.md:405
 msgid ""
 "An answer is compared by its text: a chat reply's content, else its "
 "reasoning, else `[tool_call]` for a reply that only calls a tool. A "
@@ -1131,7 +1283,7 @@ msgstr ""
 "的回答按同样方式读取：取其文本块，没有则取 thinking，否则记为 `[tool_call]`；它的结束原因是消息的 "
 "`stop_reason`，例如 `end_turn`。"
 
-#: ../developer/experiments.md:358
+#: ../developer/experiments.md:410
 msgid ""
 "The shadow's arm is written as soon as the shadow ends, and the user's "
 "completes the row when it comes. A sample waits for its user's arm until "
@@ -1149,7 +1301,7 @@ msgstr ""
 "之和；若批处理条目可能占用的一小时更长，则为一小时；取消流式上限时为六小时。之后样本按当时的状态写入，此后才到达的一侧结果会丢失。记录行从一个容量为"
 " 2,048 的队列中逐行写入；数据库跟不上时丢弃最旧的一行，但绝不会丢弃请求本身的日志行。"
 
-#: ../developer/experiments.md:368
+#: ../developer/experiments.md:420
 msgid ""
 "The prompt and both answers are kept only when the experiment sets "
 "`store_text` and the deployment stores full content "
@@ -1165,21 +1317,21 @@ msgstr ""
 " `experiments_retention_days` "
 "天后删除；删除实验会删除其结果，每小时运行的任务会在一小时后清除遗留的结果。永久删除账户会删除提及该账户的行。"
 
-#: ../developer/experiments.md:376
+#: ../developer/experiments.md:428
 msgid ""
 "The summary compares the arms over the last 1, 6, 24, 168 or 720 hours, "
 "from the experiment's creation at the earliest, for every version or for "
 "one:"
 msgstr "汇总会在最近 1、6、24、168 或 720 小时内比较两侧，最早从实验创建时算起，可以针对所有版本，也可以只针对一个版本："
 
-#: ../developer/experiments.md:379
+#: ../developer/experiments.md:431
 #, python-format
 msgid ""
 "a 2×2 table of outcomes and each arm's success rate, with the paired "
 "difference and its 95% confidence interval;"
 msgstr "结果的 2×2 表格和每一侧的成功率，以及配对差值和它的 95% 置信区间；"
 
-#: ../developer/experiments.md:381
+#: ../developer/experiments.md:433
 #, python-format
 msgid ""
 "for latency, time to first token, completion tokens, answer length and "
@@ -1190,34 +1342,34 @@ msgstr ""
 "延迟、首 token 时间、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
 "百分位数，以及配对差值和它的 95% 置信区间；"
 
-#: ../developer/experiments.md:384
+#: ../developer/experiments.md:436
 msgid ""
 "how many answers were identical, the shadows' cost, the declines by "
 "reason, the shadows' statuses, breakdowns by API, stream mode and "
 "endpoint, and a time series;"
 msgstr "有多少回答完全相同、影子请求的费用、按原因统计的拒绝、影子请求的状态、按 API、流式模式和端点的细分，以及时间序列；"
 
-#: ../developer/experiments.md:387
+#: ../developer/experiments.md:439
 msgid ""
 "the versions that have results in the window, with their counts, "
 "whichever version is chosen."
 msgstr "窗口内有结果的版本及其数量，无论选择了哪个版本。"
 
-#: ../developer/experiments.md:390
+#: ../developer/experiments.md:442
 msgid ""
 "A summary is reused for 20 seconds, one is computed at a time per "
 "process, and one whose query runs past 15 seconds answers `503`."
 msgstr "汇总会复用 20 秒，每个进程同一时间只计算一个，查询超过 15 秒的汇总返回 `503`。"
 
-#: ../developer/experiments.md:393
+#: ../developer/experiments.md:445
 msgid "The Experiments tab"
 msgstr "Experiments 标签页"
 
-#: ../developer/experiments.md:395
+#: ../developer/experiments.md:447
 msgid "**Admin → Experiments** has two sections, **Experiments** and **Results**."
 msgstr "**Admin → Experiments** 分为两个部分：**Experiments** 和 **Results**。"
 
-#: ../developer/experiments.md:397
+#: ../developer/experiments.md:449
 msgid ""
 "**Experiments** shows the kill switch and the two limits, and warns when "
 "the process that answered has not reloaded the experiments for a minute. "
@@ -1238,41 +1390,46 @@ msgstr ""
 "**Delete**。如果某个实验的影子请求尝试过被隔离防护拦下的写入，它会被标记为 **Isolation "
 "breach**，表格上方的提示会列出这些写入，每一项都是需要报告的故障。网关无法读取的已保存实验列在实验上方，以便删除。"
 
-#: ../developer/experiments.md:408
+#: ../developer/experiments.md:460
 msgid ""
 "The editor groups the fields: the experiment; what is copied and what its"
 " shadow changes (the source model, the kind, where shadows go and the "
 "target); sampling; which requests, the APIs among them; caps; and "
-"running. **Engine** is the only kind so far. The route picker offers "
-"every route of the target model, weight-`0` and staging routes included, "
-"and says which are disabled and which serve users. For a router target, "
-"the editor names a route whose endpoint id a route of a model users reach"
-" also has, which the gateway refuses (see [Engine targets](#engine-"
-"targets)), and leaves the Messages API unchecked, since a router target "
-"takes none of its requests; a new experiment copies every API its target "
-"serves. An API the console does not know, saved through a newer gateway, "
-"is kept as it is. The editor checks what it can before saving, and shows "
-"the gateway's reason when a save is refused. A save that runs more, or "
-"elsewhere, asks for your password, or the code or single sign-on your "
-"account confirms with, as described under [Starting and stopping"
-"](#starting-and-stopping). When another administrator saved the "
-"experiment since you opened it, your changes are kept: saving again "
-"replaces their version, or **Load the stored experiment** starts again "
-"from it. An experiment deleted while you edit it is created again from "
-"your changes. Starting an expired experiment opens the editor, to set a "
-"new expiry first."
+"running. The kind is **Engine** or **Prompt**. A prompt variant adds a "
+"section for the text to add to the system prompt and to the last user "
+"message, each at its start or its end; the table shows that text beside "
+"the target, and starting the experiment shows it in full, with a note "
+"when a researcher wrote it. The route picker offers every route of the "
+"target model, weight-`0` and staging routes included, and says which are "
+"disabled and which serve users. For a router target, the editor names a "
+"route whose endpoint id a route of a model users reach also has, which "
+"the gateway refuses (see [Engine targets](#engine-targets)), and leaves "
+"the Messages API unchecked, since a router target takes none of its "
+"requests; a new experiment copies every API its target serves. An API the"
+" console does not know, saved through a newer gateway, is kept as it is. "
+"The editor checks what it can before saving, and shows the gateway's "
+"reason when a save is refused. A save that runs more, or elsewhere, asks "
+"for your password, or the code or single sign-on your account confirms "
+"with, as described under [Starting and stopping](#starting-and-stopping)."
+" When another administrator saved the experiment since you opened it, "
+"your changes are kept: saving again replaces their version, or **Load the"
+" stored experiment** starts again from it. An experiment deleted while "
+"you edit it is created again from your changes. Starting an expired "
+"experiment opens the editor, to set a new expiry first."
 msgstr ""
 "编辑器把字段分组：实验本身；复制什么以及影子请求改动什么（源模型、类型、影子请求的去向和目标）；抽样；哪些请求，其中包括 "
-"API；上限；以及运行。目前只有 **Engine** 一种类型。路由选择器会列出目标模型的每条路由，包括权重为 `0` 的路由和 staging"
-" 路由，并标明哪些已禁用、哪些正在为用户服务。对于 router 目标，如果它的某条路由与用户可以访问的模型的某条路由使用相同的端点 "
-"ID，编辑器会指出这条路由，因为网关会拒绝这样的目标（见[引擎目标](#engine-targets)），并让 Messages API "
-"保持未勾选，因为 router 目标不接收它的任何请求；新建的实验会复制其目标所服务的每个 API。控制台不认识的 "
+"API；上限；以及运行。类型为 **Engine** 或 "
+"**Prompt**。提示词变体会多出一个部分，用于填写要加到系统提示词和最后一条用户消息中的文字，每段都可以加在开头或结尾；表格在目标旁显示这些文字，启动实验时会完整显示，如果文字由研究人员撰写还会附上说明。路由选择器会列出目标模型的每条路由，包括权重为"
+" `0` 的路由和 staging 路由，并标明哪些已禁用、哪些正在为用户服务。对于 router "
+"目标，如果它的某条路由与用户可以访问的模型的某条路由使用相同的端点 ID，编辑器会指出这条路由，因为网关会拒绝这样的目标（见[引擎目标"
+"](#engine-targets)），并让 Messages API 保持未勾选，因为 router "
+"目标不接收它的任何请求；新建的实验会复制其目标所服务的每个 API。控制台不认识的 "
 "API（由较新的网关保存）会原样保留。编辑器在保存前检查能检查的内容，保存被拒绝时显示网关给出的原因。运行更多请求或改变去向的保存会要求输入你的密码，或你的账号用于确认的验证码或单点登录，见[启动与停止"
 "](#starting-and-stopping)。如果在你打开实验之后另一位管理员保存过它，你的修改会保留：再次保存会替换对方的版本，或者用 "
 "**Load the stored experiment** "
 "从已保存的实验重新开始。编辑期间被删除的实验会根据你的修改重新创建。启动已过期的实验会打开编辑器，先设置新的到期时间。"
 
-#: ../developer/experiments.md:429
+#: ../developer/experiments.md:483
 msgid ""
 "**Results** shows one experiment at a time. Its picker lists every stored"
 " experiment, stopped and expired ones included: running ones first, then "
@@ -1293,46 +1450,46 @@ msgstr ""
 "完整显示两侧；实验保存了文本时，还会显示提示词和两边的回答。选中的版本不是当前版本时会注明，因为实验运行的内容可能已经改变。地址会保留实验、时间窗口和版本（`?experiment=<experiment_id>&window=7d&version=3`），因此链接会打开同样的视图；每个实验的"
 " **Results** 会打开它自己的结果。"
 
-#: ../developer/experiments.md:441
+#: ../developer/experiments.md:495
 msgid "Known limits"
 msgstr "已知限制"
 
-#: ../developer/experiments.md:443
+#: ../developer/experiments.md:497
 msgid ""
 "A request naming an auto model is not copied, so an experiment does not "
 "see the requests auto mode sends to its source model."
 msgstr "指名自动模型的请求不会被复制，因此实验看不到自动模式发往其源模型的请求。"
 
-#: ../developer/experiments.md:445
+#: ../developer/experiments.md:499
 msgid ""
 "A shadow is handled in the gateway's own process and adds about as much "
 "load as the request it copies, so the rate decides what an experiment "
 "costs users in latency."
 msgstr "影子请求在网关自己的进程中处理，带来的负载与它所复制的请求大致相当，因此抽样比例决定了实验让用户在延迟上付出多少。"
 
-#: ../developer/experiments.md:448
+#: ../developer/experiments.md:502
 msgid ""
 "In-flight caps count per process, and the daily caps learn of the other "
 "processes' shadows up to a minute late."
 msgstr "并发上限按进程计算；每日上限得知其他进程的影子请求最多会晚一分钟。"
 
-#: ../developer/experiments.md:450
+#: ../developer/experiments.md:504
 msgid ""
 "With `allow_shared_capacity`, shadows share the key's slots, shared limit"
 " and mutes, or the engine's load, with users' requests."
 msgstr "设置 `allow_shared_capacity` 时，影子请求与用户请求共享 key 的名额、共享上限和静默状态，或共享引擎的负载。"
 
-#: ../developer/experiments.md:452
+#: ../developer/experiments.md:506
 msgid ""
 "A router target's routing state and circuit alerts change with its "
 "shadows, which is why it must be a model only administrators use."
 msgstr "router 目标的路由状态和熔断告警会随它的影子请求而变化，因此它必须是只有管理员使用的模型。"
 
-#: ../developer/experiments.md:454
+#: ../developer/experiments.md:508
 msgid "A shadow fetches again any remote media its request links to."
 msgstr "影子请求会再次获取其请求链接的所有远程媒体。"
 
-#: ../developer/experiments.md:455
+#: ../developer/experiments.md:509
 msgid ""
 "Not copied: embeddings, the playground, `/v1/messages/count_tokens` and "
 "Messages batch items. A `/v1/messages` request the small-call reroute "
@@ -1343,15 +1500,21 @@ msgstr ""
 "批处理条目。小请求改道可能接手的 `/v1/messages` 请求会以 `rerouted` 拒绝，router 目标也不接收 Messages"
 " 请求。"
 
-#: ../developer/experiments.md:459
+#: ../developer/experiments.md:513
 msgid "A staging target keeps what it is sent, under its own account."
 msgstr "staging 目标会以它自己的账户保存发给它的内容。"
 
-#: ../developer/experiments.md:461
+#: ../developer/experiments.md:514
+msgid ""
+"A prompt variant only adds text, to the system prompt or the last user "
+"message; nothing replaces or removes part of a prompt."
+msgstr "提示词变体只能加入文字，加到系统提示词或最后一条用户消息中；不能替换或删除提示词的任何部分。"
+
+#: ../developer/experiments.md:517
 msgid "Admin API"
 msgstr "管理 API"
 
-#: ../developer/experiments.md:463
+#: ../developer/experiments.md:519
 msgid "All behind admin authentication, under `/admin/experiments`:"
 msgstr "都需要管理员认证，位于 `/admin/experiments` 下："
 
@@ -1449,7 +1612,7 @@ msgstr ""
 msgid "One sample, by its shadow's request id, with its text if any was kept"
 msgstr "按影子请求的请求 ID 读取一个样本，如果保存了文本则一并返回"
 
-#: ../developer/experiments.md:476
+#: ../developer/experiments.md:532
 msgid ""
 "An `inactive_reason` is `stopped`, `expired`, `experiments_disabled`, "
 "`variant_unavailable` or `snapshot_stale` (this process has not reloaded "
@@ -1524,3 +1687,15 @@ msgstr ""
 
 #~ msgid "Not copied yet: `/v1/messages`, embeddings and the playground."
 #~ msgstr "尚不复制：`/v1/messages`、embeddings 和 playground。"
+
+#~ msgid ""
+#~ "`system` adds to the system prompt "
+#~ "and `user` to the last user "
+#~ "message; at least one is set, and"
+#~ " the other is `null`. Each is "
+#~ "`{\"at\": \"start\" | \"end\", \"text\": "
+#~ "...}`: 1 to 2,000 characters, not "
+#~ "only whitespace, added exactly as "
+#~ "written. Each API keeps those parts "
+#~ "in its own place:"
+#~ msgstr ""

@@ -47,6 +47,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    prompt_variant,
     reply,
     running_experiment,
     until,
@@ -346,6 +347,50 @@ async def test_a_request_the_target_cannot_serve_is_declined_not_sent():
         await gw.close()
     assert candidate.calls == []
     assert gw.runner.counts == {"declined:capability": 1}
+
+
+async def test_a_request_with_no_place_for_the_prompt_change_is_declined_not_sent():
+    candidate = _candidate()
+    gw = await _gateway(candidate, _experiment(variant=prompt_variant(user="Be concise.")))
+    try:
+        # No user message to add to: a shadow without the change would not be the variant.
+        only_system = _capture({"messages": [{"role": "system", "content": "Sys"}]})
+        assert await _declined(gw, only_system) == "prompt_not_editable"
+    finally:
+        await gw.close()
+    assert candidate.calls == []
+    assert gw.runner.counts == {"declined:prompt_not_editable": 1}
+
+
+async def test_a_prompt_variant_is_sized_with_the_text_it_adds():
+    candidate = Upstream(model_config("candidate", context_length=16), text="B answer")
+    long = prompt_variant(system="Explain every step. " * 20)
+    short = prompt_variant(system="Be concise.")
+    gw = await _gateway(candidate, _experiment(variant=long))
+    try:
+        # "Hi" fits the target's window; with the instruction added, it would not.
+        assert await _declined(gw) == "capability"
+    finally:
+        await gw.close()
+    gw = await _gateway(candidate, _experiment(variant=short))
+    try:
+        capture = _capture()
+        fork = await gw.runner.capture(capture)
+        await gw.shadows_end()
+        gw.runner.observe_log(fork, "req_1", _row())
+        gw.runner.primary_ended(fork)
+    finally:
+        await gw.close()
+    # The copy point read the change, and left the body the user's handler reads alone.
+    assert capture.body["messages"] == _MESSAGES
+    [call] = candidate.calls
+    assert [(m["role"], m["content"]) for m in call["messages"]] == [
+        ("system", "Be concise."),
+        ("user", "Hi"),
+    ]
+    [paired] = gw.store.merged().values()
+    assert paired.variant_kind == "prompt"
+    assert (paired.target_mode, paired.target_model) == ("route", MODEL)
 
 
 async def test_a_target_gone_since_the_save_declines_samples():

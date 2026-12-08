@@ -3197,15 +3197,16 @@ ExperimentSurface = Literal["chat", "completions", "responses", "messages"]
 
 
 class ExperimentTargetSpec(BaseModel):
-    """Where an engine variant sends the shadow.
+    """Where an engine or a prompt variant sends the shadow.
 
     ``route``: the route ``route_id`` of ``model``, whatever its weight. Without
-    a ``route_id`` (only for a model other than the source), each shadow takes
-    a weighted pick among that model's routes with a weight above 0.
-    ``router``: ``model``'s own router picks, as for that model's own traffic;
-    ``model`` must then be another model, one only administrators may use, whose
-    routes share no endpoint id with a route users reach. A router target takes
-    no Messages requests: that API is served without a router.
+    a ``route_id`` (for an engine variant, only for a model other than the
+    source), each shadow takes a weighted pick among that model's routes with a
+    weight above 0. ``router``: ``model``'s own router picks, as for that
+    model's own traffic; ``model`` must then be another model, one only
+    administrators may use, whose routes share no endpoint id with a route
+    users reach. A router target takes no Messages requests: that API is served
+    without a router.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3215,17 +3216,35 @@ class ExperimentTargetSpec(BaseModel):
     route_id: str | None = None
 
 
-class ExperimentVariantSpec(BaseModel):
-    """What the shadow changes: a kind, and that kind's fields.
+class ExperimentPromptEditSpec(BaseModel):
+    """Text a prompt variant adds to one part of the shadow's prompt.
 
-    ``engine``, the one kind so far, sends the shadow to ``target``; everything
-    before the upstream call runs as it did for the user's request.
+    ``at``: ``start`` or ``end`` of what that part already says. ``text``: 1 to
+    2,000 characters, not only whitespace, added as written.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["engine"]
+    at: Literal["start", "end"]
+    text: str
+
+
+class ExperimentVariantSpec(BaseModel):
+    """What the shadow changes: a kind, and that kind's fields.
+
+    ``engine`` sends the shadow to ``target``; everything before the upstream
+    call runs as it did for the user's request. ``prompt`` also adds text to
+    the shadow's prompt: ``system`` to its system prompt, ``user`` to its last
+    user message, at least one of them; an ``engine`` variant sets neither.
+    Where each API keeps those parts is in ``docs/developer/experiments.md``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["engine", "prompt"]
     target: ExperimentTargetSpec
+    system: ExperimentPromptEditSpec | None = None
+    user: ExperimentPromptEditSpec | None = None
 
 
 class ExperimentFiltersSpec(BaseModel):
@@ -3723,6 +3742,7 @@ __all__ = [
     "ExperimentMetric",
     "ExperimentOutcomes",
     "ExperimentPrimaryArm",
+    "ExperimentPromptEditSpec",
     "ExperimentSample",
     "ExperimentSampleText",
     "ExperimentSamplesResponse",

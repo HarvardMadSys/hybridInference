@@ -6,7 +6,9 @@
 model the request names, samples the request, applies the experiment's
 filters, plans where its variant serves the shadow, and checks the backoff and
 the caps; then it starts the shadow, or opens the sample as *declined* with
-the reason, and returns the sample's mark. It never raises, and it awaits
+the reason, and returns the sample's mark. A prompt variant's sample is sized
+with its prompt changed, and declined when the request has no place for the
+change (``prompt_not_editable``). It never raises, and it awaits
 nothing but a cached setting.
 
 The shadow is a task of its own, in a context of its own
@@ -50,6 +52,7 @@ from serving.config.experiments import (
     MAX_IN_FLIGHT_KEY,
     SHARED_CAPACITY_MAX_IN_FLIGHT,
     SURFACE_MESSAGES,
+    PromptVariant,
     inactive_reason,
 )
 from serving.experiments import observe
@@ -69,6 +72,7 @@ from serving.experiments.filters import (
     requested_stream,
 )
 from serving.experiments.pairs import PairRegistry
+from serving.experiments.prompts import PromptNotEditable, change_messages, change_prompt
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
@@ -407,10 +411,21 @@ class ExperimentRunner:
             # A body its own execution refuses: the request has no answer to compare.
             self.counts["unreadable_body"] += 1
             return None
+        prompt = experiment.variant if isinstance(experiment.variant, PromptVariant) else None
+        prompt_decline: str | None = None
+        if prompt is not None:
+            try:
+                needs = self._shadow_needs(capture, prompt, needs)
+            except PromptNotEditable:
+                # Run with half of the change, or none, it would not be the variant.
+                prompt_decline = "prompt_not_editable"
+            except Exception:
+                self.counts["unreadable_body"] += 1
+                return None
         plan = plan_engine(
             experiment, check, unit, needs, router=self._router, registry=self._registry
         )
-        reason = plan.decline
+        reason = prompt_decline or plan.decline
         if (
             reason is None
             and capture.surface == SURFACE_MESSAGES
@@ -500,6 +515,7 @@ class ExperimentRunner:
                     variant_kind=variant.kind,
                     request_id=shadow_id,
                 ),
+                prompt=prompt,
             )
             services = shadow_services(
                 self._live, dispatch, batch=capture.batch is not None, surface=capture.surface
@@ -569,6 +585,35 @@ class ExperimentRunner:
         )
         streams = await self._streams_upstream(capture, route, features.stream, params)
         return messages, request_needs(messages, params, streams=streams)
+
+    def _shadow_needs(
+        self, capture: Capture, prompt: PromptVariant, needs: RequestNeeds
+    ) -> RequestNeeds:
+        """What the request asks of its route once its prompt carries *prompt*'s change.
+
+        As *needs*, but with the prompt sized again, the added text included, so a
+        target is not sent a prompt past its context window. Changes nothing it
+        reads: the user's handler reads the same body next.
+
+        Raises:
+            PromptNotEditable: The request has no place for the change.
+        """
+        if capture.surface == SURFACE_MESSAGES:
+            prompt_text, tools = prefill_inputs(
+                change_prompt(SURFACE_MESSAGES, capture.body, prompt)
+            )
+            return dataclasses.replace(
+                needs, context_tokens=estimate_prefill_tokens(prompt_text, tools=tools)
+            )
+        if capture.legacy_prompt:
+            # Its prompt is served as one user message, which the shadow changes.
+            messages, params = request_messages(capture.surface, capture.body, legacy_prompt=True)
+            messages = change_messages(messages, prompt)
+        else:
+            messages, params = request_messages(
+                capture.surface, change_prompt(capture.surface, capture.body, prompt)
+            )
+        return request_needs(messages, params, streams=needs.streams)
 
     async def _streams_upstream(
         self, capture: Capture, route: Any, requested: bool, params: Mapping[str, Any]

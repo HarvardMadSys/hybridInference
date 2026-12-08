@@ -3399,12 +3399,13 @@ export async function clearOffloadRoute(modelId: string): Promise<ModelOffloadRo
 const EXPERIMENTS_PATH = '/admin/experiments';
 
 /**
- * Where an engine variant sends the shadow. `route`: the route `route_id` of
- * `model`, whatever its weight; without a `route_id` (only for a model other
- * than the source) each shadow takes a weighted pick among the model's routes
- * with a weight above 0. `router`: `model`'s own router picks, as for its own
- * traffic; `model` must then be another model, one only administrators may
- * use, none of whose routes shares an endpoint id with a route users reach.
+ * Where an engine or a prompt variant sends the shadow. `route`: the route
+ * `route_id` of `model`, whatever its weight; without a `route_id` (for an
+ * engine variant, only for a model other than the source) each shadow takes a
+ * weighted pick among the model's routes with a weight above 0. `router`:
+ * `model`'s own router picks, as for its own traffic; `model` must then be
+ * another model, one only administrators may use, none of whose routes shares
+ * an endpoint id with a route users reach.
  */
 export interface ExperimentTarget {
   mode: 'route' | 'router';
@@ -3412,14 +3413,33 @@ export interface ExperimentTarget {
   route_id: string | null;
 }
 
+/** The longest text a prompt variant adds to one part of the prompt. */
+export const MAX_PROMPT_EDIT_CHARS = 2000;
+
+/**
+ * Text a prompt variant adds to one part of the shadow's prompt, at the
+ * `start` or the `end` of what that part already says: 1 to
+ * {@link MAX_PROMPT_EDIT_CHARS} characters, not only whitespace, kept as
+ * written.
+ */
+export interface ExperimentPromptEdit {
+  at: 'start' | 'end';
+  text: string;
+}
+
 /**
  * What an experiment's shadow changes: a kind, and that kind's fields.
- * `engine`, the one kind so far, sends the shadow to `target`; everything
- * before the upstream call runs as it did for the user's request.
+ * `engine` sends the shadow to `target`; everything before the upstream call
+ * runs as it did for the user's request. `prompt` also adds text to the
+ * shadow's prompt: `system` to its system prompt, `user` to its last user
+ * message, at least one of them; the user's request runs as they sent it. An
+ * `engine` variant sets neither (the gateway answers both as `null`).
  */
 export interface ExperimentVariant {
-  kind: 'engine';
+  kind: 'engine' | 'prompt';
   target: ExperimentTarget;
+  system?: ExperimentPromptEdit | null;
+  user?: ExperimentPromptEdit | null;
 }
 
 export type ExperimentSampleBy = 'conversation' | 'caller' | 'request';

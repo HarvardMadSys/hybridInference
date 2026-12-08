@@ -11,6 +11,8 @@ as a deployment configures it. They cover:
   set and an administrator's filters kept, and is refused while the stored
   experiment runs, while the deployment asks no research consent, and past
   the research platform's share of experiments;
+- that a proposal may add text to its shadows' prompts, stored as a prompt
+  variant under the same policy, and reads back what it adds;
 - that stopping and deleting work as in Admin, audited as a service;
 - that what the platform reads is an allowlist: sentinel values in every
   field it must not see appear nowhere in what it gets;
@@ -47,6 +49,8 @@ from serving.config.experiments import (
     ExperimentCaps,
     ExperimentFilters,
     ExperimentResolver,
+    PromptEdit,
+    PromptVariant,
     decode_experiment,
     encode_experiment,
     setting_key,
@@ -58,6 +62,7 @@ from serving.schemas_admin import (
     ExperimentFiltersSpec,
     ExperimentItem,
     ExperimentPrimaryArm,
+    ExperimentPromptEditSpec,
     ExperimentSample,
     ExperimentSampleText,
     ExperimentShadowArm,
@@ -71,6 +76,8 @@ from serving.servers.routers import experiment_control as control, research, res
 from serving.servers.routers.research_schemas import (
     ResearchExperiment,
     ResearchPrimaryArm,
+    ResearchPromptEditView,
+    ResearchPromptView,
     ResearchSample,
     ResearchShadowArm,
     ResearchSummary,
@@ -664,6 +671,70 @@ async def test_a_proposal_is_stored_stopped_with_the_research_policy(api):
     assert audited["actor"].type == "service" and audited["actor"].id is None
     assert audited["details"]["credential_id"] == "openeval-1"
     assert audited["target"].id == "oe-study"
+
+
+async def test_a_proposal_may_change_the_shadows_prompt(api):
+    prompt = {
+        "system": {"at": "start", "text": "Answer formally."},
+        "user": {"at": "end", "text": "Be concise."},
+    }
+
+    response = await api.client.put(
+        f"{BASE}/experiments/oe-study", headers=AUTH, json=_proposal(prompt=prompt)
+    )
+
+    assert response.status_code == 200, response.text
+    stored = api.stored()
+    assert stored.variant == PromptVariant(
+        EngineTarget(mode="route", model=LAB, route_id="lab"),
+        system=PromptEdit(at="start", text="Answer formally."),
+        user=PromptEdit(at="end", text="Be concise."),
+    )
+    # The research policy holds for a prompt experiment as for any.
+    assert (stored.state, stored.store_text, stored.allow_shared_capacity, stored.priority) == (
+        "stopped",
+        False,
+        False,
+        "lowest",
+    )
+    assert stored.filters.research_consent_only is True
+    body = response.json()
+    assert (body["variant_kind"], body["prompt"]) == ("prompt", prompt)
+    assert _audited(api)["action"] == "experiments.create"
+
+    # A replacement without one sends the shadows the user's own prompt again.
+    again = await api.client.put(
+        f"{BASE}/experiments/oe-study", headers=AUTH, json=_proposal(expected_version=1)
+    )
+
+    assert again.status_code == 200, again.text
+    assert api.stored().variant == EngineVariant(
+        EngineTarget(mode="route", model=LAB, route_id="lab")
+    )
+    assert (again.json()["variant_kind"], again.json()["prompt"]) == ("engine", None)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "status", "says"),
+    [
+        ({}, 400, "adds text to the system prompt"),
+        ({"user": {"at": "end", "text": " \n "}}, 400, "only whitespace"),
+        ({"user": {"at": "end", "text": "x" * 2001}}, 400, "at most 2000 characters"),
+        ({"user": {"at": "middle", "text": "x"}}, 422, None),
+        ({"user": {"text": "Be concise."}}, 422, None),
+        ({"user": {"at": "end", "text": "x", "replace": True}}, 422, None),
+        ({"user": {"at": "end", "text": "x"}, "temperature": 0}, 422, None),
+    ],
+)
+async def test_a_prompt_change_must_add_text_somewhere_known(api, prompt, status, says):
+    response = await api.client.put(
+        f"{BASE}/experiments/oe-study", headers=AUTH, json=_proposal(prompt=prompt)
+    )
+
+    assert response.status_code == status, response.text
+    if says is not None:
+        assert says in response.text
+    assert api.rows == {}
 
 
 @pytest.mark.parametrize(
@@ -1498,6 +1569,24 @@ def test_an_items_projection_carries_nothing_denied():
     assert projected.updated_by == "administrator"
     assert projected.filters.surfaces == ["chat"]
     assert projected.spend_today is not None and projected.spend_today.copied == 3
+    assert (projected.variant_kind, projected.prompt) == ("engine", None)
+
+
+def test_a_prompt_experiments_projection_carries_its_change():
+    item = _admin_item()
+    item.variant = ExperimentVariantSpec(
+        kind="prompt",
+        target=ExperimentTargetSpec(mode="route", model=LAB, route_id="lab"),
+        user=ExperimentPromptEditSpec(at="end", text="Be concise."),
+    )
+
+    projected = project_experiment(item, platform_prefix=research.PLATFORM_PREFIX)
+
+    assert projected.variant_kind == "prompt"
+    assert projected.prompt == ResearchPromptView(
+        user=ResearchPromptEditView(at="end", text="Be concise.")
+    )
+    assert _leaks(projected.model_dump(mode="json")) == []
 
 
 def test_a_samples_projection_carries_nothing_denied():
@@ -1652,4 +1741,8 @@ def test_the_allowlists_are_these_fields():
     assert {"salt", "created_by", "shadow_endpoints", "isolation_breaches"}.isdisjoint(
         ResearchExperiment.model_fields
     )
+    # What a prompt experiment's shadows add to the prompt: the experiment's own text.
+    assert {"variant_kind", "prompt"} <= set(ResearchExperiment.model_fields)
+    assert set(ResearchPromptView.model_fields) == {"system", "user"}
+    assert set(ResearchPromptEditView.model_fields) == {"at", "text"}
     assert "breakdowns" in ResearchSummary.model_fields

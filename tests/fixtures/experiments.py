@@ -28,6 +28,8 @@ from serving.config.experiments import (
     ExperimentCaps,
     ExperimentFilters,
     ExperimentRecord,
+    PromptEdit,
+    PromptVariant,
 )
 from serving.experiments.runner import ExperimentRunner
 from serving.experiments.shadow import LiveServices
@@ -56,6 +58,21 @@ def engine_variant(
 ) -> EngineVariant:
     """An engine variant sending the shadow to *model*'s route *route_id*, or its router."""
     return EngineVariant(EngineTarget(mode=mode, model=model, route_id=route_id))
+
+
+def prompt_variant(
+    *,
+    system: str | None = None,
+    user: str | None = None,
+    at: str = "end",
+    route_id: str | None = CANDIDATE,
+) -> PromptVariant:
+    """A prompt variant adding *system* and *user* at *at*, its shadows sent to ``chat-a``'s *route_id*."""
+    return PromptVariant(
+        EngineTarget(mode="route", model=MODEL, route_id=route_id),
+        system=None if system is None else PromptEdit(at=at, text=system),
+        user=None if user is None else PromptEdit(at=at, text=user),
+    )
 
 
 def experiment(**changes: Any) -> Experiment:

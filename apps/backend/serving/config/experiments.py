@@ -9,9 +9,11 @@ see, pay or wait for.
 
 A variant's *kind* names the part of the gateway it changes. Each kind is one
 class in :data:`VARIANT_KINDS`, which reads and writes its stored form and
-checks itself against the rest of the experiment. One kind exists: ``engine``
+checks itself against the rest of the experiment. Two kinds exist: ``engine``
 (:class:`EngineVariant`) sends the shadow to another route, to another model's
-routes, or through another model's router.
+routes, or through another model's router; ``prompt`` (:class:`PromptVariant`)
+adds text to the shadow's system prompt or last user message before it runs,
+and sends it to an engine target as ``engine`` does.
 
 Each experiment is one ``site_settings`` row, ``experiment:<experiment_id>``,
 holding the JSON :func:`encode_experiment` writes. :func:`decode_experiment`
@@ -95,9 +97,13 @@ MAX_MODEL_CHARS = 256
 MAX_NAME_CHARS = 120
 MAX_NOTES_CHARS = 2000
 MAX_PROMPT_CHARS_LIMIT = 100_000_000
+#: The longest text a prompt variant adds to one part of the prompt.
+MAX_PROMPT_EDIT_CHARS = 2000
 
 #: How an engine variant picks the upstream (:class:`EngineTarget`).
 MODES = ("route", "router")
+#: Where a prompt variant puts its text in the part of the prompt it changes (:class:`PromptEdit`).
+PROMPT_EDIT_PLACES = ("start", "end")
 #: The APIs whose requests an experiment can run in shadow: ``chat``
 #: (``/v1/chat/completions``), ``completions`` (``/v1/completions`` and
 #: ``/completion``), ``responses`` (``/v1/responses``) and ``messages``
@@ -233,6 +239,33 @@ class EngineTarget:
 
 _ENGINE_VARIANT_KEYS = frozenset({"kind", "target"})
 _ENGINE_TARGET_KEYS = frozenset({"mode", "model", "route_id"})
+_PROMPT_VARIANT_KEYS = frozenset({"kind", "target", "system", "user"})
+_PROMPT_EDIT_KEYS = frozenset({"at", "text"})
+
+
+def _target_surfaces(target: EngineTarget) -> tuple[str, ...]:
+    """The APIs a shadow sent to *target* can serve: all but Messages for a router target."""
+    if target.mode == "router":
+        return tuple(surface for surface in SURFACES if surface != SURFACE_MESSAGES)
+    return SURFACES
+
+
+def _refuse_unserved(target: EngineTarget, surfaces: Iterable[str]) -> None:
+    unserved = sorted(set(surfaces) - set(_target_surfaces(target)))
+    if unserved:
+        _fail(
+            f"a {target.mode} target cannot take requests from: {', '.join(unserved)}. "
+            "The Messages API is served without a router"
+        )
+
+
+def _encode_target(target: EngineTarget) -> dict[str, Any]:
+    return {"mode": target.mode, "model": target.model, "route_id": target.route_id}
+
+
+def _decode_target(payload: Any) -> EngineTarget:
+    target = _object(payload, "variant.target", _ENGINE_TARGET_KEYS)
+    return EngineTarget(mode=target["mode"], model=target["model"], route_id=target["route_id"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,9 +290,7 @@ class EngineVariant:
         Every API, but a router target cannot serve Messages requests: the
         Messages execution picks its own route and calls no router.
         """
-        if self.target.mode == "router":
-            return tuple(surface for surface in SURFACES if surface != SURFACE_MESSAGES)
-        return SURFACES
+        return _target_surfaces(self.target)
 
     def check(self, source_model: str, surfaces: Iterable[str] = ()) -> None:
         """Refuse a target that would only repeat the user's own dispatch, or cannot serve an API.
@@ -272,12 +303,7 @@ class EngineVariant:
             ValueError: A router target on the source model or taking Messages
                 requests, or a target on the source model that names no route.
         """
-        unserved = sorted(set(surfaces) - set(self.surfaces()))
-        if unserved:
-            _fail(
-                f"a {self.target.mode} target cannot take requests from: {', '.join(unserved)}. "
-                "The Messages API is served without a router"
-            )
+        _refuse_unserved(self.target, surfaces)
         if self.target.model != source_model:
             return
         if self.target.mode == "router":
@@ -287,35 +313,132 @@ class EngineVariant:
 
     def encode(self) -> dict[str, Any]:
         """The stored form: the kind and the target."""
-        return {
-            "kind": self.kind,
-            "target": {
-                "mode": self.target.mode,
-                "model": self.target.model,
-                "route_id": self.target.route_id,
-            },
-        }
+        return {"kind": self.kind, "target": _encode_target(self.target)}
 
     @classmethod
     def decode(cls, payload: Mapping[str, Any]) -> EngineVariant:
         """Read the stored form back, as strictly as :func:`decode_experiment` reads a row."""
         _object(payload, "variant", _ENGINE_VARIANT_KEYS)
-        target = _object(payload["target"], "variant.target", _ENGINE_TARGET_KEYS)
-        return cls(
-            target=EngineTarget(
-                mode=target["mode"], model=target["model"], route_id=target["route_id"]
+        return cls(target=_decode_target(payload["target"]))
+
+
+@dataclass(frozen=True, slots=True)
+class PromptEdit:
+    """Text a prompt variant adds to one part of the shadow's prompt, and where.
+
+    ``at`` is ``start`` or ``end`` (:data:`PROMPT_EDIT_PLACES`): the text goes
+    before or after what that part already says. ``text`` is kept exactly as
+    written. :class:`PromptVariant` checks both, naming the part.
+    """
+
+    at: str
+    text: str
+
+
+def _check_edit(edit: Any, name: str) -> None:
+    """Refuse an edit that is not one, puts its text nowhere known, or adds no text."""
+    if edit is None:
+        return
+    if not isinstance(edit, PromptEdit):
+        _fail(f"{name} must be a PromptEdit")
+    _choice(edit.at, f"{name}.at", PROMPT_EDIT_PLACES)
+    _text(edit.text, f"{name}.text", MAX_PROMPT_EDIT_CHARS)
+    if not edit.text.strip():
+        _fail(f"{name}.text must not be only whitespace")
+
+
+def _encode_edit(edit: PromptEdit | None) -> dict[str, Any] | None:
+    return None if edit is None else {"at": edit.at, "text": edit.text}
+
+
+def _decode_edit(payload: Any, name: str) -> PromptEdit | None:
+    if payload is None:
+        return None
+    edit = _object(payload, name, _PROMPT_EDIT_KEYS)
+    return PromptEdit(at=edit["at"], text=edit["text"])
+
+
+@dataclass(frozen=True, slots=True)
+class PromptVariant:
+    """Add text to the shadow's prompt, and send the shadow to an engine target.
+
+    ``system`` adds its text to the system prompt and ``user`` to the last user
+    message; at least one is set. Only the shadow's prompt changes. The user's
+    request runs as they sent it, and its outcome is the control the shadow's
+    is compared with. Where each API keeps those parts of a prompt, and how the
+    text joins them, is :mod:`serving.experiments.prompts`.
+
+    ``target`` is an engine variant's, with its rules, but for one: a route
+    target on the source model may name no route. Each shadow then takes a
+    weighted pick among the source's own routes, which for an engine variant
+    would be an A/A test, but here the prompt differs.
+    """
+
+    kind: ClassVar[str] = "prompt"
+
+    target: EngineTarget
+    system: PromptEdit | None = None
+    user: PromptEdit | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.target, EngineTarget):
+            _fail("variant.target must be an EngineTarget")
+        _check_edit(self.system, "variant.system")
+        _check_edit(self.user, "variant.user")
+        if self.system is None and self.user is None:
+            _fail(
+                "a prompt variant adds text to the system prompt (variant.system), "
+                "the last user message (variant.user), or both"
             )
+
+    def surfaces(self) -> tuple[str, ...]:
+        """The APIs whose requests a shadow of this variant can serve, as for an engine variant."""
+        return _target_surfaces(self.target)
+
+    def check(self, source_model: str, surfaces: Iterable[str] = ()) -> None:
+        """Refuse a target that cannot serve an API, or a router target on the source model.
+
+        Args:
+            source_model: The model whose requests the experiment copies.
+            surfaces: The APIs whose requests it takes (``filters.surfaces``).
+
+        Raises:
+            ValueError: A router target on the source model or taking Messages requests.
+        """
+        _refuse_unserved(self.target, surfaces)
+        if self.target.model == source_model and self.target.mode == "router":
+            _fail("a router target must be another model than the source")
+
+    def encode(self) -> dict[str, Any]:
+        """The stored form: the kind, the target and both edits, an edit not set as null."""
+        return {
+            "kind": self.kind,
+            "target": _encode_target(self.target),
+            "system": _encode_edit(self.system),
+            "user": _encode_edit(self.user),
+        }
+
+    @classmethod
+    def decode(cls, payload: Mapping[str, Any]) -> PromptVariant:
+        """Read the stored form back, as strictly as :func:`decode_experiment` reads a row."""
+        _object(payload, "variant", _PROMPT_VARIANT_KEYS)
+        return cls(
+            target=_decode_target(payload["target"]),
+            system=_decode_edit(payload["system"], "variant.system"),
+            user=_decode_edit(payload["user"], "variant.user"),
         )
 
 
 #: The variants an experiment may hold. A new kind joins this union and
 #: :data:`VARIANT_KINDS`.
-Variant: TypeAlias = EngineVariant
+Variant: TypeAlias = EngineVariant | PromptVariant
 
 #: Every kind of variant, by the name stored in ``variant.kind``. A stored kind
 #: missing here makes the experiment unreadable, so a process never runs a kind
 #: it does not know.
-VARIANT_KINDS: Mapping[str, type[Variant]] = MappingProxyType({EngineVariant.kind: EngineVariant})
+VARIANT_KINDS: Mapping[str, type[Variant]] = MappingProxyType(
+    {EngineVariant.kind: EngineVariant, PromptVariant.kind: PromptVariant}
+)
 
 
 def decode_variant(payload: Any) -> Variant:

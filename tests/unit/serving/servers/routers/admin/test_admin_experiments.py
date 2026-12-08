@@ -41,6 +41,8 @@ from serving.config.experiments import (
     ExperimentCaps,
     ExperimentFilters,
     ExperimentResolver,
+    PromptEdit,
+    PromptVariant,
     decode_experiment,
     encode_experiment,
     setting_key,
@@ -368,6 +370,15 @@ def _engine(mode: str, model: str, route_id: str | None = None) -> dict[str, Any
     return {"kind": "engine", "target": target}
 
 
+def _prompt(model: str = MODEL, route_id: str | None = "candidate", **edits: Any) -> dict[str, Any]:
+    """A prompt variant as a save sends it: a route target, and *edits* (``system``, ``user``)."""
+    return {**_engine("route", model, route_id), "kind": "prompt", **edits}
+
+
+#: The change a prompt variant makes in these tests: "Be concise." after the user's message.
+CONCISE = {"at": "end", "text": "Be concise."}
+
+
 def _body(**changes: Any) -> dict[str, Any]:
     """A save of experiment ``cand``: a tenth of ``chat-a``'s requests to its unweighted candidate."""
     body: dict[str, Any] = {
@@ -529,6 +540,8 @@ async def test_starting_an_experiment_is_confirmed_by_the_signed_in_administrato
         ({"rate": 0.9}, "rate"),
         ({"store_text": True}, "text"),
         ({"variant": _engine("route", MODEL, "staging")}, "variant"),
+        # The same target, its shadows asked something else.
+        ({"variant": _prompt(user=CONCISE)}, "variant"),
         ({"priority": "faithful"}, "priority"),
         ({"caps": {"max_in_flight": 8}}, "caps"),
         ({"filters": {"source": "any"}}, "filters"),
@@ -973,11 +986,76 @@ async def test_a_variant_of_an_unknown_kind_is_refused(api):
     response = await api.client.put(
         f"{PATH}/cand",
         headers=ADMIN_TOKEN,
-        json=_body(variant={"kind": "prompt", "target": {"mode": "route", "model": MODEL}}),
+        json=_body(variant={"kind": "request", "target": {"mode": "route", "model": MODEL}}),
     )
 
     assert response.status_code == 422, response.text
     assert api.rows == {}
+
+
+async def test_a_prompt_variant_is_saved_and_shown_with_its_change(console_admin):
+    api = console_admin
+    variant = _prompt(system={"at": "start", "text": "Answer formally."}, user=CONCISE)
+
+    item = await _start(api, variant=variant)
+
+    assert item["variant"] == {
+        "kind": "prompt",
+        "target": {"mode": "route", "model": MODEL, "route_id": "candidate"},
+        "system": {"at": "start", "text": "Answer formally."},
+        "user": {"at": "end", "text": "Be concise."},
+    }
+    assert item["variant_problem"] is None
+    assert api.stored().variant == PromptVariant(
+        EngineTarget(mode="route", model=MODEL, route_id="candidate"),
+        system=PromptEdit(at="start", text="Answer formally."),
+        user=PromptEdit(at="end", text="Be concise."),
+    )
+    # An engine variant is shown as ever, without edits to the prompt.
+    engine = await _start(api, "engine-only")
+    assert (engine["variant"]["system"], engine["variant"]["user"]) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("variant", "status", "message"),
+    [
+        (_prompt(), 400, "adds text to the system prompt"),
+        (_prompt(user={"at": "end", "text": " \n "}), 400, "variant.user.text must not be only"),
+        (_prompt(user={"at": "end", "text": "x" * 2001}), 400, "at most 2000 characters"),
+        (_prompt(system={"at": "middle", "text": "x"}), 422, "start"),
+        (_prompt(user={"text": "x"}), 422, "at"),
+        ({**_engine("route", MODEL, "candidate"), "user": CONCISE}, 400, "changes no prompt"),
+    ],
+)
+async def test_a_prompt_change_must_add_text_somewhere_known(api, variant, status, message):
+    response = await api.client.put(
+        f"{PATH}/cand", headers=ADMIN_TOKEN, json=_body(variant=variant)
+    )
+
+    assert response.status_code == status, response.text
+    assert message in response.text
+    assert api.rows == {}
+
+
+async def test_a_prompt_variant_may_run_on_the_sources_own_routes_sharing_their_capacity(
+    console_admin,
+):
+    api = console_admin
+    own = _prompt(route_id=None, user=CONCISE)
+
+    refused = await api.client.put(f"{PATH}/cand", json=_body(state="running", variant=own))
+    # An engine variant there would repeat the user's own dispatch.
+    same = await api.client.put(
+        f"{PATH}/cand", json=_body(state="running", variant=_engine("route", MODEL))
+    )
+    item = await _start(api, variant=own, allow_shared_capacity=True)
+
+    assert refused.status_code == 422, refused.text
+    assert "already serves users" in refused.json()["detail"]
+    assert same.status_code == 400, same.text
+    assert "needs the route_id" in same.json()["detail"]
+    assert item["variant_problem"] is None
+    assert item["shadow_endpoints"] == [f"{MODEL}:primary"]
 
 
 async def test_shared_capacity_is_accepted_when_asked_for_and_caps_the_copies(console_admin):
@@ -1632,6 +1710,25 @@ async def test_no_save_of_a_research_experiment_breaks_its_policy(console_admin,
     assert response.status_code == 422, response.text
     assert "research policy" in response.json()["detail"]
     assert console_admin.stored("oe-study").state == "stopped"
+
+
+async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin):
+    change = PromptVariant(
+        EngineTarget(mode="route", model=LAB, route_id="lab"),
+        user=PromptEdit(at="end", text="Be concise."),
+    )
+    console_admin.seed(_research(variant=change))
+
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study",
+        json=_research_body(
+            variant=_prompt(LAB, "lab", user=CONCISE), state="running", password=PASSWORD
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert console_admin.stored("oe-study").variant == change
+    assert response.json()["variant"]["user"] == CONCISE
 
 
 async def test_an_administrator_stops_and_deletes_a_research_experiment(api):
