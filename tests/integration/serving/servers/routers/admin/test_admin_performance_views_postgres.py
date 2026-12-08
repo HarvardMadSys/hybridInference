@@ -323,7 +323,10 @@ _ALL_VISIBLE_TIMEOUT_S = 10
 _VISIBILITY_SQL = (
     "SELECT c.relallvisible, c.relpages, "
     "(SELECT max(age(backend_xmin)) FROM pg_stat_activity "
-    "WHERE datname = current_database() AND pid <> pg_backend_pid()) AS oldest_xmin_age "
+    "WHERE datname = current_database() AND pid <> pg_backend_pid()) AS oldest_xmin_age, "
+    "(SELECT count(*) FROM pg_prepared_xacts) AS prepared_xacts, "
+    "(SELECT max(greatest(age(xmin), age(catalog_xmin))) FROM pg_replication_slots) "
+    "AS oldest_slot_xmin_age "
     "FROM pg_class c WHERE c.oid = 'api_logs'::regclass"
 )
 
@@ -372,8 +375,8 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
             )
             if not all_visible:
                 await asyncio.sleep(0.05)
-        await conn.execute("ANALYZE api_logs")
         visibility = await conn.fetchrow(_VISIBILITY_SQL)
+        await conn.execute("ANALYZE api_logs")
     clauses, params, _ = metrics._build_recent_requests_filters(
         days=7, source=source, batch_id=batch_id
     )
