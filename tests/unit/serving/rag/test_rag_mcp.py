@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -149,6 +150,7 @@ def test_search_docs_sends_the_caller_to_the_embedding_gateway(client, monkeypat
     seen = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
         seen["obo"] = request.headers.get("x-on-behalf-of")
         return httpx.Response(200, json={"data": [{"embedding": [1.0, 0.0]}]})
 
@@ -157,10 +159,11 @@ def test_search_docs_sends_the_caller_to_the_embedding_gateway(client, monkeypat
     def mock_client(*args, **kwargs):
         return real_client(*args, **kwargs, transport=httpx.MockTransport(handler))
 
-    monkeypatch.setattr(rag_module.httpx, "AsyncClient", mock_client)
+    rag_httpx = SimpleNamespace(**{**vars(httpx), "AsyncClient": mock_client})
+    monkeypatch.setattr(rag_module, "httpx", rag_httpx)
     result = _call(client, "search_docs", {"query": "coding"})
     assert result["isError"] is False
-    assert seen["obo"] == "u1"
+    assert seen == {"url": "http://gw.test/v1/embeddings", "obo": "u1"}
 
 
 @pytest.mark.parametrize(
