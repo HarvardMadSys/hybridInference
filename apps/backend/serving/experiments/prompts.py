@@ -14,18 +14,28 @@ completions   messages (``start``: the first one,
               ``system`` message
 Responses     ``instructions``                            ``input`` when it is a string, else
                                                           its last ``user`` message item
-Messages      ``system``                                  the last ``user`` turn
+Messages      ``system``                                  the last ``user`` turn that is not
+                                                          made only of ``tool_result`` blocks
 ============  ==========================================  ======================================
 
-A ``/v1/completions`` request is changed as the chat request it is served as,
-once its prompt is one user message
+The last user message is the last one a person wrote, on every API. Answers
+to tool calls are not: chat's ``tool`` messages and Responses'
+``function_call_output`` items have other roles, and a Messages ``user`` turn
+made only of ``tool_result`` blocks is passed over too. A run of tool calls
+therefore leaves the change on the message that started it, the same in every
+request of the run, as a prompt cache needs, and the next message the person
+writes takes it over. A ``/v1/completions`` request is changed as the chat
+request it is served as, once its prompt is one user message
 (``serving.servers.routers.compat.legacy_prompt_to_chat``).
 
 Text is joined to the added text by a blank line (:data:`SEPARATOR`), and an
 empty part of the prompt becomes the added text. Content made of parts, such
 as text beside an image, gets the added text as a part of its own: a ``text``
 part, or ``input_text`` for Responses. In a Messages user turn, a ``start``
-part goes after the turn's ``tool_result`` blocks, which must come first.
+part goes after the turn's ``tool_result`` blocks, which must come first. A
+chat request without a system prompt gets a ``system`` message, which a model
+whose chat template takes no ``system`` role answers with an error, counted
+against the target like any other.
 
 :func:`change_prompt` never changes what it is given. It copies the body, and
 every list and message on the way to what it changes, so the copy point can
@@ -40,7 +50,7 @@ It imports nothing from the servers, and nothing in ``routing`` or
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from serving.config.experiments import SURFACE_MESSAGES
@@ -101,13 +111,30 @@ def _changed_content(
     raise PromptNotEditable(f"{what} has no text or list of parts")
 
 
-def _last_index(items: list[Any], role: str, *, responses: bool = False) -> int | None:
-    """Where the last item with *role* is; for Responses, only a message item counts."""
+def _is_message_item(item: dict[str, Any]) -> bool:
+    """Whether a Responses ``input`` item is a message, not a tool call or its output."""
+    return item.get("type", "message") == "message"
+
+
+def _is_persons_turn(turn: dict[str, Any]) -> bool:
+    """Whether a Messages ``user`` turn holds more than answers to tool calls."""
+    content = turn.get("content")
+    return not (
+        isinstance(content, list)
+        and content
+        and all(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+    )
+
+
+def _last_index(
+    items: list[Any], role: str, counts: Callable[[dict[str, Any]], bool] | None = None
+) -> int | None:
+    """Where the last item with *role* is, of those *counts* takes when it is given."""
     for index in range(len(items) - 1, -1, -1):
         item = items[index]
         if not isinstance(item, dict) or item.get("role") != role:
             continue
-        if responses and item.get("type", "message") != "message":
+        if counts is not None and not counts(item):
             continue
         return index
     return None
@@ -169,7 +196,7 @@ def _change_responses(body: Mapping[str, Any], change: PromptVariant) -> dict[st
         if isinstance(items, str):
             out["input"] = _joined(items, change.user)
         elif isinstance(items, list):
-            index = _last_index(items, "user", responses=True)
+            index = _last_index(items, "user", _is_message_item)
             if index is None:
                 raise PromptNotEditable("the request's input has no user message")
             item = items[index]
@@ -190,7 +217,7 @@ def _change_responses(body: Mapping[str, Any], change: PromptVariant) -> dict[st
 
 
 def _change_anthropic(body: Mapping[str, Any], change: PromptVariant) -> dict[str, Any]:
-    """A Messages body with *change* made: ``system``, and the last user turn."""
+    """A Messages body with *change* made: ``system``, and the last user turn a person wrote."""
     out = dict(body)
     if change.system is not None:
         system = body.get("system")
@@ -202,9 +229,11 @@ def _change_anthropic(body: Mapping[str, Any], change: PromptVariant) -> dict[st
             out["system"] = _text_or_empty(system, change.system, "the system prompt")
     if change.user is not None:
         messages = body.get("messages")
-        index = _last_index(messages, "user") if isinstance(messages, list) else None
+        index = (
+            _last_index(messages, "user", _is_persons_turn) if isinstance(messages, list) else None
+        )
         if index is None:
-            raise PromptNotEditable("the request has no user turn")
+            raise PromptNotEditable("the request has no user turn a person wrote")
         turn = messages[index]
         content = turn.get("content")
         first = 0

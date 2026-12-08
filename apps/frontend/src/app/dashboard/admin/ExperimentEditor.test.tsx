@@ -218,6 +218,11 @@ describe('buildPayload', () => {
     });
     const long = build(newDraft({ kind: 'prompt', systemText: 'x'.repeat(2001), userText: 'y' }));
     expect(long.problems).toEqual({ systemText: 'At most 2,000 characters.' });
+    // Counted as the gateway counts them: an emoji is one character, not two.
+    expect(build(newDraft({ kind: 'prompt', userText: '🙂'.repeat(2000) })).problems).toEqual({});
+    expect(build(newDraft({ kind: 'prompt', userText: '🙂'.repeat(2001) })).problems).toEqual({
+      userText: 'At most 2,000 characters.',
+    });
   });
 
   it("lets a prompt variant take a weighted pick among the source's own routes", () => {

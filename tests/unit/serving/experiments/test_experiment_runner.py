@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -360,6 +361,26 @@ async def test_a_request_with_no_place_for_the_prompt_change_is_declined_not_sen
         await gw.close()
     assert candidate.calls == []
     assert gw.runner.counts == {"declined:prompt_not_editable": 1}
+
+
+async def test_a_fault_in_making_the_prompt_change_is_counted_apart_and_logged(monkeypatch, caplog):
+    def _broken(*args, **kwargs):
+        raise RuntimeError("bug")
+
+    caplog.set_level(logging.ERROR, logger=runner_module.__name__)
+    monkeypatch.setattr(runner_module, "change_prompt", _broken)
+    candidate = _candidate()
+    gw = await _gateway(candidate, _experiment(variant=prompt_variant(user="Be concise.")))
+    try:
+        # The body was read without fault: the fault is the change's, not an unreadable body.
+        assert await gw.runner.capture(_capture()) is None
+        assert await gw.runner.capture(_capture()) is None
+    finally:
+        await gw.close()
+    assert candidate.calls == []
+    assert gw.runner.counts == {"prompt_change_failed": 2}
+    [logged] = [r for r in caplog.records if "changing the prompt" in r.getMessage()]
+    assert logged.exc_info is not None
 
 
 async def test_a_prompt_variant_is_sized_with_the_text_it_adds():

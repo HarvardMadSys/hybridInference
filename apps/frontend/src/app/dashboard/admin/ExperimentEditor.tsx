@@ -17,6 +17,7 @@ import {
   getExperiment,
   EXPERIMENT_SURFACES,
   MAX_PROMPT_EDIT_CHARS,
+  promptEditChars,
   surfacesServedBy,
   type AdminModelVisibilityItem,
   type Experiment,
@@ -417,8 +418,8 @@ export function buildPayload(
   const userEdit = promptEdit(draft.userText, draft.userAt);
   if (draft.kind === 'prompt') {
     const tooLong = `At most ${MAX_PROMPT_EDIT_CHARS.toLocaleString('en-US')} characters.`;
-    if (draft.systemText.length > MAX_PROMPT_EDIT_CHARS) problems.systemText = tooLong;
-    if (draft.userText.length > MAX_PROMPT_EDIT_CHARS) problems.userText = tooLong;
+    if (promptEditChars(draft.systemText) > MAX_PROMPT_EDIT_CHARS) problems.systemText = tooLong;
+    if (promptEditChars(draft.userText) > MAX_PROMPT_EDIT_CHARS) problems.userText = tooLong;
     if (!systemEdit && !userEdit) {
       problems.userText = 'Add text to the system prompt, the user message or both.';
     }

@@ -2,9 +2,11 @@
 
 Each API keeps the system prompt and the last user message in its own place;
 the change adds text there, at the start or the end, and leaves everything
-else, and the body it was given, as it was. A request with no place for the
-change is refused (``PromptNotEditable``), so its sample is declined instead of
-running with half of the change.
+else, and the body it was given, as it was. The last user message is the last
+one a person wrote on every API, so a run of tool calls leaves the change where
+it was. A request with no place for the change is refused
+(``PromptNotEditable``), so its sample is declined instead of running with half
+of the change.
 """
 
 from __future__ import annotations
@@ -297,7 +299,8 @@ def test_text_at_the_start_of_a_user_turn_follows_its_tool_results():
     start = _unchanged("messages", body, _change(user=CONCISE, at="start"))
     end = _unchanged("messages", body, _change(user=CONCISE))
 
-    # The answers to tool calls must lead the turn that carries them.
+    # Text beside the answers makes the turn a person's, so it is the last
+    # user message; the answers to tool calls must lead the turn that carries them.
     assert start["messages"][2]["content"] == [
         result,
         {"type": "text", "text": CONCISE},
@@ -325,6 +328,19 @@ def test_a_messages_turn_of_text_is_joined():
         ),
         pytest.param({"system": "S"}, _change(user=CONCISE), id="no messages"),
         pytest.param(
+            {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "t", "name": "f"}],
+                    },
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]},
+                ]
+            },
+            _change(user=CONCISE),
+            id="only answers to tool calls",
+        ),
+        pytest.param(
             {"messages": [{"role": "user", "content": "Hi"}], "system": 7},
             _change(system=CONCISE),
             id="system of no known shape",
@@ -334,3 +350,89 @@ def test_a_messages_turn_of_text_is_joined():
 def test_a_messages_request_without_a_place_for_the_change_is_refused(body, change):
     with pytest.raises(PromptNotEditable):
         change_prompt("messages", body, change)
+
+
+def test_a_messages_turn_keeps_its_cache_breakpoint_ahead_of_the_change():
+    marked = {"type": "text", "text": "Find it", "cache_control": {"type": "ephemeral"}}
+    body = {
+        "messages": [
+            {"role": "user", "content": [marked]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"}]},
+        ]
+    }
+
+    changed = _unchanged("messages", body, _change(user=CONCISE))
+
+    # The added block follows the breakpoint; nothing moves it onto the change.
+    assert changed["messages"][0]["content"] == [marked, {"type": "text", "text": CONCISE}]
+    assert changed["messages"][1:] == body["messages"][1:]
+
+
+# -- every API: the last message a person wrote --------------------------------
+
+SURFACES = ["chat", "responses", "messages"]
+
+
+def _tool_loop(surface: str, rounds: int) -> dict[str, Any]:
+    """A request that asked "Find it", then made *rounds* tool calls, in *surface*'s shape."""
+    items: list[dict[str, Any]] = [{"role": "user", "content": "Find it"}]
+    for n in range(rounds):
+        if surface == "chat":
+            call = {"id": f"c{n}", "type": "function", "function": {"name": "f"}}
+            items += [
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": f"c{n}", "content": str(n)},
+            ]
+        elif surface == "responses":
+            items += [
+                {"type": "function_call", "call_id": f"c{n}", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": f"c{n}", "output": str(n)},
+            ]
+        else:
+            items += [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": f"t{n}", "name": "f"}],
+                },
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{n}"}]},
+            ]
+    return {"input": items} if surface == "responses" else {"messages": items}
+
+
+def _items(surface: str, body: dict[str, Any]) -> list[Any]:
+    return body["input"] if surface == "responses" else body["messages"]
+
+
+@pytest.mark.parametrize("at", ["start", "end"])
+@pytest.mark.parametrize("surface", SURFACES)
+def test_a_run_of_tool_calls_leaves_the_change_on_the_message_that_started_it(surface, at):
+    first = _unchanged(surface, _tool_loop(surface, 0), _change(user=CONCISE, at=at))
+    person = _items(surface, first)[0]
+    assert person["content"] == (
+        f"{CONCISE}{SEPARATOR}Find it" if at == "start" else f"Find it{SEPARATOR}{CONCISE}"
+    )
+
+    for rounds in (1, 2):
+        body = _tool_loop(surface, rounds)
+        changed = _unchanged(surface, body, _change(user=CONCISE, at=at))
+
+        # Every request of the run carries the change alike, on the person's
+        # message, and the answers to the tool calls are left as they came.
+        assert _items(surface, changed)[0] == person
+        assert _items(surface, changed)[1:] == _items(surface, body)[1:]
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+def test_the_next_message_a_person_writes_takes_the_change_over(surface):
+    items = [
+        *_items(surface, _tool_loop(surface, 1)),
+        {"role": "assistant", "content": "Found it"},
+        {"role": "user", "content": "Again"},
+    ]
+    body = {"input": items} if surface == "responses" else {"messages": items}
+
+    changed = _items(surface, _unchanged(surface, body, _change(user=CONCISE)))
+
+    assert changed[-1] == {"role": "user", "content": f"Again{SEPARATOR}{CONCISE}"}
+    assert changed[:-1] == items[:-1]

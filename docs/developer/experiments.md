@@ -83,7 +83,13 @@ place:
 | `chat`, `/completion` | The leading `system` or `developer` messages: `start` the first, `end` the last; a new first `system` message when there is none | The last `user` message |
 | `/v1/completions` | As chat, once its prompt is served as one user message | That message |
 | `responses` | `instructions`, set when there are none | `input` when it is text, else its last `user` message item |
-| `messages` | `system`, set when there is none | The last `user` turn; text at its `start` goes after its `tool_result` blocks, which must lead the turn |
+| `messages` | `system`, set when there is none | The last `user` turn not made only of `tool_result` blocks; text at its `start` goes after those blocks, which must lead the turn |
+
+The last user message is the last one a person wrote, on every API. Answers to
+tool calls are passed over: chat's `tool` messages, Responses'
+`function_call_output` items, and Messages `user` turns made only of
+`tool_result` blocks. A run of tool calls therefore leaves the change on the
+message that started it, and the next message the person writes takes it over.
 
 Text is joined to what is there by a blank line. Content made of parts, such as
 text beside an image, gets the text as a part of its own: `text`, or
@@ -92,6 +98,11 @@ such as one without a user message, is declined as `prompt_not_editable`; it
 is never run with only part of the change. The copy point sizes the shadow's
 prompt with the text added, so a target whose context window it would pass
 declines it as `capability`.
+
+A `system` change gives a request without a system prompt one. A model whose
+chat template takes no system role answers such a shadow with an error, which
+counts against the target like any other; for such a model, change the user
+message instead.
 
 The target follows the rules of an engine target, with one difference. A route
 target on the source model may leave out the `route_id`, for a weighted pick
@@ -104,6 +115,19 @@ completion tokens, answer length, latency, cost, identical answers and finish
 reasons. The shadow's `prompt_tokens` include the text it added. Only adding
 text is built: a variant cannot replace or remove part of a prompt, or change
 a parameter such as `temperature`.
+
+Prompt caching can move latency and cost for a reason other than the
+instruction. A request reuses what earlier requests to the same servers cached
+only as far as its prompt matches theirs from the start, and a change ends the
+match where it adds its text. A `user` change moves on with the conversation,
+so a later turn's shadow matches an earlier turn's only up to where the change
+was in that turn: nearly all of it at the `end`, but only up to the changed
+message at the `start`. A shadow with a `system` change matches the other
+shadows of its conversation throughout, but the users' own requests only up to
+where the text is added, which counts on routes the shadows share with users.
+Each arm's
+`cache_read_tokens`, where the provider reports it, is kept in every sample:
+compare them before reading a latency or cost difference as the instruction's.
 
 A row whose `kind` a process does not know is unreadable there and never runs,
 so an older release never runs a variant it only half understands. The design
@@ -420,7 +444,9 @@ request's own row.
 The prompt and both answers are kept only when the experiment sets
 `store_text` and the deployment stores full content (`DB_STORE_FULL_CONTENT`),
 bounded as request logs are. Otherwise each answer keeps its length and a keyed
-hash, enough to count identical answers. Rows are deleted after
+hash, enough to count identical answers. The prompt a prompt variant's sample
+keeps is the user's, as they sent it; its shadow's was that prompt with the
+version's change. Rows are deleted after
 `experiments_retention_days`; deleting an experiment deletes its results, and
 an hourly job removes any left behind an hour later. An account's permanent
 deletion removes the rows that name it.

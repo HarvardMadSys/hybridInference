@@ -61,10 +61,13 @@ least one is set. A text is 1 to 2,000 characters and not only whitespace.
 | chat, `/completion` | the leading `system`/`developer` messages: `start` the first, `end` the last; a new first `system` message when there is none | the last `user` message |
 | `/v1/completions` | as chat, after the prompt becomes one user message | that message |
 | Responses | `instructions`, set when empty | `input` when it is a string, else the last `user` message item |
-| Messages | `system`, set when empty | the last `user` turn; `start` goes after its `tool_result` blocks, which must come first |
+| Messages | `system`, set when empty | the last `user` turn not made only of `tool_result` blocks; `start` goes after those blocks, which must come first |
 
 A string is joined to the text by a blank line. Content made of parts gets the
-text as a part of its own: `text`, or `input_text` for Responses.
+text as a part of its own: `text`, or `input_text` for Responses. On every API
+the last user message is the last one a person wrote: answers to tool calls
+are passed over, so a run of tool calls keeps the change where it was and one
+variant is the same intervention whatever API a request came through.
 
 Checks (`PromptVariant.check`): the target rules of an engine variant, with one
 difference. A route target on the source model may leave out the `route_id`
@@ -144,6 +147,12 @@ measurements of prompt experiments.
   consenting and a non-consenting user. It asserts that the researcher's fake
   endpoint received each consenting prompt with the instruction appended, that
   production received every prompt unchanged, and that the results read back.
+- Review follow-ups: tool loops on chat, Responses and Messages leave the
+  change on the person's message; a fault in making the change is counted
+  apart (`prompt_change_failed`); the editor counts the limit in code points;
+  the developer guide says how prompt caching can bias latency and cost. A
+  summary comparison of each arm's cache reads is left for its own change: it
+  reaches the research API and openEval.
 
 ## 6. Compatibility
 

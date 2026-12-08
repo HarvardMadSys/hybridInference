@@ -3413,8 +3413,20 @@ export interface ExperimentTarget {
   route_id: string | null;
 }
 
-/** The longest text a prompt variant adds to one part of the prompt. */
+/**
+ * The longest text a prompt variant adds to one part of the prompt, in
+ * characters as the gateway counts them ({@link promptEditChars}).
+ */
 export const MAX_PROMPT_EDIT_CHARS = 2000;
+
+/**
+ * How many characters the gateway counts in `text`: code points, as Python's
+ * `len` does, so an emoji is one character, not the two UTF-16 units of
+ * `text.length`.
+ */
+export function promptEditChars(text: string): number {
+  return Array.from(text).length;
+}
 
 /**
  * Text a prompt variant adds to one part of the shadow's prompt, at the

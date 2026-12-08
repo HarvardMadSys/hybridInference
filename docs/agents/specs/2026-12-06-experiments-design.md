@@ -400,10 +400,17 @@ whitespace, kept as written (`PromptVariant`, `PromptEdit` in
   first, `end` the last, else a new first `system` message) and the last
   `user` message; `/v1/completions` as chat, once its prompt is one user
   message; Responses in `instructions` and in `input` (text, or the last
-  `user` message item); Messages in `system` and the last `user` turn, where
-  text at the start goes after the `tool_result` blocks that must lead it.
-  Text joins text by a blank line; content made of parts gets a part of its
-  own (`input_text` for Responses).
+  `user` message item); Messages in `system` and the last `user` turn not
+  made only of `tool_result` blocks, where text at the start goes after those
+  blocks, which must lead it. Text joins text by a blank line; content made of
+  parts gets a part of its own (`input_text` for Responses).
+- **The last message a person wrote.** "The last user message" means the
+  same on every API, so one variant is one intervention whatever API a
+  request came through: answers to tool calls (chat's `tool` messages,
+  Responses' `function_call_output` items, Messages turns of `tool_result`
+  blocks alone) are passed over. A run of tool calls keeps the change on the
+  message that started it, and the person's next message takes it over. A
+  request with no such message is declined like any without a place.
 - **Acts before replay.** `replay` parses the captured bytes, turns a legacy
   prompt into a chat message, then applies `change_prompt`, in the shadow's
   own task and on its own parse. The copy point computes the change only to
@@ -414,7 +421,12 @@ whitespace, kept as written (`PromptVariant`, `PromptEdit` in
 - **The whole change or no shadow.** A request with no place for the change
   (no user message, or a part of the prompt of a shape no API takes) is
   declined as `prompt_not_editable`. A replay that still finds none ends
-  `not_sent` with that error class, which never backs the target off.
+  `not_sent` with that error class, which never backs the target off. Any
+  other failure to make the change at the copy point is a fault, counted
+  apart (`prompt_change_failed`) and logged, and takes no sample. A `system`
+  change gives a request without a system prompt one; a model whose chat
+  template takes no system role answers that with an error, which counts
+  against the target.
 - **Checks**: an engine target's, with one difference: a route target on the
   source model may name no route (a weighted pick among the source's own live
   routes). For an engine variant that is an A/A test; here the prompts differ.
@@ -424,7 +436,17 @@ whitespace, kept as written (`PromptVariant`, `PromptEdit` in
 - **The comparison** is the existing paired one: the user's arm is the
   control, and the summary and the samples keep their shape. The change shows
   in completion tokens, answer length, latency, cost, identical answers and
-  finish reasons; the shadow's prompt tokens include the added text.
+  finish reasons; the shadow's prompt tokens include the added text. Prompt
+  caching can bias latency and cost: a prompt reuses a cache only as far as
+  it matches an earlier one, and the change ends the match where it adds its
+  text. A `user` change moves on with the conversation, which costs a later
+  turn's shadow the match with an earlier shadow from the changed message on
+  (at the `start`) or almost nothing (at the `end`); a `system` change
+  matches the conversation's other shadows but not the users' requests. Each
+  arm's cache reads are kept in every sample, and the developer guide says to
+  compare them first; the summary does not compare them yet. A kept prompt is
+  the user's; the shadow's was that with the change, and Admin's sample view
+  says so.
 - **Research** keeps the research policy unchanged, for both kinds, and the
   research API carries the change both ways (the research platform contract,
   section 4). The text is the researcher's own and is read back as it was

@@ -141,7 +141,7 @@ DRAIN_GRACE_SECONDS = 5.0
 STOP_GRACE_SECONDS = 2.0
 #: How long the writer may take to store what is queued when the process stops.
 WRITER_STOP_SECONDS = 5.0
-#: Failures to capture are logged at most this often, in seconds.
+#: Each kind of unexpected failure is logged at most this often, in seconds.
 _FAILURE_LOG_INTERVAL = 60.0
 #: The setting that streams a non-streaming chat request upstream (``ChatOptions.online``).
 _FORCE_STREAMING_KEY = "force_chat_completions_streaming"
@@ -241,7 +241,8 @@ class ExperimentRunner:
         self._drain_handle: asyncio.TimerHandle | None = None
         self._draining = False
         self._stopped = False
-        self._failure_logged_at = -float("inf")
+        #: When each kind of failure was last logged (:meth:`_log_failure`).
+        self._failures_logged_at: dict[str, float] = {}
         #: What happened to the requests that reached the runner, by kind.
         self.counts: Counter[str] = Counter()
 
@@ -303,14 +304,20 @@ class ExperimentRunner:
             return await self._capture(capture)
         except Exception:
             self.counts["capture_error"] += 1
-            now = time.monotonic()
-            if now - self._failure_logged_at >= _FAILURE_LOG_INTERVAL:
-                self._failure_logged_at = now
-                logger.exception(
-                    "Experiment: capturing a request to %s failed; the request is unaffected",
-                    capture.origin.route_path,
-                )
+            self._log_failure(
+                "capture",
+                "Experiment: capturing a request to %s failed; the request is unaffected",
+                capture.origin.route_path,
+            )
             return None
+
+    def _log_failure(self, kind: str, message: str, *args: Any) -> None:
+        """Log the exception being handled, at most once a minute for each *kind* of failure."""
+        now = time.monotonic()
+        if now - self._failures_logged_at.get(kind, -float("inf")) < _FAILURE_LOG_INTERVAL:
+            return
+        self._failures_logged_at[kind] = now
+        logger.exception(message, *args)
 
     async def _capture(self, capture: Capture) -> ExperimentFork | None:
         if not self.watching():
@@ -420,7 +427,16 @@ class ExperimentRunner:
                 # Run with half of the change, or none, it would not be the variant.
                 prompt_decline = "prompt_not_editable"
             except Exception:
-                self.counts["unreadable_body"] += 1
+                # The body was just read without fault, so this is a fault in
+                # making the change: counted apart, and logged.
+                self.counts["prompt_change_failed"] += 1
+                self._log_failure(
+                    "prompt_change",
+                    "Experiment %s: changing the prompt of a request to %s failed; "
+                    "the request is unaffected",
+                    experiment.experiment_id,
+                    capture.origin.route_path,
+                )
                 return None
         plan = plan_engine(
             experiment, check, unit, needs, router=self._router, registry=self._registry
