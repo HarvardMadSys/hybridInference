@@ -1848,7 +1848,7 @@ export function ProviderRoutesTab() {
   useEffect(() => {
     if (!createFormOpen && !editingRoute) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || confirmation.busy) return;
+      if (event.key !== 'Escape' || confirmation.busy || confirmation.open) return;
       if (createFormOpen) closeCreateForm();
       else closeRouteEdit();
     };

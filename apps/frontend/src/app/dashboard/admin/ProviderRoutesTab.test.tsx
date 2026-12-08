@@ -5328,6 +5328,19 @@ describe('ProviderRoutesTab', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     });
 
+    it('closes only the confirmation on Escape, keeping the edit', async () => {
+      vi.mocked(updateProviderRoute).mockRejectedValueOnce(asked());
+
+      const dialog = await saveNewBaseUrl();
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: prompt })).not.toBeInTheDocument(),
+      );
+      expect(screen.getByRole('dialog', { name: /Edit/ })).toBeInTheDocument();
+      expect(screen.getByLabelText('Base URL')).toHaveValue(newHost);
+    });
+
     it('keeps the dialog open with the reason a confirmation was refused', async () => {
       vi.mocked(updateProviderRoute)
         .mockRejectedValueOnce(asked())
