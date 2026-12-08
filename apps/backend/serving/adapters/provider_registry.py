@@ -100,8 +100,9 @@ async def apply_provider_definitions_at_boot(
         if row.provider in label_only:
             logger.error(
                 "Provider %r is both a custom provider and a route provider label in "
-                "the model catalog. Keeping the custom provider; rename the route label so "
-                "their traffic stops merging under one provider in analytics.",
+                "the model catalog (app_config MODEL_CATALOG). Keeping the custom provider; "
+                "rename the route label so their traffic stops merging under one provider "
+                "in analytics.",
                 row.provider,
             )
             register_provider_definition(row)
