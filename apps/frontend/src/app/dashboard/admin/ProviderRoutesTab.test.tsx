@@ -4575,7 +4575,7 @@ describe('ProviderRoutesTab', () => {
       expect(within(dialog).getByText(HELP)).toBeInTheDocument();
       expect(
         within(dialog).getByText(
-          'Default from models.yaml: 196,608 context · 8,192 output · text only · tools',
+          'Default from model catalog: 196,608 context · 8,192 output · text only · tools',
         ),
       ).toBeInTheDocument();
       expect(within(dialog).queryByRole('button', { name: 'Restore defaults' })).toBeNull();
@@ -4863,7 +4863,7 @@ describe('ProviderRoutesTab', () => {
 
       expect(
         within(dialog).getByText(
-          'Default from models.yaml: 196,608 context · 8,192 output · text, audio and video · tools',
+          'Default from model catalog: 196,608 context · 8,192 output · text, audio and video · tools',
         ),
       ).toBeInTheDocument();
       expect(within(dialog).getByText(MEDIA_NOTE)).toBeInTheDocument();

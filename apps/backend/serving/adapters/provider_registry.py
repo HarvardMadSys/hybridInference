@@ -75,13 +75,13 @@ async def apply_provider_definitions_at_boot(
 
     Args:
         op_store: Operational store holding the definition rows.
-        reserved_providers: Slugs owned by code or config/models.yaml. Rows
+        reserved_providers: Slugs owned by code or the model catalog. Rows
             matching one are skipped, so a stale row can never resurrect or
             shadow a built-in provider.
         config_label_providers: Subset of ``reserved_providers`` claimed by a
             route-level ``provider:`` label rather than by a real provider.
             Creating a custom provider with such a slug is already rejected, so
-            a collision here means a label was added to models.yaml after the
+            a collision here means a label was added to the model catalog after the
             custom provider existed. The definition still wins — routes depend
             on its key pool and route target — but the clash is logged, because
             both then report under one label in analytics.
@@ -100,8 +100,9 @@ async def apply_provider_definitions_at_boot(
         if row.provider in label_only:
             logger.error(
                 "Provider %r is both a custom provider and a route provider label in "
-                "models.yaml. Keeping the custom provider; rename the route label so "
-                "their traffic stops merging under one provider in analytics.",
+                "the model catalog (app_config MODEL_CATALOG). Keeping the custom provider; "
+                "rename the route label so their traffic stops merging under one provider "
+                "in analytics.",
                 row.provider,
             )
             register_provider_definition(row)

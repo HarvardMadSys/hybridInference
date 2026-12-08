@@ -29,7 +29,7 @@ const SETTING_LABELS: Record<string, string> = {
 
 const SETTING_SOURCE_LABELS: Record<RoutewiseSettingItem['source'], string> = {
   runtime_override: 'Override',
-  model_config: 'models.yaml',
+  model_config: 'Model catalog',
   global_default: 'Global default',
 };
 
@@ -400,7 +400,7 @@ export function RoutewiseSettingsPanel({
     if (!stale()) setSaveError(failure);
   };
 
-  // One value back to what models.yaml or the global default gives it.
+  // One value back to what the model catalog or the global default gives it.
   const handleResetSetting = async (setting: RoutewiseSettingItem) => {
     if (!modelId) return;
     const requestedModelId = modelId;
