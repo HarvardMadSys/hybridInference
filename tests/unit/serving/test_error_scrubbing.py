@@ -574,6 +574,20 @@ URLLIB3_REFUSED = (
     "host='engine-a', port=80): Failed to establish a new connection: "
     '[Errno 111] Connection refused"))'
 )
+# Where urllib3 cannot resolve the host, or cannot connect in time, its text
+# names the host once more, outside ``host=``.
+URLLIB3_UNRESOLVED = (
+    "HTTPConnectionPool(host='engine-a', port=80): Max retries exceeded with url: "
+    '/v1/chat/completions (Caused by NameResolutionError("HTTPConnection('
+    "host='engine-a', port=80): Failed to resolve 'engine-a' "
+    '([Errno -2] Name or service not known)"))'
+)
+URLLIB3_CONNECT_TIMEOUT = (
+    "HTTPConnectionPool(host='router-b', port=80): Max retries exceeded with url: "
+    "/v1/chat/completions (Caused by ConnectTimeoutError(<HTTPConnection("
+    "host='router-b', port=80) at 0x7f3a2c1b9d50>, "
+    "'Connection to router-b timed out. (connect timeout=5)'))"
+)
 
 
 @pytest.mark.parametrize(
@@ -617,6 +631,10 @@ URLLIB3_REFUSED = (
         # A Host header, with or without the space.
         '{"error": {"message": "no route for Host: engine-a:8000"}}',
         '{"error": {"message": "no route for Host:router-b:8001"}}',
+        # urllib3's name-resolution and connect-timeout text, plain and repr().
+        json.dumps({"detail": URLLIB3_UNRESOLVED}),
+        json.dumps({"detail": URLLIB3_CONNECT_TIMEOUT}),
+        json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}),
     ],
     ids=[
         "legacy-row",
@@ -632,6 +650,9 @@ URLLIB3_REFUSED = (
         "escaped-repr",
         "host-header",
         "host-header-no-space",
+        "unresolved",
+        "connect-timeout",
+        "unresolved-repr",
     ],
 )
 def test_internal_addresses_never_reach_the_user(raw):
@@ -659,15 +680,26 @@ def test_internal_addresses_never_reach_the_user(raw):
             assert token not in text, f"{token!r} leaked in {text!r}"
 
 
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        (URLLIB3_REFUSED, URLLIB3_REFUSED.replace("'engine-a'", "''")),
+        (URLLIB3_UNRESOLVED, URLLIB3_UNRESOLVED.replace("'engine-a'", "''")),
+        (
+            URLLIB3_CONNECT_TIMEOUT,
+            URLLIB3_CONNECT_TIMEOUT.replace("'router-b'", "''").replace(" router-b ", " "),
+        ),
+    ],
+    ids=["refused", "unresolved", "connect-timeout"],
+)
 @pytest.mark.parametrize("wrap", [str, repr], ids=["plain", "repr"])
-def test_urllib3_text_loses_only_its_host(wrap):
+def test_urllib3_text_loses_only_its_host(text, shown, wrap):
     from serving.exceptions import user_safe_error_for_log
 
-    raw = json.dumps({"detail": wrap(URLLIB3_REFUSED)})
-    shown = wrap(URLLIB3_REFUSED.replace("'engine-a'", "''"))
+    raw = json.dumps({"detail": wrap(text)})
 
-    assert user_safe_upstream_error(raw) == shown
-    assert user_safe_error_for_log(raw, 502) == shown
+    assert user_safe_upstream_error(raw) == wrap(shown)
+    assert user_safe_error_for_log(raw, 502) == wrap(shown)
 
 
 @pytest.mark.parametrize(
@@ -682,8 +714,22 @@ def test_urllib3_text_loses_only_its_host(wrap):
         "gpt-3.5-turbo:16385 is not available",
         # A public name is not an internal one.
         "see api.example.edu for the terms",
+        # Nor is a model's context size, after the word "host".
+        "context length for host model gpt-4:8192",
+        # urllib3's wording counts only with what urllib3 writes after the name.
+        "Failed to resolve 'gpt-4o' to a deployment",
+        "Connection to upstream timed out after 30s",
     ],
-    ids=["timestamp", "key-number", "header-number", "model-version", "public-name"],
+    ids=[
+        "timestamp",
+        "key-number",
+        "header-number",
+        "model-version",
+        "public-name",
+        "host-model",
+        "resolve-model",
+        "timeout-prose",
+    ],
 )
 def test_a_limit_message_keeps_its_numbers_and_names(message):
     from serving.exceptions import user_safe_error_for_log

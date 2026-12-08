@@ -546,7 +546,11 @@ def _reveals_upstream_quota(text: str) -> bool:
 # urllib3, and requests on top of it, names the host as a keyword in a pool's
 # text and again in a connection's: ``HTTPConnectionPool(host='engine-a',
 # port=8000)``. That quoted value is blanked, whatever it holds, also where JSON
-# or ``repr()`` escaped its quotes; the port is kept.
+# or ``repr()`` escaped its quotes; the port is kept. Where urllib3 cannot
+# resolve the host or connect in time, it names the host again: ``Failed to
+# resolve 'engine-a' ([Errno -2] ...)`` and ``Connection to engine-a timed out.
+# (connect timeout=5)``. Each counts only with the words urllib3 writes after
+# the name, so ``Failed to resolve 'gpt-4o' to a deployment`` is kept.
 _SOCKADDR_RE = re.compile(r"\(\s*'[^']*'\s*,\s*\d{1,5}(?:\s*,\s*\d+){0,2}\s*\)")
 _BRACKETED_IP_RE = re.compile(r"\[(?P<ip>[0-9A-Fa-f:.]+)(?:%[\w.-]+)?\](?::\d{1,5})?")
 _IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\.?\w)")
@@ -566,6 +570,10 @@ _NAMED_HOST_RE = re.compile(
 )
 _URLLIB3_HOST_RE = re.compile(
     r"(?:(?<=Connection\(host=)|(?<=ConnectionPool\(host=))(\\?['\"])[^'\"\\]*\1"
+)
+_URLLIB3_UNRESOLVED_RE = re.compile(r"(?<=Failed to resolve )(\\?['\"])[^'\"\\]*\1(?= \(\[Errno )")
+_URLLIB3_CONNECT_TIMEOUT_RE = re.compile(
+    r"(?<=Connection to )[^\s'\"\\]+(?= timed out\. \(connect timeout=)"
 )
 _INTERNAL_HOSTNAME_RE = re.compile(
     r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+"
@@ -608,6 +616,8 @@ def _strip_internal_addresses(text: str) -> str:
     text = _HOST_PORT_RE.sub("", text)
     text = _NAMED_HOST_RE.sub("", text)
     text = _URLLIB3_HOST_RE.sub(r"\1\1", text)
+    text = _URLLIB3_UNRESOLVED_RE.sub(r"\1\1", text)
+    text = _URLLIB3_CONNECT_TIMEOUT_RE.sub("", text)
     text = _INTERNAL_HOSTNAME_RE.sub("", text)
     text = _ENDPOINT_LOCATION_RE.sub("", text)
     # What the removals leave between the words they stood among.
