@@ -747,11 +747,20 @@ def openai_response_to_anthropic(resp: dict[str, Any], *, model: str) -> dict[st
     message = choice.get("message") or {}
     content_blocks: list[dict[str, Any]] = []
 
-    # Reasoning models expose chain-of-thought on ``reasoning_content``. Surface
-    # it as a thinking block (before the answer) so it isn't silently dropped --
-    # otherwise a response truncated during thinking yields an empty content
-    # array even though the provider produced (and billed) reasoning output.
-    reasoning = message.get("reasoning_content")
+    # Reasoning models expose chain-of-thought on ``reasoning_content`` (or
+    # ``reasoning`` / ``thinking`` on upstreams that emit those aliases).
+    # Surface it as a thinking block (before the answer) so it isn't silently
+    # dropped -- otherwise a response truncated during thinking yields an empty
+    # content array even though the provider produced (and billed) reasoning
+    # output.
+    reasoning = next(
+        (
+            val
+            for key in ("reasoning_content", "reasoning", "thinking")
+            if isinstance(val := message.get(key), str) and val
+        ),
+        None,
+    )
     if reasoning:
         content_blocks.append({"type": "thinking", "thinking": reasoning, "signature": ""})
 

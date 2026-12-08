@@ -761,3 +761,66 @@ async def test_completions_preserves_openrouter_upstream_cost_and_provider_under
     assert log["pricing"] == {"prompt": "2.0", "completion": "4.0"}
     assert log["metadata"]["openrouter_provider"] == "DeepInfra"
     assert "upstream_cost_usd" not in log["metadata"]
+
+
+@pytest.mark.parametrize("adapter_cls", [OpenRouterAdapter, OpenAICompatAdapter])
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
+def test_non_streaming_parse_preserves_reasoning_field_aliases(
+    adapter_cls: type[OpenAICompatAdapter], field: str
+) -> None:
+    """Non-streaming responses normalize reasoning_content / reasoning / thinking."""
+    cfg = _make_or_cfg() if adapter_cls is OpenRouterAdapter else _make_compat_cfg()
+    adapter = adapter_cls(cfg)
+    upstream = {
+        "id": "gen-reason",
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": "42", field: "let me think"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+    }
+    parsed = adapter._parse_completion_response(upstream)
+    assert parsed["choices"][0]["message"]["reasoning_content"] == "let me think"
+    assert parsed["choices"][0]["message"]["content"] == "42"
+
+
+def test_non_streaming_parse_skips_non_string_and_empty_reasoning_aliases() -> None:
+    """Empty or non-string higher-priority keys fall through to the first non-empty string."""
+    adapter = OpenRouterAdapter(_make_or_cfg())
+    upstream = {
+        "id": "gen-reason-fallback",
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": None,
+                    "reasoning": [{"type": "summary"}],
+                    "thinking": "fallback thought",
+                },
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+    }
+    parsed = adapter._parse_completion_response(upstream)
+    assert parsed["choices"][0]["message"]["reasoning_content"] == "fallback thought"
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_from_stream_collects_thinking_delta() -> None:
+    """Stream-assembled completions preserve delta['thinking'] alongside reasoning aliases."""
+    adapter = OpenRouterAdapter(_make_or_cfg())
+
+    async def fake_stream(messages: list[dict[str, Any]], **params: Any):
+        yield 'data: {"choices":[{"delta":{"thinking":"step 1 "},"finish_reason":null}]}\n\n'
+        yield 'data: {"choices":[{"delta":{"reasoning":"step 2"},"finish_reason":null}]}\n\n'
+        yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    with patch.object(adapter, "stream_chat_completion", fake_stream):
+        result = await adapter._chat_completion_from_stream([{"role": "user", "content": "hi"}], {})
+    assert result["choices"][0]["message"]["reasoning_content"] == "step 1 step 2"
+    assert result["choices"][0]["message"]["content"] == "ok"

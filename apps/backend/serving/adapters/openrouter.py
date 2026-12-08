@@ -6,7 +6,7 @@ from typing import Any
 
 from serving.config.site_identity import get_site_identity
 
-from .openai_compat import OpenAICompatAdapter, unpack_first_choice
+from .openai_compat import OpenAICompatAdapter, extract_reasoning_text, unpack_first_choice
 
 
 def openrouter_attribution_headers() -> dict[str, str]:
@@ -98,7 +98,7 @@ class OpenRouterAdapter(OpenAICompatAdapter):
             model=self.config.id,
             usage=usage_info,
             tool_calls=tool_calls,
-            reasoning_content=message.get("reasoning_content"),
+            reasoning_content=extract_reasoning_text(message),
             finish_reason=choice.get("finish_reason", "stop"),
         )
 

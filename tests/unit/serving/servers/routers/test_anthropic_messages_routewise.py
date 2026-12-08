@@ -646,3 +646,96 @@ async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_f
     assert calls["count"] == 0
     profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
     assert profile.total_count(time.time()) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "expected_stop", "expected_blocks"),
+    [
+        (
+            "",
+            "length",
+            "max_tokens",
+            [{"type": "thinking", "thinking": "deep thought", "signature": ""}],
+        ),
+        (
+            "final answer",
+            "stop",
+            "end_turn",
+            [
+                {"type": "thinking", "thinking": "deep thought", "signature": ""},
+                {"type": "text", "text": "final answer"},
+            ],
+        ),
+    ],
+)
+async def test_messages_non_stream_openrouter_reasoning_emits_thinking_block(
+    monkeypatch,
+    content: str,
+    finish_reason: str,
+    expected_stop: str,
+    expected_blocks: list[dict[str, str]],
+) -> None:
+    """Non-streaming /v1/messages preserves OpenRouter message['reasoning'] as a thinking block."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    adapter, _calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:deepinfra",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.00005,
+        reply_text=content,
+    )
+    upstream_json = {
+        "id": "gen-or-reasoning",
+        "provider": "DeepInfra",
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "reasoning": "deep thought",
+                },
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 20,
+            "total_tokens": 32,
+            "cost": 0.00005,
+        },
+    }
+    adapter._post_with_pool = AsyncMock(return_value=upstream_json)
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(adapter, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise"}},
+        shared_fixed_router=table,
+    )
+    log_store = AsyncMock()
+    op_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 20,
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "reason about 2+2"}],
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["stop_reason"] == expected_stop
+    assert body["content"] == expected_blocks

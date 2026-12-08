@@ -55,7 +55,7 @@ from .upstream_limiter import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
 logger = get_logger(__name__)
 
@@ -555,6 +555,22 @@ def unpack_first_choice(
             return choice, {"content": text}
         raise ValueError(f"{provider} returned a choice with no message object")
     return choice, message
+
+
+def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
+    """Return the first non-empty reasoning string from a message or delta dict.
+
+    OpenAI-compatible upstreams disagree on the field name for chain-of-thought
+    output: DeepSeek and vLLM emit ``reasoning_content``, OpenRouter emits
+    ``reasoning``, and several providers emit ``thinking``. Non-string values
+    (such as structured reasoning arrays/objects) are ignored so callers always
+    receive ``str | None``.
+    """
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = message_or_delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 class OpenAICompatAdapter(BaseAdapter):
@@ -2038,8 +2054,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     delta = choice.get("delta") or {}
                     if isinstance(delta.get("content"), str):
                         text.append(delta["content"])
-                    thought = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(thought, str):
+                    thought = extract_reasoning_text(delta)
+                    if thought:
                         reasoning.append(thought)
                     for call in delta.get("tool_calls") or ():
                         _merge_tool_call(calls, call)
@@ -2073,7 +2089,7 @@ class OpenAICompatAdapter(BaseAdapter):
             model=self.config.id,
             usage=usage,
             tool_calls=tool_calls,
-            reasoning_content=message.get("reasoning_content"),
+            reasoning_content=extract_reasoning_text(message),
             finish_reason=choice.get("finish_reason", "stop"),
         )
         if choice.get("logprobs") is not None:
