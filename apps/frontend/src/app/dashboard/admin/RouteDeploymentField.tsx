@@ -3,19 +3,13 @@ import type { RouteDeploymentType } from '@/lib/api/admin';
 import { Select } from '@/components/ui/Select';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', 'host.docker.internal']);
-const ENGINE_PROVIDERS = new Set(['vllm', 'sglang']);
 
 /**
- * Prefill a route's explicit deployment classification from its provider and base URL host.
- * Used only as an initial form default; `'auto'` is never persisted.
+ * Prefill a route's explicit deployment classification from its base URL host,
+ * matching the backend's host-only inference rule. Used only as a form default;
+ * `'auto'` is never persisted.
  */
-export function inferDeploymentType(
-  baseUrl: string | null | undefined,
-  provider?: string | null,
-): RouteDeploymentType {
-  if (provider && ENGINE_PROVIDERS.has(provider.trim().toLowerCase())) {
-    return 'self_hosted';
-  }
+export function inferDeploymentType(baseUrl: string | null | undefined): RouteDeploymentType {
   const trimmed = baseUrl?.trim();
   if (!trimmed) return 'provider_api';
   try {

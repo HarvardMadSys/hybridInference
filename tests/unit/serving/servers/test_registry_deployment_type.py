@@ -84,6 +84,37 @@ async def test_omitted_lan_catalog_route_keeps_remote_media_ssrf_protection(tmp_
     assert await explicit_adapter._engine_reads_our_network() is False
 
 
+def test_remote_nimbus_route_without_deployment_type_still_fails_nimbus_validation(tmp_path):
+    from routing.nimbus import NimbusRouter, NimbusRoutingError
+    from routing.strategies.nimbus import CloudTtft, NimbusParams
+
+    model = {
+        "id": "nimbus-model",
+        "name": "Nimbus model",
+        "provider": "vllm",
+        "route": [
+            {
+                "kind": "openai_compat",
+                "base_url": "https://engine.example.com/v1",
+                "admission": "nimbus",
+            },
+            {
+                "kind": "openrouter",
+                "base_url": "https://openrouter.ai/api/v1",
+            },
+        ],
+    }
+    path = tmp_path / "models.yaml"
+    path.write_text(yaml.safe_dump({"models": [model]}))
+    fixed = FixedRouter()
+    register_from_models_yaml(fixed, path)
+    nimbus = NimbusRouter(
+        params=NimbusParams(cloud_ttft=CloudTtft(fixed_ms=100, per_input_token_ms=0.01))
+    )
+    with pytest.raises(NimbusRoutingError, match="set deployment_type: self_hosted"):
+        nimbus.attach_route_table(fixed, model_scope={"nimbus-model"})
+
+
 @pytest.mark.parametrize("shorthand", [False, True])
 def test_model_level_declaration_is_rejected_even_without_credentials(tmp_path, shorthand):
     model = _model()

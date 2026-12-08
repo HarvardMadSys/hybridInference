@@ -16,7 +16,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from serving import organizations
 from serving.adapters import dynamic_keys, provider_registry
-from serving.adapters.upstream_limiter import infer_deployment_type, resolve_deployment_type
+from serving.adapters.upstream_limiter import (
+    infer_deployment_type,
+    resolve_deployment_classification,
+)
 from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
@@ -100,6 +103,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
+from serving.servers.registry import normalize_legacy_catalog_deployment_types
 from serving.servers.request_body import json_body_after, json_body_schema
 from serving.servers.routers.admin.provider_definitions import (
     PROVIDER_SLUG_RE,
@@ -674,9 +678,16 @@ async def _build_backup(
             route_type=str(row["route_type"]),
             provider=str(row["provider"]),
             openrouter_sort=row.get("openrouter_sort"),
-            deployment_type=resolve_deployment_type(
-                row.get("deployment_type"), str(row["base_url"])
-            ),
+            deployment_type=resolve_deployment_classification(
+                row.get("deployment_type"),
+                str(row["base_url"]),
+                inferred=bool(row.get("deployment_type_inferred", False)),
+            )[0],
+            deployment_type_inferred=resolve_deployment_classification(
+                row.get("deployment_type"),
+                str(row["base_url"]),
+                inferred=bool(row.get("deployment_type_inferred", False)),
+            )[1],
             base_url=str(row["base_url"]),
             api_key_id=row.get("api_key_id"),
             provider_model_id=str(row["provider_model_id"]),
@@ -706,6 +717,13 @@ async def _build_backup(
                 infer_deployment_type(str(row["base_url"]))
                 if row.get("deployment_type") == "auto"
                 else row.get("deployment_type")
+            ),
+            deployment_type_inferred=(
+                True
+                if row.get("deployment_type") == "auto"
+                else bool(row.get("deployment_type_inferred", False))
+                if row.get("deployment_type") is not None
+                else False
             ),
             base_url=str(row["base_url"]),
             api_key_id=row.get("api_key_id"),
@@ -908,15 +926,29 @@ def _security_relevant_setting(key: str) -> bool:
     return app_config.security_relevant(key)
 
 
-def _normalized_backup_deployment_type(
+def _normalized_backup_deployment_classification(
     deployment_type: str | None,
     base_url: str,
     *,
+    inferred: bool = False,
     allow_none: bool,
-) -> str | None:
+) -> tuple[str | None, bool]:
     if allow_none and deployment_type is None:
-        return None
-    return resolve_deployment_type(deployment_type, base_url)
+        return None, False
+    return resolve_deployment_classification(deployment_type, base_url, inferred=inferred)
+
+
+def _normalized_app_config_rows(payload: ConfigBackupPayload) -> list[dict[str, Any]]:
+    """Serialize backup ``app_config`` rows, normalizing legacy ``MODEL_CATALOG`` ``auto`` entries."""
+    rows: list[dict[str, Any]] = []
+    for row in payload.app_config:
+        dumped = row.model_dump()
+        if dumped.get("key") == "MODEL_CATALOG" and isinstance(dumped.get("value"), str):
+            rewritten = normalize_legacy_catalog_deployment_types(dumped["value"])
+            if rewritten is not None:
+                dumped["value"] = rewritten
+        rows.append(dumped)
+    return rows
 
 
 def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_type: bool) -> bool:
@@ -934,14 +966,16 @@ def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_ty
         current_base_url != target.base_url
         or str(current.get("provider") or "") != target.provider
         or current.get("api_key_id") != target.api_key_id
-        or _normalized_backup_deployment_type(
+        or _normalized_backup_deployment_classification(
             current.get("deployment_type"),
             current_base_url,
+            inferred=bool(current.get("deployment_type_inferred", False)),
             allow_none=allow_none_deployment_type,
         )
-        != _normalized_backup_deployment_type(
+        != _normalized_backup_deployment_classification(
             target.deployment_type,
             target.base_url,
+            inferred=bool(getattr(target, "deployment_type_inferred", False)),
             allow_none=allow_none_deployment_type,
         )
     )
@@ -960,9 +994,7 @@ async def _restore_plan(
     Raises:
         app_config.ConfigUpdateError: the ``app_config`` rows cannot be restored.
     """
-    summary = await app_config.preview_restore_rows(
-        [row.model_dump() for row in payload.app_config]
-    )
+    summary = await app_config.preview_restore_rows(_normalized_app_config_rows(payload))
     changes, not_restored = await _restore_labels(payload, op_store, summary)
     return changes, not_restored, summary
 
@@ -1393,6 +1425,11 @@ async def _apply_operational_and_batch_stores(
                 str(row["route_id"]),
             )
         for cand in payload.provider_route_candidates:
+            cand_deployment_type, cand_deployment_inferred = resolve_deployment_classification(
+                cand.deployment_type,
+                cand.base_url,
+                inferred=bool(cand.deployment_type_inferred),
+            )
             await _call_store(
                 op_store,
                 "upsert_provider_route_candidate",
@@ -1410,7 +1447,8 @@ async def _apply_operational_and_batch_stores(
                 cand.pricing,
                 cand.capabilities,
                 admin_id,
-                deployment_type=resolve_deployment_type(cand.deployment_type, cand.base_url),
+                deployment_type=cand_deployment_type,
+                deployment_type_inferred=cand_deployment_inferred,
                 endpoint_id=cand.endpoint_id,
             )
 
@@ -1426,6 +1464,14 @@ async def _apply_operational_and_batch_stores(
             if key not in target_configs:
                 await _call_store(op_store, "delete_provider_route_config", key[0], key[1])
         for cfg in payload.provider_route_configs:
+            cfg_deployment_type, cfg_deployment_inferred = (
+                _normalized_backup_deployment_classification(
+                    cfg.deployment_type,
+                    cfg.base_url,
+                    inferred=bool(cfg.deployment_type_inferred),
+                    allow_none=True,
+                )
+            )
             await _call_store(
                 op_store,
                 "upsert_provider_route_config",
@@ -1439,11 +1485,8 @@ async def _apply_operational_and_batch_stores(
                 cfg.quota_limit,
                 cfg.concurrency_limit,
                 admin_id,
-                deployment_type=(
-                    infer_deployment_type(cfg.base_url)
-                    if cfg.deployment_type == "auto"
-                    else cfg.deployment_type
-                ),
+                deployment_type=cfg_deployment_type,
+                deployment_type_inferred=cfg_deployment_inferred,
             )
 
         # 10. provider_route_capabilities
@@ -1760,7 +1803,7 @@ async def restore_config_backup(
         )
 
     batch_store = getattr(services, "batch_store", None)
-    app_config_dicts = [row.model_dump() for row in payload.app_config]
+    app_config_dicts = _normalized_app_config_rows(payload)
     admin_user_id = get_admin_user_id(request)
     for row in payload.app_config:
         if row.key == organizations.SITE_CONFIGURATION_KEY:

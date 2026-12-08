@@ -1,23 +1,30 @@
 """Replace persisted ``deployment_type = 'auto'`` values with explicit classifications.
 
 Expand only. Earlier releases already accept ``'self_hosted'`` and
-``'provider_api'`` everywhere routes are read or written, so backfilling
-existing ``'auto'`` rows and ``MODEL_CATALOG`` entries keeps the previous
-release working on the migrated database.
+``'provider_api'`` everywhere routes are read or written, and ignore the new
+``deployment_type_inferred`` boolean column, so backfilling existing ``'auto'``
+rows and ``MODEL_CATALOG`` entries keeps the previous release working on the
+migrated database.
 
-- ``provider_route_configs``: rows with ``deployment_type = 'auto'`` are
-  classified from their ``base_url`` hostname (``localhost``, ``127.0.0.1``,
-  ``0.0.0.0``, ``host.docker.internal`` -> ``'self_hosted'``, otherwise
-  ``'provider_api'``). ``NULL`` rows stay ``NULL`` (follow the catalog route).
-- ``provider_route_candidates``: rows with ``deployment_type = 'auto'`` or
-  ``NULL`` are classified the same way, and the column default changes from
-  ``'auto'`` to ``'provider_api'``.
+- ``provider_route_configs``: adds ``deployment_type_inferred BOOLEAN NOT NULL
+  DEFAULT FALSE``. Rows with ``deployment_type = 'auto'`` are classified from
+  their ``base_url`` hostname (``localhost``, ``127.0.0.1``, ``0.0.0.0``,
+  ``host.docker.internal`` -> ``'self_hosted'``, otherwise ``'provider_api'``)
+  and marked ``deployment_type_inferred = TRUE`` so remote-media SSRF checks
+  do not treat migrated LAN/engine routes as explicit proxy opt-outs. ``NULL``
+  rows stay ``NULL`` (follow the catalog route).
+- ``provider_route_candidates``: adds ``deployment_type_inferred BOOLEAN NOT
+  NULL DEFAULT FALSE``. Rows with ``deployment_type = 'auto'`` or ``NULL`` are
+  classified the same way with ``deployment_type_inferred = TRUE``, and the
+  ``deployment_type`` column default changes from ``'auto'`` to
+  ``'provider_api'``.
 - ``app_config`` (``MODEL_CATALOG``), when present: routes declaring
   ``"deployment_type": "auto"`` are updated to explicit ``"self_hosted"``
-  (when ``admission == "nimbus"`` or the concrete ``base_url`` is a local
-  host) or ``"provider_api"`` (concrete remote URL); when ``base_url`` still
-  contains an unexpanded ``${...}`` placeholder, the stale ``"auto"`` key is
-  removed so boot resolves it after variable expansion.
+  (concrete local host) or ``"provider_api"`` (concrete public non-engine URL);
+  when ``base_url`` contains a ``${...}`` placeholder, names a non-public or
+  internal host, or uses a ``vllm``/``sglang`` engine label on a remote host,
+  the stale ``"auto"`` key is removed so boot resolves it with
+  ``deployment_type_inferred = True``.
 
 Revision ID: 0040_explicit_deployment_type
 Revises: 0039_experiments
@@ -64,17 +71,8 @@ def _is_non_public_or_internal_host(host: str) -> bool:
     return not ip.is_global or ip.is_multicast
 
 
-def _infer_deployment_type(
-    base_url: str | None,
-    *,
-    provider: object = None,
-    admission: object = None,
-) -> str:
-    """Classify a concrete route row the way ``deployment_type = 'auto'`` did."""
-    if admission == "nimbus":
-        return "self_hosted"
-    if isinstance(provider, str) and provider.strip().lower() in _ENGINE_PROVIDERS:
-        return "self_hosted"
+def _infer_deployment_type(base_url: str | None) -> str:
+    """Classify a concrete route URL the way ``deployment_type = 'auto'`` did."""
     host = _parsed_host(base_url)
     return "self_hosted" if host in _LOCAL_HOSTS else "provider_api"
 
@@ -107,11 +105,10 @@ def _normalize_catalog_document(raw_value: str) -> str | None:
         for route in routes:
             if not isinstance(route, dict) or route.get("deployment_type") != "auto":
                 continue
-            admission = route.get("admission")
             raw_url = route.get("base_url") or model_base_url
             raw_kind = route.get("kind") or route.get("provider") or model_provider
             host = _parsed_host(raw_url) if isinstance(raw_url, str) else ""
-            if admission == "nimbus" or host in _LOCAL_HOSTS:
+            if host in _LOCAL_HOSTS:
                 route["deployment_type"] = "self_hosted"
             elif (
                 isinstance(raw_url, str)
@@ -146,44 +143,54 @@ def upgrade() -> None:
     conn = op.get_bind()
 
     if _table_exists(conn, "provider_route_configs"):
+        op.execute(
+            "ALTER TABLE provider_route_configs "
+            "ADD COLUMN IF NOT EXISTS deployment_type_inferred BOOLEAN NOT NULL DEFAULT FALSE"
+        )
         rows = conn.execute(
             sa.text(
-                "SELECT model_id, route_id, provider, base_url "
+                "SELECT model_id, route_id, base_url "
                 "FROM provider_route_configs "
                 "WHERE deployment_type = 'auto'"
             )
         ).fetchall()
-        for model_id, route_id, provider, base_url in rows:
+        for model_id, route_id, base_url in rows:
             conn.execute(
                 sa.text(
                     "UPDATE provider_route_configs "
-                    "SET deployment_type = :deployment_type "
+                    "SET deployment_type = :deployment_type, "
+                    "deployment_type_inferred = TRUE "
                     "WHERE model_id = :model_id AND route_id = :route_id"
                 ),
                 {
-                    "deployment_type": _infer_deployment_type(base_url, provider=provider),
+                    "deployment_type": _infer_deployment_type(base_url),
                     "model_id": model_id,
                     "route_id": route_id,
                 },
             )
 
     if _table_exists(conn, "provider_route_candidates"):
+        op.execute(
+            "ALTER TABLE provider_route_candidates "
+            "ADD COLUMN IF NOT EXISTS deployment_type_inferred BOOLEAN NOT NULL DEFAULT FALSE"
+        )
         rows = conn.execute(
             sa.text(
-                "SELECT model_id, route_id, provider, base_url "
+                "SELECT model_id, route_id, base_url "
                 "FROM provider_route_candidates "
                 "WHERE deployment_type IS NULL OR deployment_type = 'auto'"
             )
         ).fetchall()
-        for model_id, route_id, provider, base_url in rows:
+        for model_id, route_id, base_url in rows:
             conn.execute(
                 sa.text(
                     "UPDATE provider_route_candidates "
-                    "SET deployment_type = :deployment_type "
+                    "SET deployment_type = :deployment_type, "
+                    "deployment_type_inferred = TRUE "
                     "WHERE model_id = :model_id AND route_id = :route_id"
                 ),
                 {
-                    "deployment_type": _infer_deployment_type(base_url, provider=provider),
+                    "deployment_type": _infer_deployment_type(base_url),
                     "model_id": model_id,
                     "route_id": route_id,
                 },
@@ -207,7 +214,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Keep explicit deployment classifications: earlier releases read them directly."""
+    """Keep explicit deployment classifications and additive columns for expand compatibility."""
     conn = op.get_bind()
     if _table_exists(conn, "provider_route_candidates"):
         op.execute(

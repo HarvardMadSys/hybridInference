@@ -1605,7 +1605,7 @@ export function ProviderRoutesTab() {
       baseUrl: nextProvider.default_base_url,
       deploymentType:
         !createDeploymentTouched && (creatingModel || !isNimbus)
-          ? inferDeploymentType(nextProvider.default_base_url, nextProvider.provider)
+          ? inferDeploymentType(nextProvider.default_base_url)
           : current.deploymentType,
       apiKeyId: '',
       providerModelId: defaultProviderModelIdFor(nextProvider.provider, createTargetRoutes),
@@ -1687,7 +1687,7 @@ export function ProviderRoutesTab() {
       ...emptyCreateForm,
       deploymentType: isNimbus
         ? 'provider_api'
-        : inferDeploymentType(firstProvider?.default_base_url, firstProvider?.provider),
+        : inferDeploymentType(firstProvider?.default_base_url),
       upstreamProvider: firstProvider?.provider ?? '',
       openRouterProvider: nextOpenRouterProvider,
       customOpenRouterProvider: '',
@@ -1729,7 +1729,7 @@ export function ProviderRoutesTab() {
         : OPENROUTER_PROVIDER_AUTO;
     setCreateForm({
       ...emptyCreateForm,
-      deploymentType: inferDeploymentType(firstProvider?.default_base_url, firstProvider?.provider),
+      deploymentType: inferDeploymentType(firstProvider?.default_base_url),
       upstreamProvider: firstProvider?.provider ?? '',
       openRouterProvider: nextOpenRouterProvider,
       customOpenRouterProvider: '',
@@ -1765,7 +1765,7 @@ export function ProviderRoutesTab() {
         baseUrl: nextBaseUrl,
         deploymentType:
           !createDeploymentTouched && (creatingModel || !isNimbus)
-            ? inferDeploymentType(nextBaseUrl, upstreamProvider)
+            ? inferDeploymentType(nextBaseUrl)
             : current.deploymentType,
         apiKeyId: '',
         providerModelId: defaultProviderModelIdFor(upstreamProvider, createTargetRoutes),
@@ -1800,7 +1800,7 @@ export function ProviderRoutesTab() {
         baseUrl: nextBaseUrl,
         deploymentType:
           !createDeploymentTouched && (creatingModel || !isNimbus)
-            ? inferDeploymentType(nextBaseUrl, nextProvider?.provider)
+            ? inferDeploymentType(nextBaseUrl)
             : current.deploymentType,
         apiKeyId: '',
         providerModelId: nextProvider
@@ -3511,7 +3511,7 @@ export function ProviderRoutesTab() {
                         baseUrl: nextBaseUrl,
                         deploymentType:
                           !createDeploymentTouched && (creatingModel || !isNimbus)
-                            ? inferDeploymentType(nextBaseUrl, current.upstreamProvider)
+                            ? inferDeploymentType(nextBaseUrl)
                             : current.deploymentType,
                       }));
                     }}

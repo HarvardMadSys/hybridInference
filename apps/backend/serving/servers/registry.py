@@ -7,12 +7,15 @@ legacy file and environment registration functions remain compatibility APIs.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import logging
 import math
 import re
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -136,6 +139,81 @@ class EmbeddingsPathConfigError(RegistryConfigError):
 
 
 _LOCAL_HOSTS = frozenset(("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"))
+_ENGINE_PROVIDERS = frozenset(("vllm", "sglang"))
+_INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".cluster.local")
+
+
+def _is_non_public_or_internal_host(host: str) -> bool:
+    if not host or host in _LOCAL_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith(_INTERNAL_HOST_SUFFIXES)
+    return not ip.is_global or ip.is_multicast
+
+
+def normalize_legacy_catalog_deployment_types(raw_value: str) -> str | None:
+    """Rewrite legacy ``"deployment_type": "auto"`` entries in a JSON catalog document.
+
+    Concrete local hosts become ``"self_hosted"`` and concrete public non-engine
+    URLs become ``"provider_api"``. Templated URLs (``${...}``), non-public/internal
+    hosts, and remote ``vllm``/``sglang`` routes omit ``deployment_type`` so boot
+    infers the classification after variable expansion while keeping
+    ``deployment_type_inferred=True`` for conservative remote-media SSRF checks.
+
+    Returns the rewritten JSON text when at least one route changed, or ``None``
+    when the document is already clean or not valid JSON.
+    """
+    try:
+        doc = json.loads(raw_value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    models = doc.get("models")
+    if not isinstance(models, list):
+        return None
+
+    changed = False
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        routes = model.get("route")
+        if not isinstance(routes, list):
+            continue
+        model_base_url = model.get("base_url")
+        model_provider = model.get("provider")
+        for route in routes:
+            if not isinstance(route, dict) or route.get("deployment_type") != "auto":
+                continue
+            raw_url = route.get("base_url") or model_base_url
+            raw_kind = route.get("kind") or route.get("provider") or model_provider
+            host = ""
+            if isinstance(raw_url, str) and raw_url.strip():
+                try:
+                    host = (urlsplit(raw_url).hostname or "").lower()
+                except ValueError:
+                    host = ""
+            if host in _LOCAL_HOSTS:
+                route["deployment_type"] = "self_hosted"
+            elif (
+                isinstance(raw_url, str)
+                and raw_url.strip()
+                and "${" not in raw_url
+                and not (
+                    isinstance(raw_kind, str) and raw_kind.strip().lower() in _ENGINE_PROVIDERS
+                )
+                and not _is_non_public_or_internal_host(host)
+            ):
+                route["deployment_type"] = "provider_api"
+            else:
+                route.pop("deployment_type", None)
+            changed = True
+
+    if not changed:
+        return None
+    return json.dumps(doc, indent=2)
 
 
 def _make_provider_id(model_id: str, kind: str, base_url: str) -> str:
@@ -1222,7 +1300,7 @@ def register_from_models_document(
                 deployment_type = (
                     raw_deployment_type
                     if raw_deployment_type is not None
-                    else infer_deployment_type(base_url, admission=r.get("admission"))
+                    else infer_deployment_type(base_url)
                 )
                 weight = float(r.get("weight", 1.0))
                 # Optional routes (e.g. a staging canary) degrade gracefully:

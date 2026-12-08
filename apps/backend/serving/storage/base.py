@@ -2392,6 +2392,7 @@ class OperationalStore(ABC):
         concurrency_limit: int | None,
         updated_by: str | None,
         deployment_type: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a runtime provider route override row."""
 
@@ -2426,6 +2427,7 @@ class OperationalStore(ABC):
         updated_by: str | None,
         deployment_type: str | None = None,
         endpoint_id: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a DB-backed runtime provider route candidate.
 
@@ -2456,6 +2458,7 @@ class OperationalStore(ABC):
         endpoint_id: str | None,
         previous_endpoint_id: str,
         updated_by: str | None,
+        deployment_type_inferred: bool = False,
     ) -> datetime | None:
         """Edit one runtime provider route candidate in place.
 
