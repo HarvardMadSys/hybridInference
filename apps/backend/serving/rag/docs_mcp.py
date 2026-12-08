@@ -98,6 +98,8 @@ async def transport() -> AsyncIterator[StreamableHTTPSessionManager]:
     every request is authenticated before it reaches the transport.
     """
     # A manager runs only once, so each application lifespan gets its own.
+    # The private low-level server is passed so the route, not a mounted SDK
+    # app, owns the request and FastAPI's auth runs first.
     manager = StreamableHTTPSessionManager(
         app=server._lowlevel_server,
         json_response=True,
