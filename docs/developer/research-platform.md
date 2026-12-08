@@ -215,6 +215,18 @@ ids, roles, the role, user, project and organization filters, error text,
 request metadata, administrators' account ids, endpoint ids and the breakdown
 by endpoint, and the sampling salt. No endpoint returns one sample's text.
 
+Times are to the minute. Each sample's `created_at` is cut to the minute the
+request was sampled in, and so are a summary's `first_at` and `last_at`, the
+first and newest sample of each version: with a request's size, API and stream
+mode, an exact time could single out who sent it. Admin shows the exact times.
+
+The cursor that pages through samples is sealed: the gateway encrypts and
+authenticates it under a key it derives from `JWT_SECRET_KEY`, so it reveals
+nothing, a sample's time included, and openEval passes it back unchanged. A
+cursor that was changed, or issued for another experiment, answers `400`
+(`invalid_request`), as does one issued before `JWT_SECRET_KEY` changed; start
+again from the first page.
+
 ## Research API
 
 Every endpoint is under `/internal/research` and needs the research
@@ -231,7 +243,7 @@ credential. Errors answer as `{"error": {"type": ..., "message": ...}}`.
 | `POST /experiments/{experiment_id}/stop` | Stop one |
 | `DELETE /experiments/{experiment_id}` | Delete one and its results |
 | `GET /experiments/{experiment_id}/summary` | The comparison of its two arms: `hours` (`1`, `6`, `24`, `168` or `720`) and `version` |
-| `GET /experiments/{experiment_id}/pairs` | Samples, newest first: `outcome`, `hours`, `version`, `limit` and `cursor`, as in the [Admin API](experiments.md#admin-api) |
+| `GET /experiments/{experiment_id}/pairs` | Samples, newest first, each dated to the minute: `outcome`, `hours`, `version` and `limit` as in the [Admin API](experiments.md#admin-api), and a sealed `cursor` |
 
 A `PUT` body holds `expected_version` (`null` to create), `name`, `notes`,
 `source_model`, `target` (`model` and `route_id`), `rate`, `sample_by`,

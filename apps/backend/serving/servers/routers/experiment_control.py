@@ -15,8 +15,9 @@ What differs between the two is passed in, never imported back from either:
 who acts (:class:`Actor`: the name a save records in ``created_by`` and
 ``updated_by``, and the audit row each change writes), how a save that widens
 is confirmed (:data:`Confirm`), any rule of its own a save must also pass
-(:data:`Vet`), and any limit of its own on how many experiments exist
-(:class:`Limit`). This module is shared by the two routers, as
+(:data:`Vet`), any limit of its own on how many experiments exist
+(:class:`Limit`), and how a page of samples writes its cursor
+(:class:`Cursors`). This module is shared by the two routers, as
 :mod:`~serving.servers.routers.internal_auth` is, so that neither imports the
 other's private names. It defines no routes.
 
@@ -1016,28 +1017,60 @@ async def experiment_summary(
         return response
 
 
-def _encode_cursor(cursor: tuple[datetime, int] | None) -> str | None:
-    if cursor is None:
-        return None
-    text = f"{cursor[0].isoformat()}|{cursor[1]}"
+#: Where a page of samples ends: its last sample's ``created_at`` and row id,
+#: the key the results store pages by, newest first.
+Position = tuple[datetime, int]
+
+
+@dataclass(frozen=True, slots=True)
+class Cursors:
+    """How a page of an experiment's samples writes the cursor of the page after it.
+
+    The results store pages by each sample's ``created_at`` and row id
+    (:data:`Position`). :data:`ADMIN_CURSORS` writes that position as it is,
+    since Admin shows each sample's time anyway; the research API seals it
+    (:mod:`serving.servers.routers.research`), so that its cursors tell no
+    sample's time.
+
+    Attributes:
+        encode: The cursor after a page of an experiment, from the experiment's
+            id and the position the page ends at.
+        decode: The position a cursor of that experiment names. Raises
+            ``ValueError`` for a cursor it did not write.
+    """
+
+    encode: Callable[[str, Position], str]
+    decode: Callable[[str, str], Position]
+
+
+def _encode_cursor(_experiment_id: str, position: Position) -> str:
+    text = f"{position[0].isoformat()}|{position[1]}"
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
 
 
-def _decode_cursor(cursor: str | None) -> tuple[datetime, int] | None:
+def _decode_cursor(_experiment_id: str, cursor: str) -> Position:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    moment, _, row_id = base64.urlsafe_b64decode(padded).decode().rpartition("|")
+    return datetime.fromisoformat(moment), int(row_id)
+
+
+#: Admin's cursors: unpadded base64url of ``<created_at ISO>|<row id>``.
+ADMIN_CURSORS = Cursors(encode=_encode_cursor, decode=_decode_cursor)
+
+
+def _read_cursor(cursors: Cursors, experiment_id: str, cursor: str | None) -> Position | None:
+    """Where the page before *cursor* ended; None for the first page, 400 for a bad cursor."""
     if not cursor:
         return None
     try:
-        padded = cursor + "=" * (-len(cursor) % 4)
-        moment, _, row_id = base64.urlsafe_b64decode(padded).decode().rpartition("|")
-        created_at = datetime.fromisoformat(moment)
+        created_at, row_id = cursors.decode(experiment_id, cursor)
         if created_at.tzinfo is None:
             raise ValueError("naive")
-        number = int(row_id)
-        if not 0 < number <= _MAX_ROW_ID:
+        if not 0 < row_id <= _MAX_ROW_ID:
             raise ValueError("row id out of range")
         # Converted here, where an offset past the range of datetime is a bad
         # cursor, rather than where asyncpg binds it.
-        return created_at.astimezone(UTC), number
+        return created_at.astimezone(UTC), row_id
     except (ValueError, OverflowError, binascii.Error, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid cursor") from exc
 
@@ -1093,22 +1126,25 @@ async def list_pairs(
     cursor: str | None,
     hours: int | None,
     version: int | None,
+    cursors: Cursors = ADMIN_CURSORS,
 ) -> ExperimentSamplesResponse:
     """A page of an experiment's samples, newest first, without their text.
 
     ``outcome`` filters them (``all``, ``both_ok``, ``shadow_failed``,
     ``primary_failed``, ``both_failed``, ``declined``, ``aborted``,
     ``incomplete``, ``answers_differ``); ``hours`` keeps the last hours only,
-    and ``version`` the samples taken under that version.
+    and ``version`` the samples taken under that version. ``cursor`` is the
+    ``next_cursor`` of the page before, which *cursors* wrote: one they cannot
+    read answers 400.
     """
     _resolver, store = require_experiments(services)
     if outcome not in OUTCOME_FILTERS:
         raise HTTPException(
             status_code=400, detail=f"outcome must be one of {', '.join(OUTCOME_FILTERS)}"
         )
-    before = _decode_cursor(cursor)
+    before = _read_cursor(cursors, experiment_id, cursor)
     experiment = await require_experiment(op_store, experiment_id)
-    page, next_cursor = await store.list_samples(
+    page, end = await store.list_samples(
         experiment_id,
         since=_window_start(experiment, datetime.now(UTC), hours),
         outcome=outcome,
@@ -1119,7 +1155,7 @@ async def list_pairs(
     return ExperimentSamplesResponse(
         experiment_id=experiment_id,
         samples=[_sample_item(row, with_text=False) for row in page],
-        next_cursor=_encode_cursor(next_cursor),
+        next_cursor=None if end is None else cursors.encode(experiment_id, end),
     )
 
 

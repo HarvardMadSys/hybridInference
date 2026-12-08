@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-07 23:34+0000\n"
+"POT-Creation-Date: 2026-12-08 00:45+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -259,8 +259,8 @@ msgid ""
 "of a changed address, or drops one no longer verified, only at the "
 "account's next sign-in."
 msgstr ""
-"openEval 保存的是该账号最近一次登录时的邮箱地址：账号更改地址后，openEval 要到其下次登录才会得知新地址；地址不再经过验证时，openEval"
-" 也要到其下次登录才会删除该地址。"
+"openEval 保存的是该账号最近一次登录时的邮箱地址：账号更改地址后，openEval "
+"要到其下次登录才会得知新地址；地址不再经过验证时，openEval 也要到其下次登录才会删除该地址。"
 
 #: ../developer/research-platform.md:126
 msgid "The research policy"
@@ -523,10 +523,35 @@ msgstr ""
 "id、端点 id 和按端点的细分，以及抽样盐值。没有任何接口返回单个样本的文本。"
 
 #: ../developer/research-platform.md:218
+msgid ""
+"Times are to the minute. Each sample's `created_at` is cut to the minute "
+"the request was sampled in, and so are a summary's `first_at` and "
+"`last_at`, the first and newest sample of each version: with a request's "
+"size, API and stream mode, an exact time could single out who sent it. "
+"Admin shows the exact times."
+msgstr ""
+"时间只精确到分钟。每个样本的 `created_at` 截断到请求被抽样时所在的那一分钟，汇总中的 `first_at` 和 "
+"`last_at`（每个版本的第一个样本和最新样本）也是如此：结合请求的大小、API "
+"和流式模式，精确的时间可能足以认出是谁发送了它。Admin 中显示的仍是精确时间。"
+
+#: ../developer/research-platform.md:223
+msgid ""
+"The cursor that pages through samples is sealed: the gateway encrypts and"
+" authenticates it under a key it derives from `JWT_SECRET_KEY`, so it "
+"reveals nothing, a sample's time included, and openEval passes it back "
+"unchanged. A cursor that was changed, or issued for another experiment, "
+"answers `400` (`invalid_request`), as does one issued before "
+"`JWT_SECRET_KEY` changed; start again from the first page."
+msgstr ""
+"用来翻页浏览样本的游标是密封的：网关用从 `JWT_SECRET_KEY` "
+"派生的密钥对它加密并认证，因此它不透露任何信息，包括样本的时间，openEval 只需原样传回。被改动过的游标、为另一个实验签发的游标，以及在 "
+"`JWT_SECRET_KEY` 更换之前签发的游标，都会得到 `400`（`invalid_request`）；此时请从第一页重新开始。"
+
+#: ../developer/research-platform.md:230
 msgid "Research API"
 msgstr "研究 API"
 
-#: ../developer/research-platform.md:220
+#: ../developer/research-platform.md:232
 #, python-brace-format
 msgid ""
 "Every endpoint is under `/internal/research` and needs the research "
@@ -637,13 +662,14 @@ msgstr "`GET /experiments/{experiment_id}/pairs`"
 
 #: ../developer/research-platform.md:15
 msgid ""
-"Samples, newest first: `outcome`, `hours`, `version`, `limit` and "
-"`cursor`, as in the [Admin API](experiments.md#admin-api)"
+"Samples, newest first, each dated to the minute: `outcome`, `hours`, "
+"`version` and `limit` as in the [Admin API](experiments.md#admin-api), "
+"and a sealed `cursor`"
 msgstr ""
-"样本，从新到旧：`outcome`、`hours`、`version`、`limit` 和 `cursor`，与[管理 "
-"API](experiments.md#admin-api) 中相同"
+"样本，从新到旧，每个样本的时间精确到分钟：`outcome`、`hours`、`version` 和 `limit` 与[管理 "
+"API](experiments.md#admin-api) 中相同，`cursor` 则是密封的"
 
-#: ../developer/research-platform.md:236
+#: ../developer/research-platform.md:248
 msgid ""
 "A `PUT` body holds `expected_version` (`null` to create), `name`, "
 "`notes`, `source_model`, `target` (`model` and `route_id`), `rate`, "

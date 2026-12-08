@@ -1,7 +1,8 @@
 # Research platform contract: openEval proposes, administrators start
 
-Status: accepted 2026-12-07, implemented in the change that adds this record.
-For what exists now, see
+Status: accepted 2026-12-07, implemented in the change that adds this record;
+amended the same day by the change that dates samples to the minute and seals
+the samples' cursor (section 6). For what exists now, see
 [Research Platform](../../developer/research-platform.md). It builds on
 [Experiments](2026-12-06-experiments-design.md), whose shadows and isolation
 it reuses unchanged. openEval's own design, its roles, data use agreement and
@@ -111,14 +112,16 @@ and `deploy/public-paths.json`).
 | `GET /experiments`, `GET /experiments/{id}` | Research experiments only |
 | `PUT /experiments/{id}` | Create or replace a stopped research experiment |
 | `POST /experiments/{id}/stop`, `DELETE /experiments/{id}` | As Admin's, never asking to confirm |
-| `GET /experiments/{id}/summary`, `/pairs` | Projections; the summary never forces a refresh past the 20-second cache |
+| `GET /experiments/{id}/summary`, `/pairs` | Projections; the summary never forces a refresh past the 20-second cache; samples dated to the minute, paged with a sealed cursor (section 6) |
 
 The work is in `serving/servers/routers/experiment_control.py`, which the Admin
 router now shares: describe, save, stop, delete, summary and pairs. A save
 takes an `actor` (name and audit writer), a `confirm` callback for a widening
-and a `vet` callback that runs with the stored rows, after every other check.
-Admin passes its administrator confirmation; the research API passes one that
-refuses every widening (`403`, `research_cannot_start`). One implementation
+and a `vet` callback that runs with the stored rows, after every other check;
+a page of samples takes the `Cursors` that write and read its cursor. Admin
+passes its administrator confirmation and keeps the default cursors; the
+research API passes a confirmation that refuses every widening (`403`,
+`research_cannot_start`) and its sealed cursors. One implementation
 means the two cannot drift on what a widening is. The research API is not an
 operator's surface, so every refusal it passes on carries a message the gateway
 wrote: the shared operations' own, or a field check's (`ExperimentFieldError`,
@@ -179,6 +182,50 @@ ids (`created_by`, and `updated_by` reduced to `research_platform` or
 breakdown; the salt; isolation counts and shadow endpoints. There is no
 endpoint for one sample's text.
 
+Times leave to the minute. A sample's `created_at`, and a summary's `first_at`
+and `last_at` (the first and newest sample of a version in the window), reach
+openEval with their seconds cut: beside a request's prompt length, API and
+stream mode, an exact time joined with anything else that records when someone
+used the gateway could single out who sent it. Admin keeps the exact times.
+Cutting the field alone would not have done: the pairs cursor was the base64
+of the last sample's exact `created_at` and row id, so a caller paging with
+`limit=1` read every exact time from the cursors. `list_pairs` therefore takes
+a `Cursors` codec. Admin keeps the default, `ADMIN_CURSORS`, which writes the
+position as it is; the research router passes one that seals it with AES-GCM:
+
+- the key is the HMAC-SHA256 of `JWT_SECRET_KEY` under a label of its own,
+  `hybridinference/research-samples-cursor/v1`, as the export links and the
+  device cookies derive theirs, so every process opens every other's cursors
+  and no other use of the secret shares the key;
+- it seals a fixed-size position (microseconds since the epoch and the row id)
+  under a random 12-byte nonce, with a format byte and the experiment id as
+  associated data: every cursor is 60 characters, two cursors of one position
+  differ, and a cursor opens only for the experiment it was issued for;
+- a cursor that does not open, or is not spelled exactly as it was issued,
+  answers `400` (`invalid_request`, "Invalid cursor") as a malformed Admin
+  cursor does, and so does every cursor issued before `JWT_SECRET_KEY`
+  changed: openEval starts again from the first page.
+
+Paging the research API by `experiment_results.id` alone would also have kept
+times out of the cursor, but a row's id follows its first write, when an arm
+finishes, not when its request was sampled: the research pages would no longer
+run newest first as Admin's do, and no index covers `(experiment_id, id)`. The
+sealed cursor keeps Admin's keyset order and its index, and changes no schema.
+
+Minute precision bounds what each answer carries, not what a caller learns by
+asking often. One that polls can tell to within its polling interval when a
+sample first appears, which is when its first arm finished (the sample carries
+that arm's latency), and when a sample leaves a window of `hours` ending now.
+See section 10.
+
+Nor does it hide the order of the samples within a minute. The pages run in
+the store's exact `(created_at, id)` order, and each sample carries its row's
+`id`, a table-wide `BIGSERIAL` drawn at the sample's first write: the ids alone
+order samples within a minute, and the gaps between them count the results
+written for other experiments in between. A researcher who sends consented
+requests of their own at known times can use their samples as markers and
+bracket another sample's time inside its minute. See section 10.
+
 What a researcher's endpoint receives is set by the route's adapter. An
 OpenAI-compatible route, the only kind documented for researchers' endpoints,
 builds its body from a fixed list of fields (messages, the upstream model name,
@@ -195,6 +242,8 @@ openEval's end-to-end check asserts this against a fake endpoint.
 | A hostile researcher endpoint | Receives consenting users' prompts at the experiment's rate, within its caps. Its answers never reach users; a slow or hanging endpoint is bounded by `timeout_s`, the in-flight caps and backoff ([Experiments](2026-12-06-experiments-design.md), section 6) |
 | An administrator's mistake | The policy holds on Admin saves; no `oe-` id can be created in Admin; a start asks for confirmation |
 | A code replayed across clients | Codes are bound to their client and callbacks; the exchange burns a mismatched code |
+| Re-identifying a sample by its time | Every answer dates samples to the minute, and the samples' cursor is sealed; a caller that polls still learns more (section 6) |
+| Ordering samples within a minute | Not bounded yet: the pages run in exact order and carry each sample's table-wide row id, so a researcher's own samples can bracket another's time inside its minute (section 6, open question 8) |
 
 ## 8. Console
 
@@ -217,7 +266,12 @@ limit of 20, administrator filters kept and a concurrent change refused, stop,
 delete, audit); the projections with sentinels; the Admin `oe-` rules; identity
 per client (audience, callbacks, no cross-client exchange, an unconfigured
 client refused without burning the code); the router-level guard; and the
-console labels and authorize page.
+console labels and authorize page. The follow-up that coarsened times added:
+samples and a summary's versions dated to the minute while Admin keeps the
+exact times and its cursor; a cursor that pages through every sample, to the
+microsecond, and holds no time in any form a test could decode; a new cursor
+each time; and a `400` for a changed cursor, one issued for another experiment,
+Admin's format, or one from before `JWT_SECRET_KEY` changed.
 
 The end-to-end check runs from openEval against a local gateway with fake
 providers: sign-in, a proposal stored stopped, the refusals above, a start by
@@ -252,3 +306,16 @@ spend moves by the user's own cost), results without text or ids, and a stop.
 6. **Trace replay.** openEval's next stage replays stored traffic, which needs
    stored text under the agreement. The policy forbids `store_text` today, and
    a different contract would decide where such text lives and who reads it.
+7. **Timing by polling.** Answers carry no sample time finer than the minute,
+   but a caller that polls the pairs can still time when a sample appears, or
+   leaves a window of `hours`, to within its polling interval (section 6). Not
+   built: holding a sample back until its minute has passed, cutting the
+   windows' edges to the minute, or limiting how often openEval may read.
+8. **Order within a minute.** The pages run in exact order and each sample
+   carries its table-wide row id, so a caller can order the samples of a
+   minute, count other experiments' results between them, and, with consented
+   requests of its own sent at known times, bracket a sample's time inside its
+   minute (section 6). Not built: an opaque per-sample id in place of the row
+   id in the research projection (openEval does not read `id`), and research
+   pages ordered by the minute and then by that id, which needs a keyset and
+   an index of their own.
