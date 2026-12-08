@@ -722,6 +722,27 @@ def test_urllib3_text_loses_only_its_host(text, kept, wrap):
 @pytest.mark.parametrize(
     "message",
     [
+        # Several words between "Connection to" and "timed out" are no host.
+        "Connection to the database timed out",
+        # Only urllib3's capitalization counts.
+        "connection to engine-a timed out",
+        # After "Failed to resolve", only a quoted value is a name.
+        "Failed to resolve the model alias",
+    ],
+    ids=["several-words", "lowercase", "unquoted"],
+)
+def test_text_close_to_urllib3s_wording_is_kept(message):
+    from serving.exceptions import user_safe_error_for_log
+
+    raw = json.dumps({"error": {"message": message}})
+
+    assert user_safe_upstream_error(raw) == message
+    assert user_safe_error_for_log(raw, 502) == message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
         # A timestamp's date and hour are no host, and its minutes no port.
         "Too many requests, try again after 2026-12-07T10:30:00Z.",
         # Nor is a parameter with its value, whichever way it is spelled.
