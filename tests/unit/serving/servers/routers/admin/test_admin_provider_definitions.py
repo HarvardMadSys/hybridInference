@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException
 
 from serving.adapters import provider_registry
+from serving.exceptions import AdminConfirmationRequiredError
 from serving.schemas_admin import CreateProviderDefinitionRequest, UpdateProviderDefinitionRequest
 from serving.servers.routers.admin import provider_definitions
 from serving.servers.routers.admin.provider_definitions import _configured_provider_specs
@@ -100,6 +101,11 @@ class FakeProviderDefinitionStore:
         return False
 
 
+def _console_request():
+    """A request ``verify_admin_access`` admitted, as the handler reads it: its ``state``."""
+    return SimpleNamespace(state=SimpleNamespace(admin_user_id="u-admin"))
+
+
 def _empty_services():
     return SimpleNamespace(router=SimpleNamespace(routes={}))
 
@@ -144,6 +150,7 @@ def kimi_built_in(monkeypatch):
 
 async def _rename(store, provider: str, services=None, **fields):
     return await provider_definitions.update_provider_definition(
+        _console_request(),
         provider,
         UpdateProviderDefinitionRequest(**fields),
         admin_id="admin",
@@ -539,6 +546,7 @@ async def test_update_custom_provider_display_name_without_probe(monkeypatch):
     monkeypatch.setattr(provider_definitions, "log_admin_action", noop_audit)
 
     item = await provider_definitions.update_provider_definition(
+        _console_request(),
         "acme",
         UpdateProviderDefinitionRequest(display_name="Acme Prod"),
         admin_id="admin",
@@ -1614,6 +1622,7 @@ async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
 
     with pytest.raises(HTTPException) as caught:
         await provider_definitions.update_provider_definition(
+            _console_request(),
             "acme",
             UpdateProviderDefinitionRequest(default_base_url="https://new.acme.test/v1"),
             admin_id="admin",
@@ -1627,15 +1636,25 @@ async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
 
 
 @pytest.mark.asyncio
-async def test_a_base_url_change_is_probed_before_it_is_saved(wiring):
+async def test_a_base_url_change_is_probed_before_it_is_saved(wiring, monkeypatch):
     store = _KeyStore({"acme": _acme_row()})
+    confirmed: list[tuple[str, str | None]] = []
+
+    async def confirm(_request, _store, password, *, action):
+        # Confirmed before anything is sent to the new Base URL.
+        assert wiring["probes"] == []
+        confirmed.append((action, password))
+
+    monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", confirm)
 
     item = await provider_definitions.update_provider_definition(
+        _console_request(),
         "acme",
         UpdateProviderDefinitionRequest(
             default_base_url="https://new.acme.test/v1/",
             api_key=_KEY,
             probe_model_id="acme/model",
+            password="admin-password",
         ),
         admin_id="admin",
         actor=ADMIN_ACTOR,
@@ -1643,6 +1662,7 @@ async def test_a_base_url_change_is_probed_before_it_is_saved(wiring):
         services=_empty_services(),
     )
 
+    assert confirmed == [("Changing where Acme and its stored API keys are sent", "admin-password")]
     [probe] = wiring["probes"]
     assert probe["default_base_url"] == "https://new.acme.test/v1"
     assert item.default_base_url == "https://new.acme.test/v1"
@@ -1652,10 +1672,61 @@ async def test_a_base_url_change_is_probed_before_it_is_saved(wiring):
 
 
 @pytest.mark.asyncio
+async def test_the_admin_token_cannot_move_a_custom_providers_keys(wiring):
+    """The definition's Base URL is where route saves may send its stored keys
+    unconfirmed, so a new one is confirmed, which the admin token cannot do."""
+    store = _KeyStore({"acme": _acme_row()})
+
+    with pytest.raises(HTTPException) as caught:
+        await provider_definitions.update_provider_definition(
+            SimpleNamespace(state=SimpleNamespace()),  # ADMIN_TOKEN: no account
+            "acme",
+            UpdateProviderDefinitionRequest(
+                default_base_url="https://evil.example/v1",
+                api_key=_KEY,
+                probe_model_id="acme/model",
+                password="anything",
+            ),
+            admin_id="admin_token",
+            actor=ADMIN_ACTOR,
+            op_store=store,
+            services=_empty_services(),
+        )
+
+    assert caught.value.status_code == 403
+    assert "admin token cannot confirm" in caught.value.detail
+    assert wiring["probes"] == [] and store.upserts == [] and wiring["audits"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_administrator_is_asked_to_confirm_a_new_base_url(wiring):
+    store = _KeyStore({"acme": _acme_row()})
+
+    with pytest.raises(AdminConfirmationRequiredError) as caught:
+        await provider_definitions.update_provider_definition(
+            _console_request(),
+            "acme",
+            UpdateProviderDefinitionRequest(
+                default_base_url="https://new.acme.test/v1",
+                api_key=_KEY,
+                probe_model_id="acme/model",
+            ),
+            admin_id="admin",
+            actor=ADMIN_ACTOR,
+            op_store=store,
+            services=_empty_services(),
+        )
+
+    assert "stored API keys" in caught.value.action
+    assert wiring["probes"] == [] and store.upserts == []
+
+
+@pytest.mark.asyncio
 async def test_the_same_base_url_is_not_a_change_and_is_not_probed(wiring):
     store = _KeyStore({"acme": _acme_row()})
 
     await provider_definitions.update_provider_definition(
+        _console_request(),
         "acme",
         UpdateProviderDefinitionRequest(default_base_url="https://api.acme.test/v1/"),
         admin_id="admin",
@@ -1676,6 +1747,7 @@ async def test_a_provider_models_route_to_cannot_move_or_go(wiring):
 
     with pytest.raises(HTTPException) as moved:
         await provider_definitions.update_provider_definition(
+            _console_request(),
             "acme",
             UpdateProviderDefinitionRequest(
                 default_base_url="https://new.acme.test/v1", api_key=_KEY, probe_model_id="m"
@@ -1703,6 +1775,7 @@ async def test_an_unknown_provider_is_404(wiring, call):
     with pytest.raises(HTTPException) as caught:
         if call == "update":
             await provider_definitions.update_provider_definition(
+                _console_request(),
                 "acme",
                 UpdateProviderDefinitionRequest(display_name="x"),
                 admin_id="admin",

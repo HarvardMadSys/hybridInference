@@ -1,7 +1,7 @@
 """Cloud instance metadata endpoints: never an upstream, refused at connect time.
 
 Every cloud hands a VM its own credentials over plain http at a fixed address
-(``169.254.169.254`` and friends). No inference upstream lives there, so the
+(``169.254.169.254`` and friends, Azure's WireServer ``168.63.129.16``). No inference upstream lives there, so the
 gateway refuses them as a destination -- both when an admin types a Base URL
 (``provider_routes._validate_base_url``) and when a socket is actually opened.
 
@@ -50,7 +50,16 @@ _METADATA_NETWORKS = (
     # AWS IPv6: instance metadata at ::254, EKS Pod Identity at ::23.
     ipaddress.ip_network("fd00:ec2::/64"),
 )
-_METADATA_ADDRESSES = frozenset({ipaddress.ip_address("100.100.100.200")})  # Alibaba Cloud
+_METADATA_ADDRESSES = frozenset(
+    {
+        ipaddress.ip_address("100.100.100.200"),  # Alibaba Cloud
+        # Azure's WireServer, which hands the VM agent its configuration and
+        # certificates. It is in a public range, so nothing that refuses
+        # private addresses refuses it.
+        ipaddress.ip_address("168.63.129.16"),
+        ipaddress.ip_address("fd20:ce::254"),  # GCP's metadata server over IPv6
+    }
+)
 
 
 def is_metadata_hostname(hostname: str) -> bool:

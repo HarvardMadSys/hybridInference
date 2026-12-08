@@ -38,10 +38,28 @@ from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.schemas_auth import SsoIdentity, normalize_login_name
 from serving.schemas_organization import AccountOrganization
+from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
     MAX_WINDOW_HOURS as USER_TAG_MAX_WINDOW_HOURS,
     TAG_NAME_PATTERN as USER_TAG_NAME_PATTERN,
 )
+
+
+def _without_key_application(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Refuse key metadata that names the application that created a key.
+
+    API key authorization writes those fields
+    (``KEY_APPLICATION_METADATA_FIELDS``) into the keys an application creates,
+    and a model reserved for the application is served to those keys alone. An
+    administrator's metadata may hold anything else.
+    """
+    named = sorted(set(metadata or ()) & set(KEY_APPLICATION_METADATA_FIELDS))
+    if named:
+        raise ValueError(
+            f"metadata may not set {', '.join(named)}: API key authorization sets "
+            "them on the keys an application creates"
+        )
+    return metadata
 
 
 class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
@@ -70,6 +88,8 @@ class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
         description="The signed-in administrator's password: needed for a key for any account "
         "other than the caller's own",
     )
+
+    _metadata = field_validator("metadata")(_without_key_application)
     project_id: str | None = Field(
         None, description="Project to bind the key to; the user's Default when omitted"
     )
@@ -272,6 +292,8 @@ class UpdateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
 
     quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
     quota_monthly_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
+
+    _metadata = field_validator("metadata")(_without_key_application)
 
 
 class UpdateAPIKeyResponse(MoneyResponse):  # type: ignore[no-any-unimported]
@@ -825,6 +847,24 @@ class ResetUserTwoFactorResponse(BaseModel):
 
     user_id: str
     removed: bool = Field(description="False when the account had none")
+
+
+class RemoveUserPhoneRequest(BaseModel):
+    """Remove another account's phone number."""
+
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when their own account has "
+        "no authenticator to confirm with",
+    )
+
+
+class RemoveUserPhoneResponse(BaseModel):
+    """What removing the phone number did."""
+
+    user_id: str
+    message: str
 
 
 class UpdateUserRequest(MoneyInput):
@@ -2093,8 +2133,16 @@ class MuteAlertTypeRequest(BaseModel):
         le=30 * 24 * 60 * 60,
         description=(
             "How long to mute this alert type, in seconds (max 30 days). "
-            "Omit or send null to mute it until it is unmuted."
+            "Omit or send null to mute it until it is unmuted. The administrator-activity "
+            "types take at most 24 hours and no open-ended mute."
         ),
+    )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, confirming a mute of an "
+        "administrator-activity type; empty when an authenticator code or a fresh single "
+        "sign-on confirms instead",
     )
 
 
@@ -2112,6 +2160,12 @@ class AlertTypeMuteStatus(BaseModel):
     muted_by: str | None = None
     #: Epoch seconds the mute was set, when known.
     muted_at: float | None = None
+    #: The longest mute the type takes, in seconds; None for no limit, in which
+    #: case a mute may also last until lifted. Absent from an older gateway.
+    max_mute_seconds: int | None = None
+    #: Whether muting the type needs the signed-in administrator's confirmation
+    #: (password, authenticator code or fresh single sign-on).
+    mute_needs_confirmation: bool = False
 
 
 class AlertMuteListResponse(BaseModel):
@@ -2303,6 +2357,8 @@ class UpdateModelVisibilityRequest(BaseModel):
     """Request payload for updating a model visibility override."""
 
     required_role: Literal["free", "pro", "internal", "admin"] | None
+    #: The signed-in administrator's password: who may use a model is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class ModelConcurrencyItem(BaseModel):
@@ -4030,6 +4086,15 @@ class AddSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimporte
     """Request body for ``POST /admin/signup-domains``."""
 
     domain: str = Field(..., min_length=1, max_length=255)
+    #: The signed-in administrator's password: the allowlist decides who signs up.
+    password: str | None = Field(None, max_length=1024)
+
+
+class RemoveSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for ``DELETE /admin/signup-domains/{domain}``."""
+
+    #: The signed-in administrator's password: the allowlist decides who signs up.
+    password: str | None = Field(None, max_length=1024)
 
 
 # ---------------------------------------------------------------------------
@@ -4102,6 +4167,9 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
+    #: The signed-in administrator's password, confirming a new Base URL; empty
+    #: when an authenticator code or a fresh single sign-on confirms instead.
+    password: str | None = Field(None, max_length=1024)
 
 
 class DeleteProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimported]
@@ -4277,6 +4345,8 @@ class SetProviderApiKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimpor
     """Request body for ``POST /admin/provider-keys/{id}/min-role``."""
 
     min_role: Literal["free", "pro", "internal", "admin"]
+    #: The signed-in administrator's password: which roles a key serves is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class SetProviderEnvKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimported]
@@ -4289,6 +4359,8 @@ class SetProviderEnvKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimpor
     provider: str = Field(..., min_length=1, max_length=64)
     env_key_id: str = Field(..., min_length=1, max_length=128)
     min_role: Literal["free", "pro", "internal", "admin"]
+    #: The signed-in administrator's password: which roles a key serves is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class SetProviderApiKeyMinRoleResponse(BaseModel):  # type: ignore[no-any-unimported]

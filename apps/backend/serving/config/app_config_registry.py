@@ -362,6 +362,13 @@ def _research_credentials_validator(text: str) -> None:
     validate_setting(text)
 
 
+def _shared_secret_validator(text: str) -> None:
+    """Refuse a shared token that is too short or cannot travel in a header."""
+    from serving.utils.shared_secrets import validate_shared_secret
+
+    validate_shared_secret(text)
+
+
 _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     *(
         ConfigEntry(
@@ -509,10 +516,12 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "admin_token",
         "security",
-        "Optional legacy bearer token for the admin API. Blank disables only this login path.",
+        "Optional legacy bearer token for the admin API: at least 32 printable characters "
+        "without spaces. Blank disables only this login path.",
         "str",
         secret=True,
         one_time=True,
+        validator=_shared_secret_validator,
     ),
     _setting(
         "admin_emails",
@@ -1741,8 +1750,10 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "GATEWAY_GRANT_DISPATCH_TOKEN",
         "integrations",
         "Shared secret the cloud agent's control plane presents to mint inference grants "
-        "and read the internal API. Empty turns the internal API off.",
+        "and read the internal API: at least 32 printable characters without spaces. Empty "
+        "turns the internal API off.",
         secret=True,
+        validator=_shared_secret_validator,
     ),
     ConfigEntry(
         "RESEARCH_PLATFORM_CREDENTIALS",
@@ -1762,9 +1773,11 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "OPENINFRA_INGEST_TOKEN",
         "integrations",
         "Bearer token the OpenInfra reporters on GPU hosts present to POST "
-        "/internal/openinfra/ingest. Empty turns ingestion off. Publishing what they collect "
-        "at /openinfra is the site configuration's features.openinfra.",
+        "/internal/openinfra/ingest: at least 32 printable characters without spaces. Empty "
+        "turns ingestion off. Publishing what they collect at /openinfra is the site "
+        "configuration's features.openinfra.",
         secret=True,
+        validator=_shared_secret_validator,
     ),
     ConfigEntry(
         "OPENINFRA_ENGINE_ORDER",

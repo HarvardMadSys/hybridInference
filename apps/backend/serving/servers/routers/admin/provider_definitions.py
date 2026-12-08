@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import aiohttp
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.adapters import dynamic_keys, provider_registry
 from serving.audit import AuditActor, AuditTarget
@@ -42,6 +42,7 @@ from serving.servers.routers.admin.provider_routes import (
     PROVIDER_TARGETS,
     _validate_base_url,
 )
+from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 from serving.utils.admin_upstreams import admin_upstream_socket
 from serving.utils.upstream_errors import (
     MAX_ERROR_BODY_BYTES,
@@ -1091,6 +1092,7 @@ async def _update_built_in_provider(
     response_model=ProviderDefinitionItem,
 )
 async def update_provider_definition(
+    request: Request,
     provider: str,
     payload: UpdateProviderDefinitionRequest,
     admin_id: str = Depends(verify_admin_access),
@@ -1104,6 +1106,15 @@ async def update_provider_definition(
     is probed first and refused while models route to the provider. A built-in
     provider, one that code or the model catalog declares or that only live
     routes name, can only be renamed (see ``_update_built_in_provider``).
+
+    The provider's stored keys survive a new Base URL, and the definition's
+    Base URL is one of the origins a route save may send them to without
+    confirmation (``provider_routes._origins_given_keys``). So a new Base URL
+    is confirmed by the signed-in administrator before it is probed or saved
+    (:func:`ask_then_confirm_administrator`): asked for with 403
+    ``ADMIN_CONFIRMATION_REQUIRED`` when the request carries no ``password``,
+    and refused for ``ADMIN_TOKEN``, which cannot confirm. A rename alone
+    needs no confirmation.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -1167,6 +1178,14 @@ async def update_provider_definition(
                 status_code=422,
                 detail="api_key and probe_model_id are required when changing Base URL",
             )
+        # Last of the checks, so a request refused for another reason spends no
+        # sign-in attempt; before the probe, so nothing is sent unconfirmed.
+        await ask_then_confirm_administrator(
+            request,
+            op_store,
+            payload.password,
+            action=f"Changing where {row.display_name} and its stored API keys are sent",
+        )
         await _probe_openai_compat(
             default_base_url=cleaned_base_url,
             api_key=payload.api_key,

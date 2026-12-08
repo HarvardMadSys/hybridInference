@@ -32,7 +32,7 @@ from serving.auth.two_factor import (
     request_environment,
     step_up_window,
 )
-from serving.exceptions import TwoFactorRequiredError
+from serving.exceptions import AdminConfirmationRequiredError, TwoFactorRequiredError
 from serving.servers.deps import get_admin_session_id, get_admin_user_id
 from serving.servers.routers.reauth import confirm_account_owner
 
@@ -142,3 +142,28 @@ async def confirm_administrator(
         purpose="config_backup",
         sid=get_admin_session_id(request),
     )
+
+
+async def ask_then_confirm_administrator(
+    request: Request, op_store: Any, password: str | None, *, action: str
+) -> None:
+    """Confirm *action* as :func:`confirm_administrator` does, asking for it first.
+
+    For a change that needs confirming only sometimes, which the console cannot
+    know before it sends it: a signed-in administrator whose request carries no
+    ``password`` at all is answered 403 ``ADMIN_CONFIRMATION_REQUIRED`` before
+    any proof is checked, so asking spends no sign-in attempt, and the console
+    sends the request again with one. An empty ``password`` confirms with a
+    recent authenticator code or a fresh single sign-on instead. ``ADMIN_TOKEN``
+    has no account and is refused, as by :func:`confirm_administrator`.
+
+    Raises:
+        AdminConfirmationRequiredError: 403, asking the signed-in administrator
+            to confirm.
+        HTTPException: 403 for the admin token; 400 or 429 for a refused
+            confirmation.
+        TwoFactorRequiredError: 403 when the session owes a code.
+    """
+    if password is None and get_admin_user_id(request) is not None:
+        raise AdminConfirmationRequiredError(action)
+    await confirm_administrator(request, op_store, password or None, action=action)

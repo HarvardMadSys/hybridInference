@@ -164,7 +164,7 @@ async def test_admin_performance_metrics_distributions(auth_client, require_db):
         # new. So ask twice: the first settles whatever was running, the second
         # starts a computation that sees the rows. As the console does, poll
         # until each has been computed.
-        headers = {"Authorization": "Bearer test-admin-token"}
+        headers = {"Authorization": "Bearer test-admin-token-of-at-least-32-chars"}
         for _attempt in range(2):
             resp = await auth_client.get("/admin/performance-metrics?refresh=true", headers=headers)
             for _ in range(300):

@@ -80,6 +80,15 @@ function confirm(label: string) {
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: label }));
 }
 
+const PASSWORD = 'admin-password';
+
+/** Type the administrator's password into the open confirmation. */
+function typePassword(value = PASSWORD) {
+  fireEvent.change(within(screen.getByRole('dialog')).getByLabelText('Your password'), {
+    target: { value },
+  });
+}
+
 beforeEach(() => {
   // No answer queued by an earlier test.
   vi.mocked(updateRuntimeSetting).mockReset();
@@ -269,7 +278,7 @@ describe('SettingsTab and the site configuration', () => {
 });
 
 describe('SettingsTab signup allowlist', () => {
-  it('adds a domain from the form opened by Add domain, with no review', async () => {
+  it('adds a domain from the form opened by Add domain, once the administrator confirms', async () => {
     vi.mocked(addSignupAllowedDomain).mockResolvedValue(undefined as never);
     await renderSettings(/^Sign-up/);
 
@@ -282,8 +291,20 @@ describe('SettingsTab signup allowlist', () => {
     expect(addSignupAllowedDomain).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Add domain' }));
 
-    expect(screen.queryByRole('dialog')).toBeNull();
-    await waitFor(() => expect(addSignupAllowedDomain).toHaveBeenCalledWith('*.partner.example'));
+    // The domain decides who is approved without review: it is confirmed first.
+    const dialog = screen.getByRole('dialog', {
+      name: 'Add *.partner.example to the signup allowlist?',
+    });
+    expect(dialog).toHaveTextContent('It is the first allowed domain');
+    confirm('Add');
+    expect(await within(dialog).findByText('Enter your password to add the domain.')).toBeVisible();
+    expect(addSignupAllowedDomain).not.toHaveBeenCalled();
+
+    typePassword();
+    confirm('Add');
+    await waitFor(() =>
+      expect(addSignupAllowedDomain).toHaveBeenCalledWith('*.partner.example', PASSWORD),
+    );
     expect(addSignupAllowedDomain).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByLabelText('Domain to add')).toBeNull());
     expect(await screen.findByText('Added wildcard *.partner.example.')).toBeInTheDocument();
@@ -300,13 +321,19 @@ describe('SettingsTab signup allowlist', () => {
       target: { value: 'partner.example' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Add domain' }));
+    typePassword();
+    confirm('Add');
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('Domain already listed');
+    // The confirmation stays open with the reason, and the domain stays typed.
+    expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent(
+      'Domain already listed',
+    );
     expect(screen.getByLabelText('Domain to add')).toHaveValue('partner.example');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add domain' }));
+    confirm('Add');
     await waitFor(() => expect(screen.queryByLabelText('Domain to add')).toBeNull());
     expect(addSignupAllowedDomain).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('removes a domain only after a confirmation naming it', async () => {
@@ -331,8 +358,17 @@ describe('SettingsTab signup allowlist', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove acme.example' }));
     confirm('Remove');
+    expect(
+      await within(screen.getByRole('dialog')).findByText(
+        'Enter your password to remove the domain.',
+      ),
+    ).toBeVisible();
+    expect(removeSignupAllowedDomain).not.toHaveBeenCalled();
+
+    typePassword();
+    confirm('Remove');
     await waitFor(() =>
-      expect(removeSignupAllowedDomain).toHaveBeenCalledWith('acme.example', false),
+      expect(removeSignupAllowedDomain).toHaveBeenCalledWith('acme.example', false, PASSWORD),
     );
     expect(removeSignupAllowedDomain).toHaveBeenCalledTimes(1);
   });

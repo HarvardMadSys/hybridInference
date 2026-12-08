@@ -25,6 +25,7 @@ from .cache_backend import (
     _snapshot,
 )
 from .organizations import DELETED, UPDATED
+from .phone_auth import PHONE_UNBOUND
 from .sso import LINKED
 
 if TYPE_CHECKING:
@@ -1259,6 +1260,16 @@ class CachedOperationalStore(OperationalStore):
             await self._cache.delete(self._user_key(user_id))
             await self.invalidate_user_auth_caches(user_id)
         return bound
+
+    async def unbind_user_phone(self, user_id: str, phone: str, *, keep_last_sign_in: bool) -> str:
+        """Remove *phone* from an account, optionally keeping its last way in."""
+        outcome = await self._store.unbind_user_phone(
+            user_id, phone, keep_last_sign_in=keep_last_sign_in
+        )
+        if outcome == PHONE_UNBOUND:
+            await self._cache.delete(self._user_key(user_id))
+            await self.invalidate_user_auth_caches(user_id)
+        return outcome
 
     async def bind_user_email(self, user_id: str, email: str) -> bool:
         """Bind or update a verified email atomically without merging identities."""

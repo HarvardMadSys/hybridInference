@@ -61,7 +61,8 @@ from serving.openinfra.store import (
 )
 from serving.openinfra.wire import IngestError, parse_snapshot
 from serving.servers.deps import get_db_logger
-from serving.servers.routers.internal_auth import error
+from serving.servers.routers.internal_auth import error, refuse_blocked_source
+from serving.utils import shared_secrets
 from serving.utils.logging import get_logger
 from serving.utils.single_flight import SingleFlightCache
 
@@ -399,15 +400,19 @@ async def get_requests(engine: str = Query(...), db=Depends(get_db_logger)) -> R
     return _json_response(body, REQUESTS_TTL_SEC)
 
 
-def require_ingest_token(
+async def require_ingest_token(
+    request: Request,
     authorization: str | None = Header(None),
     x_ingest_token: str | None = Header(None),
 ) -> None:
     """Admit a reporter by the shared ingest token, compared in constant time.
 
+    A missing or wrong token counts against the caller's source, as a wrong
+    API key does, and a source blocked for too many is refused first.
+
     Raises:
-        HTTPException: 404 while no token is configured, 401 when it is absent
-            or wrong.
+        HTTPException: 404 while no token is configured, 429 while the source
+            is blocked, 401 when the token is absent or wrong.
     """
     expected = config.ingest_token()
     if not expected:
@@ -416,12 +421,14 @@ def require_ingest_token(
             "openinfra_ingest_not_configured",
             "This deployment does not collect OpenInfra metrics.",
         )
+    await refuse_blocked_source(request)
     if authorization and authorization.startswith("Bearer "):
         presented = authorization[7:]
     else:
         presented = x_ingest_token or ""
     # As bytes: compare_digest refuses two str with non-ASCII characters.
     if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        await shared_secrets.record_wrong_secret(request, config.INGEST_TOKEN)
         raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Invalid ingest token.")
 
 

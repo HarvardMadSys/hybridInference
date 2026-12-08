@@ -9,7 +9,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
-from serving.storage.phone_auth import UNRESOLVED_IP
+from serving.storage.phone_auth import (
+    PHONE_LAST_SIGN_IN,
+    PHONE_NOT_FOUND,
+    PHONE_UNBOUND,
+    UNRESOLVED_IP,
+)
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 from tests.fixtures.migrations import prepare_current_schema
@@ -238,6 +243,67 @@ async def test_binding_preserves_uniqueness_existing_phone_and_account_status(ph
     await phone_store.update_user_fields("deleted", status="deleted")
     assert not await phone_store.bind_user_phone("deleted", "+8613900139000")
     assert (await phone_store.get_user_by_id("second"))["phone"] is None
+
+
+async def test_removing_a_number_keeps_the_last_way_in(phone_store):
+    # A phone account with a password but nothing to sign in with it.
+    await phone_store.create_phone_user(
+        user_id="phone-only", phone=PHONE, user_name="Phone", status="active", signup_reason=None
+    )
+    await phone_store.update_user_fields("phone-only", password_hash="test-hash")
+
+    assert (
+        await phone_store.unbind_user_phone("phone-only", "+8613900139000", keep_last_sign_in=True)
+        == PHONE_NOT_FOUND
+    )
+    assert (
+        await phone_store.unbind_user_phone("phone-only", PHONE, keep_last_sign_in=True)
+        == PHONE_LAST_SIGN_IN
+    )
+    assert (await phone_store.get_user_by_id("phone-only"))["phone"] == PHONE
+
+    # Single sign-on is a way in of its own.
+    linked = await phone_store.link_user_identity(
+        identity_id="identity-1",
+        user_id="phone-only",
+        provider_id="campus",
+        issuer="https://idp.example.edu",
+        subject="subject-1",
+        email=None,
+    )
+    assert linked == "linked"
+    assert (
+        await phone_store.unbind_user_phone("phone-only", PHONE, keep_last_sign_in=True)
+        == PHONE_UNBOUND
+    )
+    user = await phone_store.get_user_by_id("phone-only")
+    assert (user["phone"], user["phone_verified"]) == (None, False)
+
+
+async def test_removing_a_number_with_a_password_and_email_to_sign_in_with(phone_store):
+    await phone_store.create_user(user_id="owner", email="owner@example.test", password_hash="h")
+    assert await phone_store.bind_user_phone("owner", PHONE)
+
+    assert (
+        await phone_store.unbind_user_phone("owner", PHONE, keep_last_sign_in=True) == PHONE_UNBOUND
+    )
+    # The number is free for another account, and removed twice is not found.
+    assert await phone_store.get_user_by_phone(PHONE) is None
+    assert (
+        await phone_store.unbind_user_phone("owner", PHONE, keep_last_sign_in=True)
+        == PHONE_NOT_FOUND
+    )
+
+
+async def test_an_administrator_removes_even_the_last_way_in(phone_store):
+    await phone_store.create_phone_user(
+        user_id="phone-only", phone=PHONE, user_name="Phone", status="active", signup_reason=None
+    )
+    assert (
+        await phone_store.unbind_user_phone("phone-only", PHONE, keep_last_sign_in=False)
+        == PHONE_UNBOUND
+    )
+    assert (await phone_store.get_user_by_id("phone-only"))["phone"] is None
 
 
 async def test_soft_delete_revokes_recipient_and_owned_bind_challenges(phone_store):

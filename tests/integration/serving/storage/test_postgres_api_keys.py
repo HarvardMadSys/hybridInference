@@ -1083,3 +1083,54 @@ async def test_a_key_keeps_its_application_when_it_is_rotated(keys):
 
     row = await store.get_auth_context_with_spend("hash-approt-new")
     assert row is not None and row["key_application"] == "agent.example.org"
+
+
+_APPLICATION = {"created_by": "api_key_authorization", "callback_host": "agent.example.org"}
+
+
+@pytest.mark.parametrize(
+    ("given", "app_key", "other_key"),
+    [
+        (
+            {"team": "ml"},
+            {**_APPLICATION, "team": "ml"},
+            {"team": "ml"},
+        ),
+        # Clearing the metadata keeps the binding, and nothing else.
+        (None, _APPLICATION, None),
+        # Not set by the account-wide write, and not changed on the key that has it.
+        (
+            {"created_by": "api_key_authorization", "callback_host": "evil.example", "x": 1},
+            {**_APPLICATION, "x": 1},
+            {"x": 1},
+        ),
+    ],
+    ids=["replace", "clear", "forged"],
+)
+async def test_an_account_wide_metadata_write_keeps_each_keys_application(
+    keys, given, app_key, other_key
+):
+    """``PATCH /admin/api-keys/{user_id}`` writes one metadata to every live key.
+
+    The key an application created keeps naming it, and no other key comes to.
+    """
+    store, pool = keys
+    uid = "u-admkey-appmeta"
+    await _user(store, uid)
+    await _key(pool, uid, "appmeta-app", "active", json.dumps({**_APPLICATION, "old": True}))
+    await _key(pool, uid, "appmeta-other", "active", json.dumps({"old": True}))
+
+    await store.update_key(uid, metadata=given)
+
+    rows = await _rows(pool, uid)
+
+    def stored(name: str) -> Any:
+        value = rows[f"{_PREFIX}-{name}"]["metadata"]
+        return None if value is None else json.loads(value)
+
+    assert stored("appmeta-app") == app_key
+    assert stored("appmeta-other") == other_key
+    app = await store.get_auth_context_with_spend("hash-appmeta-app")
+    other = await store.get_auth_context_with_spend("hash-appmeta-other")
+    assert app is not None and app["key_application"] == "agent.example.org"
+    assert other is not None and other["key_application"] is None

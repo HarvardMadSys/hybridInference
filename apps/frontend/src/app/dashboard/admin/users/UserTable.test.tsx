@@ -66,6 +66,7 @@ vi.mock('@/lib/api/admin', () => ({
   getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
   writeUserPortraitMonth: vi.fn(),
   listModelVisibility: vi.fn(),
+  removeUserPhone: vi.fn(),
   resetUserTwoFactor: vi.fn(),
   rotateServiceAccountKey: vi.fn(),
   updateUser: vi.fn(),
@@ -74,6 +75,7 @@ vi.mock('@/lib/api/admin', () => ({
 import {
   getUserDetail,
   listModelVisibility,
+  removeUserPhone,
   resetUserTwoFactor,
   rotateServiceAccountKey,
   updateUser as apiUpdateUser,
@@ -909,6 +911,64 @@ describe('UserDetailPanel two-factor authentication', () => {
       ).not.toBeInTheDocument(),
     );
     expect(resetUserTwoFactor).toHaveBeenCalledExactlyOnceWith('user-1', 'Hunter2hunter2');
+  });
+});
+
+describe('UserDetailPanel mobile number', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('has nothing to remove for an account without a mobile number', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ phone: null }));
+
+    renderTable(baseUser);
+    await expand();
+
+    expect(screen.queryByRole('button', { name: 'Remove mobile number' })).not.toBeInTheDocument();
+  });
+
+  it('removes a mobile number once the administrator confirms, then reads the account again', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ phone: '+8613812345678' }));
+    vi.mocked(removeUserPhone).mockResolvedValue({
+      user_id: 'user-1',
+      message: 'Phone number removed from user@example.com.',
+    });
+
+    renderTable(baseUser);
+    await expand();
+    expect(
+      screen.getByText(/\+8613812345678 signs in to this account with a code/),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove mobile number' }));
+
+    expect(dialog()).toHaveTextContent('Remove the mobile number of user@example.com?');
+    expect(dialog()).toHaveTextContent('Its sessions and API keys stay');
+    // Without an authenticator of their own, the administrator gives a password.
+    clickInDialog('Remove');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to remove the mobile number.',
+    );
+    expect(removeUserPhone).not.toHaveBeenCalled();
+    const reads = vi.mocked(getUserDetail).mock.calls.length;
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ phone: null }));
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+      target: { value: 'Hunter2hunter2' },
+    });
+    clickInDialog('Remove');
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Remove mobile number' }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(removeUserPhone).toHaveBeenCalledExactlyOnceWith('user-1', 'Hunter2hunter2');
+    await waitFor(() => expect(vi.mocked(getUserDetail).mock.calls.length).toBe(reads + 1));
   });
 });
 

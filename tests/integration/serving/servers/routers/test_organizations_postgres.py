@@ -540,9 +540,9 @@ async def test_giving_the_role_asks_the_platform_administrator_to_confirm(
     """The role stays after the session that gave it: a session alone does not give it."""
     from serving.config.settings import get_settings
 
-    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token")
+    monkeypatch.setenv("ADMIN_TOKEN", "org-itest-admin-token-0123456789abc")
     get_settings.cache_clear()
-    token = {"Authorization": "Bearer org-itest-admin-token"}
+    token = {"Authorization": "Bearer org-itest-admin-token-0123456789abc"}
     root, headers, _ = await _platform_admin(app, store)
     made = await _make_organization(root, headers)
     organization_id = made["organization"]["id"]

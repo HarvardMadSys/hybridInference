@@ -117,6 +117,22 @@ msgstr ""
 
 #: ../developer/releases.md:31
 msgid ""
+"Each release run builds both images from source, even when its commit's "
+"tag already exists, and signs the build provenance of what it publishes. "
+"A tag, or the `org.opencontainers.image.revision` label inside an image, "
+"says only what whoever pushed it wrote. Before you pin a digest, check "
+"that this repository's CI built it from `main`:"
+msgstr ""
+"每次发布运行都从源码构建两个镜像，即使该提交的标签已经存在也照样构建，并为它发布的内容签署构建来源证明。镜像标签，或镜像内的 "
+"`org.opencontainers.image.revision` 标注，只代表推送者写入的内容。固定一个摘要之前，请确认它是本仓库的 CI 从 "
+"`main` 构建的："
+
+#: ../developer/releases.md:45
+msgid "Images published before signing began have no signature to check."
+msgstr "开始签名之前发布的镜像没有可供检查的签名。"
+
+#: ../developer/releases.md:31
+msgid ""
 "Report problems against the latest release when you can. Fixes land on "
 "`dev` and reach a later release; there is no LTS branch, backport window "
 "or response-time commitment. For an older version, include its exact "

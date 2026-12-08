@@ -3,6 +3,11 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
+import {
+  ReauthPassword,
+  useConfirmsWithoutPassword,
+} from '@/components/features/admin/confirm/ReauthPassword';
+import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
@@ -96,6 +101,10 @@ export function ProviderKeysTab({
 }: Props) {
   const toast = useAccountToast();
   const confirmation = useConfirmAction();
+  // A key's tier decides which accounts spend it: the administrator confirms a change.
+  const tierPassword = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [providers, setProviders] = useState<string[]>([]);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<string>(initialProvider);
@@ -393,14 +402,38 @@ export function ProviderKeysTab({
     setTierSaveError(null);
   };
 
-  const saveTiers = async () => {
+  const saveTiers = () => {
     if (changedTiers.length === 0) return;
     const provider = selectedProvider;
     const pending = changedTiers.map((key) => ({ key, minRole: tierDrafts[draftId(key)] }));
+    // Written already: a retry from the same confirmation skips them.
+    const written = new Set<string>();
     setTierSaveError(null);
-    const failure = await confirmation.perform({
+    tierPassword.current = '';
+    const only = pending[0];
+    confirmation.request({
       key: 'tiers',
+      title:
+        pending.length > 1
+          ? `Change the tiers of ${pending.length} ${provider} keys?`
+          : only.minRole === 'free'
+            ? `Share ${keyName(only.key)} with every tier?`
+            : `Reserve ${keyName(only.key)} for ${only.minRole} and above?`,
+      confirmLabel: 'Save changes',
+      busyLabel: 'Saving…',
+      body: (
+        <div className="space-y-2">
+          <p className="[overflow-wrap:anywhere]">
+            A key&apos;s tier decides which accounts spend it: a lower tier spends its quota and
+            budget on more of them.
+            {withoutPassword ? null : ' Confirm the change with your password.'}
+          </p>
+          <ReauthPassword valueRef={tierPassword} label="Your password" />
+        </div>
+      ),
       run: async () => {
+        const given = tierPassword.current;
+        if (!given && !withoutPassword) throw new Error('Enter your password to save.');
         const unpooled: string[] = [];
         let wrote = false;
         try {
@@ -409,11 +442,14 @@ export function ProviderKeysTab({
             ({ key }) => keyName(key),
             async ({ key, minRole }) => {
               const id = key.id as string;
+              if (written.has(draftId(key))) return;
               // Env keys carry no row id, so they are addressed by provider + env id.
-              const resp =
+              const resp = await spendSso(() =>
                 key.source === 'env'
-                  ? await setProviderEnvKeyMinRole(key.provider, id, minRole)
-                  : await setProviderKeyMinRole(id, minRole);
+                  ? setProviderEnvKeyMinRole(key.provider, id, minRole, given || undefined)
+                  : setProviderKeyMinRole(id, minRole, given || undefined),
+              );
+              written.add(draftId(key));
               wrote = true;
               if (resp.pools_updated === 0) unpooled.push(keyName(key));
               setTierDrafts((prev) => {
@@ -423,13 +459,13 @@ export function ProviderKeysTab({
               });
             },
           );
-          const only = pending[0].minRole;
+          tierPassword.current = '';
           toast.success(
             pending.length > 1
               ? `Updated reserved tiers for ${pending.length} keys`
-              : only === 'free'
+              : only.minRole === 'free'
                 ? 'Key shared with every tier'
-                : `Key reserved for ${only} and above`,
+                : `Key reserved for ${only.minRole} and above`,
           );
         } finally {
           // What was written stands even when a later key failed.
@@ -444,7 +480,6 @@ export function ProviderKeysTab({
         }
       },
     });
-    setTierSaveError(failure);
   };
 
   return (
@@ -672,7 +707,7 @@ export function ProviderKeysTab({
           target={tiersTarget}
           changeCount={changedTiers.length}
           onCancel={cancelTiers}
-          onSave={() => void saveTiers()}
+          onSave={saveTiers}
           busy={confirmation.savingKey === 'tiers'}
           held={confirmation.busy}
           error={tierSaveError}
