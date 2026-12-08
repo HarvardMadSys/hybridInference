@@ -16,6 +16,7 @@ from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
+ExplicitDeploymentType = Literal["self_hosted", "provider_api"]
 DeploymentType = Literal["auto", "self_hosted", "provider_api"]
 
 
@@ -24,6 +25,13 @@ def validate_deployment_type(value: object) -> DeploymentType:
     if not isinstance(value, str) or value not in ("auto", "self_hosted", "provider_api"):
         raise ValueError("deployment_type must be one of: auto, self_hosted, provider_api")
     return cast("DeploymentType", value)
+
+
+def validate_persisted_deployment_type(value: object) -> ExplicitDeploymentType:
+    """Validate a persisted route deployment classification without allowing ``auto``."""
+    if not isinstance(value, str) or value not in ("self_hosted", "provider_api"):
+        raise ValueError("deployment_type must be one of: self_hosted, provider_api")
+    return cast("ExplicitDeploymentType", value)
 
 
 Admission = Literal["nimbus"]
@@ -225,8 +233,12 @@ class ModelConfig:
     # mirrors `provider_type` here during config loading.
     route_metadata: dict[str, Any] = field(default_factory=dict)
     # Deployment ownership, independent of adapter protocol and RouteWise category.
-    # Auto preserves hostname detection; self_hosted also covers LAN/cluster engines.
+    # Auto preserves hostname detection in Python tests; persisted routes are explicit.
     deployment_type: DeploymentType = "auto"
+    # True when a catalog route omitted deployment_type and boot inferred it from
+    # the host; remote-media SSRF checks still apply conservative heuristics for
+    # non-public or engine routes unless provider_api was explicitly declared.
+    deployment_type_inferred: bool = False
     # RouteWise provider category for this endpoint.
     provider_type: str = "on_demand"
     # RouteWise route-level metadata. These fields are not sent upstream; they
@@ -383,7 +395,9 @@ class BaseAdapter(ABC):
 
         return await engine_reads_our_network(
             self.config.base_url,
-            deployment_type=self.config.deployment_type,
+            deployment_type=(
+                "auto" if self.config.deployment_type_inferred else self.config.deployment_type
+            ),
             provider=self.config.provider,
         )
 

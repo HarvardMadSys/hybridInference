@@ -2759,7 +2759,7 @@ class ProviderRouteItem(BaseModel):
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     key_provider: str
     base_url: str
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] = "auto"
+    deployment_type: Literal["self_hosted", "provider_api"] = "provider_api"
     self_hosted: bool = False
     admission: Literal["nimbus"] | None = None
     api_key_id: str | None = None
@@ -2915,7 +2915,7 @@ class CreateProviderRouteRequest(MoneyInput):
     openrouter_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     base_url: str = Field(..., min_length=1, max_length=2048)
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] = "auto"
+    deployment_type: Literal["self_hosted", "provider_api"] | None = None
     api_key_id: str | None = Field(None, min_length=1, max_length=128)
     provider_model_id: str = Field(..., min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
@@ -3005,15 +3005,15 @@ class UpdateProviderRouteCandidateRequest(RouteCapabilityEdit):
     ``openrouter_provider``, ``openrouter_sort`` or ``api_key_id`` means none
     (OpenRouter auto routing, the provider's default key). An omitted
     ``deployment_type`` keeps the route's declaration while it stays on the
-    same endpoint, and resets to ``auto`` when it moves. The route type and
-    weight are not edited here.
+    same endpoint, and infers an explicit classification from the new host when
+    it moves. The route type and weight are not edited here.
     """
 
     upstream_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     base_url: str | None = Field(None, min_length=1, max_length=2048)
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] | None = None
+    deployment_type: Literal["self_hosted", "provider_api"] | None = None
     api_key_id: str | None = Field(None, min_length=1, max_length=128)
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
@@ -3053,7 +3053,7 @@ class UpdateProviderRouteRequest(RouteCapabilityEdit):
     openrouter_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     base_url: str = Field(..., min_length=1, max_length=2048)
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] | None = None
+    deployment_type: Literal["self_hosted", "provider_api"] | None = None
     api_key_id: str | None = Field(None, min_length=1, max_length=128)
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)

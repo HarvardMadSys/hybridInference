@@ -211,7 +211,7 @@ const route = {
   upstream_provider: 'featherless',
   key_provider: 'featherless',
   base_url: 'https://api.featherless.ai/v1',
-  deployment_type: 'auto' as const,
+  deployment_type: 'provider_api' as const,
   api_key_id: null,
   api_key: {
     id: null,
@@ -242,7 +242,7 @@ const quotaRoute = {
   upstream_provider: 'chutes',
   key_provider: 'chutes',
   base_url: 'https://llm.chutes.ai/v1',
-  deployment_type: 'auto' as const,
+  deployment_type: 'provider_api' as const,
   provider_model_id: 'MiniMaxAI/MiniMax-M2.5-TEE',
   quota_limit: 5000,
   concurrency_limit: null,
@@ -311,7 +311,7 @@ describe('ProviderRoutesTab', () => {
       upstream_provider: 'openrouter',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       endpoint_id: 'minimax-fast:openrouter-api',
     };
     vi.mocked(listProviderRoutes).mockResolvedValue({
@@ -1583,7 +1583,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -1715,7 +1715,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter[parasail]-api',
     };
@@ -1772,7 +1772,7 @@ describe('ProviderRoutesTab', () => {
       upstream_provider: 'chutes',
       key_provider: 'chutes',
       base_url: 'https://llm.chutes.ai/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'MiniMaxAI/MiniMax-M2.5-TEE',
       quota_limit: 5000,
     };
@@ -1797,7 +1797,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       quota_limit: 8000,
       source: 'override',
@@ -1837,7 +1837,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -1922,7 +1922,7 @@ describe('ProviderRoutesTab', () => {
     render(<ProviderRoutesTab />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
-    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'auto');
+    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'provider_api');
     chooseValue(screen.getByLabelText('Deployment type'), 'provider_api');
 
     await waitFor(() => {
@@ -2026,7 +2026,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -2084,7 +2084,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: 'parasail',
         openrouter_sort: null,
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: 'key-1',
         provider_model_id: 'minimax/minimax-m2.5',
         quota_limit: null,
@@ -2106,7 +2106,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'deepinfra',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter[deepinfra]-api',
     };
@@ -2134,7 +2134,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'minimax/highspeed',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -2177,7 +2177,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: 'minimax/highspeed',
         openrouter_sort: null,
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: 'key-1',
         provider_model_id: 'minimax/minimax-m2.5',
         quota_limit: null,
@@ -2198,7 +2198,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -2271,7 +2271,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: null,
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -2331,7 +2331,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: null,
         openrouter_sort: null,
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: 'key-1',
         provider_model_id: 'deepseek/deepseek-v4-flash',
         quota_limit: null,
@@ -2361,7 +2361,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       api_key_id: 'key-1',
       api_key: {
         id: 'key-1',
@@ -2431,7 +2431,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: 'parasail',
         openrouter_sort: null,
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: 'key-1',
         provider_model_id: 'deepseek/deepseek-v4-flash',
         quota_limit: null,
@@ -2508,7 +2508,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: null,
         openrouter_sort: null,
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: null,
         provider_model_id: 'deepseek/deepseek-v4-flash',
         quota_limit: null,
@@ -2784,7 +2784,7 @@ describe('ProviderRoutesTab', () => {
       upstream_provider: 'chutes',
       key_provider: 'chutes',
       base_url: 'https://llm.chutes.ai/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'MiniMaxAI/MiniMax-M2.5-TEE',
       quota_limit: 5000,
       endpoint_id: 'minimax-fast:chutes-api',
@@ -2834,7 +2834,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: null,
         openrouter_sort: 'throughput',
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: null,
         provider_model_id: 'minimax/minimax-m2.5',
         quota_limit: null,
@@ -2857,7 +2857,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: null,
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter-api',
     };
@@ -2921,7 +2921,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: 'novita',
         openrouter_sort: null,
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: 'key-1',
         provider_model_id: 'minimax/minimax-m2.5',
         quota_limit: null,
@@ -2949,7 +2949,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_sort: 'throughput',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter-api',
       source: 'runtime',
@@ -2974,7 +2974,7 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: null,
         openrouter_sort: 'throughput',
         base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'auto' as const,
+        deployment_type: 'provider_api' as const,
         api_key_id: null,
         provider_model_id: 'minimax/minimax-m2.5',
         quota_limit: null,
@@ -2995,7 +2995,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'deepinfra',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter[deepinfra]-api',
     };
@@ -3080,7 +3080,7 @@ describe('ProviderRoutesTab', () => {
       upstream_provider: 'chutes',
       key_provider: 'chutes',
       base_url: 'https://llm.chutes.ai/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'MiniMaxAI/MiniMax-M2.5-TEE',
       quota_limit: 5000,
       endpoint_id: 'minimax-fast:chutes-api',
@@ -3128,7 +3128,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter[parasail]-api',
       source: 'runtime' as const,
@@ -3177,7 +3177,7 @@ describe('ProviderRoutesTab', () => {
     openrouter_provider: 'parasail',
     key_provider: 'openrouter',
     base_url: 'https://openrouter.ai/api/v1',
-    deployment_type: 'auto' as const,
+    deployment_type: 'provider_api' as const,
     api_key_id: 'key-1',
     api_key: {
       id: 'key-1',
@@ -3406,7 +3406,7 @@ describe('ProviderRoutesTab', () => {
       upstream_provider: 'zai',
       key_provider: 'zai',
       base_url: 'https://api.z.ai/api/paas/v4',
-      deployment_type: 'auto' as const,
+      deployment_type: 'provider_api' as const,
       provider_model_id: 'glm-4.5',
       source: 'override' as const,
     };
@@ -3522,19 +3522,33 @@ describe('ProviderRoutesTab', () => {
     });
     vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'featherless', keys: [] });
     vi.mocked(verifyProviderRoute).mockResolvedValue({ ok: true });
-    vi.mocked(updateProviderRoute).mockResolvedValue({ ...engineRoute, deployment_type: 'auto' });
+    vi.mocked(updateProviderRoute).mockResolvedValue({
+      ...engineRoute,
+      deployment_type: 'provider_api',
+    });
     render(<ProviderRoutesTab />);
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    chooseValue(screen.getByLabelText('Deployment type'), 'self_hosted');
+    const deploymentSelect = screen.getByLabelText('Deployment type');
+    const options = within(openOptions(deploymentSelect));
+    expect(options.queryByRole('option', { name: /Auto/i })).not.toBeInTheDocument();
+    expect(options.getByRole('option', { name: 'Self-hosted engine' })).toBeInTheDocument();
+    expect(options.getByRole('option', { name: 'Provider API' })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    chooseValue(deploymentSelect, 'self_hosted');
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'https://api.featherless.ai/v2' },
     });
-    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'auto');
+    expect(deploymentSelect).toHaveAttribute('data-value', 'provider_api');
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'http://localhost:18800/v1' },
+    });
+    expect(deploymentSelect).toHaveAttribute('data-value', 'self_hosted');
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'https://API.featherless.ai/v1/' },
     });
     // Back on the route's own endpoint, its declaration shows again.
-    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'self_hosted');
+    expect(deploymentSelect).toHaveAttribute('data-value', 'self_hosted');
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'https://api.featherless.ai/v2' },
     });
@@ -3557,7 +3571,7 @@ describe('ProviderRoutesTab', () => {
       openrouter_provider: 'parasail',
       key_provider: 'openrouter',
       base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'provider_api' as const,
+      deployment_type: 'self_hosted' as const,
       provider_model_id: 'minimax/minimax-m2.5',
       endpoint_id: 'minimax-fast:openrouter[parasail]-api',
     };
@@ -3569,12 +3583,42 @@ describe('ProviderRoutesTab', () => {
     vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
     render(<ProviderRoutesTab />);
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'provider_api');
-    // Another pin is another endpoint; the server resets its declaration.
+    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'self_hosted');
+    // Another pin is another endpoint; deployment infers explicitly from the host.
     chooseValue(screen.getByLabelText('OpenRouter routing'), 'provider:deepinfra');
-    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'auto');
-    chooseValue(screen.getByLabelText('OpenRouter routing'), 'provider:parasail');
     expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'provider_api');
+    chooseValue(screen.getByLabelText('OpenRouter routing'), 'provider:parasail');
+    expect(screen.getByLabelText('Deployment type')).toHaveAttribute('data-value', 'self_hosted');
+  });
+
+  it('infers explicit deployment type from base URL in Add provider until manually overridden', async () => {
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      routes: [route],
+    });
+    vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'featherless', keys: [] });
+    render(<ProviderRoutesTab />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+    const dialog = screen.getByRole('dialog');
+    const deploymentSelect = within(dialog).getByLabelText('Deployment type');
+    expect(deploymentSelect).toHaveAttribute('data-value', 'provider_api');
+
+    fireEvent.change(within(dialog).getByLabelText('Base URL'), {
+      target: { value: 'http://localhost:8000/v1' },
+    });
+    expect(deploymentSelect).toHaveAttribute('data-value', 'self_hosted');
+
+    fireEvent.change(within(dialog).getByLabelText('Base URL'), {
+      target: { value: 'https://api.example.com/v1' },
+    });
+    expect(deploymentSelect).toHaveAttribute('data-value', 'provider_api');
+
+    // Manual selection sticks even if the admin later edits the URL.
+    chooseValue(deploymentSelect, 'self_hosted');
+    fireEvent.change(within(dialog).getByLabelText('Base URL'), {
+      target: { value: 'https://lan-cluster.internal/v1' },
+    });
+    expect(deploymentSelect).toHaveAttribute('data-value', 'self_hosted');
   });
 
   it('flags a saved override that is not in effect', async () => {

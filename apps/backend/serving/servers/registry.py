@@ -32,12 +32,17 @@ from serving.adapters import (
     OpenAICompatAdapter,
     OpenRouterAdapter,
 )
-from serving.adapters.base import BaseAdapter, validate_admission, validate_deployment_type
+from serving.adapters.base import (
+    BaseAdapter,
+    validate_admission,
+    validate_persisted_deployment_type,
+)
 from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
     MAX_MAP_ENTRIES,
     validate_effort_map,
 )
+from serving.adapters.upstream_limiter import infer_deployment_type
 from serving.config.app_config import cleared_by_admin, config_value
 from serving.config.app_config_registry import static_entry
 from serving.config.lab_machines import LAB_MACHINE_ID_PATTERN, is_valid_machine_id
@@ -487,7 +492,7 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
         raise RegistryConfigError(f"weight must be a number, 0 or more ({where})")
     if "deployment_type" in route:
         try:
-            validate_deployment_type(route["deployment_type"])
+            validate_persisted_deployment_type(route["deployment_type"])
         except ValueError as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
     if "admission" in route:
@@ -1206,10 +1211,19 @@ def register_from_models_document(
             # already, so a missing credential that skips an optional route
             # below can no longer hide one.
             for route_index, r in enumerate(routes, start=1):
-                deployment_type = validate_deployment_type(r.get("deployment_type", "auto"))
+                raw_deployment_type = (
+                    validate_persisted_deployment_type(r["deployment_type"])
+                    if "deployment_type" in r
+                    else None
+                )
                 kind = r.get("kind") or top_cfg.get("provider")
                 raw_base_url = r.get("base_url") or top_cfg.get("base_url")
                 base_url = expand_env(raw_base_url)
+                deployment_type = (
+                    raw_deployment_type
+                    if raw_deployment_type is not None
+                    else infer_deployment_type(base_url, admission=r.get("admission"))
+                )
                 weight = float(r.get("weight", 1.0))
                 # Optional routes (e.g. a staging canary) degrade gracefully:
                 # when their env-backed key resolves blank we skip just this
@@ -1363,6 +1377,7 @@ def register_from_models_document(
                 adapter_cfg.pop("type", None)
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
+                adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None
                 adapter_cfg["api_key"] = api_key
                 adapter_cfg["api_keys"] = api_keys
                 # Normalize bracket-form openrouter kind to base "openrouter" for the

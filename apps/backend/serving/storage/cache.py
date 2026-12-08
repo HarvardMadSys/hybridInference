@@ -2196,7 +2196,7 @@ class CachedOperationalStore(OperationalStore):
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
     ) -> None:
         """Delegate to wrapped store."""

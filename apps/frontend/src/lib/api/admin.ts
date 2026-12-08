@@ -4052,7 +4052,7 @@ export async function getRoutewiseDecisions(
 
 type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing';
 export type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
-export type RouteDeploymentType = 'auto' | 'self_hosted' | 'provider_api';
+export type RouteDeploymentType = 'self_hosted' | 'provider_api';
 
 export interface ProviderRouteApiKeyRef {
   id: string | null;

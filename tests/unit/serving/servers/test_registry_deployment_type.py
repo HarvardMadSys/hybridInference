@@ -28,12 +28,16 @@ def _model() -> dict:
     }
 
 
-def _load(tmp_path, model: dict, **kwargs) -> list:
+def _load_adapters(tmp_path, model: dict, **kwargs) -> list:
     path = tmp_path / "models.yaml"
     path.write_text(yaml.safe_dump({"models": [model]}))
     router = FixedRouter()
     register_from_models_yaml(router, path, **kwargs)
-    return [adapter.config for adapter, _ in router.routes[model["id"]].adapters]
+    return [adapter for adapter, _ in router.routes[model["id"]].adapters]
+
+
+def _load(tmp_path, model: dict, **kwargs) -> list:
+    return [adapter.config for adapter in _load_adapters(tmp_path, model, **kwargs)]
 
 
 def test_deployment_is_route_only_and_keeps_resource_type_and_endpoint_identity(tmp_path):
@@ -42,14 +46,18 @@ def test_deployment_is_route_only_and_keeps_resource_type_and_endpoint_identity(
     assert owned.deployment_type == "self_hosted"
     assert owned.provider_type == "concurrency"
     assert owned.concurrency_pool == "shared-engine"
-    assert vendor.deployment_type == "auto"
+    assert vendor.deployment_type == "provider_api"
 
     del model["route"][0]["deployment_type"]
-    auto, _ = _load(tmp_path, model)
-    assert auto.deployment_type == "auto"
-    assert auto.endpoint_id == owned.endpoint_id
-    assert auto.provider == owned.provider
-    assert auto.base_url == owned.base_url
+    inferred, _ = _load(tmp_path, model)
+    assert inferred.deployment_type == "provider_api"
+    assert inferred.endpoint_id == owned.endpoint_id
+    assert inferred.provider == owned.provider
+    assert inferred.base_url == owned.base_url
+
+    model["route"][0]["base_url"] = "http://localhost:8000/v1"
+    local_inferred, _ = _load(tmp_path, model)
+    assert local_inferred.deployment_type == "self_hosted"
 
 
 def test_localhost_provider_override_loads(tmp_path):
@@ -57,6 +65,23 @@ def test_localhost_provider_override_loads(tmp_path):
     model["route"][0].update(base_url="http://localhost:8000/v1", deployment_type="provider_api")
     local_proxy, _ = _load(tmp_path, model)
     assert local_proxy.deployment_type == "provider_api"
+    assert local_proxy.deployment_type_inferred is False
+
+
+@pytest.mark.asyncio
+async def test_omitted_lan_catalog_route_keeps_remote_media_ssrf_protection(tmp_path):
+    model = _model()
+    del model["route"][0]["deployment_type"]
+    inferred_adapter, _ = _load_adapters(tmp_path, model)
+    assert inferred_adapter.config.deployment_type == "provider_api"
+    assert inferred_adapter.config.deployment_type_inferred is True
+    assert await inferred_adapter._engine_reads_our_network() is True
+
+    model["route"][0]["deployment_type"] = "provider_api"
+    explicit_adapter, _ = _load_adapters(tmp_path, model)
+    assert explicit_adapter.config.deployment_type == "provider_api"
+    assert explicit_adapter.config.deployment_type_inferred is False
+    assert await explicit_adapter._engine_reads_our_network() is False
 
 
 @pytest.mark.parametrize("shorthand", [False, True])
@@ -72,7 +97,9 @@ def test_model_level_declaration_is_rejected_even_without_credentials(tmp_path, 
         _load(tmp_path, model, continue_on_missing_env=True)
 
 
-@pytest.mark.parametrize("value", [None, True, 1, "local", "SELF_HOSTED", " self_hosted ", [], {}])
+@pytest.mark.parametrize(
+    "value", [None, True, 1, "auto", "local", "SELF_HOSTED", " self_hosted ", [], {}]
+)
 def test_invalid_route_declaration_is_rejected_before_optional_credential_skip(tmp_path, value):
     model = _model()
     model["route"][0].update(deployment_type=value, optional=True, api_key="${UNSET_ENGINE_KEY}")

@@ -606,12 +606,12 @@ route an Anthropic image with a URL source is sent as base64, and a document
 with a URL source gets a `400`.
 
 A route counts as self-hosted here when it says `deployment_type: self_hosted`.
-Under `auto`, it also counts when its host is a loopback or Docker-host
-address, when its provider is `vllm` or `sglang`, or when its host is not a
-public address: a LAN or cluster address, or a name that resolves to one or
-does not resolve. Declare `self_hosted` for an engine on a public address under
-any other provider label; `provider_api` turns this off for a proxy that
-forwards to a provider.
+When `deployment_type` is omitted in the model catalog, it also counts when its
+host is a loopback or Docker-host address, when its provider is `vllm` or
+`sglang`, or when its host is not a public address: a LAN or cluster address, or
+a name that resolves to one or does not resolve. Declare `self_hosted` for an
+engine on a public address under any other provider label; `provider_api` turns
+this off for a proxy that forwards to a provider.
 
 The gateway fetches only `http` and `https` URLs on public addresses, up to
 20 MiB per file and 32 MiB per request within 30 seconds; anything else gets a

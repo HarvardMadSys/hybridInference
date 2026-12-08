@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from serving import organizations
 from serving.adapters import dynamic_keys, provider_registry
+from serving.adapters.upstream_limiter import infer_deployment_type, resolve_deployment_type
 from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
@@ -673,7 +674,9 @@ async def _build_backup(
             route_type=str(row["route_type"]),
             provider=str(row["provider"]),
             openrouter_sort=row.get("openrouter_sort"),
-            deployment_type=str(row.get("deployment_type") or "auto"),
+            deployment_type=resolve_deployment_type(
+                row.get("deployment_type"), str(row["base_url"])
+            ),
             base_url=str(row["base_url"]),
             api_key_id=row.get("api_key_id"),
             provider_model_id=str(row["provider_model_id"]),
@@ -699,7 +702,11 @@ async def _build_backup(
             route_id=str(row["route_id"]),
             provider=str(row["provider"]),
             openrouter_sort=row.get("openrouter_sort"),
-            deployment_type=row.get("deployment_type"),
+            deployment_type=(
+                infer_deployment_type(str(row["base_url"]))
+                if row.get("deployment_type") == "auto"
+                else row.get("deployment_type")
+            ),
             base_url=str(row["base_url"]),
             api_key_id=row.get("api_key_id"),
             provider_model_id=str(row["provider_model_id"]),
@@ -901,9 +908,18 @@ def _security_relevant_setting(key: str) -> bool:
     return app_config.security_relevant(key)
 
 
-def _route_target_changed(
-    current: Any, target: Any, *, default_deployment_type: str | None
-) -> bool:
+def _normalized_backup_deployment_type(
+    deployment_type: str | None,
+    base_url: str,
+    *,
+    allow_none: bool,
+) -> str | None:
+    if allow_none and deployment_type is None:
+        return None
+    return resolve_deployment_type(deployment_type, base_url)
+
+
+def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_type: bool) -> bool:
     """Whether a route would send requests, or a key, somewhere or some way it does not now.
 
     The deployment type decides whether a route is the gateway's own engine,
@@ -913,12 +929,21 @@ def _route_target_changed(
     """
     if current is None:
         return True
+    current_base_url = str(current.get("base_url") or "")
     return (
-        str(current.get("base_url") or "") != target.base_url
+        current_base_url != target.base_url
         or str(current.get("provider") or "") != target.provider
         or current.get("api_key_id") != target.api_key_id
-        or (current.get("deployment_type") or default_deployment_type)
-        != (target.deployment_type or default_deployment_type)
+        or _normalized_backup_deployment_type(
+            current.get("deployment_type"),
+            current_base_url,
+            allow_none=allow_none_deployment_type,
+        )
+        != _normalized_backup_deployment_type(
+            target.deployment_type,
+            target.base_url,
+            allow_none=allow_none_deployment_type,
+        )
     )
 
 
@@ -1037,19 +1062,19 @@ async def _restore_labels(
         if full is None or full[1] != k.api_key:
             changes.add(label)
 
-    for domain, method, routes, default_deployment_type in (
+    for domain, method, routes, allow_none_deployment_type in (
         (
             "provider_route_candidates",
             "list_all_provider_route_candidates",
             payload.provider_route_candidates,
-            "auto",
+            False,
         ),
         (
             # A route override without a deployment type keeps the route's own.
             "provider_route_configs",
             "list_all_provider_route_configs",
             payload.provider_route_configs,
-            None,
+            True,
         ),
     ):
         current_routes = {
@@ -1060,7 +1085,7 @@ async def _restore_labels(
             if _route_target_changed(
                 current_routes.get((route.model_id, route.route_id)),
                 route,
-                default_deployment_type=default_deployment_type,
+                allow_none_deployment_type=allow_none_deployment_type,
             ):
                 changes.add(f"{domain}:{route.model_id}/{route.route_id}")
 
@@ -1385,7 +1410,7 @@ async def _apply_operational_and_batch_stores(
                 cand.pricing,
                 cand.capabilities,
                 admin_id,
-                deployment_type=cand.deployment_type or "auto",
+                deployment_type=resolve_deployment_type(cand.deployment_type, cand.base_url),
                 endpoint_id=cand.endpoint_id,
             )
 
@@ -1414,7 +1439,11 @@ async def _apply_operational_and_batch_stores(
                 cfg.quota_limit,
                 cfg.concurrency_limit,
                 admin_id,
-                deployment_type=cfg.deployment_type,
+                deployment_type=(
+                    infer_deployment_type(cfg.base_url)
+                    if cfg.deployment_type == "auto"
+                    else cfg.deployment_type
+                ),
             )
 
         # 10. provider_route_capabilities

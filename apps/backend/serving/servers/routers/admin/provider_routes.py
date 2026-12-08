@@ -32,7 +32,11 @@ from serving.adapters.reasoning_effort import (
     read_effort_map,
     stored_effort_map,
 )
-from serving.adapters.upstream_limiter import is_local_endpoint
+from serving.adapters.upstream_limiter import (
+    infer_deployment_type,
+    is_local_endpoint,
+    resolve_deployment_type,
+)
 from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
 from serving.config.batch_routes import (
@@ -2801,7 +2805,7 @@ async def _prepare_route_candidate(
     weight: float,
     route_id: str | None = None,
     capabilities: dict[str, Any] | None = None,
-    deployment_type: str = "auto",
+    deployment_type: str | None = None,
     endpoint_id: str | None = None,
     replacing_route_id: str | None = None,
     validate_url: bool = True,
@@ -2887,7 +2891,8 @@ async def _prepare_route_candidate(
             "name": model_id,
             "provider": provider_for_cfg,
             "base_url": cleaned_base_url,
-            "deployment_type": deployment_type,
+            "deployment_type": resolve_deployment_type(deployment_type, cleaned_base_url),
+            "deployment_type_inferred": False,
             # Added providers do not inherit the template engine's admission.
             "admission": None,
             "api_key": api_key,
@@ -2992,7 +2997,7 @@ async def _prepare_model_route_candidate(
     capabilities: dict[str, Any] | str | None,
     strategy: str,
     route_id: str | None = None,
-    deployment_type: str = "auto",
+    deployment_type: str | None = None,
     endpoint_id: str | None = None,
     existing_model: bool = False,
     validate_url: bool = True,
@@ -3059,7 +3064,7 @@ async def _prepare_model_route_candidate(
         "name": model_id,
         "provider": provider_for_cfg,
         "base_url": cleaned_base_url,
-        "deployment_type": deployment_type,
+        "deployment_type": resolve_deployment_type(deployment_type, cleaned_base_url),
         "api_key": api_key,
         "api_keys": api_keys,
         "provider_model_id": provider_model_id,
@@ -3258,12 +3263,15 @@ async def _prepare_route_update(
         catalog_adapter.config, "reasoning_effort_declared", True
     )
     deployment_type_declaration = deployment_type_override
-    if deployment_type_declaration is None and not (same_target and same_url):
+    if deployment_type_declaration == "auto":
+        deployment_type_declaration = infer_deployment_type(cleaned_base_url)
+    elif deployment_type_declaration is None and not (same_target and same_url):
         # Older clients and legacy DB overrides omit this field. A declaration
         # about the old endpoint must not follow a move to a different service.
-        deployment_type_declaration = "auto"
+        deployment_type_declaration = infer_deployment_type(cleaned_base_url)
     if deployment_type_declaration is not None:
         cfg["deployment_type"] = deployment_type_declaration
+        cfg["deployment_type_inferred"] = False
     cfg["base_url"] = cleaned_base_url
     cfg["api_key"] = api_key
     cfg["api_keys"] = api_keys
@@ -3589,8 +3597,10 @@ async def _prepare_route_candidate_edit(
     endpoint_id = (
         old_endpoint_id if same_endpoint else _make_provider_id(model_id, target.kind, base_url)
     )
-    deployment_type = edit.deployment_type or (
-        str(old_adapter.config.deployment_type) if same_endpoint else "auto"
+    deployment_type = resolve_deployment_type(
+        edit.deployment_type
+        or (str(old_adapter.config.deployment_type) if same_endpoint else None),
+        base_url,
     )
     build_args: dict[str, Any] = {
         "route_type": route_type,
@@ -3682,7 +3692,8 @@ def _candidate_row_describes(row: dict[str, Any], adapter: Any, endpoint_id: str
         and str(row["provider_model_id"]) == current.provider_model_id
         and row.get("quota_limit") == _quota_limit_for_adapter(adapter)
         and row.get("concurrency_limit") == _concurrency_limit_for_adapter(adapter)
-        and (row.get("deployment_type") or "auto") == adapter.config.deployment_type
+        and resolve_deployment_type(row.get("deployment_type"), str(row["base_url"]))
+        == resolve_deployment_type(adapter.config.deployment_type, adapter.config.base_url)
         and (row.get("endpoint_id") or row["route_id"]) == endpoint_id
     )
 
@@ -4780,7 +4791,12 @@ async def _route_row(
     uses_preset_baseline = bool(preset and EFFORT_MAP_FIELD not in baseline)
     if uses_preset_baseline:
         baseline[EFFORT_MAP_FIELD] = dict(preset)
-    deployment_type = getattr(adapter.config, "deployment_type", "auto")
+    admission = getattr(adapter.config, "admission", None)
+    deployment_type = resolve_deployment_type(
+        getattr(adapter.config, "deployment_type", None),
+        adapter.config.base_url,
+        admission=admission,
+    )
     return ProviderRouteItem(
         model_id=model_id,
         strategy=strategy,
@@ -4792,10 +4808,10 @@ async def _route_row(
         openrouter_sort=openrouter_sort,
         key_provider=target.key_provider,
         base_url=base_url,
-        # The live value: a NULL row declaration follows models.yaml.
+        # The live value: a NULL row declaration follows the model catalog.
         deployment_type=deployment_type,
         self_hosted=is_local_endpoint(adapter.config.base_url, deployment_type=deployment_type),
-        admission=getattr(adapter.config, "admission", None),
+        admission=admission,
         api_key_id=api_key_id,
         api_key=api_key,
         provider_model_id=provider_model_id,
@@ -4881,7 +4897,11 @@ async def _restore_provider_route_config_snapshot(
         snapshot.get("quota_limit"),
         snapshot.get("concurrency_limit"),
         snapshot.get("updated_by"),
-        deployment_type=snapshot.get("deployment_type"),
+        deployment_type=(
+            infer_deployment_type(str(snapshot["base_url"]))
+            if snapshot.get("deployment_type") == "auto"
+            else snapshot.get("deployment_type")
+        ),
     )
 
 
@@ -4910,7 +4930,9 @@ async def _restore_provider_route_candidate_snapshot(
         _jsonb_value(snapshot.get("pricing")),
         _jsonb_value(snapshot.get("capabilities")),
         snapshot.get("updated_by"),
-        deployment_type=snapshot.get("deployment_type") or "auto",
+        deployment_type=resolve_deployment_type(
+            snapshot.get("deployment_type"), str(snapshot["base_url"])
+        ),
         endpoint_id=snapshot.get("endpoint_id"),
     )
 
@@ -5809,7 +5831,9 @@ async def update_provider_route_candidate(
                         quota_limit=snapshot.get("quota_limit"),
                         concurrency_limit=snapshot.get("concurrency_limit"),
                         pricing=_jsonb_value(snapshot.get("pricing")),
-                        deployment_type=snapshot.get("deployment_type") or "auto",
+                        deployment_type=resolve_deployment_type(
+                            snapshot.get("deployment_type"), str(snapshot["base_url"])
+                        ),
                         endpoint_id=snapshot.get("endpoint_id"),
                         previous_endpoint_id=candidate.endpoint_id,
                         updated_by=snapshot.get("updated_by"),
@@ -5850,8 +5874,14 @@ async def update_provider_route_candidate(
                     "quota_limit": candidate.quota_limit,
                     "old_concurrency_limit": edit.old_concurrency_limit,
                     "concurrency_limit": candidate.concurrency_limit,
-                    "old_deployment_type": edit.old_adapter.config.deployment_type,
-                    "deployment_type": candidate.adapter.config.deployment_type,
+                    "old_deployment_type": resolve_deployment_type(
+                        edit.old_adapter.config.deployment_type,
+                        edit.old_adapter.config.base_url,
+                    ),
+                    "deployment_type": resolve_deployment_type(
+                        candidate.adapter.config.deployment_type,
+                        candidate.adapter.config.base_url,
+                    ),
                     "verified": edit.target_changed,
                 },
             )
@@ -6240,6 +6270,8 @@ async def update_provider_route(
             == _canonical_base_url(str(current_adapter.config.base_url))
             else None
         )
+        if stored_deployment_type == "auto":
+            stored_deployment_type = infer_deployment_type(update.base_url)
         capability_write = _route_capability_write(
             payload,
             model_id=model_id,
@@ -6322,8 +6354,14 @@ async def update_provider_route(
                     "api_key_id": update.api_key_id,
                     "quota_limit": update.quota_limit,
                     "concurrency_limit": update.concurrency_limit,
-                    "old_deployment_type": context.old_adapter.config.deployment_type,
-                    "deployment_type": update.adapter.config.deployment_type,
+                    "old_deployment_type": resolve_deployment_type(
+                        context.old_adapter.config.deployment_type,
+                        context.old_adapter.config.base_url,
+                    ),
+                    "deployment_type": resolve_deployment_type(
+                        update.adapter.config.deployment_type,
+                        update.adapter.config.base_url,
+                    ),
                 },
             )
             if capability_write is not None:
@@ -6470,8 +6508,14 @@ async def delete_provider_route_override(
                     "old_endpoint_id": old_endpoint_id,
                     "restored_upstream_provider": _upstream_provider(restored[0]),
                     "restored_endpoint_id": restored[2],
-                    "old_deployment_type": old_adapter.config.deployment_type,
-                    "restored_deployment_type": restored[0].config.deployment_type,
+                    "old_deployment_type": resolve_deployment_type(
+                        old_adapter.config.deployment_type,
+                        old_adapter.config.base_url,
+                    ),
+                    "restored_deployment_type": resolve_deployment_type(
+                        restored[0].config.deployment_type,
+                        restored[0].config.base_url,
+                    ),
                 },
             )
             return restored
@@ -7756,7 +7800,9 @@ async def apply_persisted_provider_route_candidates(services, op_store) -> set[s
                     quota_limit=row.get("quota_limit"),
                     concurrency_limit=row.get("concurrency_limit"),
                     weight=float(row["weight"]),
-                    deployment_type=row.get("deployment_type") or "auto",
+                    deployment_type=resolve_deployment_type(
+                        row.get("deployment_type"), str(row["base_url"])
+                    ),
                     pricing=row.get("pricing"),
                     capabilities=_stored_capabilities(row),
                     strategy=strategy_overrides.get(model_id, "fixed"),
@@ -7809,7 +7855,9 @@ async def apply_persisted_provider_route_candidates(services, op_store) -> set[s
                     concurrency_limit=row.get("concurrency_limit"),
                     weight=float(row["weight"]),
                     capabilities=_stored_capabilities(row),
-                    deployment_type=row.get("deployment_type") or "auto",
+                    deployment_type=resolve_deployment_type(
+                        row.get("deployment_type"), str(row["base_url"])
+                    ),
                     endpoint_id=row.get("endpoint_id"),
                     restoring=True,
                 )
@@ -8054,7 +8102,9 @@ def _candidate_row_args(row: Mapping[str, Any]) -> dict[str, Any]:
         "quota_limit": row.get("quota_limit"),
         "concurrency_limit": row.get("concurrency_limit"),
         "weight": float(row["weight"]),
-        "deployment_type": row.get("deployment_type") or "auto",
+        "deployment_type": resolve_deployment_type(
+            row.get("deployment_type"), str(row["base_url"])
+        ),
         "endpoint_id": row.get("endpoint_id"),
         "capabilities": _stored_capabilities(dict(row)),
     }

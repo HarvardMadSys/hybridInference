@@ -36,7 +36,7 @@ it('keeps admin fields and portals English while the surrounding user console st
       <ConsoleCopyProvider value={true}>
         <LanguageProbe />
         <AdminLayout>
-          <RouteDeploymentField id="deployment" value="auto" onChange={() => {}} />
+          <RouteDeploymentField id="deployment" value="provider_api" onChange={() => {}} />
           <LanguageProbe portal />
         </AdminLayout>
       </ConsoleCopyProvider>
@@ -44,9 +44,7 @@ it('keeps admin fields and portals English while the surrounding user console st
   );
   expect(screen.getByTestId('user')).toHaveTextContent('zh-CN:部署类型');
   expect(screen.getByTestId('portal')).toHaveTextContent('en:Deployment type');
-  expect(screen.getByLabelText('Deployment type')).toHaveTextContent(
-    'Auto (use endpoint hostname)',
-  );
+  expect(screen.getByLabelText('Deployment type')).toHaveTextContent('Provider API');
   fireEvent.click(screen.getByLabelText('Deployment type'));
   expect(screen.getByRole('option', { name: 'Self-hosted engine' })).toBeInTheDocument();
   expect(screen.getByRole('option', { name: 'Provider API' })).toBeInTheDocument();

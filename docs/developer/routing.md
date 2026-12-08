@@ -251,9 +251,9 @@ too):
 
 | `deployment_type` | Treated as |
 |---|---|
-| `auto` (default) | self-hosted only for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal` |
 | `self_hosted` | an engine you operate, including on a LAN or cluster DNS |
 | `provider_api` | a provider account, even behind a loopback proxy |
+| omitted in catalog | resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal`, or `provider_api` otherwise |
 
 It changes outbound admission and the hybrid composition's local/cloud split,
 but not the URL, adapter, provider label, endpoint ID, credentials or RouteWise
@@ -522,8 +522,9 @@ settings, not the gateway's.
 The router refuses a model whose routes do not fit what the process relies on:
 
 - at least one route sets `admission: "nimbus"`, and at least one does not;
-- a route that sets it is self-hosted (`deployment_type: self_hosted`, or a
-  local hostname under `auto`) and declares text input only;
+- a route that sets it is self-hosted (`deployment_type: self_hosted`, or
+  omitted in the catalog so boot infers `self_hosted`) and declares text input
+  only;
 - every other route is a cloud route, and none reaches the address of a route
   that sets it.
 
@@ -803,8 +804,8 @@ router_params:
 
 Without both kinds of candidate the model keeps the shared `FixedRouter`, and
 pinned requests (`X-Route-Pin`, the admin playground) always use it. Local
-means what outbound admission means: a route's `deployment_type`, or its
-hostname under `auto`. A composition root can instead pass `local_scope` or
+means what outbound admission means: a route's resolved `deployment_type`
+(`self_hosted` vs `provider_api`). A composition root can instead pass `local_scope` or
 `local_ownership` to `apps/backend/serving/servers/hybrid_composition.py`.
 
 ![HybridRouter and FixedPolicy dispatch through LocalBackend or FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared FixedRouter, which executes the selected endpoint through its own LeafBackend and Adapter.](images/routing-fixed-composition.svg)

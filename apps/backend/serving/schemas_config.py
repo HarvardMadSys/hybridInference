@@ -356,7 +356,7 @@ class ConfigBackupRouteCandidate(BaseModel):
     route_type: str
     provider: str
     openrouter_sort: str | None = None
-    deployment_type: str = "auto"
+    deployment_type: str | None = None
     base_url: str
     api_key_id: str | None = None
     provider_model_id: str

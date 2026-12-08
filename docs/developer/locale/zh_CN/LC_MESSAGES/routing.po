@@ -737,16 +737,6 @@ msgid "Treated as"
 msgstr "视为"
 
 #: ../developer/routing.md
-msgid "`auto` (default)"
-msgstr "`auto`（默认）"
-
-#: ../developer/routing.md
-msgid ""
-"self-hosted only for `localhost`, `127.0.0.1`, `0.0.0.0` and "
-"`host.docker.internal`"
-msgstr "只有 `localhost`、`127.0.0.1`、`0.0.0.0` 和 `host.docker.internal` 视为自部署"
-
-#: ../developer/routing.md
 msgid "`self_hosted`"
 msgstr ""
 
@@ -761,6 +751,18 @@ msgstr ""
 #: ../developer/routing.md
 msgid "a provider account, even behind a loopback proxy"
 msgstr "provider 账号，即使在回环代理后面"
+
+#: ../developer/routing.md
+msgid "omitted in catalog"
+msgstr "在目录中省略"
+
+#: ../developer/routing.md
+msgid ""
+"resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0`"
+" and `host.docker.internal`, or `provider_api` otherwise"
+msgstr ""
+"启动时对 `localhost`、`127.0.0.1`、`0.0.0.0` 和 `host.docker.internal` 解析为 "
+"`self_hosted`，其余解析为 `provider_api`"
 
 #: ../developer/routing.md:258
 msgid ""
@@ -1345,13 +1347,14 @@ msgid ""
 "not;"
 msgstr "至少有一条路由设置了 `admission: \"nimbus\"`，并且至少有一条没有设置；"
 
-#: ../developer/routing.md:515
+#: ../developer/routing.md:525
 msgid ""
-"a route that sets it is self-hosted (`deployment_type: self_hosted`, or a"
-" local hostname under `auto`) and declares text input only;"
+"a route that sets it is self-hosted (`deployment_type: self_hosted`, or "
+"omitted in the catalog so boot infers `self_hosted`) and declares text "
+"input only;"
 msgstr ""
-"设置了它的路由必须是自托管的（`deployment_type: self_hosted`，或在 `auto` "
-"下主机名被认作本地），并且只声明文本输入；"
+"设置了它的路由必须是自托管的（`deployment_type: self_hosted`，或在目录中省略并由启动推断为 "
+"`self_hosted`），并且只声明文本输入；"
 
 #: ../developer/routing.md:517
 msgid ""
@@ -2107,19 +2110,20 @@ msgid ""
 "`fixed` model with both local and cloud candidates:"
 msgstr "混合组合是一个需要显式开启的实验性 `HybridRouter`，用于同时拥有本地和云端候选的 `fixed` 模型："
 
-#: ../developer/routing.md:795
+#: ../developer/routing.md:804
 msgid ""
 "Without both kinds of candidate the model keeps the shared `FixedRouter`,"
 " and pinned requests (`X-Route-Pin`, the admin playground) always use it."
-" Local means what outbound admission means: a route's `deployment_type`, "
-"or its hostname under `auto`. A composition root can instead pass "
-"`local_scope` or `local_ownership` to "
+" Local means what outbound admission means: a route's resolved "
+"`deployment_type` (`self_hosted` vs `provider_api`). A composition root "
+"can instead pass `local_scope` or `local_ownership` to "
 "`apps/backend/serving/servers/hybrid_composition.py`."
 msgstr ""
 "如果不同时具备这两类候选，模型继续使用共享的 `FixedRouter`；固定到某条路由的请求（`X-Route-Pin`、管理员 "
-"playground）也总是使用它。“本地”的含义与出站准入相同：由路由的 `deployment_type` 决定，`auto` "
-"时由主机名决定。组合根也可以改为向 `apps/backend/serving/servers/hybrid_composition.py` 传入"
-" `local_scope` 或 `local_ownership`。"
+"playground）也总是使用它。“本地”的含义与出站准入相同：由路由解析后的 `deployment_type`（`self_hosted` "
+"或 `provider_api`）决定。组合根也可以改为向 "
+"`apps/backend/serving/servers/hybrid_composition.py` 传入 `local_scope` 或 "
+"`local_ownership`。"
 
 #: ../developer/routing.md:801
 msgid ""

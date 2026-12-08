@@ -72,7 +72,7 @@ async def test_route_deployment_type_round_trip_and_legacy_defaults():
             == "provider_api"
         )
 
-        # Old writers/rows leave overrides unspecified, while new candidates are auto.
+        # Old writers/rows leave overrides unspecified, while candidates resolve from host.
         await store.upsert_provider_route_config(
             model_id,
             "yaml-route",
@@ -106,7 +106,28 @@ async def test_route_deployment_type_round_trip_and_legacy_defaults():
         ] is None
         assert (await store.list_provider_route_candidates_for_model(model_id))[0][
             "deployment_type"
-        ] == "auto"
+        ] == "provider_api"
+
+        # Loopback candidate without an explicit declaration resolves to self_hosted.
+        await store.upsert_provider_route_candidate(
+            model_id,
+            "runtime-route",
+            "on_demand",
+            "engine",
+            None,
+            "http://localhost:8000/v1",
+            None,
+            "served-model",
+            None,
+            None,
+            1.0,
+            None,
+            None,
+            None,
+        )
+        assert (await store.list_provider_route_candidates_for_model(model_id))[0][
+            "deployment_type"
+        ] == "self_hosted"
     finally:
         await store.delete_provider_route_config(model_id, "yaml-route")
         await store.delete_provider_route_candidate(model_id, "runtime-route")

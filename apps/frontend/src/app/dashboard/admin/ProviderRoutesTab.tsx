@@ -56,7 +56,7 @@ import { useConfirmAction } from '@/components/features/admin/confirm/useConfirm
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { OffloadRoutePanel } from './OffloadRoutePanel';
-import { RouteDeploymentField } from './RouteDeploymentField';
+import { RouteDeploymentField, inferDeploymentType } from './RouteDeploymentField';
 import {
   RouteCapabilityFields,
   capabilityChanges,
@@ -93,7 +93,7 @@ type RouteForm = {
   openRouterSort: string;
   baseUrl: string;
   // Null until the admin picks one in this edit: the server then keeps the
-  // route's declaration, or resets it to auto when the endpoint moves.
+  // route's declaration, or infers one from the new host when the endpoint moves.
   deploymentType: RouteDeploymentType | null;
   apiKeyId: string;
   providerModelId: string;
@@ -135,7 +135,7 @@ const emptyCreateForm: CreateRouteForm = {
   customOpenRouterProvider: '',
   openRouterSort: '',
   baseUrl: '',
-  deploymentType: 'auto',
+  deploymentType: 'provider_api',
   apiKeyId: '',
   providerModelId: '',
   quotaLimit: '5000',
@@ -740,6 +740,7 @@ export function ProviderRoutesTab() {
   }>();
   const [addingRoute, setAddingRoute] = useState(false);
   const [creatingModel, setCreatingModel] = useState(false);
+  const [createDeploymentTouched, setCreateDeploymentTouched] = useState(false);
   const [newModelId, setNewModelId] = useState('');
   const [newModelStrategy, setNewModelStrategy] = useState<ProviderRouteStrategy>('fixed');
   const [newModelRequiredRole, setNewModelRequiredRole] = useState<Role>('admin');
@@ -749,7 +750,7 @@ export function ProviderRoutesTab() {
     customOpenRouterProvider: '',
     openRouterSort: '',
     baseUrl: '',
-    deploymentType: 'auto',
+    deploymentType: null,
     apiKeyId: '',
     providerModelId: '',
     quotaLimit: '',
@@ -1082,8 +1083,8 @@ export function ProviderRoutesTab() {
       selectedOpenRouterProvider ===
         resolvedOpenRouterProvider(routeOpenRouterProvider(editingRoute), '')) &&
     canonicalEndpointUrl(form.baseUrl) === canonicalEndpointUrl(editingRoute.base_url)
-      ? (editingRoute.deployment_type ?? 'auto')
-      : 'auto');
+      ? (editingRoute.deployment_type ?? inferDeploymentType(editingRoute.base_url))
+      : inferDeploymentType(form.baseUrl));
   const editRoutePayload = useMemo(() => {
     if (!editingRoute) {
       return null;
@@ -1332,7 +1333,7 @@ export function ProviderRoutesTab() {
         customOpenRouterProvider: '',
         openRouterSort: '',
         baseUrl: '',
-        deploymentType: 'auto',
+        deploymentType: null,
         apiKeyId: '',
         providerModelId: '',
         quotaLimit: '',
@@ -1584,7 +1585,7 @@ export function ProviderRoutesTab() {
         customOpenRouterProvider: '',
         openRouterSort: '',
         baseUrl: '',
-        deploymentType: creatingModel || !isNimbus ? 'auto' : 'provider_api',
+        deploymentType: 'provider_api',
         apiKeyId: '',
         providerModelId: '',
       }));
@@ -1602,10 +1603,15 @@ export function ProviderRoutesTab() {
       customOpenRouterProvider: '',
       openRouterSort: '',
       baseUrl: nextProvider.default_base_url,
+      deploymentType:
+        !createDeploymentTouched && (creatingModel || !isNimbus)
+          ? inferDeploymentType(nextProvider.default_base_url, nextProvider.provider)
+          : current.deploymentType,
       apiKeyId: '',
       providerModelId: defaultProviderModelIdFor(nextProvider.provider, createTargetRoutes),
     }));
   }, [
+    createDeploymentTouched,
     createFormOpen,
     createForm.upstreamProvider,
     createOpenRouterProviderOptions,
@@ -1679,7 +1685,9 @@ export function ProviderRoutesTab() {
         : OPENROUTER_PROVIDER_AUTO;
     setCreateForm({
       ...emptyCreateForm,
-      deploymentType: isNimbus ? 'provider_api' : emptyCreateForm.deploymentType,
+      deploymentType: isNimbus
+        ? 'provider_api'
+        : inferDeploymentType(firstProvider?.default_base_url, firstProvider?.provider),
       upstreamProvider: firstProvider?.provider ?? '',
       openRouterProvider: nextOpenRouterProvider,
       customOpenRouterProvider: '',
@@ -1695,6 +1703,7 @@ export function ProviderRoutesTab() {
         ? { ...capabilityDraftFrom(selectedRoutes[0].capabilities), effortRows: [] }
         : emptyCapabilityDraft),
     });
+    setCreateDeploymentTouched(false);
     setCreateKeyOptions([]);
     setVerifiedCreateSignature(null);
     setCreateError(null);
@@ -1720,6 +1729,7 @@ export function ProviderRoutesTab() {
         : OPENROUTER_PROVIDER_AUTO;
     setCreateForm({
       ...emptyCreateForm,
+      deploymentType: inferDeploymentType(firstProvider?.default_base_url, firstProvider?.provider),
       upstreamProvider: firstProvider?.provider ?? '',
       openRouterProvider: nextOpenRouterProvider,
       customOpenRouterProvider: '',
@@ -1727,6 +1737,7 @@ export function ProviderRoutesTab() {
       baseUrl: firstProvider?.default_base_url ?? '',
       providerModelId: '',
     });
+    setCreateDeploymentTouched(false);
     setNewModelId('');
     setNewModelStrategy('fixed');
     setNewModelRequiredRole('admin');
@@ -1740,19 +1751,26 @@ export function ProviderRoutesTab() {
 
   const onCreateProviderChange = (upstreamProvider: string) => {
     const selected = optionFor(createProviderOptions, upstreamProvider);
-    setCreateForm((current) => ({
-      ...current,
-      upstreamProvider,
-      openRouterProvider:
-        upstreamProvider === 'openrouter'
-          ? (createOpenRouterProviderOptions[0]?.provider ?? OPENROUTER_PROVIDER_CUSTOM)
-          : OPENROUTER_PROVIDER_AUTO,
-      customOpenRouterProvider: '',
-      openRouterSort: '',
-      baseUrl: selected?.default_base_url || current.baseUrl,
-      apiKeyId: '',
-      providerModelId: defaultProviderModelIdFor(upstreamProvider, createTargetRoutes),
-    }));
+    setCreateForm((current) => {
+      const nextBaseUrl = selected?.default_base_url || current.baseUrl;
+      return {
+        ...current,
+        upstreamProvider,
+        openRouterProvider:
+          upstreamProvider === 'openrouter'
+            ? (createOpenRouterProviderOptions[0]?.provider ?? OPENROUTER_PROVIDER_CUSTOM)
+            : OPENROUTER_PROVIDER_AUTO,
+        customOpenRouterProvider: '',
+        openRouterSort: '',
+        baseUrl: nextBaseUrl,
+        deploymentType:
+          !createDeploymentTouched && (creatingModel || !isNimbus)
+            ? inferDeploymentType(nextBaseUrl, upstreamProvider)
+            : current.deploymentType,
+        apiKeyId: '',
+        providerModelId: defaultProviderModelIdFor(upstreamProvider, createTargetRoutes),
+      };
+    });
   };
 
   const onCreateRouteTypeChange = (routeType: ProviderRouteType) => {
@@ -1767,22 +1785,29 @@ export function ProviderRoutesTab() {
       routeType,
       createTargetRoutes,
     )[0];
-    setCreateForm((current) => ({
-      ...current,
-      routeType,
-      upstreamProvider: nextProvider?.provider ?? '',
-      openRouterProvider:
-        nextProvider?.provider === 'openrouter'
-          ? (nextOpenRouterOptions[0]?.provider ?? OPENROUTER_PROVIDER_CUSTOM)
-          : OPENROUTER_PROVIDER_AUTO,
-      customOpenRouterProvider: '',
-      openRouterSort: '',
-      baseUrl: nextProvider?.default_base_url ?? '',
-      apiKeyId: '',
-      providerModelId: nextProvider
-        ? defaultProviderModelIdFor(nextProvider.provider, createTargetRoutes)
-        : '',
-    }));
+    setCreateForm((current) => {
+      const nextBaseUrl = nextProvider?.default_base_url ?? '';
+      return {
+        ...current,
+        routeType,
+        upstreamProvider: nextProvider?.provider ?? '',
+        openRouterProvider:
+          nextProvider?.provider === 'openrouter'
+            ? (nextOpenRouterOptions[0]?.provider ?? OPENROUTER_PROVIDER_CUSTOM)
+            : OPENROUTER_PROVIDER_AUTO,
+        customOpenRouterProvider: '',
+        openRouterSort: '',
+        baseUrl: nextBaseUrl,
+        deploymentType:
+          !createDeploymentTouched && (creatingModel || !isNimbus)
+            ? inferDeploymentType(nextBaseUrl, nextProvider?.provider)
+            : current.deploymentType,
+        apiKeyId: '',
+        providerModelId: nextProvider
+          ? defaultProviderModelIdFor(nextProvider.provider, createTargetRoutes)
+          : '',
+      };
+    });
   };
 
   const closeRouteEdit = () => {
@@ -3479,9 +3504,17 @@ export function ProviderRoutesTab() {
                     id="new-route-url"
                     type="url"
                     value={createForm.baseUrl}
-                    onChange={(event) =>
-                      setCreateForm((current) => ({ ...current, baseUrl: event.target.value }))
-                    }
+                    onChange={(event) => {
+                      const nextBaseUrl = event.target.value;
+                      setCreateForm((current) => ({
+                        ...current,
+                        baseUrl: nextBaseUrl,
+                        deploymentType:
+                          !createDeploymentTouched && (creatingModel || !isNimbus)
+                            ? inferDeploymentType(nextBaseUrl, current.upstreamProvider)
+                            : current.deploymentType,
+                      }));
+                    }}
                     className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
                     required
                     disabled={confirmation.busy}
@@ -3515,9 +3548,10 @@ export function ProviderRoutesTab() {
                 <RouteDeploymentField
                   id="new-route-deployment-type"
                   value={createForm.deploymentType}
-                  onChange={(deploymentType) =>
-                    setCreateForm((current) => ({ ...current, deploymentType }))
-                  }
+                  onChange={(deploymentType) => {
+                    setCreateDeploymentTouched(true);
+                    setCreateForm((current) => ({ ...current, deploymentType }));
+                  }}
                   disabled={confirmation.busy}
                 />
               )}

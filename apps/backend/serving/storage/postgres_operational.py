@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from serving import quota
 from serving.accounting import AccountingPolicy, get_accounting_policy, money_decimal
+from serving.adapters.upstream_limiter import infer_deployment_type, resolve_deployment_type
 from serving.audit import AuditTarget, audit_columns
 from serving.config.settings import (
     ROLE_RANK,
@@ -4758,6 +4759,9 @@ class PostgresOperationalStore(
         deployment_type: str | None = None,
     ) -> None:
         """Upsert a runtime provider route override row."""
+        normalized_deployment_type = (
+            infer_deployment_type(base_url) if deployment_type == "auto" else deployment_type
+        )
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_route_configs "
@@ -4786,7 +4790,7 @@ class PostgresOperationalStore(
                 quota_limit,
                 concurrency_limit,
                 updated_by,
-                deployment_type,
+                normalized_deployment_type,
             )
 
     async def delete_provider_route_config(self, model_id: str, route_id: str) -> bool:
@@ -4838,10 +4842,11 @@ class PostgresOperationalStore(
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
     ) -> None:
         """Upsert a DB-backed runtime provider route candidate row."""
+        normalized_deployment_type = resolve_deployment_type(deployment_type, base_url)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_route_candidates "
@@ -4884,7 +4889,7 @@ class PostgresOperationalStore(
                 json.dumps(pricing) if pricing is not None else None,
                 json.dumps(capabilities) if capabilities is not None else None,
                 updated_by,
-                deployment_type,
+                normalized_deployment_type,
                 endpoint_id,
             )
 
@@ -4909,6 +4914,7 @@ class PostgresOperationalStore(
     ) -> datetime | None:
         """Edit one runtime provider route candidate in place, moving its weight override."""
         new_endpoint_id = endpoint_id or route_id
+        normalized_deployment_type = resolve_deployment_type(deployment_type, base_url)
         async with self._pool.acquire() as conn, conn.transaction():
             updated_at = await conn.fetchval(
                 "UPDATE provider_route_candidates SET "
@@ -4929,7 +4935,7 @@ class PostgresOperationalStore(
                 quota_limit,
                 concurrency_limit,
                 json.dumps(pricing) if pricing is not None else None,
-                deployment_type,
+                normalized_deployment_type,
                 endpoint_id,
                 updated_by,
             )
