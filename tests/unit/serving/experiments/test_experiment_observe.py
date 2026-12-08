@@ -34,6 +34,7 @@ from serving.experiments.observe import (
     row_outcome,
     shadow_outcome,
 )
+from serving.experiments.prompts import PromptNotEditable
 from serving.storage.experiment_store import ArmOutcome, ShadowOutcome
 
 PRICING = {"prompt": "1.0", "completion": "2.0"}
@@ -281,6 +282,7 @@ def test_the_runners_end_overrides_everything():
             "upstream_timeout",
         ),
         (RemoteMediaRefused("messages[0]"), "not_sent", "remote_media_refused"),
+        (PromptNotEditable("no user message"), "not_sent", "prompt_not_editable"),
         (KeyPoolRoleRestricted("tier"), "not_sent", "key_pool_role_restricted"),
         (KeyPoolExhausted("muted"), "no_capacity", "key_pool_exhausted"),
         (UpstreamQueueWaitExpired("busy"), "no_capacity", "upstream_busy"),
@@ -323,6 +325,7 @@ def test_each_failure_is_classed(exc, status, error_class):
         ("cancelled", None, "draining", None),
         ("not_sent", None, "key_pool_role_restricted", None),
         ("not_sent", 400, "remote_media_refused", None),
+        ("not_sent", None, "prompt_not_editable", None),
     ],
 )
 def test_what_backs_a_target_off(status, code, error_class, verdict):

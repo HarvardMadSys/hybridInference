@@ -1,9 +1,11 @@
-"""Engine variants: what an experiment's target reaches, and the router its shadows call.
+"""Engine targets: what an experiment's target reaches, and the router its shadows call.
 
 An engine variant serves the shadow somewhere else: on one route
 (``mode: route`` with a ``route_id``), on the target model's own routes picked
 by weight (``mode: route`` without one, *model mode*), or through the target
-model's own router (``mode: router``).
+model's own router (``mode: router``). A prompt variant has an engine target
+too, judged and served alike here; the change it makes to the shadow's prompt
+is :mod:`serving.experiments.prompts`'.
 
 **Checks.** The Admin API checks a variant when an experiment is saved, and
 the copy point checks it again before each sample, because routes change after
@@ -65,7 +67,7 @@ from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
-from serving.config.experiments import EngineVariant
+from serving.config.experiments import EngineVariant, PromptVariant
 from serving.config.settings import VALID_ROLES
 from serving.exceptions import UpstreamStreamIdleError
 from serving.experiments.context import namespaced
@@ -387,14 +389,14 @@ def variant_warnings(
 def check_engine(
     router: Any,
     experiment: Experiment,
-    variant: EngineVariant,
+    variant: EngineVariant | PromptVariant,
     source: list[Route],
     inventory: Inventory,
     *,
     text_storage: bool,
     with_warnings: bool = True,
 ) -> VariantCheck:
-    """Judge an engine variant against *inventory*."""
+    """Judge a variant's engine target against *inventory*: an engine or a prompt variant's."""
     target = variant.target
     routes = inventory.routes.get(target.model)
     if routes is None:
@@ -438,7 +440,7 @@ def check_variant(
     if source is None:
         return VariantCheck(problem=f"The source model {experiment.source_model!r} does not exist")
     variant = experiment.variant
-    if isinstance(variant, EngineVariant):
+    if isinstance(variant, EngineVariant | PromptVariant):
         return check_engine(
             router,
             experiment,
@@ -590,10 +592,10 @@ def plan_engine(
     router: Any,
     registry: Any,
 ) -> ServingPlan:
-    """Where a shadow of *experiment*'s engine variant goes.
+    """Where a shadow of *experiment*'s engine target goes.
 
     Args:
-        experiment: The experiment, whose variant is an engine variant.
+        experiment: The experiment, whose variant is an engine or a prompt variant.
         check: Its variant judged against the current inventory.
         unit: The sampling unit, so one conversation keeps to one route.
         needs: What the request asks of its route.
@@ -604,7 +606,7 @@ def plan_engine(
         The plan; one with a ``decline`` runs no shadow.
     """
     variant = experiment.variant
-    assert isinstance(variant, EngineVariant)
+    assert isinstance(variant, EngineVariant | PromptVariant)
     target = variant.target
     if target.mode == "router":
         key = f"router:{target.model}"

@@ -7,10 +7,12 @@ and acts only on research experiments, whose id starts ``oe-``
 (:mod:`serving.experiments.research_policy`). It never starts one:
 
 - ``PUT /internal/research/experiments/{id}`` creates or replaces a **stopped**
-  research experiment. The gateway sets what the research policy fixes, keeps
-  the role, user, project and organization filters an administrator set, and
-  refuses to replace an experiment that is running (409 ``experiment_running``)
-  or to save anything that would run (403 ``research_cannot_start``).
+  research experiment, whose shadows go to one route and, with ``prompt``,
+  add text to their prompt. The gateway sets what the research policy fixes,
+  keeps the role, user, project and organization filters an administrator
+  set, and refuses to replace an experiment that is running (409
+  ``experiment_running``) or to save anything that would run (403
+  ``research_cannot_start``).
 - A gateway administrator starts it in Admin → Experiments, which confirms
   the start as for any experiment and keeps the research policy there too.
 - ``POST .../stop`` and ``DELETE`` stop and delete research experiments,
@@ -72,6 +74,7 @@ from serving.experiments.variants import load_inventory, reached_routes, shared_
 from serving.schemas_admin import (
     ExperimentCapsSpec,
     ExperimentFiltersSpec,
+    ExperimentPromptEditSpec,
     ExperimentTargetSpec,
     ExperimentVariantSpec,
     SaveExperimentRequest,
@@ -89,6 +92,7 @@ from serving.servers.routers.research_schemas import (
     ResearchLimits,
     ResearchModel,
     ResearchModelsResponse,
+    ResearchPromptEdit,
     ResearchSamplesResponse,
     ResearchStatus,
     ResearchSummary,
@@ -385,6 +389,25 @@ async def get_research_experiment(
     return _project(item)
 
 
+def _edit(edit: ResearchPromptEdit | None) -> ExperimentPromptEditSpec | None:
+    return None if edit is None else ExperimentPromptEditSpec(at=edit.at, text=edit.text)
+
+
+def _variant(payload: ResearchExperimentRequest) -> ExperimentVariantSpec:
+    """The variant a proposal saves: the target's route, and the change to the prompt if any."""
+    target = ExperimentTargetSpec(
+        mode="route", model=payload.target.model, route_id=payload.target.route_id
+    )
+    if payload.prompt is None:
+        return ExperimentVariantSpec(kind="engine", target=target)
+    return ExperimentVariantSpec(
+        kind="prompt",
+        target=target,
+        system=_edit(payload.prompt.system),
+        user=_edit(payload.prompt.user),
+    )
+
+
 def _save_request(
     payload: ResearchExperimentRequest, old: Experiment | None
 ) -> SaveExperimentRequest:
@@ -397,12 +420,7 @@ def _save_request(
         name=payload.name,
         notes=payload.notes,
         source_model=payload.source_model,
-        variant=ExperimentVariantSpec(
-            kind="engine",
-            target=ExperimentTargetSpec(
-                mode="route", model=payload.target.model, route_id=payload.target.route_id
-            ),
-        ),
+        variant=_variant(payload),
         rate=payload.rate,
         sample_by=payload.sample_by,
         salt=None,

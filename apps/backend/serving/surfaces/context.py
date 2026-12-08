@@ -145,7 +145,7 @@ class ShadowRun:
 
     experiment_id: str
     experiment_version: int
-    #: The kind of the variant the shadow runs with (``engine``).
+    #: The kind of the variant the shadow runs with (``engine`` or ``prompt``).
     variant_kind: str
     #: The shadow's own request id (``shd_…``), minted when it was sampled.
     request_id: str

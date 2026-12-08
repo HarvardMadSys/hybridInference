@@ -8,7 +8,9 @@ it declares, so a field the admin models gain later reaches the research
 platform only once it is added here. Whatever the admin models hold, the
 research platform never receives:
 
-- prompt or answer text, or whether any was kept;
+- prompt or answer text, or whether any was kept. The text a prompt
+  experiment adds to its shadows' prompts (``prompt``) is the experiment's
+  own, as the platform proposed it or an administrator changed it;
 - who sent a request: ``user_id``, ``credential_owner_id`` and ``role``, nor
   the role, user, project and organization filters an administrator sets;
 - ``primary_request_id`` and ``shadow_request_id``, which join to the request
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
         ExperimentSample,
         ExperimentSamplesResponse,
         ExperimentSummaryResponse,
+        ExperimentVariantSpec,
     )
 
 #: The summary breakdowns the research platform reads; the others are by endpoint id.
@@ -90,6 +93,32 @@ class ResearchCaps(BaseModel):
     timeout_s: float = Field(default=300.0, allow_inf_nan=False)
 
 
+class ResearchPromptEdit(BaseModel):
+    """Text the shadow adds to one part of its prompt, at the ``start`` or the ``end`` of it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    at: Literal["start", "end"]
+    text: str
+
+
+class ResearchPromptChange(BaseModel):
+    """What a research experiment adds to the shadow's prompt.
+
+    ``system`` adds to the system prompt and ``user`` to the last user
+    message; at least one is set. Each text is 1 to 2,000 characters, not only
+    whitespace. Only the shadow's copy of a request changes: the user's own
+    request is answered as they sent it, and is what the shadow is compared
+    with. A sampled request with no place for the change is declined
+    (``prompt_not_editable``), not run without it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    system: ResearchPromptEdit | None = None
+    user: ResearchPromptEdit | None = None
+
+
 class ResearchExperimentRequest(BaseModel):
     """Create or replace a stopped research experiment.
 
@@ -99,7 +128,9 @@ class ResearchExperimentRequest(BaseModel):
     research use, keeps no text, shares no capacity with users' requests and
     runs at the lowest priority. A ``null`` ``expires_at`` keeps the stored
     one; a new experiment ends 7 days after it is proposed, which an
-    administrator moves when starting it.
+    administrator moves when starting it. With ``prompt`` the shadow also
+    changes its prompt (a ``prompt`` variant); without it, it is sent to the
+    target as the user sent it (an ``engine`` variant).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -109,6 +140,7 @@ class ResearchExperimentRequest(BaseModel):
     notes: str = ""
     source_model: str
     target: ResearchTarget
+    prompt: ResearchPromptChange | None = None
     rate: float = Field(..., allow_inf_nan=False)
     sample_by: Literal["conversation", "caller", "request"] = "conversation"
     filters: ResearchFilters = Field(default_factory=ResearchFilters)
@@ -209,6 +241,20 @@ class ResearchTargetView(BaseModel):
     route_id: str | None = None
 
 
+class ResearchPromptEditView(BaseModel):
+    """Text a stored experiment's shadows add to one part of the prompt, and where."""
+
+    at: str
+    text: str
+
+
+class ResearchPromptView(BaseModel):
+    """What a stored experiment's shadows add to the prompt."""
+
+    system: ResearchPromptEditView | None = None
+    user: ResearchPromptEditView | None = None
+
+
 class ResearchFiltersView(BaseModel):
     """The filters of a stored experiment the research platform may see."""
 
@@ -238,16 +284,20 @@ class ResearchSpend(BaseModel):
 class ResearchExperiment(BaseModel):
     """One research experiment as stored, and whether it runs now.
 
-    ``updated_by`` says who changed it last: ``research_platform``, or an
-    ``administrator`` (who starts it), never which one. ``inactive_reason``,
-    ``variant_problem`` and ``warnings`` are as Admin shows them.
+    ``variant_kind`` is ``engine``, or ``prompt`` when the shadows also change
+    the prompt as ``prompt`` says. ``updated_by`` says who changed it last:
+    ``research_platform``, or an ``administrator`` (who starts it), never
+    which one. ``inactive_reason``, ``variant_problem`` and ``warnings`` are
+    as Admin shows them.
     """
 
     experiment_id: str
     name: str
     notes: str
     source_model: str
+    variant_kind: str
     target: ResearchTargetView
+    prompt: ResearchPromptView | None = None
     rate: float
     sample_by: str
     filters: ResearchFiltersView
@@ -553,6 +603,16 @@ def _updated_by(updated_by: str | None, platform_name: str | None) -> str | None
     return "administrator"
 
 
+def _prompt_view(variant: ExperimentVariantSpec) -> ResearchPromptView | None:
+    """What *variant* adds to the shadow's prompt, or None when it adds nothing."""
+    if variant.system is None and variant.user is None:
+        return None
+    return ResearchPromptView(
+        system=None if variant.system is None else _pick(ResearchPromptEditView, variant.system),
+        user=None if variant.user is None else _pick(ResearchPromptEditView, variant.user),
+    )
+
+
 def project_experiment(item: ExperimentItem, *, platform_prefix: str) -> ResearchExperiment:
     """What the research platform sees of *item*.
 
@@ -565,7 +625,9 @@ def project_experiment(item: ExperimentItem, *, platform_prefix: str) -> Researc
     return _pick(
         ResearchExperiment,
         item,
+        variant_kind=item.variant.kind,
         target=ResearchTargetView(mode=target.mode, model=target.model, route_id=target.route_id),
+        prompt=_prompt_view(item.variant),
         filters=_pick(
             ResearchFiltersView, item.filters, surfaces=list(item.filters.surfaces or [])
         ),

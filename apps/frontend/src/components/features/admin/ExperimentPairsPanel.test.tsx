@@ -193,6 +193,40 @@ describe('ExperimentPairsPanel', () => {
 
     expect(await screen.findByText(/No text was kept for this sample/)).toBeInTheDocument();
   });
+
+  it("says a prompt experiment's kept prompt is the user's, not the shadow's", async () => {
+    const changed = makeSample({ variant_kind: 'prompt' });
+    vi.mocked(listExperimentPairs).mockResolvedValue(page([changed]));
+    vi.mocked(getExperimentPair).mockResolvedValue({
+      ...changed,
+      has_text: true,
+      text: { prompt: 'What is 2 + 2?', primary_response: 'It is 4.', shadow_response: '4.' },
+    });
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
+    await screen.findByRole('table', { name: 'Samples' });
+
+    fireEvent.click(within(rows()[0]).getByRole('button', { name: 'Details' }));
+
+    expect(await screen.findByText('What is 2 + 2?')).toBeInTheDocument();
+    expect(
+      screen.getByText("The user's, as sent. The shadow's had version 3's change added."),
+    ).toBeInTheDocument();
+  });
+
+  it('adds no note to the prompt of an engine experiment', async () => {
+    vi.mocked(getExperimentPair).mockResolvedValue({
+      ...answered,
+      has_text: true,
+      text: { prompt: 'What is 2 + 2?', primary_response: 'It is 4.', shadow_response: '4.' },
+    });
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
+    await screen.findByRole('table', { name: 'Samples' });
+
+    fireEvent.click(within(rows()[0]).getByRole('button', { name: 'Details' }));
+
+    expect(await screen.findByText('What is 2 + 2?')).toBeInTheDocument();
+    expect(screen.queryByText(/The user's, as sent/)).not.toBeInTheDocument();
+  });
 });
 
 describe('arm outcomes', () => {

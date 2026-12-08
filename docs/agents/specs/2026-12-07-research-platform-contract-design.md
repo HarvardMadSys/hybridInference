@@ -3,8 +3,9 @@
 Status: accepted 2026-12-07, implemented in the change that adds this record;
 amended the same day by the change that dates samples to the minute and seals
 the samples' cursor, and on 2026-12-08 by the change that makes a sample's id
-opaque and runs each minute's samples in the order of those ids (section 6).
-For what exists now, see
+opaque and runs each minute's samples in the order of those ids (section 6)
+and by the change that lets a proposal add text to its shadows' prompts
+(issue #2027; sections 1, 4 to 7, 9 and 10). For what exists now, see
 [Research Platform](../../developer/research-platform.md). It builds on
 [Experiments](2026-12-06-experiments-design.md), whose shadows and isolation
 it reuses unchanged. openEval's own design, its roles, data use agreement and
@@ -36,6 +37,11 @@ Decisions:
   administrators may use, receive the prompts of consenting users under a data
   use agreement and an ethics approval (decided 2026-12-07; see section 10 for
   the conflict with the current research terms).
+- **A change to the shadows' prompt** (decided 2026-12-08, issue #2027). A
+  proposal may add text of its own to the system prompt or to the last user
+  message that its shadows send, such as "Be concise.", and compare what comes
+  back with the users' own requests. The text is the researcher's, and the
+  administrator who starts the experiment reads it first (section 7).
 
 ```text
 researcher ─► openEval (own service and database)
@@ -130,12 +136,21 @@ wrote: the shared operations' own, or a field check's (`ExperimentFieldError`,
 which `scrub_error_for_user` lets through), never another exception's text.
 
 A `PUT` takes only the fields a researcher chooses: name, notes, source model,
-target (`model`, `route_id`), rate, sampling unit, stream, source, prompt
-length and surfaces, caps (a daily request cap required) and expiry, at most
-30 days ahead. The gateway sets the policy's fields and `stopped`, and keeps
-the stored row's salt (a new experiment gets a new one) and its role, user,
-project and organization filters, which belong to administrators. It refuses, in order: an id that is not `oe-`
-(`404`), a deployment that does not collect research consent (`409`), an
+target (`model`, `route_id`), an optional change to the shadows' prompt
+(`prompt`), rate, sampling unit, stream, source, prompt length and surfaces,
+caps (a daily request cap required) and expiry, at most 30 days ahead.
+`prompt` holds `system`, `user` or both, each `{at: "start" | "end", text}`.
+With it the gateway stores a `prompt` variant on the target route
+([Experiments](2026-12-06-experiments-design.md), section 8.1), and without it
+an `engine` variant, so a replacement that leaves `prompt` out sends the users'
+own prompts again. A change that adds no text, text that is only whitespace
+or longer than 2,000 characters answers `400` with the field's message; an
+unknown place or key answers `422`.
+
+The gateway sets the policy's fields and `stopped`, and keeps the stored row's
+salt (a new experiment gets a new one) and its role, user, project and
+organization filters, which belong to administrators. It refuses, in order: an
+id that is not `oe-` (`404`), a deployment that does not collect research consent (`409`), an
 expiry out of range (`400`), an unreadable stored row or a stale
 `expected_version` (`409`), and a stored experiment that runs (`409`,
 `experiment_running`). A new id beyond 20 research experiments is refused
@@ -155,6 +170,10 @@ names each broken rule by field.
 | `allow_shared_capacity` off, `priority` `lowest` | A shadow never takes a provider key's slot or an engine's capacity from users |
 | Route mode with a `route_id` | One reviewed route: no router target, whose router learns, and no weighted pick that changes with the model's routes |
 | `caps.daily_requests` set | A bound per day on what a target receives, besides the budget |
+
+The rules are the same for both kinds of variant. A prompt variant may, outside
+research, target the source model's own routes without a `route_id`, sharing
+the users' capacity; a research one still names one route and shares nothing.
 
 At most 20 research experiments exist at once, below the deployment's 50, so
 openEval can never fill the table. Both limits hold against creates that race
@@ -176,14 +195,21 @@ field added to Admin's models therefore does not reach openEval until someone
 adds it to a research model. Tests fill every denied field with a sentinel and
 assert none appears in any answer, and pin the allowed field sets.
 
-Never sent: prompt, answer and text flags; `user_id`, `credential_owner_id`,
-`primary_request_id`, `shadow_request_id`; a sample's row id, whose place a
-keyed hash takes (below); roles and the role, user, project
-and organization filters; error text and `metadata`; administrators' account
-ids (`created_by`, and `updated_by` reduced to `research_platform` or
+Never sent: users' prompts and answers, and the text flags; `user_id`,
+`credential_owner_id`, `primary_request_id`, `shadow_request_id`; a sample's
+row id, whose place a keyed hash takes (below); roles and the role, user,
+project and organization filters; error text and `metadata`; administrators'
+account ids (`created_by`, and `updated_by` reduced to `research_platform` or
 `administrator`); endpoint ids, `served_model_id` and the `primary_endpoint`
 breakdown; the salt; isolation counts and shadow endpoints. There is no
 endpoint for one sample's text.
+
+An experiment's view carries its `variant_kind`, `engine` or `prompt`, and for
+a prompt variant its `prompt`: the text it adds and where, as the researcher
+wrote it (`ResearchPromptView`, `ResearchPromptEditView`). That text is the
+experiment's own, never a user's, and openEval shows it beside the
+measurements so a reader knows what the shadows were asked besides the users'
+requests. A test pins both models' fields.
 
 Times leave to the minute. A sample's `created_at`, and a summary's `first_at`
 and `last_at` (the first and newest sample of a version in the window), reach
@@ -286,7 +312,10 @@ OpenAI-compatible route, the only kind documented for researchers' endpoints,
 builds its body from a fixed list of fields (messages, the upstream model name,
 sampling parameters, tools, response format) and sends no client header, so a
 client's `user` and `metadata` and its credentials never reach the endpoint.
-openEval's end-to-end check asserts this against a fake endpoint.
+With a prompt variant the messages carry the experiment's text as well, added
+as [Experiments](2026-12-06-experiments-design.md) section 8.1 describes, while
+the user's own request goes to production as they sent it. openEval's
+end-to-end check asserts both against a fake endpoint.
 
 ## 7. Threats
 
@@ -295,6 +324,7 @@ openEval's end-to-end check asserts this against a fake endpoint.
 | A stolen research credential | Creates stopped `oe-` experiments (at most 20), stops and deletes research experiments, reads their measurements. Cannot start one, reach other experiments or read content. Expiry, rotation, audit; removal applies within 30 seconds |
 | A compromised openEval | The same, plus identity tokens whose audience is `openeval`, which the cloud agent refuses and the gateway does not accept as credentials |
 | A hostile researcher endpoint | Receives consenting users' prompts at the experiment's rate, within its caps. Its answers never reach users; a slow or hanging endpoint is bounded by `timeout_s`, the in-flight caps and backoff ([Experiments](2026-12-06-experiments-design.md), section 6) |
+| An instruction that turns what users ask into measurements | A prompt change can make what the target measures depend on what a user asked: "Answer in one word if this is about health" would let output token counts tell openEval which samples were about health. It matters on a route the operator runs, where a researcher reads only measurements; a researcher's own endpoint receives the prompts anyway. The text is at most 2,000 characters for each place; Admin's table and the start confirmation show it and say a researcher wrote it, so the administrator reads it before anything runs; while the experiment runs, openEval cannot change it (the research API replaces only stopped experiments) and a change in Admin is a widening the administrator confirms; the audit records it. Nothing refuses such an instruction mechanically (section 10) |
 | An administrator's mistake | The policy holds on Admin saves; no `oe-` id can be created in Admin; a start asks for confirmation |
 | A code replayed across clients | Codes are bound to their client and callbacks; the exchange burns a mismatched code |
 | Re-identifying a sample by its time | Every answer dates samples to the minute, and the samples' cursor is sealed; a caller that polls still learns more (section 6) |
@@ -340,7 +370,14 @@ and, against PostgreSQL, pages through dense minutes, two samples in one
 microsecond, the outcome and version filters, and a window that starts within
 a minute return each sample once, in that order, a minute of 5,000 samples
 pages whole and one sample more is refused, and only the pages that need a
-minute past the limit are refused, unless narrowed.
+minute past the limit are refused, unless narrowed. The follow-up that lets a
+proposal change the shadows' prompt added: a `PUT` with `prompt` stores a
+prompt variant under the same policy, and a replacement without it an engine
+variant; a change with no text, only whitespace, more than 2,000 characters,
+an unknown place or an unknown key is refused and stores nothing; the policy
+refuses a prompt variant without a `route_id`; the projection carries
+`variant_kind` and `prompt`, whose fields the allowlist pins; and an
+administrator starts a research prompt experiment through the confirmation.
 
 The end-to-end check runs from openEval against a local gateway with fake
 providers: sign-in, a proposal stored stopped, the refusals above, a start by
@@ -348,6 +385,10 @@ an administrator, traffic from a consenting and a non-consenting user streamed
 and not (users get production's answers, only consenting traffic reaches the
 endpoint and carries no `user` or `metadata`, one `api_logs` row per request,
 spend moves by the user's own cost), results without text or ids, and a stop.
+Since the prompt change, the proposal adds "Be concise." to the last user
+message, and the check asserts that the endpoint receives each consenting
+prompt with that text added and that production receives it as the user sent
+it.
 
 ## 10. Open questions
 
@@ -382,3 +423,10 @@ spend moves by the user's own cost), results without text or ids, and a stop.
    within its polling interval (section 6). Not built:
    holding a sample back until its minute has passed, cutting the windows'
    edges to the minute, or limiting how often openEval may read.
+8. **Instructions that turn what users ask into measurements.** A prompt
+   change on a route the operator runs can make a sample's measurements depend
+   on what its user asked (section 7). Only the administrator's reading before
+   the start bounds that today. Not built: refusing prompt changes on routes
+   the operator runs, sending openEval only the summary of a prompt
+   experiment and not its samples, or offering only instructions an
+   administrator has reviewed.
