@@ -439,7 +439,7 @@ describe('ProviderRoutesTab', () => {
       showRoutes([localRoute, cloudRoute]);
 
       const policy = await screen.findByLabelText('Routing policy');
-      expect(policy).toHaveTextContent('nimbus (catalog)');
+      expect(policy).toHaveTextContent('Nimbus (catalog)');
       expect(policy).toBeEnabled();
       expect(screen.queryByLabelText('Cloud policy')).not.toBeInTheDocument();
       expect(screen.queryByTestId('route-weights-note')).not.toBeInTheDocument();

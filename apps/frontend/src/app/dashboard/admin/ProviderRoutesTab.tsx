@@ -2940,7 +2940,7 @@ export function ProviderRoutesTab() {
                 catalogRouter
                   ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
                   : [
-                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'nimbus (catalog)' }] : []),
+                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'Nimbus (catalog)' }] : []),
                       { value: 'routewise', label: STRATEGY_LABELS.routewise },
                       { value: 'fixed', label: STRATEGY_LABELS.fixed },
                     ]
