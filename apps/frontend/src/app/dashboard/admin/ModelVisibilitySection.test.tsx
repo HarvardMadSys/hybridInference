@@ -382,7 +382,7 @@ describe('ModelVisibilitySection', () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     vi.mocked(updateModelVisibility).mockResolvedValue(updated('gpt-4o-mini', 'pro'));
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'pro');
+    chooseOption('Runtime override for gpt-4o-mini', 'Pro');
 
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
     const dialog = screen.getByRole('dialog', { name: 'Change who may use gpt-4o-mini?' });
@@ -397,7 +397,7 @@ describe('ModelVisibilitySection', () => {
   it('writes nothing when the confirmation is cancelled', async () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'admin');
+    chooseOption('Runtime override for gpt-4o-mini', 'Admin');
 
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));

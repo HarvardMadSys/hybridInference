@@ -533,7 +533,7 @@ describe('ProviderRoutesTab', () => {
       );
 
       const switchedPolicy = await screen.findByLabelText('Routing policy');
-      expect(switchedPolicy).toHaveTextContent('routewise');
+      expect(switchedPolicy).toHaveTextContent('RouteWise');
       chooseValue(switchedPolicy, 'nimbus');
       fireEvent.click(
         screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
@@ -710,10 +710,10 @@ describe('ProviderRoutesTab', () => {
       expect(dialog.queryByLabelText(/weight/i)).not.toBeInTheDocument();
       expect(dialog.queryByLabelText('Deployment type')).not.toBeInTheDocument();
       const options = within(openOptions(dialog.getByLabelText('Route type')));
-      for (const name of ['on_demand', 'quota', 'concurrency']) {
+      for (const name of ['On-demand', 'Quota', 'Concurrency']) {
         expect(options.getByRole('option', { name })).toBeInTheDocument();
       }
-      fireEvent.keyDown(document, { key: 'Escape' });
+      fireEvent.keyDown(dialog.getByLabelText('Route type'), { key: 'Escape' });
 
       fireEvent.change(dialog.getByLabelText('Provider model ID'), {
         target: { value: 'MiniMaxAI/MiniMax-M2.5' },
@@ -3583,7 +3583,7 @@ describe('ProviderRoutesTab', () => {
     expect(options.queryByRole('option', { name: /Auto/i })).not.toBeInTheDocument();
     expect(options.getByRole('option', { name: 'Self-hosted engine' })).toBeInTheDocument();
     expect(options.getByRole('option', { name: 'Provider API' })).toBeInTheDocument();
-    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.keyDown(deploymentSelect, { key: 'Escape' });
 
     chooseValue(deploymentSelect, 'self_hosted');
     fireEvent.change(screen.getByLabelText('Base URL'), {
