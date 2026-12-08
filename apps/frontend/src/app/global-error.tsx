@@ -5,10 +5,10 @@ import { SITE_CONFIG_ERROR_DIGEST } from '@/config/site-config-error';
 /**
  * The last page that can paint when the root layout, its styles or the site
  * configuration failed. It cannot import the app's CSS or React context, so it
- * carries a small palette of its own — and reads the saved appearance first so
- * a dark-mode visitor is not flashed a white page.
+ * carries a small palette of its own. The page CSP admits no un-nonced inline
+ * script, so it follows the system appearance rather than the saved one.
  */
-const THEME_FALLBACK_SCRIPT = `(()=>{try{const v=localStorage.getItem('hybridinference-theme');const dark=v==='dark'||(v!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme: dark)').matches);const s=document.documentElement.style;s.setProperty('--ge-bg',dark?'#0b1220':'#f8fafc');s.setProperty('--ge-fg',dark?'#e5edf7':'#111827');s.setProperty('--ge-muted',dark?'#a9b8cc':'#4b5563');s.setProperty('--ge-btn-bg',dark?'#e5edf7':'#111827');s.setProperty('--ge-btn-fg',dark?'#0b1220':'#ffffff');s.setProperty('--ge-focus',dark?'#93c5fd':'#2563eb')}catch(e){}})()`;
+const PALETTE = `:root{--ge-bg:#f8fafc;--ge-fg:#111827;--ge-muted:#4b5563;--ge-btn-bg:#111827;--ge-btn-fg:#fff;--ge-focus:#2563eb}@media (prefers-color-scheme:dark){:root{--ge-bg:#0b1220;--ge-fg:#e5edf7;--ge-muted:#a9b8cc;--ge-btn-bg:#e5edf7;--ge-btn-fg:#0b1220;--ge-focus:#93c5fd}}.ge-retry:focus-visible{outline:2px solid var(--ge-focus);outline-offset:3px}`;
 
 export default function GlobalError({
   error,
@@ -25,7 +25,7 @@ export default function GlobalError({
     <html lang="en">
       <head>
         <title>{title}</title>
-        <style>{`.ge-retry:focus-visible{outline:2px solid var(--ge-focus,#2563eb);outline-offset:3px}`}</style>
+        <style>{PALETTE}</style>
       </head>
       <body
         style={{
@@ -35,7 +35,6 @@ export default function GlobalError({
           fontFamily: 'system-ui, sans-serif',
         }}
       >
-        <script dangerouslySetInnerHTML={{ __html: THEME_FALLBACK_SCRIPT }} />
         <main style={{ maxWidth: '32rem', margin: '15vh auto', padding: '2rem' }}>
           <h1 style={{ fontSize: '1.75rem', lineHeight: 1.25 }}>{title}</h1>
           <p style={{ color: 'var(--ge-muted, #4b5563)', lineHeight: 1.6 }}>
