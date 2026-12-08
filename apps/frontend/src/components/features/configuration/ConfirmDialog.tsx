@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 
 /**
@@ -43,6 +43,7 @@ export function ConfirmDialog({
   const bodyId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const [consoleThemed] = useState(insideConsole);
   // The key handler is installed once; these keep it reading the latest props.
   const busyRef = useRef(busy);
   const onCancelRef = useRef(onCancel);
@@ -92,10 +93,11 @@ export function ConfirmDialog({
 
   // Portaled out of the page: an ancestor with a transform (the admin tabs'
   // reveal animation) would otherwise become the backdrop's containing block
-  // and leave a strip uncovered. `console-theme` keeps the dark theme.
+  // and leave a strip uncovered. `console-theme` keeps the console's dark
+  // theme; auth and landing pages keep their own palette.
   if (typeof document === 'undefined') return null;
   return createPortal(
-    <div className="console-theme">
+    <div className={consoleThemed ? 'console-theme' : undefined}>
       <div
         className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
         onClick={() => {
@@ -157,4 +159,8 @@ export function ConfirmDialog({
     </div>,
     document.body,
   );
+}
+
+function insideConsole(): boolean {
+  return typeof document !== 'undefined' && document.querySelector('.console-theme') !== null;
 }
