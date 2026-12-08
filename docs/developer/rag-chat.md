@@ -65,6 +65,8 @@ It offers three read-only tools:
 
 A failed search (quota spent, embedding service down) comes back as a tool error the model can read. `features.rag: false` turns the server off with the other endpoints.
 
+With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can reach such a gateway can spend that account's embeddings, including a browser page aimed at an internal-only deployment, since the server does not check the `Host` or `Origin` header.
+
 ## Turning it off
 
 `features.rag: false` in the `SITE_CONFIGURATION` setting turns the endpoints off for everyone, admins included: they answer `403` before reading the index or calling a model. `true`, `null` or no value keeps them on. An invalid site configuration makes them answer `503`; see [Distribution customization](distribution-customization.md#activating-a-manifest). The other model APIs are not affected.

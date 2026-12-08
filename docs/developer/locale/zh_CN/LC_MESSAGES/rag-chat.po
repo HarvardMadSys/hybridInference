@@ -240,6 +240,18 @@ msgstr ""
 "会和其他端点一起关闭这个服务器。"
 
 #: ../developer/rag-chat.md:68
+msgid ""
+"With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed"
+" on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can "
+"reach such a gateway can spend that account's embeddings, including a "
+"browser page aimed at an internal-only deployment, since the server does "
+"not check the `Host` or `Origin` header."
+msgstr ""
+"`USER_AUTH_ENABLED` 关闭时没有可代表的调用方，搜索会像 `/v1/rag/chat` 一样使用 `RAG_API_KEY` "
+"账户做 embedding。能访问这种网关的任何人都能消耗该账户的 embedding，包括指向仅限内网部署的浏览器页面，"
+"因为服务器不检查 `Host` 或 `Origin` 请求头。"
+
+#: ../developer/rag-chat.md:68
 msgid "Turning it off"
 msgstr "关闭助手"
 
