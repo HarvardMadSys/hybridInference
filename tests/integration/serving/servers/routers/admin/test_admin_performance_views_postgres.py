@@ -319,6 +319,15 @@ async def test_a_failed_build_does_not_keep_the_next_index_from_being_built(db, 
         assert await _state_of(db, name) is True, name
 
 
+_ALL_VISIBLE_TIMEOUT_S = 10
+_VISIBILITY_SQL = (
+    "SELECT c.relallvisible, c.relpages, "
+    "(SELECT max(age(backend_xmin)) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND pid <> pg_backend_pid()) AS oldest_xmin_age "
+    "FROM pg_class c WHERE c.oid = 'api_logs'::regclass"
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("source", "batch_id"),
@@ -354,17 +363,17 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
                 break
             await asyncio.sleep(0.02)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + 10
+        deadline = loop.time() + _ALL_VISIBLE_TIMEOUT_S
         all_visible = False
         while not all_visible and loop.time() < deadline:
-            await conn.execute("VACUUM ANALYZE api_logs")
+            await conn.execute("VACUUM api_logs")
             all_visible = await conn.fetchval(
                 "SELECT relallvisible = relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
             )
             if not all_visible:
                 await asyncio.sleep(0.05)
-        if not all_visible:
-            pytest.skip("another session held api_logs pages from becoming all-visible")
+        await conn.execute("ANALYZE api_logs")
+        visibility = await conn.fetchrow(_VISIBILITY_SQL)
     clauses, params, _ = metrics._build_recent_requests_filters(
         days=7, source=source, batch_id=batch_id
     )
@@ -373,7 +382,10 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
         await conn.execute("SET LOCAL enable_seqscan = off")
         await conn.execute("SET LOCAL enable_bitmapscan = off")
         plan = "\n".join(row[0] for row in await conn.fetch("EXPLAIN " + count_sql, *params))
-    assert f"Index Only Scan using {perf_metrics_index.SOURCE_INDEX_NAME}" in plan, plan
+    index_only = f"Index Only Scan using {perf_metrics_index.SOURCE_INDEX_NAME}" in plan
+    if not index_only and not all_visible:
+        pytest.skip(f"api_logs pages never all became all-visible: {dict(visibility)}")
+    assert index_only, plan
 
 
 # ---------------------------------------------------------------------------
