@@ -439,7 +439,8 @@ describe('ProviderRoutesTab', () => {
       showRoutes([localRoute, cloudRoute]);
 
       const policy = await screen.findByLabelText('Routing policy');
-      expect(policy).toHaveTextContent('nimbus (catalog)');
+      expect(policy).toHaveTextContent(/^nimbus$/);
+      expect(policy).not.toHaveTextContent('(catalog)');
       expect(policy).toBeEnabled();
       expect(screen.queryByLabelText('Cloud policy')).not.toBeInTheDocument();
       expect(screen.queryByTestId('route-weights-note')).not.toBeInTheDocument();
@@ -534,6 +535,58 @@ describe('ProviderRoutesTab', () => {
 
       const switchedPolicy = await screen.findByLabelText('Routing policy');
       expect(switchedPolicy).toHaveTextContent('routewise');
+      chooseValue(switchedPolicy, 'nimbus');
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      );
+      await waitFor(() =>
+        expect(updateProviderRouteStrategy).toHaveBeenCalledWith('minimax-fast', 'nimbus'),
+      );
+      expect(await screen.findByTestId('nimbus-local-card')).toBeInTheDocument();
+      expect(screen.getByLabelText('Routing policy')).toHaveTextContent(/^nimbus$/);
+    });
+
+    it('allows switching a catalog Nimbus model live to fixed and back to nimbus', async () => {
+      showRoutes([
+        { ...localRoute, configured_strategy: 'nimbus' },
+        { ...cloudRoute, configured_strategy: 'nimbus' },
+      ]);
+      vi.mocked(updateProviderRouteStrategy)
+        .mockResolvedValueOnce({
+          model_id: 'minimax-fast',
+          strategy: 'fixed',
+          configured_strategy: 'nimbus',
+          provider_options: providerOptions,
+          openrouter_provider_options: openRouterProviderOptions,
+          routes: [
+            { ...localRoute, strategy: 'fixed', configured_strategy: 'nimbus' },
+            { ...cloudRoute, strategy: 'fixed', configured_strategy: 'nimbus' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          model_id: 'minimax-fast',
+          strategy: 'nimbus',
+          configured_strategy: 'nimbus',
+          provider_options: providerOptions,
+          openrouter_provider_options: openRouterProviderOptions,
+          routes: [
+            { ...localRoute, strategy: 'nimbus', configured_strategy: 'nimbus' },
+            { ...cloudRoute, strategy: 'nimbus', configured_strategy: 'nimbus' },
+          ],
+        });
+
+      const policy = await screen.findByLabelText('Routing policy');
+      expect(policy).toHaveTextContent(/^nimbus$/);
+      chooseValue(policy, 'fixed');
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      );
+      await waitFor(() =>
+        expect(updateProviderRouteStrategy).toHaveBeenCalledWith('minimax-fast', 'fixed'),
+      );
+
+      const switchedPolicy = await screen.findByLabelText('Routing policy');
+      expect(switchedPolicy).toHaveTextContent(/^fixed$/);
       chooseValue(switchedPolicy, 'nimbus');
       fireEvent.click(
         screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),

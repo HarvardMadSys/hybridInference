@@ -245,4 +245,64 @@ describe('the model catalog editor', () => {
     expect(screen.getByRole('button', { name: 'Models' })).toBeDisabled();
     expect(screen.getByRole('textbox', { name: 'MODEL_CATALOG' })).toBeInTheDocument();
   });
+
+  it('shows explicit Router options (no Gateway default) and writes fixed on new models', () => {
+    renderCatalog();
+    const a = card('chat-a');
+    const routerSelect = a.getByLabelText('Router') as HTMLSelectElement;
+    expect(Array.from(routerSelect.options).map((o) => o.textContent)).toEqual([
+      'fixed',
+      'routewise',
+      'nimbus',
+    ]);
+    // Legacy omitted router displays as fixed without marking the catalog dirty.
+    expect(routerSelect).toHaveValue('fixed');
+    expect(latest).toBeUndefined();
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Add model' }));
+    expect(draftDocument().models[2].router).toBe('fixed');
+  });
+
+  it('edits Nimbus router fields, route admission, and clears Nimbus state when leaving nimbus', () => {
+    renderCatalog();
+    const a = card('chat-a');
+
+    // Switching to nimbus reveals Cloud TTFT and max input inputs and flags missing config.
+    fireEvent.change(a.getByLabelText('Router'), { target: { value: 'nimbus' } });
+    expect(a.getByLabelText('Cloud TTFT fixed (ms)')).toBeInTheDocument();
+    expect(a.getByLabelText('Cloud TTFT per token (ms)')).toBeInTheDocument();
+    expect(a.getByLabelText('Cloud max input tokens')).toBeInTheDocument();
+    expect(latest).toMatchObject({ error: expect.stringContaining('Nimbus router requires') });
+
+    // Fill Nimbus Cloud TTFT + max input tokens and set route 1 admission to nimbus.
+    type(a, 'Cloud TTFT fixed (ms)', '250');
+    type(a, 'Cloud TTFT per token (ms)', '0.04');
+    type(a, 'Cloud max input tokens', '131072');
+    const admissionSelects = a.getAllByLabelText('Admission');
+    fireEvent.change(admissionSelects[0], { target: { value: 'nimbus' } });
+
+    expect(latest).not.toHaveProperty('error');
+    const nimbusModel = draftDocument().models[0];
+    expect(nimbusModel.router).toBe('nimbus');
+    expect(nimbusModel.router_params).toEqual({
+      cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 },
+      cloud_max_input_tokens: 131072,
+    });
+    expect(nimbusModel.route[0].admission).toBe('nimbus');
+    expect(nimbusModel.route[1].admission).toBeUndefined();
+    expect(a.getByText('nimbus admission')).toBeInTheDocument();
+    // admission is a form field, not shown under "kept as is".
+    expect(a.getByText('null_cache_details_means_miss').parentElement).not.toHaveTextContent(
+      'admission',
+    );
+
+    // An invalid Nimbus field error clears cleanly when switching Router away from nimbus.
+    type(a, 'Cloud TTFT fixed (ms)', 'not-a-number');
+    expect(latest).toMatchObject({ error: expect.stringContaining('Cloud TTFT fixed (ms)') });
+    fireEvent.change(a.getByLabelText('Router'), { target: { value: 'fixed' } });
+    expect(latest).not.toHaveProperty('error');
+    expect(a.queryByLabelText('Cloud TTFT fixed (ms)')).not.toBeInTheDocument();
+    expect(draftDocument().models[0].router).toBe('fixed');
+    expect(draftDocument().models[0].router_params).toBeUndefined();
+  });
 });

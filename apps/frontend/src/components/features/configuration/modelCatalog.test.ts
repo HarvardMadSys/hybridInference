@@ -1,16 +1,27 @@
 import { describe, expect, it } from 'vitest';
 
+import type { JsonObject } from './documentFields';
 import {
+  ADMISSIONS,
+  ROUTERS,
   advancedKeys,
   duplicateModel,
+  effectiveRouter,
   modelProblems,
   namedInRefusal,
+  newModel,
+  nimbusCloudMaxInputTokens,
+  nimbusCloudTtft,
+  otherRouteKeys,
   parseCatalog,
   parseNumberField,
   shortTokens,
   withAdvancedKeys,
   withExplicitRoutes,
   withKey,
+  withNimbusCloudMaxInputTokens,
+  withNimbusCloudTtftField,
+  withRouter,
 } from './modelCatalog';
 
 describe('modelCatalog', () => {
@@ -85,5 +96,92 @@ describe('modelCatalog', () => {
     expect(shortTokens(200000)).toBe('200K');
     expect(namedInRefusal("bad (model 'a', route 1)", 'a')).toBe(true);
     expect(namedInRefusal("bad (model 'ab')", 'a')).toBe(false);
+  });
+
+  it('exposes explicit routers including nimbus and edits Nimbus params without losing sibling keys', () => {
+    expect(ROUTERS).toEqual(['fixed', 'routewise', 'nimbus']);
+    expect(ADMISSIONS).toEqual(['nimbus']);
+    expect(effectiveRouter({ id: 'a' })).toBe('fixed');
+    expect(effectiveRouter({ id: 'a', router: 'nimbus' })).toBe('nimbus');
+    expect(newModel([])).toMatchObject({ id: 'new-model', router: 'fixed' });
+    expect(otherRouteKeys({ kind: 'sglang', admission: 'nimbus', extra: 1 })).toEqual(['extra']);
+
+    let model: JsonObject = {
+      id: 'glm',
+      router: 'nimbus',
+      router_params: { routewise: { alpha: 0.7 } },
+    };
+    model = withNimbusCloudTtftField(model, 'fixed_ms', 250);
+    model = withNimbusCloudTtftField(model, 'per_input_token_ms', 0.04);
+    model = withNimbusCloudMaxInputTokens(model, 131072);
+    expect(nimbusCloudTtft(model)).toEqual({ fixed_ms: 250, per_input_token_ms: 0.04 });
+    expect(nimbusCloudMaxInputTokens(model)).toBe(131072);
+    expect(model.router_params).toEqual({
+      routewise: { alpha: 0.7 },
+      cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 },
+      cloud_max_input_tokens: 131072,
+    });
+
+    // Leaving nimbus strips Nimbus-only keys while keeping other router_params keys intact.
+    const asFixed = withRouter(model, 'fixed');
+    expect(asFixed.router).toBe('fixed');
+    expect(asFixed.router_params).toEqual({ routewise: { alpha: 0.7 } });
+
+    // Pruning the last key drops empty router_params cleanly.
+    const minimal = withRouter(
+      withNimbusCloudTtftField({ id: 'm', router: 'nimbus' }, 'fixed_ms', 100),
+      'fixed',
+    );
+    expect(minimal.router_params).toBeUndefined();
+  });
+
+  it('validates Nimbus router prerequisites in modelProblems', () => {
+    const valid = {
+      id: 'glm-nimbus',
+      router: 'nimbus',
+      router_params: { cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 } },
+      route: [
+        {
+          kind: 'sglang',
+          base_url: 'http://host.docker.internal:18800/v1',
+          deployment_type: 'self_hosted',
+          admission: 'nimbus',
+        },
+        {
+          kind: 'zai',
+          base_url: 'https://api.z.ai/v4',
+          deployment_type: 'provider_api',
+        },
+      ],
+    };
+    const broken = {
+      id: 'broken-nimbus',
+      router: 'nimbus',
+      route: [
+        {
+          kind: 'sglang',
+          base_url: 'http://10.0.0.5:18800/v1',
+          deployment_type: 'provider_api',
+          admission: 'nimbus',
+        },
+      ],
+    };
+    const missingAdmission = {
+      id: 'no-admission',
+      router: 'nimbus',
+      router_params: { cloud_ttft: { fixed_ms: 0, per_input_token_ms: 0 } },
+      route: [{ kind: 'zai', base_url: 'https://api.z.ai/v4' }],
+    };
+
+    const problems = modelProblems([valid, broken, missingAdmission]);
+    expect(problems[0]).toBeUndefined();
+    expect(problems[1]).toEqual([
+      'Nimbus router requires Cloud TTFT fixed (ms) and per token (ms).',
+      'Nimbus router requires at least one cloud route without Nimbus admission.',
+      'Route 1 with Nimbus admission must use self_hosted deployment.',
+    ]);
+    expect(problems[2]).toEqual([
+      'Nimbus router requires at least one route with admission set to nimbus.',
+    ]);
   });
 });

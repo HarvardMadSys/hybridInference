@@ -2907,13 +2907,13 @@ export function ProviderRoutesTab() {
               catalogRouter
                 ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
                 : [
-                    ...(canSelectNimbus ? [{ value: 'nimbus', label: 'nimbus (catalog)' }] : []),
+                    ...(canSelectNimbus ? [{ value: 'nimbus', label: 'nimbus' }] : []),
                     { value: 'routewise', label: 'routewise' },
                     { value: 'fixed', label: 'fixed' },
                   ]
             }
             size="md"
-            className={`${catalogRouter || canSelectNimbus ? 'w-44' : 'w-32'} font-medium ${
+            className={`${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
               strategyChanged ? '!border-amber-400' : ''
             }`}
           />

@@ -37,7 +37,8 @@ export const ADAPTER_KINDS = [
 ] as const;
 
 export const DEPLOYMENT_TYPES = ['self_hosted', 'provider_api'] as const;
-export const ROUTERS = ['fixed', 'routewise'] as const;
+export const ADMISSIONS = ['nimbus'] as const;
+export const ROUTERS = ['fixed', 'routewise', 'nimbus'] as const;
 export const MODEL_TYPES = ['chat', 'embedding'] as const;
 
 /** Model keys the form edits. Any other key is the model's "advanced" JSON. */
@@ -69,6 +70,7 @@ export const FORM_ROUTE_KEYS = [
   'api_key',
   'weight',
   'deployment_type',
+  'admission',
   'optional',
 ] as const;
 
@@ -225,11 +227,95 @@ export function newRoute(): JsonObject {
   return { kind: 'openai_compat', base_url: '', weight: 1 };
 }
 
-/** A new model: an id not yet taken, and one route to fill in. */
+/** The router shown in the form: an omitted key uses `fixed`. */
+export function effectiveRouter(model: JsonObject): string {
+  return stringAt(model, 'router') || 'fixed';
+}
+
+/** Nimbus `router_params.cloud_ttft` fields when present as an object. */
+export function nimbusCloudTtft(model: JsonObject): {
+  fixed_ms: JsonValue | undefined;
+  per_input_token_ms: JsonValue | undefined;
+} {
+  const params = isJsonObject(model.router_params) ? model.router_params : null;
+  const ttft = params && isJsonObject(params.cloud_ttft) ? params.cloud_ttft : null;
+  return {
+    fixed_ms: ttft?.fixed_ms,
+    per_input_token_ms: ttft?.per_input_token_ms,
+  };
+}
+
+/** Nimbus `router_params.cloud_max_input_tokens` when present. */
+export function nimbusCloudMaxInputTokens(model: JsonObject): JsonValue | undefined {
+  const params = isJsonObject(model.router_params) ? model.router_params : null;
+  return params?.cloud_max_input_tokens;
+}
+
+/** Update or remove one `router_params.cloud_ttft` field, pruning empty wrappers. */
+export function withNimbusCloudTtftField(
+  model: JsonObject,
+  field: 'fixed_ms' | 'per_input_token_ms',
+  value: JsonValue | undefined,
+): JsonObject {
+  const params: JsonObject = isJsonObject(model.router_params) ? model.router_params : {};
+  const ttft: JsonObject = isJsonObject(params.cloud_ttft) ? params.cloud_ttft : {};
+  const nextTtft = withKey(ttft, field, value);
+  const nextParams = withKey(
+    params,
+    'cloud_ttft',
+    Object.keys(nextTtft).length > 0 ? nextTtft : undefined,
+  );
+  return withKey(
+    model,
+    'router_params',
+    Object.keys(nextParams).length > 0 ? nextParams : undefined,
+  );
+}
+
+/** Update or remove `router_params.cloud_max_input_tokens`, pruning empty `router_params`. */
+export function withNimbusCloudMaxInputTokens(
+  model: JsonObject,
+  value: JsonValue | undefined,
+): JsonObject {
+  const params: JsonObject = isJsonObject(model.router_params) ? model.router_params : {};
+  const nextParams = withKey(params, 'cloud_max_input_tokens', value);
+  return withKey(
+    model,
+    'router_params',
+    Object.keys(nextParams).length > 0 ? nextParams : undefined,
+  );
+}
+
+/**
+ * Set a model's explicit `router`. Leaving `nimbus` clears the Nimbus-only
+ * `cloud_ttft` / `cloud_max_input_tokens` keys so strict `fixed` / `routewise`
+ * parameter schemas do not reject the save, while keeping any other keys intact.
+ */
+export function withRouter(model: JsonObject, router: string): JsonObject {
+  let next = withKey(model, 'router', router);
+  if (router !== 'nimbus' && isJsonObject(next.router_params)) {
+    let params = next.router_params;
+    if ('cloud_ttft' in params) params = withKey(params, 'cloud_ttft', undefined);
+    if ('cloud_max_input_tokens' in params) {
+      params = withKey(params, 'cloud_max_input_tokens', undefined);
+    }
+    next = withKey(next, 'router_params', Object.keys(params).length > 0 ? params : undefined);
+  }
+  return next;
+}
+
+/** A new model: an id not yet taken, explicit fixed router, and one route to fill in. */
 export function newModel(taken: readonly string[]): JsonObject {
   let id = 'new-model';
   for (let n = 2; taken.includes(id); n += 1) id = `new-model-${n}`;
-  return { id, name: '', provider: '', context_length: 8192, route: [newRoute()] };
+  return {
+    id,
+    name: '',
+    provider: '',
+    context_length: 8192,
+    router: 'fixed',
+    route: [newRoute()],
+  };
 }
 
 /** A copy of `model` under an id not yet taken. */
@@ -279,6 +365,40 @@ export function modelProblems(models: readonly JsonObject[]): Record<number, str
           add(index, `Route ${number + 1} needs an adapter kind (or the model a provider).`);
         }
       });
+    }
+    if (stringAt(model, 'router') === 'nimbus') {
+      const ttft = nimbusCloudTtft(model);
+      const validNonNeg = (value: JsonValue | undefined) =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0;
+      if (!validNonNeg(ttft.fixed_ms) || !validNonNeg(ttft.per_input_token_ms)) {
+        add(index, 'Nimbus router requires Cloud TTFT fixed (ms) and per token (ms).');
+      }
+      if (routes === null) {
+        add(
+          index,
+          'Nimbus router requires a local route with admission set to nimbus and a cloud route.',
+        );
+      } else {
+        const hasAdmission = routes.some((route) => stringAt(route, 'admission') === 'nimbus');
+        const hasCloud = routes.some((route) => stringAt(route, 'admission') !== 'nimbus');
+        if (!hasAdmission) {
+          add(index, 'Nimbus router requires at least one route with admission set to nimbus.');
+        }
+        if (!hasCloud) {
+          add(index, 'Nimbus router requires at least one cloud route without Nimbus admission.');
+        }
+        routes.forEach((route, number) => {
+          if (
+            stringAt(route, 'admission') === 'nimbus' &&
+            stringAt(route, 'deployment_type') === 'provider_api'
+          ) {
+            add(
+              index,
+              `Route ${number + 1} with Nimbus admission must use self_hosted deployment.`,
+            );
+          }
+        });
+      }
     }
   });
   return problems;
