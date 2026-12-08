@@ -636,6 +636,12 @@ URLLIB3_TIMED_OUT = (
         # exception, whose quotes are escaped.
         json.dumps({"detail": URLLIB3_UNRESOLVED}),
         json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}),
+        # The repr() with its quotes escaped once more: by JSON, under a key no
+        # message is read from, and by aiohttp's repr() of an upstream's answer.
+        json.dumps({"error": {"details": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}}),
+        "502, message="
+        + repr(json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}))
+        + ", url='https://api.example.com/v1/chat/completions'",
         # urllib3's connect timeout, also under a key no message is read from.
         json.dumps({"error": {"message": URLLIB3_TIMED_OUT}}),
         json.dumps(
@@ -665,6 +671,8 @@ URLLIB3_TIMED_OUT = (
         "host-header-no-space",
         "name-resolution",
         "name-resolution-repr",
+        "name-resolution-repr-json",
+        "name-resolution-repr-aiohttp",
         "connect-timeout",
         "connect-timeout-https",
     ],
@@ -708,7 +716,11 @@ def test_internal_addresses_never_reach_the_user(raw):
     ],
     ids=["refused", "unresolved", "timed-out"],
 )
-@pytest.mark.parametrize("wrap", [str, repr], ids=["plain", "repr"])
+@pytest.mark.parametrize(
+    "wrap",
+    [str, repr, lambda text: repr(repr(text))],
+    ids=["plain", "repr", "repr-of-repr"],
+)
 def test_urllib3_text_loses_only_its_host(text, kept, wrap):
     from serving.exceptions import user_safe_error_for_log
 
