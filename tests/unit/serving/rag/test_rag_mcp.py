@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -139,8 +140,38 @@ def test_search_docs_reports_an_upstream_failure_to_the_model(client, monkeypatc
     assert _text(result).endswith("RAG embedding: rate/quota exceeded.")
 
 
+def test_search_docs_sends_the_caller_to_the_embedding_gateway(client, monkeypatch):
+    store = VectorStore(embed_model="bge-m3", embedder_mode="gateway", dim=2)
+    store.add(Chunk("models.md#0", "qwen3.6-35b serves coding.", "models.md", "Models"), [1.0, 0.0])
+    monkeypatch.setattr(rag_module, "_load_store", AsyncMock(return_value=store))
+    monkeypatch.setenv("RAG_API_KEY", "test-key")
+    monkeypatch.setenv("RAG_API_BASE_URL", "http://gw.test/v1")
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["obo"] = request.headers.get("x-on-behalf-of")
+        return httpx.Response(200, json={"data": [{"embedding": [1.0, 0.0]}]})
+
+    real_client = httpx.AsyncClient
+
+    def mock_client(*args, **kwargs):
+        return real_client(*args, **kwargs, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(rag_module.httpx, "AsyncClient", mock_client)
+    result = _call(client, "search_docs", {"query": "coding"})
+    assert result["isError"] is False
+    assert seen["obo"] == "u1"
+
+
 @pytest.mark.parametrize(
-    "arguments", [{}, {"query": ""}, {"query": "  "}, {"query": "key", "limit": 0}]
+    "arguments",
+    [
+        {},
+        {"query": ""},
+        {"query": "  "},
+        {"query": "key", "limit": 0},
+        {"query": "key", "limit": 21},
+    ],
 )
 def test_search_docs_reports_bad_arguments_to_the_model(client, monkeypatch, arguments):
     embed = AsyncMock()
