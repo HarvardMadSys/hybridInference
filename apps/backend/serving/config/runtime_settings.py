@@ -245,7 +245,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "type": "float",
         "default": 3.0,
         "min": 0.1,
-        "description": "Latency SLO in seconds for Routewise LP decisions",
+        "description": "Target TTFT SLO in seconds for RouteWise hedging checkpoints",
     },
     "routewise_probe_enabled": {
         "type": "bool",

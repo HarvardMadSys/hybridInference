@@ -33,20 +33,22 @@ sys.meta_path.insert(0, _BlockRouteWise())
 import serving.servers.bootstrap  # noqa: F401  (boot path must import)
 from serving.servers.routers.admin import router as admin_router  # noqa: F401
 from serving.servers.routewise_compat import ROUTEWISE_AVAILABLE, RouteWiseRouter
-from serving.servers.routewise_compat import model_routewise_setting_keys
+from serving.servers.routewise_compat import model_routewise_setting_keys, routewise_router_for
 
 assert ROUTEWISE_AVAILABLE is False
 assert not isinstance(object(), RouteWiseRouter)
 assert model_routewise_setting_keys("any-model") == ()
+assert routewise_router_for(object()) is None
 
 from routing.strategies import build_router
 
-try:
-    build_router("routewise", {})
-except ValueError:
-    pass
-else:
-    raise SystemExit("routewise strategy built without the package")
+for name in ("routewise", "nimbus"):
+    try:
+        build_router(name, {})
+    except ValueError as exc:
+        assert "llm-routewise" in str(exc)
+    else:
+        raise SystemExit(f"{name} strategy built without the package")
 
 print("NEUTRAL_IMPORT_OK")
 """

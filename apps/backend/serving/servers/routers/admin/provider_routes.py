@@ -32,6 +32,7 @@ from serving.adapters.reasoning_effort import (
     read_effort_map,
     stored_effort_map,
 )
+from serving.adapters.upstream_limiter import is_local_endpoint
 from serving.audit import AuditActor, AuditTarget
 from serving.config.app_config import config_value
 from serving.config.batch_routes import (
@@ -88,9 +89,9 @@ from serving.servers.registry import _make_adapter, _make_provider_id, parse_ope
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 from serving.servers.routewise_compat import (
     EnvelopeNotCalibratedError,
-    RouteWiseRouter,
     apply_routewise_settings_to_router,
     model_routewise_setting_keys,
+    routewise_router_for,
 )
 from serving.servers.routewise_rebuild import (
     rebuild_routewise_routers as _rebuild_routewise_routers,
@@ -694,15 +695,16 @@ async def _apply_model_router_strategy_locked(
     candidate_start_attempted = False
     candidate_start_deferred = candidate_needs_tracking and start_managed and not route.published
 
-    if isinstance(candidate, RouteWiseRouter):
-        candidate.attach_operational_store(services.operational_store)
+    routewise_router = routewise_router_for(candidate)
+    if routewise_router is not None:
+        routewise_router.attach_operational_store(services.operational_store)
         settings_resolver = services.routewise_settings_resolver
         if settings_resolver is not None:
             await apply_routewise_settings_to_router(
                 settings_resolver,
                 registry,
                 canonical_model_id,
-                candidate,
+                routewise_router,
                 refresh_probe_task=False,
             )
 
@@ -1009,6 +1011,21 @@ def _ensure_not_last_usable_route(services, model_id: str, route, route_id: str,
                 f"another route before you {action} it"
             ),
         )
+    if _strategy_for_model(services, model_id) == "nimbus":
+        admitted_usable = {
+            _route_id_for_entry(adapter, endpoint_id)
+            for adapter, _weight, endpoint_id in _raw_route_entries(route)
+            if _route_id_for_entry(adapter, endpoint_id) in usable
+            and getattr(adapter.config, "admission", None) == "nimbus"
+        }
+        if route_id in admitted_usable and not admitted_usable - {route_id}:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"route {route_id!r} is the last enabled Nimbus admission route of "
+                    f"{model_id}; enable or add another admission route before you {action} it"
+                ),
+            )
 
 
 def _route_index_for_id(entries: list[tuple[object, float, str]], route_id: str) -> int:
@@ -2613,13 +2630,45 @@ def _validate_resource_route_target(route_type: str, target: ProviderTarget) -> 
     )
 
 
-def _validate_route_type_for_strategy(route_type: str, strategy: str) -> None:
-    if route_type not in RESOURCE_ROUTE_TYPES or strategy == "routewise":
+def _validate_route_type_for_strategy(
+    route_type: str, strategy: str, *, admission: str | None = None
+) -> None:
+    if route_type not in RESOURCE_ROUTE_TYPES:
+        return
+    if admission == "nimbus":
+        raise HTTPException(
+            status_code=422, detail=f"Nimbus admission routes cannot use {route_type}"
+        )
+    if strategy in ("routewise", "nimbus"):
         return
     raise HTTPException(
         status_code=422,
-        detail=f"{route_type} routes require routewise strategy",
+        detail=f"{route_type} routes require routewise or nimbus strategy",
     )
+
+
+def _validate_route_for_strategy(adapter, strategy: str) -> None:
+    config = adapter.config
+    admission = config.admission
+    _validate_route_type_for_strategy(_route_type(adapter), strategy, admission=admission)
+    if strategy != "nimbus":
+        return
+    self_hosted = is_local_endpoint(config.base_url, deployment_type=config.deployment_type)
+    if self_hosted and admission != "nimbus":
+        raise HTTPException(
+            status_code=422,
+            detail="A self-hosted route on a Nimbus model must declare Nimbus admission in the catalog",
+        )
+    if not self_hosted and admission == "nimbus":
+        raise HTTPException(
+            status_code=422, detail="Nimbus admission requires a self-hosted engine"
+        )
+    if admission == "nimbus":
+        modalities = set(getattr(config, "input_modalities", None) or ["text"])
+        if modalities - {"text"}:
+            raise HTTPException(
+                status_code=422, detail="Nimbus admission routes only support text input"
+            )
 
 
 def _ensure_route_id_available(
@@ -2775,9 +2824,8 @@ async def _prepare_route_candidate(
     if route_type not in {"quota", "concurrency", "on_demand"}:
         raise HTTPException(status_code=422, detail="unknown route_type")
     canonical_model_id = entries[0][0].config.id
-    _validate_route_type_for_strategy(
-        route_type, strategy or _strategy_for_model(services, canonical_model_id)
-    )
+    strategy = strategy or _strategy_for_model(services, canonical_model_id)
+    _validate_route_type_for_strategy(route_type, strategy)
     if route_type == "quota" and quota_limit is None:
         raise HTTPException(status_code=422, detail="quota_limit is required for quota routes")
     if route_type != "quota" and quota_limit is not None:
@@ -2840,6 +2888,8 @@ async def _prepare_route_candidate(
             "provider": provider_for_cfg,
             "base_url": cleaned_base_url,
             "deployment_type": deployment_type,
+            # Added providers do not inherit the template engine's admission.
+            "admission": None,
             "api_key": api_key,
             "api_keys": api_keys,
             "provider_model_id": provider_model_id,
@@ -2900,6 +2950,7 @@ async def _prepare_route_candidate(
         cfg["concurrency"] = {"limit": concurrency_limit}
 
     adapter = _make_adapter(target.kind, cfg)
+    _validate_route_for_strategy(adapter, strategy)
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(
@@ -3118,6 +3169,7 @@ async def _prepare_route_update(
     deployment_type_override: str | None = None,
     removed_entry: tuple[object, float, str] | None = None,
     restoring: bool = False,
+    strategy: str | None = None,
 ) -> PreparedRouteUpdate:
     """Build a config route's edited adapter without installing it.
 
@@ -3256,6 +3308,7 @@ async def _prepare_route_update(
     )
 
     adapter = _make_adapter(adapter_kind, cfg)
+    _validate_route_for_strategy(adapter, strategy or _strategy_for_model(services, model_id))
     _drop_unmappable_effort(adapter)
     if restoring:
         await _withhold_disabled_keys(
@@ -4614,9 +4667,10 @@ def _quota_state_for_row(services: AppServices, model_id: str, adapter) -> dict[
     except Exception:
         logger.debug("provider route quota state unavailable", exc_info=True)
         return {}
-    if not isinstance(router_obj, RouteWiseRouter):
+    routewise_router = routewise_router_for(router_obj)
+    if routewise_router is None:
         return {}
-    quota_pool = router_obj.quota_pools.get(str(quota_pool_id))
+    quota_pool = routewise_router.quota_pools.get(str(quota_pool_id))
     if quota_pool is None or not quota_pool.ready:
         return {}
     used = quota_pool.effective_used
@@ -4726,6 +4780,7 @@ async def _route_row(
     uses_preset_baseline = bool(preset and EFFORT_MAP_FIELD not in baseline)
     if uses_preset_baseline:
         baseline[EFFORT_MAP_FIELD] = dict(preset)
+    deployment_type = getattr(adapter.config, "deployment_type", "auto")
     return ProviderRouteItem(
         model_id=model_id,
         strategy=strategy,
@@ -4738,7 +4793,9 @@ async def _route_row(
         key_provider=target.key_provider,
         base_url=base_url,
         # The live value: a NULL row declaration follows models.yaml.
-        deployment_type=getattr(adapter.config, "deployment_type", "auto"),
+        deployment_type=deployment_type,
+        self_hosted=is_local_endpoint(adapter.config.base_url, deployment_type=deployment_type),
+        admission=getattr(adapter.config, "admission", None),
         api_key_id=api_key_id,
         api_key=api_key,
         provider_model_id=provider_model_id,
@@ -5367,9 +5424,8 @@ async def create_provider_route_candidate(
         current_route = _validate_canonical_route(services, canonical_model_id)
         if current_route is not candidate.route:
             raise HTTPException(status_code=409, detail="model routes changed during verification")
-        _validate_route_type_for_strategy(
-            candidate.route_type,
-            _strategy_for_model(services, canonical_model_id),
+        _validate_route_for_strategy(
+            candidate.adapter, _strategy_for_model(services, canonical_model_id)
         )
         _ensure_route_id_available(
             _identity_entries(current_route),
@@ -5679,10 +5735,7 @@ async def update_provider_route_candidate(
                 candidate.endpoint_id,
                 replacing_route_id=route_id,
             )
-        _validate_route_type_for_strategy(
-            candidate.route_type,
-            _strategy_for_model(services, model_id),
-        )
+        _validate_route_for_strategy(candidate.adapter, _strategy_for_model(services, model_id))
         snapshot = _rows_by_route_id(
             await op_store.list_provider_route_candidates_for_model(model_id)
         ).get(route_id)
@@ -6013,6 +6066,17 @@ async def _change_route_capabilities(
         entries = _raw_route_entries(route)
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         _refuse_unmappable_effort(adapter, capabilities)
+        if (
+            _strategy_for_model(services, model_id) == "nimbus"
+            and getattr(adapter.config, "admission", None) == "nimbus"
+            and capabilities is not None
+        ):
+            modalities = set(capabilities.get("input_modalities") or ["text"])
+            if modalities - {"text"}:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Nimbus admission routes only support text input",
+                )
         old_capabilities = _config_capabilities(adapter.config)
 
         async def persist_and_apply() -> None:
@@ -6162,10 +6226,7 @@ async def update_provider_route(
                 update.endpoint_id,
                 replacing_route_id=route_id,
             )
-        _validate_route_type_for_strategy(
-            _route_type(update.adapter),
-            _strategy_for_model(services, model_id),
-        )
+        _validate_route_for_strategy(update.adapter, _strategy_for_model(services, model_id))
         override_snapshot = _rows_by_route_id(
             await op_store.list_provider_route_configs_for_model(model_id)
         ).get(route_id)
@@ -6364,10 +6425,7 @@ async def delete_provider_route_override(
             )
         baseline_entries = _baseline_route_entries(route)
         baseline_adapter = baseline_entries[_route_index_for_id(baseline_entries, route_id)][0]
-        _validate_route_type_for_strategy(
-            _route_type(baseline_adapter),
-            _strategy_for_model(services, model_id),
-        )
+        _validate_route_for_strategy(baseline_adapter, _strategy_for_model(services, model_id))
         override_snapshot = _rows_by_route_id(
             await op_store.list_provider_route_configs_for_model(model_id)
         ).get(route_id)
@@ -7486,6 +7544,8 @@ async def restore_config_provider_route(
             else (update.adapter, float(baseline_entry[1]), update.endpoint_id)
         )
 
+        _validate_route_for_strategy(restored_entry[0], _strategy_for_model(services, model_id))
+
         def unpublish_state() -> None:
             resolver.set_state(model_id, route_id, previous)
 
@@ -8359,6 +8419,7 @@ async def _reconcile_live_model(
                 deployment_type_override=row.get("deployment_type"),
                 removed_entry=baseline_entry,
                 restoring=True,
+                strategy=strategy,
             )
             # A runtime route holding the endpoint this edit moves to keeps it,
             # and the route serves its models.yaml target, as at boot.
@@ -8510,7 +8571,7 @@ async def _start_restored_routewise_routers(services) -> None:
         if not _is_canonical_model(model_id, route):
             continue
         try:
-            if registry.get_router_name(model_id) != "routewise":
+            if registry.get_router_name(model_id) not in ("routewise", "nimbus"):
                 continue
             router_obj = registry.get_router(model_id)
         except Exception as exc:
@@ -8520,10 +8581,11 @@ async def _start_restored_routewise_routers(services) -> None:
                 exc,
             )
             continue
-        if not isinstance(router_obj, RouteWiseRouter) or id(router_obj) in handled:
+        routewise_router = routewise_router_for(router_obj)
+        if routewise_router is None or id(router_obj) in handled:
             continue
         handled.add(id(router_obj))
-        router_obj.attach_operational_store(services.operational_store)
+        routewise_router.attach_operational_store(services.operational_store)
         settings_resolver = services.routewise_settings_resolver
         if settings_resolver is not None:
             try:
@@ -8531,8 +8593,9 @@ async def _start_restored_routewise_routers(services) -> None:
                     settings_resolver,
                     registry,
                     model_id,
-                    router_obj,
-                    refresh_probe_task=False,
+                    routewise_router,
+                    # A running Nimbus owner treats start() as a no-op.
+                    refresh_probe_task=routewise_router is not router_obj,
                 )
             except Exception as exc:
                 logger.warning(

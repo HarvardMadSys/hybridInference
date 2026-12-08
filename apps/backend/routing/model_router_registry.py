@@ -425,17 +425,20 @@ class ModelRouterRegistry:
         )
 
     def get_configured_routewise_params(self, model_id: str) -> dict[str, Any]:
-        """Return canonical YAML RouteWise params without building a router."""
+        """Return the canonical model's catalog RouteWise settings without building a router."""
         canonical_model_id = self.canonical_model_id(model_id)
         if not self.has_model(canonical_model_id):
             raise KeyError(f"unknown model: {model_id}")
         cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
         configured_strategy = str(cfg.get("router") or self._default)
-        if configured_strategy != "routewise":
+        params = cfg.get("router_params") or {}
+        if configured_strategy == "nimbus":
+            params = params.get("routewise", {})
+        elif configured_strategy != "routewise":
             return {}
         validated = validate_router_config(
             "routewise",
-            dict(cfg.get("router_params") or {}),
+            params,
             dependencies=self._dependencies,
         )
         return dict(validated.model_dump(exclude_unset=True))

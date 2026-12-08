@@ -50,6 +50,14 @@ try:
     )
 
     ROUTEWISE_AVAILABLE = True
+
+    def routewise_router_for(router_obj: Any) -> RouteWiseRouter | None:
+        """Return the RouteWise instance that handles this router's requests."""
+        if isinstance(router_obj, RouteWiseRouter):
+            return router_obj
+        inner = getattr(router_obj, "cloud_routewise_router", None)
+        return inner if isinstance(inner, RouteWiseRouter) else None
+
 except ImportError:  # pragma: no cover - exercised by the neutral-import test
     ROUTEWISE_AVAILABLE = False
 
@@ -78,6 +86,10 @@ except ImportError:  # pragma: no cover - exercised by the neutral-import test
         """Without RouteWise there are no per-model setting keys."""
         return ()
 
+    def routewise_router_for(router_obj: Any) -> RouteWiseRouter | None:
+        """Without RouteWise no router can delegate to it."""
+        return None
+
 
 __all__ = [
     "ROUTEWISE_AVAILABLE",
@@ -86,4 +98,5 @@ __all__ = [
     "RouteWiseSettingsResolver",
     "apply_routewise_settings_to_router",
     "model_routewise_setting_keys",
+    "routewise_router_for",
 ]

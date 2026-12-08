@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 from routing.backends_contract import _adapters_in_router, _resolve_endpoint_scope
 from routing.backends_tree import TreeBackend
 from routing.endpoints import endpoint_id_for_adapter
-from routing.route_scope import ObservationScope
+from routing.route_scope import CanonicalEndpointIds, ObservationScope
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -139,7 +139,7 @@ class LocalBackend(TreeBackend):
         endpoints = self._observation_scope.endpoint_scope
         if endpoints is None:
             return None
-        return frozenset(
+        return CanonicalEndpointIds(
             endpoint_id
             for endpoint_id in self.allowed_endpoints()
             if self._observation_scope.includes_endpoint(endpoint_id)

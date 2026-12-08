@@ -415,6 +415,22 @@ def test_cloud_backend_owns_only_observations_inside_its_range() -> None:
 
 
 @pytest.mark.unit
+def test_cloud_feedback_requires_the_endpoint_to_belong_to_the_observed_model() -> None:
+    table = _route_table(_adapter(_CLOUD_ENDPOINT, provider="first"))
+    other = _adapter(_CLOUD_ENDPOINT_2, provider="second")
+    other.config.id = "other"
+    table.register_route("other", [(other, 1)])
+    backend = RouteWiseCloudBackend(
+        RouteWiseRouter(config=RouteWiseConfig()),
+        table=table,
+        endpoint_scope={"first", "second"},
+    )
+    assert backend.allowed_endpoints() == {_CLOUD_ENDPOINT, _CLOUD_ENDPOINT_2}
+    assert backend.dispatch_scope(_MODEL_ID) == {_CLOUD_ENDPOINT}
+    assert not backend.owns_observation(_observation(_CLOUD_ENDPOINT_2))
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_cloud_backend_reports_the_wrapped_router_health_state() -> None:
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
@@ -459,6 +475,63 @@ def test_cloud_backend_refresh_preserves_inflight_prefix_cache_state() -> None:
     # Re-binding through attach_route_table would clear this store and lose the
     # prefix-cache feedback of every request still on the wire.
     assert "inflight" in backend.router.pending_prefix_cache
+
+
+@pytest.mark.unit
+def test_cloud_backend_refresh_resolves_the_live_scope_even_when_disabled() -> None:
+    local = _adapter(_LOCAL_ENDPOINT, provider="engine")
+    first = _adapter(_CLOUD_ENDPOINT, provider="first")
+    second = _adapter(_CLOUD_ENDPOINT_2, provider="second")
+    table = _route_table(local, first, second)
+    scope: set[str] = set()
+    router = RouteWiseRouter(config=RouteWiseConfig())
+    backend = RouteWiseCloudBackend(
+        router, table=table, endpoint_scope=lambda: scope, model_scope={_MODEL_ID}
+    )
+    assert not backend.allowed_endpoints()
+    scope.add("first")
+    backend.refresh_route_table()
+    assert backend.owns_observation(_observation(_CLOUD_ENDPOINT))
+    router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
+
+    scope.clear()
+    scope.add("second")
+    table.register_route(_MODEL_ID, [(local, 1), (first, 1), (second, 0)])
+    backend.refresh_route_table()
+    assert backend.endpoint_scope == {"second"}
+    assert backend.allowed_endpoints() == {_CLOUD_ENDPOINT_2}
+    assert backend.owns_observation(_observation(_CLOUD_ENDPOINT_2))
+    assert not backend.owns_observation(_observation(_CLOUD_ENDPOINT))
+    assert not backend.owns_observation(_observation(_LOCAL_ENDPOINT))
+    scope.clear()
+    backend.refresh_route_table()
+    assert not backend.allowed_endpoints()
+    assert not router.route_candidates
+    assert "inflight" in router.pending_prefix_cache
+
+
+@pytest.mark.unit
+async def test_invalid_cloud_edit_raises_and_preserves_previous_routes(caplog) -> None:
+    cloud = _adapter(_CLOUD_ENDPOINT)
+    table = _route_table(cloud)
+    backend = _cloud_backend(table)
+    router = backend.router
+    router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
+
+    cloud.config.provider_type = "quota"
+    with pytest.raises(ValueError, match="quota"):
+        backend.refresh_route_table()
+
+    assert "Invalid RouteWise cloud routes" in caplog.text
+    assert backend.dispatch_scope(_MODEL_ID) == {_CLOUD_ENDPOINT}
+    assert _CLOUD_ENDPOINT in {c.endpoint_id for c in router.route_candidates[_MODEL_ID]}
+    assert "inflight" in router.pending_prefix_cache
+
+    cloud.config.provider_type = "on_demand"
+    backend.refresh_route_table()
+    assert backend.dispatch_scope(_MODEL_ID) == {_CLOUD_ENDPOINT}
+    response = await backend.chat_completion(_MODEL_ID, _MESSAGES)
+    assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
 
 
 @pytest.mark.unit

@@ -7,14 +7,18 @@ test says, and records what the gateway told it about each request.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
+import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic import ValidationError
 
+from routing.dependencies import RouterBuildDependencies
 from routing.nimbus import (
     OFFLOAD_UNSUPPORTED_LOCAL,
     NimbusRouter,
@@ -25,7 +29,7 @@ from routing.nimbus import (
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import estimate_prefill_tokens
 from routing.protocols import RoutingRequestOptions
-from routing.routers import AllCircuitsOpenError, FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter, RoutingObservation
 from routing.strategies import build_router, validate_router_config
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.engine_admission import AdmissionTerms
@@ -36,6 +40,7 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
+from tests.fixtures.routewise import _warm_envelope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -105,14 +110,16 @@ class _Process(BaseAdapter):
 class _Cloud(BaseAdapter):
     """The model's cloud route."""
 
-    def __init__(self, *, fail_with: BaseException | None = None, **config: Any) -> None:
+    def __init__(
+        self, *, endpoint_id: str = CLOUD_ID, fail_with: BaseException | None = None, **config: Any
+    ) -> None:
         super().__init__(
             ModelConfig(
                 id=MODEL,
                 name=MODEL,
                 provider="cloud",
                 base_url=CLOUD_URL,
-                endpoint_id=CLOUD_ID,
+                endpoint_id=endpoint_id,
                 context_length=8192,
                 **config,
             )
@@ -220,6 +227,7 @@ def _availability(router: NimbusRouter, endpoint_id: str) -> float:
         {"cloud_ttft": {"fixed_ms": -1, "per_input_token_ms": 0}},
         {"cloud_ttft": CLOUD_TTFT, "cloud_max_input_tokens": 0},
         {"cloud_ttft": CLOUD_TTFT, "engine_queue_limit": 1},
+        {"cloud_ttft": CLOUD_TTFT, "routewise": {"typo": 1}},
     ],
 )
 def test_nimbus_params_refuse_what_they_cannot_mean(params):
@@ -275,6 +283,25 @@ async def test_a_declared_route_serves_text_only():
     process = _Process(input_modalities=["text", "image"])
     with pytest.raises(NimbusRoutingError, match="other than text"):
         await _nimbus(process, _Cloud())
+
+
+async def test_cloud_and_local_grants_keep_endpoint_ids_distinct_from_provider_labels():
+    process = _Process()
+    cloud = _Cloud(endpoint_id=process.config.provider)
+    cloud.config.provider = PROCESS_ID
+    router = await _nimbus(process, cloud)
+    try:
+        plan = router.surface_plan(MODEL, 10)
+        assert plan.local == {PROCESS_ID}
+        assert plan.cloud == {cloud.config.endpoint_id}
+        assert (await router.chat_completion(MODEL, MESSAGES))["_routing"][
+            "endpoint_id"
+        ] == PROCESS_ID
+        probes = await router.cloud_routewise_router.run_probe_once(idle_only=False)
+        assert [probe.endpoint_id for probe in probes] == [cloud.config.endpoint_id]
+        assert process.calls == 1
+    finally:
+        await router.stop()
 
 
 # -------------------------------------------------------------- requests
@@ -360,6 +387,7 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode):
         content, routing = resp["choices"][0]["message"]["content"], resp["_routing"]
 
     assert content == "cloud"
+    assert routing["routewise"]
     assert routing["offload"] == "declined_at_cutoff"
     # Nothing reached the engine: no failed attempt, and nothing against the route.
     assert not routing.get("failed_attempts")
@@ -367,6 +395,172 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode):
     assert (process.calls, cloud.calls) == (1, 1)
     # The cloud route is told nothing about admission.
     assert cloud.told == [None]
+    assert await router.start() is False
+    assert await router.stop() is True
+    assert await router.stop() is False
+
+
+async def test_cloud_capacity_informs_admission_without_claiming_a_slot():
+    process = _Process()
+    cloud = _Cloud(provider_type="concurrency", concurrency={"limit": 1})
+    router = await _nimbus(process, cloud)
+    try:
+        (pool,) = router.cloud_routewise_router.concurrency_pools.values()
+        assert math.isfinite(router.surface_plan(MODEL, 100).terms.remote_ttft_ms)
+        assert pool.try_acquire()
+        assert math.isinf(router.surface_plan(MODEL, 100).terms.remote_ttft_ms)
+        await router.chat_completion(MODEL, MESSAGES)
+        assert math.isinf(process.told[0].remote_ttft_ms)
+        assert cloud.calls == 0
+        pool.release()
+        assert math.isfinite(router.surface_plan(MODEL, 100).terms.remote_ttft_ms)
+    finally:
+        await router.stop()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_partial_cloud_start_retires_tasks_and_can_retry(monkeypatch, cancel):
+    router = build_router(
+        "nimbus",
+        {
+            "cloud_ttft": CLOUD_TTFT,
+            "routewise": {
+                "prefix_cache_cost_adjustment_enabled": True,
+                "routewise_probe_enabled": True,
+            },
+        },
+    )
+    router.attach_route_table(_fixed(_Process(), _Cloud()), model_scope={MODEL})
+    inner = router.cloud_routewise_router
+    refresh = inner.refresh_probe_task
+    started = asyncio.Event()
+    tasks = []
+    failure = RuntimeError("probe startup failed")
+
+    async def fail_after_probe_start():
+        await refresh()
+        tasks.extend([inner._prefix_cache_sweep_task, inner._probe_task])
+        started.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inner, "refresh_probe_task", fail_after_probe_start)
+        startup = asyncio.create_task(router.start())
+        await started.wait()
+        if cancel:
+            startup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await startup
+        else:
+            with pytest.raises(RuntimeError) as caught:
+                await startup
+            assert caught.value is failure
+
+    assert all(task.done() for task in tasks)
+    assert inner._probe_task is inner._prefix_cache_sweep_task is None
+    assert await router.stop() is False
+    assert await router.start()
+    assert await router.stop()
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_routewise_offload_keeps_caller_scope_modalities_and_key_access(mode, monkeypatch):
+    process = _Process()
+    image = _Cloud(input_modalities=["text", "image"], pricing={"prompt": "10", "completion": "10"})
+    text = _Cloud(endpoint_id="text")
+    outside = _Cloud(endpoint_id="outside", input_modalities=["text", "image"])
+    unavailable = _Cloud(endpoint_id="unavailable", input_modalities=["text", "image"])
+    monkeypatch.setattr(unavailable, "has_capacity_for_role", lambda role: False, raising=False)
+    router = await _nimbus(
+        process,
+        image,
+        text,
+        outside,
+        unavailable,
+        routewise={"budget_alpha": 0, "random_seed": 0},
+    )
+    options = RoutingRequestOptions(
+        required_modalities=frozenset({"image"}),
+        endpoint_scope=frozenset({CLOUD_ID, "text", "unavailable"}),
+    )
+    try:
+        if mode == "stream":
+            result = _routing(await _stream(router, routing_options=options))
+        else:
+            result = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
+                "_routing"
+            ]
+        assert result["endpoint_id"] == CLOUD_ID
+        assert result["routewise"]
+        assert [adapter.calls for adapter in (process, image, text, outside, unavailable)] == [
+            0,
+            1,
+            0,
+            0,
+            0,
+        ]
+    finally:
+        await router.stop()
+
+
+async def test_declined_requests_use_cloud_resource_pools_before_paid_fallback():
+    process = _Process(answer_with=_declined())
+    concurrency = _Cloud(endpoint_id="slots", provider_type="concurrency", concurrency={"limit": 1})
+    quota = _Cloud(
+        endpoint_id="quota",
+        provider_type="quota",
+        quota={"limit": 1},
+        quota_source={"provider": "example", "usage_label": "Requests", "unit": "requests"},
+        route_metadata={"local_quota_fallback": True},
+    )
+    paid = _Cloud(pricing={"prompt": "10", "completion": "10"})
+    router = await _nimbus(process, paid, quota, concurrency, routewise={"budget_alpha": 0})
+    inner = router.cloud_routewise_router
+    _warm_envelope(inner, model_id=MODEL, lower=1e-9, upper=1e-6)
+    (slots,) = inner.concurrency_pools.values()
+    (allowance,) = inner.quota_pools.values()
+    try:
+        assert (await router.chat_completion(MODEL, MESSAGES))["_routing"]["endpoint_id"] == "slots"
+        assert slots.try_acquire()  # Occupy the released slot for the next requests.
+        assert (await router.chat_completion(MODEL, MESSAGES))["_routing"]["endpoint_id"] == "quota"
+        assert allowance.remaining == 0
+        assert (await router.chat_completion(MODEL, MESSAGES))["_routing"][
+            "endpoint_id"
+        ] == CLOUD_ID
+        assert (process.calls, concurrency.calls, quota.calls, paid.calls) == (3, 1, 1, 1)
+    finally:
+        slots.release()
+        await router.stop()
+
+
+def test_observations_reach_the_owner_of_each_endpoint(monkeypatch):
+    fixed = _fixed(_Process(), _Cloud())
+    router = build_router(
+        "nimbus",
+        {"cloud_ttft": CLOUD_TTFT},
+        dependencies=RouterBuildDependencies(health_registry=fixed.endpoint_health_registry),
+    )
+    assert router.cloud_routewise_router is None
+    router.attach_route_table(fixed, model_scope={MODEL})
+    inner = router.cloud_routewise_router
+    assert inner._health_registry is fixed.endpoint_health_registry
+    seen = []
+    monkeypatch.setattr(fixed, "record_observation", seen.append)
+    for endpoint in (PROCESS_ID, CLOUD_ID):
+        router.record_observation(
+            RoutingObservation(
+                model_id=MODEL,
+                endpoint_id=endpoint,
+                ttft_ms=20,
+                total_latency_ms=50,
+                token_count=2,
+                success=True,
+            )
+        )
+    assert [obs.endpoint_id for obs in seen] == [PROCESS_ID]
+    assert inner._latency_profiles[CLOUD_ID].sample_count(time.time()) == 1
 
 
 def _printed(caplog: pytest.LogCaptureFixture, event: str) -> tuple[str, dict[str, Any]]:
@@ -444,12 +638,61 @@ async def test_routes_that_stop_being_servable_are_logged_with_the_reasons(caplo
 
 
 @pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_disabled_cloud_is_unavailable_until_restored(mode, monkeypatch):
+    process, cloud = _Process(answer_with=_declined()), _Cloud()
+    table = _fixed(process, cloud)
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
+    router.attach_route_table(table, model_scope={MODEL})
+    await router.start()
+
+    def set_cloud_weight(weight):
+        table.register_route(MODEL, [(process, 1), (cloud, weight)])
+        router.refresh_route_table()
+
+    async def request():
+        if mode == "stream":
+            return _routing(await _stream(router))
+        return (await router.chat_completion(MODEL, MESSAGES))["_routing"]
+
+    try:
+        set_cloud_weight(0)
+        with pytest.raises(AllCircuitsOpenError, match="declined_at_cutoff"):
+            await request()
+        assert math.isinf(process.told[-1].remote_ttft_ms)
+        assert cloud.calls == 0
+
+        set_cloud_weight(1)
+        local_error = _ServerError("engine failed")
+        process.answer_with = local_error
+        asked = process._asked
+
+        def disable_cloud_during_admission():
+            set_cloud_weight(0)
+            asked()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(process, "_asked", disable_cloud_during_admission)
+            with pytest.raises(_ServerError) as caught:
+                await request()
+        assert caught.value is local_error
+        assert math.isfinite(process.told[-1].remote_ttft_ms)
+        assert cloud.calls == 0
+
+        set_cloud_weight(1)
+        process.answer_with = _declined()
+        assert (await request())["endpoint_id"] == CLOUD_ID
+        assert cloud.calls == 1
+    finally:
+        await router.stop()
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
 async def test_the_cloud_failing_after_a_decline_is_the_callers_answer(mode):
     process = _Process(answer_with=_declined())
     cloud = _Cloud(fail_with=_ServerError("cloud down"))
     router = await _nimbus(process, cloud)
 
-    with pytest.raises(_ServerError):
+    with pytest.raises(_ServerError) as caught:
         if mode == "stream":
             await _stream(router)
         else:
@@ -457,6 +700,11 @@ async def test_the_cloud_failing_after_a_decline_is_the_callers_answer(mode):
 
     # Never back to the engine that declined it.
     assert (process.calls, cloud.calls) == (1, 1)
+    routing = caught.value._routing
+    assert routing["endpoint_id"] == CLOUD_ID
+    assert [attempt["endpoint_id"] for attempt in routing["failed_attempts"]] == [CLOUD_ID]
+    assert routing["routewise"]
+    await router.stop()
 
 
 @pytest.mark.parametrize("mode", ["stream", "chat"])
@@ -616,3 +864,164 @@ async def test_a_decline_where_the_caller_chose_the_endpoint_ends_503_shaped(mod
 
     assert isinstance(caught.value.__cause__, EngineDeclined)
     assert cloud.calls == 0
+
+
+async def test_terminal_cloud_feedback_keeps_its_owner_after_route_removal():
+    process = _Process(answer_with=_declined())
+    cloud = _Cloud(pricing={"prompt": "1", "completion": "2", "input_cache_reads": "0.1"})
+    fixed = _fixed(process, cloud)
+    router = build_router(
+        "nimbus",
+        {"cloud_ttft": CLOUD_TTFT, "routewise": {"prefix_cache_cost_adjustment_enabled": True}},
+    )
+    router.attach_route_table(fixed, model_scope={MODEL})
+    request_id = "cloud-request"
+    response = await router.chat_completion(
+        MODEL, MESSAGES, session_id="session", request_id=request_id
+    )
+    inner = router.cloud_routewise_router
+    decision = response["_routing"]["routewise"]
+    assert decision["final_endpoint"] == CLOUD_ID
+    assert request_id in inner.pending_prefix_cache
+
+    fixed.register_route(MODEL, [(process, 1.0)])
+    router.refresh_route_table()
+    observation = RoutingObservation(
+        model_id=MODEL,
+        endpoint_id=CLOUD_ID,
+        ttft_ms=10,
+        total_latency_ms=20,
+        token_count=2,
+        success=True,
+        request_id=request_id,
+        strategy_metadata={"routewise": decision},
+    )
+    router.record_observation(
+        replace(
+            observation, strategy_metadata={"routewise": {**decision, "request_id": "unrelated"}}
+        )
+    )
+    router.record_observation(replace(observation, model_id="other-model"))
+    assert request_id in inner.pending_prefix_cache
+    router.record_observation(observation)
+    assert request_id not in inner.pending_prefix_cache
+
+
+async def test_terminal_cloud_feedback_attributes_removed_hedge_backup_winner():
+    process = _Process(answer_with=_declined())
+    primary = _Cloud(endpoint_id=f"{MODEL}:primary-api")
+    backup = _Cloud(endpoint_id=f"{MODEL}:backup-api")
+    fixed = _fixed(process, primary, backup)
+    router = build_router(
+        "nimbus",
+        {"cloud_ttft": CLOUD_TTFT, "routewise": {"prefix_cache_cost_adjustment_enabled": True}},
+    )
+    router.attach_route_table(fixed, model_scope={MODEL})
+    inner = router.cloud_routewise_router
+    request_id = "hedged-request"
+    inner.pending_prefix_cache.put(request_id, ("block",), {f"{MODEL}:backup-api": "scope"})
+
+    fixed.register_route(MODEL, [(process, 1.0), (primary, 1.0)])
+    router.refresh_route_table()
+    observation = RoutingObservation(
+        model_id=MODEL,
+        endpoint_id=f"{MODEL}:backup-api",
+        ttft_ms=10,
+        total_latency_ms=20,
+        token_count=2,
+        success=True,
+        request_id=request_id,
+        strategy_metadata={
+            "routewise": {
+                "request_id": request_id,
+                "final_endpoint": f"{MODEL}:primary-api",
+                "backup_provider": f"{MODEL}:backup-api",
+                "hedge_winner": "backup",
+            }
+        },
+    )
+    router.record_observation(observation)
+    assert request_id not in inner.pending_prefix_cache
+
+
+async def test_surface_plan_filters_out_saturated_cloud_concurrency_routes():
+    process = _Process()
+    busy = _Cloud(
+        endpoint_id=f"{MODEL}:busy-api",
+        provider_type="concurrency",
+        concurrency={"limit": 1},
+    )
+    spare = _Cloud(endpoint_id=f"{MODEL}:spare-api")
+    router = await _nimbus(process, busy, spare)
+    inner = router.cloud_routewise_router
+    pool = next(iter(inner.concurrency_pools.values()))
+    assert pool.try_acquire()
+    try:
+        plan = router.surface_plan(MODEL, prompt_tokens=100)
+        assert plan.cloud == frozenset({f"{MODEL}:spare-api"})
+        assert math.isfinite(plan.terms.remote_ttft_ms)
+    finally:
+        pool.release()
+
+
+async def test_concurrency_reservation_survives_disable_and_reenable_refresh():
+    process = _Process()
+    limited = _Cloud(
+        endpoint_id=f"{MODEL}:limited-api",
+        provider_type="concurrency",
+        concurrency={"limit": 1},
+    )
+    table = _fixed(process, limited)
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
+    router.attach_route_table(table, model_scope={MODEL})
+    inner = router.cloud_routewise_router
+    pool = next(iter(inner.concurrency_pools.values()))
+    assert pool.try_acquire()
+    try:
+        # Disable and re-enable the route while the in-flight slot is still occupied.
+        table.register_route(MODEL, [(process, 1.0), (limited, 0.0)])
+        router.refresh_route_table()
+        table.register_route(MODEL, [(process, 1.0), (limited, 1.0)])
+        router.refresh_route_table()
+        restored = next(iter(inner.concurrency_pools.values()))
+        assert restored is pool
+        assert restored.active == 1
+        assert not restored.try_acquire()
+    finally:
+        pool.release()
+    assert restored.active == 0
+    assert restored.try_acquire()
+    restored.release()
+
+
+async def test_uncalibrated_quota_only_cloud_pool_does_not_block_local_nimbus_start():
+    process = _Process()
+    quota_cloud = _Cloud(
+        endpoint_id=f"{MODEL}:quota-api",
+        provider_type="quota",
+        quota={"limit": 100},
+        quota_source={"provider": "local", "usage_label": "test-quota", "unit": "requests"},
+        route_metadata={"local_quota_fallback": True},
+    )
+    router = await _nimbus(process, quota_cloud)
+    try:
+        # Uncalibrated quota-only cloud pool is masked -> remote TTFT is inf while local serves.
+        resp = await router.chat_completion(MODEL, MESSAGES)
+        assert resp["choices"][0]["message"]["content"] == "engine"
+        assert math.isinf(process.told[-1].remote_ttft_ms)
+    finally:
+        await router.stop()
+
+
+@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
+def test_route_problems_rejects_resource_provider_type_on_admission_route(provider_type):
+    extra = (
+        {"quota": {"limit": 10}, "quota_source": {"provider": "local", "usage_label": "q"}}
+        if provider_type == "quota"
+        else {"concurrency": {"limit": 2}}
+    )
+    process = _Process(provider_type=provider_type, **extra)
+    cloud = _Cloud()
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT})
+    with pytest.raises(NimbusRoutingError, match="cannot use quota or concurrency"):
+        router.attach_route_table(_fixed(process, cloud), model_scope={MODEL})

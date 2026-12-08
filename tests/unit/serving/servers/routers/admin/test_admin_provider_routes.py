@@ -187,6 +187,213 @@ class _HangingManagedTestRouter(_ManagedTestRouter):
         await asyncio.Event().wait()
 
 
+def _register_nimbus_model(client, route_table):
+    services = client.app.state.services
+    model_id = "catalog/demo"
+    engine, cloud = [
+        _compat_adapter(
+            model_id=model_id,
+            provider="chutes",
+            endpoint_id=name,
+            base_url=f"https://{name}.example/v1",
+            provider_model_id="demo",
+        )
+        for name in ("engine", "cloud")
+    ]
+    engine.config.admission = "nimbus"
+    engine.config.deployment_type = "self_hosted"
+    route_table.register_route(model_id, [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            model_id: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+            },
+        },
+        shared_fixed_router=route_table,
+    )
+    services.model_router_registry = registry
+    return model_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "provider"), [("quota", "chutes"), ("concurrency", "featherless")]
+)
+async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route_type, provider):
+    client, op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    owner = services.model_router_registry.get_router(model_id)
+    inner = owner.cloud_routewise_router
+    await provider_routes._start_restored_routewise_routers(services)
+    try:
+        assert services.managed_routers == [owner]
+        assert inner._operational_store is op_store
+        route_url = f"/admin/routing/provider-routes/{model_id}"
+        before = (await client.get(route_url, headers=AUTH)).json()
+        assert before["strategy"] == "nimbus"
+        local_row, cloud_row = before["routes"]
+        assert (local_row["self_hosted"], local_row["admission"]) == (True, "nimbus")
+        assert (cloud_row["self_hosted"], cloud_row["admission"]) == (False, None)
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "example-key")
+        added = await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": route_type,
+                f"{route_type}_limit": 10,
+                "upstream_provider": provider,
+                "base_url": provider_routes._target_for_provider(provider).default_base_url,
+                "provider_model_id": "demo",
+            },
+        )
+        assert added.status_code == 200, added.text
+        row = added.json()
+        assert row["admission"] is None
+        assert row["route_type"] == route_type
+        assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
+        if route_type == "quota":
+            assert next(iter(inner.quota_pools.values())).consume()
+            listed = (await client.get(route_url, headers=AUTH)).json()
+            quota = next(r for r in listed["routes"] if r["route_type"] == "quota")
+            assert quota["quota_remaining"] == 9
+        else:
+            assert row["concurrency_limit"] == 10
+    finally:
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_nimbus_refuses_to_add_a_bare_engine(admin_client, monkeypatch):
+    client, op_store, route_table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    response = await client.post(
+        f"/admin/routing/provider-route-candidates/{model_id}",
+        headers=AUTH,
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "quota",
+            "quota_limit": 10,
+            "upstream_provider": "chutes",
+            "base_url": provider_routes._target_for_provider("chutes").default_base_url,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "demo",
+        },
+    )
+    assert response.status_code == 422
+    assert "must declare Nimbus admission" in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert len(route_table.routes[model_id].adapters) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_id", "deployment_type"),
+    [("engine", "auto"), ("engine", "provider_api"), ("cloud", "self_hosted")],
+)
+async def test_nimbus_rejects_mismatched_deployment_on_edit_and_restore(
+    admin_client, monkeypatch, route_id, deployment_type
+):
+    client, op_store, route_table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    baseline = list(route_table.routes[model_id].adapters)
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    target = {
+        "provider": "chutes",
+        "provider_model_id": "demo",
+        "base_url": f"https://{route_id}.example/v1",
+        "deployment_type": deployment_type,
+    }
+    response = await client.put(
+        f"/admin/routing/provider-routes/{model_id}/{route_id}", json=target, headers=AUTH
+    )
+    assert response.status_code == 422
+    assert "Nimbus admission" in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    op_store.list_all_provider_route_configs.return_value = [
+        {"model_id": model_id, "route_id": route_id, **target},
+    ]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    assert route_table.routes[model_id].adapters == baseline
+
+
+@pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
+@pytest.mark.parametrize("route_type", ["quota", "concurrency"])
+def test_engine_admission_excludes_routewise_resources(strategy, route_type):
+    with pytest.raises(HTTPException, match="Nimbus admission") as exc:
+        provider_routes._validate_route_type_for_strategy(route_type, strategy, admission="nimbus")
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_nimbus_rejects_removing_last_admission_route_and_multimodal_capability(admin_client):
+    client, op_store, route_table, _, _ = admin_client
+    _RouteStateTable(client, op_store, route_table)
+    model_id = _register_nimbus_model(client, route_table)
+
+    delete_resp = await client.post(
+        f"/admin/routing/provider-route-removals/{model_id}/engine",
+        headers=AUTH,
+    )
+    assert delete_resp.status_code == 409
+    assert "last enabled Nimbus admission route" in delete_resp.json()["detail"]
+
+    disable_resp = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": True},
+        headers=AUTH,
+    )
+    assert disable_resp.status_code == 409
+    assert "last enabled Nimbus admission route" in disable_resp.json()["detail"]
+
+    cap_resp = await client.put(
+        f"/admin/routing/provider-route-capabilities/{model_id}/engine",
+        json={**RUNTIME_CAPABILITIES, "input_modalities": ["text", "image"]},
+        headers=AUTH,
+    )
+    assert cap_resp.status_code == 422
+    assert "text input" in cap_resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_nimbus_invalid_multiworker_cloud_candidate_rolls_back_and_keeps_healthy_cloud(
+    admin_client, monkeypatch
+):
+    client, op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    owner = services.model_router_registry.get_router(model_id)
+    inner = owner.cloud_routewise_router
+    before_endpoints = {c.endpoint_id for c in inner.route_candidates[model_id]}
+    assert len(before_endpoints) == 1
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    monkeypatch.setenv("FEATHERLESS_API_KEY", "example-key")
+    with pytest.raises(RuntimeError, match="single backend worker"):
+        await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": "concurrency",
+                "concurrency_limit": 4,
+                "upstream_provider": "featherless",
+                "base_url": provider_routes._target_for_provider("featherless").default_base_url,
+                "provider_model_id": "demo",
+            },
+        )
+
+    op_store.delete_provider_route_candidate.assert_awaited_once()
+    assert {c.endpoint_id for c in inner.route_candidates[model_id]} == before_endpoints
+    assert len(route_table.routes[model_id].adapters) == 2
+
+
 @pytest.mark.asyncio
 async def test_get_provider_routes_lists_routewise_candidates(admin_client, monkeypatch):
     client, _op_store, _router, fake_routewise, _verify_mock = admin_client
@@ -3027,7 +3234,7 @@ async def test_post_provider_route_candidate_rejects_resource_route_for_fixed_mo
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise strategy"
+    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3860,7 +4067,7 @@ async def test_post_provider_route_model_rejects_resource_route_for_fixed_strate
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise strategy"
+    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 

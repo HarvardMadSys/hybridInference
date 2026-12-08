@@ -2760,6 +2760,8 @@ class ProviderRouteItem(BaseModel):
     key_provider: str
     base_url: str
     deployment_type: Literal["auto", "self_hosted", "provider_api"] = "auto"
+    self_hosted: bool = False
+    admission: Literal["nimbus"] | None = None
     api_key_id: str | None = None
     api_key: ProviderRouteApiKeyRef
     provider_model_id: str | None = None

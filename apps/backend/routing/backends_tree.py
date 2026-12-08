@@ -23,6 +23,7 @@ from routing.dispatch import (
 )
 from routing.endpoints import endpoint_id_for_adapter
 from routing.protocols import RoutingRequestOptions
+from routing.route_scope import CanonicalEndpointIds
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -159,7 +160,9 @@ class TreeBackend(RoutingBackendBase):
         allowed = self.scope_endpoints(declared, model_id)
         imposed = routing_options.endpoint_scope if routing_options is not None else None
         effective = (
-            allowed if imposed is None else (self.scope_endpoints(imposed, model_id) & allowed)
+            allowed
+            if imposed is None
+            else CanonicalEndpointIds(self.scope_endpoints(imposed, model_id) & allowed)
         )
         if not effective:
             raise DispatchMismatchError(
@@ -168,7 +171,7 @@ class TreeBackend(RoutingBackendBase):
             )
         if routing_options is None:
             return RoutingRequestOptions(endpoint_scope=effective)
-        if routing_options.endpoint_scope == effective:
+        if isinstance(imposed, CanonicalEndpointIds) and imposed == effective:
             return routing_options
         return replace(routing_options, endpoint_scope=effective)
 
