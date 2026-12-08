@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -498,10 +499,14 @@ class _IndexedDocs:
         self._settings = settings
         self._on_behalf_of = on_behalf_of
         self.default_limit = settings.top_k
-        # Each page once, named by its file and titled by its first heading.
-        self._pages: dict[str, str] = {}
-        for record in store.records:
-            self._pages.setdefault(record.source, record.title.split(" > ")[0])
+
+    @cached_property
+    def _pages(self) -> dict[str, str]:
+        # Built on first use: initialize and tools/list never read it.
+        pages: dict[str, str] = {}
+        for record in self._store.records:
+            pages.setdefault(record.source, record.title.split(" > ")[0])
+        return pages
 
     def pages(self) -> dict[str, str]:
         return self._pages
