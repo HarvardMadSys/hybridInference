@@ -511,10 +511,12 @@ When Nimbus offloads a chat completion, the model's cloud-scoped RouteWise
 router chooses the provider. It selects, retries and probes within that pool.
 Cloud routes support `on_demand`, `quota` and `concurrency`.
 
-The native `/v1/messages` handler uses the same Nimbus admission plan. On
-offload it selects an eligible cloud adapter itself and forwards the native
-Messages body. Its requests do not appear in RouteWise decisions or consume
-RouteWise quota or concurrency reservations.
+The `/v1/messages` handler uses the same Nimbus admission plan. When every
+cloud route in scope speaks the OpenAI protocol, offloaded requests dispatch
+through the same cloud-scoped RouteWise router (recording decisions, online
+latency observations and reservations); routes that use native Anthropic
+passthrough (`kind: anthropic`) keep direct adapter selection so native
+Anthropic blocks are forwarded verbatim.
 
 The first-token budget and the margin before the cutoff are the process's own
 settings, not the gateway's.

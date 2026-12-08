@@ -4086,6 +4086,7 @@ export interface ProviderRoute {
   currency?: 'USD' | 'CNY';
   model_id: string;
   strategy: string;
+  configured_strategy?: string | null;
   route_id: string;
   route_type: string;
   provider: string;
@@ -4156,6 +4157,7 @@ interface ListProviderRoutesResponse {
   currency?: 'USD' | 'CNY';
   model_id?: string;
   strategy?: string;
+  configured_strategy?: string | null;
   provider_options: ProviderRouteOption[];
   openrouter_provider_options?: OpenRouterProviderOption[];
   routes: ProviderRoute[];
@@ -4204,6 +4206,7 @@ interface UpdateProviderRoutePayload {
  * does not set.
  */
 export type ProviderRouteStrategy = 'fixed' | 'routewise';
+export type SwitchableRouteStrategy = ProviderRouteStrategy | 'nimbus';
 
 export type ProviderRouteType = 'quota' | 'concurrency' | 'on_demand';
 
@@ -4314,7 +4317,7 @@ export async function listOpenRouterProviderOptions(
 
 export async function updateProviderRouteStrategy(
   modelId: string,
-  strategy: ProviderRouteStrategy,
+  strategy: SwitchableRouteStrategy,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,

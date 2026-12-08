@@ -1,0 +1,648 @@
+"""RouteWise, Nimbus cloud offload, and OpenRouter billing telemetry on /v1/messages."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+from unittest.mock import ANY, AsyncMock
+
+import aiohttp
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from routing.model_router_registry import ModelRouterRegistry
+from routing.routers import FixedRouter
+from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.adapters.openrouter import OpenRouterAdapter
+from serving.adapters.upstream_limiter import (
+    EngineDeclined,
+    UpstreamConcurrencyLimiter,
+    UpstreamSlot,
+    reset_upstream_limiter,
+)
+from serving.servers.auth import verify_api_key
+from serving.servers.deps import (
+    AppServices,
+    get_completions_logger,
+    get_log_store,
+    get_model_visibility_resolver,
+    get_operational_store,
+    get_router,
+)
+from serving.servers.routers import anthropic_messages, completions
+from serving.servers.routers.completions_cost import CostTracker, PricingLookup
+from serving.servers.routers.completions_logging import CompletionsLogger
+
+MODEL = "glm-5.3-flash"
+
+
+@pytest.fixture(autouse=True)
+def _reset_limiter():
+    reset_upstream_limiter(
+        UpstreamConcurrencyLimiter(initial_limit=16, max_limit=16, acquire_timeout=5.0)
+    )
+    yield
+    reset_upstream_limiter()
+
+
+def _make_or_adapter(
+    *,
+    endpoint_id: str,
+    pin: str | None,
+    prompt_price: str,
+    completion_price: str,
+    served_subprovider: str,
+    upstream_cost: float,
+    reply_text: str,
+    fail_status: int | None = None,
+) -> tuple[OpenRouterAdapter, dict[str, int]]:
+    cfg = ModelConfig(
+        id=MODEL,
+        name="GLM 5.3 Flash",
+        provider="openrouter",
+        endpoint_id=endpoint_id,
+        base_url="https://openrouter.ai/api/v1",
+        api_key="sk-or-test",
+        provider_model_id="z-ai/glm-5.3-flash",
+        provider_profile="openrouter",
+        openrouter_pinned_provider=pin,
+        pricing={"prompt": prompt_price, "completion": completion_price},
+        max_output_length=1024,
+        context_length=32768,
+        supports_tools=True,
+        supported_params=["temperature", "top_p", "max_tokens", "stream"],
+        route_metadata={"upstream_provider": "openrouter"},
+    )
+    adapter = OpenRouterAdapter(cfg)
+    calls = {"count": 0}
+
+    def _maybe_fail() -> None:
+        calls["count"] += 1
+        if fail_status is not None:
+            raise aiohttp.ClientResponseError(
+                request_info=aiohttp.RequestInfo(
+                    url=aiohttp.client.URL("https://openrouter.ai/api/v1/chat/completions"),
+                    method="POST",
+                    headers={},  # type: ignore[arg-type]
+                    real_url=aiohttp.client.URL("https://openrouter.ai/api/v1/chat/completions"),
+                ),
+                history=(),
+                status=fail_status,
+                message="Service Unavailable",
+            )
+
+    async def fake_post(url: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        del url, payload, kwargs
+        _maybe_fail()
+        return {
+            "id": f"gen-{endpoint_id}",
+            "provider": served_subprovider,
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": reply_text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "cost": upstream_cost,
+            },
+        }
+
+    async def fake_stream():
+        yield (
+            f'data: {{"provider":{json.dumps(served_subprovider)},"choices":['
+            f'{{"delta":{{"content":{json.dumps(reply_text)}}},"finish_reason":null}}]}}\n\n'
+        )
+        yield (
+            f'data: {{"provider":{json.dumps(served_subprovider)},"choices":['
+            f'{{"delta":{{}},"finish_reason":"stop"}}],'
+            f'"usage":{{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,'
+            f'"cost":{upstream_cost}}}}}\n\n'
+        )
+        yield "data: [DONE]\n\n"
+
+    async def fake_open_stream(url: str, payload: dict[str, Any], timeout: Any = None):
+        del url, payload, timeout
+        _maybe_fail()
+        gen = fake_stream()
+        first = await gen.__anext__()
+        yield gen, None, first, UpstreamSlot(None)
+
+    adapter._post_with_pool = fake_post  # type: ignore[method-assign]
+    adapter._open_stream_with_pool = fake_open_stream  # type: ignore[method-assign]
+    return adapter, calls
+
+
+class _LocalNimbusDecliningAdapter(BaseAdapter):
+    """Self-hosted Nimbus route that declines with EngineDeclined."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            ModelConfig(
+                id=MODEL,
+                name=MODEL,
+                provider="sglang",
+                endpoint_id=f"{MODEL}:local-sglang",
+                base_url="http://localhost:18000/v1",
+                api_key="local",
+                admission="nimbus",
+                deployment_type="self_hosted",
+                max_output_length=1024,
+                context_length=32768,
+                supports_tools=True,
+                supported_params=["temperature", "top_p", "max_tokens", "stream"],
+                pricing={"prompt": "0.1", "completion": "0.2"},
+            )
+        )
+        self.calls = 0
+
+    async def chat_completion(self, messages: list[dict[str, Any]], **params: Any) -> Any:
+        del messages, params
+        self.calls += 1
+        raise EngineDeclined("declined_at_cutoff", ttft_left_ms=250.0)
+
+    async def stream_chat_completion(self, messages: list[dict[str, Any]], **params: Any) -> Any:
+        del messages, params
+        self.calls += 1
+        raise EngineDeclined("declined_at_cutoff", ttft_left_ms=250.0)
+        yield ""  # pragma: no cover
+
+
+def _build_messages_app(
+    *,
+    table: FixedRouter,
+    registry: ModelRouterRegistry,
+    log_store: AsyncMock,
+    op_store: AsyncMock,
+) -> tuple[FastAPI, CompletionsLogger, CostTracker]:
+    comp_logger = CompletionsLogger(log_store=log_store)
+    pricing = PricingLookup(router=table)
+    tracker = CostTracker(op_store=op_store, pricing=pricing)
+    services = AppServices(
+        router=table,
+        model_router_registry=registry,
+        log_store=log_store,
+        operational_store=op_store,
+        completions_logger=comp_logger,
+        pricing_lookup=pricing,
+        cost_tracker=tracker,
+    )
+    app = FastAPI()
+    app.include_router(anthropic_messages.router)
+    app.include_router(completions.router)
+    app.state.services = services
+    app.dependency_overrides[verify_api_key] = lambda: {
+        "user_id": "test-user",
+        "role": "internal",
+        "authenticated": True,
+    }
+    app.dependency_overrides[get_router] = lambda: table
+    app.dependency_overrides[get_log_store] = lambda: log_store
+    app.dependency_overrides[get_operational_store] = lambda: op_store
+    app.dependency_overrides[get_model_visibility_resolver] = lambda: None
+    app.dependency_overrides[get_completions_logger] = lambda: comp_logger
+    return app, comp_logger, tracker
+
+
+async def _send_messages(client: AsyncClient, *, stream: bool) -> tuple[int, str, str]:
+    payload = {
+        "model": MODEL,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }
+    if not stream:
+        resp = await client.post("/v1/messages", json=payload)
+        data = resp.json()
+        text = data["content"][0]["text"] if resp.status_code == 200 else json.dumps(data)
+        return resp.status_code, text, resp.text
+    async with client.stream("POST", "/v1/messages", json=payload) as resp:
+        raw = (await resp.aread()).decode("utf-8")
+        return resp.status_code, raw, raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_routewise_selects_lower_cost_openrouter_pin_and_records_observation(
+    monkeypatch, stream: bool
+) -> None:
+    """/v1/messages under router: routewise uses LP selection, logs upstream cost, and records observations."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    expensive, exp_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:expensive",
+        pin="expensive-sub",
+        prompt_price="10.0",
+        completion_price="20.0",
+        served_subprovider="ExpensiveCloud",
+        upstream_cost=0.0019,
+        reply_text="from-expensive",
+    )
+    cheap, cheap_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:cheap",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.000081,
+        reply_text="from-cheap",
+    )
+    # Register expensive FIRST so naive FixedRouter route-order would pick expensive,
+    # whereas RouteWise's cost-budgeted LP with equal cold-start TTFT picks cheap.
+    table = FixedRouter()
+    table.register_route(MODEL, [(expensive, 1.0), (cheap, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw_router = registry.get_router(MODEL)
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    op_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body_or_text, raw = await _send_messages(client, stream=stream)
+            assert status == 200, raw
+            assert "from-cheap" in body_or_text
+            await asyncio.wait_for(logged.wait(), 3)
+            if anthropic_messages._cost_increment_tasks:
+                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+    finally:
+        await comp_logger.stop()
+
+    assert exp_calls["count"] == 0
+    assert cheap_calls["count"] == 1
+    row = log_store.log_request.call_args.kwargs
+    assert row["provider"] == "openrouter"
+    assert row["pricing"] == {"prompt": "0.5", "completion": "1.0"}
+    assert row["upstream_cost_usd"] == pytest.approx(0.000081)
+    assert row["metadata"]["openrouter_provider"] == "DeepInfra"
+    assert row["metadata"]["endpoint_id"] == f"{MODEL}:openrouter:cheap"
+    assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
+    assert "upstream_cost_usd" not in row["metadata"]
+    # Caller billed at cheap route's pricing: 100 * 0.5/1e6 + 50 * 1.0/1e6 = 0.0001.
+    op_store.increment_user_cost.assert_awaited_once_with(
+        "test-user", pytest.approx(0.0001), day=ANY, api_key_id=None, requests=1
+    )
+    # Online learning profile received the /v1/messages observation:
+    # timed TTFT sample for streaming, untimed success for non-streaming.
+    profile = rw_router._latency_profiles[f"{MODEL}:openrouter:cheap"]
+    now = time.time()
+    if stream:
+        assert profile.total_count(now) == 1
+    else:
+        assert profile.untimed_success_count(now) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_routewise_retries_pre_first_token_failure_without_duplicate_message_start(
+    monkeypatch, stream: bool
+) -> None:
+    """Pre-first-token 503 inside RouteWise falls back cleanly on /v1/messages."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    primary, primary_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:primary",
+        pin="primary-sub",
+        prompt_price="0.4",
+        completion_price="0.8",
+        served_subprovider="PrimaryCloud",
+        upstream_cost=0.00005,
+        reply_text="never",
+        fail_status=503,
+    )
+    backup, backup_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:backup",
+        pin="together",
+        prompt_price="0.8",
+        completion_price="1.6",
+        served_subprovider="Together",
+        upstream_cost=0.000112,
+        reply_text="from-backup",
+    )
+    table = FixedRouter()
+    table.register_route(MODEL, [(primary, 1.0), (backup, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    op_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body_or_text, raw = await _send_messages(client, stream=stream)
+            assert status == 200, raw
+            assert "from-backup" in body_or_text
+            if stream:
+                assert raw.count("event: message_start") == 1
+                assert raw.count("event: message_stop") == 1
+            await asyncio.wait_for(logged.wait(), 3)
+            if anthropic_messages._cost_increment_tasks:
+                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+    finally:
+        await comp_logger.stop()
+
+    assert primary_calls["count"] == 1
+    assert backup_calls["count"] == 1
+    row = log_store.log_request.call_args.kwargs
+    assert row["upstream_cost_usd"] == pytest.approx(0.000112)
+    assert row["metadata"]["fallback"] is True
+    assert row["metadata"]["openrouter_provider"] == "Together"
+    assert row["metadata"]["endpoint_id"] == f"{MODEL}:openrouter:backup"
+    assert len(row["metadata"]["failed_attempts"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provider(
+    monkeypatch, stream: bool
+) -> None:
+    """Run 2 baseline (router: fixed, bare openrouter) logs upstream_cost_usd and openrouter_provider on /v1/messages."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    bare_or, calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter",
+        pin=None,
+        prompt_price="1.0",
+        completion_price="2.0",
+        served_subprovider="Z.AI",
+        upstream_cost=0.000095,
+        reply_text="baseline-ok",
+    )
+    table = FixedRouter()
+    table.register_route(MODEL, [(bare_or, 1.0)])
+    registry = ModelRouterRegistry({MODEL: {"router": "fixed"}}, shared_fixed_router=table)
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    op_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body_or_text, raw = await _send_messages(client, stream=stream)
+            assert status == 200, raw
+            assert "baseline-ok" in body_or_text
+            await asyncio.wait_for(logged.wait(), 3)
+            if anthropic_messages._cost_increment_tasks:
+                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+    finally:
+        await comp_logger.stop()
+
+    assert calls["count"] == 1
+    row = log_store.log_request.call_args.kwargs
+    assert row["upstream_cost_usd"] == pytest.approx(0.000095)
+    assert row["metadata"]["openrouter_provider"] == "Z.AI"
+    assert "upstream_cost_usd" not in row["metadata"]
+    op_store.increment_user_cost.assert_awaited_once_with(
+        "test-user", pytest.approx(0.0002), day=ANY, api_key_id=None, requests=1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
+    monkeypatch, stream: bool
+) -> None:
+    """Declined Nimbus /v1/messages requests dispatch through cloud_routewise_router."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    local = _LocalNimbusDecliningAdapter()
+    expensive, exp_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:expensive",
+        pin="expensive-sub",
+        prompt_price="10.0",
+        completion_price="20.0",
+        served_subprovider="ExpensiveCloud",
+        upstream_cost=0.002,
+        reply_text="cloud-expensive",
+    )
+    cheap, cheap_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:cheap",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.000073,
+        reply_text="cloud-cheap",
+    )
+    table = FixedRouter()
+    table.register_route(MODEL, [(local, 1.0), (expensive, 1.0), (cheap, 1.0)])
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                    "routewise": {"budget_alpha": 0.0},
+                },
+            }
+        },
+        shared_fixed_router=table,
+    )
+    nimbus_router = registry.get_router(MODEL)
+    await nimbus_router.start()
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    op_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body_or_text, raw = await _send_messages(client, stream=stream)
+            assert status == 200, raw
+            assert "cloud-cheap" in body_or_text
+            await asyncio.wait_for(logged.wait(), 3)
+            if anthropic_messages._cost_increment_tasks:
+                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+    finally:
+        await comp_logger.stop()
+        await nimbus_router.stop()
+
+    assert local.calls == 1
+    assert exp_calls["count"] == 0
+    assert cheap_calls["count"] == 1
+    row = log_store.log_request.call_args.kwargs
+    assert row["metadata"]["offload"] == "declined_at_cutoff"
+    assert row["metadata"]["openrouter_provider"] == "DeepInfra"
+    assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
+    assert row["upstream_cost_usd"] == pytest.approx(0.000073)
+    cloud_rw = nimbus_router.cloud_routewise_router
+    assert cloud_rw is not None
+    cloud_profile = cloud_rw._latency_profiles[f"{MODEL}:openrouter:cheap"]
+    now = time.time()
+    if stream:
+        assert cloud_profile.total_count(now) == 1
+    else:
+        assert cloud_profile.untimed_success_count(now) == 1
+
+
+@pytest.mark.asyncio
+async def test_completions_stream_routewise_fallback_preserves_openrouter_provider_and_ttft(
+    monkeypatch,
+) -> None:
+    """Trailing RouteWise decision chunk (fallback=True without target keys) must not wipe metadata or TTFT."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    primary, _p = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:primary",
+        pin="primary-sub",
+        prompt_price="0.4",
+        completion_price="0.8",
+        served_subprovider="PrimaryCloud",
+        upstream_cost=0.00005,
+        reply_text="never",
+        fail_status=503,
+    )
+    backup, _b = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:backup",
+        pin="deepinfra",
+        prompt_price="0.8",
+        completion_price="1.6",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.000099,
+        reply_text="fallback-ok",
+    )
+    table = FixedRouter()
+    table.register_route(MODEL, [(primary, 1.0), (backup, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    op_store = AsyncMock()
+    app, comp_logger, tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            await asyncio.wait_for(logged.wait(), 3)
+            if tracker._background_tasks:
+                await asyncio.gather(*tracker._background_tasks)
+    finally:
+        await comp_logger.stop()
+
+    row = log_store.log_request.call_args.kwargs
+    assert row["upstream_cost_usd"] == pytest.approx(0.000099)
+    assert row["metadata"]["openrouter_provider"] == "DeepInfra"
+    assert row["metadata"]["endpoint_id"] == f"{MODEL}:openrouter:backup"
+    assert row["metadata"]["fallback"] is True
+    assert row["ttft_ms"] is not None
+
+
+def test_merge_stream_routing_chunk_drops_primary_pricing_when_hedge_backup_wins() -> None:
+    """When a hedge backup chunk changes endpoint_id without pricing, stale primary pricing is dropped."""
+    from serving.adapters.anthropic_translator import merge_stream_routing_chunk
+
+    primary_chunk = {
+        "provider": "openrouter",
+        "endpoint_id": f"{MODEL}:openrouter:primary",
+        "pricing": {"prompt": "0.5", "completion": "1.0"},
+    }
+    backup_chunk = {
+        "provider": "openrouter",
+        "endpoint_id": f"{MODEL}:openrouter:backup",
+        "upstream_cost_usd": 0.00031,
+        "openrouter_provider": "Together",
+    }
+    merged, opened = merge_stream_routing_chunk(primary_chunk, backup_chunk)
+    assert opened is False
+    assert merged["endpoint_id"] == f"{MODEL}:openrouter:backup"
+    assert "pricing" not in merged
+    assert merged["upstream_cost_usd"] == pytest.approx(0.00031)
+    assert merged["openrouter_provider"] == "Together"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_failure_observation(
+    monkeypatch, stream: bool
+) -> None:
+    """Image request to a text-only RouteWise model on /v1/messages returns 400 (never 502) and records no failure."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    text_only, calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:text",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.00005,
+        reply_text="should-not-run",
+    )
+    text_only.config.input_modalities = ["text"]
+    table = FixedRouter()
+    table.register_route(MODEL, [(text_only, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise"}},
+        shared_fixed_router=table,
+    )
+    rw_router = registry.get_router(MODEL)
+    log_store = AsyncMock()
+    op_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    image_payload = {
+        "model": MODEL,
+        "max_tokens": 64,
+        "stream": stream,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "iVBORw0KGgo=",
+                        },
+                    },
+                    {"type": "text", "text": "describe this"},
+                ],
+            }
+        ],
+    }
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post("/v1/messages", json=image_payload)
+    finally:
+        await comp_logger.stop()
+
+    assert resp.status_code == 400, resp.text
+    assert "image" in resp.text
+    assert calls["count"] == 0
+    profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
+    assert profile.total_count(time.time()) == 0

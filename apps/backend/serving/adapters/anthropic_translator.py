@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from collections import deque
 from typing import TYPE_CHECKING, Any
@@ -653,6 +654,44 @@ OPENAI_USAGE_SINK_KEY = "openai_usage"
 #: message_start carries the provider's own count.
 INPUT_SEED_SINK_KEY = "input_tokens_seed"
 
+#: ``usage_sink`` key under which a translated request or router dispatch hands
+#: ``/v1/messages`` the internal ``_routing`` metadata block (served provider,
+#: endpoint_id, pricing snapshot, upstream_cost_usd, openrouter_provider,
+#: routewise decision metadata, and failed_attempts).
+ROUTING_SINK_KEY = "_routing"
+
+#: ``usage_sink`` key recording when the winning fallback attempt opened on a
+#: translated stream, so ``ttft_ms`` measures the winning attempt rather than
+#: including earlier failed attempts' timeout latency.
+ATTEMPT_START_SINK_KEY = "_attempt_started_at"
+
+
+def merge_stream_routing_chunk(
+    base: dict[str, Any] | None,
+    incoming: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Merge one streamed ``_routing`` dict into *base*, returning ``(merged, opened_new_attempt)``."""
+    opens_new_attempt = bool(
+        incoming.get("fallback") and ("provider" in incoming or "endpoint_id" in incoming)
+    )
+    if opens_new_attempt or not isinstance(base, dict):
+        return dict(incoming), opens_new_attempt
+    merged = {**base, **incoming}
+    incoming_ep = incoming.get("endpoint_id")
+    base_ep = base.get("endpoint_id")
+    if (
+        incoming_ep is not None
+        and base_ep is not None
+        and incoming_ep != base_ep
+        and "pricing" not in incoming
+    ):
+        merged.pop("pricing", None)
+    existing_rw = base.get("routewise")
+    incoming_rw = incoming.get("routewise")
+    if isinstance(existing_rw, dict) and isinstance(incoming_rw, dict):
+        merged["routewise"] = {**existing_rw, **incoming_rw}
+    return merged, False
+
 
 def openai_usage_record(usage: dict[str, Any]) -> dict[str, int | None]:
     """The upstream's OpenAI-shaped counts, kept for logging and billing.
@@ -996,7 +1035,19 @@ class OpenAIToAnthropicStreamTranslator:
         # arrival order. None until a chunk carries usage, so an estimate is
         # never mistaken for a reported count.
         self._upstream_usage: dict[str, Any] | None = None
+        self._upstream_routing: dict[str, Any] | None = None
+        self._attempt_started_at: float | None = None
         self._buffer = b""
+
+    @property
+    def routing(self) -> dict[str, Any] | None:
+        """Return a copy of the merged upstream ``_routing`` metadata, if any."""
+        return dict(self._upstream_routing) if self._upstream_routing is not None else None
+
+    @property
+    def attempt_started_at(self) -> float | None:
+        """Wall-clock timestamp when a fallback attempt opened, or None."""
+        return self._attempt_started_at
 
     @property
     def usage(self) -> dict[str, int]:
@@ -1106,6 +1157,14 @@ class OpenAIToAnthropicStreamTranslator:
             yield from self._handle_chunk(obj)
 
     def _handle_chunk(self, obj: dict[str, Any]) -> Iterator[bytes]:
+        raw_routing = obj.get("_routing")
+        if isinstance(raw_routing, dict) and raw_routing:
+            self._upstream_routing, opened_new_attempt = merge_stream_routing_chunk(
+                self._upstream_routing, raw_routing
+            )
+            if opened_new_attempt:
+                self._attempt_started_at = time.time()
+
         usage = obj.get("usage")
         if isinstance(usage, dict) and usage:
             self._upstream_usage = {**(self._upstream_usage or {}), **usage}

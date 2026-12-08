@@ -395,6 +395,125 @@ async def test_nimbus_invalid_multiworker_cloud_candidate_rolls_back_and_keeps_h
 
 
 @pytest.mark.asyncio
+async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_client):
+    """Catalog nimbus models can switch live to routewise -> fixed -> nimbus without restart."""
+    from routing.nimbus import NimbusRouter
+    from serving.servers.routewise_compat import RouteWiseRouter
+
+    client, op_store, route_table, _, _ = admin_client
+    _RouteStateTable(client, op_store, route_table)
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+
+    # 1. Switch nimbus -> routewise (Run 1: RouteWise only), then disable local engine.
+    to_rw = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "routewise"},
+        headers=AUTH,
+    )
+    assert to_rw.status_code == 200, to_rw.text
+    rw_body = to_rw.json()
+    assert rw_body["strategy"] == "routewise"
+    assert rw_body["configured_strategy"] == "nimbus"
+    assert all(r["configured_strategy"] == "nimbus" for r in rw_body["routes"])
+    assert isinstance(services.model_router_registry.get_router(model_id), RouteWiseRouter)
+
+    disable_local = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": True},
+        headers=AUTH,
+    )
+    assert disable_local.status_code == 200, disable_local.text
+
+    # 2. Switch routewise -> fixed (Run 2: OpenRouter default baseline).
+    to_fixed = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "fixed"},
+        headers=AUTH,
+    )
+    assert to_fixed.status_code == 200, to_fixed.text
+    assert to_fixed.json()["strategy"] == "fixed"
+    assert to_fixed.json()["configured_strategy"] == "nimbus"
+
+    # 3. Switching back to nimbus while local admission route is still disabled returns 409.
+    premature_nimbus = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "nimbus"},
+        headers=AUTH,
+    )
+    assert premature_nimbus.status_code == 409
+    assert "Nimbus admission route" in premature_nimbus.json()["detail"]
+
+    # 4. Re-enable local admission route and switch back to nimbus cleanly.
+    enable_local = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": False},
+        headers=AUTH,
+    )
+    assert enable_local.status_code == 200, enable_local.text
+
+    back_to_nimbus = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "nimbus"},
+        headers=AUTH,
+    )
+    assert back_to_nimbus.status_code == 200, back_to_nimbus.text
+    assert back_to_nimbus.json()["strategy"] == "nimbus"
+    restored_router = services.model_router_registry.get_router(model_id)
+    assert isinstance(restored_router, NimbusRouter)
+    op_store.delete_setting.assert_awaited_with(f"model_router_strategy:{model_id}")
+    await restored_router.stop()
+
+
+@pytest.mark.asyncio
+async def test_stored_strategy_change_reverts_when_multiple_models_share_fixed_override(
+    admin_client,
+):
+    """Reverting one model to catalog nimbus works even while another model stays overridden to fixed."""
+    client, _op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_a = "catalog/demo-a"
+    model_b = "catalog/demo-b"
+    for mid in (model_a, model_b):
+        engine = _compat_adapter(
+            model_id=mid,
+            provider="chutes",
+            endpoint_id=f"{mid}:engine",
+            base_url=f"https://{mid.replace('/', '-')}-engine.example/v1",
+            provider_model_id="demo",
+        )
+        engine.config.admission = "nimbus"
+        engine.config.deployment_type = "self_hosted"
+        cloud = _compat_adapter(
+            model_id=mid,
+            provider="chutes",
+            endpoint_id=f"{mid}:cloud",
+            base_url=f"https://{mid.replace('/', '-')}-cloud.example/v1",
+            provider_model_id="demo",
+        )
+        route_table.register_route(mid, [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            mid: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+            }
+            for mid in (model_a, model_b)
+        },
+        shared_fixed_router=route_table,
+    )
+    services.model_router_registry = registry
+    # Override both models onto the shared FixedRouter.
+    for mid in (model_a, model_b):
+        change = registry.prepare_router_strategy_change(mid, "fixed")
+        registry.commit_router_strategy_change(change)
+
+    # Clearing model_a's stored override must still signal revert to "nimbus".
+    assert provider_routes._stored_strategy_change(services, model_a, None) == "nimbus"
+    assert provider_routes._stored_strategy_change(services, model_b, "fixed") is None
+
+
+@pytest.mark.asyncio
 async def test_get_provider_routes_lists_routewise_candidates(admin_client, monkeypatch):
     client, _op_store, _router, fake_routewise, _verify_mock = admin_client
     for var in ("CHUTES_API_KEY", "FEATHERLESS_API_KEY", "MINIMAX_API_KEY", "OPENROUTER_API_KEY"):

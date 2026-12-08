@@ -254,6 +254,12 @@ class ModelRouterRegistry:
         name, _params = self._router_spec(canonical_model_id, cfg)
         return name
 
+    def get_configured_router_name(self, model_id: str) -> str:
+        """Return the catalog-configured strategy name for ``model_id``."""
+        canonical_model_id = self.canonical_model_id(model_id)
+        cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
+        return str(cfg.get("router") or self._default)
+
     def _router_spec(
         self, canonical_model_id: str, cfg: dict[str, Any]
     ) -> tuple[str, dict[str, Any]]:

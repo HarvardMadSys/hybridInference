@@ -228,6 +228,33 @@ def test_merge_adapter_routing_appends_failed_attempts():
     ]
 
 
+def test_merge_adapter_routing_drops_stale_pricing_on_hedge_backup_endpoint_switch():
+    """When a hedge backup wins with a different endpoint_id and no pricing, drop primary's pricing."""
+    base = merge_adapter_routing(
+        RoutingInfo(request_id="rid", model="glm-5.3-flash"),
+        {
+            "provider": "openrouter",
+            "endpoint_id": "glm-5.3-flash:openrouter:primary",
+            "pricing": {"prompt": "0.5", "completion": "1.0"},
+        },
+    )
+    assert base.extra["pricing"] == {"prompt": "0.5", "completion": "1.0"}
+
+    switched = merge_adapter_routing(
+        base,
+        {
+            "provider": "openrouter",
+            "endpoint_id": "glm-5.3-flash:openrouter:backup",
+            "upstream_cost_usd": 0.00025,
+            "openrouter_provider": "Together",
+        },
+    )
+    assert switched.endpoint_id == "glm-5.3-flash:openrouter:backup"
+    assert switched.upstream_cost_usd == pytest.approx(0.00025)
+    assert "pricing" not in switched.extra
+    assert switched.extra["openrouter_provider"] == "Together"
+
+
 def test_status_code_from_exception_status_code_attr():
     class _E(Exception):
         status_code = 502

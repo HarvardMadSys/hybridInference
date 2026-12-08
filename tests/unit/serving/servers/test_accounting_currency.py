@@ -267,9 +267,13 @@ async def test_native_request_cost_reaches_ledger_and_logs_its_usd_equivalent():
     assert store.increment_user_cost_amount.await_count == 1
     native = store.increment_user_cost_amount.call_args.args[1]
     assert native == Decimal("0.91")
-    # ``upstream_cost_usd`` is what this request was charged, in USD, as it
-    # always has been on a USD ledger -- not the provider's own report.
-    assert result.upstream_cost_usd == pytest.approx(float(get_accounting_policy().to_usd(native)))
+    # ``charged`` holds the native ledger charge, while ``upstream_cost_usd``
+    # preserves the provider's own USD report untouched.
+    assert result.charged == native
+    assert get_accounting_policy().usd_value(result.charged) == pytest.approx(
+        float(get_accounting_policy().to_usd(native))
+    )
+    assert result.upstream_cost_usd == pytest.approx(0.12)
     store.increment_user_cost.assert_not_awaited()
 
 

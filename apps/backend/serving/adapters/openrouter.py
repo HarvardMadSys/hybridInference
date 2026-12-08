@@ -44,13 +44,16 @@ class OpenRouterAdapter(OpenAICompatAdapter):
     - ``provider: {sort: <policy>}`` for bare OpenRouter routes with
       ``openrouter_sort`` set to ``price``, ``throughput``, or ``latency``.
 
-    Threads ``upstream_cost_usd`` from the response usage block into the
+    Threads ``upstream_cost_usd`` (from the response usage block) and
+    ``openrouter_provider`` (from OpenRouter's top-level ``provider`` field,
+    naming the sub-provider that actually served the generation) into the
     internal ``_routing`` metadata block:
     - non-stream: this class overrides ``_parse_completion_response`` to
       attach ``_routing`` (the parent does not attach one for non-stream
       responses).
     - stream: handled by the parent's extended ``_build_final_chunk``, which
-      reads ``upstream_cost_usd`` off the ``UsageInfo`` we pass through.
+      reads ``upstream_cost_usd`` off the ``UsageInfo`` we pass through and
+      calls ``_augment_routing`` with the observed ``provider`` string.
     """
 
     def _build_headers(self, api_key_override: str | None = None) -> dict[str, str]:
@@ -70,6 +73,15 @@ class OpenRouterAdapter(OpenAICompatAdapter):
             existing["include_usage"] = True
             payload["stream_options"] = existing
         return payload
+
+    def _augment_routing(
+        self,
+        routing: dict[str, Any],
+        *,
+        upstream_provider: str | None = None,
+    ) -> None:
+        if upstream_provider:
+            routing["openrouter_provider"] = upstream_provider
 
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
         from .profiles import extract_tool_calls_for_profile
@@ -97,5 +109,14 @@ class OpenRouterAdapter(OpenAICompatAdapter):
         }
         if usage_info.upstream_cost_usd is not None:
             routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
+        raw_provider = response.get("provider")
+        self._augment_routing(
+            routing,
+            upstream_provider=(
+                raw_provider.strip()
+                if isinstance(raw_provider, str) and raw_provider.strip()
+                else None
+            ),
+        )
         formatted["_routing"] = routing
         return formatted

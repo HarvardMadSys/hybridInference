@@ -651,19 +651,39 @@ class StreamSession:
                                     f"{self._chunk_count}: {self._usage_data}"
                                 )
                             if result.routing_info:
-                                # A fallback-flagged block opens a new upstream
-                                # attempt (see the TTFT restart below), so it
-                                # replaces the last attempt's keys; any later
-                                # block in the same attempt merges on top.
-                                self._adapter_routing = (
+                                # A fallback-flagged block that names a new target
+                                # opens a new upstream attempt (see the TTFT restart
+                                # below), so it replaces the last attempt's keys;
+                                # trailing strategy summary chunks (such as RouteWise's
+                                # decision block, which repeats fallback=True without
+                                # provider/endpoint_id) merge onto the current attempt.
+                                opens_new_attempt = bool(
+                                    result.routing_info.get("fallback")
+                                    and (
+                                        "provider" in result.routing_info
+                                        or "endpoint_id" in result.routing_info
+                                    )
+                                )
+                                incoming_ep = result.routing_info.get("endpoint_id")
+                                prev_ep = (self._adapter_routing or {}).get("endpoint_id")
+                                merged_adapter_routing = (
                                     dict(result.routing_info)
-                                    if result.routing_info.get("fallback")
+                                    if opens_new_attempt
                                     else {**(self._adapter_routing or {}), **result.routing_info}
                                 )
+                                if (
+                                    not opens_new_attempt
+                                    and incoming_ep is not None
+                                    and prev_ep is not None
+                                    and incoming_ep != prev_ep
+                                    and "pricing" not in result.routing_info
+                                ):
+                                    merged_adapter_routing.pop("pricing", None)
+                                self._adapter_routing = merged_adapter_routing
                                 self._routing = merge_adapter_routing(
                                     self._routing, result.routing_info
                                 )
-                                if result.routing_info.get("fallback"):
+                                if opens_new_attempt:
                                     # A fallback-flagged routing chunk marks the
                                     # start of a new upstream attempt: restart the
                                     # TTFT clock so ttft_ms measures this attempt
@@ -1104,9 +1124,9 @@ class StreamSession:
             logger.debug(f"Using provider from context for DB logging: {provider}")
 
         # Increment daily cost counter for billed requests via the
-        # CostTracker (same fire-and-forget semantics as before; the
-        # tracker also populates self._routing.upstream_cost_usd so the
-        # subsequent log-payload assembly sees the new value).
+        # CostTracker (same fire-and-forget semantics as before; populates
+        # ``self._routing.charged`` while preserving any upstream-reported
+        # ``self._routing.upstream_cost_usd``).
         # Unconditional w.r.t. the probe flag: the ``x-probe`` header may
         # affect log noise but never cost/quota (mirrors embeddings.py).
         # The usage chunk already told the client this charge

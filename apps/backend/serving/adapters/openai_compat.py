@@ -1627,6 +1627,7 @@ class OpenAICompatAdapter(BaseAdapter):
         tool_text = StreamText()
         finish_reason = "stop"
         upstream_usage: dict[str, Any] | None = None
+        upstream_provider_name: str | None = None
         prompt_tokens_override: int | None = None
         saw_tool_calls = False
         saw_done = False
@@ -1788,6 +1789,11 @@ class OpenAICompatAdapter(BaseAdapter):
 
                     try:
                         data = json.loads(data_str)
+
+                        if isinstance(data, dict):
+                            raw_provider = data.get("provider")
+                            if isinstance(raw_provider, str) and raw_provider.strip():
+                                upstream_provider_name = raw_provider.strip()
 
                         raw_choices = data.get("choices") if isinstance(data, dict) else None
 
@@ -1956,6 +1962,7 @@ class OpenAICompatAdapter(BaseAdapter):
             usage=final_usage,
             finish_reason=finish_reason,
             usage_info=usage_info,
+            upstream_provider=upstream_provider_name,
         )
         yield final_chunk_str
         yield done_sentinel()
@@ -2014,6 +2021,7 @@ class OpenAICompatAdapter(BaseAdapter):
         calls: dict[int, dict[str, Any]] = {}
         finish_reason = "stop"
         usage: dict[str, Any] | None = None
+        stream_routing: dict[str, Any] | None = None
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
@@ -2022,6 +2030,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     continue
                 if isinstance(payload.get("usage"), dict) and payload["usage"]:
                     usage = payload["usage"]
+                if isinstance(payload.get("_routing"), dict):
+                    stream_routing = {**(stream_routing or {}), **payload["_routing"]}
                 for choice in payload.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
@@ -2045,6 +2055,8 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if usage is not None:
             response["usage"] = usage
+        if stream_routing and (set(stream_routing) - {"provider", "base_url", "endpoint_id"}):
+            response["_routing"] = stream_routing
         return response
 
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
@@ -2099,12 +2111,22 @@ class OpenAICompatAdapter(BaseAdapter):
             "total_tokens": prompt_tokens + completion_tokens,
         }
 
+    def _augment_routing(
+        self,
+        routing: dict[str, Any],
+        *,
+        upstream_provider: str | None = None,
+    ) -> None:
+        """Attach adapter-specific metadata onto an internal ``_routing`` dict."""
+        del routing, upstream_provider
+
     def _build_final_chunk(
         self,
         *,
         usage: dict[str, Any],
         finish_reason: str,
         usage_info: UsageInfo | None = None,
+        upstream_provider: str | None = None,
     ) -> str:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
@@ -2113,6 +2135,7 @@ class OpenAICompatAdapter(BaseAdapter):
         }
         if usage_info is not None and usage_info.upstream_cost_usd is not None:
             routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
+        self._augment_routing(routing, upstream_provider=upstream_provider)
 
         chunk = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
