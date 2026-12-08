@@ -2751,6 +2751,7 @@ class ProviderRouteItem(BaseModel):
 
     model_id: str
     strategy: str
+    configured_strategy: str | None = None
     route_id: str
     route_type: str
     provider: str
@@ -2810,6 +2811,7 @@ class ListProviderRoutesResponse(BaseModel):
 
     model_id: str
     strategy: str
+    configured_strategy: str | None = None
     provider_options: list[ProviderRouteOption]
     openrouter_provider_options: list[OpenRouterProviderOption] = Field(default_factory=list)
     routes: list[ProviderRouteItem]
@@ -2826,7 +2828,7 @@ class ListAllProviderRoutesResponse(BaseModel):
 class UpdateProviderRouteStrategyRequest(BaseModel):
     """Request payload for updating one model's router strategy."""
 
-    strategy: Literal["fixed", "routewise"]
+    strategy: Literal["fixed", "routewise", "nimbus"]
 
 
 # Text, then each modality the request gate holds media to (image, audio,

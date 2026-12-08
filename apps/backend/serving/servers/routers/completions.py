@@ -1685,8 +1685,9 @@ async def execute_chat(
                 )
 
         # Increment daily cost counter for billed requests (non-streaming).
-        # Done before the log payload assembly so the row sees the
-        # cost-tracker-populated ``upstream_cost_usd`` on ``routing``.
+        # Done before response return so ``routing.charged`` is populated for
+        # usage billing while ``routing.upstream_cost_usd`` retains any
+        # upstream-reported dollar cost.
         # Unconditional — probes included: the ``x-probe`` header must be able
         # to affect log noise but never cost/quota (mirrors embeddings.py).
         billed_usage = (

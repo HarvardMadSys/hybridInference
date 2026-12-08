@@ -20,6 +20,7 @@ import {
   RouteCapabilities,
   type RouteEffortPreview,
   RuntimeModelCapabilities,
+  SwitchableRouteStrategy,
   clearRouteWeight,
   createProviderRouteModel,
   createProviderRouteCandidate,
@@ -689,9 +690,16 @@ function createProviderOptionsFor(
 // Why a control that would drop an unsaved draft is unavailable for now.
 const HELD_FOR_DRAFTS = 'Save or discard the unsaved changes first';
 
-/** Whether the console can set this routing policy; the catalog can name others (`nimbus`). */
+/** Whether the console can set this routing policy; catalog-configured `nimbus` models can also switch back to `nimbus`. */
 function isProviderRouteStrategy(value: string): value is ProviderRouteStrategy {
   return value === 'fixed' || value === 'routewise';
+}
+
+function isSwitchableRouteStrategy(
+  value: string,
+  canSelectNimbus: boolean,
+): value is SwitchableRouteStrategy {
+  return isProviderRouteStrategy(value) || (canSelectNimbus && value === 'nimbus');
 }
 
 // Why the routing policy of a model on a catalog-set router cannot be changed here.
@@ -770,7 +778,7 @@ export function ProviderRoutesTab() {
   // place; Save writes their drafts.
   const [weightsError, setWeightsError] = useState<string | null>(null);
   // The policy chosen for the selected model; null while it is the saved one.
-  const [draftStrategy, setDraftStrategy] = useState<ProviderRouteStrategy | null>(null);
+  const [draftStrategy, setDraftStrategy] = useState<SwitchableRouteStrategy | null>(null);
   const [strategyError, setStrategyError] = useState<string | null>(null);
   // Route key → why that row's concurrency limit could not be saved.
   const [concurrencyErrors, setConcurrencyErrors] = useState<Record<string, string>>({});
@@ -969,9 +977,12 @@ export function ProviderRoutesTab() {
   const nimbusLocalGridColumns = nimbusShowLocalWeights
     ? 'lg:grid-cols-[minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(120px,.7fr)]'
     : 'lg:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)_minmax(96px,.6fr)_minmax(120px,.7fr)]';
-  // A router only the model catalog sets (`nimbus`): shown as it is, and the
-  // policy is not switched from here, since nothing here could switch it back.
-  const catalogRouter = isProviderRouteStrategy(strategy) ? null : strategy;
+  const canSelectNimbus =
+    strategy === 'nimbus' || selectedRoutes.some((route) => route.configured_strategy === 'nimbus');
+  // A router only the model catalog sets and the console cannot restore: shown
+  // as it is, and not switched from here. Catalog `nimbus` models can switch
+  // live between `nimbus`, `routewise`, and `fixed`.
+  const catalogRouter = isSwitchableRouteStrategy(strategy, canSelectNimbus) ? null : strategy;
   // Only fixed routing uses offload routes (RouteWise and a catalog router such
   // as Nimbus do not), and the console refuses to switch a model that has one; a
   // fixed model needs a second route to offload to. The panel still appears
@@ -2846,13 +2857,13 @@ export function ProviderRoutesTab() {
             value={draftStrategy ?? strategy}
             // A draft only; Save changes writes it.
             onValueChange={(next) => {
-              if (catalogRouter || !isProviderRouteStrategy(next)) return;
+              if (catalogRouter || !isSwitchableRouteStrategy(next, canSelectNimbus)) return;
               setDraftStrategy(next === strategy ? null : next);
               setStrategyError(null);
             }}
             // Held while another routing draft is unsaved, since a switch would
             // drop it. A policy chosen first stays changeable; its Save waits.
-            // A catalog-set router is never switched from here.
+            // An unknown catalog-set router is never switched from here.
             disabled={
               !selectedModel ||
               loading ||
@@ -2871,12 +2882,13 @@ export function ProviderRoutesTab() {
               catalogRouter
                 ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
                 : [
+                    ...(canSelectNimbus ? [{ value: 'nimbus', label: 'nimbus (catalog)' }] : []),
                     { value: 'routewise', label: 'routewise' },
                     { value: 'fixed', label: 'fixed' },
                   ]
             }
             size="md"
-            className={`${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
+            className={`${catalogRouter || canSelectNimbus ? 'w-44' : 'w-32'} font-medium ${
               strategyChanged ? '!border-amber-400' : ''
             }`}
           />

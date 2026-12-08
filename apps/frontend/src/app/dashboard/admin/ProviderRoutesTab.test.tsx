@@ -440,7 +440,7 @@ describe('ProviderRoutesTab', () => {
 
       const policy = await screen.findByLabelText('Routing policy');
       expect(policy).toHaveTextContent('nimbus (catalog)');
-      expect(policy).toBeDisabled();
+      expect(policy).toBeEnabled();
       expect(screen.queryByLabelText('Cloud policy')).not.toBeInTheDocument();
       expect(screen.queryByTestId('route-weights-note')).not.toBeInTheDocument();
 
@@ -492,6 +492,56 @@ describe('ProviderRoutesTab', () => {
 
       await waitFor(() => expect(listOffloadRoutes).toHaveBeenCalled());
       expect(screen.queryByTestId('offload-route-panel')).not.toBeInTheDocument();
+    });
+
+    it('allows switching a catalog Nimbus model live to routewise and back to nimbus', async () => {
+      showRoutes([
+        { ...localRoute, configured_strategy: 'nimbus' },
+        { ...cloudRoute, configured_strategy: 'nimbus' },
+      ]);
+      vi.mocked(updateProviderRouteStrategy)
+        .mockResolvedValueOnce({
+          model_id: 'minimax-fast',
+          strategy: 'routewise',
+          configured_strategy: 'nimbus',
+          provider_options: providerOptions,
+          openrouter_provider_options: openRouterProviderOptions,
+          routes: [
+            { ...localRoute, strategy: 'routewise', configured_strategy: 'nimbus' },
+            { ...cloudRoute, strategy: 'routewise', configured_strategy: 'nimbus' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          model_id: 'minimax-fast',
+          strategy: 'nimbus',
+          configured_strategy: 'nimbus',
+          provider_options: providerOptions,
+          openrouter_provider_options: openRouterProviderOptions,
+          routes: [
+            { ...localRoute, strategy: 'nimbus', configured_strategy: 'nimbus' },
+            { ...cloudRoute, strategy: 'nimbus', configured_strategy: 'nimbus' },
+          ],
+        });
+
+      const policy = await screen.findByLabelText('Routing policy');
+      chooseValue(policy, 'routewise');
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      );
+      await waitFor(() =>
+        expect(updateProviderRouteStrategy).toHaveBeenCalledWith('minimax-fast', 'routewise'),
+      );
+
+      const switchedPolicy = await screen.findByLabelText('Routing policy');
+      expect(switchedPolicy).toHaveTextContent('routewise');
+      chooseValue(switchedPolicy, 'nimbus');
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      );
+      await waitFor(() =>
+        expect(updateProviderRouteStrategy).toHaveBeenCalledWith('minimax-fast', 'nimbus'),
+      );
+      expect(await screen.findByTestId('nimbus-local-card')).toBeInTheDocument();
     });
 
     it('shows Weight editing only on Local when a Nimbus model has multiple local engines', async () => {

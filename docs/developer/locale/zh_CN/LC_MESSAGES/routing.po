@@ -1319,13 +1319,16 @@ msgstr ""
 
 #: ../developer/routing.md
 msgid ""
-"The native `/v1/messages` handler uses the same Nimbus admission plan. On "
-"offload it selects an eligible cloud adapter itself and forwards the native "
-"Messages body. Its requests do not appear in RouteWise decisions or consume "
-"RouteWise quota or concurrency reservations."
+"The `/v1/messages` handler uses the same Nimbus admission plan. When every "
+"cloud route in scope speaks the OpenAI protocol, offloaded requests dispatch "
+"through the same cloud-scoped RouteWise router (recording decisions, online "
+"latency observations and reservations); routes that use native Anthropic "
+"passthrough (`kind: anthropic`) keep direct adapter selection so native "
+"Anthropic blocks are forwarded verbatim."
 msgstr ""
-"原生 `/v1/messages` 接口使用相同的 Nimbus 准入方案。请求转云时，该接口自行选择可用的云端适配器，"
-"转发原生 Messages 请求体。这些请求不计入 RouteWise 决策，也不占用 RouteWise 配额或并发名额。"
+"`/v1/messages` 接口使用相同的 Nimbus 准入方案。当范围内的所有云端路由均使用 OpenAI 协议时，"
+"转云请求会交由同一个云端范围的 RouteWise 路由器调度（记录决策、在线延迟观测并占用名额）；"
+"包含原生 Anthropic 透传路由（`kind: anthropic`）时则保持直接选择适配器，以原样转发原生 Anthropic 内容块。"
 
 #: ../developer/routing.md:509
 msgid ""

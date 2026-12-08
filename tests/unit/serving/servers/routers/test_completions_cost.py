@@ -394,7 +394,8 @@ async def test_cost_tracker_uses_typed_routing_pricing_first(op_store, empty_loo
         {"prompt_tokens": 1000, "completion_tokens": 500},
         {"prompt": "0.5", "completion": "1.5"},
     )
-    assert enriched.upstream_cost_usd == pytest.approx(expected)
+    assert enriched.charged == pytest.approx(expected)
+    assert enriched.upstream_cost_usd is None
     for _ in range(10):
         await asyncio.sleep(0)
     op_store.increment_user_cost.assert_awaited_once()
@@ -421,7 +422,8 @@ async def test_cost_tracker_zero_cost_does_not_schedule_increment(op_store, empt
         prompt_tokens=0,
         completion_tokens=0,
     )
-    assert enriched.upstream_cost_usd in (None, 0.0)
+    assert enriched.charged == pytest.approx(0.0)
+    assert enriched.upstream_cost_usd is None
     for _ in range(10):
         await asyncio.sleep(0)
     op_store.increment_user_cost.assert_not_awaited()
@@ -456,7 +458,8 @@ async def test_cost_tracker_falls_back_to_lookup_when_routing_pricing_none(op_st
         {"prompt_tokens": 1000, "completion_tokens": 500},
         {"prompt": "0.5", "completion": "1.5"},
     )
-    assert enriched.upstream_cost_usd == pytest.approx(expected)
+    assert enriched.charged == pytest.approx(expected)
+    assert enriched.upstream_cost_usd is None
 
 
 @pytest.mark.asyncio
@@ -471,7 +474,8 @@ async def test_cost_tracker_swallows_increment_errors(op_store, empty_lookup, ca
         prompt_tokens=1000,
         completion_tokens=500,
     )
-    assert enriched.upstream_cost_usd is not None
+    assert enriched.charged is not None
+    assert enriched.upstream_cost_usd is None
     # Drain the background task; should not raise.
     for _ in range(10):
         await asyncio.sleep(0)
@@ -489,7 +493,8 @@ async def test_cost_tracker_no_op_store_skips_increment(empty_lookup):
         completion_tokens=500,
     )
     # Cost is still computed (so the log row gets it) but no DB call.
-    assert enriched.upstream_cost_usd is not None
+    assert enriched.charged is not None
+    assert enriched.upstream_cost_usd is None
 
 
 # ---------------------------------------------------------------------------
@@ -639,7 +644,7 @@ async def test_cost_tracker_unknown_cache_uses_full_prompt_rate(op_store, empty_
         cache_read_tokens=None,
     )
     # Full input rate: no discount, because there is no cached count to discount.
-    assert enriched.upstream_cost_usd == pytest.approx(259400 * 0.60 / 1_000_000)
+    assert enriched.charged == pytest.approx(259400 * 0.60 / 1_000_000)
 
 
 @pytest.mark.asyncio
@@ -667,7 +672,7 @@ async def test_cost_tracker_reported_zero_and_unknown_cost_the_same(op_store, em
         completion_tokens=0,
         cache_read_tokens=None,
     )
-    assert zero.upstream_cost_usd == pytest.approx(unknown.upstream_cost_usd)
+    assert zero.charged == pytest.approx(unknown.charged)
 
 
 @pytest.mark.asyncio
@@ -683,7 +688,8 @@ async def test_cost_tracker_reported_cache_hit_earns_the_discount(op_store, empt
         cache_read_tokens=900,
     )
     expected = (100 * 0.60 / 1_000_000) + (900 * 0.03 / 1_000_000)
-    assert enriched.upstream_cost_usd == pytest.approx(expected)
+    assert enriched.charged == pytest.approx(expected)
+    assert enriched.upstream_cost_usd is None
 
 
 def test_calculate_cost_unknown_cache_uses_full_prompt_rate():
@@ -774,7 +780,26 @@ def test_charge_keeps_what_it_computed_on_the_routing(op_store, empty_lookup):
 
     assert routing.charged is None
     assert enriched.charged == pytest.approx(0.00125)
-    assert enriched.charged == enriched.upstream_cost_usd
+    assert enriched.upstream_cost_usd is None
+
+
+def test_charge_preserves_upstream_reported_cost(op_store, empty_lookup):
+    """OpenRouter's usage.cost on upstream_cost_usd must survive CostTracker.charge."""
+    tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
+    routing = RoutingInfo(
+        request_id="rid",
+        model="glm-5.3-flash",
+        provider="openrouter",
+        pricing=Pricing(prompt_price=0.5, completion_price=1.5),
+        upstream_cost_usd=0.00342,
+    )
+
+    enriched = tracker.charge(
+        user_id="u1", routing=routing, prompt_tokens=1000, completion_tokens=500
+    )
+
+    assert enriched.charged == pytest.approx(0.00125)
+    assert enriched.upstream_cost_usd == pytest.approx(0.00342)
 
 
 def test_an_unpriced_request_has_no_charge_or_quote(op_store, empty_lookup):

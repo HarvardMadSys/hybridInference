@@ -405,6 +405,18 @@ def _strategy_for_model(services: AppServices, model_id: str) -> str:
     return registry.get_router_name(model_id)
 
 
+def _configured_strategy_for_model(services: AppServices, model_id: str) -> str:
+    registry = services.model_router_registry
+    if registry is None:
+        return "fixed"
+    getter = getattr(registry, "get_configured_router_name", None)
+    if callable(getter):
+        configured = getter(model_id)
+        if isinstance(configured, str) and configured:
+            return configured
+    return _strategy_for_model(services, model_id)
+
+
 def _require_model_router_registry(services: AppServices) -> ModelRouterRegistry:
     """Return the model router registry or raise a stable admin error."""
     registry = services.model_router_registry
@@ -458,10 +470,44 @@ def _validate_model_router_strategy(
     model_id: str,
     strategy: str,
 ) -> tuple[str, Any]:
-    if strategy not in MODEL_ROUTER_STRATEGIES:
+    if strategy not in MODEL_ROUTER_STRATEGIES and strategy != "nimbus":
         raise HTTPException(status_code=422, detail="strategy must be fixed or routewise")
     registry = _require_model_router_registry(services)
     route = _validate_canonical_route(services, model_id)
+    canonical_model_id = route.adapters[0][0].config.id
+    configured_strategy = _configured_strategy_for_model(services, canonical_model_id)
+    if strategy == "nimbus":
+        if configured_strategy != "nimbus":
+            raise HTTPException(
+                status_code=422,
+                detail="nimbus strategy requires router: nimbus in the model catalog",
+            )
+        usable = _usable_route_ids(services, canonical_model_id, route)
+        usable_entries = [
+            adapter
+            for adapter, _weight, endpoint_id in _raw_route_entries(route)
+            if _route_id_for_entry(adapter, endpoint_id) in usable
+        ]
+        if not any(
+            getattr(adapter.config, "admission", None) == "nimbus" for adapter in usable_entries
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"enable at least one Nimbus admission route of {canonical_model_id} "
+                    "before switching to nimbus"
+                ),
+            )
+        if not any(
+            getattr(adapter.config, "admission", None) != "nimbus" for adapter in usable_entries
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"enable at least one cloud route of {canonical_model_id} "
+                    "before switching to nimbus"
+                ),
+            )
     if strategy != "fixed" and _offload_route_id(services, model_id) is not None:
         # Offload is a FixedRouter behavior; switching away would leave the
         # model's reserved route silently back in ordinary selection.
@@ -486,7 +532,6 @@ def _validate_model_router_strategy(
                 status_code=422,
                 detail=(f"fixed strategy cannot be used while model has {resource_text} routes"),
             )
-    canonical_model_id = route.adapters[0][0].config.id
     registry.validate_router_strategy(canonical_model_id, strategy)
     return canonical_model_id, route
 
@@ -4784,6 +4829,7 @@ async def _route_row(
     return ProviderRouteItem(
         model_id=model_id,
         strategy=strategy,
+        configured_strategy=_configured_strategy_for_model(services, model_id),
         route_id=route_id,
         route_type=_route_type(adapter),
         provider=route_provider,
@@ -4932,6 +4978,7 @@ async def list_provider_routes(
     return ListProviderRoutesResponse(
         model_id=model_id,
         strategy=strategy,
+        configured_strategy=_configured_strategy_for_model(services, model_id),
         provider_options=_provider_options(),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
@@ -5066,6 +5113,9 @@ async def update_provider_route_strategy(
         nonlocal previous_setting, previous_setting_loaded
         previous_setting = await op_store.get_setting(strategy_key)
         previous_setting_loaded = True
+        if payload.strategy not in MODEL_ROUTER_STRATEGIES:
+            await op_store.delete_setting(strategy_key)
+            return
         await op_store.set_setting(
             strategy_key,
             payload.strategy,
@@ -5114,6 +5164,7 @@ async def update_provider_route_strategy(
     return ListProviderRoutesResponse(
         model_id=canonical_model_id,
         strategy=_strategy_for_model(services, canonical_model_id),
+        configured_strategy=_configured_strategy_for_model(services, canonical_model_id),
         provider_options=_provider_options(),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
@@ -8068,7 +8119,14 @@ def _stored_strategy_change(services, model_id: str, stored_strategy: str | None
     if stored_strategy is not None:
         return None if stored_strategy == registry.get_router_name(model_id) else stored_strategy
     # No override is stored: one this process still serves gives way to the
-    # model's configured router, as a restart would.
+    # model's configured router, as a restart would. Prefer querying the
+    # configured strategy by model id directly because multiple models override
+    # onto the shared FixedRouter instance.
+    get_configured = getattr(registry, "get_configured_router_name", None)
+    if callable(get_configured):
+        configured = get_configured(model_id)
+        if isinstance(configured, str) and configured:
+            return None if configured == registry.get_router_name(model_id) else configured
     try:
         current = registry.get_cached_router(model_id)
         override = registry.runtime_override_for_router(current) if current is not None else None

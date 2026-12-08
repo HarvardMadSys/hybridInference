@@ -17,6 +17,7 @@ from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.routers import completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
+from serving.storage.utils import calculate_cost
 
 
 class HeldAdapter(BaseAdapter):
@@ -131,7 +132,8 @@ async def test_inflight_request_keeps_its_price(
         )
         log = mock_log_store.log_request.call_args.kwargs
         assert log["pricing"] == {"prompt": "2", "completion": "0"}
-        assert log["upstream_cost_usd"] == pytest.approx(0.0002)
+        assert calculate_cost(log["usage"], log["pricing"]) == pytest.approx(0.0002)
+        assert log["upstream_cost_usd"] is None
 
         if change == "replace":
             # The gateway's RouteWise registry rebuilds the model router after a
