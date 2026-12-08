@@ -295,26 +295,39 @@ function sourceLabel(route: ProviderRoute) {
   return 'Config default';
 }
 
-function routeLimitLabel(route: ProviderRoute, isRoutewise: boolean) {
+function routeLimitLabel(route: ProviderRoute) {
+  if (route.route_type === 'on_demand') return 'Unlimited';
   if (route.quota_limit) return route.quota_limit.toLocaleString();
   if (route.concurrency_limit) return route.concurrency_limit.toLocaleString();
-  if (!isRoutewise) {
-    return `${formatWeight(route.effective_weight)} / ${formatWeight(route.yaml_weight)}`;
-  }
   return '—';
+}
+
+function usesNimbusAdmission(route: ProviderRoute) {
+  return route.strategy === 'nimbus' && route.admission === 'nimbus';
+}
+
+function inactiveRouteTitle(route: ProviderRoute) {
+  if (route.strategy === 'nimbus') {
+    return route.removed
+      ? 'This route stays deleted after restarts. Restore returns it with its saved settings and enabled state.'
+      : 'This route is excluded from routing.';
+  }
+  if (route.removed) {
+    return 'Deleted from this deployment: it serves nothing and stays deleted after restarts. Restore brings it back with its edits and weight.';
+  }
+  return route.disabled
+    ? 'Disabled: kept with its weight, but no request, retry, fallback or offload goes to it.'
+    : 'Its weight is 0, so routing sends it nothing.';
 }
 
 function canEditConcurrencyLimit(route: ProviderRoute) {
   return (
+    !usesNimbusAdmission(route) &&
     route.source === 'runtime' &&
     route.route_type === 'concurrency' &&
     route.upstream_provider === 'openrouter' &&
-    Boolean(route.openrouter_provider)
+    Boolean(routeOpenRouterProvider(route))
   );
-}
-
-function routeLimitHeading(isRoutewise: boolean) {
-  return isRoutewise ? 'Limit' : 'Weight';
 }
 
 function formatRouteQuotaValue(value: number | null | undefined) {
@@ -350,7 +363,7 @@ function RouteQuotaCell({ route }: { route: ProviderRoute }) {
   if (route.quota_remaining == null || limit == null) {
     return (
       <div>
-        <div>{routeLimitLabel(route, true)}</div>
+        <div>{routeLimitLabel(route)}</div>
         <div className="mt-1 text-[11px] leading-4 text-gray-400">Snapshot pending</div>
       </div>
     );
@@ -689,15 +702,8 @@ function catalogRouterHeld(router: string) {
   );
 }
 
-/** How the routes' weights are used under a router the model catalog sets. */
-function catalogRouterWeightsNote(router: string, modelId: string) {
-  if (router === 'nimbus') {
-    return (
-      `Nimbus admission at the engine decides which of ${modelId}'s requests stay on ` +
-      'its self-hosted routes; the rest go to its cloud routes. Weights only choose ' +
-      'among the self-hosted routes and among the cloud routes, and a route weighted 0 takes none.'
-    );
-  }
+/** Explain how a catalog-managed router selects a route. */
+function catalogRouterNote(router: string, modelId: string) {
   return `The ${router} router, set in the model catalog, decides how ${modelId}'s requests are split, not these weights alone.`;
 }
 
@@ -783,6 +789,7 @@ export function ProviderRoutesTab() {
   const [offloadRoutes, setOffloadRoutes] = useState<OffloadRoute[]>([]);
   const [offloadQueue, setOffloadQueue] = useState<OffloadQueueInfo | null>(null);
   const [offloadLoadError, setOffloadLoadError] = useState<string | null>(null);
+  const [nimbusDecisionsOpen, setNimbusDecisionsOpen] = useState(false);
 
   // Loaded on its own so a failure here costs the offload panel, not the whole
   // routes table. Refreshed after the edits that can change whether a stored
@@ -836,7 +843,8 @@ export function ProviderRoutesTab() {
     [routes, selectedModel],
   );
   const selectedQuotaRoutes = useMemo(
-    () => selectedRoutes.filter((route) => route.route_type === 'quota'),
+    () =>
+      selectedRoutes.filter((route) => route.route_type === 'quota' && !usesNimbusAdmission(route)),
     [selectedRoutes],
   );
   const selectedOffload = useMemo(
@@ -926,6 +934,41 @@ export function ProviderRoutesTab() {
   const strategy = selectedRoutes[0]?.strategy ?? 'fixed';
   const isRoutewise = strategy === 'routewise';
   const isFixed = strategy === 'fixed';
+  const isNimbus = strategy === 'nimbus';
+  const usesRoutewise = isRoutewise || isNimbus;
+  const nimbusLocalRoutes = useMemo(
+    () =>
+      isNimbus
+        ? selectedRoutes.filter((route) => usesNimbusAdmission(route))
+        : EMPTY_PROVIDER_ROUTES,
+    [isNimbus, selectedRoutes],
+  );
+  const nimbusRemoteRoutes = useMemo(
+    () =>
+      isNimbus
+        ? selectedRoutes.filter((route) => !usesNimbusAdmission(route))
+        : EMPTY_PROVIDER_ROUTES,
+    [isNimbus, selectedRoutes],
+  );
+  const nimbusShowLocalWeights = useMemo(
+    () =>
+      isNimbus &&
+      (nimbusLocalRoutes.length > 1 ||
+        nimbusLocalRoutes.some((route) => {
+          const rw = routeWeightByKey.get(
+            routeWeightKey({ model_id: route.model_id, endpoint_id: route.endpoint_id }),
+          );
+          return (
+            (rw?.effective_weight ?? route.effective_weight) !== 1 || rw?.override_weight != null
+          );
+        })),
+    [isNimbus, nimbusLocalRoutes, routeWeightByKey],
+  );
+  const gridColumns =
+    'lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)]';
+  const nimbusLocalGridColumns = nimbusShowLocalWeights
+    ? 'lg:grid-cols-[minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(120px,.7fr)]'
+    : 'lg:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)_minmax(96px,.6fr)_minmax(120px,.7fr)]';
   // A router only the model catalog sets (`nimbus`): shown as it is, and the
   // policy is not switched from here, since nothing here could switch it back.
   const catalogRouter = isProviderRouteStrategy(strategy) ? null : strategy;
@@ -940,8 +983,7 @@ export function ProviderRoutesTab() {
     selectedRoutes.length > 0 &&
     (selectedOffload !== null ||
       (isFixed && (selectedRoutes.length > 1 || offloadLoadError !== null)));
-  const createStrategy = creatingModel ? newModelStrategy : strategy;
-  const createIsRoutewise = createStrategy === 'routewise';
+  const createIsRoutewise = creatingModel ? newModelStrategy === 'routewise' : usesRoutewise;
   const createRouteTypeOptions = useMemo(
     () => routeTypeOptionsForStrategy(createIsRoutewise),
     [createIsRoutewise],
@@ -1542,7 +1584,7 @@ export function ProviderRoutesTab() {
         customOpenRouterProvider: '',
         openRouterSort: '',
         baseUrl: '',
-        deploymentType: 'auto',
+        deploymentType: creatingModel || !isNimbus ? 'auto' : 'provider_api',
         apiKeyId: '',
         providerModelId: '',
       }));
@@ -1569,6 +1611,8 @@ export function ProviderRoutesTab() {
     createOpenRouterProviderOptions,
     createProviderOptions,
     createTargetRoutes,
+    creatingModel,
+    isNimbus,
   ]);
 
   const updateRoute = useCallback((updated: ProviderRoute) => {
@@ -1635,6 +1679,7 @@ export function ProviderRoutesTab() {
         : OPENROUTER_PROVIDER_AUTO;
     setCreateForm({
       ...emptyCreateForm,
+      deploymentType: isNimbus ? 'provider_api' : emptyCreateForm.deploymentType,
       upstreamProvider: firstProvider?.provider ?? '',
       openRouterProvider: nextOpenRouterProvider,
       customOpenRouterProvider: '',
@@ -1854,6 +1899,8 @@ export function ProviderRoutesTab() {
       }
       if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
       updateRoute(updated);
+      dropConcurrencyDraft(routeKey(target));
+      dropConcurrencyDraft(routeKey(updated));
       setEditingRoute(null);
       toast.success('Provider route updated');
     };
@@ -1984,22 +2031,29 @@ export function ProviderRoutesTab() {
     setWeightsError(null);
     setDraftConcurrencyLimits({});
     setConcurrencyErrors({});
+    setNimbusDecisionsOpen(false);
   };
 
-  // Fixed weights: only real changes count, and an invalid draft is one, so
-  // Save can say what to fix. A deleted route shows no weight to edit.
-  const weightChanges = isRoutewise
-    ? []
-    : selectedRoutes.flatMap((route) => {
-        if (route.removed) return [];
-        const key = weightKeyFor(route);
-        const draft = draftWeights[key];
-        if (draft === undefined) return [];
-        const before = effectiveWeightFor(route);
-        const parsed = parseWeightDraft(draft);
-        if (parsed !== null && parsed === before) return [];
-        return [{ route, key, before, parsed }];
-      });
+  // Fixed weights (and multi-engine Nimbus local weights): only real changes
+  // count, and an invalid draft is one, so Save can say what to fix. A deleted
+  // route shows no weight to edit.
+  const weightEditableRoutes = isRoutewise
+    ? EMPTY_PROVIDER_ROUTES
+    : isNimbus
+      ? nimbusShowLocalWeights
+        ? nimbusLocalRoutes
+        : EMPTY_PROVIDER_ROUTES
+      : selectedRoutes;
+  const weightChanges = weightEditableRoutes.flatMap((route) => {
+    if (route.removed) return [];
+    const key = weightKeyFor(route);
+    const draft = draftWeights[key];
+    if (draft === undefined) return [];
+    const before = effectiveWeightFor(route);
+    const parsed = parseWeightDraft(draft);
+    if (parsed !== null && parsed === before) return [];
+    return [{ route, key, before, parsed }];
+  });
 
   // A runtime OpenRouter concurrency limit, edited in its own row.
   const concurrencyDraftFor = (route: ProviderRoute) => {
@@ -2011,7 +2065,7 @@ export function ProviderRoutesTab() {
     return { changed: parsed === null || parsed !== route.concurrency_limit, parsed };
   };
   const limitsChanged =
-    isRoutewise &&
+    usesRoutewise &&
     selectedRoutes.some(
       (route) =>
         !route.removed && canEditConcurrencyLimit(route) && concurrencyDraftFor(route).changed,
@@ -2090,6 +2144,10 @@ export function ProviderRoutesTab() {
     const runtime = route.source === 'runtime';
     const lastRoute = selectedRoutes.filter((item) => !item.removed).length === 1;
     const removesModel = !runtime && lastRoute;
+    const restoredSettings =
+      isNimbus && !(usesNimbusAdmission(route) && nimbusShowLocalWeights)
+        ? 'saved settings'
+        : 'edits and weight';
     confirmation.request({
       title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
       body: (
@@ -2100,7 +2158,7 @@ export function ProviderRoutesTab() {
               : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
             : lastRoute
               ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
-              : 'It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its edits and weight. Reset config is different: it only discards edits.'}
+              : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
         </p>
       ),
       confirmLabel: 'Delete',
@@ -2354,6 +2412,398 @@ export function ProviderRoutesTab() {
     if (failure) setConcurrencyErrors((current) => ({ ...current, [key]: failure }));
   };
 
+  const renderRouteRow = (
+    route: ProviderRoute,
+    options: {
+      columns: string;
+      showCandidate: boolean;
+      metricColumn: 'none' | 'limit' | 'weight';
+    },
+  ) => {
+    const key = routeKey(route);
+    const isEditing = editingRoute ? routeKey(editingRoute) === key : false;
+    const targetProvider = routePrimaryProvider(route);
+    const targetUpstreamProvider = routePrimaryUpstreamProvider(route);
+    const targetOpenRouterProvider = routeOpenRouterProvider(route);
+    const weightKey = routeWeightKey({
+      model_id: route.model_id,
+      endpoint_id: route.endpoint_id,
+    });
+    const routeWeight = routeWeightByKey.get(weightKey);
+    const yamlWeight = routeWeight?.yaml_weight ?? route.yaml_weight;
+    const effectiveWeight = routeWeight?.effective_weight ?? route.effective_weight;
+    const draftWeight = draftWeights[weightKey] ?? formatWeight(effectiveWeight);
+    const draftWeightInvalid = parseWeightDraft(draftWeight) === null;
+    const weightChanged = weightChanges.some((change) => change.key === weightKey);
+    const isSavingWeight = savingWeightKey === weightKey;
+    const hasWeightOverride = routeWeight?.override_weight != null;
+    const routeRemoved = route.removed === true;
+    // Disabled by its flag, or by a weight of 0 (how Disable worked
+    // before the flag): either way routing sends it nothing.
+    const routeDisabled = route.disabled === true || effectiveWeight <= 0;
+    const canDisableRoute = !routeRemoved && !routeDisabled;
+    // A weight of 0 from models.yaml is not something Enable can undo.
+    const canEnableRoute =
+      !routeRemoved && (route.disabled === true || routeWeight?.override_weight === 0);
+    const isToggling = togglingKey === key;
+    const editableConcurrencyLimit = canEditConcurrencyLimit(route);
+    const draftConcurrencyLimit =
+      draftConcurrencyLimits[key] ?? String(route.concurrency_limit ?? '');
+    const concurrencyLimitChanged = concurrencyDraftFor(route).changed;
+    const isOffloadRoute = selectedOffload?.route_id === route.route_id;
+
+    return (
+      <div
+        key={key}
+        className={`grid gap-3 px-4 py-4 ${options.columns} ${
+          isEditing ? 'bg-gray-50' : 'bg-white'
+        }`}
+      >
+        {options.showCandidate && (
+          <div className="min-w-0">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+              Candidate
+            </div>
+            <div className="font-medium text-gray-900">{route.route_type}</div>
+            <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-400">
+              {route.endpoint_id}
+            </div>
+          </div>
+        )}
+        <div className="min-w-0">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            Target
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-gray-800">
+            <span>{providerLabel(providerSelectBaseOptions, targetProvider)}</span>
+            {targetProvider !== targetUpstreamProvider && (
+              <>
+                <span className="text-gray-300">→</span>
+                <span>{providerLabel(providerSelectBaseOptions, targetUpstreamProvider)}</span>
+              </>
+            )}
+          </div>
+          {!options.showCandidate && (
+            <div className="mt-0.5 break-all font-mono text-[11px] leading-5 text-gray-400">
+              {route.endpoint_id}
+            </div>
+          )}
+          {targetUpstreamProvider === 'openrouter' && targetOpenRouterProvider && (
+            <div className="mt-1 text-[11px] leading-5 text-gray-500">
+              OpenRouter provider:{' '}
+              {openRouterProviderLabel(openRouterSelectOptions, targetOpenRouterProvider)}
+            </div>
+          )}
+          {targetUpstreamProvider === 'openrouter' && !targetOpenRouterProvider && (
+            <div className="mt-1 text-[11px] leading-5 text-gray-500">
+              OpenRouter routing:{' '}
+              {route.openrouter_sort ? `Sort by ${route.openrouter_sort}` : 'Auto'}
+            </div>
+          )}
+          <div className="mt-1 break-all text-[11px] leading-5 text-gray-400">{route.base_url}</div>
+          <div className="mt-1 break-all font-mono text-[12px] leading-5 text-gray-600">
+            {route.provider_model_id ?? '—'}
+          </div>
+        </div>
+        <div className="min-w-0 text-gray-600">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            API key
+          </div>
+          <div className="break-words leading-5">{keyLabel(route)}</div>
+        </div>
+        {options.metricColumn !== 'none' && (
+          <div className="text-gray-600">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+              {options.metricColumn === 'limit' ? 'Limit' : 'Weight'}
+            </div>
+            {routeRemoved ? (
+              <div>—</div>
+            ) : options.metricColumn === 'limit' ? (
+              editableConcurrencyLimit ? (
+                <div>
+                  <input
+                    aria-label={`Concurrency limit for ${route.endpoint_id}`}
+                    className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
+                      concurrencyLimitChanged ? 'border-amber-400' : 'border-gray-300'
+                    }`}
+                    disabled={confirmation.busy}
+                    min={1}
+                    step={1}
+                    type="number"
+                    value={draftConcurrencyLimit}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      // Typed back to what is saved, it is no draft: a
+                      // refresh of the saved limit shows through.
+                      setDraftConcurrencyLimits((current) => {
+                        const next = { ...current };
+                        if (value === String(route.concurrency_limit ?? '')) {
+                          delete next[key];
+                        } else next[key] = value;
+                        return next;
+                      });
+                    }}
+                  />
+                  <EditBar
+                    target={`${route.endpoint_id} concurrency limit`}
+                    changeCount={concurrencyLimitChanged ? 1 : 0}
+                    onCancel={() => discardConcurrencyLimit(route)}
+                    onSave={() => void saveConcurrencyLimit(route)}
+                    busy={confirmation.savingKey === `${route.endpoint_id} concurrency limit`}
+                    held={confirmation.busy}
+                    error={concurrencyErrors[key] ?? null}
+                    inPlace
+                  />
+                </div>
+              ) : route.route_type === 'quota' ? (
+                <RouteQuotaCell route={route} />
+              ) : (
+                <div>{routeLimitLabel(route)}</div>
+              )
+            ) : (
+              <div className="space-y-2">
+                <div className="text-[11px] leading-4 text-gray-400">
+                  Catalog {formatWeight(yamlWeight)} · Effective {formatWeight(effectiveWeight)}
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      aria-label={`Runtime weight for ${route.endpoint_id}`}
+                      aria-invalid={draftWeightInvalid || undefined}
+                      className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
+                        draftWeightInvalid
+                          ? 'border-red-400'
+                          : weightChanged
+                            ? 'border-amber-400'
+                            : 'border-gray-300'
+                      }`}
+                      disabled={confirmation.busy}
+                      min={0}
+                      step={0.1}
+                      type="number"
+                      value={draftWeight}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        // Typed back to the effective weight, it is no
+                        // draft: a refresh (a Reset, say) shows through.
+                        setDraftWeights((current) => {
+                          const next = { ...current };
+                          if (value === formatWeight(effectiveWeight)) {
+                            delete next[weightKey];
+                          } else next[weightKey] = value;
+                          return next;
+                        });
+                      }}
+                    />
+                    {hasWeightOverride ? (
+                      // The reset replaces the weight this row's draft
+                      // was typed against, so it waits for the draft.
+                      <button
+                        aria-label={`Clear ${route.endpoint_id} weight override`}
+                        type="button"
+                        disabled={confirmation.busy || weightChanged}
+                        title={weightChanged ? HELD_FOR_DRAFTS : undefined}
+                        onClick={() => void resetWeight(route)}
+                        className="h-8 rounded-md border border-gray-300 px-2 text-[12px] font-medium text-gray-600 disabled:opacity-50"
+                      >
+                        {isSavingWeight ? 'Resetting…' : 'Reset'}
+                      </button>
+                    ) : null}
+                  </div>
+                  {draftWeightInvalid && (
+                    <p className="mt-1 text-[11px] text-red-600">Enter a non-negative number.</p>
+                  )}
+                </div>
+                {isOffloadRoute && (
+                  // The weight still decides whether routing may use the
+                  // route at all (0 turns the offload off), but not how
+                  // much ordinary traffic it gets: none.
+                  <div className="text-[11px] leading-4 text-violet-700">
+                    Offload route: gets no ordinary traffic
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        <div>
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
+            Status
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {(routeRemoved || routeDisabled) && (
+              <span
+                className={
+                  routeRemoved
+                    ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
+                    : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+                }
+                title={inactiveRouteTitle(route)}
+              >
+                {routeRemoved ? 'Deleted' : 'Disabled'}
+              </span>
+            )}
+            <span
+              className={
+                overrideNotApplied(route)
+                  ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
+                  : route.source === 'override'
+                    ? 'inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
+                    : route.source === 'runtime'
+                      ? 'inline-flex rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700'
+                      : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+              }
+              title={
+                !routeRemoved && overrideNotApplied(route)
+                  ? 'The saved override failed to apply at startup, so the config default shown here is serving. Edit the route or reset its config.'
+                  : undefined
+              }
+            >
+              {sourceLabel(route)}
+            </span>
+            {isOffloadRoute && selectedOffload && (
+              <span
+                className={
+                  selectedOffload.active
+                    ? 'inline-flex rounded bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700'
+                    : 'inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
+                }
+                title={
+                  selectedOffload.active
+                    ? `Takes requests that waited ${selectedOffload.wait_seconds}s for a slot or a first token, and serves as the last resort`
+                    : (selectedOffload.inactive_reason ?? undefined)
+                }
+                data-testid={`offload-badge-${route.route_id}`}
+              >
+                Offload
+              </span>
+            )}
+            {route.batch_allowed !== undefined &&
+              (route.batch_allowed || route.batch_allowed_choice === false) && (
+                <span
+                  className={
+                    route.batch_allowed
+                      ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
+                      : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+                  }
+                  title={batchTitle(route)}
+                  data-testid={`batch-badge-${route.route_id}`}
+                >
+                  {route.batch_allowed ? 'Batch' : 'No batch'}
+                </span>
+              )}
+            {route.capabilities_overridden && route.capabilities_baseline && (
+              <span
+                className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
+                title={`Set in the console. ${capabilityDefaultsLabel(route)}: ${describeCapabilities(route.capabilities_baseline)}`}
+              >
+                Capabilities edited
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-start justify-end gap-1 justify-self-end">
+          {routeRemoved ? (
+            <button
+              type="button"
+              onClick={() => void restoreRoute(route)}
+              disabled={confirmation.busy}
+              className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+            >
+              {deletingKey === key ? 'Restoring…' : 'Restore'}
+            </button>
+          ) : (
+            <>
+              {route.source === 'override' && (
+                <button
+                  type="button"
+                  onClick={() => confirmResetYaml(route)}
+                  disabled={confirmation.busy}
+                  className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+                >
+                  {resettingKey === key ? 'Resetting...' : 'Reset config'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingRoute(route);
+                  setRouteEditError(null);
+                  setAddingRoute(false);
+                  setCreatingModel(false);
+                }}
+                disabled={confirmation.busy}
+                className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+              >
+                Edit
+              </button>
+              {route.batch_allowed !== undefined && (
+                <button
+                  type="button"
+                  onClick={() => setRouteBatch(route, !route.batch_allowed)}
+                  disabled={confirmation.busy}
+                  title={batchTitle(route)}
+                  aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
+                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                >
+                  {batchKey === key
+                    ? 'Saving…'
+                    : route.batch_allowed
+                      ? 'Stop batch'
+                      : 'Allow batch'}
+                </button>
+              )}
+              {route.batch_allowed_choice != null && (
+                <button
+                  type="button"
+                  onClick={() => setRouteBatch(route, null)}
+                  disabled={confirmation.busy}
+                  title={`Follow the route's locality: ${
+                    route.batch_allowed_default
+                      ? "it is one of the gateway's own servers, so batch work may use it"
+                      : "it is not one of the gateway's own servers, so batch work may not use it"
+                  }.`}
+                  aria-label={`Batch default for ${route.route_id}`}
+                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
+                >
+                  Batch default
+                </button>
+              )}
+              {canDisableRoute && (
+                <button
+                  type="button"
+                  onClick={() => void setRouteDisabled(route, true)}
+                  disabled={confirmation.busy}
+                  className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                >
+                  {isToggling ? 'Disabling...' : 'Disable'}
+                </button>
+              )}
+              {canEnableRoute && (
+                <button
+                  type="button"
+                  onClick={() => void setRouteDisabled(route, false)}
+                  disabled={confirmation.busy}
+                  className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+                >
+                  {isToggling ? 'Enabling...' : 'Enable'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => confirmDeleteRoute(route)}
+                disabled={confirmation.busy}
+                className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+              >
+                {deletingKey === key ? 'Deleting…' : 'Delete'}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -2430,16 +2880,18 @@ export function ProviderRoutesTab() {
               strategyChanged ? '!border-amber-400' : ''
             }`}
           />
-          <button
-            type="button"
-            onClick={openAddForm}
-            disabled={
-              !selectedModel || loading || providerOptions.length === 0 || confirmation.busy
-            }
-            className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-2 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            Add provider
-          </button>
+          {!isNimbus && (
+            <button
+              type="button"
+              onClick={openAddForm}
+              disabled={
+                !selectedModel || loading || providerOptions.length === 0 || confirmation.busy
+              }
+              className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-2 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Add provider
+            </button>
+          )}
           <button
             type="button"
             onClick={openCreateModelForm}
@@ -2494,11 +2946,11 @@ export function ProviderRoutesTab() {
         <RoutewiseDecisionsPanel modelId={selectedModel} quotaRoutes={selectedQuotaRoutes} />
       )}
 
-      {!isRoutewise && selectedRoutes.length > 0 && (
+      {!isRoutewise && !isNimbus && selectedRoutes.length > 0 && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <p className="text-[12px] text-gray-500" data-testid="route-weights-note">
             {catalogRouter
-              ? catalogRouterWeightsNote(catalogRouter, selectedModel)
+              ? catalogRouterNote(catalogRouter, selectedModel)
               : `Fixed weights decide each route's share of ${selectedModel}'s requests.`}
           </p>
         </div>
@@ -2512,415 +2964,171 @@ export function ProviderRoutesTab() {
         <div className="py-24 text-center">
           <p className="text-[13px] text-gray-400">No provider routes available.</p>
         </div>
+      ) : isNimbus ? (
+        <div className="space-y-4">
+          <section
+            data-testid="nimbus-local-card"
+            className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
+              weightsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[14px] font-semibold text-gray-900">Local</h3>
+                <span className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-700">
+                  Nimbus
+                </span>
+              </div>
+            </div>
+            {nimbusLocalRoutes.length === 0 ? (
+              <div className="px-4 py-6 text-center text-[13px] text-gray-400">
+                No local routes configured.
+              </div>
+            ) : (
+              <>
+                <div
+                  className={`hidden ${nimbusLocalGridColumns} gap-3 bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid`}
+                >
+                  <div>Target</div>
+                  <div>API key</div>
+                  {nimbusShowLocalWeights && <div>Weight</div>}
+                  <div>Status</div>
+                  <div className="text-right">Actions</div>
+                </div>
+                <div className="divide-y divide-gray-100">
+                  {nimbusLocalRoutes.map((route) =>
+                    renderRouteRow(route, {
+                      columns: nimbusLocalGridColumns,
+                      showCandidate: false,
+                      metricColumn: nimbusShowLocalWeights ? 'weight' : 'none',
+                    }),
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+
+          {nimbusShowLocalWeights && (
+            <EditBar
+              target={`${selectedModel} weights`}
+              changeCount={weightChanges.length}
+              onCancel={discardWeights}
+              onSave={() => void saveWeights()}
+              busy={confirmation.savingKey === `${selectedModel} weights`}
+              held={confirmation.busy}
+              error={weightsError}
+              sticky
+              inPlace
+            />
+          )}
+
+          <section
+            data-testid="nimbus-remote-card"
+            className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
+              limitsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[14px] font-semibold text-gray-900">Remote</h3>
+                <span className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-700">
+                  RouteWise
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={openAddForm}
+                disabled={
+                  !selectedModel || loading || providerOptions.length === 0 || confirmation.busy
+                }
+                className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Add provider
+              </button>
+            </div>
+            {nimbusRemoteRoutes.length === 0 ? (
+              <div className="px-4 py-6 text-center text-[13px] text-gray-400">
+                No remote providers configured.
+              </div>
+            ) : (
+              <>
+                <div
+                  className={`hidden ${gridColumns} gap-3 bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid`}
+                >
+                  <div>Candidate</div>
+                  <div>Target</div>
+                  <div>API key</div>
+                  <div>Limit</div>
+                  <div>Status</div>
+                  <div className="text-right">Actions</div>
+                </div>
+                <div className="divide-y divide-gray-100">
+                  {nimbusRemoteRoutes.map((route) =>
+                    renderRouteRow(route, {
+                      columns: gridColumns,
+                      showCandidate: true,
+                      metricColumn: 'limit',
+                    }),
+                  )}
+                </div>
+              </>
+            )}
+
+            <div className="border-t border-gray-100">
+              <button
+                type="button"
+                aria-expanded={nimbusDecisionsOpen}
+                onClick={() => setNimbusDecisionsOpen((open) => !open)}
+                className="flex w-full items-center justify-between gap-2 bg-gray-50/70 px-4 py-2.5 text-left text-[13px] font-medium text-gray-800 transition hover:bg-gray-50"
+              >
+                <span className="flex items-center gap-2">
+                  <span aria-hidden className="text-[11px] text-gray-400">
+                    {nimbusDecisionsOpen ? '▾' : '▸'}
+                  </span>
+                  <span>RouteWise decisions</span>
+                </span>
+              </button>
+              {nimbusDecisionsOpen && (
+                <div className="border-t border-gray-100">
+                  <RoutewiseDecisionsPanel
+                    modelId={selectedModel}
+                    quotaRoutes={selectedQuotaRoutes}
+                    embedded
+                  />
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
       ) : (
         <div
           className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
             weightsChanged || limitsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
           }`}
         >
-          <div className="hidden grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)] gap-3 rounded-t-lg bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid">
+          <div
+            className={`hidden ${gridColumns} gap-3 rounded-t-lg bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid`}
+          >
             <div>Candidate</div>
             <div>Target</div>
             <div>API key</div>
-            <div>{routeLimitHeading(isRoutewise)}</div>
+            <div>{isRoutewise ? 'Limit' : 'Weight'}</div>
             <div>Status</div>
             <div className="text-right">Actions</div>
           </div>
           <div className="divide-y divide-gray-100">
-            {selectedRoutes.map((route) => {
-              const key = routeKey(route);
-              const isEditing = editingRoute ? routeKey(editingRoute) === key : false;
-              const targetProvider = routePrimaryProvider(route);
-              const targetUpstreamProvider = routePrimaryUpstreamProvider(route);
-              const targetOpenRouterProvider = routeOpenRouterProvider(route);
-              const weightKey = routeWeightKey({
-                model_id: route.model_id,
-                endpoint_id: route.endpoint_id,
-              });
-              const routeWeight = routeWeightByKey.get(weightKey);
-              const yamlWeight = routeWeight?.yaml_weight ?? route.yaml_weight;
-              const effectiveWeight = routeWeight?.effective_weight ?? route.effective_weight;
-              const draftWeight = draftWeights[weightKey] ?? formatWeight(effectiveWeight);
-              const draftWeightInvalid = parseWeightDraft(draftWeight) === null;
-              const weightChanged = weightChanges.some((change) => change.key === weightKey);
-              const isSavingWeight = savingWeightKey === weightKey;
-              const hasWeightOverride = routeWeight?.override_weight != null;
-              const routeRemoved = route.removed === true;
-              // Disabled by its flag, or by a weight of 0 (how Disable worked
-              // before the flag): either way routing sends it nothing.
-              const routeDisabled = route.disabled === true || effectiveWeight <= 0;
-              const canDisableRoute = !routeRemoved && !routeDisabled;
-              // A weight of 0 from models.yaml is not something Enable can undo.
-              const canEnableRoute =
-                !routeRemoved && (route.disabled === true || routeWeight?.override_weight === 0);
-              const isToggling = togglingKey === key;
-              const editableConcurrencyLimit = canEditConcurrencyLimit(route);
-              const draftConcurrencyLimit =
-                draftConcurrencyLimits[key] ?? String(route.concurrency_limit ?? '');
-              const concurrencyLimitChanged = concurrencyDraftFor(route).changed;
-              const isOffloadRoute = selectedOffload?.route_id === route.route_id;
-              return (
-                <div
-                  key={key}
-                  className={`grid gap-3 px-4 py-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(96px,.6fr)] ${
-                    isEditing ? 'bg-gray-50' : 'bg-white'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
-                      Candidate
-                    </div>
-                    <div className="font-medium text-gray-900">{route.route_type}</div>
-                    <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-400">
-                      {route.endpoint_id}
-                    </div>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
-                      Target
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-gray-800">
-                      <span>{providerLabel(providerSelectBaseOptions, targetProvider)}</span>
-                      {targetProvider !== targetUpstreamProvider && (
-                        <>
-                          <span className="text-gray-300">→</span>
-                          <span>
-                            {providerLabel(providerSelectBaseOptions, targetUpstreamProvider)}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    {targetUpstreamProvider === 'openrouter' && targetOpenRouterProvider && (
-                      <div className="mt-1 text-[11px] leading-5 text-gray-500">
-                        OpenRouter provider:{' '}
-                        {openRouterProviderLabel(openRouterSelectOptions, targetOpenRouterProvider)}
-                      </div>
-                    )}
-                    {targetUpstreamProvider === 'openrouter' && !targetOpenRouterProvider && (
-                      <div className="mt-1 text-[11px] leading-5 text-gray-500">
-                        OpenRouter routing:{' '}
-                        {route.openrouter_sort ? `Sort by ${route.openrouter_sort}` : 'Auto'}
-                      </div>
-                    )}
-                    <div className="mt-1 break-all text-[11px] leading-5 text-gray-400">
-                      {route.base_url}
-                    </div>
-                    <div className="mt-1 break-all font-mono text-[12px] leading-5 text-gray-600">
-                      {route.provider_model_id ?? '—'}
-                    </div>
-                  </div>
-                  <div className="min-w-0 text-gray-600">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
-                      API key
-                    </div>
-                    <div className="break-words leading-5">{keyLabel(route)}</div>
-                  </div>
-                  <div className="text-gray-600">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
-                      {routeLimitHeading(isRoutewise)}
-                    </div>
-                    {routeRemoved ? (
-                      <div>—</div>
-                    ) : isRoutewise ? (
-                      editableConcurrencyLimit ? (
-                        <div>
-                          <input
-                            aria-label={`Concurrency limit for ${route.endpoint_id}`}
-                            className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
-                              concurrencyLimitChanged ? 'border-amber-400' : 'border-gray-300'
-                            }`}
-                            disabled={confirmation.busy}
-                            min={1}
-                            step={1}
-                            type="number"
-                            value={draftConcurrencyLimit}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              // Typed back to what is saved, it is no draft: a
-                              // refresh of the saved limit shows through.
-                              setDraftConcurrencyLimits((current) => {
-                                const next = { ...current };
-                                if (value === String(route.concurrency_limit ?? '')) {
-                                  delete next[key];
-                                } else next[key] = value;
-                                return next;
-                              });
-                            }}
-                          />
-                          <EditBar
-                            target={`${route.endpoint_id} concurrency limit`}
-                            changeCount={concurrencyLimitChanged ? 1 : 0}
-                            onCancel={() => discardConcurrencyLimit(route)}
-                            onSave={() => void saveConcurrencyLimit(route)}
-                            busy={
-                              confirmation.savingKey === `${route.endpoint_id} concurrency limit`
-                            }
-                            held={confirmation.busy}
-                            error={concurrencyErrors[key] ?? null}
-                            inPlace
-                          />
-                        </div>
-                      ) : route.route_type === 'quota' ? (
-                        <RouteQuotaCell route={route} />
-                      ) : (
-                        <div>{routeLimitLabel(route, isRoutewise)}</div>
-                      )
-                    ) : (
-                      <div className="space-y-2">
-                        <div className="text-[11px] leading-4 text-gray-400">
-                          Catalog {formatWeight(yamlWeight)} · Effective{' '}
-                          {formatWeight(effectiveWeight)}
-                        </div>
-                        <div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <input
-                              aria-label={`Runtime weight for ${route.endpoint_id}`}
-                              aria-invalid={draftWeightInvalid || undefined}
-                              className={`h-8 w-20 rounded-md border px-2 text-right text-[13px] text-gray-900 ${
-                                draftWeightInvalid
-                                  ? 'border-red-400'
-                                  : weightChanged
-                                    ? 'border-amber-400'
-                                    : 'border-gray-300'
-                              }`}
-                              disabled={confirmation.busy}
-                              min={0}
-                              step={0.1}
-                              type="number"
-                              value={draftWeight}
-                              onChange={(event) => {
-                                const value = event.target.value;
-                                // Typed back to the effective weight, it is no
-                                // draft: a refresh (a Reset, say) shows through.
-                                setDraftWeights((current) => {
-                                  const next = { ...current };
-                                  if (value === formatWeight(effectiveWeight)) {
-                                    delete next[weightKey];
-                                  } else next[weightKey] = value;
-                                  return next;
-                                });
-                              }}
-                            />
-                            {hasWeightOverride ? (
-                              // The reset replaces the weight this row's draft
-                              // was typed against, so it waits for the draft.
-                              <button
-                                aria-label={`Clear ${route.endpoint_id} weight override`}
-                                type="button"
-                                disabled={confirmation.busy || weightChanged}
-                                title={weightChanged ? HELD_FOR_DRAFTS : undefined}
-                                onClick={() => void resetWeight(route)}
-                                className="h-8 rounded-md border border-gray-300 px-2 text-[12px] font-medium text-gray-600 disabled:opacity-50"
-                              >
-                                {isSavingWeight ? 'Resetting…' : 'Reset'}
-                              </button>
-                            ) : null}
-                          </div>
-                          {draftWeightInvalid && (
-                            <p className="mt-1 text-[11px] text-red-600">
-                              Enter a non-negative number.
-                            </p>
-                          )}
-                        </div>
-                        {isOffloadRoute && (
-                          // The weight still decides whether routing may use the
-                          // route at all (0 turns the offload off), but not how
-                          // much ordinary traffic it gets: none.
-                          <div className="text-[11px] leading-4 text-violet-700">
-                            Offload route: gets no ordinary traffic
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <div>
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 lg:hidden">
-                      Status
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {(routeRemoved || routeDisabled) && (
-                        <span
-                          className={
-                            routeRemoved
-                              ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
-                              : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                          }
-                          title={
-                            routeRemoved
-                              ? 'Deleted from this deployment: it serves nothing and stays deleted after restarts. Restore brings it back with its edits and weight.'
-                              : route.disabled
-                                ? 'Disabled: kept with its weight, but no request, retry, fallback or offload goes to it.'
-                                : 'Its weight is 0, so routing sends it nothing.'
-                          }
-                        >
-                          {routeRemoved ? 'Deleted' : 'Disabled'}
-                        </span>
-                      )}
-                      <span
-                        className={
-                          overrideNotApplied(route)
-                            ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
-                            : route.source === 'override'
-                              ? 'inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
-                              : route.source === 'runtime'
-                                ? 'inline-flex rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700'
-                                : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                        }
-                        title={
-                          !routeRemoved && overrideNotApplied(route)
-                            ? 'The saved override failed to apply at startup, so the config default shown here is serving. Edit the route or reset its config.'
-                            : undefined
-                        }
-                      >
-                        {sourceLabel(route)}
-                      </span>
-                      {isOffloadRoute && selectedOffload && (
-                        <span
-                          className={
-                            selectedOffload.active
-                              ? 'inline-flex rounded bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700'
-                              : 'inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
-                          }
-                          title={
-                            selectedOffload.active
-                              ? `Takes requests that waited ${selectedOffload.wait_seconds}s for a slot or a first token, and serves as the last resort`
-                              : (selectedOffload.inactive_reason ?? undefined)
-                          }
-                          data-testid={`offload-badge-${route.route_id}`}
-                        >
-                          Offload
-                        </span>
-                      )}
-                      {route.batch_allowed !== undefined &&
-                        (route.batch_allowed || route.batch_allowed_choice === false) && (
-                          <span
-                            className={
-                              route.batch_allowed
-                                ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
-                                : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                            }
-                            title={batchTitle(route)}
-                            data-testid={`batch-badge-${route.route_id}`}
-                          >
-                            {route.batch_allowed ? 'Batch' : 'No batch'}
-                          </span>
-                        )}
-                      {route.capabilities_overridden && route.capabilities_baseline && (
-                        <span
-                          className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
-                          title={`Set in the console. ${capabilityDefaultsLabel(route)}: ${describeCapabilities(route.capabilities_baseline)}`}
-                        >
-                          Capabilities edited
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-start justify-end gap-1 justify-self-end">
-                    {routeRemoved ? (
-                      <button
-                        type="button"
-                        onClick={() => void restoreRoute(route)}
-                        disabled={confirmation.busy}
-                        className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                      >
-                        {deletingKey === key ? 'Restoring…' : 'Restore'}
-                      </button>
-                    ) : (
-                      <>
-                        {route.source === 'override' && (
-                          <button
-                            type="button"
-                            onClick={() => confirmResetYaml(route)}
-                            disabled={confirmation.busy}
-                            className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
-                          >
-                            {resettingKey === key ? 'Resetting...' : 'Reset config'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingRoute(route);
-                            setRouteEditError(null);
-                            setAddingRoute(false);
-                            setCreatingModel(false);
-                          }}
-                          disabled={confirmation.busy}
-                          className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                        >
-                          Edit
-                        </button>
-                        {route.batch_allowed !== undefined && (
-                          <button
-                            type="button"
-                            onClick={() => setRouteBatch(route, !route.batch_allowed)}
-                            disabled={confirmation.busy}
-                            title={batchTitle(route)}
-                            aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
-                            className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                          >
-                            {batchKey === key
-                              ? 'Saving…'
-                              : route.batch_allowed
-                                ? 'Stop batch'
-                                : 'Allow batch'}
-                          </button>
-                        )}
-                        {route.batch_allowed_choice != null && (
-                          <button
-                            type="button"
-                            onClick={() => setRouteBatch(route, null)}
-                            disabled={confirmation.busy}
-                            title={`Follow the route's locality: ${
-                              route.batch_allowed_default
-                                ? "it is one of the gateway's own servers, so batch work may use it"
-                                : "it is not one of the gateway's own servers, so batch work may not use it"
-                            }.`}
-                            aria-label={`Batch default for ${route.route_id}`}
-                            className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
-                          >
-                            Batch default
-                          </button>
-                        )}
-                        {canDisableRoute && (
-                          <button
-                            type="button"
-                            onClick={() => void setRouteDisabled(route, true)}
-                            disabled={confirmation.busy}
-                            className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
-                          >
-                            {isToggling ? 'Disabling...' : 'Disable'}
-                          </button>
-                        )}
-                        {canEnableRoute && (
-                          <button
-                            type="button"
-                            onClick={() => void setRouteDisabled(route, false)}
-                            disabled={confirmation.busy}
-                            className="rounded-md px-2 py-1 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                          >
-                            {isToggling ? 'Enabling...' : 'Enable'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => confirmDeleteRoute(route)}
-                          disabled={confirmation.busy}
-                          className="rounded-md px-2 py-1 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
-                        >
-                          {deletingKey === key ? 'Deleting…' : 'Delete'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+            {selectedRoutes.map((route) =>
+              renderRouteRow(route, {
+                columns: gridColumns,
+                showCandidate: true,
+                metricColumn: isRoutewise ? 'limit' : 'weight',
+              }),
+            )}
           </div>
         </div>
       )}
 
-      {!isRoutewise && (
+      {!usesRoutewise && (
         <EditBar
           target={`${selectedModel} weights`}
           changeCount={weightChanges.length}
@@ -3303,14 +3511,16 @@ export function ProviderRoutesTab() {
                 </div>
               </div>
 
-              <RouteDeploymentField
-                id="new-route-deployment-type"
-                value={createForm.deploymentType}
-                onChange={(deploymentType) =>
-                  setCreateForm((current) => ({ ...current, deploymentType }))
-                }
-                disabled={confirmation.busy}
-              />
+              {(creatingModel || !isNimbus) && (
+                <RouteDeploymentField
+                  id="new-route-deployment-type"
+                  value={createForm.deploymentType}
+                  onChange={(deploymentType) =>
+                    setCreateForm((current) => ({ ...current, deploymentType }))
+                  }
+                  disabled={confirmation.busy}
+                />
+              )}
 
               {createForm.upstreamProvider === 'openrouter' && (
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">

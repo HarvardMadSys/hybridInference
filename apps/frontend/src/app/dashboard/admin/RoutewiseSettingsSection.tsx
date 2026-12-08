@@ -43,23 +43,17 @@ function routesByModel(routes: ProviderRoute[]): Map<string, ProviderRoute[]> {
   return byModel;
 }
 
-/** The RouteWise models in `byModel`, sorted: a model is RouteWise when its routes carry that policy. */
+/** Models with a RouteWise router, including the cloud pool of a Nimbus model. */
 function routewiseModels(byModel: Map<string, ProviderRoute[]>): string[] {
   return [...byModel.entries()]
-    .filter(([, routes]) => routes.some((route) => route.strategy === 'routewise'))
+    .filter(([, routes]) =>
+      routes.some((route) => route.strategy === 'routewise' || route.strategy === 'nimbus'),
+    )
     .map(([modelId]) => modelId)
     .sort();
 }
 
-/**
- * Admin → Settings → Routing, under Advanced: the RouteWise
- * parameters and probes of one model, split out of Admin → Routing. Only
- * models whose routing policy is RouteWise are offered; the routes, their
- * limits and the policy stay on Routing, and the RouteWise decisions stay
- * there with them.
- *
- * Nothing loads until the section is first shown.
- */
+/** Advanced RouteWise parameters and probes load when these settings first open. */
 export function RoutewiseSettingsSection({
   onUnsavedChange,
   active = true,
@@ -104,7 +98,16 @@ export function RoutewiseSettingsSection({
 
   const byModel = useMemo(() => routesByModel(routes), [routes]);
   const models = useMemo(() => routewiseModels(byModel), [byModel]);
-  const selectedRoutes = useMemo(() => byModel.get(selectedModel) ?? [], [byModel, selectedModel]);
+  const probeRoutes = useMemo(
+    () =>
+      (byModel.get(selectedModel) ?? []).filter(
+        (route) =>
+          !route.removed &&
+          !route.disabled &&
+          !(route.strategy === 'nimbus' && route.admission === 'nimbus'),
+      ),
+    [byModel, selectedModel],
+  );
 
   const onEditingChange = useCallback((activePanel: boolean) => setEditing(activePanel), []);
 
@@ -127,7 +130,7 @@ export function RoutewiseSettingsSection({
 
       {!error && models.length === 0 ? (
         <AdminEmptyState title="No RouteWise models available.">
-          A model appears here once its routing policy on Admin → Routing is RouteWise.
+          Models using RouteWise or Nimbus appear here.
         </AdminEmptyState>
       ) : null}
 
@@ -159,7 +162,7 @@ export function RoutewiseSettingsSection({
 
           <RoutewiseSettingsPanel
             modelId={selectedModel}
-            endpoints={selectedRoutes.map((route) => ({
+            endpoints={probeRoutes.map((route) => ({
               endpointId: route.endpoint_id,
               label: `${route.route_type} · ${routeTargetLabel(route, providerOptions, openRouterOptions)}`,
             }))}

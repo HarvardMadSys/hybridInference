@@ -436,7 +436,13 @@ export function RoutewiseSettingsPanel({
       });
       if (!current()) return;
       const failed = response.results.filter((result) => !result.ok);
-      if (failed.length === 0) {
+      if (response.results.length === 0) {
+        setProbeBanner({
+          kind: 'error',
+          text: 'No probeable endpoints available',
+        });
+        toast.error('No probeable endpoints available');
+      } else if (failed.length === 0) {
         const count = response.results.length;
         setProbeBanner({
           kind: 'success',
