@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useMemo, useState, useEffect } from 'react';
+import { Suspense, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -14,6 +14,7 @@ import { AuthField, AuthLoading, AuthNotice } from '@/components/auth/AuthForm';
 import { PasswordInput } from '@/components/auth/PasswordInput';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
+import { useHydrated } from '@/lib/hooks/useHydrated';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,10 +42,7 @@ function ResetPasswordContent() {
   // The link the gateway refused: show recovery instead of a form that can
   // never succeed.
   const [linkRejected, setLinkRejected] = useState(false);
-  // The browser must not submit the form natively before React attaches its
-  // handler; until then the password fields stay disabled.
-  const [hydrated, setHydrated] = useState(false);
-  useEffect(() => setHydrated(true), []);
+  const hydrated = useHydrated();
   // The shared password rules and match check, rebuilt per translator so the
   // messages resolve through the same slots the signup form uses.
   const resetPasswordSchema = useMemo(() => {

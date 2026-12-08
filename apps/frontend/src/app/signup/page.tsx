@@ -29,6 +29,7 @@ import { PasswordInput, PasswordRules } from '@/components/auth/PasswordInput';
 import { PhoneAuthForm } from '@/components/auth/PhoneAuthForm';
 import { SignupDetailsHeading } from '@/components/auth/SignupDetailsHeading';
 import { TurnstileChallenge } from '@/components/auth/TurnstileChallenge';
+import { useHydrated } from '@/lib/hooks/useHydrated';
 
 /** The result's mark: a tick for an account that is ready, a clock for one in review. */
 function ResultIcon({ pending }: { pending: boolean }): JSX.Element {
@@ -102,6 +103,7 @@ function SignupContent() {
   const [consent, setConsent] = useState<ConsentProgress>(NO_CONSENT);
   const [method, setMethod] = useState<'email' | 'phone'>('email');
   const [isLoading, setIsLoading] = useState(false);
+  const hydrated = useHydrated();
   const [error, setError] = useState<string | null>(null);
   const [signupResult, setSignupResult] = useState<SignupResponse | null>(null);
   const turnstileTokenRef = useRef<string | null>(null);
@@ -358,6 +360,7 @@ function SignupContent() {
               className={errors.password?.message ? skin.inputError : skin.input}
               data-auth="control"
               autoComplete="new-password"
+              disabled={!hydrated}
               {...register('password')}
             />
           </AuthField>
@@ -372,6 +375,7 @@ function SignupContent() {
               className={errors.confirmPassword?.message ? skin.inputError : skin.input}
               data-auth="control"
               autoComplete="new-password"
+              disabled={!hydrated}
               {...register('confirmPassword')}
             />
           </AuthField>
@@ -435,7 +439,7 @@ function SignupContent() {
             type="submit"
             className={skin.submit}
             data-auth="submit"
-            disabled={isLoading}
+            disabled={isLoading || !hydrated}
             aria-busy={isLoading}
           >
             {isLoading && <Spinner />}

@@ -37,6 +37,7 @@ import { PasswordInput } from '@/components/auth/PasswordInput';
 import { ssoErrorMessage, ssoOnlyAfterLink, ssoStartFailure } from '@/components/auth/ssoMessages';
 import type { AccountSummary } from '@/lib/api/auth';
 import { userDisplayName } from '@/lib/utils/userLabel';
+import { useHydrated } from '@/lib/hooks/useHydrated';
 
 /**
  * The row of alternative links under a form. The page spaces it, because a
@@ -114,6 +115,7 @@ function LoginContent() {
   const [view, setView] = useState<'chooser' | 'form' | null>(null);
   const [method, setMethod] = useState<'email' | 'phone'>('email');
   const [isLoading, setIsLoading] = useState(false);
+  const hydrated = useHydrated();
   const [error, setError] = useState<string | null>(null);
   // Email of an unverified account that just failed to log in. When set, we
   // surface a "resend verification email" action so the user isn't dead-ended.
@@ -778,6 +780,7 @@ function LoginContent() {
               className={errors.password?.message ? skin.inputError : skin.input}
               data-auth="control"
               autoComplete="current-password"
+              disabled={!hydrated}
               {...register('password')}
             />
           </AuthField>
@@ -786,7 +789,7 @@ function LoginContent() {
             type="submit"
             className={skin.submit}
             data-auth="submit"
-            disabled={isLoading}
+            disabled={isLoading || !hydrated}
             aria-busy={isLoading}
           >
             {isLoading
