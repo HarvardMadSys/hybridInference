@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import hashlib
 import hmac
 import os
@@ -613,6 +614,16 @@ def _cursor_cipher() -> AESGCM:
             "unavailable",
             "Samples cannot be paged on this gateway right now.",
         ) from None
+    return _cipher_under(secret)
+
+
+@functools.lru_cache(maxsize=1)
+def _cipher_under(secret: str) -> AESGCM:
+    """The cursors' cipher under *secret*, kept while it is the secret in use.
+
+    Keyed by the secret itself, so a changed ``JWT_SECRET_KEY`` takes the
+    cached cipher's place at once.
+    """
     return AESGCM(hmac.new(secret.encode(), _CURSOR_KEY_LABEL, hashlib.sha256).digest())
 
 

@@ -218,6 +218,14 @@ sample first appears, which is when its first arm finished (the sample carries
 that arm's latency), and when a sample leaves a window of `hours` ending now.
 See section 10.
 
+Nor does it hide the order of the samples within a minute. The pages run in
+the store's exact `(created_at, id)` order, and each sample carries its row's
+`id`, a table-wide `BIGSERIAL` drawn at the sample's first write: the ids alone
+order samples within a minute, and the gaps between them count the results
+written for other experiments in between. A researcher who sends consented
+requests of their own at known times can use their samples as markers and
+bracket another sample's time inside its minute. See section 10.
+
 What a researcher's endpoint receives is set by the route's adapter. An
 OpenAI-compatible route, the only kind documented for researchers' endpoints,
 builds its body from a fixed list of fields (messages, the upstream model name,
@@ -235,6 +243,7 @@ openEval's end-to-end check asserts this against a fake endpoint.
 | An administrator's mistake | The policy holds on Admin saves; no `oe-` id can be created in Admin; a start asks for confirmation |
 | A code replayed across clients | Codes are bound to their client and callbacks; the exchange burns a mismatched code |
 | Re-identifying a sample by its time | Every answer dates samples to the minute, and the samples' cursor is sealed; a caller that polls still learns more (section 6) |
+| Ordering samples within a minute | Not bounded yet: the pages run in exact order and carry each sample's table-wide row id, so a researcher's own samples can bracket another's time inside its minute (section 6, open question 8) |
 
 ## 8. Console
 
@@ -302,3 +311,11 @@ spend moves by the user's own cost), results without text or ids, and a stop.
    leaves a window of `hours`, to within its polling interval (section 6). Not
    built: holding a sample back until its minute has passed, cutting the
    windows' edges to the minute, or limiting how often openEval may read.
+8. **Order within a minute.** The pages run in exact order and each sample
+   carries its table-wide row id, so a caller can order the samples of a
+   minute, count other experiments' results between them, and, with consented
+   requests of its own sent at known times, bracket a sample's time inside its
+   minute (section 6). Not built: an opaque per-sample id in place of the row
+   id in the research projection (openEval does not read `id`), and research
+   pages ordered by the minute and then by that id, which needs a keyset and
+   an index of their own.
