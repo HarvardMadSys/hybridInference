@@ -12,11 +12,15 @@ from decimal import Decimal
 import pytest
 import pytest_asyncio
 
+from serving.storage import experiment_store
 from serving.storage.erasure_fence import establish_erasure_fence, fence_account_digest
 from serving.storage.experiment_store import (
+    MAX_MINUTE_SAMPLES,
+    MAX_PAGE_SIZE,
     ArmOutcome,
     ExperimentResult,
     ExperimentStore,
+    MinuteSampleLimitReached,
     ShadowOutcome,
     purge_expired,
     result_experiment_ids,
@@ -620,6 +624,101 @@ async def test_samples_by_minute_narrow_by_outcome_version_and_window(world):
         assert await _by_minute(store, experiment_id, since=since, limit=limit) == later
     with pytest.raises(ValueError):
         await store.list_samples_by_minute(experiment_id, rank=_rank, since=HOUR, outcome="no")
+
+
+async def test_only_a_page_that_orders_a_minute_past_the_limit_is_refused(world, monkeypatch):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+    monkeypatch.setattr(experiment_store, "MAX_MINUTE_SAMPLES", 4)
+    # Minute 3 holds two samples, minute 2 five (two of whose shadows failed)
+    # and minute 1 one.
+    offsets = [
+        *(timedelta(minutes=3, seconds=second) for second in (10, 40)),
+        *(timedelta(minutes=2, seconds=second) for second in (5, 15, 25, 35, 45)),
+        timedelta(minutes=1, seconds=30),
+    ]
+    await _write_at(
+        store,
+        pool,
+        experiment_id,
+        offsets,
+        fields=lambda i: {
+            "primary": _ok(10),
+            "shadow": _shadow("error" if i in (3, 5) else "ok", latency=12),
+        },
+    )
+    full = HOUR + timedelta(minutes=2)
+    newest = (await _ordered(pool, experiment_id))[:2]
+
+    def read(**paging):
+        return store.list_samples_by_minute(experiment_id, rank=_rank, since=HOUR, **paging)
+
+    # Minute 3's pages come, though the row after them is minute 2's.
+    page, cursor = await read(limit=2)
+    assert [row["shadow_request_id"] for row in page] == newest
+    assert cursor is not None
+    first, cursor = await read(limit=1)
+    second, cursor = await read(limit=1, before=cursor)
+    assert [row["shadow_request_id"] for row in first + second] == newest
+    # The next page has to order minute 2, and so does any larger first page.
+    with pytest.raises(MinuteSampleLimitReached) as refused:
+        await read(limit=1, before=cursor)
+    assert (refused.value.minute, refused.value.most) == (full, 4)
+    for limit in (3, 50):
+        with pytest.raises(MinuteSampleLimitReached):
+            await read(limit=limit)
+    # As does a cursor within minute 2, whose minute is read whole.
+    async with pool.acquire() as conn:
+        within = await conn.fetchval(
+            "SELECT max(id) FROM experiment_results "
+            "WHERE experiment_id = $1 AND created_at >= $2 AND created_at < $3",
+            experiment_id,
+            full,
+            full + timedelta(minutes=1),
+        )
+    with pytest.raises(MinuteSampleLimitReached):
+        await read(limit=1, before=(full, within))
+    # Narrowed to fewer of minute 2's samples, or to a window after it, every page comes.
+    failed = await _ordered(pool, experiment_id, shadow_status="error")
+    assert len(failed) == 2
+    assert await _by_minute(store, experiment_id, since=HOUR, limit=1, outcome="shadow_failed") == (
+        failed
+    )
+    later = HOUR + timedelta(minutes=3)
+    assert await _by_minute(store, experiment_id, since=later, limit=1) == newest
+
+
+async def _fill_minute(pool, experiment_id: str, minute: datetime, first: int, last: int) -> None:
+    """Samples *first* to *last* spread over *minute*, written in one statement."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO experiment_results (created_at, experiment_id, experiment_version, "
+            "variant_kind, shadow_request_id, source_model, surface) "
+            "SELECT $2::timestamptz + (g % 60000) * interval '1 millisecond', $1, 1, "
+            "'engine', 'shd-' || g, 'model-a', 'chat' FROM generate_series($3::int, $4::int) AS g",
+            experiment_id,
+            minute,
+            first,
+            last,
+        )
+
+
+async def test_a_minute_at_the_limit_pages_whole_and_one_sample_more_is_refused(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+    minute = HOUR + timedelta(minutes=5)
+    await _fill_minute(pool, experiment_id, minute, 1, MAX_MINUTE_SAMPLES)
+
+    seen = await _by_minute(store, experiment_id, since=HOUR, limit=MAX_PAGE_SIZE)
+    assert len(seen) == MAX_MINUTE_SAMPLES
+    assert seen == await _ordered(pool, experiment_id)
+
+    await _fill_minute(pool, experiment_id, minute, MAX_MINUTE_SAMPLES + 1, MAX_MINUTE_SAMPLES + 1)
+    with pytest.raises(MinuteSampleLimitReached) as refused:
+        await store.list_samples_by_minute(experiment_id, rank=_rank, since=HOUR, limit=1)
+    assert refused.value.minute == minute
 
 
 async def test_spend_counts_the_utc_day_since_the_experiment_was_created(world):

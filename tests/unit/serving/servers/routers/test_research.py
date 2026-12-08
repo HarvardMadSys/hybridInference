@@ -80,6 +80,7 @@ from serving.servers.routers.research_schemas import (
     project_sample,
 )
 from serving.storage.base import SettingsLimitReached
+from serving.storage.experiment_store import MAX_MINUTE_SAMPLES, MinuteSampleLimitReached
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -1403,6 +1404,44 @@ async def test_without_a_jwt_secret_no_sample_is_read(api, monkeypatch):
     assert response.json()["error"]["type"] == "unavailable"
     api.store.list_samples_by_minute.assert_not_awaited()
     api.store.list_samples.assert_not_awaited()
+
+
+async def test_a_minute_too_full_to_order_answers_422_and_says_how_to_narrow(api):
+    api.seed(_experiment())
+    _page_through(api)
+    minute = datetime(2026, 12, 7, 12, 34, tzinfo=UTC)
+    api.store.list_samples_by_minute.side_effect = MinuteSampleLimitReached(
+        minute, MAX_MINUTE_SAMPLES
+    )
+
+    response = await api.client.get(PAIRS, headers=AUTH, params={"limit": 5})
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["type"] == "minute_sample_limit"
+    assert f"{MAX_MINUTE_SAMPLES:,}" in error["message"]
+    assert "2026-12-07 12:34 UTC" in error["message"]
+    assert "outcome or version" in error["message"]
+
+
+async def test_one_function_names_a_pages_samples_and_orders_them(api, monkeypatch):
+    api.seed(_experiment())
+    _store_holds(api, ONE_MINUTE)
+    derived: list[str] = []
+    real = research._sample_ids
+
+    def counted(experiment_id: str):
+        derived.append(experiment_id)
+        return real(experiment_id)
+
+    monkeypatch.setattr(research, "_sample_ids", counted)
+
+    response = await api.client.get(PAIRS, headers=AUTH, params={"limit": 50})
+
+    assert response.status_code == 200, response.text
+    assert derived == ["oe-study"]
+    ids = [sample["id"] for sample in response.json()["samples"]]
+    assert ids == sorted(ids, reverse=True)
 
 
 # -- the projections ----------------------------------------------------------

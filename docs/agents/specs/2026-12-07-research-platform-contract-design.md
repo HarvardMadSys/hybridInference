@@ -194,9 +194,10 @@ Cutting the field alone would not have done: the pairs cursor was the base64
 of the last sample's exact `created_at` and row id, so a caller paging with
 `limit=1` read every exact time from the cursors. `list_pairs` therefore takes
 a `Paging`. Admin keeps the default, `ADMIN_PAGING`, which pages by exact time
-and row id and writes the position as it is; the research router passes its
-own, which pages by the minute and the samples' opaque ids (below) and seals
-the position with AES-GCM:
+and row id and writes the position as it is. The research router builds its
+own for each page, from the function that names the page's samples, so that the
+names and the order agree; it pages by the minute and the samples' opaque ids
+(below) and seals the position with AES-GCM:
 
 - the key is the HMAC-SHA256 of `JWT_SECRET_KEY` under a label of its own,
   `hybridinference/research-samples-cursor/v1`, as the export links and the
@@ -241,17 +242,38 @@ the name.
 `ExperimentStore.list_samples_by_minute` pages in that order without a new
 column. In one read-only snapshot it reads the cursor's minute whole, then the
 newest rows older than it until the page is full, then the rest of the oldest
-minute those reach, all through `idx_experiment_results_experiment_time`, and
-sorts what it read by minute, id and row id. A page so reads at most two
-minutes beyond the rows it returns; but a minute holds every sample the
-experiment took in it, declined ones included, so at a high rate on a busy
-gateway a page reads many more rows than it returns, without their text. The
-other way, a stored random rank and the minute as columns under an index on
-`(experiment_id, minute, rank)`, would page in SQL alone, at the price of an
-index entry for every sample written, on the path of users' requests, for a
-read that runs when a researcher opens a page, and of a migration that fills
-both columns for the rows already stored. Should minutes grow too large to
-read whole, that index is the next step.
+minute the page needs, all through `idx_experiment_results_experiment_time`,
+and sorts what it read by minute, id and row id. Beyond the rows it returns, a
+page so reads the rest of its first and last minutes and one row to tell that
+more follow. But a minute holds every sample the experiment took in it,
+declined ones included, and paging through a minute of N samples, L at a time,
+reads and ranks the whole minute some N/L times, in the gateway's process.
+Against a local PostgreSQL 15, a page of 200 took 11 to 19 milliseconds within
+a minute of 2,000 samples, 24 to 32 within 5,000, 59 to 133 within 10,000 and
+134 to 208 within 20,000; hashing 20,000 row ids alone took 77. So a page
+orders no minute holding more than 5,000 samples that match its filters
+(`MAX_MINUTE_SAMPLES`). A page that needs a fuller one answers `422`
+(`minute_sample_limit`), with a message that openEval shows: narrow the page by
+`outcome` or `version`. The pages of the newer minutes still come, the last of
+them too, though the row that tells more follow falls in the full minute.
+Ranking in SQL would not have lifted the limit: PostgreSQL's `sha256` computed
+the same HMAC for 20,000 rows in about 40 milliseconds, every page would still
+read its minute whole, and a key derived from `JWT_SECRET_KEY` would travel to
+the database. The other way, a stored random rank and the minute as columns
+under an index on `(experiment_id, minute, rank)`, would page in SQL alone, at
+the price of an index entry for every sample written, on the path of users'
+requests, for a read that runs when a researcher opens a page, and of a
+migration that fills both columns for the rows already stored. That index is
+the step that removes the limit, should an experiment come to take more than
+5,000 samples in a minute.
+
+A pass through the pages returns every sample recorded before its first page
+exactly once. One recorded during the pass comes on a later page when its
+minute is older than the cursor's, or is the cursor's and its id falls below
+the cursor's; otherwise the pass misses it. Most samples are recorded in the
+newest minute, so a pass may miss some of that minute's, as a pass by exact
+time misses every sample newer than its cursor. That a sample shows up on a
+later page tells a reader no more than polling does.
 
 Minute precision bounds what each answer carries, not what a caller learns by
 asking often. One that polls can tell to within its polling interval when a
@@ -277,6 +299,7 @@ openEval's end-to-end check asserts this against a fake endpoint.
 | A code replayed across clients | Codes are bound to their client and callbacks; the exchange burns a mismatched code |
 | Re-identifying a sample by its time | Every answer dates samples to the minute, and the samples' cursor is sealed; a caller that polls still learns more (section 6) |
 | Ordering samples within a minute | A sample's id is a keyed hash in place of its row id, and a minute's samples run in the order of those ids, so neither tells which sample came first or how many results fell between, even beside requests a researcher sent at known times (section 6) |
+| Loading the gateway by paging samples | A page reads and ranks only the minutes it needs, and none holding more than 5,000 samples that match; a page that needs a fuller one answers `422` (section 6) |
 
 ## 8. Console
 
@@ -311,9 +334,13 @@ samples run by id, highest first, an order that follows neither time nor row id
 and changes with the key; ids are 22-character strings that hold no form of the
 row id, the same on every page and different for another experiment or key; a
 cursor in the first format answers `400`; no sample is read without
-`JWT_SECRET_KEY`; and, against PostgreSQL, pages through dense minutes, two
-samples in one microsecond, the outcome and version filters, and a window that
-starts within a minute return each sample once, in that order.
+`JWT_SECRET_KEY`; a page that needs a minute past the limit answers `422` and
+says how to narrow it; one function names a page's samples and orders them;
+and, against PostgreSQL, pages through dense minutes, two samples in one
+microsecond, the outcome and version filters, and a window that starts within
+a minute return each sample once, in that order, a minute of 5,000 samples
+pages whole and one sample more is refused, and only the pages that need a
+minute past the limit are refused, unless narrowed.
 
 The end-to-end check runs from openEval against a local gateway with fake
 providers: sign-in, a proposal stored stopped, the refusals above, a start by
@@ -350,7 +377,8 @@ spend moves by the user's own cost), results without text or ids, and a stop.
    a different contract would decide where such text lives and who reads it.
 7. **Timing by polling.** An answer tells no sample's time finer than the
    minute, not in its times, its ids, its order or its cursor, but a caller
-   that polls the pairs can still time when a sample appears, or leaves a
-   window of `hours`, to within its polling interval (section 6). Not built:
+   that polls the pairs, or pages through them while samples are recorded,
+   can still time when a sample appears, or leaves a window of `hours`, to
+   within its polling interval (section 6). Not built:
    holding a sample back until its minute has passed, cutting the windows'
    edges to the minute, or limiting how often openEval may read.

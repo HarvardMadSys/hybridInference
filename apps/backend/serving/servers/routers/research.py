@@ -100,7 +100,7 @@ from serving.servers.routers.research_schemas import (
     project_samples,
     project_summary,
 )
-from serving.storage.experiment_store import MAX_PAGE_SIZE
+from serving.storage.experiment_store import MAX_PAGE_SIZE, MinuteSampleLimitReached
 from serving.utils.jwt import get_jwt_secret
 
 if TYPE_CHECKING:
@@ -650,7 +650,7 @@ def _sample_ids(experiment_id: str) -> Callable[[int], str]:
     own, cut to 128 bits and written in unpadded base64url. Without the key,
     two ids tell neither which row came first nor how many rows lie between
     them, so they stand in for the row id, and within a minute the research
-    pages run by them (:func:`_sample_ranks`).
+    pages run by them (:func:`_paging`).
     """
     key = _keys().sample_ids
     experiment = experiment_id.encode()
@@ -660,12 +660,6 @@ def _sample_ids(experiment_id: str) -> Callable[[int], str]:
         return base64.urlsafe_b64encode(digest[:_SAMPLE_ID_BYTES]).decode().rstrip("=")
 
     return sample_id
-
-
-def _sample_ranks(experiment_id: str) -> Callable[[int], bytes]:
-    """Each sample's rank within its minute: its research id, so that a minute runs by id."""
-    sample_id = _sample_ids(experiment_id)
-    return lambda row_id: sample_id(row_id).encode()
 
 
 def _cursor_text(raw: bytes) -> str:
@@ -711,9 +705,28 @@ def _open_cursor(experiment_id: str, cursor: str) -> control.Position:
     return _EPOCH + minutes * _MINUTE, row_id
 
 
-#: The research API's pages: by minute, and within a minute by each sample's
-#: research id, never by time; the cursors sealed, so that none tells a position.
-_PAGING = control.Paging(encode=_seal_cursor, decode=_open_cursor, rank=_sample_ranks)
+def _paging(sample_id: Callable[[int], str]) -> control.Paging:
+    """An experiment's research pages: by minute, and within a minute by *sample_id*.
+
+    *sample_id* is the experiment's :func:`_sample_ids`: each sample's research
+    id is its rank, never its time. The cursors are sealed, so that none tells
+    a position.
+    """
+    return control.Paging(
+        encode=_seal_cursor,
+        decode=_open_cursor,
+        rank=lambda row_id: sample_id(row_id).encode(),
+    )
+
+
+def _minute_too_full(exc: MinuteSampleLimitReached) -> HTTPException:
+    return error(
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        "minute_sample_limit",
+        f"More than {exc.most:,} samples that match fall in the minute "
+        f"{exc.minute:%Y-%m-%d %H:%M} UTC, too many for a page to order; narrow "
+        "the page with outcome or version.",
+    )
 
 
 @router.get("/experiments/{experiment_id}/summary", response_model=ResearchSummary)
@@ -757,22 +770,34 @@ async def list_research_experiment_pairs(
     Each sample's ``created_at`` is to the minute, and its ``id`` is a keyed
     hash (:func:`_sample_ids`), never its row id. Within a minute the samples
     run by ``id``, highest first, not in the order they were taken, as Admin
-    shows them.
+    shows them; a page that needs a minute holding more than
+    :data:`~serving.storage.experiment_store.MAX_MINUTE_SAMPLES` samples that
+    match answers 422 (``minute_sample_limit``).
     ``next_cursor`` is sealed (:func:`_seal_cursor`): a cursor that was
     changed, or issued for another experiment, answers 400.
+
+    One pass through the pages returns every sample recorded before its first
+    page exactly once. One recorded during the pass, as the newest minute's
+    are, may come on a later page or not at all.
     """
     _require_research_id(experiment_id)
     store = _store(op_store)
-    with _enveloped():
-        page = await control.list_pairs(
-            services,
-            store,
-            experiment_id,
-            outcome=outcome,
-            limit=limit,
-            cursor=cursor,
-            hours=hours,
-            version=version,
-            paging=_PAGING,
-        )
-    return project_samples(page, sample_id=_sample_ids(experiment_id))
+    # One function both orders the page and names its samples, so the two
+    # agree. Without the key it answers 503 before the experiment is looked up.
+    sample_id = _sample_ids(experiment_id)
+    try:
+        with _enveloped():
+            page = await control.list_pairs(
+                services,
+                store,
+                experiment_id,
+                outcome=outcome,
+                limit=limit,
+                cursor=cursor,
+                hours=hours,
+                version=version,
+                paging=_paging(sample_id),
+            )
+    except MinuteSampleLimitReached as exc:
+        raise _minute_too_full(exc) from exc
+    return project_samples(page, sample_id=sample_id)

@@ -1036,23 +1036,24 @@ class Paging:
     With a ``rank``, the store pages newest minute first, and within a minute
     by the rank of each sample
     (:meth:`~serving.storage.experiment_store.ExperimentStore.list_samples_by_minute`).
-    The research API pages that way (:mod:`serving.servers.routers.research`).
-    Its rank is each sample's research id, a keyed hash that no caller can
-    compute, and its cursors are sealed, so neither the order of a minute's
-    samples nor a cursor tells when a sample was taken.
+    The research API pages that way (:mod:`serving.servers.routers.research`),
+    with a paging of each experiment's own. Its rank is each sample's research
+    id, a keyed hash that no caller can compute, and its cursors are sealed, so
+    neither the order of a minute's samples nor a cursor tells when a sample
+    was taken.
 
     Attributes:
         encode: The cursor after a page of an experiment, from the experiment's
             id and the position the page ends at.
         decode: The position a cursor of that experiment names. Raises
             ``ValueError`` for a cursor it did not write.
-        rank: From an experiment's id, the rank of each of its samples within
-            a minute, from the sample's row id; None pages by exact time.
+        rank: The rank of each sample of the experiment paged within its
+            minute, from the sample's row id; None pages by exact time.
     """
 
     encode: Callable[[str, Position], str]
     decode: Callable[[str, str], Position]
-    rank: Callable[[str], Callable[[int], bytes]] | None = None
+    rank: Callable[[int], bytes] | None = None
 
 
 def _encode_cursor(_experiment_id: str, position: Position) -> str:
@@ -1152,7 +1153,9 @@ async def list_pairs(
     and ``version`` the samples taken under that version. *paging* orders the
     pages, by exact time or by minute, and writes their cursors: ``cursor``
     is the ``next_cursor`` of the page before, and one it cannot read answers
-    400.
+    400. By minute, a page that needs a minute holding more samples than the
+    store orders raises
+    :class:`~serving.storage.experiment_store.MinuteSampleLimitReached`.
     """
     _resolver, store = require_experiments(services)
     if outcome not in OUTCOME_FILTERS:
@@ -1171,9 +1174,7 @@ async def list_pairs(
     if paging.rank is None:
         page, end = await store.list_samples(experiment_id, **window)
     else:
-        page, end = await store.list_samples_by_minute(
-            experiment_id, rank=paging.rank(experiment_id), **window
-        )
+        page, end = await store.list_samples_by_minute(experiment_id, rank=paging.rank, **window)
     return ExperimentSamplesResponse(
         experiment_id=experiment_id,
         samples=[_sample_item(row, with_text=False) for row in page],

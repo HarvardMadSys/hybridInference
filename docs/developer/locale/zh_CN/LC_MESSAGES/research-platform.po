@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-08 01:07+0000\n"
+"POT-Creation-Date: 2026-12-08 01:47+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -553,6 +553,19 @@ msgstr ""
 
 #: ../developer/research-platform.md:232
 msgid ""
+"A page orders each minute it needs whole, so a minute may hold at most "
+"5,000 samples that match the page's filters: a page that needs a fuller "
+"one answers `422` (`minute_sample_limit`); narrow it with `outcome` or "
+"`version`. One pass through the pages returns every sample recorded "
+"before its first page exactly once. A sample recorded during the pass, as"
+" the newest minute's are, may come on a later page or not at all."
+msgstr ""
+"每一页都会完整地排列它需要的每一分钟，因此一分钟内符合筛选条件的样本最多只能有 5,000 个：需要更满的分钟的页面会得到 "
+"`422`（`minute_sample_limit`）；此时请用 `outcome` 或 `version` "
+"缩小范围。完整翻一遍页面，会把在第一页之前记录的每个样本恰好返回一次。翻页期间记录的样本（例如最新一分钟的样本）可能出现在后面的页面上，也可能根本不出现。"
+
+#: ../developer/research-platform.md:239
+msgid ""
 "The cursor that pages through samples is sealed: the gateway encrypts and"
 " authenticates it under another key it derives from `JWT_SECRET_KEY`, so "
 "it reveals nothing, a sample's time included, and openEval passes it back"
@@ -568,11 +581,11 @@ msgstr ""
 "更换之前签发、或由按其他方式排列样本的网关签发的游标，都会得到 `400`（`invalid_request`）；此时请从第一页重新开始。更换 "
 "`JWT_SECRET_KEY` 也会让每个样本得到新的 id。"
 
-#: ../developer/research-platform.md:240
+#: ../developer/research-platform.md:247
 msgid "Research API"
 msgstr "研究 API"
 
-#: ../developer/research-platform.md:242
+#: ../developer/research-platform.md:249
 #, python-brace-format
 msgid ""
 "Every endpoint is under `/internal/research` and needs the research "
@@ -690,7 +703,7 @@ msgstr ""
 "样本，按分钟从新到旧，每个样本的时间精确到分钟，并以不透明的 `id` 标识：`outcome`、`hours`、`version` 和 "
 "`limit` 与[管理 API](experiments.md#admin-api) 中相同，`cursor` 则是密封的"
 
-#: ../developer/research-platform.md:258
+#: ../developer/research-platform.md:265
 msgid ""
 "A `PUT` body holds `expected_version` (`null` to create), `name`, "
 "`notes`, `source_model`, `target` (`model` and `route_id`), `rate`, "
@@ -788,3 +801,13 @@ msgstr "`research_experiment_limit`"
 #: ../developer/research-platform.md:15
 msgid "The deployment already holds 20 research experiments"
 msgstr "该部署已保存 20 个研究实验"
+
+#: ../developer/research-platform.md:15
+msgid "`minute_sample_limit`"
+msgstr "`minute_sample_limit`"
+
+#: ../developer/research-platform.md:15
+msgid ""
+"A page of samples needs a minute holding more than 5,000 that match; "
+"narrow it with `outcome` or `version`"
+msgstr "一页样本需要的某一分钟内有超过 5,000 个符合条件的样本；请用 `outcome` 或 `version` 缩小范围"

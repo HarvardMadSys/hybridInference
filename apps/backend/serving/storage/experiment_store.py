@@ -43,7 +43,9 @@ Pages
     follows the minute alone, and within a minute a rank its caller derives
     from the row id, so that the order of the samples of one minute tells
     neither when each was taken nor which row came first. The research API
-    pages that way.
+    pages that way. It orders each minute a page needs whole, so it refuses a
+    page that needs a minute holding more than :data:`MAX_MINUTE_SAMPLES`
+    samples (:class:`MinuteSampleLimitReached`).
 
 Deletion
     An account's hard delete removes the rows naming it, in the transaction
@@ -60,6 +62,7 @@ import json
 import math
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -113,6 +116,11 @@ MAX_PAGE_SIZE = 200
 
 #: What :meth:`ExperimentStore.list_samples_by_minute` orders samples by first.
 _MINUTE = timedelta(minutes=1)
+
+#: The samples that match a page's filters which one minute may hold for
+#: :meth:`ExperimentStore.list_samples_by_minute` to order it. A page reads and
+#: ranks each minute it needs whole, so this bounds what one page reads.
+MAX_MINUTE_SAMPLES = 5_000
 
 #: Groups a breakdown lists at most, the largest first.
 BREAKDOWN_LIMIT = 20
@@ -721,6 +729,28 @@ def mean_interval(mean: float | None, sd: float | None, n: int) -> tuple[float, 
     return (mean - half, mean + half)
 
 
+class MinuteSampleLimitReached(Exception):
+    """A minute a page of samples needs holds more than :data:`MAX_MINUTE_SAMPLES` that match.
+
+    Raised by :meth:`ExperimentStore.list_samples_by_minute`, which orders each
+    minute a page needs whole and so reads no further.
+    """
+
+    def __init__(self, minute: datetime, most: int) -> None:
+        """Record the minute and the limit it passes."""
+        super().__init__(f"more than {most} samples fall in the minute {minute.isoformat()}")
+        self.minute = minute
+        self.most = most
+
+
+def _within_minute_limit(rows: list[Any]) -> None:
+    """Raise :class:`MinuteSampleLimitReached` for the newest minute *rows* hold too many of."""
+    held = Counter(_minute_of(row["created_at"]) for row in rows)
+    over = [minute for minute, count in held.items() if count > MAX_MINUTE_SAMPLES]
+    if over:
+        raise MinuteSampleLimitReached(max(over), MAX_MINUTE_SAMPLES)
+
+
 class ExperimentStore:
     """Postgres-backed store of experiment results."""
 
@@ -996,8 +1026,22 @@ class ExperimentStore:
         Each minute is read whole, through
         ``idx_experiment_results_experiment_time``: the minute *before* is in,
         then the newest rows older than it until the page is full, and the rest
-        of the oldest minute those reach. So a page reads at most two minutes
-        beyond the rows it holds, all in one read-only snapshot.
+        of the oldest minute the page needs. So beyond the rows it returns, a
+        page reads the rest of its first and last minutes and one row to tell
+        that more follow, all in one read-only snapshot, and orders no minute
+        holding more than :data:`MAX_MINUTE_SAMPLES` rows.
+
+        A pass through the pages returns every sample written before its first
+        page exactly once. One written during the pass comes on a later page
+        when its minute is older than the cursor's, or is the cursor's and its
+        rank is below the cursor's; otherwise the pass misses it. Most samples
+        are written into the newest minute, so a pass may miss some of them, as
+        :meth:`list_samples` misses those newer than its cursor.
+
+        Raises:
+            ValueError: *outcome* names no filter.
+            MinuteSampleLimitReached: A minute the page needs holds more than
+                :data:`MAX_MINUTE_SAMPLES` samples that match.
         """
         condition = OUTCOME_FILTERS.get(outcome)
         if condition is None:
@@ -1042,22 +1086,35 @@ class ExperimentStore:
                 # before every row of a minute.
                 minute = _minute_of(before[0])
                 position = (minute, rank(before[1]), before[1])
-                rows = await fetch(conn, max(since, minute), (minute + _MINUTE, 0), None)
+                rows = await fetch(
+                    conn, max(since, minute), (minute + _MINUTE, 0), MAX_MINUTE_SAMPLES + 1
+                )
+                _within_minute_limit(rows)
                 keyed = [(order(row), row) for row in rows]
                 ranked += [item for item in keyed if item[0] < position]
                 older_than = (minute, 0)
             wanted = limit + 1 - len(ranked)
             if wanted > 0:
                 rows = await fetch(conn, since, older_than, wanted)
-                if len(rows) == wanted:
-                    # The rest of the oldest minute these reach.
-                    last = rows[-1]
+                last = rows[-1] if len(rows) == wanted else None
+                if (
+                    last is not None
+                    and wanted > 1
+                    and _minute_of(rows[-2]["created_at"]) == _minute_of(last["created_at"])
+                ):
+                    # The rest of the oldest minute the page needs, up to one
+                    # row past the limit. Were the last row the first read of
+                    # its minute, the page would need none of it: sorting after
+                    # every other, the row only tells that more follow.
+                    minute = _minute_of(last["created_at"])
+                    held = sum(_minute_of(row["created_at"]) == minute for row in rows)
                     rows += await fetch(
                         conn,
-                        max(since, _minute_of(last["created_at"])),
+                        max(since, minute),
                         (last["created_at"], last["id"]),
-                        None,
+                        max(1, MAX_MINUTE_SAMPLES + 1 - held),
                     )
+                _within_minute_limit(rows)
                 ranked += [(order(row), row) for row in rows]
         ranked.sort(key=lambda item: item[0], reverse=True)
         page = ranked[:limit]

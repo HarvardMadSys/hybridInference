@@ -229,6 +229,13 @@ and, within a minute, from the highest id to the lowest, not by time. Without
 `JWT_SECRET_KEY` the gateway reads no samples and answers `503`
 (`unavailable`).
 
+A page orders each minute it needs whole, so a minute may hold at most 5,000
+samples that match the page's filters: a page that needs a fuller one answers
+`422` (`minute_sample_limit`); narrow it with `outcome` or `version`. One pass
+through the pages returns every sample recorded before its first page exactly
+once. A sample recorded during the pass, as the newest minute's are, may come
+on a later page or not at all.
+
 The cursor that pages through samples is sealed: the gateway encrypts and
 authenticates it under another key it derives from `JWT_SECRET_KEY`, so it
 reveals nothing, a sample's time included, and openEval passes it back
@@ -271,3 +278,4 @@ policy requires.
 | `research_cannot_start` | `403` | The save would start or widen an experiment |
 | `research_policy` | `422` | The save breaks the research policy |
 | `research_experiment_limit` | `422` | The deployment already holds 20 research experiments |
+| `minute_sample_limit` | `422` | A page of samples needs a minute holding more than 5,000 that match; narrow it with `outcome` or `version` |
