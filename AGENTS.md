@@ -246,6 +246,33 @@ create it, and `storage/postgres_operational.py` reads and writes it.
 [test_no_agent_tables.py](tests/unit/serving/storage/test_no_agent_tables.py) lists
 every agent table the gateway still creates, and why.
 
+### 6.7 The research platform (openEval)
+
+The research platform lives in
+[openEval](https://github.com/HarvardMadSys/openEval), a separate service with
+its own database. **Do its work there: pages, applications, the data use
+agreement and its deployment.** This repository keeps only the gateway's side
+of the contract (backend paths relative to `apps/backend/serving/`):
+
+- Research API: `servers/routers/research.py` (`/internal/research/*`), behind
+  the credential in `servers/routers/research_auth.py`
+  (`RESEARCH_PLATFORM_CREDENTIALS`). It answers with the allowlist models of
+  `servers/routers/research_schemas.py`: openEval sees a field only once a
+  research model declares it, so never return Admin's models there.
+- Experiment operations: `servers/routers/experiment_control.py`, shared by
+  Admin and the research API. Change a rule there, not in one router.
+- The research policy: `experiments/research_policy.py`. Research experiments
+  are the `oe-` ids; every save of one, from either side, keeps the policy,
+  and Admin creates no `oe-` id.
+- Sign-in: the identity client `openeval` in `utils/identity_tokens.py`
+  (`IDENTITY_CLIENTS`, `IDENTITY_OPENEVAL_REDIRECTS`), with its own callbacks
+  and token audience.
+
+openEval proposes and administrators start: the research credential never
+starts or widens an experiment. See
+[docs/developer/research-platform.md](docs/developer/research-platform.md) and
+the [design record](docs/agents/specs/2026-12-07-research-platform-contract-design.md).
+
 ## 7. Common tasks
 
 Repository skills live only in `.agents/skills/`; use and edit them there.

@@ -24,6 +24,7 @@ from pathlib import Path
 
 from serving.servers.routers.agent_grants import router as grants_router
 from serving.servers.routers.internal_lookups import router as lookups_router
+from serving.servers.routers.research import router as research_router
 
 FRONTEND = Path(__file__).resolve().parents[5] / "apps" / "frontend"
 NEXT_CONFIG = FRONTEND / "next.config.js"
@@ -104,7 +105,7 @@ def _rewrite_sources() -> list[list[str]]:
 
 def _internal_paths() -> list[str]:
     paths = set()
-    for router in (grants_router, lookups_router):
+    for router in (grants_router, lookups_router, research_router):
         for route in router.routes:
             # Already absolute: FastAPI applies the router's prefix when the
             # route is registered, so prepending it again doubles it — and the
@@ -155,3 +156,16 @@ def test_every_internal_route_carries_the_dispatch_token() -> None:
             f"{router.prefix} no longer guards every route at the router level, "
             "but its paths are forwarded from the public origin"
         )
+
+
+def test_every_research_route_carries_the_research_credential() -> None:
+    """The research API is forwarded whole, so its router must guard every route.
+
+    Its credential is the research platform's own, not the dispatch token: the
+    one cannot reach the other's routes.
+    """
+    names = [dependency.dependency.__name__ for dependency in research_router.dependencies]
+    assert names == ["require_research_platform"], (
+        f"{research_router.prefix} no longer guards every route with the research "
+        "credential at the router level, but its paths are forwarded from the public origin"
+    )

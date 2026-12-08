@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-11-28 14:27+0000\n"
+"POT-Creation-Date: 2026-12-07 18:31+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -14,27 +14,27 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Generated-By: Babel 2.19.0\n"
 
-#: ../developer/index.rst:103
+#: ../developer/index.rst:107
 msgid "Getting Started"
 msgstr "入门"
 
-#: ../developer/index.rst:111
+#: ../developer/index.rst:115
 msgid "Concepts"
 msgstr "概念"
 
-#: ../developer/index.rst:120
+#: ../developer/index.rst:124
 msgid "Guides"
 msgstr "指南"
 
-#: ../developer/index.rst:133
+#: ../developer/index.rst:140
 msgid "Customizing a Deployment"
 msgstr "定制部署"
 
-#: ../developer/index.rst:141
+#: ../developer/index.rst:148
 msgid "Operations"
 msgstr "运维"
 
-#: ../developer/index.rst:155
+#: ../developer/index.rst:165
 msgid "Contributing"
 msgstr "参与贡献"
 
@@ -227,42 +227,57 @@ msgstr ":doc:`sso`"
 
 #: ../developer/index.rst:76
 msgid "Let an application create an API key on a user's account"
-msgstr ""
-"让某个应用在用户的账号上创建 API key"
+msgstr "让某个应用在用户的账号上创建 API key"
 
 #: ../developer/index.rst:77
 msgid ":doc:`api-key-authorization`"
 msgstr ""
 
 #: ../developer/index.rst:78
+msgid "Let outside researchers run experiments on your gateway"
+msgstr "让外部研究人员在你的网关上运行实验"
+
+#: ../developer/index.rst:79
+msgid ":doc:`research-platform`"
+msgstr ":doc:`research-platform`"
+
+#: ../developer/index.rst:80
+msgid "Let an organization see and manage its own members"
+msgstr "让机构自己查看和管理它的成员"
+
+#: ../developer/index.rst:81
+msgid ":doc:`organizations`"
+msgstr ":doc:`organizations`"
+
+#: ../developer/index.rst:82
 msgid "Send a patch"
 msgstr "提交代码改动"
 
-#: ../developer/index.rst:79
+#: ../developer/index.rst:83
 msgid ":doc:`contributing`"
 msgstr ""
 
-#: ../developer/index.rst:80
+#: ../developer/index.rst:84
 msgid "Identify a version or plan an upgrade"
 msgstr "确认运行的是哪个版本，或规划一次升级"
 
-#: ../developer/index.rst:81
+#: ../developer/index.rst:85
 msgid ":doc:`releases`"
 msgstr ""
 
-#: ../developer/index.rst:82
+#: ../developer/index.rst:86
 msgid "Look up a term such as *route*, *endpoint* or *distribution*"
 msgstr "查一个术语，例如\\ *路由*\\ 、\\ *端点*\\ 或\\ *发行版*"
 
-#: ../developer/index.rst:83
+#: ../developer/index.rst:87
 msgid ":doc:`glossary`"
 msgstr ""
 
-#: ../developer/index.rst:86
+#: ../developer/index.rst:90
 msgid "About the project"
 msgstr "关于本项目"
 
-#: ../developer/index.rst:88
+#: ../developer/index.rst:92
 msgid ""
 "HybridInference is developed by the `Harvard MadSys Lab "
 "<https://juncheng.seas.harvard.edu/>`_ at the Harvard John A. Paulson "
@@ -281,7 +296,7 @@ msgstr ""
 "routewise <https://github.com/HarvardMadSys/RouteWise>`_ "
 "库单独发布；本网关是它在生产环境中的参考集成。"
 
-#: ../developer/index.rst:97
+#: ../developer/index.rst:101
 msgid ""
 "The source is at `github.com/HarvardMadSys/hybridInference "
 "<https://github.com/HarvardMadSys/hybridInference>`_, and its "
@@ -296,10 +311,3 @@ msgstr ""
 "<https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_ "
 "列出了所有提交过改动的人。发现 bug 或有问题，请提交到 `issue tracker "
 "<https://github.com/HarvardMadSys/hybridInference/issues>`_。"
-
-msgid "Let an organization see and manage its own members"
-msgstr "让机构自己查看和管理它的成员"
-
-msgid ":doc:`organizations`"
-msgstr ":doc:`organizations`"
-

@@ -2,7 +2,8 @@
 
 The flow this implements is OAuth 2.0 authorization code with PKCE, trimmed to
 the one thing the gateway actually needs: letting a detached service — the cloud
-agent — learn who the user is without holding a credential of ours.
+agent, or the research platform — learn who the user is without holding a
+credential of ours.
 
     browser ──▶ /authorize (our frontend, user already signed in)
              ──▶ POST /v1/identity/code      ── one-time code ──▶ redirect
@@ -19,6 +20,13 @@ What is deliberately absent:
 - **No ``plain`` challenge method.** ``S256`` only. ``plain`` offers no
   protection against an attacker who already intercepted the authorization
   request, which is the attack PKCE exists for.
+
+**Each client is its own audience.** :data:`IDENTITY_CLIENTS` names the
+clients and the setting that lists each one's callbacks. A code is delivered
+only to one of its own client's callbacks, exchanged only by that client, and
+redeemed for a token whose ``aud`` is that client's id, so a token minted for
+one service is refused by the other. A token names the account (``sub``);
+only the clients in :data:`EMAIL_CLIENTS` also get its verified email.
 
 The code is random and stored **hashed**, so a read of the table does not yield
 usable codes. It is claimed with a single atomic statement rather than
@@ -44,7 +52,8 @@ import hashlib
 import hmac
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 
 import jwt
 
@@ -57,9 +66,13 @@ from serving.utils.identity_keys import (
     signing_kid,
 )
 
-#: The only client this gateway issues identity tokens for. A second consumer
-#: is a deliberate act, not a configuration change.
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+#: The cloud agent's client id, and the ``aud`` of its tokens.
 CLOUD_AGENT_CLIENT_ID = "cloud-agent"
+#: The research platform's (openEval's) client id, and the ``aud`` of its tokens.
+OPENEVAL_CLIENT_ID = "openeval"
 
 #: Long enough to survive a redirect, short enough that a leaked code from a
 #: proxy log or browser history is almost certainly already dead.
@@ -73,6 +86,25 @@ CHALLENGE_METHOD = "S256"
 
 ENV_ISSUER = "IDENTITY_ISSUER"
 ENV_ALLOWED_REDIRECTS = "IDENTITY_ALLOWED_REDIRECTS"
+ENV_OPENEVAL_REDIRECTS = "IDENTITY_OPENEVAL_REDIRECTS"
+
+#: The clients this gateway issues identity tokens for, each with the setting
+#: that lists its own callbacks. Adding a consumer is a deliberate act, a change
+#: here, not a configuration change: a client this table does not name gets no
+#: code, whatever the settings say.
+IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(
+    {
+        CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS,
+        OPENEVAL_CLIENT_ID: ENV_OPENEVAL_REDIRECTS,
+    }
+)
+
+#: The clients whose tokens also carry the account's verified email, as the
+#: ``email`` claim of an OpenID Connect ID token does: the research platform,
+#: whose reviewers need to know who applied. It learns an email only so, at
+#: that account's own sign-in; the research API never gives one out. The cloud
+#: agent's tokens carry the account id alone, as before.
+EMAIL_CLIENTS: frozenset[str] = frozenset({OPENEVAL_CLIENT_ID})
 
 
 class IdentityNotConfigured(Exception):
@@ -109,24 +141,35 @@ def issuer() -> str:
     return value.rstrip("/")
 
 
-def allowed_redirects() -> tuple[str, ...]:
-    """Return the exact redirect URIs this gateway will hand a code to.
+def _configured_redirects(setting: str) -> tuple[str, ...]:
+    raw = config_value(setting) or ""
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def allowed_redirects(client_id: str = CLOUD_AGENT_CLIENT_ID) -> tuple[str, ...]:
+    """Return the exact redirect URIs this gateway will hand *client_id*'s codes to.
+
+    Args:
+        client_id: One of :data:`IDENTITY_CLIENTS`; the cloud agent by default.
 
     Returns:
-        The configured redirect URIs.
+        The client's configured redirect URIs.
 
     Raises:
-        IdentityNotConfigured: If none are configured.
+        InvalidAuthorizationRequest: If *client_id* is not a known client.
+        IdentityNotConfigured: If the client has none configured.
     """
-    raw = config_value(ENV_ALLOWED_REDIRECTS) or ""
-    values = tuple(item.strip() for item in raw.split(",") if item.strip())
+    setting = IDENTITY_CLIENTS.get(client_id)
+    if setting is None:
+        raise InvalidAuthorizationRequest(f"unknown client_id {client_id!r}")
+    values = _configured_redirects(setting)
     if not values:
-        raise IdentityNotConfigured(f"{ENV_ALLOWED_REDIRECTS} must list at least one redirect URI")
+        raise IdentityNotConfigured(f"{setting} must list at least one redirect URI")
     return values
 
 
-def assert_issuance_configured() -> None:
-    """Check that every part of issuance is configured, not just some.
+def assert_issuance_configured(client_id: str = CLOUD_AGENT_CLIENT_ID) -> None:
+    """Check that every part of issuance for *client_id* is configured, not just some.
 
     Called **before** a code is created and before one is consumed. A deployment
     with a redirect allowlist but no usable key would otherwise hand out a code
@@ -142,14 +185,26 @@ def assert_issuance_configured() -> None:
     fetch anything to verify them against, and nothing in the issuance path
     saying so.
 
+    A client id :data:`IDENTITY_CLIENTS` does not name is the caller's mistake,
+    not this deployment's: for one, issuance counts as configured when any
+    client's is, and the request itself is then refused as invalid, as it
+    always was.
+
+    Args:
+        client_id: The client the code is for; the cloud agent by default.
+
     Raises:
-        IdentityNotConfigured: If the issuer or redirect allowlist is missing.
+        IdentityNotConfigured: If the issuer or the client's redirect allowlist
+            is missing.
         IdentityKeyUnavailable: If no signing key is configured.
         IdentityKeyMisconfigured: If any configured key — signing or retiring —
             cannot be used.
     """
     issuer()
-    allowed_redirects()
+    if client_id in IDENTITY_CLIENTS:
+        allowed_redirects(client_id)
+    elif not any(_configured_redirects(setting) for setting in IDENTITY_CLIENTS.values()):
+        raise IdentityNotConfigured("no identity client has a redirect URI configured")
     public_jwks()
 
 
@@ -165,14 +220,15 @@ def validate_authorization_request(*, client_id: str, redirect_uri: str, method:
         InvalidAuthorizationRequest: If any of them is unacceptable.
         IdentityNotConfigured: If issuance is not configured.
     """
-    if client_id != CLOUD_AGENT_CLIENT_ID:
+    if client_id not in IDENTITY_CLIENTS:
         raise InvalidAuthorizationRequest(f"unknown client_id {client_id!r}")
     if method != CHALLENGE_METHOD:
         raise InvalidAuthorizationRequest(f"code_challenge_method must be {CHALLENGE_METHOD}")
     # Exact match, never a prefix or suffix test: "startswith(allowed)" lets
     # https://agents.example.com.attacker.test through, and that is precisely
-    # the redirect an attacker would register.
-    if redirect_uri not in allowed_redirects():
+    # the redirect an attacker would register. Only the client's own list: one
+    # client's callback is never a place to deliver another's code.
+    if redirect_uri not in allowed_redirects(client_id):
         raise InvalidAuthorizationRequest("redirect_uri is not allowed")
 
 
@@ -213,27 +269,39 @@ def expires_at(*, seconds: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=seconds)
 
 
-def mint_identity_token(*, user_id: str) -> str:
+def mint_identity_token(
+    *, user_id: str, client_id: str = CLOUD_AGENT_CLIENT_ID, email: str | None = None
+) -> str:
     """Mint the identity token handed to the consuming service.
 
     Args:
         user_id: The gateway's user identifier, carried as ``sub``.
+        client_id: The client the token is for, carried as ``aud``; the cloud
+            agent by default.
+        email: The account's email, if it is verified. Carried as ``email``
+            only for a client in :data:`EMAIL_CLIENTS`; any other client's token
+            never carries it.
 
     Returns:
         A signed RS256 JWT.
 
     Raises:
+        ValueError: If *client_id* is not one of :data:`IDENTITY_CLIENTS`.
         IdentityNotConfigured: If no issuer is configured.
         IdentityKeyUnavailable: If no signing key is configured.
     """
+    if client_id not in IDENTITY_CLIENTS:
+        raise ValueError(f"unknown identity client {client_id!r}")
     now = datetime.now(UTC)
     claims: dict[str, Any] = {
         "iss": issuer(),
-        "aud": CLOUD_AGENT_CLIENT_ID,
+        "aud": client_id,
         "sub": user_id,
         "iat": now,
         "exp": now + timedelta(seconds=TOKEN_TTL_SECONDS),
     }
+    if email and client_id in EMAIL_CLIENTS:
+        claims["email"] = email
     return jwt.encode(
         claims,
         signing_key(),

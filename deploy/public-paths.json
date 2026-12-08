@@ -13,6 +13,7 @@
     { "path": "/internal/users/:userId/status", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/internal/users/:userId/agent-access", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/internal/agent-grants", "match": "prefix", "owner": "gateway", "entry_split": false },
+    { "path": "/internal/research", "match": "prefix", "owner": "gateway", "entry_split": false },
     { "path": "/internal/alert-history/events", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/internal/openinfra/ingest", "match": "exact", "owner": "gateway", "entry_split": false },
     { "path": "/health", "match": "exact", "owner": "gateway", "entry_split": false },

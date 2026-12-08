@@ -156,15 +156,17 @@ none of it.
 | `/internal/users/:userId/agent-access` | `src/app/internal/users/[userId]/agent-access/route.ts` | whether one user may use the Cloud Agent, read by the standalone agent (see [Backend Extensions](backend-extensions.md#cloud-agent-access)) |
 | `/internal/agent-grants` | `src/app/internal/agent-grants/[[...path]]/route.ts` | mint an inference grant (`POST`) |
 | `/internal/agent-grants/:path*` | `src/app/internal/agent-grants/[[...path]]/route.ts` | renew / usage / revoke for one grant |
+| `/internal/research/:path*` | `src/app/internal/research/[[...path]]/route.ts` | the research API the research platform (openEval) calls (research credential, `404` while none is configured; see [Research Platform](research-platform.md)) |
 | `/internal/alert-history/events` | `src/app/internal/alert-history/events/route.ts` | alert-history ingestion from external sources (`POST`; scoped writer token, `404` while off; see [Alert history](alert-history.md)) |
 | `/internal/openinfra/ingest` | `src/app/internal/openinfra/ingest/route.ts` | OpenInfra snapshots from the reporters on the deployment's GPU servers (`POST`; ingest token, `404` while none is configured; see [OpenInfra](openinfra.md)) |
 
 Each published `/internal` path has a route file of its own. The prefix is
 shared with `/internal/verify-admin`, which authenticates a browser session by
 cookie, so a catch-all would publish whatever route lands under `/internal`
-next without anyone deciding it should be public. `/internal/agent-grants` is
-the one sub-prefix published whole, because every route on that router
-requires the dispatch token.
+next without anyone deciding it should be public. `/internal/agent-grants` and
+`/internal/research` are the sub-prefixes published whole, because every route
+on each router requires a credential: the dispatch token, and the research
+platform's credential.
 
 Each handler forwards to `${BACKEND_INTERNAL_URL}` plus the same path, if that
 path, with its dot segments resolved, is still under the handler's prefix;

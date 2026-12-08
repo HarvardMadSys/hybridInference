@@ -124,6 +124,20 @@ class CostWriteOutcomeUnknown(Exception):
         self.xid = xid
 
 
+class SettingsLimitReached(Exception):
+    """A new ``site_settings`` row would pass a limit on how many rows a key prefix holds.
+
+    Raised by :meth:`OperationalStore.insert_setting_within_limits`, which then
+    wrote nothing.
+    """
+
+    def __init__(self, prefix: str, most: int) -> None:
+        """Record the limit the row would have passed."""
+        super().__init__(f"at most {most} settings may start with {prefix!r}")
+        self.prefix = prefix
+        self.most = most
+
+
 class ResetRedemption(NamedTuple):
     """How :meth:`OperationalStore.redeem_reset_token` ended.
 
@@ -2225,6 +2239,26 @@ class OperationalStore(ABC):
         updated_by: str | None,
     ) -> bool:
         """Publish only if the row still has *expected* (None means absent)."""
+        raise NotImplementedError("This operational store does not support atomic settings")
+
+    async def insert_setting_within_limits(
+        self,
+        key: str,
+        value: str,
+        value_type: str,
+        updated_by: str | None,
+        limits: Sequence[tuple[str, int]],
+    ) -> bool:
+        """Insert a new row unless *key* exists or the row would pass one of *limits*.
+
+        Each limit is ``(prefix, most)``: at most *most* rows whose key starts
+        with *prefix*, held when *key* starts with it too. The counts and the
+        insert are one step against every other call: two inserts at once
+        cannot both take the last place. Returns False when *key* already exists.
+
+        Raises:
+            SettingsLimitReached: The row would pass a limit; nothing was written.
+        """
         raise NotImplementedError("This operational store does not support atomic settings")
 
     @abstractmethod
