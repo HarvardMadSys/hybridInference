@@ -2,22 +2,27 @@
 
 Covers pure helper functions (allowlist, namespace scoping, response filtering),
 auth gating, endpoint allowlist enforcement, upstream proxy forwarding, response
-de-scoping, and structured logging.
+de-scoping, structured logging, and what one account may make the shared
+instance keep.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlsplit
 
 import aiohttp
+import anyio
 import pytest
 from fastapi import FastAPI, status
 from httpx import ASGITransport, AsyncClient
 
 from serving.servers.deps import AppServices
+from serving.servers.routers import qdrant_proxy
 from serving.servers.routers.qdrant_proxy import (
+    STRICT_MODE,
     _filter_collections_response,
     _is_allowed,
     _normalize_path,
@@ -29,6 +34,7 @@ from serving.servers.routers.qdrant_proxy import (
     router,
 )
 from serving.utils import context as req_ctx
+from tests.fixtures.qdrant_upstream import IDE_COLLECTION, FakeQdrant
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -43,52 +49,16 @@ def _scoped(name: str, uid: str = TEST_USER_ID) -> str:
     return _scope_collection(name, uid)
 
 
-# ---------------------------------------------------------------------------
-# Mock upstream that implements AsyncHTTPClient.request()
-# ---------------------------------------------------------------------------
+def _listing(own: int, others: int = 5) -> bytes:
+    """A collection list: *own* of the test account's collections, *others* of another's."""
+    names = [_scoped(f"ws-{i}") for i in range(own)]
+    names += [_scoped(f"ws-{i}", OTHER_USER_ID) for i in range(others)]
+    return json.dumps({"result": {"collections": [{"name": n} for n in names]}}).encode()
 
 
-class _MockQdrantUpstream:
-    """Controllable stand-in for ``AsyncHTTPClient.shared()``."""
-
-    def __init__(self) -> None:
-        self.last_request: dict[str, Any] | None = None
-        self.requests: list[dict[str, Any]] = []
-        self._status = 200
-        self._body = b"{}"
-        self._content_type = "application/json"
-        #: What ``GET /collections`` answers: the instance's collections, which
-        #: the proxy also reads before it creates one.
-        self.listing = b'{"result":{"collections":[]}}'
-
-    def set_response(
-        self, status: int = 200, body: bytes = b"{}", content_type: str = "application/json"
-    ) -> None:
-        self._status = status
-        self._body = body
-        self._content_type = content_type
-
-    async def request(
-        self,
-        method: str,
-        url: str,
-        *,
-        data: bytes | None = None,
-        headers: dict[str, str] | None = None,
-        timeout: Any = None,
-        max_body_bytes: int | None = None,
-    ) -> tuple[int, bytes, str]:
-        self.last_request = {
-            "method": method,
-            "url": url,
-            "data": data,
-            "headers": headers,
-            "max_body_bytes": max_body_bytes,
-        }
-        self.requests.append(self.last_request)
-        if method == "GET" and url.endswith("/collections"):
-            return 200, self.listing, "application/json"
-        return self._status, self._body, self._content_type
+def _owned(upstream: FakeQdrant) -> list[str]:
+    """The test account's collections that *upstream* holds."""
+    return [n for n in upstream.names() if _unscope_collection(n, TEST_USER_ID) is not None]
 
 
 # ---------------------------------------------------------------------------
@@ -108,12 +78,20 @@ def _qdrant_settings(monkeypatch):
     get_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_remembered_collections():
+    """Each test starts with no collection known to carry the strict mode."""
+    qdrant_proxy._bounded_collections.clear()
+    yield
+    qdrant_proxy._bounded_collections.clear()
+
+
 @pytest.fixture
-def mock_upstream(monkeypatch) -> _MockQdrantUpstream:
-    """Replace AsyncHTTPClient.shared() with a controllable mock."""
+def mock_upstream(monkeypatch) -> FakeQdrant:
+    """Replace AsyncHTTPClient.shared() with a controllable Qdrant stand-in."""
     from serving.http import AsyncHTTPClient
 
-    mock = _MockQdrantUpstream()
+    mock = FakeQdrant()
     monkeypatch.setattr(AsyncHTTPClient, "shared", classmethod(lambda cls: mock))
     return mock
 
@@ -460,6 +438,7 @@ class TestProxyForwarding:
     @pytest.mark.asyncio
     async def test_preserves_query_params(self, client: AsyncClient, mock_upstream):
         mock_upstream.set_response(200, b'{"result":{}}')
+        mock_upstream.add_collection(_scoped("my_col"), strict_mode=STRICT_MODE)
         await client.put("/v1/qdrant/collections/my_col/points?wait=true", content=b'{"points":[]}')
         assert mock_upstream.last_request is not None
         assert "wait=true" in mock_upstream.last_request["url"]
@@ -643,20 +622,27 @@ class TestBodyCollectionScoping:
         }
 
     @pytest.mark.asyncio
-    async def test_create_from_another_collection_copies_only_the_callers_own(
-        self, client: AsyncClient, mock_upstream
+    @pytest.mark.parametrize(
+        "source",
+        [
+            # Another tenant's full scoped name, as Qdrant knows it.
+            _scope_collection("secret", OTHER_USER_ID),
+            # The caller's own: one small request would copy a whole collection,
+            # past every bound on what a request may write.
+            "mine",
+        ],
+    )
+    async def test_no_collection_is_created_from_another(
+        self, client: AsyncClient, mock_upstream, source: str
     ):
         mock_upstream.set_response(200, b'{"result":true}')
-        victim = _scope_collection("secret", OTHER_USER_ID)
-        body = {"vectors": {"size": 4, "distance": "Cosine"}, "init_from": {"collection": victim}}
+        body = {"vectors": {"size": 4, "distance": "Cosine"}, "init_from": {"collection": source}}
 
         resp = await client.put("/v1/qdrant/collections/copy", json=body)
 
-        assert resp.status_code == status.HTTP_200_OK
-        assert mock_upstream.last_request["url"] == (
-            f"http://qdrant:6333/collections/{_scoped('copy')}"
-        )
-        assert self._forwarded(mock_upstream)["init_from"] == {"collection": _scoped(victim)}
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert "init_from" in resp.json()["detail"]
+        assert mock_upstream.requests == []
 
     @pytest.mark.asyncio
     async def test_a_repeated_key_is_forwarded_once_as_checked(
@@ -869,7 +855,8 @@ class TestTenantLimits:
         }
         resp = await client.put("/v1/qdrant/collections/big", json=body)
         assert resp.status_code == status.HTTP_200_OK
-        sent = json.loads(mock_upstream.last_request["data"])
+        [create] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('big')}")
+        sent = json.loads(create["data"])
         assert sent == {
             "vectors": {
                 "size": 1024,
@@ -879,10 +866,12 @@ class TestTenantLimits:
             },
             "hnsw_config": {"m": 64, "ef_construct": 512, "payload_m": 64, "on_disk": True},
             "on_disk_payload": True,
+            # The proxy's strict mode, in place of the tenant's.
+            "strict_mode_config": STRICT_MODE,
         }
 
     @pytest.mark.asyncio
-    async def test_an_ide_indexers_collection_passes_as_sent(
+    async def test_an_ide_indexers_collection_passes_with_only_the_bounds_added(
         self, client: AsyncClient, mock_upstream
     ):
         body = {
@@ -891,13 +880,19 @@ class TestTenantLimits:
         }
         resp = await client.put("/v1/qdrant/collections/ws-abc123", json=body)
         assert resp.status_code == status.HTTP_200_OK
-        assert json.loads(mock_upstream.last_request["data"]) == body
+        [create] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('ws-abc123')}")
+        assert json.loads(create["data"]) == {
+            **body,
+            "on_disk_payload": True,
+            "strict_mode_config": STRICT_MODE,
+        }
 
     @pytest.mark.asyncio
     async def test_an_update_cannot_change_them_either(self, client: AsyncClient, mock_upstream):
         body = {
             "params": {"replication_factor": 5},
             "optimizers_config": {"indexing_threshold": 0},
+            "strict_mode_config": {"enabled": False, "max_points_count": 10**12},
             "vectors": {"": {"on_disk": True, "hnsw_config": {"ef_construct": 9000}}},
         }
         resp = await client.patch("/v1/qdrant/collections/mine", json=body)
@@ -907,14 +902,10 @@ class TestTenantLimits:
 
     @pytest.mark.asyncio
     async def test_points_are_forwarded_unchanged(self, client: AsyncClient, mock_upstream):
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
         raw = b'{"points":[{"id":1,"vector":[0.1],"payload":{"shard_number":3}}]}'
         await client.put("/v1/qdrant/collections/mine/points", content=raw)
         assert mock_upstream.last_request["data"] == raw
-
-    def _listing(self, own: int, others: int = 5) -> bytes:
-        names = [_scoped(f"ws-{i}") for i in range(own)]
-        names += [_scoped(f"ws-{i}", OTHER_USER_ID) for i in range(others)]
-        return json.dumps({"result": {"collections": [{"name": n} for n in names]}}).encode()
 
     @pytest.mark.asyncio
     async def test_an_account_keeps_a_bounded_number_of_collections(
@@ -923,13 +914,13 @@ class TestTenantLimits:
         from serving.servers.routers import qdrant_proxy
 
         limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
-        mock_upstream.listing = self._listing(limit - 1, others=500)
+        mock_upstream.listing = _listing(limit - 1, others=500)
         body = {"vectors": {"size": 4, "distance": "Dot"}}
 
         created = await client.put("/v1/qdrant/collections/new-one", json=body)
         assert created.status_code == status.HTTP_200_OK
 
-        mock_upstream.listing = self._listing(limit)
+        mock_upstream.listing = _listing(limit)
         mock_upstream.requests.clear()
         refused = await client.put("/v1/qdrant/collections/one-more", json=body)
         assert refused.status_code == status.HTTP_403_FORBIDDEN
@@ -937,9 +928,11 @@ class TestTenantLimits:
         # Only the listing was read: nothing was created.
         assert [r["method"] for r in mock_upstream.requests] == ["GET"]
 
-        # An existing collection is Qdrant's to answer.
+        # An existing collection is Qdrant's to answer: forwarded, not counted.
         existing = await client.put("/v1/qdrant/collections/ws-3", json=body)
-        assert existing.status_code == status.HTTP_200_OK
+        assert existing.status_code == status.HTTP_409_CONFLICT
+        assert mock_upstream.last_request["method"] == "PUT"
+        assert mock_upstream.last_request["url"].endswith(f"/collections/{_scoped('ws-3')}")
 
     @pytest.mark.asyncio
     async def test_a_collection_is_not_created_when_the_count_cannot_be_read(
@@ -950,3 +943,834 @@ class TestTenantLimits:
         resp = await client.put("/v1/qdrant/collections/x", json={"vectors": {"size": 4}})
         assert resp.status_code == status.HTTP_502_BAD_GATEWAY
         assert [r["method"] for r in mock_upstream.requests] == ["GET"]
+
+
+# ============================================================================
+# What one account may make the shared instance keep
+# ============================================================================
+
+
+class TestCollectionShape:
+    """What one point of a collection may hold is bounded before Qdrant sees the request."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "reason"),
+        [
+            # The largest vector Qdrant takes: 256 KiB of float32 a point.
+            pytest.param({"vectors": {"size": 65536, "distance": "Dot"}}, "4096", id="65536-dims"),
+            pytest.param({"vectors": {"size": 4097, "distance": "Cosine"}}, "4096", id="4097-dims"),
+            pytest.param(
+                {"vectors": {"size": "1024", "distance": "Cosine"}},
+                "whole number",
+                id="text-size",
+            ),
+            pytest.param(
+                {"vectors": {"size": True, "distance": "Cosine"}},
+                "whole number",
+                id="boolean-size",
+            ),
+            pytest.param(
+                {"vectors": {"size": 0, "distance": "Cosine"}}, "whole number", id="0-dims"
+            ),
+            pytest.param({"vectors": {"distance": "Cosine"}}, "whole number", id="no-size"),
+            # Qdrant reads these as two named vectors, "size" and "distance".
+            pytest.param(
+                {
+                    "vectors": {
+                        "size": {"size": 65536, "distance": "Dot"},
+                        "distance": {"size": 65536, "distance": "Dot"},
+                    }
+                },
+                "whole number",
+                id="vectors-named-size-and-distance",
+            ),
+            pytest.param(
+                {"vectors": {f"v{i}": {"size": 8, "distance": "Dot"} for i in range(5)}},
+                "at most 4 named vectors",
+                id="5-named-vectors",
+            ),
+            pytest.param(
+                {"vectors": {f"v{i}": {"size": 65536, "distance": "Dot"} for i in range(256)}},
+                "at most 4 named vectors",
+                id="256-named-vectors",
+            ),
+            pytest.param(
+                {
+                    "vectors": {
+                        "size": 128,
+                        "distance": "Cosine",
+                        "multivector_config": {"comparator": "max_sim"},
+                    }
+                },
+                "Multivectors",
+                id="multivector",
+            ),
+            pytest.param(
+                {
+                    "vectors": {
+                        "colbert": {
+                            "size": 128,
+                            "distance": "Cosine",
+                            "multivector_config": {"comparator": "max_sim"},
+                        }
+                    }
+                },
+                "Multivectors",
+                id="named-multivector",
+            ),
+            pytest.param(
+                {
+                    "vectors": {"size": 8, "distance": "Dot"},
+                    "sparse_vectors": {"bm25": {"modifier": "idf"}},
+                },
+                "Sparse vectors",
+                id="sparse-vectors",
+            ),
+            pytest.param({"vectors": [1024]}, "must be an object", id="vectors-not-an-object"),
+            pytest.param(
+                {"vectors": {"text": 1024}}, "must be an object", id="options-not-an-object"
+            ),
+        ],
+    )
+    async def test_a_collection_past_the_bounds_is_never_created(
+        self, client: AsyncClient, mock_upstream, body: dict, reason: str
+    ):
+        resp = await client.put("/v1/qdrant/collections/big", json=body)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert reason in resp.json()["detail"]
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param(
+                {"vectors": {"": {"multivector_config": {"comparator": "max_sim"}}}},
+                id="multivector",
+            ),
+            pytest.param({"sparse_vectors": {"bm25": {"on_disk": False}}}, id="sparse-vectors"),
+            pytest.param(
+                {"vectors": {f"v{i}": {"on_disk": True} for i in range(5)}}, id="5-named-vectors"
+            ),
+            pytest.param({"vectors": {"": 7}}, id="options-not-an-object"),
+        ],
+    )
+    async def test_an_update_is_held_to_the_same_bounds(
+        self, client: AsyncClient, mock_upstream, body: dict
+    ):
+        resp = await client.patch("/v1/qdrant/collections/mine", json=body)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "vectors",
+        [
+            pytest.param({"size": 4096, "distance": "Cosine"}, id="4096-dims"),
+            pytest.param({"size": 3072, "distance": "Cosine"}, id="3072-dims"),
+            pytest.param(
+                {f"v{i}": {"size": 1024, "distance": "Cosine"} for i in range(4)},
+                id="4-named-vectors",
+            ),
+        ],
+    )
+    async def test_the_largest_shapes_allowed_are_created(
+        self, client: AsyncClient, mock_upstream, vectors: dict
+    ):
+        resp = await client.put("/v1/qdrant/collections/wide", json={"vectors": vectors})
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert _scoped("wide") in mock_upstream.collections
+
+
+class TestOnDisk:
+    """Vectors, their graph and payloads stay on disk, out of the shared instance's memory."""
+
+    @staticmethod
+    def _created(mock_upstream, name: str) -> dict:
+        [create] = mock_upstream.requests_to("PUT", f"/collections/{_scoped(name)}")
+        return json.loads(create["data"])
+
+    @pytest.mark.asyncio
+    async def test_a_collection_asking_for_memory_is_created_on_disk(
+        self, client: AsyncClient, mock_upstream
+    ):
+        body = {
+            "vectors": {"size": 1024, "distance": "Cosine", "on_disk": False},
+            "hnsw_config": {"m": 16, "on_disk": False},
+            "on_disk_payload": False,
+        }
+
+        resp = await client.put("/v1/qdrant/collections/in-ram", json=body)
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert self._created(mock_upstream, "in-ram") == {
+            "vectors": {"size": 1024, "distance": "Cosine", "on_disk": True},
+            "hnsw_config": {"m": 16, "on_disk": True},
+            "on_disk_payload": True,
+            "strict_mode_config": STRICT_MODE,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_collection_that_does_not_say_is_created_on_disk(
+        self, client: AsyncClient, mock_upstream
+    ):
+        body = {
+            "vectors": {
+                "code": {"size": 1024, "distance": "Cosine"},
+                "docs": {
+                    "size": 384,
+                    "distance": "Dot",
+                    "on_disk": False,
+                    "hnsw_config": {"m": 32, "on_disk": False},
+                },
+            }
+        }
+
+        resp = await client.put("/v1/qdrant/collections/named", json=body)
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert self._created(mock_upstream, "named") == {
+            "vectors": {
+                "code": {"size": 1024, "distance": "Cosine", "on_disk": True},
+                "docs": {
+                    "size": 384,
+                    "distance": "Dot",
+                    "on_disk": True,
+                    "hnsw_config": {"m": 32, "on_disk": True},
+                },
+            },
+            "hnsw_config": {"on_disk": True},
+            "on_disk_payload": True,
+            "strict_mode_config": STRICT_MODE,
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_update_cannot_move_them_back_into_memory(
+        self, client: AsyncClient, mock_upstream
+    ):
+        body = {
+            "vectors": {"": {"on_disk": False, "hnsw_config": {"on_disk": False}}},
+            "hnsw_config": {"on_disk": False, "m": 32},
+            "on_disk_payload": False,
+            "params": {"on_disk_payload": False},
+        }
+
+        resp = await client.patch("/v1/qdrant/collections/mine", json=body)
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert json.loads(mock_upstream.last_request["data"]) == {
+            "vectors": {"": {"on_disk": True, "hnsw_config": {"on_disk": True}}},
+            "hnsw_config": {"on_disk": True, "m": 32},
+            "on_disk_payload": True,
+        }
+
+
+class TestStrictMode:
+    """Qdrant itself bounds what a collection holds, and the proxy checks that it does."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "asked",
+        [
+            pytest.param(None, id="none"),
+            pytest.param({"enabled": False}, id="disabled"),
+            pytest.param(
+                {**STRICT_MODE, "max_points_count": 10**12, "upsert_max_batchsize": 10**6},
+                id="loosened",
+            ),
+        ],
+    )
+    async def test_every_collection_is_created_with_the_proxys_strict_mode(
+        self, client: AsyncClient, mock_upstream, asked: dict | None
+    ):
+        body = dict(IDE_COLLECTION)
+        if asked is not None:
+            body["strict_mode_config"] = asked
+
+        resp = await client.put("/v1/qdrant/collections/ws-1", json=body)
+
+        assert resp.status_code == status.HTTP_200_OK
+        [create] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('ws-1')}")
+        assert json.loads(create["data"])["strict_mode_config"] == STRICT_MODE
+        held = mock_upstream.collections[_scoped("ws-1")]["config"]["strict_mode_config"]
+        assert held == STRICT_MODE
+
+    @pytest.mark.asyncio
+    async def test_a_collection_qdrant_did_not_bound_is_deleted_again(
+        self, client: AsyncClient, mock_upstream
+    ):
+        # A Qdrant too old for strict mode creates the collection without it.
+        mock_upstream.applies_strict_mode = False
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert "strict mode" in resp.json()["detail"]
+        assert _scoped("ws-1") not in mock_upstream.collections
+        assert mock_upstream.requests_to("DELETE", f"/collections/{_scoped('ws-1')}")
+        assert mock_logger.error.call_args.args[0] == "qdrant_proxy strict_mode_not_applied"
+        assert qdrant_proxy._bounded_collections == set()
+
+    @pytest.mark.asyncio
+    async def test_a_collection_from_before_strict_mode_gets_it_on_its_next_write(
+        self, client: AsyncClient, mock_upstream
+    ):
+        name = _scoped("old")
+        mock_upstream.add_collection(name)
+        points = {"points": [{"id": 1, "vector": [0.1, 0.2]}]}
+
+        first = await client.put("/v1/qdrant/collections/old/points", json=points)
+
+        assert first.status_code == status.HTTP_200_OK
+        assert [(r["method"], urlsplit(r["url"]).path) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PATCH", f"/collections/{name}"),
+            ("GET", f"/collections/{name}"),
+            ("PUT", f"/collections/{name}/points"),
+        ]
+        assert json.loads(mock_upstream.requests[1]["data"]) == {"strict_mode_config": STRICT_MODE}
+        assert mock_upstream.collections[name]["config"]["strict_mode_config"] == STRICT_MODE
+
+        # Checked once in this process: the next write goes straight to Qdrant.
+        mock_upstream.requests.clear()
+        again = await client.put("/v1/qdrant/collections/old/points", json=points)
+        assert again.status_code == status.HTTP_200_OK
+        assert [r["method"] for r in mock_upstream.requests] == ["PUT"]
+
+    @pytest.mark.asyncio
+    async def test_limits_an_operator_tightened_are_kept(self, client: AsyncClient, mock_upstream):
+        name = _scoped("tight")
+        mock_upstream.add_collection(
+            name,
+            strict_mode={
+                "enabled": True,
+                "max_points_count": 10,
+                "upsert_max_batchsize": 8,
+                "search_allow_exact": True,
+            },
+        )
+
+        resp = await client.put("/v1/qdrant/collections/tight/points", json={"points": []})
+
+        assert resp.status_code == status.HTTP_200_OK
+        [patched] = mock_upstream.requests_to("PATCH", f"/collections/{name}")
+        tighter = ("enabled", "max_points_count", "upsert_max_batchsize")
+        assert json.loads(patched["data"]) == {
+            "strict_mode_config": {k: v for k, v in STRICT_MODE.items() if k not in tighter}
+        }
+        assert mock_upstream.collections[name]["config"]["strict_mode_config"] == {
+            **STRICT_MODE,
+            "max_points_count": 10,
+            "upsert_max_batchsize": 8,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_collection_already_as_tight_is_left_as_it_is(
+        self, client: AsyncClient, mock_upstream
+    ):
+        mock_upstream.add_collection(
+            _scoped("tight"), strict_mode={**STRICT_MODE, "max_points_count": 10}
+        )
+
+        resp = await client.put("/v1/qdrant/collections/tight/points", json={"points": []})
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert [r["method"] for r in mock_upstream.requests] == ["GET", "PUT"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "endpoint", "body"),
+        [
+            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}),
+            ("POST", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
+            ("PUT", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
+        ],
+    )
+    async def test_a_write_to_a_collection_qdrant_cannot_bound_is_refused(
+        self, client: AsyncClient, mock_upstream, method: str, endpoint: str, body: dict
+    ):
+        name = _scoped("old")
+        mock_upstream.add_collection(name)
+        mock_upstream.applies_strict_mode = False
+
+        resp = await client.request(method, f"/v1/qdrant/collections/old/{endpoint}", json=body)
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert "strict mode" in resp.json()["detail"]
+        assert mock_upstream.requests_to(method, f"/collections/{name}/{endpoint}") == []
+
+    @pytest.mark.asyncio
+    async def test_such_a_collection_can_still_be_read_and_emptied(
+        self, client: AsyncClient, mock_upstream
+    ):
+        name = _scoped("old")
+        mock_upstream.add_collection(name)
+        mock_upstream.applies_strict_mode = False
+        mock_upstream.set_response(200, b'{"result":[]}')
+
+        search = await client.post(
+            "/v1/qdrant/collections/old/points/search", json={"vector": [0.1, 0.2], "limit": 5}
+        )
+        removed = await client.post(
+            "/v1/qdrant/collections/old/points/delete", json={"points": [1]}
+        )
+        dropped = await client.delete("/v1/qdrant/collections/old")
+
+        assert [search.status_code, removed.status_code, dropped.status_code] == [200, 200, 200]
+        assert name not in mock_upstream.collections
+
+
+class TestCollectionCount:
+    """An account keeps at most its share of collections, however its creates race."""
+
+    @pytest.mark.asyncio
+    async def test_parallel_creates_cannot_pass_the_share(self, client: AsyncClient, mock_upstream):
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        burst = qdrant_proxy.MAX_INFLIGHT_PER_USER
+        mock_upstream.listing = _listing(limit - 1, others=50)
+        # Qdrant takes a while to create a collection, so every create of the
+        # burst would count the account's collections before the first exists.
+        mock_upstream.create_delay = 0.01
+
+        responses = await asyncio.gather(
+            *(
+                client.put(f"/v1/qdrant/collections/burst-{i}", json=IDE_COLLECTION)
+                for i in range(burst)
+            )
+        )
+
+        assert sorted(r.status_code for r in responses) == [200] + [403] * (burst - 1)
+        assert len(_owned(mock_upstream)) == limit
+        # Nothing is left behind: no lock, no slot.
+        assert qdrant_proxy._account_locks == {}
+        assert qdrant_proxy._inflight == {}
+
+    @pytest.mark.asyncio
+    async def test_a_create_racing_in_another_process_is_not_kept_past_the_share(
+        self, client: AsyncClient, mock_upstream
+    ):
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        mock_upstream.listing = _listing(limit - 1)
+        theirs = _scoped("from-another-process")
+
+        # Another gateway process (a deploy's handoff, a second replica)
+        # creates one for the same account while this create is under way.
+        def other_process(name: str) -> None:
+            mock_upstream.add_collection(theirs, strict_mode=STRICT_MODE)
+
+        mock_upstream.while_creating = other_process
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/mine", json=IDE_COLLECTION)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert "at most" in resp.json()["detail"]
+        assert _scoped("mine") not in mock_upstream.names()
+        assert mock_upstream.requests_to("DELETE", f"/collections/{_scoped('mine')}")
+        assert theirs in mock_upstream.names()
+        assert len(_owned(mock_upstream)) == limit
+        assert mock_logger.warning.call_args.args[0] == "qdrant_proxy collection_over_limit"
+
+    @pytest.mark.asyncio
+    async def test_a_create_cut_short_is_not_kept(self, mock_upstream, monkeypatch):
+        """Cancelled after Qdrant made it, before it was checked, the collection goes again."""
+
+        async def cancelled(*args, **kwargs):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(qdrant_proxy, "_collection_info", cancelled)
+        base_url = "http://qdrant:6333"
+        name = _scoped("ws-1")
+
+        async def send():
+            return await mock_upstream.request(
+                "PUT", f"{base_url}/collections/{name}", data=json.dumps(IDE_COLLECTION).encode()
+            )
+
+        with pytest.raises(asyncio.CancelledError):
+            await qdrant_proxy._create_collection(
+                mock_upstream, base_url, {}, name, TEST_USER_ID, "request-1", send
+            )
+
+        assert name not in mock_upstream.collections
+        assert qdrant_proxy._account_locks == {}
+
+    @pytest.mark.asyncio
+    async def test_a_create_cut_short_by_the_request_deadline_is_not_kept(
+        self, mock_upstream, monkeypatch
+    ):
+        """The deadline cancels every await left in the request; the delete still runs."""
+        answer = mock_upstream.request
+
+        async def over_the_network(method, url, **kwargs):
+            # A round trip: the request's task waits on it, where a cancellation lands.
+            await asyncio.sleep(0.01)
+            return await answer(method, url, **kwargs)
+
+        async def never_answers(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(mock_upstream, "request", over_the_network)
+        monkeypatch.setattr(qdrant_proxy, "_collection_info", never_answers)
+        base_url = "http://qdrant:6333"
+        name = _scoped("ws-1")
+
+        async def send():
+            return await mock_upstream.request(
+                "PUT", f"{base_url}/collections/{name}", data=json.dumps(IDE_COLLECTION).encode()
+            )
+
+        # As TimeoutMiddleware bounds a request: an anyio deadline, which keeps
+        # cancelling until the request leaves its scope.
+        with anyio.move_on_after(0.1) as deadline:
+            await qdrant_proxy._create_collection(
+                mock_upstream, base_url, {}, name, TEST_USER_ID, "request-1", send
+            )
+
+        assert deadline.cancelled_caught
+        assert mock_upstream.requests_to("DELETE", f"/collections/{name}")
+        assert name not in mock_upstream.collections
+        assert qdrant_proxy._account_locks == {}
+
+
+class TestMethodAllowlist:
+    """Each endpoint takes the methods clients use with it, and no other."""
+
+    @pytest.mark.parametrize(
+        ("path", "method"),
+        [
+            ("", "GET"),
+            ("collections", "GET"),
+            ("collections/x", "GET"),
+            ("collections/x", "PUT"),
+            ("collections/x", "PATCH"),
+            ("collections/x", "DELETE"),
+            ("collections/x/points", "POST"),
+            ("collections/x/points", "PUT"),
+            ("collections/x/points/search", "POST"),
+            ("collections/x/points/scroll", "POST"),
+            ("collections/x/points/recommend", "POST"),
+            ("collections/x/points/count", "POST"),
+            ("collections/x/points/delete", "POST"),
+            ("collections/x/points/payload", "POST"),
+            ("collections/x/points/payload", "PUT"),
+            ("collections/x/index", "PUT"),
+        ],
+    )
+    def test_the_methods_clients_use_are_allowed(self, path: str, method: str):
+        assert _is_allowed(path, method) is True
+
+    @pytest.mark.parametrize(
+        ("path", "method"),
+        [
+            ("", "POST"),
+            ("collections", "POST"),
+            ("collections", "DELETE"),
+            ("collections/x", "POST"),
+            ("collections/x/points", "DELETE"),
+            ("collections/x/points", "PATCH"),
+            ("collections/x/points/search", "GET"),
+            ("collections/x/points/delete", "PUT"),
+            ("collections/x/points/payload", "DELETE"),
+            ("collections/x/points/payload", "PATCH"),
+            ("collections/x/index", "POST"),
+            ("collections/x/index", "DELETE"),
+        ],
+    )
+    def test_any_other_method_is_refused(self, path: str, method: str):
+        assert _is_allowed(path, method) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("DELETE", "collections/x/points"),
+            ("PATCH", "collections/x/points"),
+            ("POST", "collections"),
+            ("POST", "collections/x"),
+            ("GET", "collections/x/points/search"),
+            ("DELETE", "collections/x/index"),
+        ],
+    )
+    async def test_a_refused_method_never_reaches_qdrant(
+        self, client: AsyncClient, mock_upstream, method: str, path: str
+    ):
+        resp = await client.request(method, f"/v1/qdrant/{path}")
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert resp.json()["detail"] == f"Qdrant endpoint not allowed: {method} /{path}"
+        assert mock_upstream.requests == []
+
+
+class TestForwardedQuery:
+    """Qdrant gets only the query parameters the proxy knows, and every write waits."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path", "body", "query", "forwarded"),
+        [
+            ("PUT", "points", {"points": []}, "wait=false", "wait=true"),
+            ("PUT", "points", {"points": []}, "", "wait=true"),
+            ("PUT", "points", {"points": []}, "wait=true&ordering=strong&timeout=9", "wait=true"),
+            ("POST", "points/delete", {"points": [1]}, "wait=false", "wait=true"),
+            ("POST", "points/payload", {"payload": {"a": 1}, "points": [1]}, "", "wait=true"),
+            ("PUT", "index", {"field_name": "type", "field_schema": "keyword"}, "", "wait=true"),
+            ("POST", "points/search", {"vector": [0.1], "limit": 5}, "timeout=5", "timeout=5"),
+            (
+                "POST",
+                "points/search",
+                {"vector": [0.1], "limit": 5},
+                "timeout=86400&consistency=all",
+                "timeout=30",
+            ),
+            ("POST", "points/scroll", {"limit": 5}, "timeout=0", ""),
+            ("POST", "points/count", {}, "timeout=-1", ""),
+            ("POST", "points/count", {}, "timeout=1e9", ""),
+            ("DELETE", "", None, "timeout=600", "timeout=30"),
+            ("GET", "", None, "anything=1", ""),
+        ],
+    )
+    async def test_only_what_the_proxy_knows_reaches_qdrant(
+        self,
+        client: AsyncClient,
+        mock_upstream,
+        method: str,
+        path: str,
+        body: dict | None,
+        query: str,
+        forwarded: str,
+    ):
+        name = _scoped("mine")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+        url = "/v1/qdrant/collections/mine" + (f"/{path}" if path else "")
+
+        resp = await client.request(
+            method, f"{url}?{query}" if query else url, json=body if body is not None else None
+        )
+
+        assert resp.status_code == status.HTTP_200_OK
+        upstream_path = f"/collections/{name}" + (f"/{path}" if path else "")
+        [sent] = mock_upstream.requests_to(method, upstream_path)
+        assert urlsplit(sent["url"]).query == forwarded
+
+
+class TestPayloadUpdates:
+    """A payload update names its points and writes a bounded amount."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["POST", "PUT"])
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # One small request would write the payload to every point.
+            pytest.param({"payload": {"tag": "x"}, "filter": {"must": []}}, id="filter"),
+            pytest.param(
+                {"payload": {"tag": "x"}, "points": [1], "filter": {"must": []}},
+                id="points-and-filter",
+            ),
+            pytest.param({"payload": {"tag": "x"}}, id="no-points"),
+            pytest.param({"payload": "x", "points": [1]}, id="payload-not-an-object"),
+            pytest.param({"points": [1]}, id="no-payload"),
+        ],
+    )
+    async def test_a_payload_update_names_its_points(
+        self, client: AsyncClient, mock_upstream, method: str, body: dict
+    ):
+        resp = await client.request(method, "/v1/qdrant/collections/mine/points/payload", json=body)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_payload_update_writes_a_bounded_amount(
+        self, client: AsyncClient, mock_upstream
+    ):
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+        blob = {"blob": "x" * 64 * 1024}
+
+        # 64 KiB to 100 points: 6.4 MiB written by a 65 KiB request.
+        refused = await client.post(
+            "/v1/qdrant/collections/mine/points/payload",
+            json={"payload": blob, "points": list(range(100))},
+        )
+        within = await client.post(
+            "/v1/qdrant/collections/mine/points/payload",
+            json={"payload": blob, "points": list(range(10))},
+        )
+
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        assert "at most 4 MiB" in refused.json()["detail"]
+        assert within.status_code == status.HTTP_200_OK
+        [sent] = mock_upstream.requests_to("POST", f"/collections/{_scoped('mine')}/points/payload")
+        assert json.loads(sent["data"]) == {"payload": blob, "points": list(range(10))}
+
+    @pytest.mark.asyncio
+    async def test_only_the_fields_of_an_update_by_id_are_forwarded(
+        self, client: AsyncClient, mock_upstream
+    ):
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+        body = {"payload": {"a": 1}, "points": [1, 2], "key": "meta", "shard_key": "s", "x": 1}
+
+        resp = await client.put("/v1/qdrant/collections/mine/points/payload", json=body)
+
+        assert resp.status_code == status.HTTP_200_OK
+        [sent] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('mine')}/points/payload")
+        assert json.loads(sent["data"]) == {"payload": {"a": 1}, "points": [1, 2], "key": "meta"}
+
+
+class TestPayloadIndexes:
+    """A collection's payload indexes are few, of bounded types, and kept on disk."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("schema", "forwarded"),
+        [
+            pytest.param("keyword", {"type": "keyword", "on_disk": True}, id="keyword"),
+            pytest.param(
+                {"type": "keyword", "is_tenant": True, "on_disk": False},
+                {"type": "keyword", "is_tenant": True, "on_disk": True},
+                id="keyword-params",
+            ),
+            pytest.param(
+                {"type": "integer", "lookup": True, "range": False},
+                {"type": "integer", "lookup": True, "range": False, "on_disk": True},
+                id="integer-params",
+            ),
+            pytest.param("bool", "bool", id="bool"),
+        ],
+    )
+    async def test_an_index_is_kept_on_disk(
+        self, client: AsyncClient, mock_upstream, schema, forwarded
+    ):
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+
+        resp = await client.put(
+            "/v1/qdrant/collections/mine/index", json={"field_name": "f", "field_schema": schema}
+        )
+
+        assert resp.status_code == status.HTTP_200_OK
+        [sent] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('mine')}/index")
+        assert json.loads(sent["data"]) == {"field_name": "f", "field_schema": forwarded}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param({"field_name": "code", "field_schema": "text"}, id="text"),
+            pytest.param(
+                {"field_name": "code", "field_schema": {"type": "text", "tokenizer": "word"}},
+                id="text-params",
+            ),
+            pytest.param({"field_name": "where", "field_schema": "geo"}, id="geo"),
+            pytest.param({"field_name": "f", "field_schema": ["keyword"]}, id="list"),
+            pytest.param(
+                {"field_name": "f", "field_schema": {"type": ["keyword"]}}, id="list-type"
+            ),
+            pytest.param({"field_name": "f", "field_schema": None}, id="no-schema"),
+            pytest.param({"field_schema": "keyword"}, id="no-field"),
+            pytest.param({"field_name": "", "field_schema": "keyword"}, id="empty-field"),
+        ],
+    )
+    async def test_any_other_index_is_refused(self, client: AsyncClient, mock_upstream, body: dict):
+        resp = await client.put("/v1/qdrant/collections/mine/index", json=body)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert mock_upstream.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_collection_has_a_bounded_number_of_indexes(
+        self, client: AsyncClient, mock_upstream
+    ):
+        limit = qdrant_proxy.MAX_PAYLOAD_INDEXES
+        indexed = {f"f{i}": {"data_type": "keyword"} for i in range(limit)}
+        mock_upstream.add_collection(
+            _scoped("mine"), strict_mode=STRICT_MODE, payload_schema=indexed
+        )
+
+        refused = await client.put(
+            "/v1/qdrant/collections/mine/index",
+            json={"field_name": "one-more", "field_schema": "keyword"},
+        )
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        assert f"at most {limit} payload indexes" in refused.json()["detail"]
+        assert mock_upstream.requests_to("PUT", f"/collections/{_scoped('mine')}/index") == []
+
+        # A field indexed already is Qdrant's to answer.
+        again = await client.put(
+            "/v1/qdrant/collections/mine/index",
+            json={"field_name": "f3", "field_schema": "keyword"},
+        )
+        assert again.status_code == status.HTTP_200_OK
+        assert qdrant_proxy._account_locks == {}
+
+
+class TestIdeIndexer:
+    """Roo Code and Kilo Code index, search and clear a workspace as before."""
+
+    @pytest.mark.asyncio
+    async def test_a_workspace_is_indexed_searched_and_removed(
+        self, client: AsyncClient, mock_upstream
+    ):
+        workspace = "ws-5f0c6a1e9b2d4c37"
+        name = _scoped(workspace)
+        url = f"/v1/qdrant/collections/{workspace}"
+
+        mock_upstream.set_response(200, b'{"title":"qdrant - vector search engine"}')
+        assert (await client.get("/v1/qdrant/")).status_code == 200
+        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
+        assert (await client.get(url)).status_code == 404
+
+        mock_upstream.set_response(200, b'{"result":{"operation_id":1,"status":"completed"}}')
+        assert (await client.put(url, json=IDE_COLLECTION)).status_code == 200
+        for field in ["type", *(f"pathSegments.{i}" for i in range(5))]:
+            index = {"field_name": field, "field_schema": "keyword"}
+            assert (await client.put(f"{url}/index?wait=true", json=index)).status_code == 200
+        assert set(mock_upstream.collections[name]["payload_schema"]) == {
+            "type",
+            *(f"pathSegments.{i}" for i in range(5)),
+        }
+
+        # A batch of 60 chunks, each a bge-m3 vector and its code: forwarded as
+        # sent, without a check first, as the proxy created the collection.
+        points = {
+            "points": [
+                {
+                    "id": f"00000000-0000-0000-0000-{i:012d}",
+                    "vector": [0.015625] * 1024,
+                    "payload": {
+                        "filePath": f"src/file{i}.ts",
+                        "codeChunk": "x" * 1000,
+                        "startLine": 1,
+                        "endLine": 40,
+                        "pathSegments": {"0": "src", "1": f"file{i}.ts"},
+                    },
+                }
+                for i in range(60)
+            ]
+        }
+        mock_upstream.requests.clear()
+        upsert = await client.put(f"{url}/points?wait=true", json=points)
+        assert upsert.status_code == 200
+        assert [r["method"] for r in mock_upstream.requests] == ["PUT"]
+        assert json.loads(mock_upstream.last_request["data"]) == points
+
+        search = {
+            "vector": [0.015625] * 1024,
+            "filter": {"must": [{"key": "pathSegments.0", "match": {"value": "src"}}]},
+            "score_threshold": 0.4,
+            "limit": 50,
+            "params": {"hnsw_ef": 128, "exact": False},
+            "with_payload": {"include": ["filePath", "codeChunk", "startLine", "endLine"]},
+        }
+        assert (await client.post(f"{url}/points/search", json=search)).status_code == 200
+        stale = {"filter": {"should": [{"key": "filePath", "match": {"value": "src/file1.ts"}}]}}
+        assert (await client.post(f"{url}/points/delete?wait=true", json=stale)).status_code == 200
+        assert (await client.post(f"{url}/points", json={"ids": [1]})).status_code == 200
+
+        assert (await client.delete(url)).status_code == 200
+        assert name not in mock_upstream.collections

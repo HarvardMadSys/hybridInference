@@ -114,3 +114,40 @@ Admin; see
 The runnable example ships conspicuous local-only credentials for its demo;
 replace them in a deployment of your own. Release support and upgrade
 expectations are in [Releases and upgrades](docs/developer/releases.md).
+
+### The shared Qdrant
+
+`/v1/qdrant/` forwards to the Qdrant at `QDRANT_BASE_URL`, with
+`QDRANT_API_KEY`, for every account that has an API key: IDE indexers such as
+Roo Code and Kilo Code keep their code's vectors there. An account sees only
+its own collections, and the proxy bounds what one account can make the shared
+instance hold (the limits are constants in
+`apps/backend/serving/servers/routers/qdrant_proxy.py`):
+
+- at most 100 collections, and 16 requests in flight in each gateway process.
+  A write waits until Qdrant has applied it, whatever the client asked;
+- vectors of at most 4096 dimensions, at most 4 named vectors a collection, and
+  no multivectors, sparse vectors or copy of another collection (`init_from`).
+  Vectors, their HNSW graph and payloads are kept on disk;
+- in each collection, Qdrant's own strict mode, which the account cannot
+  change: at most 100,000 points, 512 MiB of vectors, 256 MiB of payload and
+  256 points an upsert, and no exact search, `hnsw_ef` past 512 or more than
+  1000 results a query;
+- a payload update names its points by id and writes at most 4 MiB; a
+  collection has at most 16 payload indexes, of the types indexers use
+  (keyword, integer, float, datetime, uuid and bool, all but bool on disk).
+
+The proxy reads strict mode back from Qdrant. A Qdrant that does not apply every
+limit (a version from before them) creates no collection through the proxy and
+takes no upsert or payload update into an existing one: the proxy answers 502
+until Qdrant is upgraded. A collection created before these limits gets strict
+mode on its next upsert or payload update through the proxy; its other settings
+stay as they were made, so move an old collection's vectors to disk in Qdrant
+itself where that matters.
+
+The rest is the operator's. An account may still fill its 100 collections to
+those limits, nothing bounds every account together, and sign-up may be open:
+give Qdrant memory and disk limits of its own and alert on its disk use. A limit
+on an account's total across its collections is planned; enforcing one needs
+the size of every collection the account keeps, which the proxy does not read
+on each write.

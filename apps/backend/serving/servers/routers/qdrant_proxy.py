@@ -6,38 +6,70 @@ gateway API key and never see the Qdrant credentials.
 
 Security measures:
 - Anonymous requests are rejected even when USER_AUTH_ENABLED=0.
-- Endpoint allowlist: only collections and points operations are proxied.
+- Endpoint allowlist: only collections and points operations are proxied, each
+  with the methods it is used with (:data:`_ALLOWED_ENDPOINTS`), and only the
+  query parameters the proxy knows reach Qdrant (:func:`_forwarded_query`).
 - Tenant isolation: collection names are prefixed with a user-scoped namespace,
-  in the path and in the body fields that name another collection
-  (``lookup_from`` on recommend, ``init_from`` on create); a body whose
-  reference cannot be scoped is refused.
+  in the path and in the body field that names another collection
+  (``lookup_from`` on recommend); a body whose reference cannot be scoped is
+  refused.
 - One path: the path is normalized once, and that string is what the allowlist
   checks, the scoping rewrites and Qdrant receives; a path the two could read
   differently (a leading slash, an empty or dot segment, an encoded slash) is
   refused.
 
-Every tenant shares one Qdrant, so what one account may make it do is bounded:
+Every tenant shares one Qdrant, so what one account may make it do, and keep,
+is bounded:
 - at most :data:`MAX_INFLIGHT_PER_USER` requests in flight per account, the
-  next refused with 429 rather than queued;
+  next refused with 429 rather than queued. A write waits until Qdrant has
+  applied it (``wait=true``, whatever the client asked), so the same limit
+  bounds the writes an account has queued in Qdrant;
 - a response is read up to :data:`MAX_RESPONSE_BYTES`, not the 256 MiB an
   inference response may take;
+- a collection's shape is bounded (:func:`_check_collection_shape`): vectors of
+  at most :data:`MAX_VECTOR_SIZE` dimensions, at most :data:`MAX_NAMED_VECTORS`
+  named ones, and no multivectors, sparse vectors or ``init_from`` (a copy of a
+  whole collection made by one request);
 - a collection is created or changed only with the options that shape its own
   data (:func:`_sanitize_collection_options`): the ones that size the shared
-  instance -- shards, replication, the optimizer, the write-ahead log, strict
-  mode -- are dropped, and the HNSW graph is held to what IDE indexers ask for;
-- an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections.
+  instance -- shards, replication, the optimizer, the write-ahead log,
+  quantization, strict mode -- are dropped, the HNSW graph is held to what IDE
+  indexers ask for, and vectors, the graph and payloads are kept on disk;
+- what a collection holds is bounded by Qdrant itself: every collection the
+  proxy creates carries :data:`STRICT_MODE` (how many points, how many bytes of
+  vectors and of payload, how many points an upsert carries, what a search may
+  ask for), which its tenant cannot change. The proxy reads it back and fails
+  closed: a new collection Qdrant did not bound is deleted again, and a write to
+  a collection it cannot bound is refused. A collection created before the
+  proxy set strict mode gets it on its next upsert or payload update
+  (:func:`_ensure_strict_mode`);
+- a payload update names its points by id and writes at most
+  :data:`MAX_PAYLOAD_UPDATE_BYTES`; a collection has at most
+  :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types in
+  :data:`_PAYLOAD_INDEX_TYPES`, kept on disk;
+- an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
+  creates are serialized in the process, and counted again once a collection
+  exists, so a create racing in another process cannot keep one past the cap.
+
+An account may thus keep :data:`MAX_COLLECTIONS_PER_USER` times one
+collection's limits. Nothing yet bounds its total across its collections -- a
+follow-up: it needs the size of every collection the account keeps, which the
+proxy does not read on each write -- nor every account's together. That ceiling
+is the operator's ("The shared Qdrant" in ``SECURITY.md``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
@@ -51,11 +83,13 @@ logger = get_logger(__name__)
 router = APIRouter()
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 
 #: Provider label for upstream Qdrant failures relayed to the client. This proxy
 #: has no ModelConfig, so the label is fixed rather than resolved from routing.
 _QDRANT_PROVIDER = "qdrant"
+
+_MIB = 1024 * 1024
 
 #: Most requests one account may have in flight through the proxy. IDE indexers
 #: (Roo Code, Kilo Code) upsert about ten batches at a time; past this limit a
@@ -68,14 +102,74 @@ MAX_INFLIGHT_PER_USER = 16
 #: their payloads is well under a MiB; a scroll that returns the vectors of a
 #: thousand points is about ten. A larger one is answered with 502, and asking
 #: for fewer points (or no vectors) gets it through.
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_RESPONSE_BYTES = 16 * _MIB
 
 #: Most collections one account may keep. An IDE indexer makes one per
 #: workspace it indexes and never deletes them.
 MAX_COLLECTIONS_PER_USER = 100
 
+#: Most dimensions a vector may have. The embedding models code indexers use
+#: have 384 to 4096 (the gateway's default, bge-m3, has 1024; 1536 and 3072 are
+#: common too). Qdrant itself takes 65536, a point of 256 KiB.
+MAX_VECTOR_SIZE = 4096
+
+#: Most named vectors a collection may declare. IDE indexers use one unnamed
+#: vector.
+MAX_NAMED_VECTORS = 4
+
+#: What one collection may hold, as Qdrant enforces it (:data:`STRICT_MODE`).
+#: An IDE indexer stores a point per code chunk of up to about a thousand
+#: characters, with about 1.5 KiB of payload: a workspace of several thousand
+#: files fits, as do its vectors at 1024 dimensions (400 MiB for 100,000 points).
+MAX_POINTS_PER_COLLECTION = 100_000
+MAX_VECTOR_BYTES_PER_COLLECTION = 512 * _MIB
+MAX_PAYLOAD_BYTES_PER_COLLECTION = 256 * _MIB
+
+#: Most points one upsert may carry. IDE indexers upsert 60 at a time. Qdrant
+#: checks a collection's size before it applies a write, so this also bounds
+#: how far one write can take a collection past its limits.
+MAX_UPSERT_POINTS = 256
+
+#: The strict mode of every collection the proxy creates. Qdrant refuses a write
+#: past these limits, and a tenant cannot change them: ``strict_mode_config`` is
+#: dropped from what it sends. The search options bound what one query costs:
+#: no exact (brute-force) search, and HNSW and result limits well above what IDE
+#: indexers ask for (Roo Code searches with ``hnsw_ef`` 128 for 50 results).
+STRICT_MODE: dict[str, Any] = {
+    "enabled": True,
+    "max_points_count": MAX_POINTS_PER_COLLECTION,
+    "max_collection_vector_size_bytes": MAX_VECTOR_BYTES_PER_COLLECTION,
+    "max_collection_payload_size_bytes": MAX_PAYLOAD_BYTES_PER_COLLECTION,
+    "upsert_max_batchsize": MAX_UPSERT_POINTS,
+    "search_max_hnsw_ef": 512,
+    "search_allow_exact": False,
+    "max_query_limit": 1000,
+}
+
+#: Most payload bytes one payload update may write: its payload times the
+#: points it names. Qdrant writes the payload to every one of them.
+MAX_PAYLOAD_UPDATE_BYTES = 4 * _MIB
+
+#: Most payload indexes a collection may have. Roo Code creates six.
+MAX_PAYLOAD_INDEXES = 16
+
+#: How long the proxy waits for Qdrant, in seconds. A ``timeout`` a client asks
+#: Qdrant for is held to it, so Qdrant does not work on after the proxy gave up.
+_UPSTREAM_TIMEOUT_S = 30
+
 #: Requests each account has in flight, for :data:`MAX_INFLIGHT_PER_USER`.
 _inflight: dict[str, int] = {}
+
+#: Per account, the lock that serializes what checks and then changes its
+#: collections -- creating one, adding a payload index -- with how many
+#: requests hold or wait for it, so that the lock goes when they are done.
+_account_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+#: Collections (their upstream URLs) this process has seen carry
+#: :data:`STRICT_MODE`, so a write to one is not preceded by a check each time.
+#: Forgotten wholesale past :data:`_MAX_REMEMBERED`; a check is one request.
+_bounded_collections: set[str] = set()
+_MAX_REMEMBERED = 10_000
 
 
 @contextmanager
@@ -101,6 +195,27 @@ def _inflight_slot(user_id: str) -> Iterator[None]:
             _inflight[user_id] = left
         else:
             del _inflight[user_id]
+
+
+@asynccontextmanager
+async def _account_lock(user_id: str) -> AsyncIterator[None]:
+    """Hold *user_id*'s lock, so its check-then-change requests run one at a time here.
+
+    Another process has locks of its own; what must hold across processes is
+    checked again after the change (:func:`_create_collection`).
+    """
+    entry = _account_locks.get(user_id)
+    lock = entry[0] if entry else asyncio.Lock()
+    _account_locks[user_id] = (lock, (entry[1] if entry else 0) + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        lock, holders = _account_locks[user_id]
+        if holders > 1:
+            _account_locks[user_id] = (lock, holders - 1)
+        else:
+            del _account_locks[user_id]
 
 
 async def _verify_qdrant_user(request: Request) -> dict:
@@ -132,21 +247,30 @@ async def _verify_qdrant_user(request: Request) -> dict:
     )
 
 
-# Allowed path patterns (regex).  Everything else returns 403.
-# Patterns match the *path* portion after /v1/qdrant/.
-_ALLOWED_PATTERNS: list[re.Pattern[str]] = [
+# Allowed endpoints: a regex over the path after /v1/qdrant/, with the methods
+# it takes and the kind of request each is, which decides the query parameters
+# forwarded (:func:`_forwarded_query`). Everything else returns 403. An endpoint
+# that writes (points/batch, points/vectors and the like) needs the bounds the
+# writes here have -- :func:`_scope_body` and :func:`_stores_data` -- before it
+# is added: its body otherwise reaches Qdrant unread.
+_ALLOWED_ENDPOINTS: tuple[tuple[re.Pattern[str], dict[str, str]], ...] = (
     # Root health check (Roo Code probes GET /v1/qdrant/)
-    re.compile(r"^$"),
-    # Collection CRUD
-    re.compile(r"^collections$"),
-    re.compile(r"^collections/[^/]+$"),
-    # Points operations
-    re.compile(r"^collections/[^/]+/points$"),
-    re.compile(r"^collections/[^/]+/points/(search|scroll|recommend|delete|count)$"),
-    # Collection info sub-resources
-    re.compile(r"^collections/[^/]+/points/payload$"),
-    re.compile(r"^collections/[^/]+/index$"),
-]
+    (re.compile(r"^$"), {"GET": "read"}),
+    # The collection list; one collection's info, create, update and delete
+    (re.compile(r"^collections$"), {"GET": "read"}),
+    (
+        re.compile(r"^collections/[^/]+$"),
+        {"GET": "read", "PUT": "configure", "PATCH": "configure", "DELETE": "configure"},
+    ),
+    # Points: retrieve by id (POST) and upsert (PUT); queries; delete
+    (re.compile(r"^collections/[^/]+/points$"), {"POST": "query", "PUT": "write"}),
+    (re.compile(r"^collections/[^/]+/points/(search|scroll|recommend|count)$"), {"POST": "query"}),
+    (re.compile(r"^collections/[^/]+/points/delete$"), {"POST": "write"}),
+    # Set (POST) or overwrite (PUT) the payload of points
+    (re.compile(r"^collections/[^/]+/points/payload$"), {"POST": "write", "PUT": "write"}),
+    # Create a payload index
+    (re.compile(r"^collections/[^/]+/index$"), {"PUT": "write"}),
+)
 
 # Regex to capture the collection name segment from the path.
 _COLLECTION_RE = re.compile(r"^collections/([^/]+)(/.*)?$")
@@ -194,43 +318,48 @@ def _scope_collection(name: str, user_id: str) -> str:
 
 # Body fields that name another collection, by the allowlisted endpoint that
 # takes them: recommend's ``lookup_from`` reads the positive and negative
-# examples' vectors from that collection, and creating a collection with
-# ``init_from`` copies that one's points. No other allowlisted endpoint takes a
+# examples' vectors from that collection. No other allowlisted endpoint takes a
 # collection in its body -- search, scroll, count, delete, retrieving or
 # upserting points, payload and index changes do not -- and discover and the
-# query API, which also take ``lookup_from``, are not allowlisted.
+# query API, which also take ``lookup_from``, are not allowlisted. Creating a
+# collection ``init_from`` another, which copies its points, is refused
+# (:func:`_check_collection_shape`).
 _BODY_COLLECTION_FIELDS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"^collections/[^/]+/points/recommend$"), ("lookup_from",)),
-    (re.compile(r"^collections/[^/]+$"), ("init_from",)),
 )
 
 
 #: The collection endpoint: PUT creates a collection, PATCH changes its options.
 _COLLECTION_PATH_RE = re.compile(r"^collections/[^/]+$")
+#: PUT upserts points (POST retrieves them).
+_POINTS_PATH_RE = re.compile(r"^collections/[^/]+/points$")
+#: POST sets, PUT overwrites, the payload of points.
+_PAYLOAD_PATH_RE = re.compile(r"^collections/[^/]+/points/payload$")
+#: PUT creates a payload index.
+_INDEX_PATH_RE = re.compile(r"^collections/[^/]+/index$")
 
-#: Collection options that size the shared instance rather than a tenant's own
-#: data -- its shards and replicas, its optimizer and write-ahead log, its
-#: quantized copies in RAM, strict mode -- dropped from what a tenant sends.
-#: ``params`` is the update endpoint's name for the replication settings.
-_INSTANCE_OPTIONS = frozenset(
-    {
-        "shard_number",
-        "sharding_method",
-        "replication_factor",
-        "write_consistency_factor",
-        "optimizers_config",
-        "wal_config",
-        "quantization_config",
-        "strict_mode_config",
-        "params",
-    }
-)
+#: The collection options a tenant may set, on a create or an update. The rest
+#: -- its shards and replicas, its optimizer and write-ahead log, its quantized
+#: copies in RAM, strict mode, and any option Qdrant adds later -- size the
+#: shared instance rather than the tenant's own data, and are dropped from what
+#: a tenant sends. ``on_disk_payload`` is set on every create.
+_TENANT_OPTIONS = frozenset({"vectors", "hnsw_config", "on_disk_payload", "sparse_vectors"})
 
 #: The HNSW options a tenant may set, each up to the value IDE indexers ask for
 #: (Roo Code builds its index with ``m`` 64 and ``ef_construct`` 512); a larger
 #: graph costs the shared instance memory and indexing CPU for every point.
 _HNSW_LIMITS = {"m": 64, "payload_m": 64, "ef_construct": 512}
 _HNSW_FLAGS = frozenset({"on_disk"})
+
+#: The payload index types a tenant may create (Roo Code creates keyword
+#: indexes). Each is kept on disk but a boolean one, two bitmaps; a full-text
+#: or geo index is refused.
+_ON_DISK_INDEX_TYPES = frozenset({"keyword", "integer", "float", "datetime", "uuid"})
+_PAYLOAD_INDEX_TYPES = _ON_DISK_INDEX_TYPES | {"bool"}
+
+
+class _Refused(Exception):
+    """A request the proxy will not forward; the message tells the client why."""
 
 
 def _sanitize_hnsw(config: Any) -> Any:
@@ -256,14 +385,27 @@ def _sanitize_vector_params(params: Any) -> Any:
     return kept
 
 
+def _named(vectors: dict[str, Any]) -> bool:
+    """Whether a collection's ``vectors`` are named, rather than one unnamed vector's options."""
+    return not ("size" in vectors or "distance" in vectors)
+
+
+def _vector_options(vectors: Any) -> list[dict[str, Any]]:
+    """The options of each vector in a collection's ``vectors``: the unnamed one, or the named ones."""
+    if not isinstance(vectors, dict):
+        return []
+    found = list(vectors.values()) if _named(vectors) else [vectors]
+    return [params for params in found if isinstance(params, dict)]
+
+
 def _sanitize_collection_options(data: dict[str, Any]) -> list[str]:
     """Drop or bound, in place, the options of a collection body that size the shared instance.
 
     Returns what was dropped or bounded, for the log. What shapes the tenant's
-    own data -- its vectors' size and distance, sparse vectors, where payloads
-    live -- passes as sent.
+    own data -- its vectors' size and distance, where payloads live -- passes
+    as sent, within :func:`_check_collection_shape`.
     """
-    changed = sorted(key for key in data if key in _INSTANCE_OPTIONS)
+    changed = sorted(key for key in data if key not in _TENANT_OPTIONS)
     for key in changed:
         del data[key]
     if "hnsw_config" in data:
@@ -274,16 +416,121 @@ def _sanitize_collection_options(data: dict[str, Any]) -> list[str]:
     vectors = data.get("vectors")
     if isinstance(vectors, dict):
         # One unnamed vector's options, or named vectors, each with its own.
-        named = not ("size" in vectors or "distance" in vectors)
         bounded_vectors = (
             {name: _sanitize_vector_params(params) for name, params in vectors.items()}
-            if named
+            if _named(vectors)
             else _sanitize_vector_params(vectors)
         )
         if bounded_vectors != vectors:
             changed.append("vectors")
         data["vectors"] = bounded_vectors
     return changed
+
+
+def _check_collection_shape(data: dict[str, Any], *, creating: bool) -> None:
+    """Refuse a collection body past the proxy's bounds on what one point may hold.
+
+    A create needs a size for each vector, within :data:`MAX_VECTOR_SIZE`; an
+    update carries none, and is held to the same bounds for what it does carry.
+    Multivectors and sparse vectors are refused: how much one point of either
+    holds has no limit the proxy can set and check. ``init_from`` is refused:
+    it copies a whole collection in one request.
+    """
+    if data.get("init_from") is not None:
+        raise _Refused(
+            "init_from is not allowed through this proxy: create the collection empty "
+            "and upsert its points"
+        )
+    if data.get("sparse_vectors"):
+        raise _Refused("Sparse vectors are not allowed through this proxy")
+    vectors = data.get("vectors")
+    if vectors is None:
+        return
+    if not isinstance(vectors, dict):
+        raise _Refused("A collection's vectors must be an object")
+    options = list(vectors.values()) if _named(vectors) else [vectors]
+    if len(options) > MAX_NAMED_VECTORS:
+        raise _Refused(f"A collection may have at most {MAX_NAMED_VECTORS} named vectors")
+    for params in options:
+        if not isinstance(params, dict):
+            raise _Refused("Each vector's options must be an object")
+        if params.get("multivector_config") is not None:
+            raise _Refused("Multivectors (multivector_config) are not allowed through this proxy")
+        if not (creating or "size" in params):
+            continue
+        size = params.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+            raise _Refused("A vector's size must be a positive whole number of dimensions")
+        if size > MAX_VECTOR_SIZE:
+            raise _Refused(
+                f"A vector may have at most {MAX_VECTOR_SIZE} dimensions through this proxy"
+            )
+
+
+def _keep_on_disk(data: dict[str, Any], *, creating: bool) -> None:
+    """Keep, in place, a collection's vectors, HNSW graph and payloads on disk.
+
+    A create gets them there whatever it asked, so a tenant's data is in the
+    shared instance's page cache rather than its memory; an update cannot move
+    them back.
+    """
+    hnsw = data.get("hnsw_config")
+    if creating or "on_disk_payload" in data:
+        data["on_disk_payload"] = True
+    if creating:
+        data["hnsw_config"] = {**(hnsw if isinstance(hnsw, dict) else {}), "on_disk": True}
+    elif isinstance(hnsw, dict) and "on_disk" in hnsw:
+        hnsw["on_disk"] = True
+    for params in _vector_options(data.get("vectors")):
+        if creating or "on_disk" in params:
+            params["on_disk"] = True
+        vector_hnsw = params.get("hnsw_config")
+        if isinstance(vector_hnsw, dict) and "on_disk" in vector_hnsw:
+            vector_hnsw["on_disk"] = True
+
+
+def _bounded_payload_update(data: dict[str, Any]) -> dict[str, Any]:
+    """The payload update to forward, refused unless it names its points and writes little.
+
+    Qdrant writes the payload to every point the update selects, so one small
+    request with a filter could write it to a whole collection. Only the fields
+    Qdrant reads are forwarded.
+    """
+    if data.get("filter") is not None:
+        raise _Refused(
+            "A payload update names its points by id (points): a filter is not allowed "
+            "through this proxy"
+        )
+    payload, points = data.get("payload"), data.get("points")
+    if not isinstance(payload, dict) or not isinstance(points, list):
+        raise _Refused("A payload update takes a payload object and the ids of its points")
+    written = len(json.dumps(payload, separators=(",", ":")).encode()) * len(points)
+    if written > MAX_PAYLOAD_UPDATE_BYTES:
+        raise _Refused(
+            f"A payload update may write at most {MAX_PAYLOAD_UPDATE_BYTES // _MIB} MiB "
+            "through this proxy: its payload times the points it names"
+        )
+    kept: dict[str, Any] = {"payload": payload, "points": points}
+    if data.get("key") is not None:
+        kept["key"] = data["key"]
+    return kept
+
+
+def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:
+    """The payload index to create, of an allowed type and kept on disk, or refused."""
+    field, schema = data.get("field_name"), data.get("field_schema")
+    kind = schema.get("type") if isinstance(schema, dict) else schema
+    if not (isinstance(field, str) and field and isinstance(kind, str)) or (
+        kind not in _PAYLOAD_INDEX_TYPES
+    ):
+        allowed = ", ".join(sorted(_PAYLOAD_INDEX_TYPES))
+        raise _Refused(
+            "A payload index takes a field_name and a field_schema of one of these types "
+            f"through this proxy: {allowed}"
+        )
+    if kind in _ON_DISK_INDEX_TYPES:
+        schema = {**(schema if isinstance(schema, dict) else {"type": kind}), "on_disk": True}
+    return {"field_name": field, "field_schema": schema}
 
 
 def _is_collection_name(name: object) -> bool:
@@ -297,39 +544,57 @@ def _is_collection_name(name: object) -> bool:
 
 def _scope_body(
     body: bytes, path: str, user_id: str, *, method: str = "PUT", changed: list[str] | None = None
-) -> bytes | None:
-    """Return *body* with every collection it names scoped, or ``None`` if it cannot be.
+) -> bytes:
+    """Return *body* as Qdrant may have it: the collections it names scoped, its writes bounded.
 
-    For an endpoint that takes no collection in its body, or an empty body,
+    For an endpoint whose body the proxy need not read, or an empty one,
     *body* itself. Otherwise the body is parsed and written out again, so
     Qdrant reads exactly what was checked: one value per key, whatever the
-    original repeated or escaped. ``None`` -- a refusal -- for a body that is
-    not a JSON object, or a reference that is not an object with a collection
-    name. A body that creates or changes a collection also loses the options
-    that size the shared instance (:func:`_sanitize_collection_options`); what
-    it lost is appended to *changed*.
+    original repeated or escaped. A body that creates or changes a collection
+    is held to the proxy's bounds (:func:`_check_collection_shape`), loses the
+    options that size the shared instance (what it lost is appended to
+    *changed*), is kept on disk, and a create gets :data:`STRICT_MODE`. A
+    payload update or a payload index is bounded too.
+
+    Raises :class:`_Refused` for a body that is not a JSON object, a reference
+    that is not an object with a collection name, or a body past those bounds.
     """
     fields = next((names for pattern, names in _BODY_COLLECTION_FIELDS if pattern.match(path)), ())
     configures = method in ("PUT", "PATCH") and _COLLECTION_PATH_RE.match(path) is not None
-    if not (fields or configures) or not body.strip():
+    updates_payload = method in ("POST", "PUT") and _PAYLOAD_PATH_RE.match(path) is not None
+    indexes = method == "PUT" and _INDEX_PATH_RE.match(path) is not None
+    if not (fields or configures or updates_payload or indexes):
+        return body
+    if not body.strip() and not (updates_payload or indexes):
         return body
     try:
         data = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
+        data = None
     if not isinstance(data, dict):
-        return None
+        raise _Refused("The Qdrant request body must be a JSON object")
     if configures:
+        creating = method == "PUT"
+        _check_collection_shape(data, creating=creating)
         dropped = _sanitize_collection_options(data)
         if changed is not None:
             changed.extend(dropped)
+        _keep_on_disk(data, creating=creating)
+        if creating:
+            data["strict_mode_config"] = dict(STRICT_MODE)
+    elif updates_payload:
+        data = _bounded_payload_update(data)
+    elif indexes:
+        data = _bounded_index(data)
     for field in fields:
         reference = data.get(field)
         if reference is None:
             # Absent or null: the request reads only its own collection.
             continue
         if not isinstance(reference, dict) or not _is_collection_name(reference.get("collection")):
-            return None
+            raise _Refused(
+                "Qdrant request names a collection that cannot be scoped to your namespace"
+            )
         reference["collection"] = _scope_collection(reference["collection"], user_id)
     return json.dumps(data, separators=(",", ":")).encode()
 
@@ -393,30 +658,73 @@ def _unscope_collection_info(body: bytes, user_id: str) -> bytes:
     return body
 
 
-def _is_allowed(path: str) -> bool:
-    """Check the normalized form of *path* against the endpoint allowlist."""
+def _endpoint_kind(normalized: str, method: str) -> str | None:
+    """The kind of an allowlisted request (``read``, ``query``, ``write``, ``configure``), else None."""
+    for pattern, methods in _ALLOWED_ENDPOINTS:
+        if pattern.match(normalized):
+            return methods.get(method)
+    return None
+
+
+def _is_allowed(path: str, method: str | None = None) -> bool:
+    """Check the normalized form of *path*, and *method* if given, against the endpoint allowlist."""
     normalized = _normalize_path(path)
     if normalized is None:
         return False
-    return any(pattern.match(normalized) for pattern in _ALLOWED_PATTERNS)
+    if method is None:
+        return any(pattern.match(normalized) for pattern, _ in _ALLOWED_ENDPOINTS)
+    return _endpoint_kind(normalized, method) is not None
 
 
-async def _refuse_past_collection_limit(
-    client: Any, base_url: str, headers: dict[str, str], scoped_name: str, user_id: str
-) -> None:
-    """Refuse (403) a new collection for an account that has its share already.
+_TIMEOUT_RE = re.compile(r"^[0-9]{1,6}$")
 
-    Reads the instance's collection list; a collection that already exists is
-    left for Qdrant to answer. Fails closed: when the list cannot be read, the
-    collection is not created.
+
+def _forwarded_query(kind: str, params: Mapping[str, str]) -> str:
+    """The query string Qdrant gets for a request of *kind*; the rest of the client's is dropped.
+
+    A write always waits until Qdrant has applied it: with ``wait=false``, as
+    with no ``wait`` at all, Qdrant acknowledges a write once it is logged, so
+    a client could queue writes without holding an in-flight slot. A query or a
+    collection change keeps its ``timeout``, held to :data:`_UPSTREAM_TIMEOUT_S`.
     """
-    status, body, _ = await client.request(
-        method="GET",
-        url=f"{base_url}/collections",
-        headers={key: value for key, value in headers.items() if key == "api-key"},
-        timeout=aiohttp.ClientTimeout(total=30),
+    if kind == "write":
+        return "wait=true"
+    timeout = params.get("timeout")
+    if kind in ("query", "configure") and timeout and _TIMEOUT_RE.match(timeout):
+        seconds = min(int(timeout), _UPSTREAM_TIMEOUT_S)
+        if seconds > 0:
+            return f"timeout={seconds}"
+    return ""
+
+
+def _key_only(headers: Mapping[str, str]) -> dict[str, str]:
+    """The upstream headers of a request the proxy makes on its own, without a body."""
+    return {key: value for key, value in headers.items() if key == "api-key"}
+
+
+async def _upstream(
+    client: Any,
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    data: bytes | None = None,
+) -> tuple[int, bytes, str]:
+    """Make one request of the proxy's own to Qdrant."""
+    return await client.request(
+        method=method,
+        url=url,
+        data=data,
+        headers=dict(headers),
+        timeout=aiohttp.ClientTimeout(total=_UPSTREAM_TIMEOUT_S),
         max_body_bytes=MAX_RESPONSE_BYTES,
     )
+
+
+async def _owned_collections(
+    client: Any, base_url: str, headers: Mapping[str, str], user_id: str
+) -> set[str]:
+    """The collections *user_id* keeps, as Qdrant names them. Fails closed (502) when unreadable."""
+    status, body, _ = await _upstream(client, "GET", f"{base_url}/collections", _key_only(headers))
     if not 200 <= status < 300:
         raise HTTPException(502, "Qdrant backend unavailable")
     try:
@@ -424,15 +732,218 @@ async def _refuse_past_collection_limit(
         names = {entry["name"] for entry in collections}
     except (ValueError, KeyError, TypeError):
         raise HTTPException(502, "Qdrant backend unavailable") from None
-    if scoped_name in names:
+    return {
+        name
+        for name in names
+        if isinstance(name, str) and _unscope_collection(name, user_id) is not None
+    }
+
+
+async def _collection_info(
+    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str
+) -> dict[str, Any] | None:
+    """What Qdrant reports for one collection, or None for one it does not have. 502 when unreadable."""
+    status, body, _ = await _upstream(
+        client, "GET", f"{base_url}/collections/{scoped_name}", _key_only(headers)
+    )
+    if status == 404:
+        return None
+    result = None
+    if 200 <= status < 300:
+        try:
+            result = json.loads(body)["result"]
+        except (ValueError, KeyError, TypeError):
+            result = None
+    if not isinstance(result, dict):
+        raise HTTPException(502, "Qdrant backend unavailable")
+    return result
+
+
+def _loosened_limits(info: dict[str, Any]) -> dict[str, Any]:
+    """The limits of :data:`STRICT_MODE` a collection does not hold, from what Qdrant reports.
+
+    A limit holds when the collection has it at least as tight: the same
+    switch, or a number no larger. An operator's tighter limit is kept.
+    """
+    config = info.get("config")
+    held = config.get("strict_mode_config") if isinstance(config, dict) else None
+    if not isinstance(held, dict):
+        held = {}
+    loosened: dict[str, Any] = {}
+    for key, limit in STRICT_MODE.items():
+        value = held.get(key)
+        if isinstance(limit, bool):
+            holds = value is limit
+        else:
+            holds = isinstance(value, int) and not isinstance(value, bool) and value <= limit
+        if not holds:
+            loosened[key] = limit
+    return loosened
+
+
+def _strict_mode_not_applied(scoped_name: str, request_id: str, outcome: str) -> HTTPException:
+    """Log, and return the refusal for, a collection Qdrant did not bound."""
+    logger.error(
+        "qdrant_proxy strict_mode_not_applied",
+        extra={"request_id": request_id, "collection": scoped_name},
+    )
+    return HTTPException(
+        502,
+        "Qdrant did not apply this proxy's storage limits (strict mode), so "
+        f"{outcome}; its operator must upgrade Qdrant",
+    )
+
+
+def _remember_bounded(url: str) -> None:
+    if len(_bounded_collections) >= _MAX_REMEMBERED:
+        _bounded_collections.clear()
+    _bounded_collections.add(url)
+
+
+async def _ensure_strict_mode(
+    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, request_id: str
+) -> None:
+    """Make sure a collection holds :data:`STRICT_MODE` before a write adds to it.
+
+    A collection the proxy created holds it already; one created before the
+    proxy set strict mode is given it here, on its first write through this
+    process. Fails closed: when Qdrant does not apply it, the write is refused.
+    A collection that does not exist is left for Qdrant to answer.
+    """
+    url = f"{base_url}/collections/{scoped_name}"
+    if url in _bounded_collections:
         return
-    owned = sum(1 for name in names if _unscope_collection(name, user_id) is not None)
-    if owned >= MAX_COLLECTIONS_PER_USER:
+    info = await _collection_info(client, base_url, headers, scoped_name)
+    if info is None:
+        return
+    loosened = _loosened_limits(info)
+    if loosened:
+        await _upstream(
+            client,
+            "PATCH",
+            url,
+            {**_key_only(headers), "content-type": "application/json"},
+            json.dumps({"strict_mode_config": loosened}).encode(),
+        )
+        info = await _collection_info(client, base_url, headers, scoped_name)
+        if info is None:
+            return
+        if _loosened_limits(info):
+            raise _strict_mode_not_applied(scoped_name, request_id, "the write was not forwarded")
+        logger.info(
+            "qdrant_proxy strict_mode_applied",
+            extra={
+                "request_id": request_id,
+                "collection": scoped_name,
+                "detail": ",".join(sorted(loosened)),
+            },
+        )
+    _remember_bounded(url)
+
+
+def _collection_limit_reached() -> HTTPException:
+    return HTTPException(
+        403,
+        f"Collection limit reached: an account may keep at most {MAX_COLLECTIONS_PER_USER} "
+        "collections. Delete one before creating another",
+    )
+
+
+async def _delete_collection(
+    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, request_id: str
+) -> None:
+    """Delete a collection the proxy created and cannot keep; log it when that fails."""
+    try:
+        status, _, _ = await _upstream(
+            client, "DELETE", f"{base_url}/collections/{scoped_name}", _key_only(headers)
+        )
+    except (aiohttp.ClientError, TimeoutError, UpstreamPayloadTooLarge):
+        status = 0
+    if not (200 <= status < 300 or status == 404):
+        logger.error(
+            "qdrant_proxy collection_not_removed",
+            extra={"request_id": request_id, "collection": scoped_name, "upstream_status": status},
+        )
+
+
+async def _create_collection(
+    client: Any,
+    base_url: str,
+    headers: Mapping[str, str],
+    scoped_name: str,
+    user_id: str,
+    request_id: str,
+    send: Callable[[], Awaitable[tuple[int, bytes, str]]],
+) -> tuple[int, bytes, str]:
+    """Create *scoped_name* with *send*, within *user_id*'s share and bounded by strict mode.
+
+    One create at a time per account in this process: the count read before
+    it is the count it changes. Once the collection exists the proxy reads back
+    its strict mode, and counts the account's collections again, for creates
+    racing in another process. A collection that cannot be kept -- Qdrant did
+    not bound it, or the account went past its share -- is deleted again and
+    the request refused. One that already exists is left for Qdrant to answer.
+    """
+    async with _account_lock(user_id):
+        owned = await _owned_collections(client, base_url, headers, user_id)
+        if scoped_name in owned:
+            return await send()
+        if len(owned) >= MAX_COLLECTIONS_PER_USER:
+            raise _collection_limit_reached()
+        status, body, content_type = await send()
+        if not 200 <= status < 300:
+            return status, body, content_type
+        try:
+            info = await _collection_info(client, base_url, headers, scoped_name)
+            if info is None or _loosened_limits(info):
+                raise _strict_mode_not_applied(
+                    scoped_name, request_id, "the collection was not created"
+                )
+            owned = await _owned_collections(client, base_url, headers, user_id)
+            if len(owned) > MAX_COLLECTIONS_PER_USER:
+                logger.warning(
+                    "qdrant_proxy collection_over_limit",
+                    extra={"request_id": request_id, "collection": scoped_name},
+                )
+                raise _collection_limit_reached()
+        except BaseException:
+            # Cancelled too: a collection that was not checked is not kept. The
+            # request's deadline (TimeoutMiddleware) cancels every await left in
+            # the request, so the delete is shielded from it; its own timeout
+            # bounds it.
+            with anyio.CancelScope(shield=True):
+                await _delete_collection(client, base_url, headers, scoped_name, request_id)
+            raise
+        _remember_bounded(f"{base_url}/collections/{scoped_name}")
+        return status, body, content_type
+
+
+async def _refuse_past_index_limit(
+    client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, field_name: str
+) -> None:
+    """Refuse (403) a new payload index on a collection that has its share already.
+
+    Indexing a field that has an index already is left for Qdrant to answer,
+    as is a collection that does not exist.
+    """
+    info = await _collection_info(client, base_url, headers, scoped_name)
+    if info is None:
+        return
+    schema = info.get("payload_schema")
+    indexed = schema if isinstance(schema, dict) else {}
+    if field_name not in indexed and len(indexed) >= MAX_PAYLOAD_INDEXES:
         raise HTTPException(
             403,
-            f"Collection limit reached: an account may keep at most {MAX_COLLECTIONS_PER_USER} "
-            "collections. Delete one before creating another",
+            f"Payload index limit reached: a collection may have at most {MAX_PAYLOAD_INDEXES} "
+            "payload indexes",
         )
+
+
+def _stores_data(normalized: str, method: str) -> bool:
+    """Whether a request adds points or payload to a collection: an upsert or a payload update."""
+    if method == "PUT" and _POINTS_PATH_RE.match(normalized):
+        return True
+    return method in ("POST", "PUT") and _PAYLOAD_PATH_RE.match(normalized) is not None
 
 
 @router.api_route(
@@ -461,8 +972,8 @@ async def qdrant_proxy(
     # the response, so the allowlist and the tenant scoping see the same thing.
     normalized = _normalize_path(path)
 
-    # Endpoint allowlist
-    if normalized is None or not _is_allowed(normalized):
+    # Endpoint allowlist, by path and method
+    if normalized is None or not _is_allowed(normalized, request.method):
         logger.warning(
             "qdrant_proxy endpoint_blocked",
             extra={
@@ -472,7 +983,7 @@ async def qdrant_proxy(
                 "user_id": user_id,
             },
         )
-        raise HTTPException(403, f"Qdrant endpoint not allowed: /{path}")
+        raise HTTPException(403, f"Qdrant endpoint not allowed: {request.method} /{path}")
 
     # Held from before the body is read until the response is built.
     with _inflight_slot(user_id):
@@ -484,41 +995,43 @@ async def _forward(
 ) -> Response:
     """Forward one allowed request for *user_id* and answer with Qdrant's response."""
     settings = get_settings()
+    method = request.method
 
     # Rewrite collection names for tenant isolation
     rewritten_path = _rewrite_path(normalized, user_id)
+    collection = _COLLECTION_RE.match(normalized)
+    scoped_name = _scope_collection(collection.group(1), user_id) if collection else ""
 
-    # Build upstream URL preserving query params
+    # Build the upstream URL with the query parameters Qdrant may have
     base_url = settings.qdrant_base_url.rstrip("/")
     upstream_url = f"{base_url}/{rewritten_path}"
-    if request.url.query:
-        upstream_url = f"{upstream_url}?{request.url.query}"
+    query = _forwarded_query(_endpoint_kind(normalized, method) or "", request.query_params)
+    if query:
+        upstream_url = f"{upstream_url}?{query}"
 
     body = await request.body()
     body_bytes = len(body)
     changed_options: list[str] = []
-    scoped_body = _scope_body(
-        body, normalized, user_id, method=request.method, changed=changed_options
-    )
-    if scoped_body is None:
+    try:
+        scoped_body = _scope_body(body, normalized, user_id, method=method, changed=changed_options)
+    except _Refused as refusal:
         logger.warning(
             "qdrant_proxy body_blocked",
             extra={
                 "request_id": request_id,
-                "method": request.method,
+                "method": method,
                 "path": path,
                 "user_id": user_id,
+                "detail": str(refusal),
             },
         )
-        raise HTTPException(
-            403, "Qdrant request names a collection that cannot be scoped to your namespace"
-        )
+        raise HTTPException(403, str(refusal)) from None
     if changed_options:
         logger.info(
             "qdrant_proxy collection_options_bounded",
             extra={
                 "request_id": request_id,
-                "method": request.method,
+                "method": method,
                 "path": path,
                 "user_id": user_id,
                 "detail": ",".join(changed_options),
@@ -534,24 +1047,30 @@ async def _forward(
     start = time.perf_counter()
     try:
         client = AsyncHTTPClient.shared()
-        if request.method == "PUT" and _COLLECTION_PATH_RE.match(normalized):
-            await _refuse_past_collection_limit(
-                client, base_url, headers, rewritten_path.removeprefix("collections/"), user_id
+
+        async def send() -> tuple[int, bytes, str]:
+            return await _upstream(client, method, upstream_url, headers, scoped_body or None)
+
+        if method == "PUT" and _COLLECTION_PATH_RE.match(normalized):
+            status, resp_body, resp_content_type = await _create_collection(
+                client, base_url, headers, scoped_name, user_id, request_id, send
             )
-        timeout = aiohttp.ClientTimeout(total=30)
-        status, resp_body, resp_content_type = await client.request(
-            method=request.method,
-            url=upstream_url,
-            data=scoped_body if scoped_body else None,
-            headers=headers,
-            timeout=timeout,
-            max_body_bytes=MAX_RESPONSE_BYTES,
-        )
+        elif method == "PUT" and _INDEX_PATH_RE.match(normalized):
+            field_name = json.loads(scoped_body)["field_name"]
+            async with _account_lock(user_id):
+                await _refuse_past_index_limit(client, base_url, headers, scoped_name, field_name)
+                status, resp_body, resp_content_type = await send()
+        else:
+            if _stores_data(normalized, method):
+                await _ensure_strict_mode(client, base_url, headers, scoped_name, request_id)
+            status, resp_body, resp_content_type = await send()
+        if method == "DELETE" and collection and 200 <= status < 300:
+            _bounded_collections.discard(f"{base_url}/collections/{scoped_name}")
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         log_extra = {
             "request_id": request_id,
-            "method": request.method,
+            "method": method,
             "path": path,
             "rewritten_path": rewritten_path,
             "body_bytes": body_bytes,
@@ -573,9 +1092,9 @@ async def _forward(
 
         # Tenant isolation: rewrite collection names in responses
         if 200 <= status < 300:
-            if normalized == "collections" and request.method == "GET":
+            if normalized == "collections" and method == "GET":
                 resp_body = _filter_collections_response(resp_body, user_id)
-            elif _COLLECTION_RE.match(normalized) and request.method == "GET":
+            elif _COLLECTION_RE.match(normalized) and method == "GET":
                 resp_body = _unscope_collection_info(resp_body, user_id)
 
         return Response(
@@ -588,7 +1107,7 @@ async def _forward(
             "qdrant_proxy response_too_large",
             extra={
                 "request_id": request_id,
-                "method": request.method,
+                "method": method,
                 "path": path,
                 "user_id": user_id,
                 "limit": MAX_RESPONSE_BYTES,
@@ -596,7 +1115,7 @@ async def _forward(
         )
         raise HTTPException(
             502,
-            f"Qdrant response exceeds the proxy's {MAX_RESPONSE_BYTES // (1024 * 1024)} MiB "
+            f"Qdrant response exceeds the proxy's {MAX_RESPONSE_BYTES // _MIB} MiB "
             "limit; ask for fewer points, or leave out their vectors",
         ) from exc
     except (aiohttp.ClientError, TimeoutError) as exc:
@@ -605,7 +1124,7 @@ async def _forward(
             "qdrant_proxy upstream_unreachable",
             extra={
                 "request_id": request_id,
-                "method": request.method,
+                "method": method,
                 "path": path,
                 "rewritten_path": rewritten_path,
                 "body_bytes": body_bytes,
