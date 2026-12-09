@@ -45,7 +45,8 @@ is bounded:
   a collection it cannot bound is refused. A collection created before the
   proxy set strict mode gets it on its next upsert or payload update
   (:func:`_ensure_strict_mode`);
-- a payload update names its points by id and writes at most
+- a payload update names its points by id, sets their payload rather than
+  a path inside it (``key``), and writes at most
   :data:`MAX_PAYLOAD_UPDATE_BYTES`; a collection has at most
   :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types in
   :data:`_PAYLOAD_INDEX_TYPES`, kept on disk;
@@ -518,13 +519,21 @@ def _bounded_payload_update(data: dict[str, Any]) -> dict[str, Any]:
     """The payload update to forward, refused unless it names its points and writes little.
 
     Qdrant writes the payload to every point the update selects, so one small
-    request with a filter could write it to a whole collection. Only the fields
+    request with a filter could write it to a whole collection. It also writes
+    it wherever in each point's payload a ``key`` (a JSON path) leads, which
+    can be every element of an array (``a[]``): one small request could write
+    it thousands of times into one point, so a key is refused. Only the fields
     Qdrant reads are forwarded.
     """
     if data.get("filter") is not None:
         raise _Refused(
             "A payload update names its points by id (points): a filter is not allowed "
             "through this proxy"
+        )
+    if data.get("key") is not None:
+        raise _Refused(
+            "A payload update sets the payload of whole points through this proxy: a key "
+            "(a path inside the payload) is not allowed"
         )
     payload, points = data.get("payload"), data.get("points")
     if not isinstance(payload, dict) or not isinstance(points, list):
@@ -535,10 +544,7 @@ def _bounded_payload_update(data: dict[str, Any]) -> dict[str, Any]:
             f"A payload update may write at most {MAX_PAYLOAD_UPDATE_BYTES // _MIB} MiB "
             "through this proxy: its payload times the points it names"
         )
-    kept: dict[str, Any] = {"payload": payload, "points": points}
-    if data.get("key") is not None:
-        kept["key"] = data["key"]
-    return kept
+    return {"payload": payload, "points": points}
 
 
 def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:

@@ -133,9 +133,11 @@ instance hold (the limits are constants in
   change: at most 100,000 points, 512 MiB of vectors, 256 MiB of payload and
   256 points an upsert, and no exact search, `hnsw_ef` past 512 or more than
   1000 results a query;
-- a payload update names its points by id and writes at most 4 MiB; a
-  collection has at most 16 payload indexes, of the types indexers use
-  (keyword, integer, float, datetime, uuid and bool, all but bool on disk).
+- a payload update names its points by id, sets their payload rather than a
+  path inside it (a `key`, which can name every element of an array), and
+  writes at most 4 MiB; a collection has at most 16 payload indexes, of the
+  types indexers use (keyword, integer, float, datetime, uuid and bool, all but
+  bool on disk).
 
 The proxy reads strict mode back from Qdrant. A Qdrant that does not apply every
 limit (a version from before them) creates no collection through the proxy and

@@ -1787,6 +1787,14 @@ class TestPayloadUpdates:
             pytest.param({"payload": {"tag": "x"}}, id="no-points"),
             pytest.param({"payload": "x", "points": [1]}, id="payload-not-an-object"),
             pytest.param({"points": [1]}, id="no-payload"),
+            # Qdrant writes the payload wherever in each point a key (a JSON
+            # path) leads: a[] is every element of the array a, so one small
+            # request could write it thousands of times into one point.
+            pytest.param({"payload": {"tag": "x"}, "points": [1], "key": "a[]"}, id="wildcard-key"),
+            pytest.param(
+                {"payload": {"tag": "x"}, "points": [1], "key": "a[].b[]"}, id="nested-key"
+            ),
+            pytest.param({"payload": {"tag": "x"}, "points": [1], "key": "meta"}, id="key"),
         ],
     )
     async def test_a_payload_update_names_its_points(
@@ -1825,13 +1833,35 @@ class TestPayloadUpdates:
         self, client: AsyncClient, mock_upstream
     ):
         mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
-        body = {"payload": {"a": 1}, "points": [1, 2], "key": "meta", "shard_key": "s", "x": 1}
+        body = {"payload": {"a": 1}, "points": [1, 2], "key": None, "shard_key": "s", "x": 1}
 
         resp = await client.put("/v1/qdrant/collections/mine/points/payload", json=body)
 
         assert resp.status_code == status.HTTP_200_OK
         [sent] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('mine')}/points/payload")
-        assert json.loads(sent["data"]) == {"payload": {"a": 1}, "points": [1, 2], "key": "meta"}
+        assert json.loads(sent["data"]) == {"payload": {"a": 1}, "points": [1, 2]}
+
+    @pytest.mark.asyncio
+    async def test_a_key_is_refused_however_little_the_request_writes(
+        self, client: AsyncClient, mock_upstream
+    ):
+        """The bound counts the payload once a point; a wildcard key writes it once an element."""
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+        # One point holds an array of 40,000 empty objects: about 120 KB to upsert.
+        point = {"id": 1, "vector": [0.015625] * 1024, "payload": {"a": [{}] * 40_000}}
+        upsert = await client.put("/v1/qdrant/collections/mine/points", json={"points": [point]})
+        assert upsert.status_code == status.HTTP_200_OK
+
+        # 2 KiB a point by the bound; in Qdrant, 2 KiB into each of the 40,000.
+        update = {"payload": {"x": "y" * 2048}, "points": [1], "key": "a[]"}
+        resp = await client.post("/v1/qdrant/collections/mine/points/payload", json=update)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert "key" in resp.json()["detail"]
+        assert (
+            mock_upstream.requests_to("POST", f"/collections/{_scoped('mine')}/points/payload")
+            == []
+        )
 
 
 class TestPayloadIndexes:
