@@ -143,4 +143,5 @@ dev = [
   # (CVE-2026-112940 and related advisories, fixed in 4.2.1, which needs Python 3.11;
   # lock directories other local accounts can write, fixed in 4.3.0).
   "filelock>=4.3.0",
+  "sphinx-llm>=1.1.0,<1.2",
 ]
