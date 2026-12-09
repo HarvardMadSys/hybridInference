@@ -130,9 +130,20 @@ msgstr ""
 "`org.opencontainers.image.revision` 标注，只代表推送者写入的内容。固定一个摘要之前，请确认它是本仓库的 CI "
 "从 `main` 构建的："
 
-#: ../developer/releases.md:45
-msgid "Images published before signing began have no signature to check."
-msgstr "开始签名之前发布的镜像没有可供检查的签名。"
+#: ../developer/releases.md:47
+msgid ""
+"Images published before signing began have no signature to check. Release"
+" runs used the build cache until their commit's "
+"`.github/workflows/ci.yml` set `no-cache: true` on the image builds, and "
+"a re-run of such a run still does: a re-run uses the workflow of its "
+"run's commit. An image built with the cache passes the check above all "
+"the same, but a layer in it may have come from a run on `dev`; prefer a "
+"release built without it."
+msgstr ""
+"开始签名之前发布的镜像没有可供检查的签名。在提交的 `.github/workflows/ci.yml` 为镜像构建设置 `no-cache: "
+"true` "
+"之前，发布运行都使用构建缓存；这类运行的重新运行也同样使用缓存，因为重新运行沿用原运行所在提交的工作流。用缓存构建的镜像照样能通过上面的检查，但其中某一层可能来自"
+" `dev` 上的运行；请优先使用不带缓存构建的发布版本。"
 
 #: ../developer/releases.md:31
 msgid ""
