@@ -50,6 +50,7 @@ from serving.storage.base import (
     CostIncrement,
     CostWriteOutcomeUnknown,
     OperationalStore,
+    PasswordChangedError,
     ProviderDefinitionRow,
     ProviderKeyRow,
     ResetRedemption,
@@ -3479,9 +3480,31 @@ class PostgresOperationalStore(
         jti: str,
         sid: str,
         expires_at: datetime,
-    ) -> None:
-        """Insert a new auth session."""
-        async with self._pool.acquire() as conn:
+        password_hash: str | None = None,
+    ) -> bool:
+        """Insert a new auth session; see the base class.
+
+        For a password sign-in the account's row is locked first, as a reset
+        link, a password change and the operator's reset command lock it to
+        write a password, and read again under the lock, never from a cache:
+        of a sign-in and such a write, either the session is stored first and
+        the write's revocation ends it, or the write commits first and the
+        sign-in finds a hash other than the one it checked. Only the password,
+        the status and single sign-on are compared, so another write to the
+        account in between (its name, its last sign-in) refuses nothing.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            if password_hash is not None:
+                owner = await conn.fetchrow(
+                    "SELECT status, password_hash FROM users WHERE id = $1 FOR UPDATE", user_id
+                )
+                if (
+                    owner is None
+                    or owner["status"] != "active"
+                    or owner["password_hash"] != password_hash
+                    or await signs_in_through_sso_only(conn, user_id)
+                ):
+                    return False
             await conn.execute(
                 "INSERT INTO auth_sessions "
                 "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
@@ -3494,6 +3517,7 @@ class PostgresOperationalStore(
                 expires_at,
                 False,
             )
+        return True
 
     async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
         """Fetch session row by refresh_token_hash."""
@@ -3995,7 +4019,9 @@ class PostgresOperationalStore(
             await conn.execute("DELETE FROM auth_sessions WHERE user_id = $1", owner)
         return ResetRedemption("reset", owner)
 
-    async def set_user_password(self, user_id: str, password_hash: str) -> bool:
+    async def set_user_password(
+        self, user_id: str, password_hash: str, *, replacing: str | None = None
+    ) -> bool:
         """Give an account a password, unless it signs in through single sign-on only.
 
         Decided under the lock on the account's row, which the event that makes
@@ -4003,15 +4029,22 @@ class PostgresOperationalStore(
         ends with no password on the account whichever comes first. False, with
         nothing written, for a member of an organization that is not a platform
         administrator, and for an account that does not exist.
+
+        *replacing* is compared under the same lock, which a reset link takes
+        to write its password: of a change that checked the old password and a
+        reset at the same time, the one that comes second finds the password
+        replaced (see the base class).
         """
         async with self._pool.acquire() as conn, conn.transaction():
-            if (
-                await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id)
-                is None
-            ):
+            account = await conn.fetchrow(
+                "SELECT password_hash FROM users WHERE id = $1 FOR UPDATE", user_id
+            )
+            if account is None:
                 return False
             if await signs_in_through_sso_only(conn, user_id):
                 return False
+            if replacing is not None and account["password_hash"] != replacing:
+                raise PasswordChangedError
             await conn.execute(
                 "UPDATE users SET password_hash = $2 WHERE id = $1", user_id, password_hash
             )

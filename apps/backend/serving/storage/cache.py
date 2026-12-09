@@ -934,8 +934,9 @@ class CachedOperationalStore(OperationalStore):
         jti: str,
         sid: str,
         expires_at: datetime,
-    ) -> None:
-        """Delegate to wrapped store."""
+        password_hash: str | None = None,
+    ) -> bool:
+        """Delegate to wrapped store, which reads the account it checks uncached."""
         return await self._store.create_session(
             session_id=session_id,
             user_id=user_id,
@@ -943,6 +944,7 @@ class CachedOperationalStore(OperationalStore):
             jti=jti,
             sid=sid,
             expires_at=expires_at,
+            password_hash=password_hash,
         )
 
     async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
@@ -1734,11 +1736,18 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.delete_user_reset_tokens(user_id)
 
-    async def set_user_password(self, user_id: str, password_hash: str) -> bool:
-        """Give an account a password unless it is SSO-only, then evict its cached row."""
-        written = await self._store.set_user_password(user_id, password_hash)
-        await self._cache.delete(self._user_key(user_id))
-        return written
+    async def set_user_password(
+        self, user_id: str, password_hash: str, *, replacing: str | None = None
+    ) -> bool:
+        """Give an account a password unless it is SSO-only, then evict its cached row.
+
+        Evicted when *replacing* was refused too: the cached row then holds a
+        password the account no longer has.
+        """
+        try:
+            return await self._store.set_user_password(user_id, password_hash, replacing=replacing)
+        finally:
+            await self._cache.delete(self._user_key(user_id))
 
     async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
         """Delegate, then forget the reset account's cached user row and session liveness."""

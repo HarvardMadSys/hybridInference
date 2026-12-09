@@ -72,7 +72,7 @@ def op_store() -> MagicMock:
     store.record_login_event = AsyncMock()
     store.update_user_last_login = AsyncMock()
     store.update_user_fields = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     browser_sessions.install(store)
     return store
 

@@ -113,7 +113,7 @@ class Store:
         self.invalidate_phone_code = AsyncMock()
         self.consume_phone_code = AsyncMock(return_value="ok")
         self.create_phone_user = AsyncMock(return_value=True)
-        self.create_session = AsyncMock()
+        self.create_session = AsyncMock(return_value=True)
         self.create_phone_session = AsyncMock(return_value=True)
         self.update_user_last_login = AsyncMock()
         self.bind_user_phone = AsyncMock(return_value=True)

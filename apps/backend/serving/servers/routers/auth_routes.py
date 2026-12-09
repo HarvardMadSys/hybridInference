@@ -148,7 +148,8 @@ async def start_user_session(
     *,
     user_role: str,
     request: Request | None = None,
-) -> LoginResponse:
+    password_hash: str | None = None,
+) -> LoginResponse | None:
     """Sign *user_row* in: open a session and return the login response body.
 
     Shared by ``POST /auth/login`` and first-run setup, so both issue the same
@@ -156,6 +157,13 @@ async def start_user_session(
     caller's ``prepare_sign_in`` result, as its active account; the accounts
     already signed in there stay signed in. *user_role* is the role the caller
     has settled on (login may just have promoted an ``ADMIN_EMAILS`` account).
+
+    *password_hash*, for a sign-in with a password, is the hash the password
+    was checked against. The session is stored only while the account still
+    has it (``OperationalStore.create_session``): a reset or a change that
+    committed after the check ended every session, and this one must not
+    outlive it. None is returned then, with no session stored and nothing
+    sent to the browser, and the caller answers as for a wrong password.
 
     The response also gives the browser a device cookie entry for the account,
     which exempts its later sign-ins from limits other clients' attempts can
@@ -176,14 +184,16 @@ async def start_user_session(
     # session's own refresh hash is a value no browser holds.
     auth_session_id = generate_ulid()
     session_expires = datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days())
-    await op_store.create_session(
+    if not await op_store.create_session(
         session_id=auth_session_id,
         user_id=user_row["id"],
         refresh_token_hash=hash_refresh_token(create_refresh_token()),
         jti=jti,
         sid=session_id,
         expires_at=session_expires,
-    )
+        password_hash=password_hash,
+    ):
+        return None
 
     await complete_sign_in(
         op_store, response, browser, user_id=user_row["id"], auth_session_id=auth_session_id
@@ -607,11 +617,6 @@ async def login(
         await _record("failure", failure_reason="browser_account_limit", user_id=user_row["id"])
         raise exc
 
-    await _record("success", failure_reason=None, user_id=user_row["id"])
-
-    # Update last login timestamp
-    await op_store.update_user_last_login(user_row["id"])
-
     user_role = user_row["role"] or "free"
 
     # Bootstrap seed: promote ADMIN_EMAILS users to admin when their role is
@@ -621,9 +626,27 @@ async def login(
         await op_store.update_user_fields(user_row["id"], role="admin")
         logger.info(f"Bootstrap-seeded user {user_row['id']} to admin (ADMIN_EMAILS)")
 
+    # Stored only while the account still has the password checked above. A
+    # reset or a change that committed since then ended every session, and
+    # one stored after it would outlive them: by now the password is a wrong
+    # one, and it is answered and recorded as one.
     login_response = await start_user_session(
-        op_store, response, browser, user_row, user_role=user_role, request=request
+        op_store,
+        response,
+        browser,
+        user_row,
+        user_role=user_role,
+        request=request,
+        password_hash=user_row["password_hash"],
     )
+    if login_response is None:
+        await _record("failure", failure_reason="invalid_password", user_id=user_row["id"])
+        raise await _wrong_credentials(op_store, identifier)
+
+    await _record("success", failure_reason=None, user_id=user_row["id"])
+
+    # Update last login timestamp
+    await op_store.update_user_last_login(user_row["id"])
 
     logger.info(f"User logged in: {user_row['id']} ({identifier})")
 

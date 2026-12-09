@@ -19,6 +19,7 @@ from serving.schemas_auth import (
     PhoneUnbindRequest,
 )
 from serving.servers.routers import auth_routes, phone_auth_routes, reauth, user_routes
+from serving.storage.base import PasswordChangedError
 from serving.utils import password as password_utils
 
 PHONE = "+8613800138000"
@@ -386,6 +387,29 @@ async def test_changing_the_password_retires_outstanding_reset_links(setup):
         store, ChangePasswordRequest(old_password=PASSWORD, new_password="Brand-New-Pass-1")
     )
     store.delete_user_reset_tokens.assert_awaited_once_with("owner")
+
+
+@pytest.mark.asyncio
+async def test_a_change_writes_only_over_the_password_it_checked(setup, monkeypatch):
+    # A reset link redeemed, or another change made, after the current password
+    # was checked: written over it, the old password's holder would undo that.
+    # The store refuses the write, and the old password is answered as wrong.
+    monkeypatch.setattr(user_routes, "is_email_enabled", lambda: True)
+    store = Store(account())
+    store.set_user_password.side_effect = PasswordChangedError
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await change(
+            store,
+            ChangePasswordRequest(old_password=PASSWORD, new_password="Brand-New-Pass-1"),
+            tasks=tasks,
+        )
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Current password is incorrect."
+    assert store.set_user_password.await_args.kwargs == {"replacing": PASSWORD_HASH}
+    store.revoke_user_sessions.assert_not_awaited()
+    store.delete_user_reset_tokens.assert_not_awaited()
+    assert tasks.tasks == []
 
 
 @pytest.mark.asyncio

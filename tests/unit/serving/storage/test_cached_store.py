@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from serving.storage.base import PasswordChangedError
 from serving.storage.cache import (
     _AUTH_CONTEXT_TTL,
     CachedOperationalStore,
@@ -363,6 +364,27 @@ class TestWriteInvalidation:
     async def test_update_user_last_login_invalidates(self, cached, inner_store):
         await cached.get_user_by_id("u1")
         await cached.update_user_last_login("u1")
+        await cached.get_user_by_id("u1")
+        assert inner_store.get_user_by_id.await_count == 2
+
+    @pytest.mark.parametrize("refused", [False, True])
+    async def test_set_user_password_invalidates_even_when_refused(
+        self, cached, inner_store, refused
+    ):
+        # Refused because the password is no longer the one checked: the cached
+        # row then holds a password the account does not have any more.
+        inner_store.set_user_password = AsyncMock(
+            side_effect=PasswordChangedError if refused else None, return_value=True
+        )
+        await cached.get_user_by_id("u1")
+        if refused:
+            with pytest.raises(PasswordChangedError):
+                await cached.set_user_password("u1", "new-hash", replacing="checked-hash")
+        else:
+            assert await cached.set_user_password("u1", "new-hash", replacing="checked-hash")
+        inner_store.set_user_password.assert_awaited_once_with(
+            "u1", "new-hash", replacing="checked-hash"
+        )
         await cached.get_user_by_id("u1")
         assert inner_store.get_user_by_id.await_count == 2
 

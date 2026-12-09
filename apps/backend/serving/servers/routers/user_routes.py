@@ -93,7 +93,7 @@ from serving.servers.deps import (
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage import user_activity
-from serving.storage.base import USER_PREFERENCES_MAX_BYTES
+from serving.storage.base import USER_PREFERENCES_MAX_BYTES, PasswordChangedError
 from serving.storage.utils import coerce_json_object
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
@@ -1700,8 +1700,16 @@ async def change_password(
     # A signed-in owner, confirmed just above: not refused for a busy queue.
     new_password_hash = await password_utils.hash_password_async(body.new_password, shed=False)
     # Decided again where it is written: the account can have become a member
-    # of an organization since the check above.
-    if not await op_store.set_user_password(current_user["user_id"], new_password_hash):
+    # of an organization since the check above, and the password checked there
+    # can have been reset or changed since. A change made with the old password
+    # must not undo that, so it is answered as a wrong one, which it now is.
+    try:
+        written = await op_store.set_user_password(
+            current_user["user_id"], new_password_hash, replacing=user_row.get("password_hash")
+        )
+    except PasswordChangedError:
+        raise HTTPException(status_code=400, detail="Current password is incorrect.") from None
+    if not written:
         raise HTTPException(status_code=403, detail=organizations.SSO_ONLY_DETAIL)
     # Whoever else holds a session (the reason to change a password, often)
     # loses it; this one stays signed in.

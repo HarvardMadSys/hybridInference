@@ -23,7 +23,7 @@ def fake_op_store() -> MagicMock:
     op.get_user_by_email = AsyncMock(return_value=None)
     op.update_user_last_login = AsyncMock()
     op.update_user_fields = AsyncMock()
-    op.create_session = AsyncMock()
+    op.create_session = AsyncMock(return_value=True)
     op.record_login_event = AsyncMock()
     browser_sessions.install(op)
     return op
@@ -405,6 +405,53 @@ async def test_login_records_success(app, fake_op_store, monkeypatch):
     assert kw["outcome"] == "success"
     assert kw["failure_reason"] is None
     assert kw["user_id"] == "u1"
+    # The session is stored only while the account still has the password checked.
+    assert fake_op_store.create_session.await_args.kwargs["password_hash"] == "$2b$12$NOTUSED"
+
+
+@pytest.mark.asyncio
+async def test_a_password_replaced_before_the_session_is_stored_signs_nobody_in(
+    app, fake_op_store, monkeypatch
+):
+    """A reset or change that commits after the password check leaves this sign-in refused.
+
+    The store finds the account's password no longer the one checked and stores
+    no session (``create_session`` returns False): the sign-in is answered, and
+    recorded, as a wrong password, and the browser is given nothing.
+    """
+    fake_op_store.get_user_by_email.return_value = {
+        "id": "u1",
+        "email": "a@b.com",
+        "user_name": "A",
+        "password_hash": "$argon2id$checked",
+        "role": "free",
+        "status": "active",
+        "email_verified": True,
+        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
+        "last_login_at": None,
+    }
+    monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
+    monkeypatch.setattr(
+        "serving.config.settings.settings.signup_require_email_verification",
+        False,
+        raising=False,
+    )
+    fake_op_store.create_session.return_value = False
+
+    resp = await _post_login(app, email="a@b.com")
+
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "Invalid email or password"
+    assert resp.headers.get_list("set-cookie") == []
+    assert fake_op_store.create_session.await_args.kwargs["password_hash"] == "$argon2id$checked"
+    fake_op_store.record_login_event.assert_awaited_once()
+    kw = fake_op_store.record_login_event.await_args.kwargs
+    assert (kw["outcome"], kw["failure_reason"], kw["user_id"]) == (
+        "failure",
+        "invalid_password",
+        "u1",
+    )
+    fake_op_store.update_user_last_login.assert_not_awaited()
 
 
 @pytest.mark.asyncio

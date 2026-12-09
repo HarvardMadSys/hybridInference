@@ -213,6 +213,15 @@ class OrganizationSuspendedError(RuntimeError):
     """
 
 
+class PasswordChangedError(Exception):
+    """An account's password is no longer the one a caller checked.
+
+    Raised by :meth:`OperationalStore.set_user_password` when asked to replace
+    a password that a reset or another change has replaced since the caller
+    checked it. Nothing was written.
+    """
+
+
 class OrganizationsUnavailableError(RuntimeError):
     """This store keeps no organizations.
 
@@ -1265,8 +1274,19 @@ class OperationalStore(ABC):
         jti: str,
         sid: str,
         expires_at: datetime,
-    ) -> None:
-        """Insert a new auth session."""
+        password_hash: str | None = None,
+    ) -> bool:
+        """Insert a new auth session; False, with nothing stored, when it is refused.
+
+        *password_hash*, for a sign-in with a password, is the hash the
+        password was checked against. The session is then stored only while
+        the account still has that hash, is active and does not sign in
+        through single sign-on only, decided under the lock on the account's
+        row that every write of a password takes: a sign-in whose check passed
+        before a reset or a change committed stores no session after it, which
+        would outlive the sessions the reset or change ended. Without it
+        (single sign-on, first-run setup) the session is stored as asked.
+        """
 
     @abstractmethod
     async def get_session_by_token_hash(self, token_hash: str) -> Row | None:
@@ -1718,13 +1738,28 @@ class OperationalStore(ABC):
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delete all reset tokens for a user."""
 
-    async def set_user_password(self, user_id: str, password_hash: str) -> bool:
+    async def set_user_password(
+        self, user_id: str, password_hash: str, *, replacing: str | None = None
+    ) -> bool:
         """Give an account a password, unless it signs in through single sign-on only.
 
         False, with nothing written, for a member of an organization that is
         not a platform administrator. A store that keeps no organizations
         writes the password as any other field.
+
+        *replacing*, when the caller checked the account's current password,
+        is the hash it was checked against: the new password is written only
+        while the account still has that one, so a change that checked the old
+        password cannot undo a reset or another change that committed since.
+
+        Raises:
+            PasswordChangedError: When *replacing* is no longer the account's
+                password. Nothing was written.
         """
+        if replacing is not None:
+            account = await self.get_user_by_id(user_id)
+            if account is None or account.get("password_hash") != replacing:
+                raise PasswordChangedError
         await self.update_user_fields(user_id, password_hash=password_hash)
         return True
 

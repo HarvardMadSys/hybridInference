@@ -70,7 +70,7 @@ def op_store() -> MagicMock:
     store.create_first_admin = AsyncMock(side_effect=_create_first_admin)
     store.get_user_by_id = AsyncMock(side_effect=_get_user_by_id)
     store.update_user_last_login = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     browser_sessions.install(store)
     return store
 
