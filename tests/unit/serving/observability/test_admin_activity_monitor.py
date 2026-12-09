@@ -188,6 +188,70 @@ def test_granting_a_privileged_role_is_dangerous(details, description) -> None:
 
 
 @pytest.mark.parametrize(
+    ("details", "description"),
+    [
+        (
+            {"values": {"role": "pro"}, "previous_role": "admin"},
+            "took the admin role from an account",
+        ),
+        (
+            {"values": {"role": "internal"}, "previous_role": "admin"},
+            "took the admin role from an account",
+        ),
+        (
+            {"values": {"status": "suspended"}, "role": "admin"},
+            "suspended an administrator account",
+        ),
+        (
+            {"values": {"status": "active", "admin_note": "back"}, "role": "admin"},
+            "reactivated an account with the admin role",
+        ),
+        (
+            {"values": {"status": "active"}, "role": "internal"},
+            "reactivated an account with the internal role",
+        ),
+        # Lowering a role that was not admin, suspending or reactivating any
+        # other account: routine. So is a row from before the role was recorded.
+        ({"values": {"role": "free"}, "previous_role": "internal"}, None),
+        ({"values": {"status": "suspended"}, "role": "internal"}, None),
+        ({"values": {"status": "active"}, "role": "pro"}, None),
+        ({"values": {"status": "active"}}, None),
+    ],
+)
+def test_taking_an_administrator_away_or_giving_a_privileged_account_back_is_dangerous(
+    details, description
+) -> None:
+    assert dangerous_description("update_user", details) == description
+
+
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        ("resume_user", {"role": "admin"}, "resumed a deleted account with the admin role"),
+        (
+            "resume_user",
+            {"role": "internal", "reason": "appeal"},
+            "resumed a deleted account with the internal role",
+        ),
+        (
+            "approve_user",
+            {"role": "admin", "note": None},
+            "approved an account with the admin role",
+        ),
+        ("resume_user", {"role": "free"}, None),
+        ("approve_user", {"role": "pro", "batch_size": 3}, None),
+        # Rows from before the role was recorded.
+        ("resume_user", {"reason": None}, None),
+        ("approve_user", None, None),
+    ],
+)
+def test_giving_back_an_account_with_a_privileged_role_is_dangerous(
+    action, details, description
+) -> None:
+    assert dangerous_description(action, details) == description
+
+
+@pytest.mark.parametrize(
     ("action", "details", "description"),
     [
         ("config.update", {"key": "SLACK_WEBHOOK_URL"}, "changed the setting SLACK_WEBHOOK_URL"),

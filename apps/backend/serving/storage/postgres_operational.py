@@ -316,6 +316,18 @@ def _preferences_subset(column: str, *keys: str) -> str:
     return f"jsonb_strip_nulls(jsonb_build_object({pairs}))"
 
 
+#: An ``update_user`` audit row that gave its account the admin role or took it
+#: away. A row written before ``previous_role`` was recorded and that set the
+#: admin role counts as a grant. Never NULL, so ``NOT`` it is safe in a WHERE.
+_ADMIN_ROLE_CHANGE_SQL = """
+    COALESCE(
+        action = 'update_user'
+        AND 'admin' IN (details #>> '{values,role}', details ->> 'previous_role')
+        AND (details #>> '{values,role}') IS DISTINCT FROM (details ->> 'previous_role'),
+        FALSE
+    )
+"""
+
 # The preferences entries a request acts on: the models an administrator has
 # disabled for the account (serving.model_access.DISABLED_MODELS_PREFERENCE_KEY)
 # and, for the console, its interface language. The lookups every request makes
@@ -1737,6 +1749,8 @@ class PostgresOperationalStore(
         *self_service* marks the audit entry as the owner's own deletion, and
         requires the account to still be active and not an administrator
         under the row lock; otherwise ``SelfDeleteRefused`` rolls it all back.
+        The audit row records the role the account had (``role``), so the
+        deletion of an administrator can be told from another.
         """
         audit = audit_columns(
             admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
@@ -1756,7 +1770,11 @@ class PostgresOperationalStore(
                 )
                 if owner is None or owner["status"] != "active" or owner["role"] == "admin":
                     raise SelfDeleteRefused(user_id)
-            await conn.execute("UPDATE users SET status = 'deleted' WHERE id = $1", user_id)
+            role = await conn.fetchval(
+                "UPDATE users SET status = 'deleted' WHERE id = $1 RETURNING role", user_id
+            )
+            if role is not None:
+                details["role"] = role
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked' "
                 "WHERE (account_id = $1 OR user_id = $1) AND status = 'active'",
@@ -1863,23 +1881,29 @@ class PostgresOperationalStore(
         LogStore fence, while this transaction refuses a durable pending
         hard-delete claim. The row lock makes resume and the operational
         hard-delete claim mutually exclusive.
+
+        The audit row records the role the account comes back with (``role``),
+        so the return of an administrator can be told from another.
         """
         audit = audit_columns(
             admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
         )
+        details: dict[str, Any] = {"admin_id": admin_id, "email": email, "reason": reason}
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT status, hard_delete_pending FROM users WHERE id = $1 FOR UPDATE",
+                "SELECT status, hard_delete_pending, role FROM users WHERE id = $1 FOR UPDATE",
                 user_id,
             )
             if row is not None and row["hard_delete_pending"]:
                 raise HardDeleteStateChanged(f"Account {user_id} has a hard-delete in progress.")
+            if row is not None and row.get("role") is not None:
+                details["role"] = row["role"]
             await conn.execute("UPDATE users SET status = 'active' WHERE id = $1", user_id)
             await insert_audit_row(
                 conn,
                 columns=audit,
                 action="resume_user",
-                details={"admin_id": admin_id, "email": email, "reason": reason},
+                details=details,
                 success=True,
             )
 
@@ -1902,7 +1926,9 @@ class PostgresOperationalStore(
         for audit details.
 
         The erased audit rows are those whose user target is this account;
-        rows it wrote as an actor about something else keep its id.
+        rows it wrote as an actor about something else keep its id. So do the
+        rows that gave it the admin role or took it away, reduced to that
+        change: they record what administrators did.
         """
         audit = audit_columns(
             admin_ip=admin_ip, target_user_id=None, actor=actor, target=AuditTarget.user(user_id)
@@ -1968,8 +1994,25 @@ class PostgresOperationalStore(
             reservations_status = await conn.execute(
                 "DELETE FROM spend_reservations WHERE user_id = $1", user_id
             )
+            # Who gave this account the admin role, or took it away, is a
+            # record of what administrators did: erasing the account must not
+            # take it along (an account made an administrator, used and erased
+            # within the hour would otherwise leave the administrator-activity
+            # alerts no grant to report). Each such row is kept with the role
+            # change alone, so nothing else it said about the account (a note,
+            # a message) stays.
+            await conn.execute(
+                "UPDATE admin_audit_log SET details = jsonb_build_object("
+                "'updated_fields', jsonb_build_array('role'), "
+                "'values', jsonb_build_object('role', details #> '{values,role}'), "
+                "'previous_role', details -> 'previous_role') "
+                f"WHERE target_user_id = $1 AND {_ADMIN_ROLE_CHANGE_SQL}",
+                user_id,
+            )
             audit_status = await conn.execute(
-                "DELETE FROM admin_audit_log WHERE target_user_id = $1", user_id
+                "DELETE FROM admin_audit_log "
+                f"WHERE target_user_id = $1 AND NOT {_ADMIN_ROLE_CHANGE_SQL}",
+                user_id,
             )
             user_status = await conn.execute("DELETE FROM users WHERE id = $1", user_id)
 
@@ -2559,7 +2602,7 @@ class PostgresOperationalStore(
         admin_id: str,
         note: str | None = None,
     ) -> list[Row]:
-        """Approve the listed users still pending, in one guarded UPDATE."""
+        """Approve the listed users still pending and not administrators, in one guarded UPDATE."""
         if not user_ids:
             return []
         async with self._pool.acquire() as conn:
@@ -2567,7 +2610,8 @@ class PostgresOperationalStore(
                 "UPDATE users SET status = 'active', approval_note = $1, "
                 "reviewed_at = NOW(), reviewed_by = $2 "
                 "WHERE id = ANY($3::text[]) AND status = 'pending_approval' "
-                "RETURNING id, email, phone, login_name",
+                "AND role IS DISTINCT FROM 'admin' "
+                "RETURNING id, email, phone, login_name, role",
                 note,
                 admin_id,
                 list(user_ids),

@@ -103,7 +103,10 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.admin._common import _serialize_for_audit
 from serving.servers.routers.admin.providers import _enumerate_routable_providers
-from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.servers.routers.admin.reauthentication import (
+    ask_then_confirm_administrator,
+    confirm_administrator,
+)
 from serving.servers.routers.admin.user_tags import tag_memberships_payload
 from serving.storage import phone_auth as phone_store, sso as sso_store
 from serving.utils import password as password_utils
@@ -124,6 +127,51 @@ def _user_label(user_row: dict) -> str:
         or user_row.get("phone")
         or user_row["id"]
     )
+
+
+def _is_administrator(user_row: dict) -> bool:
+    """Whether the account holds the admin role."""
+    return (user_row.get("role") or "free") == "admin"
+
+
+async def _confirm_against_administrator(
+    request: Request, op_store: Any, user_row: dict, password: str | None, *, action: str
+) -> None:
+    """Ask the signed-in administrator to confirm *action*, when *user_row* is an administrator.
+
+    Taking the admin role from another account, suspending, deleting or
+    permanently deleting it, and reactivating, resuming or approving one that
+    holds the role, decide who administers the deployment, as raising a role
+    does: neither ``ADMIN_TOKEN`` (403) nor a session alone may do it. Asked as
+    :func:`ask_then_confirm_administrator` asks, so a console request sent
+    without ``password`` gets 403 ``ADMIN_CONFIRMATION_REQUIRED`` and spends no
+    sign-in attempt. Called last, once every other check has passed. Nothing is
+    asked about an account that is not an administrator.
+    """
+    if _is_administrator(user_row):
+        await ask_then_confirm_administrator(request, op_store, password, action=action)
+
+
+async def _refuse_restoring_without_authenticator(op_store: Any, user_row: dict) -> None:
+    """409 before an administrator account without an authenticator is made active again.
+
+    Where administrators need a second factor (``ADMIN_TWO_FACTOR_REQUIRED``),
+    an account is given the admin role only once it has one (see
+    :func:`update_user`). Approving, reactivating or resuming an account that
+    holds the role already must not skip that: the role would be waiting for
+    whoever signs in to the account and adds a device first.
+    """
+    if (
+        _is_administrator(user_row)
+        and admin_two_factor_required()
+        and not has_authenticator(await op_store.get_two_factor(user_row["id"]))
+    ):
+        raise HTTPException(
+            409,
+            f"{_user_label(user_row)} has the admin role but no authenticator app, which "
+            "administrators need here. Take the admin role away first; give it back once "
+            "they have added an authenticator app.",
+        )
 
 
 def _membership_ref(membership: Any) -> AccountOrganization | None:
@@ -896,6 +944,9 @@ async def approve_user(
     """Approve a pending user registration.
 
     Changes user status from pending_approval to active and notifies the user.
+    An account that holds the admin role (``ADMIN_EMAILS`` gives it before
+    approval) needs the signed-in administrator's confirmation, as every
+    action that decides who administers does (:func:`_confirm_against_administrator`).
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -915,12 +966,22 @@ async def approve_user(
 
     note = payload.note if payload else None
 
+    await _refuse_restoring_without_authenticator(op_store, user_row)
+    await _confirm_against_administrator(
+        request,
+        op_store,
+        user_row,
+        payload.password if payload else None,
+        action=f"Approving the administrator {_user_label(user_row)}",
+    )
+
     await op_store.approve_user(user_id, admin_id=admin_id, note=note)
 
     await log_admin_action(
         op_store,
         action="approve_user",
-        details={"email": user_row["email"], "note": note},
+        # The role the account was approved with, for the admin-activity alerts.
+        details={"email": user_row["email"], "note": note, "role": user_row.get("role")},
         actor=actor,
         target=AuditTarget.user(user_id),
     )
@@ -957,8 +1018,10 @@ async def batch_approve_users(
     audit entry and approval email, as a single approval does. A listed user
     that does not exist or is no longer pending is left unchanged and
     reported under ``skipped``, so a selection made before another admin
-    acted never overrides that decision. Up to ``BATCH_APPROVE_MAX_USERS``
-    IDs per request; a repeated ID counts once.
+    acted never overrides that decision. So is one that holds the admin role
+    (``administrator``): it is approved on its own, which asks the signed-in
+    administrator to confirm. Up to ``BATCH_APPROVE_MAX_USERS`` IDs per
+    request; a repeated ID counts once.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -982,10 +1045,16 @@ async def batch_approve_users(
             )
             continue
         current = await op_store.get_user_by_id(user_id)
+        if not current:
+            reason = "not_found"
+        elif current["status"] == "pending_approval" and _is_administrator(current):
+            reason = "administrator"
+        else:
+            reason = "not_pending"
         skipped.append(
             BatchApproveSkippedUser(
                 user_id=user_id,
-                reason="not_pending" if current else "not_found",
+                reason=reason,
                 status=current["status"] if current else None,
             )
         )
@@ -994,7 +1063,12 @@ async def batch_approve_users(
         await log_admin_action(
             op_store,
             action="approve_user",
-            details={"email": user.email, "note": note, "batch_size": len(approved)},
+            details={
+                "email": user.email,
+                "note": note,
+                "batch_size": len(approved),
+                "role": approved_rows[user.user_id].get("role"),
+            },
             actor=actor,
             target=AuditTarget.user(user.user_id),
         )
@@ -1009,8 +1083,14 @@ async def batch_approve_users(
 
     count = len(approved)
     message = f"Approved {count} user{'' if count == 1 else 's'}."
-    if skipped:
-        message += f" {len(skipped)} not approved: no longer pending or not found."
+    administrators = sum(1 for user in skipped if user.reason == "administrator")
+    if len(skipped) > administrators:
+        message += f" {len(skipped) - administrators} not approved: no longer pending or not found."
+    if administrators:
+        message += (
+            f" {administrators} not approved: an administrator is approved on its own, "
+            "which asks you to confirm."
+        )
     return BatchApproveUsersResponse(approved=approved, skipped=skipped, message=message)
 
 
@@ -1343,7 +1423,10 @@ async def update_user(
     Raising an account's role needs the signed-in administrator's ``password``
     (400 when it is missing or wrong, 403 for the admin token): a role grants
     what no session should hand out on its own, and an administrator role is
-    administrator access that outlives the session that granted it.
+    administrator access that outlives the session that granted it. So does
+    lowering the role of an administrator, suspending one or reactivating one
+    (:func:`_confirm_against_administrator`): who administers the deployment
+    is not the admin token's to change, nor a session's alone.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1431,12 +1514,32 @@ async def update_user(
             "administrators need here. Ask them to add an authenticator app first, on the "
             "console page /dashboard/settings#two-factor.",
         )
+    label = _user_label(user_row)
+    # What this request does to an administrator, if it is one: only an
+    # administrator asked to confirm may take that access away or give it back.
+    # The admin role is the highest, so a request that raises a role never
+    # targets one, and each request is confirmed once.
+    against_administrator: str | None = None
+    if current_role == "admin":
+        if new_role is not None and new_role != "admin":
+            against_administrator = f"Taking the admin role from {label}"
+        elif new_status == "suspended":
+            against_administrator = f"Suspending the administrator {label}"
+        elif new_status == "active":
+            against_administrator = f"Reactivating the administrator {label}"
+            # The role is given back with the account, so it needs what a
+            # grant needs.
+            await _refuse_restoring_without_authenticator(op_store, user_row)
     if new_role is not None and ROLE_RANK.get(new_role, 0) > ROLE_RANK.get(current_role, 0):
         await confirm_administrator(
             request,
             op_store,
             payload.password,
-            action=f"Giving {_user_label(user_row)} the {new_role} role",
+            action=f"Giving {label} the {new_role} role",
+        )
+    elif against_administrator is not None:
+        await ask_then_confirm_administrator(
+            request, op_store, payload.password, action=against_administrator
         )
 
     # Collect all users-table fields for a single round-trip
@@ -1532,6 +1635,10 @@ async def update_user(
         # The role before this write, so a reader can tell a grant from a save
         # that sent the role it already had (the admin-activity alerts do).
         audit_details["previous_role"] = current_role
+    if new_status is not None:
+        # The role of the account suspended or reactivated, as the alerts
+        # report an administrator's suspension and a privileged account's return.
+        audit_details["role"] = current_role
     await log_admin_action(
         op_store,
         action="update_user",
@@ -1746,7 +1853,9 @@ async def delete_user(
     Sets user status to 'deleted', revokes all API keys, purges sessions and
     tokens. Preserves api_logs and admin_audit_log for compliance.
 
-    Only active or suspended users can be deleted.
+    Only active or suspended users can be deleted. Deleting an administrator
+    needs the signed-in administrator's confirmation
+    (:func:`_confirm_against_administrator`).
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1770,6 +1879,14 @@ async def delete_user(
             "Only active or suspended users can be deleted.",
         )
 
+    await _confirm_against_administrator(
+        request,
+        op_store,
+        user_row,
+        payload.password,
+        action=f"Deleting the administrator {_user_label(user_row)}",
+    )
+
     # Atomic: sets status='deleted', revokes keys, purges sessions/tokens,
     # and inserts audit log — all in a single transaction.
     await op_store.delete_user(
@@ -1791,6 +1908,7 @@ async def delete_user(
 
 @router.post("/users/{user_id}/resume", response_model=ResumeUserResponse)
 async def resume_user(
+    request: Request,
     user_id: str,
     payload: ResumeUserRequest,
     admin_id: str = Depends(verify_admin_access),
@@ -1808,6 +1926,10 @@ async def resume_user(
     because the hard-delete already purged its logs and the fence prevents
     new identifying rows from being created — reactivating it would produce
     an active account whose logs silently disappear.
+
+    Resuming an administrator gives its access back, so it needs the signed-in
+    administrator's confirmation (:func:`_confirm_against_administrator`), and
+    an authenticator on the account where administrators need one.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1831,6 +1953,15 @@ async def resume_user(
             "This account has been permanently hard-deleted and cannot "
             "be resumed. Create a new account instead.",
         )
+
+    await _refuse_restoring_without_authenticator(op_store, user_row)
+    await _confirm_against_administrator(
+        request,
+        op_store,
+        user_row,
+        payload.password,
+        action=f"Resuming the administrator {_user_label(user_row)}",
+    )
 
     try:
         await op_store.resume_user(
@@ -1858,6 +1989,7 @@ async def resume_user(
 
 @router.post("/users/{user_id}/hard-delete", response_model=HardDeleteUserResponse)
 async def hard_delete_user(
+    request: Request,
     user_id: str,
     payload: HardDeleteUserRequest,
     admin_id: str = Depends(verify_admin_access),
@@ -1871,10 +2003,13 @@ async def hard_delete_user(
 
     Two-step gate: only allowed when the user is already soft-deleted
     (status='deleted').  Wipes the user row, all api_keys, sessions/tokens,
-    user_daily_cost, prior admin_audit_log entries, (via the LogStore)
-    api_logs, experiment_results and email_broadcast_recipients, and the
-    user's stored Responses API rows and batches.  A fresh
-    ``hard_delete_user`` audit row is recorded.
+    user_daily_cost, prior admin_audit_log entries (but for who gave the
+    account the admin role or took it away, reduced to that), (via the
+    LogStore) api_logs, experiment_results and email_broadcast_recipients, and
+    the user's stored Responses API rows and batches.  A fresh
+    ``hard_delete_user`` audit row is recorded. An account that holds the
+    admin role needs the signed-in administrator's confirmation
+    (:func:`_confirm_against_administrator`).
 
     The operational store and log store acquire connections from the pool
     independently (and may be configured against different databases/engines),
@@ -1932,6 +2067,13 @@ async def hard_delete_user(
 
     email = user_row["email"]
     label = _user_label(user_row)
+    await _confirm_against_administrator(
+        request,
+        op_store,
+        user_row,
+        payload.password,
+        action=f"Permanently deleting the administrator {label}",
+    )
 
     try:
         claim_token = await op_store.begin_hard_delete_user(user_id)

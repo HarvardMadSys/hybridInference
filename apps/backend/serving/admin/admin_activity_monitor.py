@@ -16,11 +16,13 @@ sends up to two cards to the configured Slack or WeCom channel
   admin role are watched: an internal account cannot reach the admin routes.
 * **Dangerous administrator actions** (``admin_dangerous_action``): an audited
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
-  role it did not have, a change to a setting in :data:`SENSITIVE_SETTINGS`
-  or to a secret one, a model created or removed or a route pointed at a new
-  target, or an experiment started or widened, or experiments turned on or
-  their limits raised, by an administrator or the admin token. Refused
-  attempts count too.
+  role it did not have, an administrator's role taken away or an
+  administrator suspended, an account with the admin or internal role
+  reactivated, resumed or approved, a change to a setting in
+  :data:`SENSITIVE_SETTINGS` or to a secret one, a model created or removed or
+  a route pointed at a new target, or an experiment started or widened, or
+  experiments turned on or their limits raised, by an administrator or the
+  admin token. Refused attempts count too.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -180,8 +182,11 @@ SENSITIVE_SETTINGS: frozenset[str] = frozenset(
     }
 )
 
-#: Roles whose grant is dangerous.
+#: Roles whose grant is dangerous, and so is giving back an account that has one.
 RAISED_ROLES = frozenset({"admin", "internal"})
+
+#: What giving an account back reads as, by action.
+_RESTORED = {"resume_user": "resumed a deleted account", "approve_user": "approved an account"}
 
 #: Actions that change a setting, and how a finding words each.
 _SETTING_VERBS = {"config.update": "changed", "config.reset": "reset", "settings.update": "changed"}
@@ -303,16 +308,28 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     if action in DANGEROUS_ACTIONS:
         return DANGEROUS_ACTIONS[action]
     details = details or {}
+    # The account's role before the action (``role``), recorded on a status
+    # change, a resume and an approval; absent from older rows.
+    held = details.get("role")
     if action == "update_user":
         values = details.get("values")
-        role = values.get("role") if isinstance(values, dict) else None
-        if role not in RAISED_ROLES:
-            return None
+        values = values if isinstance(values, dict) else {}
+        role = values.get("role")
+        previous = details.get("previous_role")
+        if previous == "admin" and role is not None and role != "admin":
+            return "took the admin role from an account"
         # A row from before ``previous_role`` was recorded cannot tell a grant
         # from a save that resent the role, so it is reported.
-        if details.get("previous_role") == role:
-            return None
-        return f"gave an account the {role} role"
+        if role in RAISED_ROLES and previous != role:
+            return f"gave an account the {role} role"
+        status = values.get("status")
+        if status == "suspended" and held == "admin":
+            return "suspended an administrator account"
+        if status == "active" and held in RAISED_ROLES:
+            return f"reactivated an account with the {held} role"
+        return None
+    if action in _RESTORED:
+        return f"{_RESTORED[action]} with the {held} role" if held in RAISED_ROLES else None
     if action == _MODEL_CREATE:
         if details.get("required_role", "admin") != "admin":
             return "created a model that accounts other than administrators may use"

@@ -52,6 +52,14 @@ API keys and sign administrator tokens, so protect database access and backups.
   Admin is open to exactly the role it is created with: it drops a visibility
   override an earlier model of its id left, and a catalog model that may still
   own such an override refuses it.
+  It guards every action that takes administrator access away or gives it
+  back too: taking the admin role from another administrator, suspending,
+  deleting or permanently deleting one, and reactivating, resuming or
+  approving an account that has the role. A batch approval leaves such an
+  account pending, and where administrators need an authenticator
+  (`ADMIN_TWO_FACTOR_REQUIRED`), one without it is not made active again.
+  Permanently deleting an account keeps the audit entries that gave it the
+  admin role or took it away, reduced to that change.
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#confirming-a-security-relevant-change)).

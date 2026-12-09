@@ -713,7 +713,7 @@ class OperationalStore(ABC):
         owner's own deletion rather than an administrator's, and must raise
         ``SelfDeleteRefused`` without changing anything unless the account,
         read under the same transaction's row lock, is still active and not
-        an administrator.
+        an administrator. The details also record the account's ``role``.
         """
 
     @abstractmethod
@@ -754,6 +754,7 @@ class OperationalStore(ABC):
 
         API keys remain ``revoked`` — the user must re-create one through
         the normal flow.  All mutations and the audit-log insert are atomic.
+        The audit row's details record the account's ``role``.
         """
 
     @abstractmethod
@@ -779,7 +780,9 @@ class OperationalStore(ABC):
         - ``user_daily_cost``
         - ``admin_audit_log`` rows whose user target is this user (compliance
           loss accepted at the caller level); rows the account performed as
-          an actor about other objects are kept
+          an actor about other objects are kept, and so are the
+          ``update_user`` rows that gave it the admin role or took it away,
+          with their details reduced to that role change
         - ``users`` row itself
         - Inserts a NEW ``admin_audit_log`` row for the hard-delete itself,
           attributed to *actor*.
@@ -901,10 +904,12 @@ class OperationalStore(ABC):
 
         Records reviewer and note as :meth:`approve_user` does, but only on
         rows whose status is ``pending_approval`` when the update runs, so a
-        user rejected, deleted or already approved meanwhile is left as it is.
-        Returns ``id``, ``email``, ``phone`` and ``login_name`` of every user
-        approved, in no particular order; an ID that names no pending user is
-        absent. An empty list writes nothing.
+        user rejected, deleted or already approved meanwhile is left as it is,
+        and never on an account that holds the admin role: approving one asks
+        an administrator to confirm, one account at a time.
+        Returns ``id``, ``email``, ``phone``, ``login_name`` and ``role`` of
+        every user approved, in no particular order; an ID that names no such
+        user is absent. An empty list writes nothing.
         """
 
     @abstractmethod

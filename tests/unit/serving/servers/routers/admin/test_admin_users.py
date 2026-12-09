@@ -19,6 +19,7 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.settings import VALID_ROLES
 from serving.schemas_admin import RoleCounts
 from serving.servers.deps import AppServices, verify_admin_access
+from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin.users import list_users
 from serving.utils import password as password_utils
@@ -3153,6 +3154,7 @@ def _approved_row(uid: str, *, phone_only: bool = False) -> dict[str, Any]:
         "email": None if phone_only else f"{uid}@example.com",
         "phone": "+15550100" if phone_only else None,
         "login_name": None,
+        "role": "free",
     }
 
 
@@ -3189,7 +3191,39 @@ async def test_batch_approve_approves_the_pending_and_reports_the_rest(admin_cli
     audits = [c.kwargs for c in log_action.await_args_list]
     assert [a["action"] for a in audits] == ["approve_user", "approve_user"]
     assert [a["target"] for a in audits] == [AuditTarget.user("u1"), AuditTarget.user("u2")]
-    assert audits[0]["details"] == {"email": "u1@example.com", "note": None, "batch_size": 2}
+    assert audits[0]["details"] == {
+        "email": "u1@example.com",
+        "note": None,
+        "batch_size": 2,
+        "role": "free",
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_approve_leaves_an_administrator_to_be_approved_on_its_own(admin_client):
+    """Approving an administrator asks for confirmation, which a batch does not."""
+    client, op_store, _log_store, log_action = admin_client
+    # The store's own update leaves the administrator pending.
+    op_store.approve_users.return_value = [_approved_row("u1")]
+    pending = _user_row(uid="u2", status="pending_approval", role="admin")
+    op_store.get_user_by_id.side_effect = lambda uid: {"u2": pending}[uid]
+
+    resp = await client.post(
+        "/admin/users/batch-approve", json={"user_ids": ["u1", "u2"]}, headers=AUTH
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert [u["user_id"] for u in body["approved"]] == ["u1"]
+    assert body["skipped"] == [
+        {"user_id": "u2", "reason": "administrator", "status": "pending_approval"}
+    ]
+    assert body["message"] == (
+        "Approved 1 user. 1 not approved: an administrator is approved on its own, "
+        "which asks you to confirm."
+    )
+    [audit] = [c.kwargs for c in log_action.await_args_list]
+    assert audit["target"] == AuditTarget.user("u1")
 
 
 @pytest.mark.asyncio
@@ -3313,3 +3347,219 @@ async def test_batch_approve_emails_each_approved_user_off_the_event_loop(
         assert all(thread != loop_thread for _to, thread in sent)
     else:
         assert sent == []
+
+
+# ========================================================================
+# Actions against another administrator
+# ========================================================================
+
+#: Each action that takes an administrator's access away or gives it back, as
+#: (method, path, body, the account's status, the store write it makes).
+AGAINST_AN_ADMINISTRATOR = [
+    pytest.param(
+        "patch", "/admin/users/u1", {"role": "pro"}, "active", "update_user_fields", id="demote"
+    ),
+    pytest.param(
+        "patch",
+        "/admin/users/u1",
+        {"status": "suspended", "suspension_message": "Locked while we look"},
+        "active",
+        "suspend_user",
+        id="suspend",
+    ),
+    pytest.param(
+        "patch",
+        "/admin/users/u1",
+        {"status": "active"},
+        "suspended",
+        "update_user_fields",
+        id="reactivate",
+    ),
+    pytest.param(
+        "patch",
+        "/admin/users/u1",
+        {"status": "active", "admin_note": "back from leave"},
+        "suspended",
+        "update_user_fields",
+        id="reactivate-with-a-note",
+    ),
+    pytest.param(
+        "post", "/admin/users/u1/delete", {"reason": "left"}, "active", "delete_user", id="delete"
+    ),
+    pytest.param(
+        "post",
+        "/admin/users/u1/hard-delete",
+        {"confirm": True},
+        "deleted",
+        "begin_hard_delete_user",
+        id="hard-delete",
+    ),
+    pytest.param("post", "/admin/users/u1/resume", {}, "deleted", "resume_user", id="resume"),
+    pytest.param(
+        "post", "/admin/users/u1/approve", {}, "pending_approval", "approve_user", id="approve"
+    ),
+]
+
+#: Those of them that make an administrator active again.
+RESTORING_AN_ADMINISTRATOR = [
+    case
+    for case in AGAINST_AN_ADMINISTRATOR
+    if case.id in {"reactivate", "reactivate-with-a-note", "resume", "approve"}
+]
+
+_CASE = ("method", "path", "body", "status", "write")
+
+
+@pytest.fixture
+def asks_to_confirm(signed_in_admin):
+    """The signed-in administrator, on an app that answers as the gateway does.
+
+    The gateway's handlers turn ``AdminConfirmationRequiredError`` into the 403
+    ``ADMIN_CONFIRMATION_REQUIRED`` the console answers by asking.
+    """
+    client, op_store, log_action, accounts = signed_in_admin
+    install_exception_handlers(client._transport.app)
+    return client, op_store, log_action, accounts
+
+
+@pytest.fixture
+def administrators_need_an_authenticator(monkeypatch):
+    """The deployment gives administrator access only to a verified session.
+
+    ``ADMIN_TWO_FACTOR_REQUIRED``, as the routes read it.
+    """
+    monkeypatch.setattr(
+        "serving.servers.routers.admin.users.admin_two_factor_required", lambda: True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_CASE, AGAINST_AN_ADMINISTRATOR)
+async def test_the_admin_token_cannot_act_against_an_administrator(
+    admin_client, method, path, body, status, write
+):
+    """Who administers the deployment is not the admin token's to change."""
+    client, op_store, log_store, log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status=status, role="admin")
+
+    for sent in (body, {**body, "password": "anything"}):
+        response = await client.request(method, path, headers=AUTH, json=sent)
+
+        assert response.status_code == 403, response.text
+        assert "admin token cannot confirm" in response.json()["detail"]
+    getattr(op_store, write).assert_not_awaited()
+    log_store.hard_delete_user_data.assert_not_awaited()
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_CASE, AGAINST_AN_ADMINISTRATOR)
+async def test_the_admin_token_still_acts_against_an_account_that_is_not_an_administrator(
+    admin_client, method, path, body, status, write
+):
+    client, op_store, _log_store, _log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status=status, role="internal")
+
+    response = await client.request(method, path, headers=AUTH, json=body)
+
+    assert response.status_code == 200, response.text
+    getattr(op_store, write).assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_CASE, AGAINST_AN_ADMINISTRATOR)
+async def test_an_action_against_an_administrator_asks_the_signed_in_administrator_to_confirm(
+    asks_to_confirm, method, path, body, status, write
+):
+    client, op_store, log_action, accounts = asks_to_confirm
+    accounts["u1"] = _user_row(status=status, role="admin")
+    written = getattr(op_store, write)
+
+    asked = await client.request(method, path, headers=AUTH, json=body)
+    wrong = await client.request(method, path, headers=AUTH, json={**body, "password": "guess"})
+
+    # Asking spends no sign-in attempt; a wrong password is refused as at sign-in.
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert "alice@example.com needs your confirmation" in asked.json()["message"]
+    assert wrong.status_code == 400
+    assert wrong.json()["detail"] == "Current password is incorrect."
+    written.assert_not_awaited()
+    log_action.assert_not_awaited()
+
+    confirmed = await client.request(
+        method, path, headers=AUTH, json={**body, "password": ADMIN_PASSWORD}
+    )
+
+    assert confirmed.status_code == 200, confirmed.text
+    written.assert_awaited_once()
+    assert ADMIN_PASSWORD not in repr(written.await_args_list)
+    assert ADMIN_PASSWORD not in repr(log_action.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_an_administrator_is_still_refused_against_their_own_account_first(asks_to_confirm):
+    """The self-protection answers before any confirmation is asked for."""
+    client, op_store, _log_action, accounts = asks_to_confirm
+    accounts["u-admin"].update(status="active", role="admin")
+
+    for body in ({"role": "pro", "password": ADMIN_PASSWORD}, {"status": "suspended"}):
+        response = await client.patch("/admin/users/u-admin", headers=AUTH, json=body)
+
+        assert response.status_code == 409, response.text
+    op_store.update_user_fields.assert_not_awaited()
+    op_store.suspend_user.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(_CASE, RESTORING_AN_ADMINISTRATOR)
+async def test_an_administrator_comes_back_only_with_an_authenticator_where_one_is_needed(
+    asks_to_confirm, administrators_need_an_authenticator, method, path, body, status, write
+):
+    """As the role is given only to an account with one: else it waits for whoever adds one."""
+    client, op_store, _log_action, accounts = asks_to_confirm
+    accounts["u1"] = _user_row(status=status, role="admin")
+    confirmed = {**body, "password": ADMIN_PASSWORD}
+
+    refused = await client.request(method, path, headers=AUTH, json=confirmed)
+
+    assert refused.status_code == 409, refused.text
+    assert "has the admin role but no authenticator app" in refused.json()["detail"]
+    getattr(op_store, write).assert_not_awaited()
+
+    op_store.get_two_factor = AsyncMock(
+        side_effect=lambda uid: {"confirmed_at": _NOW} if uid == "u1" else None
+    )
+    restored = await client.request(method, path, headers=AUTH, json=confirmed)
+
+    assert restored.status_code == 200, restored.text
+    getattr(op_store, write).assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_status_change_records_the_role_the_account_had(admin_client):
+    """The administrator-activity alerts report a privileged account's return by it."""
+    client, op_store, _log_store, log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status="suspended", role="internal")
+
+    response = await client.patch("/admin/users/u1", headers=AUTH, json={"status": "active"})
+
+    assert response.status_code == 200, response.text
+    details = log_action.await_args.kwargs["details"]
+    assert details["role"] == "internal"
+    assert "previous_role" not in details
+
+
+@pytest.mark.asyncio
+async def test_an_approval_records_the_role_the_account_was_approved_with(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status="pending_approval", role="internal")
+
+    response = await client.post("/admin/users/u1/approve", headers=AUTH, json={})
+
+    assert response.status_code == 200, response.text
+    assert log_action.await_args.kwargs["details"] == {
+        "email": "alice@example.com",
+        "note": None,
+        "role": "internal",
+    }

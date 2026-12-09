@@ -267,22 +267,42 @@ export async function rotateServiceAccountKey(
   return jsonOrThrow<RotateServiceAccountKeyResponse>(resp);
 }
 
-export async function approveUser(userId: string, note?: string): Promise<ApproveRejectResponse> {
+/**
+ * `password` confirms approving an administrator, as every action on one is
+ * confirmed (`deleteUser`, `resumeUser`, `hardDeleteUser`, and suspending,
+ * reactivating or demoting through `updateUser`): the signed-in
+ * administrator's password, or `''` when a code or a fresh single sign-on
+ * confirms instead. Sent only when given; the gateway asks for it
+ * (`ADMIN_CONFIRMATION_REQUIRED`) when the account is an administrator.
+ */
+export async function approveUser(
+  userId: string,
+  note?: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(note ? { note } : {}),
+    body: JSON.stringify({
+      ...(note ? { note } : {}),
+      ...(password !== undefined ? { password } : {}),
+    }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence: the shared mapping reads any 409 (not pending
+  // any more, an administrator without an authenticator) as a signup conflict.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 /** What a batch approval did with each requested user, in request order. */
 export interface BatchApproveUsersResponse {
   approved: { user_id: string; email: string | null; phone?: string | null }[];
-  /** Requested users left unchanged: no such account, or no longer pending. */
+  /**
+   * Requested users left unchanged: no such account, no longer pending, or an
+   * administrator, which is approved on its own (`approveUser`, confirmed).
+   */
   skipped: {
     user_id: string;
-    reason: 'not_found' | 'not_pending';
+    reason: 'not_found' | 'not_pending' | 'administrator';
     /** The account's status now; null when there is no such account. */
     status: string | null;
   }[];
@@ -674,7 +694,11 @@ export interface UpdateUserData {
   max_concurrent_requests?: number | null;
   admin_note?: string | null;
   suspension_message?: string | null;
-  /** The signed-in administrator's password: needed to raise `role`. */
+  /**
+   * The signed-in administrator's password: needed to raise `role`, and to
+   * lower the role of, suspend or reactivate an administrator, where `''`
+   * says a code or a fresh single sign-on confirms instead.
+   */
   password?: string;
 }
 
@@ -693,22 +717,37 @@ export async function updateUser(
   return readJson<{ user_id: string; updated_fields: string[]; message: string }>(resp);
 }
 
-export async function deleteUser(userId: string, reason: string): Promise<ApproveRejectResponse> {
+/** `password` confirms deleting an administrator, as in `approveUser`. */
+export async function deleteUser(
+  userId: string,
+  reason: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/delete`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason }),
+    body: JSON.stringify({ reason, ...(password !== undefined ? { password } : {}) }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
-export async function resumeUser(userId: string, reason?: string): Promise<ApproveRejectResponse> {
+/** `password` confirms resuming an administrator, as in `approveUser`. */
+export async function resumeUser(
+  userId: string,
+  reason?: string,
+  password?: string,
+): Promise<ApproveRejectResponse> {
   const resp = await fetchWithAuth(API_BASE, `/admin/users/${encodeURIComponent(userId)}/resume`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason: reason ?? null }),
+    body: JSON.stringify({
+      reason: reason ?? null,
+      ...(password !== undefined ? { password } : {}),
+    }),
   });
-  return jsonOrThrow<ApproveRejectResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<ApproveRejectResponse>(resp);
 }
 
 interface HardDeleteUserResponse {
@@ -718,9 +757,11 @@ interface HardDeleteUserResponse {
   message: string;
 }
 
+/** `password` confirms permanently deleting an administrator, as in `approveUser`. */
 export async function hardDeleteUser(
   userId: string,
   reason?: string,
+  password?: string,
 ): Promise<HardDeleteUserResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -728,10 +769,15 @@ export async function hardDeleteUser(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirm: true, reason: reason ?? null }),
+      body: JSON.stringify({
+        confirm: true,
+        reason: reason ?? null,
+        ...(password !== undefined ? { password } : {}),
+      }),
     },
   );
-  return jsonOrThrow<HardDeleteUserResponse>(resp);
+  // The gateway's own sentence, as in `approveUser`.
+  return readJson<HardDeleteUserResponse>(resp);
 }
 
 // ========================================

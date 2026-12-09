@@ -316,10 +316,13 @@ export default function UsersTab() {
   // is thrown, not toasted: UserTable shows it in the confirmation that asked
   // for the write or beside the save that made it, and toasts it otherwise.
   const labelOf = (id: string) => userAccountLabel(users.find((u) => u.id === id)) || id;
+  // A `password` confirms an action on an administrator (UserTable asks for
+  // it; '' when a code or a fresh single sign-on confirms). For any other
+  // account there is none, and the request is the one it always was.
   const handlers = {
-    onApprove: async (id: string) => {
+    onApprove: async (id: string, password?: string) => {
       const label = labelOf(id);
-      await approveUser(id);
+      await (password === undefined ? approveUser(id) : approveUser(id, undefined, password));
       toast.success(`Approved ${label}`);
       void refreshUsers();
     },
@@ -327,16 +330,30 @@ export default function UsersTab() {
       const result = await batchApproveUsers(ids);
       void refreshUsers();
       // Users someone else approved, rejected or deleted meanwhile are left
-      // alone by the server and reported here.
-      const skipped = result.skipped.map((s) => labelOf(s.user_id));
+      // alone by the server and reported here. So is an administrator: one is
+      // approved on its own, which asks the administrator to confirm.
+      const skipped = result.skipped
+        .filter((s) => s.reason !== 'administrator')
+        .map((s) => labelOf(s.user_id));
+      const administrators = result.skipped
+        .filter((s) => s.reason === 'administrator')
+        .map((s) => labelOf(s.user_id));
       const approved = result.approved.length;
       if (approved === 0) {
         // Nothing was written: say so in the confirmation, as a failed write does.
-        throw new Error(
-          `None of the selected users was approved: ${listLabels(skipped)} ${
-            skipped.length === 1 ? 'is' : 'are'
-          } no longer pending.`,
-        );
+        const why = [
+          ...(skipped.length > 0
+            ? [`${listLabels(skipped)} ${skipped.length === 1 ? 'is' : 'are'} no longer pending`]
+            : []),
+          ...(administrators.length > 0
+            ? [
+                `${listLabels(administrators)} ${
+                  administrators.length === 1 ? 'is an administrator' : 'are administrators'
+                }, approved one at a time`,
+              ]
+            : []),
+        ];
+        throw new Error(`None of the selected users was approved: ${why.join('; ')}.`);
       }
       toast.success(
         approved === 1
@@ -345,6 +362,11 @@ export default function UsersTab() {
       );
       if (skipped.length > 0) {
         toast.error(`Not approved, no longer pending: ${listLabels(skipped)}`);
+      }
+      if (administrators.length > 0) {
+        toast.error(
+          `Not approved, an administrator: approve ${listLabels(administrators)} on its own`,
+        );
       }
     },
     onReject: async (id: string, reason: string) => {
@@ -358,31 +380,34 @@ export default function UsersTab() {
       toast.success('Saved');
       void refreshUsers();
     },
-    onSuspend: async (id: string, suspensionMessage?: string | null) => {
+    onSuspend: async (id: string, suspensionMessage?: string | null, password?: string) => {
       // Always send suspension_message (null when blank) so re-suspending
       // clears any stale message from a prior suspension.
       await updateUser(id, {
         status: 'suspended',
         suspension_message: suspensionMessage ?? null,
+        ...(password !== undefined ? { password } : {}),
       });
       toast.success('Suspended');
       void refreshUsers();
     },
-    onResume: async (id: string) => {
+    onResume: async (id: string, password?: string) => {
       const label = labelOf(id);
-      await resumeUser(id);
+      await (password === undefined ? resumeUser(id) : resumeUser(id, undefined, password));
       toast.success(`Resumed ${label}`);
       void refreshUsers();
     },
-    onDelete: async (id: string, reason: string) => {
+    onDelete: async (id: string, reason: string, password?: string) => {
       const label = labelOf(id);
-      await deleteUser(id, reason);
+      await (password === undefined ? deleteUser(id, reason) : deleteUser(id, reason, password));
       toast.success(`Deleted ${label}`);
       void refreshUsers();
     },
-    onHardDelete: async (id: string, reason: string) => {
+    onHardDelete: async (id: string, reason: string, password?: string) => {
       const label = labelOf(id);
-      await hardDeleteUser(id, reason || undefined);
+      await (password === undefined
+        ? hardDeleteUser(id, reason || undefined)
+        : hardDeleteUser(id, reason || undefined, password));
       toast.success(`Permanently deleted ${label}`);
       void refreshUsers();
     },

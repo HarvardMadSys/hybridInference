@@ -400,3 +400,115 @@ it('spends a single sign-on confirmation on a raised role, so the next one asks 
   expect(settle).toHaveBeenCalledWith();
   adminSso.current = null;
 });
+
+it('asks for the password before it takes the admin role away, and sends it', async () => {
+  mockList('active');
+  vi.mocked(getUserDetail)
+    .mockResolvedValueOnce(detail({ role: 'admin' }))
+    .mockResolvedValueOnce(detail({ role: 'pro' }));
+  vi.mocked(updateUser).mockResolvedValueOnce({
+    user_id: 'fixture-user',
+    updated_fields: ['role'],
+    message: 'ok',
+  });
+  renderUsers();
+
+  fireEvent.click(await screen.findByText('fixture@example.test'));
+  await screen.findByRole('combobox', { name: 'Role' });
+  chooseOption('Role', 'Pro');
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
+
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent('Take the admin role from fixture@example.test?');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+    'Enter your password to take the admin role away.',
+  );
+  expect(updateUser).not.toHaveBeenCalled();
+
+  fireEvent.change(within(dialog).getByLabelText('Your password'), {
+    target: { value: 'right' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(vi.mocked(updateUser).mock.calls).toEqual([
+    ['fixture-user', { role: 'pro', password: 'right' }],
+  ]);
+});
+
+it('approves an administrator only once confirmed, with the password', async () => {
+  vi.mocked(listUsers).mockResolvedValue({
+    total: 1,
+    users: [{ ...listedUser('pending_approval'), role: 'admin' }],
+    status_counts: {
+      all: 1,
+      active: 0,
+      pending_approval: 1,
+      suspended: 0,
+      rejected: 0,
+      deleted: 0,
+    },
+  });
+  vi.mocked(approveUser).mockResolvedValue({
+    user_id: 'fixture-user',
+    email: 'fixture@example.test',
+    status: 'active',
+    message: 'ok',
+  });
+  renderUsers();
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+  const dialog = screen.getByRole('dialog', {
+    name: 'Approve the administrator fixture@example.test?',
+  });
+  fireEvent.change(within(dialog).getByLabelText('Your password'), {
+    target: { value: 'right' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Approved fixture@example.test'));
+  expect(vi.mocked(approveUser).mock.calls).toEqual([['fixture-user', undefined, 'right']]);
+});
+
+it('names an administrator a batch approval left to be approved on its own', async () => {
+  mockPendingList('ann', 'bob');
+  vi.mocked(batchApproveUsers).mockResolvedValue({
+    approved: [{ user_id: 'ann', email: 'ann@example.test' }],
+    skipped: [{ user_id: 'bob', reason: 'administrator', status: 'pending_approval' }],
+    message:
+      'Approved 1 user. 1 not approved: an administrator is approved on its own, which asks you to confirm.',
+  });
+  renderUsers();
+
+  fireEvent.click(
+    await screen.findByRole('checkbox', { name: 'Select all pending users on this page' }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+  const dialog = screen.getByRole('dialog', { name: 'Approve 2 users?' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve 2' }));
+
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Approved ann@example.test'));
+  expect(toast.error).toHaveBeenCalledWith(
+    'Not approved, an administrator: approve bob@example.test on its own',
+  );
+});
+
+it('says in the confirmation when the only user selected is an administrator', async () => {
+  mockPendingList('ann');
+  vi.mocked(batchApproveUsers).mockResolvedValue({
+    approved: [],
+    skipped: [{ user_id: 'ann', reason: 'administrator', status: 'pending_approval' }],
+    message:
+      'Approved 0 users. 1 not approved: an administrator is approved on its own, which asks you to confirm.',
+  });
+  renderUsers();
+
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Select ann@example.test' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Approve selected' }));
+  const dialog = screen.getByRole('dialog', { name: 'Approve ann@example.test?' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
+
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+    'None of the selected users was approved: ann@example.test is an administrator, approved one at a time.',
+  );
+});

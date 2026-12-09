@@ -521,6 +521,8 @@ and sends up to two cards, each an alert type you can mute on its own:
   definitions, creating or removing a model, adding a route or pointing one at
   a new target, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
+  internal role, taking the admin role away or suspending an administrator,
+  reactivating, resuming or approving an account that has the admin or
   internal role, starting an experiment or widening what one runs, and
   turning experiments on or raising their limits. Changing a setting that
   decides where alerts go, who may sign in or sign up, or which client
@@ -736,7 +738,8 @@ session cannot switch it off. With it on:
 - a console session reaches the Admin API and pgAdmin only after giving a
   code, and again when it appears in a different kind of client;
 - an administrator without an authenticator has no administrator access until
-  they add one, and only an account with one can be given the `admin` role;
+  they add one, and only an account with one can be given the `admin` role, or
+  be approved, reactivated or resumed while it has it;
 - `ADMIN_TOKEN` is read-only, so move automation that writes with it first.
 
 Enroll the administrators before you turn it on: until an account has an

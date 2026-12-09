@@ -1,0 +1,274 @@
+"""Taking an administrator away, or giving one back, needs an administrator to confirm it.
+
+``tests/unit/serving/servers/routers/admin/test_admin_users.py`` checks each
+route's branches with the store mocked. Here the stores, the sign-in and the
+audit log are real (PostgreSQL), so what is asserted is what an attacker with
+the admin token, or with a stolen console session, would get: the token
+cannot demote, suspend, delete, reactivate, resume or approve an
+administrator; a console session can, once its administrator confirms; a batch
+approval leaves an administrator pending; the audit rows record the role, as
+the administrator-activity alerts read it; and erasing an account keeps who
+made it an administrator.
+"""
+
+from __future__ import annotations
+
+import json
+from contextlib import asynccontextmanager
+from typing import Any
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from serving.admin.admin_activity_monitor import dangerous_description
+from serving.config.settings import get_settings
+from serving.servers.deps import AppServices
+from serving.servers.middleware.exception_handler import install_exception_handlers
+from serving.servers.routers import admin as admin_router, auth_routes
+from serving.storage.postgres_log import PostgresLogStore
+from serving.utils import login_rate_limit
+from tests.fixtures import postgres
+from tests.fixtures.auth_helpers import seed_test_user
+
+pytest_plugins = ["tests.fixtures.auth_backend"]
+pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
+
+TOKEN = "admin-token-for-the-administrator-guard-tests"
+TOKEN_AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest_asyncio.fixture
+async def gateway(auth_backend, clean_auth_tables, monkeypatch):
+    """Sign-in and the admin routes over the real stores."""
+    operational_store, _log_store, db_logger, _ = auth_backend
+    # A hard delete writes the erasure fence, keyed with the suite's fence secret.
+    log_store = PostgresLogStore(db_logger.pool, fence_secret=postgres.FENCE_SECRET)
+    await log_store.initialize()
+    monkeypatch.setenv("ADMIN_TOKEN", TOKEN)
+    monkeypatch.setenv("ERASURE_FENCE_PROTOCOL_READY", "true")
+    get_settings.cache_clear()
+    # A confirmation counts against the sign-in limits as a sign-in does, and
+    # these tests confirm more often in a minute than a person would.
+    for name in (
+        "login_rate_limit_per_15min",
+        "login_account_rate_limit_per_15min",
+        "login_rate_limit_per_hour_per_ip",
+    ):
+        monkeypatch.setattr(login_rate_limit.settings, name, 50)
+    login_rate_limit.reset_login_rate_limit_state()
+
+    app = FastAPI()
+    app.state.services = AppServices(  # type: ignore[attr-defined]
+        router=MagicMock(routes={}, embedding_routes={}),
+        db_logger=db_logger,
+        operational_store=operational_store,
+        log_store=log_store,
+        routing_manager=None,
+    )
+    install_exception_handlers(app)
+    app.include_router(auth_routes.router)
+    app.include_router(admin_router.router)
+
+    @asynccontextmanager
+    async def browser():
+        # A cookie jar of its own for each sign-in.
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            yield c
+
+    async with browser() as client:
+        yield client, browser, operational_store, db_logger.pool
+    login_rate_limit.reset_login_rate_limit_state()
+
+
+async def _account(store: Any, *, role: str | None = None, status: str = "active") -> dict:
+    account = await seed_test_user(store, email=f"guard-{uuid4().hex}@example.com", status=status)
+    if role is not None:
+        await store.update_user_fields(account["id"], role=role)
+    return account
+
+
+async def _sign_in(browser: Any, account: dict[str, Any]) -> dict[str, str]:
+    async with browser() as c:
+        response = await c.post(
+            "/auth/login", json={"email": account["email"], "password": account["password"]}
+        )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+async def _row(pool: Any, user_id: str) -> dict[str, Any] | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT role, status FROM users WHERE id = $1", user_id)
+    return dict(row) if row else None
+
+
+async def _audit(pool: Any, user_id: str) -> list[tuple[str, dict[str, Any] | None]]:
+    """The audit rows about *user_id*, oldest first, as (action, details)."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT action, details FROM admin_audit_log WHERE target_user_id = $1 ORDER BY id",
+            user_id,
+        )
+    return [
+        (row["action"], json.loads(row["details"]) if row["details"] is not None else None)
+        for row in rows
+    ]
+
+
+async def test_the_admin_token_cannot_take_an_administrator_away_or_give_one_back(gateway):
+    client, _browser, store, pool = gateway
+    active = await _account(store, role="admin")
+    suspended = await _account(store, role="admin", status="suspended")
+    deleted = await _account(store, role="admin", status="deleted")
+    pending = await _account(store, role="admin", status="pending_approval")
+
+    for method, account, path, body in (
+        ("PATCH", active, "", {"role": "pro"}),
+        ("PATCH", active, "", {"status": "suspended"}),
+        ("POST", active, "/delete", {"reason": "left"}),
+        ("PATCH", suspended, "", {"status": "active", "admin_note": "back"}),
+        ("POST", deleted, "/resume", {}),
+        ("POST", deleted, "/hard-delete", {"confirm": True}),
+        ("POST", pending, "/approve", {}),
+    ):
+        for sent in (body, {**body, "password": "anything"}):
+            response = await client.request(
+                method, f"/admin/users/{account['id']}{path}", headers=TOKEN_AUTH, json=sent
+            )
+            assert response.status_code == 403, (path, sent, response.text)
+            assert "admin token cannot confirm" in response.json()["detail"]
+
+    assert await _row(pool, active["id"]) == {"role": "admin", "status": "active"}
+    assert await _row(pool, suspended["id"]) == {"role": "admin", "status": "suspended"}
+    assert await _row(pool, deleted["id"]) == {"role": "admin", "status": "deleted"}
+    assert await _row(pool, pending["id"]) == {"role": "admin", "status": "pending_approval"}
+    for account in (active, suspended, deleted, pending):
+        assert await _audit(pool, account["id"]) == []
+
+
+async def test_a_batch_approval_leaves_an_administrator_pending(gateway):
+    client, _browser, store, pool = gateway
+    administrator = await _account(store, role="admin", status="pending_approval")
+    member = await _account(store, status="pending_approval")
+
+    response = await client.post(
+        "/admin/users/batch-approve",
+        headers=TOKEN_AUTH,
+        json={"user_ids": [administrator["id"], member["id"]]},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [user["user_id"] for user in body["approved"]] == [member["id"]]
+    assert body["skipped"] == [
+        {"user_id": administrator["id"], "reason": "administrator", "status": "pending_approval"}
+    ]
+    assert await _row(pool, administrator["id"]) == {
+        "role": "admin",
+        "status": "pending_approval",
+    }
+    assert await _row(pool, member["id"]) == {"role": "free", "status": "active"}
+
+
+async def test_a_signed_in_administrator_confirms_each_action_against_another(gateway):
+    client, browser, store, pool = gateway
+    actor = await _account(store, role="admin")
+    console = await _sign_in(browser, actor)
+    colleague = await _account(store)
+    target = f"/admin/users/{colleague['id']}"
+    granted = await client.patch(
+        target, headers=console, json={"role": "admin", "password": actor["password"]}
+    )
+    assert granted.status_code == 200, granted.text
+
+    for method, path, body, status in (
+        ("PATCH", target, {"status": "suspended"}, "suspended"),
+        ("PATCH", target, {"status": "active"}, "active"),
+        ("POST", f"{target}/delete", {"reason": "left"}, "deleted"),
+        ("POST", f"{target}/resume", {}, "active"),
+        ("POST", f"{target}/delete", {"reason": "left again"}, "deleted"),
+    ):
+        asked = await client.request(method, path, headers=console, json=body)
+        assert asked.status_code == 403, (path, body, asked.text)
+        assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+
+        done = await client.request(
+            method, path, headers=console, json={**body, "password": actor["password"]}
+        )
+        assert done.status_code == 200, (path, body, done.text)
+        assert await _row(pool, colleague["id"]) == {"role": "admin", "status": status}
+
+    # Each row records the role, which the administrator-activity alerts report.
+    assert [dangerous_description(*row) for row in await _audit(pool, colleague["id"])] == [
+        "gave an account the admin role",
+        "suspended an administrator account",
+        "reactivated an account with the admin role",
+        "deleted an account",
+        "resumed a deleted account with the admin role",
+        "deleted an account",
+    ]
+
+    hard_delete = {"confirm": True}
+    asked = await client.post(f"{target}/hard-delete", headers=console, json=hard_delete)
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    erased = await client.post(
+        f"{target}/hard-delete",
+        headers=console,
+        json={**hard_delete, "password": actor["password"]},
+    )
+    assert erased.status_code == 200, erased.text
+    assert await _row(pool, colleague["id"]) is None
+
+    # An administrator still cannot take the role from their own account.
+    own = await client.patch(
+        f"/admin/users/{actor['id']}",
+        headers=console,
+        json={"role": "free", "password": actor["password"]},
+    )
+    assert own.status_code == 409, own.text
+    assert await _row(pool, actor["id"]) == {"role": "admin", "status": "active"}
+
+
+async def test_erasing_an_account_keeps_who_gave_it_the_admin_role_and_who_took_it(gateway):
+    client, browser, store, pool = gateway
+    actor = await _account(store, role="admin")
+    console = await _sign_in(browser, actor)
+    confirmed = {"password": actor["password"]}
+    colleague = await _account(store)
+    target = f"/admin/users/{colleague['id']}"
+
+    for body in (
+        {"role": "admin", "admin_note": "on call this week"},
+        {"role": "pro", "admin_note": "moved teams"},
+    ):
+        response = await client.patch(target, headers=console, json={**body, **confirmed})
+        assert response.status_code == 200, response.text
+    # No longer an administrator: deleting the account asks nothing.
+    for path, body in (("/delete", {"reason": "left"}), ("/hard-delete", {"confirm": True})):
+        response = await client.post(f"{target}{path}", headers=console, json=body)
+        assert response.status_code == 200, (path, response.text)
+
+    kept = await _audit(pool, colleague["id"])
+
+    # The rest went with the account: its deletion, and what the role rows said
+    # besides the role (the notes about it).
+    assert kept[:-1] == [
+        (
+            "update_user",
+            {"updated_fields": ["role"], "values": {"role": "admin"}, "previous_role": "free"},
+        ),
+        (
+            "update_user",
+            {"updated_fields": ["role"], "values": {"role": "pro"}, "previous_role": "admin"},
+        ),
+    ]
+    assert kept[-1][0] == "hard_delete_user"
+    assert [dangerous_description(*row) for row in kept[:-1]] == [
+        "gave an account the admin role",
+        "took the admin role from an account",
+    ]

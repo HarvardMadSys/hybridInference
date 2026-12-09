@@ -1134,8 +1134,120 @@ describe('UserTable for an account without an email', () => {
     fireEvent.change(confirm, { target: { value: 'admin' } });
     expect(dialogSubmit).toBeEnabled();
 
+    // An administrator: the signed-in administrator confirms with a password.
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), {
+      target: { value: 'my-password' },
+    });
     fireEvent.click(dialogSubmit);
-    await waitFor(() => expect(onHardDelete).toHaveBeenCalledWith('admin-1', ''));
+    await waitFor(() => expect(onHardDelete).toHaveBeenCalledWith('admin-1', '', 'my-password'));
+  });
+});
+
+describe('UserTable actions on an administrator', () => {
+  const administrator: UserRow = { ...baseUser, role: 'admin' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  });
+
+  afterEach(() => {
+    adminSso.current = null;
+    cleanup();
+  });
+
+  function typePassword(value: string) {
+    fireEvent.change(within(dialog()).getByLabelText('Your password'), { target: { value } });
+  }
+
+  it('asks before approving an administrator, and sends the password', async () => {
+    const onApprove = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'pending_approval' }, { onApprove });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(dialog()).toHaveAccessibleName('Approve the administrator user@example.com?');
+    clickInDialog('Approve');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+
+    typePassword('my-password');
+    clickInDialog('Approve');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    expect(onApprove).toHaveBeenCalledWith('user-1', 'my-password');
+  });
+
+  it('asks before reactivating or resuming an administrator', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(
+      detailFixture({ role: 'admin', status: 'suspended' }),
+    );
+    const onUpdate = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'suspended' }, { onUpdate });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+    expect(dialog()).toHaveAccessibleName('Reactivate the administrator user@example.com?');
+    expect(onUpdate).not.toHaveBeenCalled();
+    typePassword('my-password');
+    clickInDialog('Reactivate');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onUpdate).toHaveBeenCalledWith('user-1', { status: 'active', password: 'my-password' });
+    cleanup();
+
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role: 'admin', status: 'deleted' }));
+    const onResume = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'deleted' }, { onResume });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(dialog()).toHaveAccessibleName('Resume the administrator user@example.com?');
+    typePassword('my-password');
+    clickInDialog('Resume');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onResume).toHaveBeenCalledWith('user-1', 'my-password');
+  });
+
+  it('suspends or deletes an administrator only with the password', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role: 'admin' }));
+    const onSuspend = vi.fn(async () => undefined);
+    const onDelete = vi.fn(async () => undefined);
+    renderTable(administrator, { onSuspend, onDelete });
+    await expand();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Suspend' }));
+    expect(dialog()).toHaveTextContent('suspending it takes that access away');
+    clickInDialog('Suspend');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onSuspend).not.toHaveBeenCalled();
+    typePassword('my-password');
+    clickInDialog('Suspend');
+    await waitFor(() => expect(onSuspend).toHaveBeenCalledWith('user-1', null, 'my-password'));
+
+    await expand();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    fireEvent.change(screen.getByLabelText('Reason for deletion (required)'), {
+      target: { value: 'left' },
+    });
+    typePassword('my-password');
+    clickInDialog('Delete');
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith('user-1', 'left', 'my-password'));
+  });
+
+  it('sends an empty password when single sign-on confirms, and spends it', async () => {
+    const settle = confirmedSso();
+    const onApprove = vi.fn(async () => undefined);
+    renderTable({ ...administrator, status: 'pending_approval' }, { onApprove });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    expect(within(dialog()).queryByLabelText('Your password')).not.toBeInTheDocument();
+    clickInDialog('Approve');
+
+    await waitFor(() => expect(onApprove).toHaveBeenCalledWith('user-1', ''));
+    await waitFor(() => expect(settle).toHaveBeenCalledWith());
   });
 });
 
