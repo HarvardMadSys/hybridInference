@@ -224,6 +224,16 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         key_pattern="prefix_cache_pending_leak",
     ),
     AlertType(
+        id="outbound_delivery",
+        label="Outbound email or SMS is not being delivered",
+        description=(
+            "The email or SMS transport refused the gateway's settings or keeps failing, so "
+            "verification, password-reset, approval and sign-in messages are not reaching users."
+        ),
+        group="Platform",
+        key_pattern="outbound_delivery:<channel>:<provider>",
+    ),
+    AlertType(
         id="cost_overrun",
         label="Daily cost quota consumed",
         description="A user used up their daily cost quota.",

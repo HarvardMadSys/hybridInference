@@ -87,7 +87,7 @@ def test_an_unconfigured_transport_reports_its_problem_and_sends_nothing(unconfi
     sent = email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
 
     assert sent == delivery.EmailDelivery(
-        False, "SMTP needs SMTP_HOST, SMTP_USER and SMTP_PASSWORD."
+        False, "SMTP needs SMTP_HOST, SMTP_USER and SMTP_PASSWORD.", "settings"
     )
     smtp, post = transports
     smtp.assert_not_called()
@@ -153,6 +153,104 @@ def test_each_smtp_failure_is_explained_by_what_failed(error, stage, expected):
     # The server's own words never reach the reason.
     for words in ("no", "gone", "odd", "Name or service not known", "wrong version number"):
         assert f"({words})" not in reason and f"b'{words}'" not in reason
+
+
+@pytest.mark.parametrize(
+    "error,kind",
+    [
+        # No retry changes these: an administrator has to.
+        (smtplib.SMTPAuthenticationError(535, b"no"), "settings"),
+        (smtplib.SMTPSenderRefused(553, b"no", "noreply@localhost"), "settings"),
+        (smtplib.SMTPNotSupportedError("no"), "settings"),
+        # This address alone.
+        (smtplib.SMTPRecipientsRefused({}), "recipient"),
+        # These may pass on their own.
+        (smtplib.SMTPServerDisconnected("gone"), "transport"),
+        (smtplib.SMTPDataError(554, b"no"), "transport"),
+        (ssl.SSLError(1, "wrong version number"), "transport"),
+        (socket.gaierror(-2, "Name or service not known"), "transport"),
+        (TimeoutError("timed out"), "transport"),
+        (ConnectionRefusedError(111, "refused"), "transport"),
+        (ValueError("odd"), "transport"),
+    ],
+)
+def test_each_smtp_failure_says_whose_it_is(error, kind):
+    assert email._smtp_failure_kind(error) == kind
+
+
+def _delivery_records(caplog) -> list:
+    return [r for r in caplog.records if getattr(r, "event", None) == delivery.DELIVERY_EVENT]
+
+
+def test_an_unconfigured_transport_is_reported_as_a_settings_failure(
+    unconfigured, transports, caplog
+):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+
+    email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+
+    [record] = _delivery_records(caplog)
+    assert (record.delivery_channel, record.delivery_provider) == ("email", "smtp")
+    assert record.delivery_sent is False
+    assert record.delivery_failure == "settings"
+    assert record.delivery_reason == "SMTP needs SMTP_HOST, SMTP_USER and SMTP_PASSWORD."
+
+
+def test_a_missing_recipient_is_not_reported_as_a_delivery(unconfigured, transports, caplog):
+    """Nothing was attempted, so it says nothing about whether the transport works."""
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+
+    email.deliver_email("  ", "subject", "<p>body</p>")
+
+    assert _delivery_records(caplog) == []
+
+
+def test_an_extension_transport_is_reported_by_its_outcome(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+    send = Mock(side_effect=[True, False])
+    provider = delivery.EmailProvider(is_configured=lambda: True, send=send)
+    monkeypatch.setattr(settings, "email_provider", "acme_mail")
+    monkeypatch.setattr(email, "get_email_provider", lambda name: provider)
+
+    email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+    email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+
+    sent, failed = _delivery_records(caplog)
+    assert (sent.delivery_provider, sent.delivery_sent, sent.delivery_failure) == (
+        "acme_mail",
+        True,
+        None,
+    )
+    assert (failed.delivery_sent, failed.delivery_failure) == (False, "transport")
+
+
+def test_an_extension_transport_that_raises_is_reported_and_still_raises(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+    provider = delivery.EmailProvider(
+        is_configured=lambda: True, send=Mock(side_effect=RuntimeError("boom"))
+    )
+    monkeypatch.setattr(settings, "email_provider", "acme_mail")
+    monkeypatch.setattr(email, "get_email_provider", lambda name: provider)
+
+    with pytest.raises(RuntimeError):
+        email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+
+    [record] = _delivery_records(caplog)
+    assert (record.delivery_sent, record.delivery_failure) == (False, "transport")
+
+
+def test_a_delivery_record_never_names_the_recipient(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+    provider = delivery.EmailProvider(is_configured=lambda: True, send=Mock(return_value=False))
+    monkeypatch.setattr(settings, "email_provider", "acme_mail")
+    monkeypatch.setattr(email, "get_email_provider", lambda name: provider)
+
+    email.deliver_email("someone.private@example.org", "Secret subject", "<p>body</p>")
+
+    [record] = _delivery_records(caplog)
+    assert "someone.private" not in record.getMessage()
+    assert "Secret subject" not in record.getMessage()
+    assert not any("someone.private" in str(value) for value in vars(record).values())
 
 
 def test_the_test_email_names_the_transport_and_escapes_the_site_name(monkeypatch):

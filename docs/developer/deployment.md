@@ -478,6 +478,24 @@ account does not prove the traffic is external. **Arrived Via Peers** appears
 when the addresses came from forwarding headers, and names the sockets they
 arrived on. Counts marked `(capped)` are lower bounds.
 
+### When email or SMS stops going out
+
+A failed email or SMS is returned to the code that sent it, not raised: the
+signup, password reset or approval that triggered it still succeeds, and before
+this alert only an error line in the backend log said the message never left.
+`outbound_delivery:<channel>:<provider>` (`rules.outbound_delivery`, on by
+default) pages when a transport stops delivering. It opens at once when a send
+fails on the transport's settings (missing credentials, or a token, account or
+sender the provider refuses, such as Cloudflare's HTTP 401 for a revoked API
+token), and after three failures in a row otherwise (an unreachable or
+rate-limiting provider). A failure that concerns one address, such as a bounce
+or a suppressed recipient, never counts: the provider took the request. The card
+gives the reason the transport reported, how many sends failed in a row and
+since when. While the alert is open each further failure repeats it, at most
+once an hour; it closes, with a recovery message, once a message goes out and
+five minutes pass without another breach. **Send test email** under
+**Admin → Settings → Email** shows the same reason on demand.
+
 ### Silencing alerts from the dashboard
 
 **Admin → Settings → Alerts** has two controls, neither of which changes

@@ -23,6 +23,7 @@ from serving.observability.alerts import (
     sweep_stale_breaches,
 )
 from serving.utils.context import MODEL_NOT_FOUND, MODEL_QUEUED
+from serving.utils.delivery import DELIVERY_EVENT
 
 #: A breach is only genuinely stale once its rule's window can no longer hold a
 #: breaching sample. One extra window of slack, so an evaluation that lands late
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
         CountRule,
         KeyPoolExhaustionBurstConfig,
         LatencyRule,
+        OutboundDeliveryConfig,
         PendingPrefixCacheLeakConfig,
         ProviderHourlySpend,
         RateRule,
@@ -1576,6 +1578,119 @@ _NOTE_UNCONFIRMED = (
 )
 
 
+#: What a failing channel costs its users, for the alert card.
+_DELIVERY_IMPACT = {
+    "email": (
+        "verification, password-reset and approval emails are not reaching users: new "
+        "accounts cannot verify and nobody can reset a password"
+    ),
+    "sms": "phone verification codes are not reaching users: phone sign-up and sign-in fail",
+}
+
+
+def _delivery_key(channel: str, provider: str) -> str:
+    """The dedupe key of one transport's delivery alert."""
+    return f"outbound_delivery:{channel}:{provider}"
+
+
+@dataclass
+class _DeliveryStreak:
+    """One transport's failures in a row since its last delivered message."""
+
+    since: float
+    count: int = 0
+    failure: str = "transport"
+    reason: str | None = None
+
+
+class OutboundDeliveryRule:
+    """Alert when outbound email or SMS stops being delivered.
+
+    Reads the ``outbound_delivery`` record every send reports
+    (:func:`serving.utils.delivery.report_delivery`). A failed send is
+    returned to its caller, not raised, so no request, task or stream fails
+    and none of the rules above ever sees one: a provider that refused the
+    gateway's credentials failed every verification, password-reset and
+    approval email for days while each signup still answered 200, with only
+    an error line in the log to say so.
+
+    One state alert per channel and transport,
+    ``outbound_delivery:<channel>:<provider>``. A failure of the transport's
+    settings opens it at once -- nothing goes out until an administrator
+    changes them -- and any other failure at ``consecutive_failures`` in a
+    row; until then a failure is held back, and only interrupts a close that
+    is settling. A delivered message, or one refused for its address alone (a
+    bounce, a suppressed recipient: the provider took the request), starts the
+    close (``settle_sec``). Silence closes nothing: a gateway that stops trying
+    to send has not recovered, so the alert stays open until a message goes out.
+    """
+
+    name = "outbound_delivery"
+
+    def __init__(self, cfg: OutboundDeliveryConfig) -> None:
+        self._cfg = cfg
+        self._streaks: dict[tuple[str, str], _DeliveryStreak] = {}
+
+    async def on_record(self, record: logging.LogRecord) -> None:
+        """Count one send's outcome and open or close its transport's alert."""
+        if not self._cfg.enabled:
+            return
+        # The structured attribute, never message text: see ClientErrorBurstRule.
+        if getattr(record, "event", None) != DELIVERY_EVENT:
+            return
+        channel = str(getattr(record, "delivery_channel", None) or "unknown")
+        provider = str(getattr(record, "delivery_provider", None) or "unknown")
+        failure = (
+            None
+            if getattr(record, "delivery_sent", False)
+            else str(getattr(record, "delivery_failure", None) or "transport")
+        )
+        now = time.time()
+        card: dict[str, Any] = {"channel": channel, "provider": provider}
+        if failure is None or failure == "recipient":
+            # The provider took the request: the transport works.
+            if self._streaks.pop((channel, provider), None) is None:
+                return
+            breached = False
+        else:
+            streak = self._streaks.get((channel, provider))
+            if streak is None:
+                streak = self._streaks[(channel, provider)] = _DeliveryStreak(since=now)
+            streak.count += 1
+            streak.failure = failure
+            streak.reason = getattr(record, "delivery_reason", None)
+            breached = failure == "settings" or streak.count >= self._cfg.consecutive_failures
+            if not breached:
+                # Not an incident yet, but no recovery either.
+                _alerts.interrupt_settle(_delivery_key(channel, provider))
+                return
+            card.update(
+                failed_in_a_row=streak.count,
+                failing_since=dt.datetime.fromtimestamp(streak.since, dt.UTC).isoformat(
+                    timespec="seconds"
+                ),
+                failure=(
+                    "the transport's settings: nothing goes out until they change"
+                    if failure == "settings"
+                    else "the transport (unreachable, rate-limited or failing)"
+                ),
+                reason=streak.reason or "not given; the backend log says why",
+                impact=_DELIVERY_IMPACT.get(channel, "messages are not reaching users"),
+            )
+
+        await alert_on_transition(
+            key=_delivery_key(channel, provider),
+            breached=breached,
+            severity=AlertSeverity.ERROR,
+            title=f"Outbound {channel} is not being delivered ({provider})",
+            context=lambda: card,
+            cooldown_sec=self._cfg.cooldown_sec,
+            kind="state",
+            now=now,
+            settle_sec=self._cfg.settle_sec,
+        )
+
+
 def _quota_card(
     user_id: str,
     role: str,
@@ -1877,6 +1992,8 @@ class AlertEngine:
         self._rules.append(ClientErrorBurstRule(self._config.rules.client_error_burst))
         self._rules.append(KeyPoolExhaustionBurstRule(self._config.rules.key_pool_exhaustion_burst))
         self._rules.append(StreamFailureRateRule(self._config.rules.stream_failure_rate))
+        # A failed email or SMS is returned, not raised: nothing above sees it.
+        self._rules.append(OutboundDeliveryRule(self._config.rules.outbound_delivery))
 
     def _schedule_periodic_jobs(self) -> None:
         if self._scheduler is None:

@@ -8,10 +8,11 @@ module listed in ``BACKEND_EXTENSIONS``.
 from __future__ import annotations
 
 import inspect
+import logging
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -34,6 +35,18 @@ class EmailMessage:
             object.__setattr__(self, "template_data", MappingProxyType(dict(self.template_data)))
 
 
+#: Why a message was not sent, as far as alerting cares:
+#:
+#: ``"recipient"``  this address alone: it bounced or is suppressed. The
+#:                  provider took the gateway's request, so the transport works.
+#: ``"settings"``   the transport's settings: missing, or credentials, an
+#:                  account or a sender the provider refuses. No later message
+#:                  goes out until an administrator changes them.
+#: ``"transport"``  anything else: the provider was unreachable, rate-limiting
+#:                  or failing. It may pass on its own.
+DeliveryFailure = Literal["recipient", "settings", "transport"]
+
+
 @dataclass(frozen=True)
 class EmailDelivery:
     """What one send did: whether the transport took the message, and if not, why.
@@ -46,6 +59,51 @@ class EmailDelivery:
 
     sent: bool
     reason: str | None = None
+    #: What kind of failure an unsent message was (:data:`DeliveryFailure`), so
+    #: an alert can tell a transport nobody can send through from one address
+    #: that bounced. ``None`` when sent, and from a transport that does not say;
+    #: :func:`report_delivery` reads that as ``"transport"``.
+    failure: DeliveryFailure | None = None
+
+
+#: The structured log event every email and SMS send reports. The
+#: ``outbound_delivery`` alert rule reads it: a failed send is returned to its
+#: caller, not raised, so no other rule ever sees one.
+DELIVERY_EVENT = "outbound_delivery"
+
+_logger = logging.getLogger(__name__)
+
+
+def report_delivery(
+    channel: Literal["email", "sms"],
+    provider: str,
+    *,
+    sent: bool,
+    failure: DeliveryFailure | None = None,
+    reason: str | None = None,
+) -> None:
+    """Log one send's outcome as a structured :data:`DELIVERY_EVENT` record.
+
+    The record names the channel, the transport and the outcome, and for a
+    failure its kind and the administrator's ``reason``. It never names the
+    recipient or carries the message.
+    """
+    kind = None if sent else (failure or "transport")
+    _logger.log(
+        logging.INFO if sent else logging.WARNING,
+        "%s delivery through %s: %s",
+        channel,
+        provider,
+        "sent" if sent else f"not sent ({kind})",
+        extra={
+            "event": DELIVERY_EVENT,
+            "delivery_channel": channel,
+            "delivery_provider": provider,
+            "delivery_sent": sent,
+            "delivery_failure": kind,
+            "delivery_reason": None if sent else reason,
+        },
+    )
 
 
 @dataclass(frozen=True)

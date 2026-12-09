@@ -2870,3 +2870,232 @@ async def test_request_log_queue_saturation_cooldown_suppresses_a_storm(monkeypa
 
     assert len(posted) == 1, posted
     assert "Request-log queue saturated" in json.dumps(posted[0])
+
+
+# ----------------------------------------------------------------------
+# OutboundDeliveryRule
+# ----------------------------------------------------------------------
+
+_EMAIL_KEY = "outbound_delivery:email:cloudflare"
+
+
+def _delivery_record(
+    sent: bool,
+    failure: str | None = None,
+    *,
+    channel: str = "email",
+    provider: str = "cloudflare",
+    reason: str | None = None,
+) -> logging.LogRecord:
+    """The record ``serving.utils.delivery.report_delivery`` logs for one send."""
+    record = logging.LogRecord(
+        name="serving.utils.delivery",
+        level=logging.INFO if sent else logging.WARNING,
+        pathname=__file__,
+        lineno=0,
+        msg="delivery",
+        args=(),
+        exc_info=None,
+    )
+    record.event = "outbound_delivery"
+    record.delivery_channel = channel
+    record.delivery_provider = provider
+    record.delivery_sent = sent
+    record.delivery_failure = None if sent else (failure or "transport")
+    record.delivery_reason = reason
+    return record
+
+
+def _delivery_rule(**overrides):
+    from serving.observability.alert_config import OutboundDeliveryConfig
+    from serving.observability.alert_rules import OutboundDeliveryRule
+
+    return OutboundDeliveryRule(
+        OutboundDeliveryConfig(**{"cooldown_sec": 0, "settle_sec": 0, **overrides})
+    )
+
+
+def _sent(mock_alert, status: str = "firing") -> list:
+    return [c for c in mock_alert.await_args_list if c.kwargs.get("status", "firing") == status]
+
+
+def test_outbound_delivery_is_on_by_default() -> None:
+    cfg = AlertConfig()
+
+    assert cfg.rules.outbound_delivery.enabled is True
+    assert cfg.rules.outbound_delivery.consecutive_failures == 3
+
+
+async def test_outbound_delivery_opens_at_once_when_the_provider_refuses_the_settings() -> None:
+    """The outage this rule exists for: every send refused for a revoked token."""
+    rule = _delivery_rule()
+    reason = "Cloudflare did not accept the API token. (Cloudflare answered HTTP 401: 10000.)"
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, "settings", reason=reason))
+
+    [page] = _sent(mock_alert)
+    assert page.kwargs["dedupe_key"] == _EMAIL_KEY
+    card = page.args[2]
+    assert card["reason"] == reason
+    assert card["failed_in_a_row"] == 1
+    assert "verification" in card["impact"]
+
+
+async def test_outbound_delivery_waits_for_consecutive_transport_failures() -> None:
+    rule = _delivery_rule(consecutive_failures=3)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, "transport"))
+        await rule.on_record(_delivery_record(False, "transport"))
+        assert _sent(mock_alert) == []
+        await rule.on_record(_delivery_record(False, "transport"))
+
+    [page] = _sent(mock_alert)
+    assert page.args[2]["failed_in_a_row"] == 3
+
+
+async def test_outbound_delivery_a_delivered_message_resets_the_count() -> None:
+    rule = _delivery_rule(consecutive_failures=3)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        for sent in (False, False, True, False, False):
+            await rule.on_record(_delivery_record(sent, "transport"))
+
+    assert mock_alert.await_count == 0
+
+
+async def test_outbound_delivery_ignores_failures_of_one_recipient() -> None:
+    """A bounce or a suppressed address shows the provider took the request."""
+    rule = _delivery_rule(consecutive_failures=2)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        for _ in range(5):
+            await rule.on_record(_delivery_record(False, "recipient"))
+
+    assert mock_alert.await_count == 0
+
+
+async def test_outbound_delivery_closes_once_a_message_goes_out() -> None:
+    rule = _delivery_rule()
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, "settings"))
+        await rule.on_record(_delivery_record(False, "settings"))
+        await rule.on_record(_delivery_record(True))
+
+    assert [c.kwargs["dedupe_key"] for c in _sent(mock_alert, "resolved")] == [_EMAIL_KEY]
+
+
+async def test_outbound_delivery_a_bounce_also_closes_an_open_alert() -> None:
+    rule = _delivery_rule()
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, "settings"))
+        await rule.on_record(_delivery_record(False, "recipient"))
+
+    assert len(_sent(mock_alert, "resolved")) == 1
+
+
+async def test_outbound_delivery_silence_does_not_close_the_alert() -> None:
+    """A gateway that stops trying to send has not recovered."""
+    rule = _delivery_rule()
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, "settings"))
+        await sweep_stale_breaches()
+
+    assert _sent(mock_alert, "resolved") == []
+
+
+async def test_outbound_delivery_a_held_back_failure_interrupts_a_settling_close() -> None:
+    """After one success, a failure below the threshold is no recovery either."""
+    rule = _delivery_rule(settle_sec=60)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock):
+        await rule.on_record(_delivery_record(False, "settings"))
+        await rule.on_record(_delivery_record(True))
+        assert _EMAIL_KEY in alerts_module._SETTLE_TIMERS
+        await rule.on_record(_delivery_record(False, "transport"))
+
+    assert _EMAIL_KEY not in alerts_module._SETTLE_TIMERS
+
+
+async def test_outbound_delivery_tracks_each_channel_and_transport_apart() -> None:
+    rule = _delivery_rule(consecutive_failures=2)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, channel="sms", provider="tencent"))
+        await rule.on_record(_delivery_record(False, channel="email", provider="cloudflare"))
+        await rule.on_record(_delivery_record(False, channel="sms", provider="tencent"))
+
+    [page] = _sent(mock_alert)
+    assert page.kwargs["dedupe_key"] == "outbound_delivery:sms:tencent"
+    assert "phone" in page.args[2]["impact"]
+
+
+async def test_outbound_delivery_skips_when_disabled() -> None:
+    rule = _delivery_rule(enabled=False)
+
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        await rule.on_record(_delivery_record(False, "settings"))
+
+    assert mock_alert.await_count == 0
+
+
+async def test_outbound_delivery_wiring_from_a_refused_cloudflare_send(monkeypatch, caplog):
+    """A real refused send reaches the engine through the root logger and pages.
+
+    The tests above inject synthetic records, so they would keep passing if
+    ``deliver_email`` stopped reporting. This drives the gateway's own
+    Cloudflare transport into the refusal that went unnoticed for days -- HTTP
+    401, code 10000, for a revoked token -- and then a delivered message.
+    """
+    from unittest.mock import Mock
+
+    from serving.config.settings import settings
+    from serving.observability.alerts import reset_dedupe_state
+    from serving.utils import cloudflare_email, email
+
+    reset_dedupe_state()
+    caplog.set_level(logging.INFO, logger="serving.utils.delivery")
+    monkeypatch.setattr(settings, "email_provider", "cloudflare")
+    monkeypatch.setattr(settings, "cloudflare_account_id", "0123456789abcdef0123456789abcdef")
+    monkeypatch.setattr(settings, "cloudflare_email_api_token", "revoked-token")
+    refused = Mock(status_code=401)
+    refused.json.return_value = {
+        "success": False,
+        "errors": [{"code": 10000, "message": "Authentication error"}],
+    }
+    delivered = Mock(status_code=200)
+    delivered.json.return_value = {"success": True, "result": {"delivered": ["user@example.org"]}}
+    post = Mock(return_value=refused)
+    monkeypatch.setattr(cloudflare_email.httpx, "post", post)
+
+    cfg = AlertConfig()
+    cfg.rules.outbound_delivery.settle_sec = 0
+    handler = AlertingLogHandler(maxsize=1000)
+    engine = AlertEngine(handler=handler, config=cfg, scheduler=None, op_store=None, log_store=None)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
+            await engine.start()
+            try:
+                assert email.send_email("user@example.org", "Verify", "<p>link</p>") is False
+                await _drain_until(handler, mock_alert)
+                [page] = _sent(mock_alert)
+                assert page.kwargs["dedupe_key"] == _EMAIL_KEY
+                assert "did not accept the API token" in page.args[2]["reason"]
+
+                post.return_value = delivered
+                assert email.send_email("user@example.org", "Verify", "<p>link</p>") is True
+                for _ in range(100):
+                    if _sent(mock_alert, "resolved"):
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(_sent(mock_alert, "resolved")) == 1
+            finally:
+                await engine.stop()
+    finally:
+        root.removeHandler(handler)
