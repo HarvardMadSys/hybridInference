@@ -522,6 +522,47 @@ async def test_an_issuer_that_is_not_https_is_never_contacted(provider):
     assert provider.requests == []
 
 
+# urlsplit accepts this URL and httpx refuses it: a leading zero is no IPv4 address.
+UNPARSABLE = "https://0177.0.0.1/endpoint"
+
+
+async def test_an_issuer_the_http_client_cannot_parse_is_unavailable(provider):
+    settings = oidc.OidcSettings(
+        issuer=UNPARSABLE, client_id=CLIENT_ID, client_secret=CLIENT_SECRET
+    )
+
+    with pytest.raises(oidc.SsoProtocolError) as excinfo:
+        await oidc.begin(settings, redirect_uri=REDIRECT_URI, state="state-1")
+
+    assert excinfo.value.code == "unavailable"
+    assert provider.requests == []
+
+
+@pytest.mark.parametrize("endpoint", ["token_endpoint", "jwks_uri"])
+async def test_an_endpoint_the_http_client_cannot_parse_makes_the_sign_in_unavailable(
+    provider, endpoint
+):
+    provider.discovery_overrides[endpoint] = UNPARSABLE
+    nonce, state = await _nonce_and_state()
+    provider.id_token = _sign(_claims(nonce))
+
+    with pytest.raises(oidc.SsoProtocolError) as excinfo:
+        await _complete(state)
+
+    assert excinfo.value.code == "unavailable"
+    assert "InvalidURL" in excinfo.value.reason
+
+
+async def test_a_userinfo_endpoint_the_http_client_cannot_parse_is_skipped(provider):
+    provider.discovery_overrides["userinfo_endpoint"] = UNPARSABLE
+    nonce, state = await _nonce_and_state()
+    provider.id_token = _sign(_claims(nonce, email=None, email_verified=None))
+
+    identity = await _complete(state)
+
+    assert (identity.subject, identity.email) == ("subject-1", None)
+
+
 @pytest.mark.parametrize(
     ("url", "secure"),
     [

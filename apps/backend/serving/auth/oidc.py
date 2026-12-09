@@ -346,7 +346,13 @@ def _client(guard: GuardedNetworkBackend) -> httpx.AsyncClient:
     )
 
 
-def _failure(exc: httpx.HTTPError) -> str:
+# What a request to an endpoint can fail with. httpx.InvalidURL is no HTTPError:
+# a discovery document may name a URL that urlsplit accepts and httpx does not,
+# such as one whose host is 0177.0.0.1, and that is the provider's fault too.
+_REQUEST_ERRORS = (httpx.HTTPError, httpx.InvalidURL)
+
+
+def _failure(exc: httpx.HTTPError | httpx.InvalidURL) -> str:
     """Name a failed request for the log: the guard's refusal, else only the error's type."""
     if isinstance(exc.__cause__, AddressRefused):
         return str(exc.__cause__)
@@ -359,7 +365,7 @@ async def _get_json(
     try:
         async with _client(guard) as client:
             response = await client.get(url, headers=headers)
-    except httpx.HTTPError as exc:
+    except _REQUEST_ERRORS as exc:
         raise SsoProtocolError("unavailable", f"{what} request failed: {_failure(exc)}") from exc
     if response.status_code != 200:
         raise SsoProtocolError("unavailable", f"{what} answered {response.status_code}")
@@ -530,7 +536,7 @@ async def _exchange_code(
     try:
         async with _client(_guard(allow_private=allow_private)) as client:
             response = await client.post(endpoint, data=form, headers=headers)
-    except httpx.HTTPError as exc:
+    except _REQUEST_ERRORS as exc:
         raise SsoProtocolError("unavailable", f"token request failed: {_failure(exc)}") from exc
     if response.status_code != 200:
         # The body may quote the code or the secret back; only the status is logged.
