@@ -612,6 +612,11 @@ class TestStructuredLogging:
 class TestBodyCollectionScoping:
     """A body that names another collection reaches only the caller's own."""
 
+    @pytest.fixture(autouse=True)
+    def _mine(self, mock_upstream):
+        """The caller's collection, bounded as the proxy creates one."""
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+
     @staticmethod
     def _forwarded(mock_upstream) -> dict:
         assert mock_upstream.last_request is not None
@@ -779,12 +784,14 @@ class TestTenantLimits:
 
         release = asyncio.Event()
         entered = 0
+        answer = mock_upstream.request
+        mock_upstream.add_collection(_scoped("x"), strict_mode=STRICT_MODE)
 
         async def stalled(method, url, **kwargs):
             nonlocal entered
             entered += 1
             await release.wait()
-            return 200, b'{"result":{}}', "application/json"
+            return await answer(method, url, **kwargs)
 
         monkeypatch.setattr(mock_upstream, "request", stalled)
         limit = qdrant_proxy.MAX_INFLIGHT_PER_USER
@@ -925,6 +932,35 @@ class TestTenantLimits:
         assert resp.status_code == status.HTTP_200_OK
         sent = json.loads(mock_upstream.last_request["data"])
         assert sent == {"vectors": {"": {"on_disk": True, "hnsw_config": {"ef_construct": 512}}}}
+
+    @pytest.mark.asyncio
+    async def test_the_hnsw_graph_cannot_be_left_out(self, client: AsyncClient, mock_upstream):
+        """An m of 0 builds no graph, so that every search reads the whole collection."""
+        body = {
+            "vectors": {
+                "code": {"size": 1024, "distance": "Cosine", "hnsw_config": {"m": 0}},
+                "docs": {"size": 384, "distance": "Dot", "hnsw_config": {"m": 8, "payload_m": 0}},
+            },
+            "hnsw_config": {"m": 0, "payload_m": 16, "ef_construct": 100},
+        }
+
+        created = await client.put("/v1/qdrant/collections/flat", json=body)
+
+        assert created.status_code == status.HTTP_200_OK
+        [create] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('flat')}")
+        sent = json.loads(create["data"])
+        assert sent["hnsw_config"] == {"payload_m": 16, "ef_construct": 100, "on_disk": True}
+        assert sent["vectors"]["code"]["hnsw_config"] == {}
+        assert sent["vectors"]["docs"]["hnsw_config"] == {"m": 8, "payload_m": 0}
+
+        update = {"hnsw_config": {"m": 0}, "vectors": {"code": {"hnsw_config": {"m": 0}}}}
+        updated = await client.patch("/v1/qdrant/collections/flat", json=update)
+
+        assert updated.status_code == status.HTTP_200_OK
+        assert json.loads(mock_upstream.last_request["data"]) == {
+            "hnsw_config": {},
+            "vectors": {"code": {"hnsw_config": {}}},
+        }
 
     @pytest.mark.asyncio
     async def test_points_are_forwarded_unchanged(self, client: AsyncClient, mock_upstream):
@@ -1269,6 +1305,40 @@ class TestStrictMode:
         assert [r["method"] for r in mock_upstream.requests] == ["PUT"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("endpoint", "body"),
+        [
+            ("points/search", {"vector": [0.1, 0.2], "limit": 5, "params": {"exact": True}}),
+            ("points/scroll", {"limit": 100_000, "with_vector": True}),
+            ("points/recommend", {"positive": [1], "limit": 5}),
+            ("points/count", {"exact": True}),
+            ("points", {"ids": [1, 2]}),
+        ],
+    )
+    async def test_a_collection_from_before_strict_mode_gets_it_on_its_next_query(
+        self, client: AsyncClient, mock_upstream, endpoint: str, body: dict
+    ):
+        """A tenant who only searches an old collection is held to strict mode too."""
+        name = _scoped("old")
+        mock_upstream.add_collection(name)
+
+        first = await client.post(f"/v1/qdrant/collections/old/{endpoint}", json=body)
+
+        assert first.status_code == status.HTTP_200_OK
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}"),
+            ("PATCH", f"/collections/{name}"),
+            ("GET", f"/collections/{name}"),
+            ("POST", f"/collections/{name}/{endpoint}"),
+        ]
+        assert mock_upstream.collections[name]["config"]["strict_mode_config"] == STRICT_MODE
+
+        mock_upstream.requests.clear()
+        again = await client.post(f"/v1/qdrant/collections/old/{endpoint}", json=body)
+        assert again.status_code == status.HTTP_200_OK
+        assert [r["method"] for r in mock_upstream.requests] == ["POST"]
+
+    @pytest.mark.asyncio
     async def test_limits_an_operator_tightened_are_kept(self, client: AsyncClient, mock_upstream):
         name = _scoped("tight")
         mock_upstream.add_collection(
@@ -1331,7 +1401,7 @@ class TestStrictMode:
         assert mock_upstream.requests_to(method, f"/collections/{name}/{endpoint}") == []
 
     @pytest.mark.asyncio
-    async def test_such_a_collection_can_still_be_read_and_emptied(
+    async def test_such_a_collection_cannot_be_queried_but_can_be_emptied(
         self, client: AsyncClient, mock_upstream
     ):
         name = _scoped("old")
@@ -1340,14 +1410,20 @@ class TestStrictMode:
         mock_upstream.set_response(200, b'{"result":[]}')
 
         search = await client.post(
-            "/v1/qdrant/collections/old/points/search", json={"vector": [0.1, 0.2], "limit": 5}
+            "/v1/qdrant/collections/old/points/search",
+            json={"vector": [0.1, 0.2], "limit": 5, "params": {"exact": True}},
         )
+        assert search.status_code == status.HTTP_502_BAD_GATEWAY
+        assert "strict mode" in search.json()["detail"]
+        assert mock_upstream.requests_to("POST", f"/collections/{name}/points/search") == []
+
+        info = await client.get("/v1/qdrant/collections/old")
         removed = await client.post(
             "/v1/qdrant/collections/old/points/delete", json={"points": [1]}
         )
         dropped = await client.delete("/v1/qdrant/collections/old")
 
-        assert [search.status_code, removed.status_code, dropped.status_code] == [200, 200, 200]
+        assert [info.status_code, removed.status_code, dropped.status_code] == [200, 200, 200]
         assert name not in mock_upstream.collections
 
 

@@ -125,10 +125,13 @@ instance hold (the limits are constants in
 `apps/backend/serving/servers/routers/qdrant_proxy.py`):
 
 - at most 100 collections, and 16 requests in flight in each gateway process.
-  A write waits until Qdrant has applied it, whatever the client asked;
+  A write waits until Qdrant has applied it, whatever the client asked, or
+  until the proxy stops waiting after 30 seconds: Qdrant may still be applying
+  a write whose slot was given back;
 - vectors of at most 4096 dimensions, at most 4 named vectors a collection, and
   no multivectors, sparse vectors or copy of another collection (`init_from`).
-  Vectors, their HNSW graph and payloads are kept on disk;
+  Vectors, their HNSW graph and payloads are kept on disk, and the graph is
+  always built (an `m` of 0, which builds none, is dropped);
 - in each collection, Qdrant's own strict mode, which the account cannot
   change: at most 100,000 points, 512 MiB of vectors, 256 MiB of payload and
   256 points an upsert, and no exact search, `hnsw_ef` past 512 or more than
@@ -141,11 +144,12 @@ instance hold (the limits are constants in
 
 The proxy reads strict mode back from Qdrant. A Qdrant that does not apply every
 limit (a version from before them) creates no collection through the proxy and
-takes no upsert or payload update into an existing one: the proxy answers 502
-until Qdrant is upgraded. A collection created before these limits gets strict
-mode on its next upsert or payload update through the proxy; its other settings
-stay as they were made, so move an old collection's vectors to disk in Qdrant
-itself where that matters.
+answers no query, upsert or payload update on an existing one, which can still
+be emptied and deleted: the proxy answers 502 until Qdrant is upgraded. A
+collection created before these limits gets strict mode on its next query,
+upsert or payload update through the proxy; its other settings stay as they
+were made, so move an old collection's vectors to disk in Qdrant itself where
+that matters.
 
 The rest is the operator's. An account may still fill its 100 collections to
 those limits, nothing bounds every account together, and sign-up may be open:

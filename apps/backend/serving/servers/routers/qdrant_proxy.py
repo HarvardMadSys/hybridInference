@@ -25,7 +25,9 @@ is bounded:
 - at most :data:`MAX_INFLIGHT_PER_USER` requests in flight per account, the
   next refused with 429 rather than queued. A write waits until Qdrant has
   applied it (``wait=true``, whatever the client asked), so the same limit
-  bounds the writes an account has queued in Qdrant;
+  bounds the writes an account has queued in Qdrant -- those Qdrant applies
+  within the :data:`_UPSTREAM_TIMEOUT_S` seconds the proxy waits: a write it
+  takes longer over gives its slot back while Qdrant goes on applying it;
 - a response is read up to :data:`MAX_RESPONSE_BYTES`, not the 256 MiB an
   inference response may take;
 - a collection's shape is bounded (:func:`_check_collection_shape`): vectors of
@@ -35,16 +37,17 @@ is bounded:
 - a collection is created or changed only with the options that shape its own
   data (:func:`_sanitize_collection_options`): the ones that size the shared
   instance -- shards, replication, the optimizer, the write-ahead log,
-  quantization, strict mode -- are dropped, the HNSW graph is held to what IDE
-  indexers ask for, and vectors, the graph and payloads are kept on disk;
+  quantization, strict mode -- are dropped, the HNSW graph is always built and
+  held to what IDE indexers ask for, and vectors, the graph and payloads are
+  kept on disk;
 - what a collection holds is bounded by Qdrant itself: every collection the
   proxy creates carries :data:`STRICT_MODE` (how many points, how many bytes of
   vectors and of payload, how many points an upsert carries, what a search may
   ask for), which its tenant cannot change. The proxy reads it back and fails
-  closed: a new collection Qdrant did not bound is deleted again, and a write to
-  a collection it cannot bound is refused. A collection created before the
-  proxy set strict mode gets it on its next upsert or payload update
-  (:func:`_ensure_strict_mode`);
+  closed: a new collection Qdrant did not bound is deleted again, and a query
+  of, or a write to, a collection it cannot bound is refused. A collection
+  created before the proxy set strict mode gets it on its next query, upsert
+  or payload update (:func:`_ensure_strict_mode`);
 - a payload update names its points by id, sets their payload rather than
   a path inside it (``key``), and writes at most
   :data:`MAX_PAYLOAD_UPDATE_BYTES`; a collection has at most
@@ -257,8 +260,8 @@ async def _verify_qdrant_user(request: Request) -> dict:
 # it takes and the kind of request each is, which decides the query parameters
 # forwarded (:func:`_forwarded_query`). Everything else returns 403. An endpoint
 # that writes (points/batch, points/vectors and the like) needs the bounds the
-# writes here have -- :func:`_scope_body` and :func:`_stores_data` -- before it
-# is added: its body otherwise reaches Qdrant unread.
+# writes here have -- :func:`_scope_body` and :func:`_held_to_strict_mode` --
+# before it is added: its body otherwise reaches Qdrant unread.
 _ALLOWED_ENDPOINTS: tuple[tuple[re.Pattern[str], dict[str, str]], ...] = (
     # Root health check (Roo Code probes GET /v1/qdrant/)
     (re.compile(r"^$"), {"GET": "read"}),
@@ -373,7 +376,10 @@ _TENANT_OPTIONS = frozenset({"vectors", "hnsw_config", "on_disk_payload", "spars
 
 #: The HNSW options a tenant may set, each up to the value IDE indexers ask for
 #: (Roo Code builds its index with ``m`` 64 and ``ef_construct`` 512); a larger
-#: graph costs the shared instance memory and indexing CPU for every point.
+#: graph costs the shared instance memory and indexing CPU for every point. An
+#: ``m`` of 0 builds no graph at all, so that every search would read the whole
+#: collection, whatever strict mode allows: it is dropped, and the graph keeps
+#: the ``m`` it has, or Qdrant's default.
 _HNSW_LIMITS = {"m": 64, "payload_m": 64, "ef_construct": 512}
 _HNSW_FLAGS = frozenset({"on_disk"})
 
@@ -395,6 +401,8 @@ def _sanitize_hnsw(config: Any) -> Any:
     for key, value in config.items():
         if key in _HNSW_FLAGS:
             kept[key] = value
+        elif key == "m" and isinstance(value, int) and value < 1:
+            continue
         elif key in _HNSW_LIMITS:
             limit = _HNSW_LIMITS[key]
             kept[key] = min(value, limit) if isinstance(value, int) else value
@@ -834,12 +842,13 @@ def _remember_bounded(url: str) -> None:
 async def _ensure_strict_mode(
     client: Any, base_url: str, headers: Mapping[str, str], scoped_name: str, request_id: str
 ) -> None:
-    """Make sure a collection holds :data:`STRICT_MODE` before a write adds to it.
+    """Make sure a collection holds :data:`STRICT_MODE` before a query or a write reaches it.
 
     A collection the proxy created holds it already; one created before the
-    proxy set strict mode is given it here, on its first write through this
-    process. Fails closed: when Qdrant does not apply it, the write is refused.
-    A collection that does not exist is left for Qdrant to answer.
+    proxy set strict mode is given it here, on its first query or write
+    through this process. Fails closed: when Qdrant does not apply it, the
+    request is refused. A collection that does not exist is left for Qdrant
+    to answer.
     """
     url = _collection_url(base_url, scoped_name)
     if url in _bounded_collections:
@@ -860,7 +869,7 @@ async def _ensure_strict_mode(
         if info is None:
             return
         if _loosened_limits(info):
-            raise _strict_mode_not_applied(scoped_name, request_id, "the write was not forwarded")
+            raise _strict_mode_not_applied(scoped_name, request_id, "the request was not forwarded")
         logger.info(
             "qdrant_proxy strict_mode_applied",
             extra={
@@ -978,8 +987,16 @@ async def _refuse_past_index_limit(
         )
 
 
-def _stores_data(normalized: str, method: str) -> bool:
-    """Whether a request adds points or payload to a collection: an upsert or a payload update."""
+def _held_to_strict_mode(normalized: str, method: str) -> bool:
+    """Whether strict mode bounds a request: a query of points, an upsert or a payload update.
+
+    Strict mode limits what a query may ask for (how many results, how exact a
+    search) and what a write may add. Deleting points or the collection, and
+    reading or changing its settings, are not held to it, so a collection
+    Qdrant cannot bound can still be emptied.
+    """
+    if _endpoint_kind(normalized, method) == "query":
+        return True
     if method == "PUT" and _POINTS_PATH_RE.match(normalized):
         return True
     return method in ("POST", "PUT") and _PAYLOAD_PATH_RE.match(normalized) is not None
@@ -1100,7 +1117,7 @@ async def _forward(
                 await _refuse_past_index_limit(client, base_url, headers, scoped_name, field_name)
                 status, resp_body, resp_content_type = await send()
         else:
-            if _stores_data(normalized, method):
+            if _held_to_strict_mode(normalized, method):
                 await _ensure_strict_mode(client, base_url, headers, scoped_name, request_id)
             status, resp_body, resp_content_type = await send()
         if method == "DELETE" and collection and 200 <= status < 300:
