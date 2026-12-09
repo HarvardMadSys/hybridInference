@@ -12,6 +12,7 @@ the request to the transport.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Protocol
 
@@ -106,8 +107,36 @@ async def transport() -> AsyncIterator[StreamableHTTPSessionManager]:
         stateless=True,
         security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    async with manager.run():
+    # manager.run() holds an anyio task group, which only the task that
+    # entered it may leave. An application's lifespan may start in one task
+    # and end in another (pytest-asyncio runs an async fixture's setup and
+    # teardown in separate tasks), so the manager runs in a task of its own
+    # and the lifespan only starts and stops that task.
+    running = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def run() -> None:
+        async with manager.run():
+            running.set()
+            await stop.wait()
+
+    task = asyncio.create_task(run(), name="docs-mcp-transport")
+    started = asyncio.ensure_future(running.wait())
+    try:
+        await asyncio.wait({task, started}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        task.cancel()
+        raise
+    finally:
+        started.cancel()
+    if task.done():
+        task.result()  # raises what stopped the manager
+        raise RuntimeError("the docs MCP transport stopped while starting")
+    try:
         yield manager
+    finally:
+        stop.set()
+        await task
 
 
 def _index(ctx: Context) -> DocsIndex:
