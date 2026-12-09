@@ -5,12 +5,19 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    EmailStr,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
 from serving.config.site_identity import get_site_identity
-from serving.quota import QUOTA_NOTE
+from serving.quota import quota_help
 from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
@@ -609,8 +616,12 @@ class QuotaInfo(MoneyResponse):
     max_concurrency: int | None = None
     reset_at: datetime | None = None
     reset_timezone: str = "UTC"
-    contact_email: str = Field(default_factory=lambda: get_site_identity().support_email)
-    increase_request_message: str = Field(default_factory=lambda: _quota_message())
+    #: The three below come from one site-identity read (:meth:`_quota_help`).
+    contact_email: str = ""
+    #: The deployment's ``SITE_QUOTA_NOTE``, empty when it has none: the console
+    #: shows it as written, and otherwise its own translated invitation to email.
+    quota_note: str = ""
+    increase_request_message: str = ""
 
     daily_limit: float | None = None
     monthly_limit: float | None = None
@@ -618,10 +629,26 @@ class QuotaInfo(MoneyResponse):
     spent_month: float | None = None
     remaining_today: float | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _quota_help(cls, value: Any) -> Any:
+        """Fill the contact, the note and the message from one site-identity read.
 
-def _quota_message() -> str:
-    """Tell the user how their quota is set."""
-    return QUOTA_NOTE
+        One read keeps the three from one snapshot of the settings, and the
+        message follows the contact and note this response carries.
+        """
+        keys = ("contact_email", "quota_note", "increase_request_message")
+        if not isinstance(value, dict) or all(key in value for key in keys):
+            return value
+        result = dict(value)
+        identity = get_site_identity()
+        result.setdefault("contact_email", identity.support_email)
+        result.setdefault("quota_note", identity.quota_note)
+        result.setdefault(
+            "increase_request_message",
+            quota_help(contact_email=result["contact_email"], quota_note=result["quota_note"]),
+        )
+        return result
 
 
 class UsageStats(MoneyResponse):

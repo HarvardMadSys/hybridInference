@@ -32,6 +32,7 @@ const LABELS: Readonly<Record<string, string>> = {
   SITE_NAME: 'Site name',
   SITE_PUBLIC_BASE_URL: 'Site address in backend content',
   SITE_SUPPORT_EMAIL: 'Support email',
+  SITE_QUOTA_NOTE: 'Quota note',
   SITE_DOCS_URL: 'Documentation address',
   LOG_LEVEL: 'Log level',
   LOG_FORMAT: 'Log format',

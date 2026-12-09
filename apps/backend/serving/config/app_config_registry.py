@@ -474,6 +474,14 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         one_time=True,
     ),
     ConfigEntry(
+        "SITE_QUOTA_NOTE",
+        "general",
+        "What users who run out of quota or ask for more are told, for example that "
+        "quotas adjust with usage and load. Empty: they are told to email the support "
+        "address.",
+        one_time=True,
+    ),
+    ConfigEntry(
         "SITE_DOCS_URL",
         "general",
         "HTTPS documentation URL rendered into backend-produced content. Overrides the "

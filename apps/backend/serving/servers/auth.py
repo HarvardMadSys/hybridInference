@@ -189,6 +189,11 @@ def _quota_contact() -> str:
     return get_site_identity().support_email
 
 
+def _quota_note() -> str:
+    """The deployment's ``SITE_QUOTA_NOTE`` for quota messages, or empty."""
+    return get_site_identity().quota_note
+
+
 def is_user_auth_enabled() -> bool:
     """Return whether API-key user auth is enabled.
 
@@ -1371,7 +1376,9 @@ def _quota_exceeded(
             },
         )
     )
-    body, headers = quota.refusal_payload(refusal, contact_email=_quota_contact())
+    body, headers = quota.refusal_payload(
+        refusal, contact_email=_quota_contact(), quota_note=_quota_note()
+    )
     return HTTPException(status_code=429, detail=body, headers=headers)
 
 
@@ -1429,6 +1436,7 @@ async def verify_api_key(
             body, headers = quota.refusal_payload(
                 exc.refusal,
                 contact_email=_quota_contact(),
+                quota_note=_quota_note(),
             )
             raise HTTPException(status_code=429, detail=body, headers=headers) from exc
         except AgentOrganizationSuspended as exc:

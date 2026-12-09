@@ -46,6 +46,7 @@ def build_auth_test_env_defaults(overrides: Mapping[str, str] | None = None) -> 
         "SMTP_PASSWORD": "",
         "BASE_URL": "http://localhost:8000",
         "SITE_SUPPORT_EMAIL": "",
+        "SITE_QUOTA_NOTE": "",
     }
     if overrides:
         env.update(dict(overrides))
