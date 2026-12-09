@@ -11,6 +11,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from serving.auth.browser_sessions import prepare_sign_in
+from serving.auth.request_origin import require_console_origin
 from serving.schemas_auth import LoginResponse, SetupAdminRequest, SetupStatusResponse
 from serving.servers.deps import database_enabled, get_operational_store
 from serving.servers.routers.auth_routes import start_user_session
@@ -21,7 +22,11 @@ from serving.utils.logging import get_logger
 from serving.utils.login_rate_limit import record_failed_setup_attempt
 from serving.utils.request_ip import get_client_ip
 
-router = APIRouter(prefix="/auth/setup", tags=["setup"])
+# Creating the first administrator signs the browser in: it must come from the
+# console (serving.auth.request_origin).
+router = APIRouter(
+    prefix="/auth/setup", tags=["setup"], dependencies=[Depends(require_console_origin)]
+)
 logger = get_logger(__name__)
 
 _SETUP_COMPLETE_DETAIL = "This deployment has already been set up."

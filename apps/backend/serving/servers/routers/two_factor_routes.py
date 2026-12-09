@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving import organizations
 from serving.audit import AuditTarget
+from serving.auth.request_origin import require_console_origin
 from serving.auth.two_factor import (
     LOCK_EVERY_ATTEMPTS,
     LOCK_SECONDS,
@@ -73,7 +74,13 @@ from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/auth/two-factor", tags=["Authentication"])
+# Every request here that changes anything must come from the console:
+# serving.auth.request_origin.
+router = APIRouter(
+    prefix="/auth/two-factor",
+    tags=["Authentication"],
+    dependencies=[Depends(require_console_origin)],
+)
 
 _NOT_SET_UP = "Two-factor authentication is not set up for this account."
 _WRONG_CODE = "That code is not valid. Enter the current code from your authenticator app."

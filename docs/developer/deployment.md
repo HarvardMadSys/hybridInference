@@ -127,6 +127,30 @@ cookie is called: `__Host-` behind HTTPS without `COOKIE_DOMAIN`, and
 `__Secure-` with it, which every host under that domain can set. See step 6 of
 [Connect a provider](sso.md#connect-a-provider).
 
+### Sign-in requests from other pages
+
+A browser sends the session cookie with the requests that every page of the
+same site makes to the console, and a form or a `no-cors` fetch from another
+host of the site needs no CORS permission. So the gateway refuses a request
+under `/auth` that can change something, any method but `GET`, `HEAD` and
+`OPTIONS`, unless the headers the browser sets say the console sent it:
+
+- `Sec-Fetch-Site: same-origin` or `none` passes: the console's own page, or
+  the user typing an address.
+- Any other `Sec-Fetch-Site` passes only with an `Origin` the deployment trusts:
+  that of `FRONTEND_URL`, of `BASE_URL`, or one in `CORS_ALLOWED_ORIGINS`, read
+  on each request. Neither `*` nor `null` is trusted.
+- Without `Sec-Fetch-Site`, as from an older browser, the request passes when its
+  `Origin` is trusted or is the host the request was sent to, over HTTPS while
+  `COOKIE_SECURE` is on.
+- A request with neither header, from a server or a script, passes.
+
+The refusal is a 403 whose `error.type` is `cross_origin_request`, and the
+gateway logs the `Origin` it refused. The console relays both headers as the
+browser sent them, so its own pages pass. A console that calls the gateway on
+another host (`NEXT_PUBLIC_API_BASE`) passes when its address is `FRONTEND_URL`
+or is in `CORS_ALLOWED_ORIGINS`, which its requests need anyway.
+
 ### Splitting inference traffic at the entry
 
 By default every request goes through the console, so a release or restart of

@@ -105,6 +105,38 @@ describe('proxyToGateway', () => {
     expect(await response.text()).toBe('{"ok":true}');
   });
 
+  // The gateway refuses a state-changing /auth request that a page of another
+  // origin sent, by what the browser says in these headers
+  // (serving/auth/request_origin.py): they must arrive as the browser sent them,
+  // and a request that carried none must arrive with none.
+  it('passes on the browser’s Origin and fetch metadata as they came, and adds none', async () => {
+    const seen: http.IncomingHttpHeaders[] = [];
+    handler = (req, res) => {
+      seen.push(req.headers);
+      res.end('{}');
+    };
+
+    await proxyToGateway(
+      callerRequest('/auth/logout-all', {
+        method: 'POST',
+        headers: {
+          origin: 'https://staging.example.org',
+          'sec-fetch-site': 'same-site',
+          'sec-fetch-mode': 'no-cors',
+        },
+      }),
+      '/auth',
+    );
+    await proxyToGateway(callerRequest('/auth/refresh', { method: 'POST' }), '/auth');
+
+    expect(seen[0].origin).toBe('https://staging.example.org');
+    expect(seen[0]['sec-fetch-site']).toBe('same-site');
+    expect(seen[0]['sec-fetch-mode']).toBe('no-cors');
+    expect(seen[1].origin).toBeUndefined();
+    expect(seen[1]['sec-fetch-site']).toBeUndefined();
+    expect(seen[1]['x-forwarded-host']).toBe('console.example.org');
+  });
+
   it('streams each chunk as the gateway sends it', async () => {
     let finish: () => void = () => {};
     handler = (_req, res) => {

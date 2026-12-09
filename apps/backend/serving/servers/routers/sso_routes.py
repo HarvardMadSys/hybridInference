@@ -44,6 +44,7 @@ from serving.auth.cookies import (
     only_cookie,
     unprefixed,
 )
+from serving.auth.request_origin import require_console_origin
 from serving.config import sso as sso_config
 from serving.config.settings import get_settings, get_signup_notify_emails
 from serving.schemas_auth import (
@@ -76,7 +77,11 @@ from serving.utils.sso_rate_limit import check_and_record_sso_start
 if TYPE_CHECKING:
     from serving.config.sso import SsoProvider
 
-router = APIRouter(prefix="/auth/sso", tags=["Authentication"])
+# A POST here must come from the console (serving.auth.request_origin); the
+# callback is a GET, a navigation from the provider.
+router = APIRouter(
+    prefix="/auth/sso", tags=["Authentication"], dependencies=[Depends(require_console_origin)]
+)
 logger = get_logger(__name__)
 
 #: How long a redirect to a provider, and an identity waiting to be linked, stay good.

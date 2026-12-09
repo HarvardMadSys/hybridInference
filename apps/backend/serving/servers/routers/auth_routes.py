@@ -32,6 +32,7 @@ from serving.auth.browser_sessions import (
     session_live,
 )
 from serving.auth.mail_links import hash_link_token, new_link_token
+from serving.auth.request_origin import require_console_origin
 from serving.auth.signup_policy import (
     allowlist_is_empty,
     is_domain_allowed,
@@ -108,7 +109,11 @@ from serving.utils.request_ip import get_client_ip_info
 from serving.utils.signup_rate_limit import check_and_record_signup
 from serving.utils.turnstile import verify_turnstile_token
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+# Every request here that changes anything must come from the console, the
+# phone routes included below as well: see serving.auth.request_origin.
+router = APIRouter(
+    prefix="/auth", tags=["Authentication"], dependencies=[Depends(require_console_origin)]
+)
 router.include_router(phone_auth_router)
 logger = get_logger(__name__)
 

@@ -340,6 +340,63 @@ msgstr ""
 "时则为 `__Secure-`，该域下的每个主机都能设置后者。参见[对接一个身份提供方](sso.md#connect-a-provider)的"
 "第 6 步。"
 
+#: ../developer/deployment.md:121
+msgid "Sign-in requests from other pages"
+msgstr "来自其他页面的登录请求"
+
+#: ../developer/deployment.md:123
+msgid ""
+"A browser sends the session cookie with the requests that every page of "
+"the same site makes to the console, and a form or a `no-cors` fetch from "
+"another host of the site needs no CORS permission. So the gateway refuses "
+"a request under `/auth` that can change something, any method but `GET`, "
+"`HEAD` and `OPTIONS`, unless the headers the browser sets say the console "
+"sent it:"
+msgstr ""
+"浏览器会把会话 cookie 附在同一站点每个页面向控制台发出的请求上，而站点另一个主机上的表单或 `no-cors` fetch 不需要任何 "
+"CORS 许可。因此，对于 `/auth` 下可能改变状态的请求（`GET`、`HEAD` 和 `OPTIONS` 以外的任何方法），除非浏览器"
+"设置的请求头表明它来自控制台，网关都会拒绝："
+
+#: ../developer/deployment.md:129
+msgid ""
+"`Sec-Fetch-Site: same-origin` or `none` passes: the console's own page, "
+"or the user typing an address."
+msgstr "`Sec-Fetch-Site: same-origin` 或 `none` 放行：这是控制台自己的页面，或用户自己输入的地址。"
+
+#: ../developer/deployment.md:131
+msgid ""
+"Any other `Sec-Fetch-Site` passes only with an `Origin` the deployment trusts: "
+"that of `FRONTEND_URL`, of `BASE_URL`, or one in `CORS_ALLOWED_ORIGINS`, "
+"read on each request. Neither `*` nor `null` is trusted."
+msgstr ""
+"其他任何 `Sec-Fetch-Site` 值，只有在 `Origin` 是部署信任的来源时才放行：即 `FRONTEND_URL` 或 `BASE_URL` "
+"的来源，或 `CORS_ALLOWED_ORIGINS` 中的某一项，每个请求都会重新读取。`*` 和 `null` 都不受信任。"
+
+#: ../developer/deployment.md:134
+msgid ""
+"Without `Sec-Fetch-Site`, as from an older browser, the request passes when "
+"its `Origin` is trusted or is the host the request was sent to, over HTTPS "
+"while `COOKIE_SECURE` is on."
+msgstr ""
+"没有 `Sec-Fetch-Site` 时（例如来自较旧的浏览器），只要 `Origin` 受信任，或者就是请求所发往的主机，请求就会放行；`COOKIE_SECURE` "
+"开启时还要求它使用 HTTPS。"
+
+#: ../developer/deployment.md:137
+msgid "A request with neither header, from a server or a script, passes."
+msgstr "两个请求头都没有的请求（来自服务器或脚本）会放行。"
+
+#: ../developer/deployment.md:139
+msgid ""
+"The refusal is a 403 whose `error.type` is `cross_origin_request`, and the "
+"gateway logs the `Origin` it refused. The console relays both headers as "
+"the browser sent them, so its own pages pass. A console that calls the gateway "
+"on another host (`NEXT_PUBLIC_API_BASE`) passes when its address is `FRONTEND_URL` "
+"or is in `CORS_ALLOWED_ORIGINS`, which its requests need anyway."
+msgstr ""
+"拒绝时返回 403，其 `error.type` 为 `cross_origin_request`，网关会在日志中记下被拒绝的 `Origin`。"
+"控制台按浏览器发送的原样转发这两个请求头，所以它自己的页面会放行。在另一个主机上调用网关的控制台（`NEXT_PUBLIC_API_BASE`）"
+"，只要它的地址是 `FRONTEND_URL` 或在 `CORS_ALLOWED_ORIGINS` 中就会放行，而它的请求本来也需要这样配置。"
+
 #: ../developer/deployment.md:85
 msgid "Splitting inference traffic at the entry"
 msgstr "在入口分流推理流量"
