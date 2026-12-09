@@ -10,6 +10,7 @@ from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
 from serving.config.site_identity import get_site_identity
+from serving.quota import QUOTA_NOTE
 from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
@@ -620,7 +621,7 @@ class QuotaInfo(MoneyResponse):
 
 def _quota_message() -> str:
     """Tell the user how their quota is set."""
-    return "Quotas are dynamically adjusted based on usage and load."
+    return QUOTA_NOTE
 
 
 class UsageStats(MoneyResponse):

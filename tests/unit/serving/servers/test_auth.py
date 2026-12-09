@@ -259,6 +259,7 @@ async def test_auth_quota_exceeded_returns_429(monkeypatch, mock_request, mock_o
     # The message names no inbox: quotas adjust on their own.
     assert exc.value.detail["contact_email"] == ""
     assert "dynamically adjusted" in exc.value.detail["message"]
+    assert "resets at 00:00 UTC" in exc.value.detail["message"]
 
 
 @pytest.mark.asyncio

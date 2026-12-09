@@ -120,6 +120,7 @@ def test_the_accounts_monthly_body_has_the_daily_fields_and_renews_next_month():
     assert monthly["reset_at"] == quota.next_utc_month_start().isoformat()
     assert monthly["contact_email"] == "ops@example.test"
     assert "dynamically adjusted" in monthly["message"]
+    assert "resets on the 1st of the month, 00:00 UTC" in monthly["message"]
     assert headers.keys() == daily_headers.keys()
 
 

@@ -307,6 +307,7 @@ export function UsageStats(): JSX.Element {
                     )}
                   </div>
                 )}
+                {/* Mirrors the backend's QUOTA_NOTE (serving/quota.py), kept as an i18n key so it translates. */}
                 <div>
                   {t(
                     'dashboard.usage.quota_dynamic',
