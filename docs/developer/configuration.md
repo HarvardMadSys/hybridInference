@@ -206,9 +206,12 @@ address the redirect names.
 
 To keep Admin off the gateway's own network, set
 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Network**). Base
-URLs saved or probed in Admin, and the model queue status address, must then resolve to public addresses, at validation and at every
-connection. Routes saved earlier keep serving, so restrict the gateway's egress
-at the network layer as well.
+URLs saved or probed in Admin, and the model queue status address, must then
+resolve to public addresses, at validation and at every connection. So must a
+single sign-on provider, at every connection: see
+[Where the gateway connects](sso.md#where-the-gateway-connects). Routes saved
+earlier keep serving, so restrict the gateway's egress at the network layer as
+well.
 
 ### Routing tab
 

@@ -308,6 +308,72 @@ msgid "Role of an account created at first sign-in: `free`, `pro` or `internal`"
 msgstr "第一次登录时创建的账号的角色：`free`、`pro` 或 `internal`"
 
 #: ../developer/sso.md:76
+msgid "Where the gateway connects"
+msgstr "网关连接到哪里"
+
+#: ../developer/sso.md:78
+msgid ""
+"The gateway calls the provider itself: it reads the discovery document at"
+" the issuer, exchanges the sign-in code at the token endpoint, fetches "
+"the signing keys from `jwks_uri`, and may ask the UserInfo endpoint for "
+"the email. These requests connect directly, never through `HTTP_PROXY` or"
+" `HTTPS_PROXY`, follow no redirect, and are checked against the address "
+"each connection reaches, after the name is resolved:"
+msgstr ""
+"网关会自己调用身份提供方：从 issuer 读取 discovery 文档，在 token 接口用登录码换取 token，从 `jwks_uri` "
+"获取签名密钥，还可能向 UserInfo 接口查询邮箱。这些请求直接建立连接，从不经过 `HTTP_PROXY` 或 "
+"`HTTPS_PROXY`，不跟随重定向，并且在域名解析之后，按每个连接实际到达的地址进行检查："
+
+#: ../developer/sso.md:85
+msgid "A cloud metadata address is always refused."
+msgstr "云实例元数据地址一律拒绝。"
+
+#: ../developer/sso.md:86
+msgid ""
+"The issuer may be on a private or loopback address, such as a provider on"
+" the organization's own network, while "
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is on, as it is by default. With "
+"it off, the issuer must be on a public address: see [Providers "
+"tab](configuration.md#providers-tab)."
+msgstr ""
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` 开启时（默认开启），issuer 可以位于私有地址或 loopback "
+"地址，例如机构自己网络中的身份提供方。关闭后，issuer 必须位于公网地址：见 [Providers "
+"标签页](configuration.md#providers-tab)。"
+
+#: ../developer/sso.md:90
+msgid ""
+"The token, JWKS and UserInfo endpoints may be on a private or loopback "
+"address only when the issuer answered from one. A discovery document "
+"served from a public address cannot send the gateway, and the client "
+"secret with it, into the gateway's own network."
+msgstr ""
+"只有当 issuer 本身是从私有地址或 loopback 地址应答的，token、JWKS 和 UserInfo "
+"接口才可以位于这类地址。从公网地址提供的 discovery 文档无法把网关连同 client secret 一起引向网关自己所在的网络。"
+
+#: ../developer/sso.md:94
+msgid ""
+"Those endpoints must use `https`. `http` on `localhost` is accepted only "
+"when the issuer itself is `http` on `localhost`."
+msgstr ""
+"这些接口必须使用 `https`。只有当 issuer 本身是 `localhost` 上的 `http` 时，才接受 `localhost` 上的 "
+"`http`。"
+
+#: ../developer/sso.md:97
+msgid ""
+"The authorization endpoint is only where the browser is sent, and follows"
+" the issuer's rule. TLS trusts the public certificate authorities of the "
+"backend's `certifi` bundle; for a private authority, set `SSL_CERT_FILE` "
+"in the backend's environment to a bundle that includes it and the public "
+"authorities. A refused discovery, token or JWKS request makes the "
+"provider unavailable, a refused UserInfo request leaves the sign-in "
+"without an email, and the gateway's log names the refused address."
+msgstr ""
+"authorization 接口只是浏览器被转去的地方，遵循与 issuer 相同的规则。TLS "
+"信任后端 `certifi` 证书包中的公共证书颁发机构；使用私有证书颁发机构时，请在后端环境中把 `SSL_CERT_FILE` "
+"设为一个同时包含该机构和这些公共机构的证书包。discovery、token 或 JWKS 请求被拒绝时，该身份提供方不可用；UserInfo "
+"请求被拒绝时，这次登录不带邮箱继续；网关日志会写明被拒绝的地址。"
+
+#: ../developer/sso.md:76
 msgid "What a sign-in does"
 msgstr "一次登录会发生什么"
 
@@ -569,6 +635,14 @@ msgstr ""
 "`http://localhost:8081/realms/<realm>`，`domains` 覆盖该用户的邮箱；存好 client "
 "secret，重启网关，再用 **Log in with SSO** 登录。"
 
+#: ../developer/sso.md:229
+msgid ""
+"The gateway reaches Keycloak on `localhost` only while "
+"`ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` is on, as it is by default."
+msgstr ""
+"只有在 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS` 开启时（默认开启），网关才能访问 `localhost`"
+" 上的 Keycloak。"
+
 #: ../developer/sso.md:201
 msgid "When a sign-in is refused"
 msgstr "登录被拒绝时"
@@ -593,10 +667,13 @@ msgstr "SSO 登录暂时不可用"
 
 #: ../developer/sso.md
 msgid ""
-"The provider cannot be reached, the client secret setting is empty, the "
-"gateway has not restarted since the secret was stored, or `FRONTEND_URL` "
-"is not an absolute URL"
-msgstr "连不上身份提供方，client secret 设置为空，保存密钥之后网关还没有重启，或者 `FRONTEND_URL` 不是绝对地址"
+"The provider cannot be reached, its address or an endpoint it names is "
+"refused (see [Where the gateway connects](#where-the-gateway-connects)), "
+"the client secret setting is empty, the gateway has not restarted since "
+"the secret was stored, or `FRONTEND_URL` is not an absolute URL"
+msgstr ""
+"连不上身份提供方，它的地址或它指定的某个接口被拒绝（见[网关连接到哪里](#where-the-gateway-"
+"connects)），client secret 设置为空，保存密钥之后网关还没有重启，或者 `FRONTEND_URL` 不是绝对地址"
 
 #: ../developer/sso.md
 msgid "The sign-in took too long"

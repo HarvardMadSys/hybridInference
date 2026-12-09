@@ -10,12 +10,23 @@ protocol can be added beside this one without touching that logic.
 
 Authorization code flow with PKCE (RFC 7636) and a nonce; the ID token is
 validated as OpenID Connect Core 1.0 section 3.1.3.7 requires.
+
+The gateway's requests to a provider -- discovery, the token exchange, its keys
+and UserInfo -- go through an address guard
+(:mod:`serving.utils.guarded_transport`), with no proxy and no redirect. The
+issuer is an upstream an administrator names, so it may be anywhere such an
+upstream may (:mod:`serving.utils.admin_upstreams`). The endpoints its
+discovery document names may reach a private or loopback address only when the
+issuer itself answered from one, and plain http only when the issuer is plain
+http on this machine: otherwise whoever controls that document could send the
+gateway, client secret and all, into the gateway's own network.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import hmac
 import secrets
@@ -28,6 +39,9 @@ from urllib.parse import quote, urlencode, urlsplit
 import httpx
 import jwt
 
+from serving.utils.admin_upstreams import upstream_refusal
+from serving.utils.guarded_transport import AddressRefused, GuardedNetworkBackend, GuardedTransport
+from serving.utils.ip_classification import IPAddress, is_public_unicast
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -51,9 +65,10 @@ _JWKS_REFETCH_INTERVAL_SECONDS = 60.0
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 #: Replaced in tests with an ``httpx.MockTransport`` standing in for a provider.
+#: The address guard is not used then: it lives in the real transport.
 _transport: httpx.AsyncBaseTransport | None = None
 
-_discovery_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_discovery_cache: dict[str, tuple[float, _Discovery]] = {}
 _jwks_cache: dict[str, tuple[float, list[jwt.PyJWK]]] = {}
 #: One lock for each JWKS address, held while its keys are fetched: a provider
 #: that answers slowly holds up only the sign-ins that need its own keys.
@@ -106,12 +121,37 @@ class ExternalIdentity:
     authenticated_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class _Discovery:
+    """A provider's discovery document, and where its issuer answered from."""
+
+    document: dict[str, Any]
+    #: The issuer answered from a private or loopback address, so the
+    #: endpoints its document names may be on one too.
+    private_issuer: bool
+
+
 def is_secure_url(url: str) -> bool:
     """Whether *url* is https, or http to this machine (local development)."""
     parts = urlsplit(url)
     if parts.scheme == "https" and parts.hostname:
         return True
     return parts.scheme == "http" and parts.hostname in _LOCAL_HOSTS
+
+
+def _may_call(url: str, *, issuer: str) -> bool:
+    """Whether the gateway may send a request to *url*, which *issuer*'s document names.
+
+    It must be https. Plain http to this machine, which :func:`is_secure_url`
+    accepts, is accepted only from an issuer that is plain http on this machine
+    itself (local development): an https issuer must not send the token
+    request, client secret and all, to a plain-http port of the gateway's host.
+    """
+    if not is_secure_url(url):
+        return False
+    if urlsplit(url).scheme == "https":
+        return True
+    return urlsplit(issuer).scheme == "http" and is_secure_url(issuer)
 
 
 def hash_value(value: str) -> str:
@@ -152,7 +192,7 @@ async def begin(
         SsoProtocolError: ``unavailable`` when the provider's configuration
             cannot be fetched or is unusable.
     """
-    document = await _discovery(settings.issuer)
+    document = (await _discovery(settings.issuer)).document
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
@@ -205,15 +245,17 @@ async def complete(
         SsoProtocolError: ``unavailable`` when the provider cannot be reached,
             ``failed`` when its answer does not validate.
     """
-    document = await _discovery(settings.issuer)
+    discovery = await _discovery(settings.issuer)
+    document = discovery.document
     tokens = await _exchange_code(
         settings,
         document["token_endpoint"],
+        allow_private=discovery.private_issuer,
         redirect_uri=redirect_uri,
         code=code,
         verifier=str(protocol_state.get("code_verifier") or ""),
     )
-    claims = await _validate_id_token(settings, document, tokens["id_token"])
+    claims = await _validate_id_token(settings, discovery, tokens["id_token"])
 
     nonce = claims.get("nonce")
     expected = str(protocol_state.get("nonce_hash") or "")
@@ -235,7 +277,11 @@ async def complete(
     email_verified = _flag(claims.get("email_verified"))
     name = _text(claims.get("name"))
     if email is None and document.get("userinfo_endpoint") and tokens.get("access_token"):
-        info = await _userinfo(document["userinfo_endpoint"], tokens["access_token"])
+        info = await _userinfo(
+            document["userinfo_endpoint"],
+            tokens["access_token"],
+            allow_private=discovery.private_issuer,
+        )
         if info is not None:
             # A UserInfo response for another subject must not be used (Core 5.3.2).
             if info.get("sub") != subject:
@@ -257,22 +303,64 @@ async def complete(
 # -- provider metadata and keys -------------------------------------------------
 
 
-def _client() -> httpx.AsyncClient:
+def _refusal(address: IPAddress, *, allow_private: bool) -> str | None:
+    """Why a request to a provider may not connect to *address*, or None.
+
+    Every connection follows the rules for an upstream an administrator names
+    (:func:`serving.utils.admin_upstreams.upstream_refusal`): never a cloud
+    metadata address, and a private or loopback one only while
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is on. *allow_private* is off for
+    the endpoints of an issuer that answered from a public address, which
+    refuses private and loopback addresses whatever the switch says.
+    """
+    refusal = upstream_refusal(address)
+    if refusal == "metadata":
+        return "a cloud metadata address"
+    if refusal == "private":
+        return (
+            "a private or loopback address, which ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0 refuses"
+        )
+    if refusal is not None:
+        return "not an address a connection can be made to"
+    if not allow_private and not is_public_unicast(address):
+        return "a private or loopback address, and the issuer is on a public one"
+    return None
+
+
+def _guard(*, allow_private: bool) -> GuardedNetworkBackend:
+    """The address guard for one request; it records the address it connected to."""
+    return GuardedNetworkBackend(functools.partial(_refusal, allow_private=allow_private))
+
+
+def _client(guard: GuardedNetworkBackend) -> httpx.AsyncClient:
     # Redirects are never followed: a token request that is redirected would
     # carry the client secret and the code to wherever the provider points.
+    # Nor is a proxy from the environment used: the guard would see only the
+    # proxy's address.
+    transport = _transport if _transport is not None else GuardedTransport(guard)
     return httpx.AsyncClient(
-        timeout=_HTTP_TIMEOUT_SECONDS, follow_redirects=False, transport=_transport
+        timeout=_HTTP_TIMEOUT_SECONDS,
+        follow_redirects=False,
+        trust_env=False,
+        transport=transport,
     )
 
 
-async def _get_json(url: str, *, what: str, headers: dict[str, str] | None = None) -> dict:
+def _failure(exc: httpx.HTTPError) -> str:
+    """Name a failed request for the log: the guard's refusal, else only the error's type."""
+    if isinstance(exc.__cause__, AddressRefused):
+        return str(exc.__cause__)
+    return type(exc).__name__
+
+
+async def _get_json(
+    url: str, *, what: str, guard: GuardedNetworkBackend, headers: dict[str, str] | None = None
+) -> dict:
     try:
-        async with _client() as client:
+        async with _client(guard) as client:
             response = await client.get(url, headers=headers)
     except httpx.HTTPError as exc:
-        raise SsoProtocolError(
-            "unavailable", f"{what} request failed: {type(exc).__name__}"
-        ) from exc
+        raise SsoProtocolError("unavailable", f"{what} request failed: {_failure(exc)}") from exc
     if response.status_code != 200:
         raise SsoProtocolError("unavailable", f"{what} answered {response.status_code}")
     try:
@@ -284,27 +372,45 @@ async def _get_json(url: str, *, what: str, headers: dict[str, str] | None = Non
     return payload
 
 
-async def _discovery(issuer: str) -> dict[str, Any]:
+async def _discovery(issuer: str) -> _Discovery:
     cached = _discovery_cache.get(issuer)
     if cached and time.monotonic() - cached[0] < _DISCOVERY_TTL_SECONDS:
         return cached[1]
     if not is_secure_url(issuer):
         raise SsoProtocolError("unavailable", "the issuer is not an https URL")
+    # The issuer is the upstream the administrator named, so its own address
+    # follows only the rules for one. Where it answered from decides where its
+    # endpoints may be: that is the address actually connected to, which a
+    # name that resolves differently later cannot change.
+    guard = _guard(allow_private=True)
     document = await _get_json(
-        issuer.rstrip("/") + "/.well-known/openid-configuration", what="discovery"
+        issuer.rstrip("/") + "/.well-known/openid-configuration", what="discovery", guard=guard
     )
     # The issuer a provider names for itself is what its ID tokens carry: a
     # document for another issuer must not be trusted for this one.
     if document.get("issuer") != issuer:
         raise SsoProtocolError("unavailable", "the discovery document names another issuer")
-    for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        if not isinstance(document.get(name), str) or not is_secure_url(document[name]):
+    # The authorization endpoint is only where the browser is sent; the others
+    # are called by the gateway.
+    authorization = document.get("authorization_endpoint")
+    if not isinstance(authorization, str) or not is_secure_url(authorization):
+        raise SsoProtocolError(
+            "unavailable", "the discovery document has no usable authorization_endpoint"
+        )
+    for name in ("token_endpoint", "jwks_uri"):
+        if not isinstance(document.get(name), str) or not _may_call(document[name], issuer=issuer):
             raise SsoProtocolError("unavailable", f"the discovery document has no usable {name}")
     userinfo = document.get("userinfo_endpoint")
-    if userinfo is not None and not (isinstance(userinfo, str) and is_secure_url(userinfo)):
+    if userinfo is not None and not (
+        isinstance(userinfo, str) and _may_call(userinfo, issuer=issuer)
+    ):
         document = {**document, "userinfo_endpoint": None}
-    _discovery_cache[issuer] = (time.monotonic(), document)
-    return document
+    discovery = _Discovery(
+        document=document,
+        private_issuer=any(not is_public_unicast(address) for address in guard.connected),
+    )
+    _discovery_cache[issuer] = (time.monotonic(), discovery)
+    return discovery
 
 
 def _cached_keys(jwks_uri: str, *, refetch: bool) -> list[jwt.PyJWK] | None:
@@ -318,7 +424,9 @@ def _cached_keys(jwks_uri: str, *, refetch: bool) -> list[jwt.PyJWK] | None:
     return None
 
 
-async def _keys(jwks_uri: str, *, refetch: bool = False) -> list[jwt.PyJWK]:
+async def _keys(
+    jwks_uri: str, *, refetch: bool = False, allow_private: bool = False
+) -> list[jwt.PyJWK]:
     keys = _cached_keys(jwks_uri, refetch=refetch)
     if keys is not None:
         return keys
@@ -328,7 +436,7 @@ async def _keys(jwks_uri: str, *, refetch: bool = False) -> list[jwt.PyJWK]:
         keys = _cached_keys(jwks_uri, refetch=refetch)
         if keys is not None:
             return keys
-        payload = await _get_json(jwks_uri, what="JWKS")
+        payload = await _get_json(jwks_uri, what="JWKS", guard=_guard(allow_private=allow_private))
         keys = []
         for entry in payload.get("keys") or []:
             if not isinstance(entry, dict) or entry.get("use") == "enc":
@@ -350,7 +458,7 @@ def _pick_key(keys: list[jwt.PyJWK], kid: str | None) -> jwt.PyJWK | None:
 
 
 async def _validate_id_token(
-    settings: OidcSettings, document: dict[str, Any], id_token: str
+    settings: OidcSettings, discovery: _Discovery, id_token: str
 ) -> dict[str, Any]:
     try:
         header = jwt.get_unverified_header(id_token)
@@ -360,10 +468,13 @@ async def _validate_id_token(
     if algorithm not in ALLOWED_ALGORITHMS:
         raise SsoProtocolError("failed", "the ID token uses a signature algorithm that is refused")
     kid = header.get("kid")
-    key = _pick_key(await _keys(document["jwks_uri"]), kid)
+    jwks_uri = discovery.document["jwks_uri"]
+    key = _pick_key(await _keys(jwks_uri, allow_private=discovery.private_issuer), kid)
     if key is None:
         # The provider may have rotated its keys since they were cached.
-        key = _pick_key(await _keys(document["jwks_uri"], refetch=True), kid)
+        key = _pick_key(
+            await _keys(jwks_uri, refetch=True, allow_private=discovery.private_issuer), kid
+        )
     if key is None:
         raise SsoProtocolError("failed", "no published key matches the ID token")
     try:
@@ -394,7 +505,13 @@ async def _validate_id_token(
 
 
 async def _exchange_code(
-    settings: OidcSettings, endpoint: str, *, redirect_uri: str, code: str, verifier: str
+    settings: OidcSettings,
+    endpoint: str,
+    *,
+    allow_private: bool,
+    redirect_uri: str,
+    code: str,
+    verifier: str,
 ) -> dict[str, Any]:
     form = {
         "grant_type": "authorization_code",
@@ -411,12 +528,10 @@ async def _exchange_code(
         pair = f"{quote(settings.client_id, safe='')}:{quote(settings.client_secret, safe='')}"
         headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
     try:
-        async with _client() as client:
+        async with _client(_guard(allow_private=allow_private)) as client:
             response = await client.post(endpoint, data=form, headers=headers)
     except httpx.HTTPError as exc:
-        raise SsoProtocolError(
-            "unavailable", f"token request failed: {type(exc).__name__}"
-        ) from exc
+        raise SsoProtocolError("unavailable", f"token request failed: {_failure(exc)}") from exc
     if response.status_code != 200:
         # The body may quote the code or the secret back; only the status is logged.
         raise SsoProtocolError("failed", f"the token endpoint answered {response.status_code}")
@@ -429,13 +544,18 @@ async def _exchange_code(
     return tokens
 
 
-async def _userinfo(endpoint: str, access_token: str) -> dict[str, Any] | None:
+async def _userinfo(
+    endpoint: str, access_token: str, *, allow_private: bool
+) -> dict[str, Any] | None:
     # The ID token already proved who signed in; UserInfo only adds the email.
     # When it cannot be read the identity simply has none, which still lets an
     # identity that is already linked sign in.
     try:
         return await _get_json(
-            endpoint, what="UserInfo", headers={"Authorization": f"Bearer {access_token}"}
+            endpoint,
+            what="UserInfo",
+            guard=_guard(allow_private=allow_private),
+            headers={"Authorization": f"Bearer {access_token}"},
         )
     except SsoProtocolError as exc:
         logger.warning("Single sign-on: %s; continuing without an email", exc.reason)
