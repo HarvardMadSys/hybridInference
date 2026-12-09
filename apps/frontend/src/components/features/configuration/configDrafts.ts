@@ -385,6 +385,7 @@ const SECRET_NAME_WORDS = [
   'CERT',
   'DSN',
   'SA_JSON',
+  'COOKIE',
 ] as const;
 
 /** The backend's own rule (`is_secret_name`) for which variable names are secret. */

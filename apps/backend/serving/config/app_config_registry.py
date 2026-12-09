@@ -326,10 +326,17 @@ def _setting(
 # Descriptions are operator-facing; they come from the comments in settings.py
 # and .env.example.
 def _document_validator(key: str) -> Callable[[str], None]:
+    """Hold a document to the rules of one in force, stored or from the environment.
+
+    Those let through a cookie typed inline, which a document could hold before
+    cookies counted as credentials, so it keeps serving; ``app_config`` refuses
+    to store one (``documents.inline_cookies``) and never shows it.
+    """
+
     def validate(text: str) -> None:
         from serving.config.documents import validate as validate_document
 
-        validate_document(key, text)
+        validate_document(key, text, in_force=True)
 
     return validate
 
@@ -2148,6 +2155,7 @@ SECRET_NAME_WORDS: tuple[str, ...] = (
     "CERT",
     "DSN",
     "SA_JSON",
+    "COOKIE",
 )
 
 

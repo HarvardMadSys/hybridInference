@@ -295,9 +295,10 @@ msgstr "测试流式和非流式两条路径，包括超长提示词。"
 #: ../developer/provider-adapters.md:401
 #, python-brace-format
 msgid ""
-"Put keys and endpoints in settings and reference them as `${NAME}`; the "
-"catalog refuses inline credentials."
-msgstr "把 key 和端点放在设置项中，用 `${NAME}` 引用；模型目录不接受内联凭据。"
+"Put keys, cookies and endpoints in settings and reference them as "
+"`${NAME}`; the catalog refuses inline credentials, which it recognizes by"
+" the key they sit under."
+msgstr "把 key、cookie 和端点放在设置项中，用 `${NAME}` 引用；模型目录不接受内联凭据，并按凭据所在的键来识别它们。"
 
 #: ../developer/provider-adapters.md:404
 msgid ""

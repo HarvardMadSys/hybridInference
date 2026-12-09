@@ -9,7 +9,7 @@ import pytest
 from serving.config import app_config
 from serving.config.app_config_registry import static_entries
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
-from serving.config.documents import DOCUMENT_KEYS, get
+from serving.config.documents import DOCUMENT_KEYS, WITHHELD_COOKIE, get
 from serving.config.settings import get_settings
 from serving.schemas_config import ConfigEntryItem
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
@@ -17,6 +17,16 @@ from tests.fixtures.app_config_store import FakeAppConfigStore, row
 INLINE = "inline-provider-credential"
 INVALID_CATALOG = json.dumps({"models": [{"id": "one", "api_key": INLINE}]})
 VALID_CATALOG = json.dumps({"models": [{"id": "one", "provider": "vllm", "api_key": "${ONE_KEY}"}]})
+COOKIE = "sid=inline-browser-session"
+#: Saved before cookies counted as credentials: a deployment's extension reads
+#: ``session_cookies`` from the catalog.
+COOKIE_CATALOG = json.dumps(
+    {
+        "models": [{"id": "one", "provider": "vllm", "api_key": "${ONE_KEY}"}],
+        "session_cookies": {"chat": COOKIE, "kept": "${KEPT_COOKIE}"},
+    }
+)
+REFERENCED_CATALOG = COOKIE_CATALOG.replace(COOKIE, "${CHAT_COOKIE}")
 
 
 @pytest.fixture(autouse=True)
@@ -233,3 +243,107 @@ async def test_a_restore_still_replaces_a_document_the_backup_names():
         [{"key": "MODEL_CATALOG", "value": replacement, "source": "admin"}], updated_by="restore"
     )
     assert store.rows["MODEL_CATALOG"].value == replacement
+
+
+# --- a cookie a document holds inline --------------------------------------------
+
+
+def _described(key: str) -> dict:
+    return next(entry for entry in app_config.describe()["entries"] if entry["key"] == key)
+
+
+async def test_a_stored_catalog_holding_a_cookie_inline_keeps_serving_unseen(caplog):
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+
+    # In force as it is stored, the cookie included, for whatever reads it.
+    assert app_config.validation_problem("MODEL_CATALOG") is None
+    assert get("models")["session_cookies"]["chat"] == COOKIE
+    # Never on the Settings tab, which shows where it is.
+    entry = _described("MODEL_CATALOG")
+    assert entry["invalid"] is None
+    assert entry["source"] == "database"
+    assert json.loads(entry["value"])["session_cookies"] == {
+        "chat": WITHHELD_COOKIE,
+        "kept": "${KEPT_COOKIE}",
+    }
+    assert COOKIE not in json.dumps(app_config.describe(), default=str)
+    # Nor in the log, which names the place.
+    assert "Stored MODEL_CATALOG holds a cookie inline at /session_cookies/chat" in caplog.text
+    assert COOKIE not in caplog.text
+
+
+async def test_no_write_stores_a_cookie_inline():
+    store = await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+    shown = _described("MODEL_CATALOG")["value"]
+    for text in (COOKIE_CATALOG, shown):
+        with pytest.raises(app_config.ConfigUpdateError) as refused:
+            await app_config.update({"MODEL_CATALOG": text}, updated_by="admin")
+        assert refused.value.status_code == 400
+        assert refused.value.detail == (
+            "MODEL_CATALOG: /session_cookies/chat must reference a separate secret setting "
+            "as ${NAME}."
+        )
+    assert store.rows["MODEL_CATALOG"].value == COOKIE_CATALOG
+
+    await app_config.update(
+        {"MODEL_CATALOG": REFERENCED_CATALOG, "CHAT_COOKIE": COOKIE}, updated_by="admin"
+    )
+    assert store.rows["MODEL_CATALOG"].value == REFERENCED_CATALOG
+    # The setting the cookie moved to is secret by its name.
+    assert _described("CHAT_COOKIE")["secret"] is True
+    assert COOKIE not in json.dumps(app_config.describe(), default=str)
+
+
+async def test_backups_and_the_audit_log_withhold_a_cookie_held_inline():
+    store = await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+
+    exported = await app_config.export_rows()
+    [catalog] = [item for item in exported if item["key"] == "MODEL_CATALOG"]
+    assert (catalog["value"], catalog["secret"], catalog["is_set"]) == (None, True, True)
+    assert COOKIE not in json.dumps(exported)
+    # Restoring that backup keeps the catalog stored here.
+    await app_config.restore_rows(exported, updated_by="restore")
+    assert store.rows["MODEL_CATALOG"].value == COOKIE_CATALOG
+
+    [change] = await app_config.update({"MODEL_CATALOG": VALID_CATALOG}, updated_by="admin")
+    assert change.audit_details() == {"key": "MODEL_CATALOG", "changed": True}
+
+
+async def test_the_audit_log_withholds_a_cookie_held_inline_that_a_reset_removes():
+    await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+    change = await app_config.delete("MODEL_CATALOG", updated_by="admin")
+    assert change.audit_details() == {"key": "MODEL_CATALOG", "changed": True}
+
+
+async def test_a_restore_does_not_store_a_cookie_inline():
+    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
+    with pytest.raises(app_config.ConfigUpdateError) as refused:
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": COOKIE_CATALOG, "source": "admin"}],
+            updated_by="restore",
+        )
+    assert refused.value.detail == (
+        "MODEL_CATALOG: /session_cookies/chat must reference a separate secret setting as ${NAME}."
+    )
+    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
+
+
+async def test_an_environment_catalog_holding_a_cookie_inline_applies_without_being_imported(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("MODEL_CATALOG", COOKIE_CATALOG)
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        store = await load(bootstrap=True)
+    app_config.require_valid_environment()
+
+    assert "MODEL_CATALOG" not in store.rows
+    assert (
+        "Not importing MODEL_CATALOG from the environment: /session_cookies/chat must "
+        "reference a separate secret setting as ${NAME}"
+    ) in caplog.text
+    assert COOKIE not in caplog.text
+    assert get("models")["session_cookies"]["chat"] == COOKIE
+    entry = _described("MODEL_CATALOG")
+    assert entry["source"] == "environment"
+    assert COOKIE not in entry["value"]

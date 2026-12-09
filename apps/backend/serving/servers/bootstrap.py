@@ -896,8 +896,10 @@ async def _init_router_and_models(
         # Empty configuration registers no models; Admin runtime models load below.
         stored_models = get_document("models")
         # Admin's check, for a catalog that did not pass through Admin: one
-        # that holds an inline credential, say, is not served either.
-        check_document("models", stored_models)
+        # that holds an inline credential, say, is not served either. A cookie
+        # typed inline before cookies counted as credentials still is; Admin
+        # refuses to save one.
+        check_document("models", stored_models, in_force=True)
         registered, model_infos = register_from_models_document(
             router,
             stored_models,

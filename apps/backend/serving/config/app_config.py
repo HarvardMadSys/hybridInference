@@ -309,6 +309,26 @@ def _document_entry(key: str) -> ConfigEntry | None:
     return entry if entry is not None and entry.validator is not None else None
 
 
+def _inline_cookies(key: str, raw: str | None) -> tuple[str, ...]:
+    """Where the document *raw*, set as *key*, holds a cookie inline; empty for any other value.
+
+    A document saved before cookies counted as credentials. It stays in force
+    (its validator lets the cookie through), but no write stores one
+    (:func:`_cookie_problem`), and the Settings tab, backups and the audit log
+    never show it.
+    """
+    from serving.config.documents import inline_cookies
+
+    return inline_cookies(key, raw)
+
+
+def _cookie_problem(key: str, raw: str | None) -> str | None:
+    """Why a write cannot store *raw* as *key*: a document holding a cookie inline."""
+    from serving.config.documents import inline_cookie_problem
+
+    return inline_cookie_problem(key, raw)
+
+
 # LOG_LEVEL and LOG_FORMAT are database-backed too. Logging cannot import this
 # module (everything imports logging), so hand it the resolver instead.
 logging_utils.use_setting_resolver(config_value)
@@ -1216,6 +1236,16 @@ def _apply(
         logger.exception("Applying stored settings failed; keeping the previous values")
     for key, problem in refused.items():
         logger.warning("Ignoring stored %s: %s", key, problem)
+    for key, row in rows.items():
+        cookies = () if key in refused else _inline_cookies(key, row.value)
+        if cookies:
+            logger.warning(
+                "Stored %s holds a cookie inline at %s: it is served, but kept off the Settings "
+                "tab, backups and the audit log, and no save stores it again. Move each cookie "
+                "to a secret setting and write ${NAME} in its place.",
+                key,
+                ", ".join(cookies),
+            )
     logging_utils.setup_logging()
     _notify()
     refresh_health()
@@ -1332,6 +1362,17 @@ async def _import_environment(
             problem = _value_problem(entry, value)
             if problem is not None:
                 logger.warning("Not importing invalid %s from the environment: %s", key, problem)
+                continue
+            # Nor one that holds a cookie inline, which still applies from the
+            # environment, as a stored one does.
+            problem = _cookie_problem(key, value)
+            if problem is not None:
+                logger.warning(
+                    "Not importing %s from the environment: %s. It applies from the environment "
+                    "until the cookie moves to a secret setting.",
+                    key,
+                    problem,
+                )
                 continue
         rule = in_force.overridden.get(key)
         if rule is not None:
@@ -1817,7 +1858,7 @@ def _stored_form(entry: ConfigEntry, value: Any) -> str:
         raw = value
     else:
         raise ConfigUpdateError(400, f"{key}: must be a string.")
-    problem = _value_problem(entry, raw)
+    problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
     if problem:
         raise ConfigUpdateError(400, f"{key}: {problem}.")
     return raw
@@ -2208,7 +2249,7 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
     (:func:`~serving.config.app_config_registry.is_offered`), except one that
     needs the administrator: missing, refused, or waiting for a restart.
     """
-    from serving.config.documents import KEY_KINDS
+    from serving.config.documents import KEY_KINDS, withhold_inline_cookies
 
     state = _STATE
     health = refresh_health()
@@ -2232,6 +2273,8 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
         # wins over reports its default.
         raw, source = _in_force_raw(key, entry)
         secret = entry.secret or (row is not None and row.secret)
+        # A cookie a document holds inline is a credential the page never gets.
+        shown = withhold_inline_cookies(key, raw) if raw and key in KEY_KINDS else raw
         entries.append(
             {
                 "key": key,
@@ -2242,7 +2285,7 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
                 "required": entry.is_required(context),
                 "missing": key in missing,
                 "is_set": bool(raw and raw.strip()),
-                "value": None if secret else _typed(entry, raw),
+                "value": None if secret else _typed(entry, shown),
                 "default": None if secret else _typed(entry, entry.default),
                 "source": source,
                 "restart_required": entry.restart_required,
@@ -2396,8 +2439,13 @@ def _is_secret_row(key: str, row: ConfigRow, entries: Mapping[str, ConfigEntry])
 
 
 def _invalid_document(entry: ConfigEntry, raw: str | None) -> bool:
-    """Whether *raw* is a document its validator refuses, which may carry a credential inline."""
-    return entry.validator is not None and _value_problem(entry, raw) is not None
+    """Whether *raw* is a document no write would store, which may carry a credential inline.
+
+    One its validator refuses, or one that holds a cookie inline (:func:`_inline_cookies`).
+    """
+    return entry.validator is not None and (
+        _value_problem(entry, raw) is not None or bool(_inline_cookies(entry.key, raw))
+    )
 
 
 async def export_rows(*, include_secret_values: bool = False) -> list[dict[str, Any]]:
@@ -2568,7 +2616,7 @@ def _plan_restore(
             parsed = parse_text_value(key, raw)
             raw = _stored_form(entry, parsed)
         else:
-            problem = _value_problem(entry, raw)
+            problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
             if problem:
                 raise ConfigUpdateError(400, f"{key}: {problem}.")
 

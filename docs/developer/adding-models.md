@@ -16,8 +16,9 @@ The model registry is the `MODEL_CATALOG` JSON setting in PostgreSQL, edited in
 **Create model** does not offer. No model file is read, and a fresh gateway has
 no models.
 
-Store credentials as secret settings and reference them as `${NAME}`; the
-catalog refuses inline credentials. A catalog change is marked
+Store credentials, browser session cookies included, as secret settings and
+reference them as `${NAME}`; the catalog refuses inline credentials, which it
+recognizes by the key they sit under. A catalog change is marked
 **Restart required** and applies after `make restart s=backend`. A minimal
 entry is in [The model registry](configuration.md#the-model-registry), and every
 field is in the [Configuration Reference](#configuration-reference).

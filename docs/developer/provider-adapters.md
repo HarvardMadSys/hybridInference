@@ -398,8 +398,9 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
   `apps/backend/serving/schemas.py`, and keep provider-specific logic out of
   shared code.
 - Test streaming and non-streaming paths, including large prompts.
-- Put keys and endpoints in settings and reference them as `${NAME}`; the
-  catalog refuses inline credentials.
+- Put keys, cookies and endpoints in settings and reference them as `${NAME}`;
+  the catalog refuses inline credentials, which it recognizes by the key they
+  sit under.
 
 For examples, read `apps/backend/serving/adapters/gemini.py` (a non-OpenAI
 format) and the `deepseek` profile in `apps/backend/serving/adapters/profiles.py`

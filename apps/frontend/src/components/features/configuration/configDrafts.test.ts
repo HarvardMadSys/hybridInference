@@ -421,6 +421,7 @@ describe('error details', () => {
     'UPSTREAM_BEARER',
     'CLIENT_CERT',
     'VERTEX_SA_JSON',
+    'MINIMAX_SESSION_COOKIE',
   ])("treats %s as secret, as the backend's word list does", (name) => {
     expect(looksSecret(name)).toBe(true);
     // The form upper-cases a name as it is typed; the rule does not depend on it.
