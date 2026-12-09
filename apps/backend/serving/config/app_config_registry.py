@@ -1499,7 +1499,9 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "cors_allowed_origins",
         "network",
-        "Comma-separated browser origins allowed to call this API with credentials.",
+        "Comma-separated browser origins allowed to call this API with credentials, each "
+        "one origin such as https://console.example.com. '*' and 'null' are refused: "
+        "either would let any site read what a signed-in browser is sent.",
         "list",
     ),
     _setting(

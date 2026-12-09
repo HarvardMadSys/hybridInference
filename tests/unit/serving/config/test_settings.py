@@ -275,6 +275,46 @@ def test_cors_allowed_origins_accepts_comma_separated_env(make_settings) -> None
     ]
 
 
+#: Entries that admit every site: '*' and the opaque origin any page can send.
+EVERY_SITE = ["*", " * ", "https://console.example,*", "null", "NULL", " Null "]
+
+
+@pytest.mark.parametrize("value", EVERY_SITE)
+def test_cors_allowed_origins_refuses_an_entry_that_admits_every_site(make_settings, value) -> None:
+    """The API allows credentials, so such an entry would let any site read its answers."""
+    with pytest.raises(ValueError, match="admits every site") as from_environment:
+        make_settings(env={"CORS_ALLOWED_ORIGINS": value}, env_file=None)
+    with pytest.raises(ValueError, match="list each origin instead") as as_a_list:
+        Settings(_env_file=None, cors_allowed_origins=value.split(","))
+
+    # An error of the field itself, which get_settings sets aside and a write refuses.
+    for refused in (from_environment.value, as_a_list.value):
+        assert [error["loc"] for error in refused.errors()] == [("cors_allowed_origins",)]
+
+
+@pytest.mark.parametrize(
+    "value", ["", "https://null.example", "http://localhost:3000, https://star.example:8443"]
+)
+def test_cors_allowed_origins_takes_any_list_of_origins(make_settings, value) -> None:
+    settings = make_settings(env={"CORS_ALLOWED_ORIGINS": value}, env_file=None)
+
+    assert settings.cors_allowed_origins == [
+        origin.strip() for origin in value.split(",") if origin.strip()
+    ]
+
+
+def test_cors_origins_that_admit_every_site_are_set_aside_from_the_environment(
+    monkeypatch,
+) -> None:
+    """The default list stands in; startup refuses unless the database holds a list."""
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://console.example,*")
+
+    assert get_settings().cors_allowed_origins == (
+        Settings.model_fields["cors_allowed_origins"].get_default()
+    )
+    assert "admits every site" in settings_module.invalid_environment()["cors_allowed_origins"]
+
+
 # =============================================================================
 # Tests: Caching and singleton behavior
 # =============================================================================

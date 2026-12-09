@@ -97,6 +97,13 @@ exposes them too. Configure TLS and network access, and follow
 [Trusted Proxies and Client IPs](docs/developer/trusted-proxies-and-client-ips.md)
 before trusting forwarded client addresses for rate limiting and abuse blocking.
 
+The API allows credentials from the browser origins in `CORS_ALLOWED_ORIGINS`:
+a page on one of them can read what a signed-in browser is sent, so list only
+origins you control. The gateway refuses `*` and `null`, which would admit
+every site, whether the list comes from the environment, the database or
+Admin; see
+[Deployment](docs/developer/deployment.md#putting-it-on-the-public-internet).
+
 The runnable example ships conspicuous local-only credentials for its demo;
 replace them in a deployment of your own. Release support and upgrade
 expectations are in [Releases and upgrades](docs/developer/releases.md).

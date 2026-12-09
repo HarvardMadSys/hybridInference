@@ -67,6 +67,15 @@ Which paths the console serves and which it forwards is set by
 `deploy/public-paths.json` and `next.config.js`, not by the proxy; see
 [The public path table](public-path-table.md).
 
+A page on an origin in `CORS_ALLOWED_ORIGINS` can call the API with the
+signed-in user's cookies and read the answers, so list only origins you
+control, each one in full, such as `https://console.example.com`. The gateway
+refuses `*` and `null`, either of which would let any site do that. Earlier
+releases accepted them: a stored one is now ignored with a warning, and the
+list from the environment or the default applies in its place; one in the
+environment stops the gateway from starting until you correct the variable or
+store a list of origins.
+
 #### What your proxy still has to do
 
 Nothing inside the stack provides these. Without a proxy (a tunnel daemon

@@ -80,6 +80,29 @@ def _parse_networks(
     return tuple(networks)
 
 
+def cors_origin_problem(origin: str) -> str | None:
+    """Return why *origin* may not be a ``CORS_ALLOWED_ORIGINS`` entry, or ``None``.
+
+    The API allows credentials (``serving.servers.app.CORS_OPTIONS``), so each
+    entry must name one origin. ``*`` admits every site: Starlette then echoes
+    whatever ``Origin`` a request carries, with
+    ``Access-Control-Allow-Credentials: true``. ``null`` does too: any page can
+    send that origin, from a sandboxed frame or a ``data:`` URL. Either would
+    let another site read what a signed-in browser is sent.
+    """
+    entry = origin.strip()
+    if entry == "*":
+        admits = "'*' admits every site"
+    elif entry.lower() == "null":
+        admits = "'null' admits every site, as any page can send that origin"
+    else:
+        return None
+    return (
+        f"{admits}, and the API allows credentials, so any site could read what a "
+        "signed-in browser is sent; list each origin instead"
+    )
+
+
 class Settings(BaseSettings):
     """Application settings with validation and type safety."""
 
@@ -279,7 +302,9 @@ class Settings(BaseSettings):
     qdrant_base_url: str = "http://localhost:6333"
     qdrant_api_key: str = ""
 
-    # CORS
+    # CORS: the browser origins that may call the API with credentials, each
+    # one origin; an entry that admits every site is refused
+    # (cors_origin_problem).
     cors_allowed_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:3000",
         "http://localhost:3001",
@@ -568,6 +593,21 @@ class Settings(BaseSettings):
         """Accept either a list or a comma-separated env var for CORS origins."""
         if isinstance(value, str):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
+        return value
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _refuse_every_origin(cls, value: list[str]) -> list[str]:
+        """Refuse an entry that admits every site (:func:`cors_origin_problem`).
+
+        As an error of this field, so a value from the environment is set aside
+        and a stored one refused like any other invalid setting
+        (:func:`get_settings`).
+        """
+        for origin in value:
+            problem = cors_origin_problem(origin)
+            if problem is not None:
+                raise ValueError(problem)
         return value
 
     @field_validator("provider_route_types")
