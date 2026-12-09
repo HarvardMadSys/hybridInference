@@ -200,11 +200,7 @@ def exceeded_payload(
         "remaining_usd": remaining,
         "reset_at": reset_at.isoformat(),
         "contact_email": contact_email,
-        "message": (
-            f"Need more quota? Email {contact_email} and explain your use case."
-            if contact_email
-            else "Daily quota exhausted. Contact the operator of this deployment."
-        ),
+        "message": "Daily quota exhausted. Quotas are dynamically adjusted based on usage and load.",
         "retry_after": retry_after,
     }
     headers = {
@@ -466,9 +462,7 @@ def refusal_payload(
     if refusal.scope == "account":
         error = "Monthly cost quota exceeded"
         message = (
-            f"Monthly quota exhausted. Need more? Email {contact_email} and explain your use case."
-            if contact_email
-            else "Monthly quota exhausted. Contact the operator of this deployment."
+            "Monthly quota exhausted. Quotas are dynamically adjusted based on usage and load."
         )
         named: dict[str, Any] = {}
     elif refusal.scope == "project":

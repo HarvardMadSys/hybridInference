@@ -167,7 +167,6 @@ export function UsageStats(): JSX.Element {
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
-  const contactEmail = quota?.contact_email ?? branding.contactEmail;
   const t = useT();
   const fmt = useFormatter();
   const helpLabel = (label: string) =>
@@ -308,18 +307,12 @@ export function UsageStats(): JSX.Element {
                     )}
                   </div>
                 )}
-                {contactEmail && (
-                  <div>
-                    {t('dashboard.usage.more_quota_lead', 'Need more quota? Email')}{' '}
-                    <a
-                      className="break-words font-medium text-blue-700 underline-offset-2 hover:underline"
-                      href={`mailto:${contactEmail}`}
-                    >
-                      {contactEmail}
-                    </a>{' '}
-                    {t('dashboard.usage.more_quota_tail', 'and explain your use case.')}
-                  </div>
-                )}
+                <div>
+                  {t(
+                    'dashboard.usage.quota_dynamic',
+                    'Quotas are dynamically adjusted based on usage and load.',
+                  )}
+                </div>
               </div>
             </div>
           )}

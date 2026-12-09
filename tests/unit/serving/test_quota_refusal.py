@@ -118,7 +118,8 @@ def test_the_accounts_monthly_body_has_the_daily_fields_and_renews_next_month():
     assert monthly["error"] == "Monthly cost quota exceeded"
     assert (monthly["scope"], monthly["window"]) == ("account", "month")
     assert monthly["reset_at"] == quota.next_utc_month_start().isoformat()
-    assert "ops@example.test" in monthly["message"]
+    assert monthly["contact_email"] == "ops@example.test"
+    assert "dynamically adjusted" in monthly["message"]
     assert headers.keys() == daily_headers.keys()
 
 

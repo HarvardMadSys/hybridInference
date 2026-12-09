@@ -619,18 +619,8 @@ class QuotaInfo(MoneyResponse):
 
 
 def _quota_message() -> str:
-    """Ask for more quota, naming an address only when there is one.
-
-    A deployment that has configured no support address renders the empty
-    string, and "Email  and explain your use case." reads as a bug in the
-    product rather than as a gap in its configuration. Same rule as the 429
-    path and the OpenRouter attribution headers: say the true thing or say
-    nothing, never say a blank.
-    """
-    contact = get_site_identity().support_email
-    if contact:
-        return f"Need more quota? Email {contact} and explain your use case."
-    return "Need more quota? Contact the operator of this deployment and explain your use case."
+    """Tell the user how their quota is set."""
+    return "Quotas are dynamically adjusted based on usage and load."
 
 
 class UsageStats(MoneyResponse):
