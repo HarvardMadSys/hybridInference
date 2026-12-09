@@ -389,16 +389,14 @@ describe('pgAdmin proxy — forwarding', () => {
   // Resolving dot segments can leave a path that starts with two slashes,
   // which a browser reads as another site: `/pgadmin/..//evil.example/` stays
   // on this one as pgAdmin sent it, but folded to `//evil.example/` it would
-  // leave. Whatever would not fold to a path under /pgadmin is relayed as is.
+  // leave. A relative Location that would not fold to a path under /pgadmin is
+  // relayed as is.
   it.each([
     '/pgadmin/..//evil.example/',
     '/..//evil.example',
     '/.//evil.example',
     '/pgadmin/%2e%2e//evil.example/',
     '/pgadmin/../\\evil.example/',
-    'http://pgadmin//evil.example/x',
-    'http://pgadmin/\\evil.example',
-    'http://pgadmin:3001/pgadmin/..//evil.example/',
   ])('never folds %s into an address on another site', async (location) => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
@@ -409,23 +407,62 @@ describe('pgAdmin proxy — forwarding', () => {
 
     const relayed = response.headers.get('location') ?? '';
     expect(relayed).toBe(location);
-    expect(new URL(relayed, 'https://freeinference.org/pgadmin/login').hostname).not.toBe(
-      'evil.example',
+    expect(new URL(relayed, 'https://freeinference.org/pgadmin/login').origin).toBe(
+      'https://freeinference.org',
     );
   });
 
+  // One that names the container outside /pgadmin is not relayed either: the
+  // browser would be shown the container's name, which resolves nowhere, or
+  // through a DNS search domain on some other host of the visitor's network.
+  // It becomes a path on the console's origin, where pgAdmin could send the
+  // visitor anyway, its leading slashes made one.
   it.each([
-    ['http://pgadmin/pgadmin/browser/../login?x=1', '/pgadmin/login?x=1'],
-    ['http://pgadmin/elsewhere', 'http://pgadmin/elsewhere'],
-  ])('folds %s only to a path under /pgadmin', async (location, expected) => {
+    ['http://pgadmin//evil.example/x', '/evil.example/x'],
+    ['http://pgadmin/\\evil.example', '/evil.example'],
+    ['http://pgadmin:3001/pgadmin/..//evil.example/', '/evil.example/'],
+    ['//pgadmin//evil.example/x?y=1', '/evil.example/x?y=1'],
+    ['/\\pgadmin/elsewhere', '/elsewhere'],
+    ['http://pgadmin/elsewhere#top', '/elsewhere#top'],
+  ])('turns %s, which names the container, into %s on the console', async (location, expected) => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
       upstream: () => new Response(null, { status: 302, headers: { location } }),
     });
 
+    const response = await GET(request('/pgadmin/login', admin));
+
+    const folded = response.headers.get('location') ?? '';
+    expect(folded).toBe(expected);
+    expect(new URL(folded, 'https://freeinference.org/pgadmin/login').origin).toBe(
+      'https://freeinference.org',
+    );
+  });
+
+  it('folds a redirect through dot segments to the path under /pgadmin it names', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://pgadmin/pgadmin/browser/../login?x=1' },
+        }),
+    });
+
     const response = await GET(request('/pgadmin/', admin));
 
-    expect(response.headers.get('location')).toBe(expected);
+    expect(response.headers.get('location')).toBe('/pgadmin/login?x=1');
+  });
+
+  it('leaves a redirect elsewhere on the console alone', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response(null, { status: 302, headers: { location: '/login?next=1' } }),
+    });
+
+    const response = await GET(request('/pgadmin/', admin));
+
+    expect(response.headers.get('location')).toBe('/login?next=1');
   });
 
   it('reports a stopped pgAdmin as a bad gateway', async () => {

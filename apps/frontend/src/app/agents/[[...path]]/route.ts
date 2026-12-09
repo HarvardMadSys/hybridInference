@@ -1,6 +1,11 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
-import { guardProxiedAppHeaders, staysUnderPrefix } from '@/lib/utils/proxiedAppResponse';
+import {
+  guardProxiedAppHeaders,
+  onThisOrigin,
+  pointsAtHost,
+  staysUnderPrefix,
+} from '@/lib/utils/proxiedAppResponse';
 
 const WEB_PREFIX = '/agents';
 const API_PREFIX = '/agents/api';
@@ -204,11 +209,16 @@ function foldInternalRedirect(
     target.publicPrefix === API_PREFIX
       ? `${API_PREFIX}${upstreamPath === '/' ? '/' : upstreamPath}`
       : upstreamPath;
-  // Only a path that stays under that prefix. Resolved, a Location such as
-  // `/agents/..//evil.example/` would fold to `//evil.example/`, which a
-  // browser reads as another site: see staysUnderPrefix.
-  if (!staysUnderPrefix(publicPath, target.publicPrefix)) return null;
-  return `${publicPath}${redirect.search}${redirect.hash}`;
+  const rest = `${redirect.search}${redirect.hash}`;
+  // A path under that prefix replaces the Location as it is. Resolved, a
+  // Location such as `/agents/..//evil.example/` would fold to
+  // `//evil.example/`, which a browser reads as another site: see
+  // staysUnderPrefix. Outside the prefix, a relative Location is left alone,
+  // and resolves on the console's origin; one that names an internal host
+  // becomes a path on that origin, its leading slashes made one, so the
+  // browser is shown neither that name nor another site.
+  if (staysUnderPrefix(publicPath, target.publicPrefix)) return `${publicPath}${rest}`;
+  return pointsAtHost(location, redirect.hostname) ? `${onThisOrigin(publicPath)}${rest}` : null;
 }
 
 function responseHeaders(

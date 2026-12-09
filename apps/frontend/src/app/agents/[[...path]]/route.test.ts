@@ -409,17 +409,14 @@ describe('/agents runtime proxy', () => {
   // Resolving dot segments can leave a path that starts with two slashes,
   // which a browser reads as another site: `/agents/..//evil.example/` stays
   // on this one as the agent sent it, but folded to `//evil.example/` it would
-  // leave. Whatever would not fold to a path under its public prefix is
-  // relayed as is.
+  // leave. A relative Location that would not fold to a path under its public
+  // prefix is relayed as is.
   it.each([
     ['/agents/login', '/agents/..//evil.example/'],
     ['/agents/login', '/agents/%2e%2e//evil.example/'],
     ['/agents/login', '/agents/x/../..//evil.example/'],
     ['/agents/login', '..//evil.example/'],
     ['/agents/login', '/agents/../\\evil.example/'],
-    ['/agents/login', 'http://agent-web:3000//evil.example/x'],
-    ['/agents/login', 'http://agent-web:9999/agents/..//evil.example/'],
-    ['/agents/api/v1/jobs/job-1', 'http://agent-web:3000/agents/..//evil.example/'],
   ])(
     'never folds a redirect from %s to %s into an address on another site',
     async (path, location) => {
@@ -429,8 +426,39 @@ describe('/agents runtime proxy', () => {
 
       const relayed = response.headers.get('location') ?? '';
       expect(relayed).toBe(location);
-      expect(new URL(relayed, `https://freeinference.org${path}`).hostname).not.toBe(
-        'evil.example',
+      expect(new URL(relayed, `https://freeinference.org${path}`).origin).toBe(
+        'https://freeinference.org',
+      );
+    },
+  );
+
+  // One that names an internal host outside the prefix is not relayed either:
+  // the browser would be shown that name, which resolves nowhere, or through a
+  // DNS search domain on some other host of the visitor's network. It becomes
+  // a path on the console's origin, where the agent could send the visitor
+  // anyway, its leading slashes made one.
+  it.each([
+    ['/agents/login', 'http://agent-web:3000//evil.example/x', '/evil.example/x'],
+    ['/agents/login', 'http://agent-web:9999/agents/..//evil.example/', '/evil.example/'],
+    ['/agents/login', '//agent-web:3000//evil.example/x?y=1', '/evil.example/x?y=1'],
+    ['/agents/login', '/\\agent-web/elsewhere', '/elsewhere'],
+    ['/agents/login', 'http://agent-web:3000/elsewhere#top', '/elsewhere#top'],
+    [
+      '/agents/api/v1/jobs/job-1',
+      'http://agent-web:3000/agents/..//evil.example/',
+      '/evil.example/',
+    ],
+  ])(
+    'turns a redirect from %s to %s, which names an internal host, into %s on the console',
+    async (path, location, expected) => {
+      stubFetch(() => new Response(null, { status: 303, headers: { location } }));
+
+      const response = await GET(request(path));
+
+      const folded = response.headers.get('location') ?? '';
+      expect(folded).toBe(expected);
+      expect(new URL(folded, `https://freeinference.org${path}`).origin).toBe(
+        'https://freeinference.org',
       );
     },
   );
@@ -446,18 +474,27 @@ describe('/agents runtime proxy', () => {
     expect(response.headers.get('location')).toBe('/base//evil.example/');
   });
 
-  it('folds a web app redirect only to a path under /agents', async () => {
+  it('turns the web app’s base path, named with its host, into a path on the console', async () => {
+    vi.stubEnv('AGENT_WEB_INTERNAL_URL', 'http://agent-web:3000/base');
     stubFetch(
       () =>
         new Response(null, {
-          status: 307,
-          headers: { location: 'http://agent-web:3000/elsewhere' },
+          status: 303,
+          headers: { location: 'http://agent-web:3000/base//evil.example/' },
         }),
     );
 
     const response = await GET(request('/agents/login'));
 
-    expect(response.headers.get('location')).toBe('http://agent-web:3000/elsewhere');
+    expect(response.headers.get('location')).toBe('/evil.example/');
+  });
+
+  it('leaves a web app redirect elsewhere on the console alone', async () => {
+    stubFetch(() => new Response(null, { status: 307, headers: { location: '/login?next=1' } }));
+
+    const response = await GET(request('/agents/login'));
+
+    expect(response.headers.get('location')).toBe('/login?next=1');
   });
 
   it('passes the first SSE chunk through before the delayed second chunk exists', async () => {

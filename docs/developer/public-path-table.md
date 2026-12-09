@@ -135,12 +135,14 @@ authority.
   accept WebSocket upgrades. A WebSocket endpoint would need an upgrade-aware
   proxy in front of Next.js.
 - Hop-by-hop headers are removed, and redirects that name either internal
-  service are folded back through the public prefix; one whose path would leave
-  that prefix is relayed as the agent sent it. The agent's own cookies pass both
-  ways; the console's session cookie is never forwarded to it. A cookie the
-  agent sets under one of the console's names is dropped, and the rest are
-  confined to `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers
-  require of it).
+  service are folded back through the public prefix. A relative redirect whose
+  path would leave that prefix is relayed as the agent sent it, and stays on the
+  console's origin. One that names an internal service on such a path becomes a
+  path on the console's origin instead, its leading slashes made one, so no
+  internal name reaches the browser. The agent's own cookies pass both ways; the
+  console's session cookie is never forwarded to it. A cookie the agent sets
+  under one of the console's names is dropped, and the rest are confined to
+  `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers require of it).
 - A response that sets no `X-Content-Type-Options` gets `nosniff`, and one that
   sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own values are kept.
 - `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
@@ -257,9 +259,12 @@ choices apply to any authenticated proxy written as a route handler:
   origin, such as `Clear-Site-Data` or `NEL`.
 - **Fold upstream-absolute redirects back to paths.** Werkzeug builds absolute
   redirects from the internal container name, which no browser can resolve;
-  `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname.
-  Only a path under `/pgadmin` replaces the original: resolving dot segments can
-  leave one that starts with `//`, which a browser reads as another site.
+  `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname. A
+  path under `/pgadmin` replaces the original as it is. A redirect that names
+  the container on a path outside `/pgadmin` becomes that path on the console's
+  origin, with its leading slashes made one: resolving dot segments can leave a
+  path that starts with `//`, which a browser reads as another site. A relative
+  redirect outside `/pgadmin` is relayed as pgAdmin sent it.
 - **Redirect with a bare path.** Behind a tunnel the app sees its bind address as
   `Host`, so an absolute URL would point at `https://0.0.0.0:3001/...`. The
   handler writes `Location` itself, because `NextResponse.redirect()` accepts

@@ -67,16 +67,49 @@ export function guardProxiedAppHeaders(headers: Headers, pathname: string, prefi
 
 /**
  * Whether a path the console folded out of an app's redirect may replace the
- * app's own Location: only one under `prefix`, the app's public prefix.
+ * app's own Location as it is: only one under `prefix`, the app's public
+ * prefix.
  *
  * Folding resolves the app's Location, dot segments included, and resolving
  * can leave a path that starts with two slashes, or a slash and a backslash:
  * `/pgadmin/..//evil.example/` becomes `//evil.example/`. A browser reads that
  * as an address on another site, although the Location the app sent stayed on
- * this one. A path like that, or any other outside the prefix, is not folded;
- * the app's Location is relayed as it was.
+ * this one. Outside the prefix, a relative Location is relayed as the app sent
+ * it, and resolves on the console's origin; one that names the app's internal
+ * host becomes a path there instead (see pointsAtHost and onThisOrigin).
  */
 export function staysUnderPrefix(path: string, prefix: string): boolean {
   if (/^[/\\]{2}/.test(path)) return false;
   return path === prefix || path.startsWith(`${prefix}/`);
+}
+
+/**
+ * Whether a browser would read `location`, an app's Location as the app sent
+ * it, as an address on `hostname`: an absolute or scheme-relative URL naming
+ * that host, however it is spelled (`http://pgadmin/`, `//pgadmin/`,
+ * `/\pgadmin/`). A relative Location names no host; it resolves on the
+ * console's origin.
+ */
+export function pointsAtHost(location: string, hostname: string): boolean {
+  try {
+    // `.invalid` names no host, so only a Location that names one matches.
+    return new URL(location, 'https://console.invalid/').hostname === hostname;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `path` as an address on the console's own origin: its leading slashes and
+ * backslashes, which a browser would read as the start of another host when
+ * there are two, become one slash.
+ *
+ * For a redirect that names an app's internal host on a path outside the
+ * app's prefix. Relayed, it would show the browser that name, which resolves
+ * nowhere or, through a DNS search domain, somewhere else on the visitor's
+ * network; as a path it stays on this origin, where the app could send the
+ * visitor anyway with a relative Location.
+ */
+export function onThisOrigin(path: string): string {
+  return `/${path.replace(/^[/\\]+/, '')}`;
 }
