@@ -384,6 +384,9 @@ _ROUTE_ONLY_FIELDS = {
     "admission": (
         ": it states what answers at one address, the engine or an admission process beside it"
     ),
+    "admission_json_formats": (
+        ": it states what one admission process passes on to the engine behind it"
+    ),
     "include_usage_in_stream": (
         ": whether an upstream answers stream_options.include_usage is a fact about "
         "one endpoint, not about every route a model has"
@@ -536,6 +539,33 @@ def _check_router(name: Any, params: Any, where: str) -> None:
         ) from None
 
 
+def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], where: str) -> None:
+    """Refuse an ``admission_json_formats`` that could not mean what it says.
+
+    It states what the admission process at the route passes on to its engine,
+    so it stands only beside an ``admission`` that names one (``null`` names
+    none), and as a real boolean, since a quoted ``"false"`` would read as on.
+    On, it also needs the model's ``supports_structured_output``, without which
+    the adapter sends the route no format to pass on.
+    """
+    if "admission_json_formats" not in route:
+        return
+    value = route["admission_json_formats"]
+    if not isinstance(value, bool):
+        raise RegistryConfigError(
+            f"admission_json_formats must be a boolean, not {_json_type(value)} ({where})"
+        )
+    if route.get("admission") is None:
+        raise RegistryConfigError(
+            f"admission_json_formats is declared only on a route that declares admission ({where})"
+        )
+    if value and not model.get("supports_structured_output"):
+        raise RegistryConfigError(
+            "admission_json_formats needs the model's supports_structured_output, without "
+            f"which the route is sent no response_format ({where})"
+        )
+
+
 def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> None:
     """Refuse one route the way registration would; ``{}`` stands for a synthesized one."""
     # A route without a kind is served by the adapter its model's provider names.
@@ -586,6 +616,7 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             raise RegistryConfigError(
                 f"{flag} must be a boolean, not {_json_type(route[flag])} ({where})"
             )
+    _check_admission_json_formats(model, route, where)
     if route.get("embeddings_path") is not None:
         _check_embeddings_path(route["embeddings_path"], where)
     _check_bare_lab_machine(route, where)
@@ -1552,6 +1583,14 @@ def register_from_models_document(
                     adapter_cfg["admission"] = r["admission"]
                 else:
                     adapter_cfg.pop("admission", None)
+
+                # Whether that admission process passes a JSON response_format
+                # on to its engine. Route-level only, beside admission: it
+                # states what one process does (_check_admission_json_formats).
+                if "admission_json_formats" in r:
+                    adapter_cfg["admission_json_formats"] = r["admission_json_formats"]
+                else:
+                    adapter_cfg.pop("admission_json_formats", None)
 
                 # Whether this upstream answers `stream_options.include_usage`
                 # with a final usage chunk. Route-level, because it is a fact
