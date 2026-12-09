@@ -13,7 +13,13 @@ from markdown_it import MarkdownIt
 from serving.config.settings import settings
 from serving.config.site_identity import get_site_identity
 from serving.utils import cloudflare_email
-from serving.utils.delivery import EmailDelivery, EmailMessage, get_email_provider
+from serving.utils.delivery import (
+    DeliveryFailure,
+    EmailDelivery,
+    EmailMessage,
+    get_email_provider,
+    report_delivery,
+)
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -166,15 +172,22 @@ def deliver_email(
     Never falls back to another transport. The reason is for an
     administrator: it names settings, a host or a provider's error code, never
     a credential or the message.
+
+    Every attempt's outcome is reported for alerting
+    (:func:`~serving.utils.delivery.report_delivery`): callers drop a failed
+    delivery, so without the report a transport that refuses every message
+    fails only in the log.
     """
     if not to_email or not to_email.strip():
         logger.warning("Email not sent: the recipient has no email address")
-        return EmailDelivery(False, "There is no address to send the message to.")
+        # Not reported: nothing was attempted, so it says nothing of the transport.
+        return EmailDelivery(False, "There is no address to send the message to.", "recipient")
 
+    name = settings.email_provider
     problem = email_configuration_problem()
     if problem is not None:
         logger.warning("Email sending disabled: delivery provider not configured")
-        return EmailDelivery(False, problem)
+        return _reported(name, EmailDelivery(False, problem, "settings"))
 
     message = EmailMessage(
         to_email=to_email,
@@ -184,19 +197,37 @@ def deliver_email(
         template=template,
         template_data=template_data,
     )
-    name = settings.email_provider
     if name == "smtp":
-        return _deliver_smtp(message)
+        return _reported(name, _deliver_smtp(message))
     if name == "cloudflare":
-        return cloudflare_email.deliver(message)
+        return _reported(name, cloudflare_email.deliver(message))
     # An extension's transport: the configuration check above found it registered.
     provider = get_email_provider(name)
-    if provider is not None and provider.send(message):
-        return EmailDelivery(True)
-    return EmailDelivery(
-        False,
-        f"The {name} email provider did not send the message. The backend log says why.",
+    try:
+        sent = provider is not None and provider.send(message)
+    except Exception:
+        _reported(
+            name, EmailDelivery(False, f"The {name} email provider raised an error.", "transport")
+        )
+        raise
+    if sent:
+        return _reported(name, EmailDelivery(True))
+    return _reported(
+        name,
+        EmailDelivery(
+            False,
+            f"The {name} email provider did not send the message. The backend log says why.",
+            "transport",
+        ),
     )
+
+
+def _reported(provider: str, delivery: EmailDelivery) -> EmailDelivery:
+    """Report *delivery* through *provider* for alerting, and return it."""
+    report_delivery(
+        "email", provider, sent=delivery.sent, failure=delivery.failure, reason=delivery.reason
+    )
+    return delivery
 
 
 #: What the SMTP conversation was doing, in the words a failure reports.
@@ -269,11 +300,32 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
             f"name ({e.verify_message or 'verification failed'}). Give it a certificate from a "
             "public authority, or point SSL_CERT_FILE at a bundle with the system's "
             "authorities and the one that signed it.",
+            "settings",
         )
 
     except Exception as e:
         logger.error(f"Failed to send email to {to_email}: {e}")
-        return EmailDelivery(False, _smtp_failure(e, stage, where, str(config["from_email"])))
+        return EmailDelivery(
+            False, _smtp_failure(e, stage, where, str(config["from_email"])), _smtp_failure_kind(e)
+        )
+
+
+def _smtp_failure_kind(error: Exception) -> DeliveryFailure:
+    """Whose failure an SMTP error is: this recipient's, the settings', or the transport's.
+
+    Only an answer that no retry changes counts against the settings: the
+    server refused the login or the sender, or does not offer what the port
+    implies. A host that cannot be found, a timeout or a failed handshake may
+    pass, so they count against the transport.
+    """
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        return "recipient"
+    if isinstance(
+        error,
+        smtplib.SMTPAuthenticationError | smtplib.SMTPSenderRefused | smtplib.SMTPNotSupportedError,
+    ):
+        return "settings"
+    return "transport"
 
 
 def _smtp_failure(error: Exception, stage: str, where: str, sender: str) -> str:

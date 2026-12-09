@@ -294,6 +294,36 @@ class StreamFailureRateConfig(BaseModel):
     cooldown_sec: int = 3600
 
 
+class OutboundDeliveryConfig(BaseModel):
+    """Alert when the gateway's email or SMS stops reaching people.
+
+    A failed send is returned to its caller, not raised: no request fails, no
+    task fails, and nothing but an error line in the log says so. A provider
+    that refuses the gateway's credentials therefore fails every verification,
+    password-reset and approval message -- and every sign-in that waits for
+    one -- while signups and logins keep answering 200.
+
+    The rule reads the ``outbound_delivery`` record each send reports
+    (``serving.utils.delivery.report_delivery``), per channel and transport.
+    A failure of the transport's settings (missing, revoked or refused
+    credentials, an account or sender the provider will not use) opens the
+    alert at once, since nothing goes out until an administrator acts; any
+    other failure opens it at ``consecutive_failures`` in a row. While it stays
+    open each further failure is a repeat, paged at most every
+    ``cooldown_sec``. A delivered message, or one refused for its address alone
+    (a bounce, a suppressed recipient: the provider took the request), starts
+    the close, announced once ``settle_sec`` pass without another breach.
+
+    **On by default**: it costs nothing until a send fails, and the failure it
+    reports otherwise goes unnoticed for as long as nobody reads the log.
+    """
+
+    enabled: bool = True
+    consecutive_failures: int = Field(default=3, ge=1)
+    cooldown_sec: int = 3600
+    settle_sec: float = Field(default=300.0, ge=0)
+
+
 class Rules(BaseModel):
     """Container for log-stream rules."""
 
@@ -327,6 +357,9 @@ class Rules(BaseModel):
         default_factory=KeyPoolExhaustionBurstConfig
     )
     stream_failure_rate: StreamFailureRateConfig = Field(default_factory=StreamFailureRateConfig)
+    # On by default: a failed email or SMS is returned, not raised, so nothing
+    # else here sees it. See OutboundDeliveryConfig.
+    outbound_delivery: OutboundDeliveryConfig = Field(default_factory=OutboundDeliveryConfig)
 
 
 class StateChange(BaseModel):

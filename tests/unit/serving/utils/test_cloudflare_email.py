@@ -362,3 +362,102 @@ def test_deliver_email_reports_cloudflares_reason(configured, post, smtp):
     assert sent.sent is False
     assert "Email Sending: Edit" in sent.reason
     smtp.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status,errors,kind",
+    [
+        # The gateway itself refused: nothing goes out until an administrator acts.
+        (401, [{"code": 10000, "message": "Authentication error"}], "settings"),
+        (401, [{"code": 10101}], "settings"),
+        (403, [{"code": 10102}], "settings"),
+        (403, [{"code": 10207}], "settings"),
+        (404, [{"code": 10000}], "settings"),
+        # One recipient: the send endpoint answers a suppressed address with 400 10205.
+        (
+            400,
+            [{"code": 10205, "message": "email.sending.error.email.recipient_suppressed"}],
+            "recipient",
+        ),
+        # May pass on its own.
+        (429, [{"code": 10004}], "transport"),
+        (500, [{"code": 10002}], "transport"),
+        (400, [{"code": 10200}], "transport"),
+    ],
+)
+def test_a_refusal_says_whose_failure_it_is(configured, post, status, errors, kind):
+    post.return_value = _answer(status, success=False, errors=errors, result=None)
+
+    assert cloudflare_email.deliver(_message()).failure == kind
+
+
+def test_a_refusal_with_malformed_codes_is_classified_without_raising(configured, post):
+    post.return_value = _answer(
+        400, success=False, errors=[{"code": {"nested": 1}}, {"code": [10205]}, "x"], result=None
+    )
+
+    assert cloudflare_email.deliver(_message()).failure == "transport"
+
+
+def test_a_suppressed_recipient_refusal_says_so(configured, post):
+    post.return_value = _answer(
+        400,
+        success=False,
+        errors=[{"code": 10205, "message": "email.sending.error.email.recipient_suppressed"}],
+        result=None,
+    )
+
+    assert "suppression list" in cloudflare_email.deliver(_message()).reason
+
+
+@pytest.mark.parametrize(
+    "result,kind",
+    [
+        ({"delivered": [], "queued": [], "permanent_bounces": ["user@example.org"]}, "recipient"),
+        (
+            {"delivered": [], "queued": [], "suppressed_recipients": ["user@example.org"]},
+            "recipient",
+        ),
+        ({"delivered": [], "queued": []}, "transport"),
+    ],
+)
+def test_an_accepted_but_undelivered_message_says_whose_failure_it_is(
+    configured, post, result, kind
+):
+    post.return_value = _answer(success=True, errors=[], messages=[], result=result)
+
+    assert cloudflare_email.deliver(_message()).failure == kind
+
+
+def test_an_unreachable_api_is_a_transport_failure(configured, post):
+    post.side_effect = httpx.ConnectTimeout("timed out")
+
+    assert cloudflare_email.deliver(_message()).failure == "transport"
+
+
+def test_missing_credentials_are_a_settings_failure(configured, post, monkeypatch):
+    monkeypatch.setattr(settings, "cloudflare_email_api_token", "")
+
+    assert cloudflare_email.deliver(_message()).failure == "settings"
+
+
+def test_a_delivered_message_has_no_failure(configured, post):
+    assert cloudflare_email.deliver(_message()).failure is None
+
+
+def test_deliver_email_reports_each_cloudflare_outcome(configured, post, smtp, caplog):
+    caplog.set_level(logging.INFO, logger="serving.utils.delivery")
+    post.side_effect = [
+        _delivered(),
+        _answer(401, success=False, errors=[{"code": 10000}], result=None),
+    ]
+
+    email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+    email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+
+    reported = [
+        (r.delivery_provider, r.delivery_sent, r.delivery_failure)
+        for r in caplog.records
+        if getattr(r, "event", None) == delivery.DELIVERY_EVENT
+    ]
+    assert reported == [("cloudflare", True, None), ("cloudflare", False, "settings")]

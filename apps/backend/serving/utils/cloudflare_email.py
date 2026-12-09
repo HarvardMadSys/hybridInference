@@ -30,7 +30,7 @@ from serving.utils.delivery import EmailDelivery
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from serving.utils.delivery import EmailMessage
+    from serving.utils.delivery import DeliveryFailure, EmailMessage
 
 logger = get_logger(__name__)
 
@@ -82,6 +82,10 @@ _ADVICE_BY_CODE: dict[int, tuple[int, str]] = {
         "domain onboarded under Email Service > Email Sending.",
     ),
     10203: (403, "Email Sending is turned off for this domain or account in Cloudflare."),
+    10205: (
+        400,
+        "Cloudflare will not send to this address: it is on the account's suppression list.",
+    ),
     10207: (403, "Email Sending is paused for this Cloudflare account."),
     10208: (
         403,
@@ -89,6 +93,33 @@ _ADVICE_BY_CODE: dict[int, tuple[int, str]] = {
         "recipient in Cloudflare first.",
     ),
 }
+#: Refusals of one recipient, not of the gateway: the send endpoint answers an
+#: address on the account's suppression list with HTTP 400 and 10205
+#: (``email.sending.error.email.recipient_suppressed``), not with the
+#: ``suppressed_recipients`` of an accepted request. The transport works.
+_RECIPIENT_CODES = frozenset({10205})
+#: Statuses that refuse the gateway itself -- its token, account or
+#: permissions -- so no later message goes out until an administrator acts.
+_SETTINGS_STATUSES = frozenset({401, 403, 404})
+
+
+def _refusal_failure(status: int, errors: Any) -> DeliveryFailure:
+    """Whose failure a refusal is: one recipient's, the settings', or the transport's."""
+    # Integers only: the answer is Cloudflare's, and deliver() never raises.
+    codes = (
+        {
+            error["code"]
+            for error in errors
+            if isinstance(error, dict) and isinstance(error.get("code"), int)
+        }
+        if isinstance(errors, list)
+        else set()
+    )
+    if codes & _RECIPIENT_CODES:
+        return "recipient"
+    if status in _SETTINGS_STATUSES:
+        return "settings"
+    return "transport"
 
 
 def _credentials() -> tuple[str, str]:
@@ -187,7 +218,7 @@ def deliver(message: EmailMessage) -> EmailDelivery:
     if not (account_id and token):
         logger.warning("Email not sent: Cloudflare Email Sending is not configured")
         return EmailDelivery(
-            False, "Cloudflare Email Sending needs both an account ID and an API token."
+            False, "Cloudflare Email Sending needs both an account ID and an API token.", "settings"
         )
 
     sender: dict[str, str] = {"address": settings.smtp_from_email}
@@ -220,6 +251,7 @@ def deliver(message: EmailMessage) -> EmailDelivery:
             False,
             f"The gateway could not reach Cloudflare's API ({type(exc).__name__}). Check that "
             "it can make outbound HTTPS requests to api.cloudflare.com.",
+            "transport",
         )
 
     try:
@@ -235,7 +267,11 @@ def deliver(message: EmailMessage) -> EmailDelivery:
             response.status_code,
             described,
         )
-        return EmailDelivery(False, _refusal_reason(response.status_code, errors, described))
+        return EmailDelivery(
+            False,
+            _refusal_reason(response.status_code, errors, described),
+            _refusal_failure(response.status_code, errors),
+        )
 
     result = envelope.get("result")
     if not isinstance(result, dict):
@@ -244,6 +280,7 @@ def deliver(message: EmailMessage) -> EmailDelivery:
         logger.info("Email sent successfully to %s", message.to_email)
         return EmailDelivery(True)
     # One recipient per request: accepted, but neither delivered nor queued.
+    failure: DeliveryFailure = "recipient"
     if result.get("permanent_bounces"):
         reason = "the address bounced permanently"
         advice = "Cloudflare accepted the message, but the recipient address bounced permanently."
@@ -256,8 +293,9 @@ def deliver(message: EmailMessage) -> EmailDelivery:
     else:
         reason = "Cloudflare reported neither delivery nor queueing"
         advice = "Cloudflare accepted the message but reported neither delivery nor queueing."
+        failure = "transport"
     logger.error("Cloudflare did not deliver email to %s: %s", message.to_email, reason)
-    return EmailDelivery(False, advice)
+    return EmailDelivery(False, advice, failure)
 
 
 def send(message: EmailMessage) -> bool:

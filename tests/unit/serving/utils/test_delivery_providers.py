@@ -253,3 +253,49 @@ def test_sms_provider_failure_is_returned_without_retry(monkeypatch):
 
     assert not sms.send_verification_sms("+12025550123", "123456")
     send.assert_called_once_with("+12025550123", "123456")
+
+
+def _sms_records(caplog) -> list:
+    return [r for r in caplog.records if getattr(r, "event", None) == delivery.DELIVERY_EVENT]
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_each_sms_attempt_is_reported_without_the_number_or_code(monkeypatch, caplog, sent):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+    monkeypatch.setattr(settings, "sms_auth_enabled", True)
+    monkeypatch.setattr(settings, "sms_provider", "example_sms")
+    delivery.register_sms_provider(
+        "example_sms", is_configured=lambda: True, send=Mock(return_value=sent)
+    )
+
+    sms.send_verification_sms("+12025550123", "123456")
+
+    [record] = _sms_records(caplog)
+    assert (record.delivery_channel, record.delivery_provider) == ("sms", "example_sms")
+    assert record.delivery_sent is sent
+    assert record.delivery_failure == (None if sent else "transport")
+    text = " ".join(str(value) for value in vars(record).values())
+    assert "2025550123" not in text and "123456" not in text
+
+
+def test_an_sms_provider_that_raises_is_reported_and_still_raises(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+    monkeypatch.setattr(settings, "sms_auth_enabled", True)
+    monkeypatch.setattr(settings, "sms_provider", "example_sms")
+    delivery.register_sms_provider(
+        "example_sms", is_configured=lambda: True, send=Mock(side_effect=RuntimeError("boom"))
+    )
+
+    with pytest.raises(RuntimeError):
+        sms.send_verification_sms("+12025550123", "123456")
+
+    [record] = _sms_records(caplog)
+    assert (record.delivery_sent, record.delivery_failure) == (False, "transport")
+
+
+def test_sms_turned_off_is_not_reported_as_a_delivery(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="serving.utils.delivery")
+    monkeypatch.setattr(settings, "sms_auth_enabled", False)
+
+    assert sms.send_verification_sms("+12025550123", "123456") is False
+    assert _sms_records(caplog) == []
