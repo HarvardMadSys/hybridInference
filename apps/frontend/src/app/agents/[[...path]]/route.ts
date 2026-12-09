@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
-import { guardProxiedAppHeaders } from '@/lib/utils/proxiedAppResponse';
+import { guardProxiedAppHeaders, staysUnderPrefix } from '@/lib/utils/proxiedAppResponse';
 
 const WEB_PREFIX = '/agents';
 const API_PREFIX = '/agents/api';
@@ -194,7 +194,7 @@ function foldInternalRedirect(
   }
 
   // Either service may redirect to the other, and a service may name itself on
-  // a different internal port. None of those Docker addresses may reach a
+  // a different internal port. None of those Docker addresses resolve in a
   // browser, so fold every known target back through its public prefix.
   const target = redirectTarget(redirect, selected, targets);
   if (!target) return null;
@@ -204,7 +204,11 @@ function foldInternalRedirect(
     target.publicPrefix === API_PREFIX
       ? `${API_PREFIX}${upstreamPath === '/' ? '/' : upstreamPath}`
       : upstreamPath;
-  return `${publicPath || '/'}${redirect.search}${redirect.hash}`;
+  // Only a path that stays under that prefix. Resolved, a Location such as
+  // `/agents/..//evil.example/` would fold to `//evil.example/`, which a
+  // browser reads as another site: see staysUnderPrefix.
+  if (!staysUnderPrefix(publicPath, target.publicPrefix)) return null;
+  return `${publicPath}${redirect.search}${redirect.hash}`;
 }
 
 function responseHeaders(

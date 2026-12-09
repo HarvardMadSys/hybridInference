@@ -23,7 +23,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { NextResponse, type NextRequest } from 'next/server';
 import { Agent, type Dispatcher } from 'undici';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
-import { guardProxiedAppHeaders } from '@/lib/utils/proxiedAppResponse';
+import { guardProxiedAppHeaders, staysUnderPrefix } from '@/lib/utils/proxiedAppResponse';
 
 const BACKEND_INTERNAL_URL = process.env.BUILT_BACKEND_INTERNAL_URL || 'http://backend:8080';
 const PGADMIN_INTERNAL_URL = process.env.PGADMIN_INTERNAL_URL || 'http://pgadmin:80';
@@ -191,8 +191,10 @@ function requestHeaders(request: NextRequest): Headers {
  * Matched on hostname rather than origin: the port pgAdmin names is not
  * necessarily the one we dial, because ProxyFix rebuilds its idea of the Host
  * from any x-forwarded-port it is given. Whatever port is on it, a URL naming
- * the upstream's own hostname is unreachable from a browser, so folding it is
- * always the right answer.
+ * the upstream's own hostname is unreachable from a browser, so it is folded
+ * -- as long as the path stays under pgAdmin's prefix. Resolved, a Location
+ * such as `/pgadmin/..//evil.example/` would fold to `//evil.example/`, which
+ * a browser reads as another site: see staysUnderPrefix.
  */
 function foldUpstreamRedirect(location: string): string | null {
   let parsed: URL;
@@ -202,6 +204,7 @@ function foldUpstreamRedirect(location: string): string | null {
     return null;
   }
   if (parsed.hostname !== new URL(PGADMIN_INTERNAL_URL).hostname) return null;
+  if (!staysUnderPrefix(parsed.pathname, PGADMIN_SCRIPT_NAME)) return null;
   return `${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 

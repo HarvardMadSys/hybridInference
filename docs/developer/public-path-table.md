@@ -134,11 +134,12 @@ a separate origin removes that shared authority.
   accept WebSocket upgrades. A WebSocket endpoint would need an upgrade-aware
   proxy in front of Next.js.
 - Hop-by-hop headers are removed, and redirects that name either internal
-  service are folded back through the public prefix. The agent's own cookies
-  pass both ways; the console's session cookie is never forwarded to it. A
-  cookie the agent sets under one of the console's names is dropped, and the
-  rest are confined to `/agents` (a `__Host-` cookie keeps the `Path=/` that
-  browsers require of it).
+  service are folded back through the public prefix; one whose path would leave
+  that prefix is relayed as the agent sent it. The agent's own cookies pass both
+  ways; the console's session cookie is never forwarded to it. A cookie the
+  agent sets under one of the console's names is dropped, and the rest are
+  confined to `/agents` (a `__Host-` cookie keeps the `Path=/` that browsers
+  require of it).
 - A response that sets no `X-Content-Type-Options` gets `nosniff`, and one that
   sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own values are kept.
   `Service-Worker-Allowed` is never relayed, so a service worker the agent
@@ -249,6 +250,8 @@ choices apply to any authenticated proxy written as a route handler:
 - **Fold upstream-absolute redirects back to paths.** Werkzeug builds absolute
   redirects from the internal container name, which no browser can resolve;
   `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname.
+  Only a path under `/pgadmin` replaces the original: resolving dot segments can
+  leave one that starts with `//`, which a browser reads as another site.
 - **Redirect with a bare path.** Behind a tunnel the app sees its bind address as
   `Host`, so an absolute URL would point at `https://0.0.0.0:3001/...`. The
   handler writes `Location` itself, because `NextResponse.redirect()` accepts

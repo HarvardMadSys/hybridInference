@@ -365,6 +365,60 @@ describe('/agents runtime proxy', () => {
     },
   );
 
+  // Resolving dot segments can leave a path that starts with two slashes,
+  // which a browser reads as another site: `/agents/..//evil.example/` stays
+  // on this one as the agent sent it, but folded to `//evil.example/` it would
+  // leave. Whatever would not fold to a path under its public prefix is
+  // relayed as is.
+  it.each([
+    ['/agents/login', '/agents/..//evil.example/'],
+    ['/agents/login', '/agents/%2e%2e//evil.example/'],
+    ['/agents/login', '/agents/x/../..//evil.example/'],
+    ['/agents/login', '..//evil.example/'],
+    ['/agents/login', '/agents/../\\evil.example/'],
+    ['/agents/login', 'http://agent-web:3000//evil.example/x'],
+    ['/agents/login', 'http://agent-web:9999/agents/..//evil.example/'],
+    ['/agents/api/v1/jobs/job-1', 'http://agent-web:3000/agents/..//evil.example/'],
+  ])(
+    'never folds a redirect from %s to %s into an address on another site',
+    async (path, location) => {
+      stubFetch(() => new Response(null, { status: 303, headers: { location } }));
+
+      const response = await GET(request(path));
+
+      const relayed = response.headers.get('location') ?? '';
+      expect(relayed).toBe(location);
+      expect(new URL(relayed, `https://freeinference.org${path}`).hostname).not.toBe(
+        'evil.example',
+      );
+    },
+  );
+
+  it('never folds the web app’s base path into an address on another site', async () => {
+    vi.stubEnv('AGENT_WEB_INTERNAL_URL', 'http://agent-web:3000/base');
+    stubFetch(
+      () => new Response(null, { status: 303, headers: { location: '/base//evil.example/' } }),
+    );
+
+    const response = await GET(request('/agents/login'));
+
+    expect(response.headers.get('location')).toBe('/base//evil.example/');
+  });
+
+  it('folds a web app redirect only to a path under /agents', async () => {
+    stubFetch(
+      () =>
+        new Response(null, {
+          status: 307,
+          headers: { location: 'http://agent-web:3000/elsewhere' },
+        }),
+    );
+
+    const response = await GET(request('/agents/login'));
+
+    expect(response.headers.get('location')).toBe('http://agent-web:3000/elsewhere');
+  });
+
   it('passes the first SSE chunk through before the delayed second chunk exists', async () => {
     vi.useFakeTimers();
     const encoder = new TextEncoder();

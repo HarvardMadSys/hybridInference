@@ -27,3 +27,19 @@ export function guardProxiedAppHeaders(headers: Headers): void {
   if (!headers.has('x-content-type-options')) headers.set('x-content-type-options', 'nosniff');
   if (!headers.has('x-frame-options')) headers.set('x-frame-options', 'SAMEORIGIN');
 }
+
+/**
+ * Whether a path the console folded out of an app's redirect may replace the
+ * app's own Location: only one under `prefix`, the app's public prefix.
+ *
+ * Folding resolves the app's Location, dot segments included, and resolving
+ * can leave a path that starts with two slashes, or a slash and a backslash:
+ * `/pgadmin/..//evil.example/` becomes `//evil.example/`. A browser reads that
+ * as an address on another site, although the Location the app sent stayed on
+ * this one. A path like that, or any other outside the prefix, is not folded;
+ * the app's Location is relayed as it was.
+ */
+export function staysUnderPrefix(path: string, prefix: string): boolean {
+  if (/^[/\\]{2}/.test(path)) return false;
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
