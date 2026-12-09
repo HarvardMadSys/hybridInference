@@ -312,6 +312,136 @@ export async function getUsage(period: 'today' | 'month' | 'all' = 'today'): Pro
   return jsonOrThrow<UsageStats>(resp);
 }
 
+/** The last 7 or 30 UTC days, today the last. */
+export type UsageActivityPeriod = '7d' | '30d';
+
+/** One UTC day of the account's usage, with the figures `/user/usage` reports. */
+export interface UsageActivityDay {
+  currency?: 'USD' | 'CNY';
+  /** The UTC midnight that starts the day. */
+  bucket: string;
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number | null;
+  reasoning_tokens_known_requests?: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** The totals of a span of days: the figures `/user/usage` reports. */
+export interface UsageActivityTotals {
+  currency?: 'USD' | 'CNY';
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number | null;
+  reasoning_tokens_known_requests?: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** A group of the breakdown's requests: how they ended, and their tokens and cost. */
+export interface UsageActivityUsage {
+  currency?: 'USD' | 'CNY';
+  requests: number;
+  /** Ended below status 400. */
+  ok: number;
+  /** Ended at status 400 or above, model-queued answers excepted. */
+  failed: number;
+  /** The model was waiting for capacity and nothing ran ("model queued"). */
+  queued: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  /** Input tokens served from the prompt cache; part of `prompt_tokens`. */
+  cached_tokens: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** One model of the breakdown: the requests that asked for it, and how they ended. */
+export interface UsageActivityModel extends UsageActivityUsage {
+  model_id: string;
+  /** Mean latency of the OK requests; null when none recorded one. */
+  avg_latency_ms?: number | null;
+  /** Mean time to first token of the OK requests that streamed; null for none. */
+  avg_ttft_ms?: number | null;
+  /** Median latency of the OK requests; null when none recorded one. */
+  p50_latency_ms?: number | null;
+  /**
+   * Median output speed of the OK streams, in tokens a second after the first;
+   * null when none decoded long enough to measure one.
+   */
+  output_tokens_per_sec?: number | null;
+}
+
+/** The requests made with one API key, without any, or with keys the account no longer has. */
+export interface UsageActivityKey extends UsageActivityUsage {
+  source: 'key' | 'no_key' | 'other';
+  /** For `source` key: the key's prefix. */
+  key_prefix?: string | null;
+  name?: string | null;
+  /** For `source` key: whether the key is still active. */
+  active?: boolean | null;
+}
+
+/** How many of the breakdown's failed requests ended with one status. */
+export interface UsageActivityFailure {
+  status_code: number;
+  requests: number;
+}
+
+/** How the period's newest requests ended, their speed, and the models and API keys they used. */
+export interface UsageActivityBreakdown {
+  /** The requests covered: `ok`, `failed` and `queued` add up to it. */
+  requests: number;
+  ok: number;
+  failed: number;
+  queued: number;
+  /** The most requests a breakdown covers: the period's newest. */
+  window: number;
+  /** The period had more requests than `window`: the breakdown covers its newest. */
+  capped: boolean;
+  avg_latency_ms?: number | null;
+  avg_ttft_ms?: number | null;
+  /** The OK requests' median and 95th percentile latency. */
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  /** The OK streams' median and 95th percentile time to first token. */
+  p50_ttft_ms?: number | null;
+  p95_ttft_ms?: number | null;
+  /** The highest cost first, then the most requests. */
+  models: UsageActivityModel[];
+  /** The highest cost first, then the most requests. */
+  keys?: UsageActivityKey[];
+  /** The failed requests' statuses, the commonest first; model-queued answers are not failures. */
+  failures?: UsageActivityFailure[];
+}
+
+export interface UsageActivity {
+  period: UsageActivityPeriod;
+  /** Every UTC day of the period, oldest first, quiet days included. */
+  days: UsageActivityDay[];
+  /**
+   * The totals of as many UTC days before the period, to compare with. Null
+   * when the gateway could not read them in time.
+   */
+  previous?: UsageActivityTotals | null;
+  /** Null when the gateway could not read it in time; the days are there all the same. */
+  breakdown: UsageActivityBreakdown | null;
+}
+
+/** The account's usage day by day over a period, and a breakdown of its requests. */
+export async function getUsageActivity(period: UsageActivityPeriod = '7d'): Promise<UsageActivity> {
+  const params = new URLSearchParams({ period });
+  const resp = await fetchWithAuth(API_BASE, `/user/usage/activity?${params.toString()}`);
+  return jsonOrThrow<UsageActivity>(resp);
+}
+
 export async function updateProfile(data: {
   user_name?: string;
   avatar_url?: string | null;

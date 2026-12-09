@@ -307,3 +307,28 @@ describe('UsageStats data policy', () => {
     expect(screen.queryByText(/open-sourced/)).not.toBeInTheDocument();
   });
 });
+
+describe('UsageStats monthly limit', () => {
+  it('shows the month against its limit when the gateway reports one', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: {
+        ...baseStats,
+        quota: { ...baseStats.quota, monthly_limit_usd: 50, spent_month_usd: 12.3 },
+      },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.getByText('This month: $12.30 of $50.00 used')).toBeInTheDocument();
+  });
+
+  it('says nothing of a month without a limit', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, spent_month_usd: 12.3 } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.queryByText(/This month:/)).not.toBeInTheDocument();
+  });
+});
