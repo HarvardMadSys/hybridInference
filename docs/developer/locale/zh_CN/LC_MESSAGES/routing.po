@@ -1882,6 +1882,23 @@ msgstr ""
 "无法确认，因此不能把路由指向那里。被拒绝的确认（管理令牌、错误的密码、尝试次数过多）会作为失败的 "
 "`routing.provider_routes.verify` 记入审计日志，但不记录密码；仅提示确认的 `403` 不会记录。"
 
+#: ../developer/routing.md:730
+msgid ""
+"Two other writes need the same confirmation. Creating a model with a "
+"`required_role` other than `admin` opens it to accounts other than "
+"administrators, as changing who may use a model does; when its route "
+"would also send the keys somewhere new, one confirmation covers both. "
+"Deleting a catalog model's last route, with `POST "
+".../provider-route-removals/{model_id}/{route_id}` or `DELETE "
+".../provider-route-candidates/{model_id}/{route_id}`, takes the model out "
+"of `MODEL_CATALOG` with its overrides, its required role among them; the "
+"optional body carries the `password`. A refused confirmation is audited "
+"as a failed `routing.provider_routes.model.create` or "
+"`routing.provider_routes.model.delete`. The last route of a model created "
+"in Admin is deleted without one."
+msgstr ""
+"另有两类写操作需要同样的确认。创建 `required_role` 不是 `admin` 的模型，会让管理员以外的账户也能使用它，与修改谁可以使用某个模型相同；如果它的路由还会把密钥发送到新的地方，一次确认即可同时覆盖两者。用 `POST .../provider-route-removals/{model_id}/{route_id}` 或 `DELETE .../provider-route-candidates/{model_id}/{route_id}` 删除模型目录中某个模型的最后一条路由，会把该模型连同其覆盖设置（包括所需角色）一起移出 `MODEL_CATALOG`；可选的请求体携带 `password`。被拒绝的确认会作为失败的 `routing.provider_routes.model.create` 或 `routing.provider_routes.model.delete` 记入审计日志。在 Admin 中创建的模型，删除其最后一条路由无需确认。"
+
 #: ../developer/routing.md:714
 msgid ""
 "See [Runtime configuration from the admin console](configuration.md"

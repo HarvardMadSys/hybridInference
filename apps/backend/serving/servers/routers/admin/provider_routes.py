@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import aiohttp
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.model_router_registry import StaleRouterStrategyChangeError
@@ -67,6 +67,7 @@ from serving.schemas_admin import (
     ProviderRouteApiKeyRef,
     ProviderRouteItem,
     ProviderRouteOption,
+    RemoveProviderRouteRequest,
     RouteCapabilitiesItem,
     RouteCapabilityEdit,
     RouteEffortPresetItem,
@@ -91,7 +92,10 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.registry import _make_adapter, _make_provider_id, parse_openrouter_kind
-from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.servers.routers.admin.reauthentication import (
+    ask_then_confirm_administrator,
+    confirm_administrator,
+)
 from serving.servers.routewise_compat import (
     EnvelopeNotCalibratedError,
     apply_routewise_settings_to_router,
@@ -4321,6 +4325,33 @@ async def _verify_dry_run(
     await _audited_check(op_store, actor, model_id=model_id, route_id=route_id, prepared=prepared)
 
 
+#: What a save that would send a provider's keys somewhere new asks to confirm.
+#: Like every action raised to the console, it names no provider, model or
+#: host: the console tells the request for a confirmation by its error code,
+#: which a message matching another code's words would hide.
+_KEYS_ELSEWHERE = "Sending the provider's stored API keys where none of its routes sends them"
+#: What creating a model accounts other than administrators may use asks to confirm.
+_MODEL_FOR_OTHER_ACCOUNTS = "Creating a model that accounts other than administrators may use"
+#: What removing a catalog model with its last route asks to confirm.
+_CATALOG_MODEL_REMOVAL = "Removing a model from the model catalog with its last route"
+
+
+@dataclass(frozen=True, slots=True)
+class _AlsoConfirm:
+    """A change a route save makes beyond the route, which the administrator confirms.
+
+    It is confirmed together with the keys' new address when the route needs
+    that too, since a fresh single sign-on confirms one change only.
+    """
+
+    #: What the administrator is asked to confirm, in fixed words.
+    action: str
+    #: The audit action a refused confirmation is recorded as, failed.
+    audited_as: str
+    #: What that record holds, beside the error.
+    details: dict[str, Any]
+
+
 async def _verify_for_save(
     request: Request,
     op_store,
@@ -4330,6 +4361,7 @@ async def _verify_for_save(
     route_id: str | None,
     prepared: PreparedRouteUpdate | PreparedRouteCandidate,
     password: str | None,
+    also_confirm: _AlsoConfirm | None = None,
 ) -> None:
     """Check the route a save writes against its upstream before anything is saved.
 
@@ -4349,6 +4381,10 @@ async def _verify_for_save(
     ``ADMIN_CONFIRMATION_REQUIRED``, or a code the session owes -- is the
     console's ordinary way to a confirmed save and is not audited.
 
+    *also_confirm* is a change the save makes beyond the route, which needs
+    the same confirmation wherever the keys go: one confirmation covers both,
+    and a refused one is audited as that change's action too.
+
     Raises:
         AdminConfirmationRequiredError: 403, asking the signed-in administrator
             to confirm.
@@ -4356,25 +4392,40 @@ async def _verify_for_save(
             confirmation; 400 when the upstream refuses the check.
         TwoFactorRequiredError: 403 when the session owes a code.
     """
-    if not await _keys_go_to(op_store, prepared):
-        # No provider name or host in it: the console tells this refusal by its
-        # error code, which a message matching another code's words would hide.
-        action = "Sending the provider's stored API keys where none of its routes sends them"
+    keys_elsewhere = not await _keys_go_to(op_store, prepared)
+    if keys_elsewhere or also_confirm is not None:
+        if also_confirm is None:
+            action = _KEYS_ELSEWHERE
+        elif keys_elsewhere:
+            action = f"{also_confirm.action}, and {_KEYS_ELSEWHERE[0].lower()}{_KEYS_ELSEWHERE[1:]}"
+        else:
+            action = also_confirm.action
         if password is None and get_admin_user_id(request) is not None:
             raise AdminConfirmationRequiredError(action)
         try:
             await confirm_administrator(request, op_store, password or None, action=action)
         except HTTPException as exc:
             # The admin token, a wrong password, too many attempts: nothing was
-            # sent, but the attempt to send the keys somewhere new is on record.
-            await _audit_check(
-                op_store,
-                actor,
-                model_id=model_id,
-                route_id=route_id,
-                prepared=prepared,
-                error=f"the confirmation was refused (HTTP {exc.status_code})",
-            )
+            # sent or saved, but the attempt is on record.
+            error = f"the confirmation was refused (HTTP {exc.status_code})"
+            if keys_elsewhere:
+                await _audit_check(
+                    op_store,
+                    actor,
+                    model_id=model_id,
+                    route_id=route_id,
+                    prepared=prepared,
+                    error=error,
+                )
+            if also_confirm is not None:
+                await log_admin_action(
+                    op_store,
+                    action=also_confirm.audited_as,
+                    actor=actor,
+                    target=AuditTarget.model(model_id),
+                    details={**also_confirm.details, "error": error},
+                    success=False,
+                )
             raise
     await _audited_check(op_store, actor, model_id=model_id, route_id=route_id, prepared=prepared)
 
@@ -5283,6 +5334,12 @@ async def create_provider_route_model(
     """Create a DB-backed runtime model with its first provider route.
 
     Its route is checked against the upstream first (:func:`_verify_for_save`).
+    A model whose ``required_role`` lets accounts other than administrators use
+    it is confirmed by the signed-in administrator first, as changing who may
+    use a model is (``PATCH /admin/models/{model_id}/visibility``): otherwise
+    removing a model's last route and creating it again would widen who may
+    use it unconfirmed. ``ADMIN_TOKEN`` cannot confirm, so it creates only
+    admin-only models.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -5303,6 +5360,21 @@ async def create_provider_route_model(
         route_id=candidate.route_id,
         prepared=candidate,
         password=payload.password,
+        also_confirm=(
+            None
+            if payload.required_role == "admin"
+            else _AlsoConfirm(
+                action=_MODEL_FOR_OTHER_ACCOUNTS,
+                audited_as="routing.provider_routes.model.create",
+                details={
+                    "model_id": model_id,
+                    "required_role": payload.required_role,
+                    "route_id": candidate.route_id,
+                    "upstream_provider": candidate.upstream_provider,
+                    "base_url": candidate.base_url,
+                },
+            )
+        ),
     )
 
     installed = False
@@ -6689,13 +6761,20 @@ async def delete_provider_route_override(
     response_model=ListProviderRoutesResponse,
 )
 async def delete_provider_route_candidate(
+    request: Request,
     model_route_path: str,
+    payload: RemoveProviderRouteRequest | None = Body(None),
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ListProviderRoutesResponse:
-    """Delete a DB-backed runtime provider route candidate."""
+    """Delete a DB-backed runtime provider route candidate.
+
+    When it is the last live route of a catalog model, the model leaves the
+    model catalog with it, which the signed-in administrator confirms first
+    (:func:`_remove_config_model_locked`): ``password`` in the optional body.
+    """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
@@ -6720,6 +6799,7 @@ async def delete_provider_route_candidate(
             # catalog entry is what a restart would serve, so it has to go too.
             await _finish_router_transition_on_cancellation(
                 _remove_config_model_locked(
+                    request,
                     services,
                     op_store,
                     model_id=model_id,
@@ -6727,6 +6807,7 @@ async def delete_provider_route_candidate(
                     route_id=route_id,
                     admin_id=admin_id,
                     actor=actor,
+                    password=payload.password if payload is not None else None,
                 )
             )
             return _gone_model_response(services, model_id)
@@ -7354,6 +7435,7 @@ def _config_model_setting_keys(model_id: str) -> tuple[str, ...]:
 
 
 async def _remove_config_model_locked(
+    request: Request,
     services,
     op_store,
     *,
@@ -7362,14 +7444,40 @@ async def _remove_config_model_locked(
     route_id: str,
     admin_id: str,
     actor: AuditActor,
+    password: str | None,
 ) -> None:
     """Remove a catalog model from the stored catalog and from this process.
 
-    The caller holds the model's transition lock. The catalog is updated
-    first, and a refusal leaves the model serving. Once the catalog no longer
-    lists it, the live model is dropped even when a later cleanup fails, so a
+    The caller holds the model's transition lock. The removal rewrites
+    ``MODEL_CATALOG`` and deletes the model's overrides, its required role
+    among them, so the signed-in administrator confirms it first
+    (:func:`ask_then_confirm_administrator`): a request without ``password``
+    is asked for one, and ``ADMIN_TOKEN``, which cannot confirm, is refused.
+    A refused confirmation is audited as a failed
+    ``routing.provider_routes.model.delete``. The catalog is updated next,
+    and a refusal leaves the model serving. Once the catalog no longer lists
+    it, the live model is dropped even when a later cleanup fails, so a
     removal that was saved is not left serving until restart.
     """
+    try:
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=_CATALOG_MODEL_REMOVAL
+        )
+    except HTTPException as exc:
+        await log_admin_action(
+            op_store,
+            action="routing.provider_routes.model.delete",
+            actor=actor,
+            target=AuditTarget.model(model_id),
+            details={
+                "model_id": model_id,
+                "route_id": route_id,
+                "source": "config",
+                "error": f"the confirmation was refused (HTTP {exc.status_code})",
+            },
+            success=False,
+        )
+        raise
     await _remove_model_from_catalog(model_id, updated_by=admin_id)
     setting_keys = _config_model_setting_keys(model_id)
 
@@ -7459,7 +7567,9 @@ async def retire_models_removed_from_catalog(services) -> None:
     response_model=ListProviderRoutesResponse,
 )
 async def remove_config_provider_route(
+    request: Request,
     model_route_path: str,
+    payload: RemoveProviderRouteRequest | None = Body(None),
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
@@ -7471,9 +7581,11 @@ async def remove_config_provider_route(
     mark: the catalog is not edited, and Restore brings the route back with
     its edits and weight. (Reset is different: it discards the edit and keeps
     the route.) Deleting the model's last route removes the model from the
-    stored catalog. It stops serving now and is not registered on the next
-    start, which is what lets a deployment stop shipping a model file.
-    Runtime-added routes are deleted as candidates instead.
+    stored catalog, once the signed-in administrator confirms it
+    (``password`` in the optional body; :func:`_remove_config_model_locked`).
+    It stops serving now and is not registered on the next start, which is
+    what lets a deployment stop shipping a model file. Runtime-added routes
+    are deleted as candidates instead.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -7492,6 +7604,7 @@ async def remove_config_provider_route(
             )
         if len(entries) == 1:
             await _remove_config_model_locked(
+                request,
                 services,
                 op_store,
                 model_id=model_id,
@@ -7499,6 +7612,7 @@ async def remove_config_provider_route(
                 route_id=route_id,
                 admin_id=admin_id,
                 actor=actor,
+                password=payload.password if payload is not None else None,
             )
             return _gone_model_response(services, model_id)
         if _offload_route_id(services, model_id) == route_id:

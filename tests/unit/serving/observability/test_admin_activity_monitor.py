@@ -280,6 +280,36 @@ def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, d
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "free"},
+            "created a model that accounts other than administrators may use",
+        ),
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "internal"},
+            "created a model that accounts other than administrators may use",
+        ),
+        # Removing a model drops its overrides, the required role among them.
+        (
+            "routing.provider_routes.model.delete",
+            {"model_id": "m", "route_id": "m:local-8010", "source": "config"},
+            "removed a model",
+        ),
+        (
+            "routing.provider_routes.model.delete",
+            {"model_id": "m", "route_id": "m:openrouter-api", "upstream_provider": "openrouter"},
+            "removed a model",
+        ),
+    ],
+)
+def test_changing_who_may_use_a_model_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key", "site_update_create"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None

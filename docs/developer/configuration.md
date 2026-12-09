@@ -199,8 +199,10 @@ below.
 
 Saving a route whose base URL would send the provider's stored keys to a host,
 port or scheme none of its routes uses asks you to confirm first, with a code,
-your password or a new single sign-on, as for the other guarded changes. See
-[Routing](routing.md#api-endpoints).
+your password or a new single sign-on, as for the other guarded changes. So do
+creating a model whose visibility is wider than admins only, and deleting a
+catalog model's last route, which takes the model out of the model catalog with
+its required role. See [Routing](routing.md#api-endpoints).
 
 The **Reasoning effort levels** summary shows the route's client choices and
 where they come from. **Advanced mapping** changes what each public level sends

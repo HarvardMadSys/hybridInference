@@ -4303,8 +4303,9 @@ async def test_post_provider_route_candidate_persists_pricing_for_runtime_model(
 
 
 @pytest.mark.asyncio
-async def test_post_provider_route_model_accepts_explicit_required_role(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_post_provider_route_model_accepts_explicit_required_role(console_admin):
+    """A role below admin is the signed-in administrator's, confirmed with the password."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
 
     response = await client.post(
@@ -4313,6 +4314,7 @@ async def test_post_provider_route_model_accepts_explicit_required_role(admin_cl
             "model_id": "deepseek-v4-flash",
             "strategy": "fixed",
             "required_role": "free",
+            "password": ADMIN_PASSWORD,
             "route_type": "on_demand",
             "upstream_provider": "openrouter",
             "openrouter_provider": "parasail",
@@ -4334,13 +4336,13 @@ async def test_post_provider_route_model_accepts_explicit_required_role(admin_cl
                 "model_router_strategy:deepseek-v4-flash",
                 "fixed",
                 "string",
-                "admin-token",
+                "admin@example.com",
             ),
             call(
                 "model_required_role:deepseek-v4-flash",
                 "free",
                 "string",
-                "admin-token",
+                "admin@example.com",
             ),
         ]
     )
@@ -8322,9 +8324,14 @@ async def test_a_failed_disable_leaves_the_route_enabled(admin_client):
     provider_routes.log_admin_action.assert_not_awaited()
 
 
-async def _remove(client, route_id: str, model_id: str = "minimax-fast"):
+async def _remove(
+    client, route_id: str, model_id: str = "minimax-fast", *, password: str | None = None
+):
+    """Delete a config route; *password* confirms removing the model with its last route."""
     return await client.post(
-        f"/admin/routing/provider-route-removals/{model_id}/{route_id}", headers=AUTH
+        f"/admin/routing/provider-route-removals/{model_id}/{route_id}",
+        json=None if password is None else {"password": password},
+        headers=AUTH,
     )
 
 
@@ -8528,8 +8535,8 @@ def _share_minimax_alias(route_executor) -> None:
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog()
     store = await _store_catalog(document)
@@ -8544,7 +8551,7 @@ async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog
     op_store.delete_runtime_model_state.assert_not_awaited()
     _share_minimax_alias(route_executor)
 
-    response = await _remove(client, DEEPINFRA)
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 200, response.text
     assert response.json()["model_id"] == "minimax-fast"
@@ -8574,8 +8581,8 @@ async def test_deleting_the_last_config_route_removes_the_model_from_the_catalog
 
 
 @pytest.mark.asyncio
-async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, monkeypatch):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_a_concurrent_catalog_edit_keeps_the_model_serving(console_admin, monkeypatch):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog()
     store = await _store_catalog(document)
@@ -8590,7 +8597,7 @@ async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, m
 
     monkeypatch.setattr("serving.config.app_config.update", refuse)
 
-    response = await _remove(client, DEEPINFRA)
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 409, response.text
     assert response.json()["detail"] == "The configuration changed since it was loaded."
@@ -8601,15 +8608,15 @@ async def test_a_concurrent_catalog_edit_keeps_the_model_serving(admin_client, m
 
 
 @pytest.mark.asyncio
-async def test_a_catalog_removal_without_storage_leaves_the_model_serving(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_a_catalog_removal_without_storage_leaves_the_model_serving(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog()
     store = await _store_catalog(document, attach=False)
     assert (await _remove(client, CHUTES)).status_code == 200
     assert (await _remove(client, FEATHERLESS)).status_code == 200
 
-    response = await _remove(client, DEEPINFRA)
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 503, response.text
     assert response.json()["detail"] == (
@@ -8622,16 +8629,17 @@ async def test_a_catalog_removal_without_storage_leaves_the_model_serving(admin_
 
 @pytest.mark.asyncio
 async def test_deleting_the_last_route_still_removes_a_model_absent_from_the_catalog(
-    admin_client,
+    console_admin,
 ):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     document = _minimax_catalog(include_minimax=False)
     store = await _store_catalog(document)
     assert (await _remove(client, CHUTES)).status_code == 200
     assert (await _remove(client, FEATHERLESS)).status_code == 200
 
-    response = await _remove(client, DEEPINFRA)
+    # The model's required role and other overrides still go: it is confirmed.
+    response = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
 
     assert response.status_code == 200, response.text
     assert response.json()["routes"] == []
@@ -8642,8 +8650,8 @@ async def test_deleting_the_last_route_still_removes_a_model_absent_from_the_cat
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+async def test_deleting_the_last_runtime_candidate_removes_its_config_model(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
     _RouteStateTable(client, op_store, route_executor)
     _CandidateTable(op_store)
     document = _minimax_catalog()
@@ -8655,8 +8663,10 @@ async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admi
     assert _stored_document(store) == document
     assert _live_route_ids(route_executor) == [MINIMAX_ROUTE_ID]
 
-    response = await client.delete(
+    response = await client.request(
+        "DELETE",
         f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}",
+        json={"password": ADMIN_PASSWORD},
         headers=AUTH,
     )
 
@@ -8668,6 +8678,231 @@ async def test_deleting_the_last_runtime_candidate_removes_its_config_model(admi
     assert provider_routes.log_admin_action.await_args_list[-1].kwargs["details"]["source"] == (
         "config"
     )
+
+
+# --- a model other accounts may use, or a catalog model's removal, is confirmed --
+
+#: A model's first route, at a host OpenRouter's keys already go to.
+OPEN_MODEL = {
+    "model_id": "deepseek-v4-flash",
+    "strategy": "fixed",
+    "route_type": "on_demand",
+    "upstream_provider": "openrouter",
+    "openrouter_provider": "parasail",
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_id": "db-openrouter",
+    "provider_model_id": "deepseek/deepseek-v4-flash",
+    "pricing": RUNTIME_PRICING,
+    "capabilities": RUNTIME_CAPABILITIES,
+}
+
+
+async def _create_open_model(client, op_store, required_role: str, **body: Any):
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    return await client.post(
+        "/admin/routing/provider-route-models",
+        json={**OPEN_MODEL, "required_role": required_role, **body},
+        headers=AUTH,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required_role", ["free", "pro", "internal"])
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_creates_no_model_other_accounts_may_use(
+    admin_client, required_role, password
+):
+    """Who may use a model is confirmed, so removing a model and creating it again
+    cannot widen it unconfirmed; the admin token cannot confirm."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    provider_routes.log_admin_action.reset_mock()
+    body = {} if password is None else {"password": password}
+
+    response = await _create_open_model(client, op_store, required_role, **body)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+    # The refused attempt is on record as the model it would have created.
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert refused["action"] == "routing.provider_routes.model.create"
+    assert refused["success"] is False
+    assert refused["details"]["required_role"] == required_role
+    assert refused["details"]["error"] == "the confirmation was refused (HTTP 403)"
+    assert provider_routes.log_admin_action.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_the_admin_token_still_creates_an_admin_only_model(admin_client):
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+
+    response = await _create_open_model(client, op_store, "admin")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
+
+
+@pytest.mark.asyncio
+async def test_a_model_other_accounts_may_use_is_asked_for_then_created(console_admin):
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+
+    asked = await _create_open_model(client, op_store, "free")
+
+    # Asked before any proof is checked or the route is tried.
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Creating a model that accounts other than administrators may use needs"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+    wrong = await _create_open_model(client, op_store, "free", password=WRONG_PASSWORD)
+
+    assert wrong.status_code == 400, wrong.text
+    verify_mock.assert_not_awaited()
+    assert "deepseek-v4-flash" not in route_executor.routes
+
+    created = await _create_open_model(client, op_store, "free", password=ADMIN_PASSWORD)
+
+    assert created.status_code == 200, created.text
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "free"
+    op_store.set_setting.assert_any_await(
+        "model_required_role:deepseek-v4-flash", "free", "string", "admin@example.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_confirmation_covers_the_role_and_the_keys_new_address(console_admin):
+    """A fresh single sign-on confirms one change, so the save asks once for both."""
+    client, op_store, route_executor, _fake_routewise, verify_mock = console_admin
+
+    asked = await _create_open_model(client, op_store, "pro", base_url=NEW_HOST_URL)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Creating a model that accounts other than administrators may use, and sending the "
+        "provider's stored API keys where none of its routes sends them needs"
+    )
+
+    created = await _create_open_model(
+        client, op_store, "pro", base_url=NEW_HOST_URL, password=ADMIN_PASSWORD
+    )
+
+    assert created.status_code == 200, created.text
+    assert op_store.get_user_by_id.await_count == 1
+    verify_mock.assert_awaited_once()
+    assert route_executor.routes["deepseek-v4-flash"].required_role == "pro"
+
+
+async def _down_to_its_last_catalog_route(client, op_store, route_executor):
+    """minimax-fast, a model of the stored catalog, with only DEEPINFRA left."""
+    _RouteStateTable(client, op_store, route_executor)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+    for route_id in (CHUTES, FEATHERLESS):
+        assert (await _remove(client, route_id)).status_code == 200
+    provider_routes.log_admin_action.reset_mock()
+    return document, store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_cannot_remove_a_catalog_model(admin_client, password):
+    """Its last route takes the model out of MODEL_CATALOG, with its required role."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    document, store = await _down_to_its_last_catalog_route(client, op_store, route_executor)
+
+    response = await _remove(client, DEEPINFRA, password=password)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert refused["action"] == "routing.provider_routes.model.delete"
+    assert refused["success"] is False
+    assert refused["details"] == {
+        "model_id": "minimax-fast",
+        "route_id": DEEPINFRA,
+        "source": "config",
+        "error": "the confirmation was refused (HTTP 403)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_removing_a_catalog_model_is_asked_for_then_confirmed(console_admin):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = console_admin
+    document, store = await _down_to_its_last_catalog_route(client, op_store, route_executor)
+
+    asked = await _remove(client, DEEPINFRA)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(
+        "Removing a model from the model catalog with its last route needs"
+    )
+    op_store.get_user_by_id.assert_not_awaited()
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert _stored_document(store) == document
+    provider_routes.log_admin_action.assert_not_awaited()
+
+    wrong = await _remove(client, DEEPINFRA, password=WRONG_PASSWORD)
+
+    assert wrong.status_code == 400, wrong.text
+    assert DEEPINFRA in _live_route_ids(route_executor)
+    assert provider_routes.log_admin_action.await_args.kwargs["success"] is False
+
+    removed = await _remove(client, DEEPINFRA, password=ADMIN_PASSWORD)
+
+    assert removed.status_code == 200, removed.text
+    assert "minimax-fast" not in route_executor.routes
+    assert [model["id"] for model in _stored_document(store)["models"]] == ["keep-me"]
+    op_store.delete_runtime_model_state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_removing_a_catalog_models_last_runtime_route_is_confirmed(admin_client):
+    """The runtime route is all the catalog model has left: deleting it removes the model."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _RouteStateTable(client, op_store, route_executor)
+    _CandidateTable(op_store)
+    document = _minimax_catalog()
+    store = await _store_catalog(document)
+    await _add_minimax_runtime_route(client, op_store)
+    for route_id in (CHUTES, FEATHERLESS, DEEPINFRA):
+        assert (await _remove(client, route_id)).status_code == 200
+    path = f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}"
+
+    refused = await client.request("DELETE", path, json={"password": "anything"}, headers=AUTH)
+
+    assert refused.status_code == 403, refused.text
+    assert _live_route_ids(route_executor) == [MINIMAX_ROUTE_ID]
+    assert _stored_document(store) == document
+    op_store.delete_runtime_model_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_models_last_route_is_deleted_unconfirmed(admin_client):
+    """No catalog to rewrite; creating it again is what a role would need confirmed."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _CandidateTable(op_store)
+    assert (await _create_open_model(client, op_store, "admin")).status_code == 200
+    [route_id] = _live_route_ids(route_executor, "deepseek-v4-flash")
+
+    response = await client.delete(
+        f"/admin/routing/provider-route-candidates/deepseek-v4-flash/{route_id}", headers=AUTH
+    )
+
+    assert response.status_code == 200, response.text
+    assert "deepseek-v4-flash" not in route_executor.routes
 
 
 @pytest.mark.asyncio

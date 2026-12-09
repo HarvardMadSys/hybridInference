@@ -17,9 +17,10 @@ sends up to two cards to the configured Slack or WeCom channel
 * **Dangerous administrator actions** (``admin_dangerous_action``): an audited
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
   role it did not have, a change to a setting in :data:`SENSITIVE_SETTINGS`
-  or to a secret one, a model created or a route pointed at a new target, or
-  an experiment started or widened, or experiments turned on or their limits
-  raised, by an administrator or the admin token. Refused attempts count too.
+  or to a secret one, a model created or removed or a route pointed at a new
+  target, or an experiment started or widened, or experiments turned on or
+  their limits raised, by an administrator or the admin token. Refused
+  attempts count too.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -124,6 +125,8 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     # Where a model's requests, and the provider's keys with them, are sent.
     "routing.provider_routes.update": "pointed a catalog route at a new target",
     "routing.provider_routes.candidate.create": "added a route to a model",
+    # With its overrides, its required role among them.
+    "routing.provider_routes.model.delete": "removed a model",
     "alerts.mute": "muted an alert type",
     "alerts.snooze": "snoozed all alerts",
     "login_events.purge": "purged sign-in records",
@@ -303,6 +306,8 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
             return None
         return f"gave an account the {role} role"
     if action == _MODEL_CREATE:
+        if details.get("required_role", "admin") != "admin":
+            return "created a model that accounts other than administrators may use"
         return "created a model with a route to its target"
     if action == _ROUTE_EDIT and details.get("verified") is True:
         return "pointed a route at a new target"

@@ -743,6 +743,19 @@ confirmation (the admin token, a wrong password, too many attempts) is audited
 as a failed `routing.provider_routes.verify`, without the password; the `403`
 that only asks is not.
 
+Two other writes need the same confirmation. Creating a model with a
+`required_role` other than `admin` opens it to accounts other than
+administrators, as changing who may use a model does; when its route would also
+send the keys somewhere new, one confirmation covers both. Deleting a catalog
+model's last route, with
+`POST .../provider-route-removals/{model_id}/{route_id}` or
+`DELETE .../provider-route-candidates/{model_id}/{route_id}`, takes the model
+out of `MODEL_CATALOG` with its overrides, its required role among them; the
+optional body carries the `password`. A refused confirmation is audited as a
+failed `routing.provider_routes.model.create` or
+`routing.provider_routes.model.delete`. The last route of a model created in
+Admin is deleted without one.
+
 See
 [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console)
 for the console tabs behind these endpoints.

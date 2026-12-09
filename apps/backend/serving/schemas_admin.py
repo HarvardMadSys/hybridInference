@@ -2943,12 +2943,36 @@ class CreateProviderRouteRequest(MoneyInput):
     )
 
 
+class RemoveProviderRouteRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for deleting a route of a model.
+
+    Deleting a catalog model's last route removes the model from the model
+    catalog, with its overrides, which the signed-in administrator confirms.
+    """
+
+    #: The signed-in administrator's password, confirming that removal; empty
+    #: when an authenticator code or a fresh single sign-on confirms instead.
+    #: Deleting any other route needs none.
+    password: str | None = Field(None, max_length=1024)
+
+
 class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
     """Request payload for creating a runtime model with its first provider route."""
 
     model_id: str = Field(..., min_length=1, max_length=255)
     strategy: Literal["fixed", "routewise"] = "fixed"
     required_role: Literal["free", "pro", "internal", "admin"] = "admin"
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=(
+            "The signed-in administrator's confirmation, needed when the model's required_role "
+            "lets accounts other than administrators use it, or when the route would send the "
+            "provider's stored API keys to a scheme, host and port none of its routes uses: "
+            "their password, or an empty string when the account confirms with an authenticator "
+            "code or a fresh single sign-on instead. Verify ignores it"
+        ),
+    )
     pricing: dict[str, str] = Field(..., min_length=1)
     prices: dict[str, str] | None = Field(default=None, exclude=True)
 

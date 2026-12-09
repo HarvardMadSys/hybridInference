@@ -4212,9 +4212,10 @@ type RouteCapabilityEdit =
 
 /**
  * The signed-in administrator's confirmation of a route save that sends the
- * provider's stored keys to a host, port or scheme none of its routes uses:
- * the password, or `''` when a code or a fresh single sign-on confirms
- * instead. Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
+ * provider's stored keys to a host, port or scheme none of its routes uses, or
+ * that creates a model accounts other than administrators may use: the
+ * password, or `''` when a code or a fresh single sign-on confirms instead.
+ * Sent only once the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`).
  */
 interface RouteSaveConfirmation {
   password?: string;
@@ -4580,19 +4581,38 @@ export async function updateProviderRouteBatch(
 }
 
 /**
+ * The request that deletes a route, carrying the administrator's confirmation
+ * when there is one: deleting a catalog model's last route removes the model
+ * from the model catalog, which the gateway asks to confirm
+ * (`ADMIN_CONFIRMATION_REQUIRED`) until it is sent with `password`, or `''`
+ * when a code or a fresh single sign-on confirms instead.
+ */
+function routeDeletion(method: 'POST' | 'DELETE', password?: string): RequestInit {
+  return password === undefined
+    ? { method }
+    : {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      };
+}
+
+/**
  * Delete a catalog route from this deployment.
  *
  * While the model has another route, Restore brings this one back. Deleting
- * the model's last route removes the model from the stored catalog.
+ * the model's last route removes the model from the stored catalog, once the
+ * administrator confirms it with `password`.
  */
 export async function removeProviderRoute(
   modelId: string,
   routeId: string,
+  password?: string,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     providerRoutePath('provider-route-removals', modelId, routeId),
-    { method: 'POST' },
+    routeDeletion('POST', password),
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
@@ -4610,16 +4630,20 @@ export async function restoreProviderRoute(
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 
+/**
+ * Delete a runtime-added route. When it is the last route of a catalog model,
+ * the model leaves the model catalog with it, once the administrator confirms
+ * that with `password`; a runtime model's last route needs no confirmation.
+ */
 export async function deleteProviderRouteCandidate(
   modelId: string,
   routeId: string,
+  password?: string,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/routing/provider-route-candidates/${encodeURIComponent(modelId)}/${encodeURIComponent(routeId)}`,
-    {
-      method: 'DELETE',
-    },
+    routeDeletion('DELETE', password),
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }

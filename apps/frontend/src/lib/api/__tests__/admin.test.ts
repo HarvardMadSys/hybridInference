@@ -9,6 +9,7 @@ import {
   updateProviderRouteCapabilities,
   deleteProviderRoute,
   deleteProviderRouteCandidate,
+  removeProviderRoute,
   getGeoAnalytics,
   getRoutewiseDecisions,
   listProviderKeyProviders,
@@ -1462,6 +1463,37 @@ describe('provider route client', () => {
       '/admin/routing/provider-route-candidates/minimax-fast/minimax-fast%3Aopenrouter%5Bparasail%5D-api',
     );
     expect(init.method).toBe('DELETE');
+    // Nothing to confirm: no body at all, so the gateway asks if it must.
+    expect(init.body).toBeUndefined();
+  });
+
+  it('sends the confirmation of removing a catalog model in the delete body', async () => {
+    const gone = () =>
+      new Response(
+        JSON.stringify({
+          model_id: 'minimax-fast',
+          strategy: 'routewise',
+          provider_options: [],
+          routes: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    fetchMock.mockResolvedValueOnce(gone()).mockResolvedValueOnce(gone());
+
+    await deleteProviderRouteCandidate('minimax-fast', 'minimax-fast:minimax-api', 'pw');
+    await removeProviderRoute('minimax-fast', 'minimax-fast:featherless-api', '');
+
+    const [candidateUrl, candidateInit] = fetchMock.mock.calls[0];
+    expect(String(candidateUrl)).toContain(
+      '/admin/routing/provider-route-candidates/minimax-fast/minimax-fast%3Aminimax-api',
+    );
+    expect(candidateInit.method).toBe('DELETE');
+    expect(JSON.parse(String(candidateInit.body))).toEqual({ password: 'pw' });
+    const [removalUrl, removalInit] = fetchMock.mock.calls[1];
+    expect(String(removalUrl)).toContain('/admin/routing/provider-route-removals/minimax-fast/');
+    expect(removalInit.method).toBe('POST');
+    // An empty password: a code or a fresh single sign-on confirms instead.
+    expect(JSON.parse(String(removalInit.body))).toEqual({ password: '' });
   });
 
   it('updateProviderRouteStrategy PATCHes model route strategy', async () => {
