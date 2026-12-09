@@ -55,7 +55,7 @@ within seconds:
 | `OPENINFRA_INGEST_TOKEN` | empty (not collecting) | The bearer token reporters present, at least 32 printable characters without spaces |
 | `OPENINFRA_ENGINE_ORDER` | empty | Engine names, comma-separated, in tab order. Unlisted engines follow, the one that served the most tokens in the last day first |
 | `OPENINFRA_RETIRED_ENGINES` | empty | Engine ids, comma-separated, to leave out of the page, the served totals, the history and exports. Their data stays stored; remove the id to bring it back |
-| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours. See [What the page reads](#what-the-page-reads) |
+| `OPENINFRA_HISTORY_PASSWORD` | empty (no fine history) | The password for a history of more than 7,200 points a series, such as five-second points over more than 10 hours, at least 32 printable characters without spaces. See [What the page reads](#what-the-page-reads) |
 | `OPENINFRA_RETENTION_DAYS` | `7` | Days the per-second samples and request events stay in the database; `0` keeps everything. See [Retention and weekly archives](#retention-and-weekly-archives) |
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
@@ -293,11 +293,16 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
 
   A fine history needs `OPENINFRA_HISTORY_PASSWORD` in the
   `X-OpenInfra-Password` header: `401` without it or with another, `403`
-  while the deployment has set none. The page asks for it once and keeps it
-  for the browser tab. It is one shared password that anyone given it can pass
-  on, there to keep the costly reads to people you told, not to protect data:
-  the same samples are public at coarser spacings. A fine history is computed
-  at most once every 30 seconds and sent as `Cache-Control: private`.
+  while the deployment has set none. A wrong password counts against the
+  reader's address as a wrong API key does, and once the address is blocked
+  this read answers `429` whatever password comes with it; a read without one
+  is not counted. The page asks for it once and keeps it for the browser tab.
+  It is one shared password that anyone given it can pass on, there to keep
+  the costly reads to people you told, not to protect data: the same samples
+  are public at coarser spacings. A fine history is computed at most once
+  every 30 seconds and sent as `Cache-Control: private`. To change the
+  password, see
+  [Changing a shared token](deployment.md#changing-a-shared-token).
 
 Administrators can download the data with the **Export** button on the page, or
 with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file

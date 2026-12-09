@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
@@ -11,11 +12,12 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.config.distribution import get_distribution_config
-from serving.config.settings import get_settings
+from serving.config.settings import get_settings, settings
 from serving.openinfra import config, dashboard
 from serving.servers.deps import get_db_logger, get_operational_store, verify_admin_access
 from serving.servers.routers import openinfra, site_config
 from serving.servers.routers.admin import openinfra as admin_openinfra
+from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
 from tests.fixtures.application_documents import seed_site
 
 MANIFEST = """\
@@ -296,6 +298,132 @@ async def test_more_than_a_day_of_seconds_is_never_served(monkeypatch, tmp_path,
         headers={"X-OpenInfra-Password": PASSWORD},
     )
     assert resp.status_code == 400
+    assert builds == []
+
+
+# --- the password and the auth-failure blocklist -------------------------------
+
+FINE = "/public-openinfra/history?hours=24&grain=5"
+LONG_PASSWORD = "fine-history-password-for-the-tests-0123456789"
+WRONG_PASSWORD = "not-the-password-but-every-bit-as-long-0123456789"
+READER = "11.0.0.31"
+THRESHOLD = 3
+
+
+@pytest.fixture
+def small_limits(monkeypatch):
+    """A block after three failures, for resolved and unresolved sources alike."""
+    monkeypatch.setattr(settings, "auth_failure_block_enabled", True)
+    for prefix in ("", "unresolved_"):
+        monkeypatch.setattr(settings, f"{prefix}auth_failure_block_threshold", THRESHOLD)
+        monkeypatch.setattr(settings, f"{prefix}auth_failure_block_window_sec", 100)
+        monkeypatch.setattr(settings, f"{prefix}auth_failure_block_duration_sec", 1000)
+
+
+def _reader(db) -> AsyncClient:
+    """A client at :data:`READER`, the source a wrong password counts against."""
+    transport = ASGITransport(app=_app(db), client=(READER, 50000))
+    return AsyncClient(transport=transport, base_url="http://test")
+
+
+def _password(value: str) -> dict[str, str]:
+    return {openinfra.PASSWORD_HEADER: value}
+
+
+@pytest.mark.asyncio
+async def test_wrong_passwords_block_their_source_even_for_the_right_one(
+    monkeypatch, tmp_path, builds, small_limits, caplog
+):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=LONG_PASSWORD)
+    caplog.set_level(logging.WARNING)
+    async with _reader(_db()) as client:
+        for _ in range(THRESHOLD):
+            wrong = await client.get(FINE, headers=_password(WRONG_PASSWORD))
+            assert wrong.status_code == 401
+            assert wrong.json()["detail"]["error"]["type"] == "openinfra_password_required"
+        refused = await client.get(FINE, headers=_password(LONG_PASSWORD))
+
+    assert refused.status_code == 429
+    assert refused.json()["detail"]["error"]["type"] == "rate_limited"
+    assert 1 <= int(refused.headers["Retry-After"]) <= 1000
+    logged = [record for record in caplog.records if record.getMessage() == "shared_secret_refused"]
+    assert len(logged) == THRESHOLD
+    assert {record.setting for record in logged} == {config.HISTORY_PASSWORD}
+    for record in logged:
+        dumped = json.dumps(record.__dict__, default=str)
+        assert WRONG_PASSWORD not in dumped and LONG_PASSWORD not in dumped
+    assert builds == []
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_source_is_refused_the_password_and_still_reads_the_rest(
+    monkeypatch, tmp_path, builds, small_limits
+):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=LONG_PASSWORD)
+    for _ in range(THRESHOLD):
+        await record_auth_failure(READER)
+    async with _reader(_db()) as client:
+        right = await client.get(FINE, headers=_password(LONG_PASSWORD))
+        coarse = await client.get("/public-openinfra/history?hours=24")
+        free_grain = await client.get(
+            "/public-openinfra/history?hours=0.5&grain=5", headers=_password(WRONG_PASSWORD)
+        )
+
+    # Refused before the compare, so even a right guess tells it nothing.
+    assert right.status_code == 429
+    assert right.json()["detail"]["error"]["type"] == "rate_limited"
+    # What anyone may read needs no password, and the blocklist does not hold it back.
+    assert coarse.status_code == free_grain.status_code == 200
+    assert [call["grain"] for _, call in builds] == [None, 5_000]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_password_counts_nothing(monkeypatch, tmp_path, builds, small_limits):
+    """A shared link to a fine history opens the page, which asks once without the password.
+
+    That request guessed nothing, and counting it would block every reader
+    behind the same address, their API keys too.
+    """
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=LONG_PASSWORD)
+    async with _reader(_db()) as client:
+        for _ in range(THRESHOLD + 1):
+            assert (await client.get(FINE)).status_code == 401
+            assert (await client.get(FINE, headers=_password(""))).status_code == 401
+        right = await client.get(FINE, headers=_password(LONG_PASSWORD))
+
+    assert await is_ip_blocked(READER) == (False, 0)
+    assert right.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "password", "refusal"),
+    [
+        ("hours=24&grain=5", None, "openinfra_fine_history_off"),
+        ("hours=24&grain=1", LONG_PASSWORD, "openinfra_admin_only"),
+    ],
+    ids=["no-password-set", "one-second-points"],
+)
+async def test_a_history_refused_for_another_reason_counts_nothing(
+    monkeypatch, tmp_path, builds, small_limits, query, password, refusal
+):
+    _publish(monkeypatch, tmp_path)
+    if password is None:
+        _settings(monkeypatch)
+    else:
+        _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=password)
+    async with _reader(_db()) as client:
+        for _ in range(THRESHOLD + 1):
+            resp = await client.get(
+                f"/public-openinfra/history?{query}", headers=_password(WRONG_PASSWORD)
+            )
+            assert resp.status_code == 403
+            assert resp.json()["detail"]["error"]["type"] == refusal
+
+    assert await is_ip_blocked(READER) == (False, 0)
     assert builds == []
 
 

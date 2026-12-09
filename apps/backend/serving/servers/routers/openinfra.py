@@ -35,10 +35,13 @@ the request lists, so no caller can make every request miss.
 :data:`FREE_HISTORY_POINTS` points a series (five-second points over more
 than ten hours, one-minute ones over more than five days) is served only to a
 reader who presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
-without it or with another, 403 while the deployment has set none. It is
-reused for :data:`HISTORY_TTL_SEC` and marked ``private``, so no shared cache
-hands it to a reader without the password. More than
-:data:`MAX_HISTORY_POINTS` points a series are never served (400).
+without it or with another, 403 while the deployment has set none. A wrong one
+counts against the reader's source as a wrong API key does, and a blocked
+source is answered 429 before the password is compared
+(:mod:`serving.utils.shared_secrets`). It is reused for
+:data:`HISTORY_TTL_SEC` and marked ``private``, so no shared cache hands it to a
+reader without the password. More than :data:`MAX_HISTORY_POINTS` points a
+series are never served (400).
 """
 
 from __future__ import annotations
@@ -259,14 +262,23 @@ def require_servable(window: float, grain: int | None) -> None:
         )
 
 
-def require_history_access(window: float, grain: int | None, presented: str | None) -> None:
+async def require_history_access(
+    request: Request, window: float, grain: int | None, presented: str | None
+) -> None:
     """Admit a public history of *window* hours at *grain* ms, by the password when it is a fine one.
+
+    The password is a shared secret (:mod:`serving.utils.shared_secrets`): a
+    wrong one counts against the caller's source, as a wrong API key does, and
+    a source blocked for too many is refused before it is compared. A missing
+    one is not counted: the page asks once without it when a shared link opens
+    a fine history, and that request guessed nothing.
 
     Raises:
         HTTPException: 400 past :data:`MAX_HISTORY_POINTS`; 403 for a spacing
             only an administrator reads (:data:`ADMIN_HISTORY_GRAINS`); for a
-            fine history, 403 while no password is configured and 401 when the
-            one presented is absent or wrong.
+            fine history, 403 while no password is configured, 429 while the
+            source is blocked, and 401 when the one presented is absent or
+            wrong.
     """
     if grain is None:
         return
@@ -286,8 +298,11 @@ def require_history_access(window: float, grain: int | None, presented: str | No
             "openinfra_fine_history_off",
             "This deployment does not serve a history this fine.",
         )
+    await refuse_blocked_source(request)
     # As bytes: compare_digest refuses two str with non-ASCII characters.
     if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
+        if presented:
+            await shared_secrets.record_wrong_secret(request, config.HISTORY_PASSWORD)
         raise error(
             status.HTTP_401_UNAUTHORIZED,
             "openinfra_password_required",
@@ -303,6 +318,7 @@ async def _load_known_nodes(pool: Any) -> frozenset[str]:
 
 @router.get("/public-openinfra/history")
 async def get_history(
+    request: Request,
     hours: str | None = Query(None),
     grain: str | None = Query(None),
     node: str = Query(""),
@@ -318,7 +334,7 @@ async def get_history(
         raise HTTPException(status_code=400, detail="node is too long")
     window = history_hours(hours)
     grain_ms = history_grain_ms(grain)
-    require_history_access(window, grain_ms, password)
+    await require_history_access(request, window, grain_ms, password)
     body = await history_document(pool, window, grain_ms, node)
     return _json_response(
         body, history_ttl(window, grain_ms), shared=not needs_password(window, grain_ms)

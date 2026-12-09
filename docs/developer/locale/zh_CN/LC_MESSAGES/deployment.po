@@ -2095,6 +2095,37 @@ msgid ""
 msgstr "网关无法解析其地址的调用方，则计入同一进程内所有未解析调用方共用的一个短暂封禁（默认一分钟内 200 次失败），任何条目都无法豁免它。要豁免这样的调用方，先让网关能解析它的地址；见[可信代理与客户端 IP](trusted-proxies-and-client-ips.md)。"
 
 #: ../developer/deployment.md:876
+msgid ""
+"`OPENINFRA_HISTORY_PASSWORD`, the password for a fine OpenInfra history, "
+"is shared the same way with the readers you gave it to, and a wrong one "
+"counts the same way. The page drops a password the gateway refuses and "
+"asks for the new one, so each browser tab still holding the old password "
+"fails once, and that failure counts against its address. Give your "
+"readers the new password when you set it."
+msgstr ""
+"`OPENINFRA_HISTORY_PASSWORD` 是读取 OpenInfra "
+"细粒度历史的密码，同样由你告知过的读者共用，错误的密码也同样计数。页面会丢弃网关拒绝的密码并询问新密码，所以每个仍保存着旧密码的浏览器标签页都会失败一次，这次失败记在它的地址上。设置新密码时，把它告诉你的读者。"
+
+#: ../developer/deployment.md:883
+msgid ""
+"Each of these values must be at least 32 printable characters without "
+"spaces, such as the output of `openssl rand -hex 32`. A shorter one "
+"stored in the database does not apply, and a shorter one from the "
+"environment stops the gateway from starting. Earlier releases accepted a "
+"shorter `OPENINFRA_HISTORY_PASSWORD`. To replace a short one without "
+"stopping the gateway or the fine history, set the new value in **Admin → "
+"Settings → Integrations** while the earlier release still runs, then "
+"upgrade. The stored value wins over the environment, so a short value "
+"left in `.env` then only logs a warning; remove it from `.env` "
+"afterwards."
+msgstr ""
+"这些值都必须至少有 32 个不含空格的可打印字符，例如 `openssl rand -hex 32` "
+"的输出。数据库中保存的较短值不会生效，来自环境变量的较短值会让网关无法启动。较早的版本接受较短的 "
+"`OPENINFRA_HISTORY_PASSWORD`。要在不停止网关、也不中断细粒度历史的情况下替换较短的密码，请在较早的版本仍在运行时，于 "
+"**Admin → Settings → Integrations** 中设置新值，然后再升级。数据库中保存的值优先于环境变量，所以 `.env`"
+" 中留下的较短值届时只会记录一条警告；之后把它从 `.env` 中删除。"
+
+#: ../developer/deployment.md:876
 msgid "Resetting the stack"
 msgstr "重置这套服务栈"
 

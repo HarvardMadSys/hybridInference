@@ -873,6 +873,23 @@ minute by default), and no entry can exempt it. To exempt such a caller, first
 have the gateway resolve its address; see
 [Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md).
 
+`OPENINFRA_HISTORY_PASSWORD`, the password for a fine OpenInfra history, is
+shared the same way with the readers you gave it to, and a wrong one counts the
+same way. The page drops a password the gateway refuses and asks for the new
+one, so each browser tab still holding the old password fails once, and that
+failure counts against its address. Give your readers the new password when you
+set it.
+
+Each of these values must be at least 32 printable characters without spaces,
+such as the output of `openssl rand -hex 32`. A shorter one stored in the
+database does not apply, and a shorter one from the environment stops the
+gateway from starting. Earlier releases accepted a shorter
+`OPENINFRA_HISTORY_PASSWORD`. To replace a short one without stopping the
+gateway or the fine history, set the new value in
+**Admin → Settings → Integrations** while the earlier release still runs, then
+upgrade. The stored value wins over the environment, so a short value left in
+`.env` then only logs a warning; remove it from `.env` afterwards.
+
 ### Resetting the stack
 
 `make down && make up` keeps the data. To start with an empty database, remove
