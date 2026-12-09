@@ -1,8 +1,8 @@
-import { redirect } from 'next/navigation';
+import { permanentRedirect } from 'next/navigation';
 
-import { PROVIDER_PERFORMANCE_PATH } from '@/components/features/admin/providerRoutes';
+import { ROUTING_PERFORMANCE_PATH } from '@/components/features/admin/routingRoutes';
 
 /** Performance became a section of Routing. An old link or bookmark lands there. */
 export default function Page() {
-  redirect(PROVIDER_PERFORMANCE_PATH);
+  permanentRedirect(ROUTING_PERFORMANCE_PATH);
 }

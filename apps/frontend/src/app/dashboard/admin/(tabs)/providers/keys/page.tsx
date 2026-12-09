@@ -1,8 +1,9 @@
-import { redirect } from 'next/navigation';
+import { permanentRedirect } from 'next/navigation';
 
-import { PROVIDERS_PATH, PROVIDER_KEYS_ANCHOR } from '@/components/features/admin/providerRoutes';
+import { PROVIDER_KEYS_ANCHOR } from '@/components/features/admin/providerRoutes';
+import { ROUTING_PROVIDERS_PATH } from '@/components/features/admin/routingRoutes';
 
 /** Keys became a section of Routing → Providers. An old link or bookmark lands there. */
 export default function Page() {
-  redirect(`${PROVIDERS_PATH}#${PROVIDER_KEYS_ANCHOR}`);
+  permanentRedirect(`${ROUTING_PROVIDERS_PATH}#${PROVIDER_KEYS_ANCHOR}`);
 }
