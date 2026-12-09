@@ -29,6 +29,7 @@ from serving.config.settings import (
 from serving.exceptions import (
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
+    ApplicationAccountLimitReachedError,
     HardDeleteStateChanged,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
@@ -3938,6 +3939,87 @@ class PostgresOperationalStore(
                 code_hash,
             )
         return dict(row) if row else None
+
+    # -- application accounts ------------------------------------------------
+
+    async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
+        """Return the account bound to *application*'s handle, or ``None`` before one is made."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT user_id FROM application_accounts "
+                "WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+
+    async def create_application_account(
+        self,
+        *,
+        application: str,
+        handle_hash: str,
+        user_id: str,
+        login_name: str,
+        user_name: str,
+        per_hour: int,
+    ) -> tuple[str, bool]:
+        """Make the account *application*'s handle stands for, unless one is bound already."""
+        from serving.storage.project_backfill import ensure_default_project
+
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
+                application,
+            )
+            bound = await conn.fetchval(
+                "SELECT user_id FROM application_accounts "
+                "WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+            if bound is not None:
+                return bound, False
+            made = await conn.fetchval(
+                "SELECT COUNT(*) FROM application_accounts "
+                "WHERE application = $1 AND created_at > NOW() - INTERVAL '1 hour'",
+                application,
+            )
+            if made >= per_hour:
+                raise ApplicationAccountLimitReachedError(per_hour)
+            await conn.execute(
+                "INSERT INTO users (id, email, password_hash, user_name, email_verified, "
+                "status, login_name, is_service_account, signup_consent) "
+                "VALUES ($1, NULL, NULL, $2, FALSE, 'active', $3, FALSE, 'none')",
+                user_id,
+                user_name,
+                login_name.lower(),
+            )
+            await ensure_default_project(conn, user_id=user_id)
+            await conn.execute(
+                "INSERT INTO application_accounts (application, handle_hash, user_id) "
+                "VALUES ($1, $2, $3)",
+                application,
+                handle_hash,
+                user_id,
+            )
+        return user_id, True
+
+    async def revoke_older_application_keys(
+        self, *, user_id: str, application: str, newer_than: int
+    ) -> int:
+        """Revoke the account's active keys for *application* older than key *newer_than*."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _lock_account_keys(conn, user_id)
+            revoked = await conn.execute(
+                "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
+                "WHERE user_id = $1 AND status = 'active' AND id < $3 "
+                "AND metadata->>'created_by' = 'api_key_authorization' "
+                "AND metadata->>'callback_host' = $2",
+                user_id,
+                application,
+                newer_than,
+            )
+        return _parse_command_tag_count(revoked)
 
     # -- inference grants ----------------------------------------------------
 

@@ -27,6 +27,7 @@ from .routers import (
     agent_grants,
     alert_history_ingest,
     anthropic_messages,
+    application_accounts,
     auth_routes,
     batch_console,
     batch_console_create,
@@ -209,6 +210,7 @@ def create_app() -> FastAPI:
     app.include_router(playground_mcp.router)
     app.include_router(identity.router)
     app.include_router(key_authorization.router)
+    app.include_router(application_accounts.router)
     app.include_router(agent_grants.router)
     app.include_router(internal_lookups.router)
     app.include_router(research.router)

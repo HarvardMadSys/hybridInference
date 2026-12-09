@@ -1790,6 +1790,49 @@ class OperationalStore(ABC):
         unused, and each would create a key.
         """
 
+    # -- application accounts ------------------------------------------------
+
+    @abstractmethod
+    async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
+        """Return the account bound to *application*'s handle, or ``None`` before one is made."""
+
+    @abstractmethod
+    async def create_application_account(
+        self,
+        *,
+        application: str,
+        handle_hash: str,
+        user_id: str,
+        login_name: str,
+        user_name: str,
+        per_hour: int,
+    ) -> tuple[str, bool]:
+        """Make the account *application*'s handle stands for, unless one is bound already.
+
+        Returns the bound account's id, and whether this call made it. One
+        transaction under a lock per application: the binding is read again
+        under it, so two requests for one new handle make one account, and no
+        two requests both take the hour's last account. The account is active,
+        with no email, password or phone, the given login name, ``signup_consent``
+        ``none``, and its Default project.
+
+        Raises:
+            ApplicationAccountLimitReachedError: *application* made *per_hour*
+                accounts in the last hour.
+        """
+
+    @abstractmethod
+    async def revoke_older_application_keys(
+        self, *, user_id: str, application: str, newer_than: int
+    ) -> int:
+        """Revoke the account's active keys for *application* older than key *newer_than*.
+
+        A key is *application*'s when its metadata names it, as the auth
+        lookups read ``key_application``. Under the account lock, so a key
+        created meanwhile is either newer, and kept, or older, and revoked.
+        Returns how many were revoked.
+        """
+
     # -- inference grants ----------------------------------------------------
 
     @abstractmethod
