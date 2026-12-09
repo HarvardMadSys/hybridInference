@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
+import time
 from datetime import UTC
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
@@ -403,10 +405,14 @@ _FIRST_RUN_SETUP_LOCK_SQL = (
     "SELECT pg_advisory_xact_lock(hashtext('hybridinference:first-run-setup'))"
 )
 
-# Finds the reset or verification link whose token hashes to $1. Links are
-# stored, and looked up, by that hash (serving.auth.mail_links), so the token
-# a link carries never reaches the database. A row written by a release that
-# stored the token itself is found too, by hashing it here, so a link mailed
+# Finds the reset or verification link whose token hashes to $1, on the
+# table's primary key. Links are stored, and looked up, by that hash
+# (serving.auth.mail_links), so the token a link carries never reaches the
+# database.
+_LINK_TOKEN_IS = "token = $1"
+
+# The same, while the table still holds a row written by a release that stored
+# the token itself: such a row is found by hashing it here, so a link mailed
 # before the upgrade works until it expires. Only a row not in digest form is
 # hashed: hashing a digest as well would make the digest, read from the
 # table, a working link. Length alone tells the two apart, as a digest has 64
@@ -414,15 +420,35 @@ _FIRST_RUN_SETUP_LOCK_SQL = (
 # characters is never hashed, so an odd one fails closed. The test costs
 # little more than reading the row, where a pattern match on every row the
 # lookup scans costs some forty times as much. The hashing keeps the lookup
-# off the token's index, which these tables can afford: dead links are swept
-# as links are issued. Transitional: a link lives a day at most, so once a
-# day has passed since the last process of such a release stopped, no raw
-# row is live. A later release then drops the second branch and deletes the
-# rows not in digest form.
+# off the token's index, so it is used only while such rows remain
+# (PostgresOperationalStore._link_match): issuing a link sweeps the rows dead
+# for a week, so about eight days after the last process of such a release
+# stopped every lookup is on the index again. A later release can drop this
+# and _LEGACY_LINK_ROWS.
 _LINK_TOKEN_MATCHES = (
     "(token = $1 OR (octet_length(token) <> 64 "
     "AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = $1))"
 )
+
+# Whether a link table still holds a row not in digest form, and how long a
+# process trusts the answer. Asked at most once per interval and table, so a
+# flood of unknown tokens costs index lookups and this one scan, not a scan
+# each.
+_LEGACY_LINK_ROWS = "SELECT EXISTS (SELECT 1 FROM {table} WHERE octet_length(token) <> 64)"
+_LEGACY_LINK_RECHECK_SECONDS = 300.0
+
+# The stored form of a link's token: its SHA-256 in lowercase hex.
+_LINK_TOKEN_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def _require_link_token_hash(token_hash: str) -> None:
+    """Refuse to store a link by anything but the hash of its token.
+
+    A token passed here by mistake would sit in the table as it is mailed, a
+    working link for anyone who reads it.
+    """
+    if not isinstance(token_hash, str) or not _LINK_TOKEN_HASH.fullmatch(token_hash):
+        raise ValueError("a link is stored by the SHA-256 of its token, in lowercase hex")
 
 
 def _parse_command_tag_count(command_tag: str) -> int:
@@ -1224,6 +1250,9 @@ class PostgresOperationalStore(
         self._pool = pool
         self._request_pool = request_pool if request_pool is not None else pool
         self._fence_secret = fence_secret
+        # Per link table: when this process last asked whether it holds a row
+        # not in digest form, and the answer (_link_match).
+        self._legacy_link_rows: dict[str, tuple[float, bool]] = {}
 
     def _request_connection(self) -> AbstractAsyncContextManager[Any]:
         """A connection for a request-path lookup: the request pool, a bounded wait."""
@@ -3688,6 +3717,24 @@ class PostgresOperationalStore(
         except (ValueError, IndexError):
             return 0
 
+    async def _link_match(self, conn: Any, table: str) -> str:
+        """The condition that finds a link in *table* by the hash of its token ($1).
+
+        :data:`_LINK_TOKEN_MATCHES` while the table may still hold a row an
+        earlier release stored by its token, :data:`_LINK_TOKEN_IS` once it
+        holds none. The answer is asked again after
+        :data:`_LEGACY_LINK_RECHECK_SECONDS`, so a row a process of that
+        release writes during a rolling deploy is found within that time.
+        """
+        now = time.monotonic()
+        checked = self._legacy_link_rows.get(table)
+        if checked is None or now - checked[0] >= _LEGACY_LINK_RECHECK_SECONDS:
+            legacy = bool(await conn.fetchval(_LEGACY_LINK_ROWS.format(table=table)))
+            self._legacy_link_rows[table] = (now, legacy)
+        else:
+            legacy = checked[1]
+        return _LINK_TOKEN_MATCHES if legacy else _LINK_TOKEN_IS
+
     # -- email verification tokens -------------------------------------------
 
     async def create_verification_token(
@@ -3699,6 +3746,7 @@ class PostgresOperationalStore(
         pending_email: str | None = None,
     ) -> None:
         """Insert a new email verification link, by the hash of its token."""
+        _require_link_token_hash(token_hash)
         async with self._pool.acquire() as conn:
             if pending_email is not None:
                 await conn.execute(
@@ -3729,9 +3777,10 @@ class PostgresOperationalStore(
     async def get_verification_token(self, token_hash: str) -> Row | None:
         """Fetch the verification link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "email_verification_tokens")
             row = await conn.fetchrow(
                 "SELECT user_id, created_at, expires_at, used_at, pending_email "
-                f"FROM email_verification_tokens WHERE {_LINK_TOKEN_MATCHES}",
+                f"FROM email_verification_tokens WHERE {match}",
                 token_hash,
             )
         return dict(row) if row else None
@@ -3739,8 +3788,9 @@ class PostgresOperationalStore(
     async def mark_verification_used(self, token_hash: str) -> None:
         """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "email_verification_tokens")
             await conn.execute(
-                f"UPDATE email_verification_tokens SET used_at = NOW() WHERE {_LINK_TOKEN_MATCHES}",
+                f"UPDATE email_verification_tokens SET used_at = NOW() WHERE {match}",
                 token_hash,
             )
 
@@ -3764,6 +3814,7 @@ class PostgresOperationalStore(
         expires_at: datetime,
     ) -> None:
         """Insert a new password reset link, by the hash of its token."""
+        _require_link_token_hash(token_hash)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO password_reset_tokens (token, user_id, expires_at) "
@@ -3780,9 +3831,10 @@ class PostgresOperationalStore(
     async def get_reset_token(self, token_hash: str) -> Row | None:
         """Fetch the reset link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "password_reset_tokens")
             row = await conn.fetchrow(
                 "SELECT user_id, created_at, expires_at, used_at "
-                f"FROM password_reset_tokens WHERE {_LINK_TOKEN_MATCHES}",
+                f"FROM password_reset_tokens WHERE {match}",
                 token_hash,
             )
         return dict(row) if row else None
@@ -3790,8 +3842,9 @@ class PostgresOperationalStore(
     async def mark_reset_used(self, token_hash: str) -> None:
         """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
+            match = await self._link_match(conn, "password_reset_tokens")
             await conn.execute(
-                f"UPDATE password_reset_tokens SET used_at = NOW() WHERE {_LINK_TOKEN_MATCHES}",
+                f"UPDATE password_reset_tokens SET used_at = NOW() WHERE {match}",
                 token_hash,
             )
 
@@ -3811,8 +3864,9 @@ class PostgresOperationalStore(
         sibling by the one that went first.
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            match = await self._link_match(conn, "password_reset_tokens")
             owner = await conn.fetchval(
-                f"SELECT user_id FROM password_reset_tokens WHERE {_LINK_TOKEN_MATCHES}",
+                f"SELECT user_id FROM password_reset_tokens WHERE {match}",
                 token_hash,
             )
             if owner is None:
@@ -3821,7 +3875,7 @@ class PostgresOperationalStore(
                 return ResetRedemption("invalid")
             link = await conn.fetchrow(
                 "SELECT used_at, expires_at < NOW() AS expired FROM password_reset_tokens "
-                f"WHERE {_LINK_TOKEN_MATCHES} AND user_id = $2 FOR UPDATE",
+                f"WHERE {match} AND user_id = $2 FOR UPDATE",
                 token_hash,
                 owner,
             )

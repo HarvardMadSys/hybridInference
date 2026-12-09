@@ -9,12 +9,14 @@ until they expire. Dead links are swept when another is issued.
 from __future__ import annotations
 
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 
 from serving.auth.mail_links import hash_link_token, new_link_token
+from serving.storage import postgres_operational
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -166,3 +168,56 @@ async def test_issuing_a_link_sweeps_the_links_dead_for_a_week(store, pool, tabl
     assert await _stored(pool, table) == sorted([lately_dead, token_hash])
     # A link that died lately still answers as expired, not as unknown.
     assert await _get(store, table, hash_link_token(lately_dead)) is not None
+
+
+@pytest.mark.parametrize("table", TABLES)
+async def test_only_a_digest_is_stored_as_a_link(store, pool, table):
+    """A token passed by mistake would sit in the table as a working link."""
+    token = secrets.token_urlsafe(32)
+
+    for wrong in (token, hash_link_token(token).upper(), hash_link_token(token)[:-1], ""):
+        with pytest.raises(ValueError, match="SHA-256"):
+            await _create(store, table, wrong)
+
+    assert await _stored(pool, table) == []
+
+
+@pytest.mark.parametrize("table", TABLES)
+async def test_rows_are_hashed_only_while_one_is_in_token_form(store, pool, table, monkeypatch):
+    """Once no row an earlier release wrote is left, a link is found on the primary key.
+
+    Hashing every row keeps a lookup off the index, so a flood of unknown
+    tokens would scan the table once a request. The answer is asked once per
+    interval, so a row such a release writes during a rolling deploy is found
+    after at most that long.
+    """
+    async with pool.acquire() as conn, conn.transaction():
+        # This connection alone sees the table without such rows.
+        await conn.execute(f"DELETE FROM {table} WHERE octet_length(token) <> 64")
+        assert await store._link_match(conn, table) == postgres_operational._LINK_TOKEN_IS
+
+    await _insert_raw(
+        pool, table, secrets.token_urlsafe(32), datetime.now(UTC) + timedelta(hours=1)
+    )
+    async with pool.acquire() as conn:
+        # Within the interval the answer stands ...
+        assert await store._link_match(conn, table) == postgres_operational._LINK_TOKEN_IS
+        # ... and once it has passed the table is asked again.
+        monkeypatch.setattr(postgres_operational, "_LEGACY_LINK_RECHECK_SECONDS", 0.0)
+        assert await store._link_match(conn, table) == postgres_operational._LINK_TOKEN_MATCHES
+
+
+@pytest.mark.parametrize("table", TABLES)
+async def test_on_the_primary_key_a_link_is_still_found_by_the_hash_of_its_token(
+    store, pool, table
+):
+    token = secrets.token_urlsafe(32)
+    await _create(store, table, hash_link_token(token))
+    # As a process finds the table once no row in token form is left.
+    store._legacy_link_rows[table] = (time.monotonic(), False)
+
+    assert (await _get(store, table, hash_link_token(token)))["user_id"] == USER
+    # A value read from the table is still no token.
+    assert await _get(store, table, hash_link_token(hash_link_token(token))) is None
+    await _mark_used(store, table, hash_link_token(token))
+    assert (await _get(store, table, hash_link_token(token)))["used_at"] is not None
