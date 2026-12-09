@@ -4875,6 +4875,10 @@
     "source": "and explain your use case.",
     "text": "，说说你的使用场景。"
   },
+  "dashboard.usage.more_quota_operator": {
+    "source": "Need more quota? Contact the operator of this deployment and explain your use case.",
+    "text": "额度不够用？请联系本部署的运营方，说说你的使用场景。"
+  },
   "dashboard.usage.no_key": {
     "source": "You have no active API key. Create one to start using the API.",
     "text": "你还没有可用的 API key。创建一个就可以开始调用 API 了。"

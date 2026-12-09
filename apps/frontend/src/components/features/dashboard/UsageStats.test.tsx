@@ -80,6 +80,21 @@ describe('UsageStats quota note', () => {
     );
   });
 
+  it('asks the operator, as the 429 does, when there is no address at all', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, contact_email: '' } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(
+      screen.getByText(
+        'Need more quota? Contact the operator of this deployment and explain your use case.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /@/ })).not.toBeInTheDocument();
+  });
+
   it('shows the deployment’s note as written, in place of the email', () => {
     const note = 'Quotas are dynamically adjusted based on usage and load.';
     mockedUseUsageStats.mockReturnValue({

@@ -128,7 +128,8 @@ neutral.
 out of quota or ask for more are told, in the dashboard and in the `429`
 message, in place of "Need more quota? Email `SITE_SUPPORT_EMAIL` and explain
 your use case." For example, a deployment that raises and lowers quotas with
-load can say so.
+load can say so. It is shown as written in every language: write it in your
+users' language.
 
 ### Runtime branding
 

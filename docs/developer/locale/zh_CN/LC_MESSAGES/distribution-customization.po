@@ -358,17 +358,18 @@ msgstr ""
 "站点配置和品牌文档都是公开的。不要在其中放入凭据；站点配置会拒绝任何凭据，即使是 `${NAME}` 引用。显式的 `SITE_*` 设置项（例如"
 " `SITE_NAME` 和 `SITE_SUPPORT_EMAIL`）优先于这两份文档。两者都没有设置的部署是中性的。"
 
-#: ../developer/distribution-customization.md:110
+#: ../developer/distribution-customization.md:127
 msgid ""
 "`SITE_QUOTA_NOTE` has no document field. When set, it is what users who "
 "run out of quota or ask for more are told, in the dashboard and in the "
 "`429` message, in place of \"Need more quota? Email `SITE_SUPPORT_EMAIL` "
 "and explain your use case.\" For example, a deployment that raises and "
-"lowers quotas with load can say so."
+"lowers quotas with load can say so. It is shown as written in every "
+"language: write it in your users' language."
 msgstr ""
 "`SITE_QUOTA_NOTE` 没有对应的文档字段。设置后，用户额度用完或想要更多额度时，控制台和 `429` "
 "消息会显示它，取代“Need more quota? Email `SITE_SUPPORT_EMAIL` and explain your "
-"use case.”。例如，按负载调高调低额度的部署可以在这里说明。"
+"use case.”。例如，按负载调高调低额度的部署可以在这里说明。无论界面是哪种语言，它都按原文显示：请用你的用户所用的语言来写。"
 
 #: ../developer/distribution-customization.md:110
 msgid "Runtime branding"

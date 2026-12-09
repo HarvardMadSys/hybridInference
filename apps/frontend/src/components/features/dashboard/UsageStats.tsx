@@ -167,9 +167,13 @@ export function UsageStats(): JSX.Element {
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
-  const contactEmail = quota?.contact_email ?? branding.contactEmail;
-  // The deployment's own words (SITE_QUOTA_NOTE), shown as written; without
-  // them, the console's translated invitation to email the support address.
+  // The API sends "" when the deployment publishes no address, so `||` lets
+  // the branding's address stand in, as it does before the quota loads.
+  const contactEmail = quota?.contact_email || branding.contactEmail;
+  // The deployment's own words (SITE_QUOTA_NOTE), shown as written: an
+  // operator's sentence has no catalog entry to translate it. Without them,
+  // the console's translated invitation to email the support address, or to
+  // ask the operator when there is none, as the 429 says.
   const quotaNote = quota?.quota_note?.trim();
   const t = useT();
   const fmt = useFormatter();
@@ -313,19 +317,24 @@ export function UsageStats(): JSX.Element {
                 )}
                 {quotaNote ? (
                   <div>{quotaNote}</div>
+                ) : contactEmail ? (
+                  <div>
+                    {t('dashboard.usage.more_quota_lead', 'Need more quota? Email')}{' '}
+                    <a
+                      className="break-words font-medium text-blue-700 underline-offset-2 hover:underline"
+                      href={`mailto:${contactEmail}`}
+                    >
+                      {contactEmail}
+                    </a>{' '}
+                    {t('dashboard.usage.more_quota_tail', 'and explain your use case.')}
+                  </div>
                 ) : (
-                  contactEmail && (
-                    <div>
-                      {t('dashboard.usage.more_quota_lead', 'Need more quota? Email')}{' '}
-                      <a
-                        className="break-words font-medium text-blue-700 underline-offset-2 hover:underline"
-                        href={`mailto:${contactEmail}`}
-                      >
-                        {contactEmail}
-                      </a>{' '}
-                      {t('dashboard.usage.more_quota_tail', 'and explain your use case.')}
-                    </div>
-                  )
+                  <div>
+                    {t(
+                      'dashboard.usage.more_quota_operator',
+                      'Need more quota? Contact the operator of this deployment and explain your use case.',
+                    )}
+                  </div>
                 )}
               </div>
             </div>
