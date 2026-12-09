@@ -120,3 +120,38 @@ async def test_a_burst_of_creates_ends_at_the_accounts_share(
 
     assert sorted(r.status_code for r in responses) == [200] + [403] * (burst - 1)
     assert len(_owned(qdrant, user_id)) == limit
+
+
+async def test_an_escaped_name_cannot_pass_the_accounts_share(
+    auth_client: AsyncClient, account, qdrant: FakeQdrant
+):
+    user_id, headers = account
+    limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+    for i in range(limit - 1):
+        qdrant.add_collection(
+            qdrant_proxy._scope_collection(f"ws-{i}", user_id),
+            strict_mode=qdrant_proxy.STRICT_MODE,
+        )
+
+    # The gateway decodes each once and Qdrant would decode it once more: the
+    # proxy counted z%252541 and Qdrant made z%2541, which the next one named,
+    # so that each made a collection the proxy had not counted.
+    for sent in ("z%25252541", "z%252541", "z%2541"):
+        escaped = await auth_client.put(
+            f"/v1/qdrant/collections/{sent}", json=IDE_COLLECTION, headers=headers
+        )
+        assert escaped.status_code == 403, escaped.text
+    assert qdrant.requests == []
+
+    created = await auth_client.put(
+        "/v1/qdrant/collections/zA", json=IDE_COLLECTION, headers=headers
+    )
+    one_more = await auth_client.put(
+        "/v1/qdrant/collections/plain", json=IDE_COLLECTION, headers=headers
+    )
+    listed = await auth_client.get("/v1/qdrant/collections", headers=headers)
+
+    assert created.status_code == 200, created.text
+    assert one_more.status_code == 403
+    assert len(listed.json()["result"]["collections"]) == limit
+    assert len(_owned(qdrant, user_id)) == limit

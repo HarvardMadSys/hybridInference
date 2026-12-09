@@ -15,8 +15,10 @@ Security measures:
   refused.
 - One path: the path is normalized once, and that string is what the allowlist
   checks, the scoping rewrites and Qdrant receives; a path the two could read
-  differently (a leading slash, an empty or dot segment, an encoded slash) is
-  refused.
+  differently (a leading slash, an empty or dot segment, a ``%`` that Qdrant
+  would decode once more) is refused. Each segment is percent-encoded in the
+  URL Qdrant gets (:func:`_quoted`), so the collection Qdrant acts on is the
+  one the proxy checked and counted.
 
 Every tenant shares one Qdrant, so what one account may make it do, and keep,
 is bounded:
@@ -48,8 +50,9 @@ is bounded:
   :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types in
   :data:`_PAYLOAD_INDEX_TYPES`, kept on disk;
 - an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
-  creates are serialized in the process, and counted again once a collection
-  exists, so a create racing in another process cannot keep one past the cap.
+  creates are serialized in the process, and every collection Qdrant makes is
+  followed by a count of the account's collections, so a create racing in
+  another process cannot keep one past the cap.
 
 An account may thus keep :data:`MAX_COLLECTIONS_PER_USER` times one
 collection's limits. Nothing yet bounds its total across its collections -- a
@@ -67,6 +70,7 @@ import re
 import time
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import aiohttp
 import anyio
@@ -165,8 +169,9 @@ _inflight: dict[str, int] = {}
 #: requests hold or wait for it, so that the lock goes when they are done.
 _account_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
-#: Collections (their upstream URLs) this process has seen carry
-#: :data:`STRICT_MODE`, so a write to one is not preceded by a check each time.
+#: Collections (their upstream URLs, from :func:`_collection_url`) this process
+#: has seen carry :data:`STRICT_MODE`, so a write to one is not preceded by a
+#: check each time.
 #: Forgotten wholesale past :data:`_MAX_REMEMBERED`; a check is one request.
 _bounded_collections: set[str] = set()
 _MAX_REMEMBERED = 10_000
@@ -277,10 +282,11 @@ _COLLECTION_RE = re.compile(r"^collections/([^/]+)(/.*)?$")
 
 _NAMESPACE_PREFIX = "fi"
 
-#: What may not be left in a path once the gateway has decoded it: an encoded
-#: slash or backslash that Qdrant would decode again, a backslash, and the
-#: ``?`` and ``#`` that would end the path in the URL forwarded upstream.
-_AMBIGUOUS_PATH_PARTS = ("%2f", "%5c", "\\", "?", "#")
+#: What may not be left in a path once the gateway has decoded it: a ``%``,
+#: which Qdrant would read as an escape and decode once more (``%2f`` to a
+#: slash, ``%41`` to ``A``), a backslash, and the ``?`` and ``#`` that would end
+#: the path in the URL forwarded upstream.
+_AMBIGUOUS_PATH_PARTS = ("%", "\\", "?", "#")
 
 
 def _normalize_path(path: str) -> str | None:
@@ -291,18 +297,37 @@ def _normalize_path(path: str) -> str | None:
     upstream could read differently from the allowlist: a leading slash (sent
     as ``//`` or ``%2F``, it passed the allowlist once stripped, skipped tenant
     scoping and reached Qdrant as ``//collections/<anyone's>``), an empty,
-    ``.`` or ``..`` segment, and anything in :data:`_AMBIGUOUS_PATH_PARTS`.
+    ``.`` or ``..`` segment, and anything in :data:`_AMBIGUOUS_PATH_PARTS`. A
+    ``%`` left after the gateway's decoding made Qdrant act on a collection
+    other than the one checked: sent as ``z%252541``, the proxy counted
+    ``z%2541``, a name the account kept already, and Qdrant created ``z%41``,
+    one collection past the account's share for each escape nested in the name.
     """
     if path.endswith("/"):
         path = path[:-1]
     if not path:
         return ""
-    lowered = path.lower()
-    if path.startswith("/") or any(part in lowered for part in _AMBIGUOUS_PATH_PARTS):
+    if path.startswith("/") or any(part in path for part in _AMBIGUOUS_PATH_PARTS):
         return None
     if any(segment in ("", ".", "..") for segment in path.split("/")):
         return None
     return path
+
+
+def _quoted(path: str) -> str:
+    """*path* as the URL forwarded to Qdrant carries it: each segment percent-encoded.
+
+    Qdrant decodes each segment of the URL once, so it reads exactly the
+    segment the proxy checked. Left as it is, the URL would be requoted by the
+    HTTP client, which decodes some escapes (``%41`` to ``A``) and keeps
+    others (``%25``), and decoded again by Qdrant.
+    """
+    return "/".join(quote(segment, safe="") for segment in path.split("/"))
+
+
+def _collection_url(base_url: str, scoped_name: str) -> str:
+    """The URL of one collection, as the proxy's own requests to Qdrant name it."""
+    return f"{base_url}/collections/{quote(scoped_name, safe='')}"
 
 
 def _user_namespace(user_id: str) -> str:
@@ -744,7 +769,7 @@ async def _collection_info(
 ) -> dict[str, Any] | None:
     """What Qdrant reports for one collection, or None for one it does not have. 502 when unreadable."""
     status, body, _ = await _upstream(
-        client, "GET", f"{base_url}/collections/{scoped_name}", _key_only(headers)
+        client, "GET", _collection_url(base_url, scoped_name), _key_only(headers)
     )
     if status == 404:
         return None
@@ -810,7 +835,7 @@ async def _ensure_strict_mode(
     process. Fails closed: when Qdrant does not apply it, the write is refused.
     A collection that does not exist is left for Qdrant to answer.
     """
-    url = f"{base_url}/collections/{scoped_name}"
+    url = _collection_url(base_url, scoped_name)
     if url in _bounded_collections:
         return
     info = await _collection_info(client, base_url, headers, scoped_name)
@@ -855,7 +880,7 @@ async def _delete_collection(
     """Delete a collection the proxy created and cannot keep; log it when that fails."""
     try:
         status, _, _ = await _upstream(
-            client, "DELETE", f"{base_url}/collections/{scoped_name}", _key_only(headers)
+            client, "DELETE", _collection_url(base_url, scoped_name), _key_only(headers)
         )
     except (aiohttp.ClientError, TimeoutError, UpstreamPayloadTooLarge):
         status = 0
@@ -878,22 +903,28 @@ async def _create_collection(
     """Create *scoped_name* with *send*, within *user_id*'s share and bounded by strict mode.
 
     One create at a time per account in this process: the count read before
-    it is the count it changes. Once the collection exists the proxy reads back
-    its strict mode, and counts the account's collections again, for creates
-    racing in another process. A collection that cannot be kept -- Qdrant did
-    not bound it, or the account went past its share -- is deleted again and
-    the request refused. One that already exists is left for Qdrant to answer.
+    it is the count it changes. A name the account keeps already is let past
+    a full share, for Qdrant to answer that it exists. Whenever Qdrant does
+    make a collection, the proxy reads back its strict mode and counts the
+    account's collections again -- for creates racing in another process, and
+    for a delete racing this create of a name the account had. A collection
+    that cannot be kept -- Qdrant did not bound it, or the account went past
+    its share -- is deleted again and the request refused, as is one whose
+    create was cut short before it was checked.
     """
     async with _account_lock(user_id):
         owned = await _owned_collections(client, base_url, headers, user_id)
-        if scoped_name in owned:
-            return await send()
-        if len(owned) >= MAX_COLLECTIONS_PER_USER:
+        existed = scoped_name in owned
+        if not existed and len(owned) >= MAX_COLLECTIONS_PER_USER:
             raise _collection_limit_reached()
-        status, body, content_type = await send()
-        if not 200 <= status < 300:
-            return status, body, content_type
+        # Whether this request may have made the collection: until Qdrant
+        # answers, a create of a name the account did not keep may have.
+        made = not existed
         try:
+            status, body, content_type = await send()
+            made = 200 <= status < 300
+            if not made:
+                return status, body, content_type
             info = await _collection_info(client, base_url, headers, scoped_name)
             if info is None or _loosened_limits(info):
                 raise _strict_mode_not_applied(
@@ -907,14 +938,16 @@ async def _create_collection(
                 )
                 raise _collection_limit_reached()
         except BaseException:
-            # Cancelled too: a collection that was not checked is not kept. The
-            # request's deadline (TimeoutMiddleware) cancels every await left in
-            # the request, so the delete is shielded from it; its own timeout
-            # bounds it.
-            with anyio.CancelScope(shield=True):
-                await _delete_collection(client, base_url, headers, scoped_name, request_id)
+            # Cancelled too, even while Qdrant makes it: a collection that was
+            # not checked is not kept. The request's deadline (TimeoutMiddleware)
+            # cancels every await left in the request, so the delete is shielded
+            # from it; its own timeout bounds it. A collection this request did
+            # not make is left alone.
+            if made:
+                with anyio.CancelScope(shield=True):
+                    await _delete_collection(client, base_url, headers, scoped_name, request_id)
             raise
-        _remember_bounded(f"{base_url}/collections/{scoped_name}")
+        _remember_bounded(_collection_url(base_url, scoped_name))
         return status, body, content_type
 
 
@@ -1004,7 +1037,7 @@ async def _forward(
 
     # Build the upstream URL with the query parameters Qdrant may have
     base_url = settings.qdrant_base_url.rstrip("/")
-    upstream_url = f"{base_url}/{rewritten_path}"
+    upstream_url = f"{base_url}/{_quoted(rewritten_path)}"
     query = _forwarded_query(_endpoint_kind(normalized, method) or "", request.query_params)
     if query:
         upstream_url = f"{upstream_url}?{query}"
@@ -1065,7 +1098,7 @@ async def _forward(
                 await _ensure_strict_mode(client, base_url, headers, scoped_name, request_id)
             status, resp_body, resp_content_type = await send()
         if method == "DELETE" and collection and 200 <= status < 300:
-            _bounded_collections.discard(f"{base_url}/collections/{scoped_name}")
+            _bounded_collections.discard(_collection_url(base_url, scoped_name))
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         log_extra = {

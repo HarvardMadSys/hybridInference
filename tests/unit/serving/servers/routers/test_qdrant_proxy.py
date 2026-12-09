@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 from unittest.mock import AsyncMock, patch
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 import anyio
@@ -34,7 +34,7 @@ from serving.servers.routers.qdrant_proxy import (
     router,
 )
 from serving.utils import context as req_ctx
-from tests.fixtures.qdrant_upstream import IDE_COLLECTION, FakeQdrant
+from tests.fixtures.qdrant_upstream import IDE_COLLECTION, FakeQdrant, qdrant_path, serve_over_tcp
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -125,6 +125,27 @@ async def client(qdrant_app: FastAPI):
         yield ac
 
 
+@pytest.fixture
+async def over_tcp(monkeypatch, mock_upstream: FakeQdrant) -> FakeQdrant:
+    """*mock_upstream* on 127.0.0.1, reached through the gateway's own HTTP client.
+
+    The client requotes the URLs the proxy gives it, as in a deployment, and the
+    stand-in reads what came over the wire as Qdrant does.
+    """
+    from serving.config.settings import get_settings
+    from serving.http import AsyncHTTPClient
+
+    http = AsyncHTTPClient()  # one session per test, on this test's loop
+    monkeypatch.setattr(AsyncHTTPClient, "shared", classmethod(lambda cls: http))
+    async with serve_over_tcp(mock_upstream) as url:
+        monkeypatch.setenv("QDRANT_BASE_URL", url)
+        get_settings.cache_clear()
+        try:
+            yield mock_upstream
+        finally:
+            await http.close()
+
+
 # ============================================================================
 # Category 1 — Pure functions (no app needed)
 # ============================================================================
@@ -203,6 +224,11 @@ class TestNormalizePath:
             "collections/x\\victim",
             "collections/x?y",
             "collections/x#/points",
+            # Qdrant decodes a name once more: z%41 is zA there.
+            "collections/z%41",
+            "collections/z%2541",
+            "collections/z%41/points",
+            "collections/100%",
         ],
     )
     def test_refuses_a_path_upstream_could_read_differently(self, path: str):
@@ -1436,6 +1462,191 @@ class TestCollectionCount:
         assert mock_upstream.requests_to("DELETE", f"/collections/{name}")
         assert name not in mock_upstream.collections
         assert qdrant_proxy._account_locks == {}
+
+    @pytest.mark.asyncio
+    async def test_a_create_cut_short_while_qdrant_makes_it_is_not_kept(self, mock_upstream):
+        """Qdrant has made the collection, but its answer comes after the deadline."""
+        base_url = "http://qdrant:6333"
+        name = _scoped("ws-1")
+
+        async def send():
+            await mock_upstream.request(
+                "PUT", f"{base_url}/collections/{name}", data=json.dumps(IDE_COLLECTION).encode()
+            )
+            await asyncio.Event().wait()
+
+        with anyio.move_on_after(0.1) as deadline:
+            await qdrant_proxy._create_collection(
+                mock_upstream, base_url, {}, name, TEST_USER_ID, "request-1", send
+            )
+
+        assert deadline.cancelled_caught
+        assert mock_upstream.requests_to("DELETE", f"/collections/{name}")
+        assert name not in mock_upstream.collections
+        assert qdrant_proxy._account_locks == {}
+
+    @pytest.mark.asyncio
+    async def test_a_collection_the_account_keeps_is_not_deleted_for_a_create_cut_short(
+        self, mock_upstream
+    ):
+        base_url = "http://qdrant:6333"
+        name = _scoped("ws-1")
+        mock_upstream.add_collection(name, strict_mode=STRICT_MODE)
+
+        async def send():
+            await asyncio.Event().wait()
+
+        with anyio.move_on_after(0.05) as deadline:
+            await qdrant_proxy._create_collection(
+                mock_upstream, base_url, {}, name, TEST_USER_ID, "request-1", send
+            )
+
+        assert deadline.cancelled_caught
+        assert name in mock_upstream.collections
+        assert mock_upstream.requests_to("DELETE", f"/collections/{name}") == []
+
+    @pytest.mark.asyncio
+    async def test_a_create_of_a_name_the_account_had_is_counted_too(
+        self, client: AsyncClient, mock_upstream
+    ):
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        for i in range(limit):
+            mock_upstream.add_collection(_scoped(f"ws-{i}"), strict_mode=STRICT_MODE)
+        theirs = _scoped("from-another-process")
+
+        # Before Qdrant takes this create of a name the account keeps, another
+        # request of the account deletes that collection and another gateway
+        # process creates one for it: the create now makes a collection.
+        def meanwhile(name: str) -> None:
+            del mock_upstream.collections[name]
+            mock_upstream.add_collection(theirs, strict_mode=STRICT_MODE)
+
+        mock_upstream.while_creating = meanwhile
+
+        resp = await client.put("/v1/qdrant/collections/ws-0", json=IDE_COLLECTION)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert _scoped("ws-0") not in mock_upstream.collections
+        assert theirs in mock_upstream.collections
+        assert len(_owned(mock_upstream)) == limit
+
+
+class TestCollectionNames:
+    """Qdrant acts on the collection the proxy checked and counted, whatever its name."""
+
+    #: Names as the proxy reads them once the gateway has decoded the path (sent
+    #: as z%25252541, z%252541 and z%2541). Qdrant decoded each once more and
+    #: made z%2541, z%41 and zA: from the second on, the proxy read the name of
+    #: the collection the one before had made, and let the create through
+    #: uncounted.
+    ESCAPED = ("z%252541", "z%2541", "z%41")
+
+    @pytest.mark.parametrize(
+        "name", ["ws-1", "my col", "z%41", "z%2541", "100%", "x%2fy", "a+b;c=d@e:f!", "ü"]
+    )
+    def test_qdrant_reads_the_name_the_proxy_checked(self, name: str):
+        scoped = _scoped(name)
+        base_url = "http://qdrant:6333"
+
+        assert qdrant_path(qdrant_proxy._collection_url(base_url, scoped)) == [
+            "collections",
+            scoped,
+        ]
+        path = f"collections/{scoped}/points/search"
+        assert qdrant_path(f"{base_url}/{qdrant_proxy._quoted(path)}") == path.split("/")
+
+    @pytest.mark.asyncio
+    async def test_an_escape_in_a_name_cannot_pass_the_share(
+        self, client: AsyncClient, mock_upstream
+    ):
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        for i in range(limit - 1):
+            mock_upstream.add_collection(_scoped(f"ws-{i}"), strict_mode=STRICT_MODE)
+
+        escaped = [
+            await client.put(f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION)
+            for name in self.ESCAPED
+        ]
+        assert [r.status_code for r in escaped] == [status.HTTP_403_FORBIDDEN] * 3
+        assert mock_upstream.requests == []
+
+        created = await client.put("/v1/qdrant/collections/zA", json=IDE_COLLECTION)
+        one_more = await client.put("/v1/qdrant/collections/plain", json=IDE_COLLECTION)
+
+        assert created.status_code == status.HTTP_200_OK
+        assert one_more.status_code == status.HTTP_403_FORBIDDEN
+        assert len(_owned(mock_upstream)) == limit
+
+    @pytest.mark.asyncio
+    async def test_were_an_escape_let_through_qdrant_would_make_what_was_counted(
+        self, client: AsyncClient, mock_upstream, monkeypatch
+    ):
+        """Each defence holds alone: Qdrant gets each name encoded, so it reads the one counted."""
+        monkeypatch.setattr(qdrant_proxy, "_AMBIGUOUS_PATH_PARTS", ("\\", "?", "#"))
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        for i in range(limit - 1):
+            mock_upstream.add_collection(_scoped(f"ws-{i}"), strict_mode=STRICT_MODE)
+
+        responses = [
+            await client.put(f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION)
+            for name in self.ESCAPED
+        ]
+
+        assert [r.status_code for r in responses] == [200, 403, 403]
+        assert len(_owned(mock_upstream)) == limit
+        assert _scoped(self.ESCAPED[0]) in mock_upstream.collections
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "refused", [True, False], ids=["escapes-refused", "escapes-let-through"]
+    )
+    async def test_over_the_wire_an_escape_cannot_pass_the_share(
+        self, client: AsyncClient, over_tcp: FakeQdrant, monkeypatch, refused: bool
+    ):
+        if not refused:
+            monkeypatch.setattr(qdrant_proxy, "_AMBIGUOUS_PATH_PARTS", ("\\", "?", "#"))
+        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
+        for i in range(limit - 1):
+            over_tcp.add_collection(_scoped(f"ws-{i}"), strict_mode=STRICT_MODE)
+
+        responses = [
+            await client.put(f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION)
+            for name in (*self.ESCAPED, "zA", "plain")
+        ]
+
+        expected = [403, 403, 403, 200, 403] if refused else [200, 403, 403, 403, 403]
+        assert [r.status_code for r in responses] == expected
+        assert len(_owned(over_tcp)) == limit
+
+    @pytest.mark.asyncio
+    async def test_over_the_wire_a_name_reaches_qdrant_as_checked(
+        self, client: AsyncClient, over_tcp: FakeQdrant
+    ):
+        workspace = "my workspace ü+1"
+        name = _scoped(workspace)
+        url = f"/v1/qdrant/collections/{quote(workspace, safe='')}"
+
+        created = await client.put(url, json=IDE_COLLECTION)
+        assert created.status_code == status.HTTP_200_OK, created.text
+        assert over_tcp.collections[name]["config"]["strict_mode_config"] == STRICT_MODE
+        remembered = set(qdrant_proxy._bounded_collections)
+
+        points = {"points": [{"id": 1, "vector": [0.015625] * 1024}]}
+        over_tcp.requests.clear()
+        assert (await client.put(f"{url}/points", json=points)).status_code == 200
+        # Known to be bounded: the upsert goes straight to the collection made.
+        assert [(r["method"], r["path"]) for r in over_tcp.requests] == [
+            ("PUT", f"/collections/{name}/points")
+        ]
+
+        info = await client.get(url)
+        assert info.json()["result"]["config"]["strict_mode_config"] == STRICT_MODE
+        listed = await client.get("/v1/qdrant/collections")
+        assert [c["name"] for c in listed.json()["result"]["collections"]] == [workspace]
+
+        assert (await client.delete(url)).status_code == 200
+        assert name not in over_tcp.collections
+        assert remembered and not remembered & qdrant_proxy._bounded_collections
 
 
 class TestMethodAllowlist:

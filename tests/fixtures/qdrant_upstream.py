@@ -1,8 +1,14 @@
 """A stand-in for the shared Qdrant behind the gateway's ``/v1/qdrant`` proxy.
 
 :class:`FakeQdrant` answers ``AsyncHTTPClient.request``, the one call the proxy
-makes upstream, so a test puts it in place of ``AsyncHTTPClient.shared()``. It
-keeps the collections created through it as Qdrant does -- their settings,
+makes upstream, so a test puts it in place of ``AsyncHTTPClient.shared()``;
+:func:`serve_over_tcp` serves it on 127.0.0.1 instead, for the gateway's own
+HTTP client. It reads the path of a request as Qdrant does
+(:func:`qdrant_path`), so a test sees the collection Qdrant would act on rather
+than the name the proxy put in its URL, and refuses a collection name Qdrant
+refuses.
+
+It keeps the collections created through it as Qdrant does -- their settings,
 strict mode included, and their payload indexes -- so the requests the proxy
 makes of its own around a create or a write see what a real instance would
 answer. ``GET /collections`` answers :attr:`FakeQdrant.listing` with those
@@ -19,12 +25,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote
+
+from aiohttp import web
+from yarl import URL
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
 
 #: The collection Roo Code and Kilo Code create for a workspace, sized for bge-m3.
 IDE_COLLECTION: dict[str, Any] = {
@@ -32,7 +41,21 @@ IDE_COLLECTION: dict[str, Any] = {
     "hnsw_config": {"m": 64, "ef_construct": 512, "on_disk": True},
 }
 
-_COLLECTION_PATH = re.compile(r"collections/([^/]+)(/.*)?")
+#: The characters Qdrant refuses in a collection name (``validate_collection_name``).
+#: A ``%`` is not one of them.
+_REFUSED_NAME_CHARS = frozenset('<>:"/\\|?*\x00\x1f')
+
+
+def qdrant_path(url: str) -> list[str]:
+    """The path segments Qdrant reads from a request the gateway makes to *url*.
+
+    The gateway's HTTP client (aiohttp) requotes the URL it is given: yarl
+    decodes an escape of a character that needs none (``%41`` to ``A``) and
+    keeps the others (``%25``). Qdrant's HTTP layer (actix-web) then decodes
+    each segment of the path it receives once (``%25`` to ``%``).
+    """
+    raw = URL(url).raw_path.strip("/")
+    return [unquote(segment) for segment in raw.split("/")] if raw else []
 
 
 def _answer(result: Any, status: int = 200) -> tuple[int, bytes, str]:
@@ -91,12 +114,8 @@ class FakeQdrant:
         return listed + [name for name in self.collections if name not in listed]
 
     def requests_to(self, method: str, suffix: str) -> list[dict[str, Any]]:
-        """The requests made with *method* to a URL whose path ends with *suffix*."""
-        return [
-            r
-            for r in self.requests
-            if r["method"] == method and urlsplit(r["url"]).path.endswith(suffix)
-        ]
+        """The requests made with *method* to a path, as Qdrant reads it, ending with *suffix*."""
+        return [r for r in self.requests if r["method"] == method and r["path"].endswith(suffix)]
 
     async def request(
         self,
@@ -109,22 +128,23 @@ class FakeQdrant:
         max_body_bytes: int | None = None,
     ) -> tuple[int, bytes, str]:
         """Answer one request as ``AsyncHTTPClient.request`` does: status, body, content type."""
+        segments = qdrant_path(url)
         self.last_request = {
             "method": method,
             "url": url,
+            "path": "/" + "/".join(segments),
             "data": data,
             "headers": headers,
             "max_body_bytes": max_body_bytes,
         }
         self.requests.append(self.last_request)
-        path = urlsplit(url).path.lstrip("/")
-        if method == "GET" and path == "collections":
+        if method == "GET" and segments == ["collections"]:
             if not self.collections:
                 return 200, self.listing, "application/json"
             return _answer({"collections": [{"name": name} for name in self.names()]})
-        match = _COLLECTION_PATH.fullmatch(path)
-        if match:
-            answer = await self._collection(method, match.group(1), match.group(2) or "", data)
+        if len(segments) >= 2 and segments[0] == "collections":
+            rest = "".join(f"/{segment}" for segment in segments[2:])
+            answer = await self._collection(method, segments[1], rest, data)
             if answer is not None:
                 return answer
         return self._status, self._body, self._content_type
@@ -170,6 +190,8 @@ class FakeQdrant:
         return None
 
     async def _create(self, name: str, data: bytes | None) -> tuple[int, bytes, str]:
+        if not 1 <= len(name) <= 255 or any(char in _REFUSED_NAME_CHARS for char in name):
+            return _error(422, f"Validation error in path parameters: collection name {name!r}")
         if self.create_delay:
             await asyncio.sleep(self.create_delay)
         if self.while_creating is not None:
@@ -181,3 +203,33 @@ class FakeQdrant:
             config.pop("strict_mode_config", None)
         self.collections[name] = {"config": config, "payload_schema": {}}
         return _answer(True)
+
+
+@asynccontextmanager
+async def serve_over_tcp(fake: FakeQdrant) -> AsyncIterator[str]:
+    """Serve *fake* on 127.0.0.1 for the gateway's own HTTP client; yields its base URL.
+
+    Each request reaches :meth:`FakeQdrant.request` with the path that came
+    over the wire, so what the client does to a URL is part of what is tested.
+    """
+
+    async def handle(request: web.Request) -> web.Response:
+        status, body, content_type = await fake.request(
+            request.method,
+            f"http://qdrant{request.raw_path}",
+            data=await request.read() or None,
+            headers=dict(request.headers),
+        )
+        return web.Response(status=status, body=body, headers={"Content-Type": content_type})
+
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app.router.add_route("*", "/{tail:.*}", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()
