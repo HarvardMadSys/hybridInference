@@ -23,6 +23,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { NextResponse, type NextRequest } from 'next/server';
 import { Agent, type Dispatcher } from 'undici';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
+import { guardProxiedAppHeaders } from '@/lib/utils/proxiedAppResponse';
 
 const BACKEND_INTERNAL_URL = process.env.BUILT_BACKEND_INTERNAL_URL || 'http://backend:8080';
 const PGADMIN_INTERNAL_URL = process.env.PGADMIN_INTERNAL_URL || 'http://pgadmin:80';
@@ -228,6 +229,8 @@ function responseHeaders(upstream: Response): Headers {
     if (folded) headers.set('location', folded);
   }
 
+  // What pgAdmin serves runs with the console session's authority.
+  guardProxiedAppHeaders(headers);
   return headers;
 }
 

@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
+import { guardProxiedAppHeaders } from '@/lib/utils/proxiedAppResponse';
 
 const WEB_PREFIX = '/agents';
 const API_PREFIX = '/agents/api';
@@ -242,6 +243,8 @@ function responseHeaders(
     if (folded) headers.set('location', folded);
   }
 
+  // What the agent serves runs with the console session's authority.
+  guardProxiedAppHeaders(headers);
   return headers;
 }
 

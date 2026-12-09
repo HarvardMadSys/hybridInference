@@ -310,7 +310,13 @@ pgAdmin and the agent web app (`/agents`) are served on the console's origin, so
 a script either app serves runs with the authority of the console session open
 in that browser. The proxies keep each app's cookies under its own path and
 refuse cookies named like the console's, which stops an app from replacing the
-console's session; only a separate origin would remove the shared authority.
+console's session. They add `X-Content-Type-Options: nosniff` and
+`X-Frame-Options: SAMEORIGIN` wherever an app's response sets no value of its
+own, and never relay `Service-Worker-Allowed`, so a file served without a type
+is not run as a page and a service worker cannot take over the console's pages.
+Only a separate origin removes the shared authority:
+give the agent its own with `AGENT_PUBLIC_URL`, as
+[The cloud agent proxy](public-path-table.md#the-cloud-agent-proxy) recommends.
 ```
 
 ### Registering the database

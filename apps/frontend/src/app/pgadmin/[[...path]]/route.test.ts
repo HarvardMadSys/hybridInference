@@ -218,6 +218,77 @@ describe('pgAdmin proxy — forwarding', () => {
     ]);
   });
 
+  // pgAdmin is served on the console's origin, so a file it serves back with no
+  // type, sniffed into a page, would run as the console. It sets its own
+  // headers; the proxy fills in only the ones it leaves out.
+  it('adds nosniff and same-origin framing when pgAdmin sets neither', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response(new TextEncoder().encode('<script>steal()</script>')),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('content-type')).toBeNull();
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+  });
+
+  it('keeps pgAdmin’s own X-Content-Type-Options and X-Frame-Options', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+          },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // Each is filled in on its own: pgAdmin setting one still gets the other.
+  it('adds same-origin framing to a response that sets only nosniff', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('<html>pgadmin</html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+          },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/browser/', admin));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+  });
+
+  // It lets a service worker served from /pgadmin claim a wider scope, `/`
+  // included, where it would answer for every page of the console.
+  it('never relays Service-Worker-Allowed', async () => {
+    stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () =>
+        new Response('self.addEventListener("fetch", () => {});', {
+          headers: { 'content-type': 'text/javascript', 'service-worker-allowed': '/' },
+        }),
+    });
+
+    const response = await GET(request('/pgadmin/sw.js', admin));
+
+    expect(response.headers.has('service-worker-allowed')).toBe(false);
+    expect(response.headers.get('content-type')).toBe('text/javascript');
+  });
+
   it('folds a redirect aimed at the container back to a path', async () => {
     // The container name resolves nowhere in a browser, so an absolute
     // redirect built from the Host pgAdmin saw would strand the client.

@@ -236,6 +236,74 @@ describe('/agents runtime proxy', () => {
     ]);
   });
 
+  // The agent is served on the console's origin, so a file it serves back with
+  // no type, sniffed into a page, would run as the console. It sets its own
+  // headers; the proxy fills in only the ones it leaves out.
+  it.each(['/agents/jobs/job-1/output', '/agents/api/v1/files/upload-1'])(
+    'adds nosniff and same-origin framing to %s when the agent sets neither',
+    async (path) => {
+      stubFetch(() => new Response(new TextEncoder().encode('<script>steal()</script>')));
+
+      const response = await GET(request(path));
+
+      expect(response.headers.get('content-type')).toBeNull();
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+    },
+  );
+
+  it('keeps the agent’s own X-Content-Type-Options and X-Frame-Options', async () => {
+    stubFetch(
+      () =>
+        new Response('<html></html>', {
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'x-content-type-options': 'nosniff',
+            'x-frame-options': 'DENY',
+          },
+        }),
+    );
+
+    const response = await GET(request('/agents'));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // Each is filled in on its own: an agent that sets one still gets the other.
+  it('adds nosniff to a response that sets only its own framing', async () => {
+    stubFetch(
+      () =>
+        new Response('<html></html>', {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'DENY' },
+        }),
+    );
+
+    const response = await GET(request('/agents'));
+
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  // It lets a service worker served from /agents claim a wider scope, `/`
+  // included, where it would answer for every page of the console.
+  it.each(['/agents/sw.js', '/agents/api/v1/files/sw.js'])(
+    'never relays Service-Worker-Allowed from %s',
+    async (path) => {
+      stubFetch(
+        () =>
+          new Response('self.addEventListener("fetch", () => {});', {
+            headers: { 'content-type': 'text/javascript', 'service-worker-allowed': '/' },
+          }),
+      );
+
+      const response = await GET(request(path));
+
+      expect(response.headers.has('service-worker-allowed')).toBe(false);
+      expect(response.headers.get('content-type')).toBe('text/javascript');
+    },
+  );
+
   it('folds internal redirects back through the public API prefix', async () => {
     stubFetch(
       () =>

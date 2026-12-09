@@ -342,6 +342,20 @@ msgstr ""
 "卡片随后会链接到那里，与代理目标无关。没有设置它时，只有两个代理目标都设置了，卡片才会链接到 `/agents`。与私有目标不同，公开 URL "
 "会随站点配置发送到浏览器。"
 
+#: ../developer/public-path-table.md:118
+msgid ""
+"The agent on its own origin, through `AGENT_PUBLIC_URL` with both proxy "
+"targets unset, is the recommended setup. Under `/agents` the agent shares"
+" the console's origin, so any script it serves, in a page or in a file it"
+" stores, can act as the console user signed in to that browser: mint "
+"their access tokens and create API keys. The proxy narrows what the "
+"agent's responses can do (below), but only a separate origin removes that"
+" shared authority."
+msgstr ""
+"推荐的做法是让 agent 使用自己的源：设置 `AGENT_PUBLIC_URL`，并让两个代理目标都保持未设置。在 `/agents` "
+"下，agent 与控制台共用同一个源，因此它提供的任何脚本，无论在页面中还是在它存储的文件中，都能以该浏览器中已登录的控制台用户的身份行事：签发该用户的访问令牌、创建"
+" API key。代理会限制 agent 的响应能做的事（见下文），但只有独立的源才能消除这种共享的权限。"
+
 #: ../developer/public-path-table.md
 msgid "Source"
 msgstr "源路径"
@@ -424,6 +438,17 @@ msgstr ""
 "逐跳头部会被去掉，指向任一内部服务的重定向会被改写回公开前缀。agent 自己的 cookie 双向传递；控制台的会话 cookie "
 "绝不会转发给它。agent 用控制台的某个 cookie 名设置的 cookie 会被丢弃，其余的被限定在 `/agents` "
 "下（`__Host-` cookie 保留浏览器要求它必须有的 `Path=/`）。"
+
+#: ../developer/public-path-table.md:142
+msgid ""
+"A response that sets no `X-Content-Type-Options` gets `nosniff`, and one "
+"that sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own values "
+"are kept. `Service-Worker-Allowed` is never relayed, so a service worker "
+"the agent serves cannot claim the console's pages."
+msgstr ""
+"没有设置 `X-Content-Type-Options` 的响应会加上 `nosniff`，没有设置 `X-Frame-Options` "
+"的响应会加上 `SAMEORIGIN`；agent 自己设置的值保持不变。`Service-Worker-Allowed` "
+"绝不会被转发，因此 agent 提供的 service worker 无法接管控制台的页面。"
 
 #: ../developer/public-path-table.md:136
 msgid "Gateway route handlers"
@@ -834,6 +859,20 @@ msgid ""
 msgstr ""
 "**让应用的 cookie 只属于该应用。** pgAdmin 与控制台同源。`scopeProxiedSetCookie()` 会丢弃与控制台 "
 "cookie 同名的 cookie，并把其余的限定在 `/pgadmin` 下，不设置 `Domain`。"
+
+#: ../developer/public-path-table.md:243
+msgid ""
+"**Fill in the headers the app leaves out.** What pgAdmin serves runs with"
+" the console session's authority. `guardProxiedAppHeaders()` adds `X"
+"-Content-Type-Options: nosniff` and `X-Frame-Options: SAMEORIGIN` wherever"
+" the app's response sets no value of its own, and never relays `Service-"
+"Worker-Allowed`, which would let a service worker claim every console "
+"page."
+msgstr ""
+"**补上应用没有设置的头部。** pgAdmin 提供的内容带有控制台会话的权限。只要应用的响应没有自行设置对应的值，"
+"`guardProxiedAppHeaders()` 就会加上 `X-Content-Type-Options: nosniff` 和 `X-Frame-"
+"Options: SAMEORIGIN`，并且绝不转发 `Service-Worker-Allowed`，否则 service worker "
+"就能接管控制台的每个页面。"
 
 #: ../developer/public-path-table.md:232
 msgid ""

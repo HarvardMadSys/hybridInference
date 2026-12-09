@@ -115,6 +115,13 @@ users, then links there, whatever the proxy targets are. Without it, the tile
 links to `/agents` only when both proxy targets are set. Unlike the private
 targets, the public URL is sent to the browser in the site configuration.
 
+The agent on its own origin, through `AGENT_PUBLIC_URL` with both proxy targets
+unset, is the recommended setup. Under `/agents` the agent shares the console's
+origin, so any script it serves, in a page or in a file it stores, can act as
+the console user signed in to that browser: mint their access tokens and create
+API keys. The proxy narrows what the agent's responses can do (below), but only
+a separate origin removes that shared authority.
+
 | Source | Destination | Note |
 |---|---|---|
 | `/agents/api/:path*` | `${AGENT_CONTROL_PLANE_INTERNAL_URL}/:path*` | prefix **stripped**: the control plane serves its routes at its own root |
@@ -132,6 +139,10 @@ targets, the public URL is sent to the browser in the site configuration.
   cookie the agent sets under one of the console's names is dropped, and the
   rest are confined to `/agents` (a `__Host-` cookie keeps the `Path=/` that
   browsers require of it).
+- A response that sets no `X-Content-Type-Options` gets `nosniff`, and one that
+  sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own values are kept.
+  `Service-Worker-Allowed` is never relayed, so a service worker the agent
+  serves cannot claim the console's pages.
 
 ### Gateway route handlers
 
@@ -229,6 +240,12 @@ choices apply to any authenticated proxy written as a route handler:
 - **Keep the app's cookies to the app.** pgAdmin shares the console's origin.
   `scopeProxiedSetCookie()` drops a cookie named like the console's and
   confines the rest to `/pgadmin`, without a `Domain`.
+- **Fill in the headers the app leaves out.** What pgAdmin serves runs with the
+  console session's authority. `guardProxiedAppHeaders()` adds
+  `X-Content-Type-Options: nosniff` and `X-Frame-Options: SAMEORIGIN` wherever
+  the app's response sets no value of its own, and never relays
+  `Service-Worker-Allowed`, which would let a service worker claim every
+  console page.
 - **Fold upstream-absolute redirects back to paths.** Werkzeug builds absolute
   redirects from the internal container name, which no browser can resolve;
   `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname.
