@@ -187,29 +187,94 @@ msgstr ""
 " answer, sources, model }`。embedding 或生成后端不可用时，返回 `503`。"
 
 #: ../developer/rag-chat.md:52
-msgid "Turning it off"
-msgstr "关闭助手"
+msgid "MCP server"
+msgstr "MCP 服务器"
 
 #: ../developer/rag-chat.md:54
 msgid ""
-"`features.rag: false` in the `SITE_CONFIGURATION` setting turns both "
+"`POST /v1/rag/mcp` serves the same index to MCP clients such as Claude "
+"Code, Cursor or Codex, over the streamable HTTP transport of the MCP "
+"Python SDK: stateless, one JSON response per message, no session. `GET` "
+"answers `405`. Callers authenticate with an API key, so a client adds it "
+"with an `Authorization: Bearer <key>` header:"
+msgstr ""
+"`POST /v1/rag/mcp` 通过 MCP Python SDK 的 streamable HTTP 传输，把同一个索引提供给 Claude Code、Cursor 或 "
+"Codex 等 MCP 客户端：无状态，每条消息一个 JSON 响应，不建会话。`GET` 返回 `405`。调用方用 API key "
+"认证，所以客户端添加时带上 `Authorization: Bearer <key>` 请求头："
+
+#: ../developer/rag-chat.md:60
+msgid "It offers three read-only tools:"
+msgstr "它提供三个只读工具："
+
+#: ../developer/rag-chat.md:62
+msgid "`list_docs` lists every page in the index, by file name and first heading."
+msgstr "`list_docs` 列出索引中的每个页面，给出文件名和第一个标题。"
+
+#: ../developer/rag-chat.md:63
+msgid ""
+"`search_docs` takes `query` and `limit` (1–20, default `RAG_TOP_K`) and "
+"returns the closest chunks with their page and section. It is the "
+"retrieval step of `/v1/rag/chat` without the generation, since the client"
+" is a model already. The query is embedded on behalf of the caller, so "
+"the embedding is logged and billed to their account; it still needs "
+"`RAG_API_KEY`."
+msgstr ""
+"`search_docs` 接受 `query` 和 `limit`（1–20，默认 "
+"`RAG_TOP_K`），返回最接近的分块及其所在页面和章节。它是 `/v1/rag/chat` "
+"去掉生成的检索步骤，因为客户端本身就是模型。查询以调用方的身份做 embedding，因此这次 embedding "
+"记入并计费到调用方的账户；它仍然需要 `RAG_API_KEY`。"
+
+#: ../developer/rag-chat.md:64
+msgid ""
+"`read_doc` returns one page as Markdown, read from `RAG_CORPUS_DIR`. Only"
+" pages the index names can be read."
+msgstr "`read_doc` 以 Markdown 返回一个页面，从 `RAG_CORPUS_DIR` 读取。只能读取索引中出现的页面。"
+
+#: ../developer/rag-chat.md:66
+msgid ""
+"A failed search (quota spent, embedding service down) comes back as a "
+"tool error the model can read. `features.rag: false` turns the server off"
+" with the other endpoints."
+msgstr ""
+"搜索失败（配额用完、embedding 服务不可用）时，以模型能读到的工具错误返回。`features.rag: false` "
+"会和其他端点一起关闭这个服务器。"
+
+#: ../developer/rag-chat.md:68
+msgid ""
+"With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed"
+" on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can "
+"reach such a gateway can spend that account's embeddings, including a "
+"browser page aimed at an internal-only deployment, since the server does "
+"not check the `Host` or `Origin` header."
+msgstr ""
+"`USER_AUTH_ENABLED` 关闭时没有可代表的调用方，搜索会像 `/v1/rag/chat` 一样使用 `RAG_API_KEY` "
+"账户做 embedding。能访问这种网关的任何人都能消耗该账户的 embedding，包括指向仅限内网部署的浏览器页面，"
+"因为服务器不检查 `Host` 或 `Origin` 请求头。"
+
+#: ../developer/rag-chat.md:68
+msgid "Turning it off"
+msgstr "关闭助手"
+
+#: ../developer/rag-chat.md:70
+msgid ""
+"`features.rag: false` in the `SITE_CONFIGURATION` setting turns the "
 "endpoints off for everyone, admins included: they answer `403` before "
 "reading the index or calling a model. `true`, `null` or no value keeps "
-"them on. An invalid site configuration makes both answer `503`; see "
+"them on. An invalid site configuration makes them answer `503`; see "
 "[Distribution customization](distribution-"
 "customization.md#activating-a-manifest). The other model APIs are not "
 "affected."
 msgstr ""
 "在 `SITE_CONFIGURATION` 设置中设置 `features.rag: "
-"false`，会为所有人（包括管理员）关闭两个端点：它们在读取索引或调用模型之前就返回 `403`。`true`、`null` "
-"或不设置则保持开启。站点配置无效时，两个端点都返回 `503`；参见[发行版定制](distribution-"
+"false`，会为所有人（包括管理员）关闭这些端点：它们在读取索引或调用模型之前就返回 `403`。`true`、`null` "
+"或不设置则保持开启。站点配置无效时，这些端点都返回 `503`；参见[发行版定制](distribution-"
 "customization.md#activating-a-manifest)。其他模型 API 不受影响。"
 
-#: ../developer/rag-chat.md:56
+#: ../developer/rag-chat.md:72
 msgid "Configuration"
 msgstr "配置"
 
-#: ../developer/rag-chat.md:58
+#: ../developer/rag-chat.md:74
 msgid ""
 "Only `RAG_API_KEY` is required. Each of these is a [stored "
 "setting](configuration.md#settings-stored-in-the-database) under "
@@ -396,23 +461,23 @@ msgstr ""
 msgid "Characters shared by neighboring chunks"
 msgstr "相邻分块共享的字符数"
 
-#: ../developer/rag-chat.md:77
+#: ../developer/rag-chat.md:93
 msgid "Limitations"
 msgstr "局限"
 
-#: ../developer/rag-chat.md:79
+#: ../developer/rag-chat.md:95
 msgid ""
 "The index is rebuilt by hand (`make rag-ingest`), so it can lag behind "
 "the docs."
 msgstr "索引需要手动重建（`make rag-ingest`），因此可能落后于文档。"
 
-#: ../developer/rag-chat.md:80
+#: ../developer/rag-chat.md:96
 msgid ""
 "There is no answer caching or reranking, and only the last six messages "
 "of history are sent with a question."
 msgstr "没有回答缓存和重排序，每个问题只附带最近六条历史消息。"
 
-#: ../developer/rag-chat.md:82
+#: ../developer/rag-chat.md:98
 msgid "Code map"
 msgstr "代码位置"
 
@@ -465,12 +530,20 @@ msgid "`python -m serving.rag.ingest` CLI"
 msgstr "`python -m serving.rag.ingest` 命令行工具"
 
 #: ../developer/rag-chat.md
+msgid "`apps/backend/serving/rag/docs_mcp.py`"
+msgstr ""
+
+#: ../developer/rag-chat.md
+msgid "MCP tools, served with the MCP Python SDK"
+msgstr "MCP 工具，由 MCP Python SDK 提供服务"
+
+#: ../developer/rag-chat.md
 msgid "`apps/backend/serving/servers/routers/rag.py`"
 msgstr ""
 
 #: ../developer/rag-chat.md
-msgid "`/v1/rag/status` and `/v1/rag/chat`"
-msgstr "`/v1/rag/status` 和 `/v1/rag/chat`"
+msgid "`/v1/rag/status`, `/v1/rag/chat` and `/v1/rag/mcp`"
+msgstr "`/v1/rag/status`、`/v1/rag/chat` 和 `/v1/rag/mcp`"
 
 #: ../developer/rag-chat.md
 msgid "`apps/frontend/src/app/chat/page.tsx`"

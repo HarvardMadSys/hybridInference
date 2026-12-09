@@ -19,31 +19,48 @@ mtime-based invalidation).
 Frontend access is gated by ``get_current_user`` (JWT — the same dependency the
 dashboard uses); the upstream model calls are billed to the ``RAG_API_KEY``
 account.
+
+``/v1/rag/mcp`` serves the same index to MCP clients, authenticated by the
+caller's API key: the retrieval step alone, since the client is a model already.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from contextlib import asynccontextmanager
+from functools import cached_property
+from typing import TYPE_CHECKING, Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
+from serving.rag import docs_mcp
 from serving.rag.config import RagSettings, load_rag_settings
 from serving.rag.embedder import HashEmbedder
 from serving.rag.pipeline import build_messages, sources_payload
-from serving.rag.store import VectorStore
+from serving.rag.store import Record, VectorStore
+from serving.servers.auth import verify_api_key
 from serving.servers.deps import get_current_user
 from serving.servers.streaming_response import ClosingStreamingResponse
 from serving.utils.logging import get_logger
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.types import Receive, Scope, Send
+
 logger = get_logger(__name__)
 router = APIRouter(prefix="/v1/rag", tags=["RAG"])
+
+# Where an application keeps its running docs MCP transport (docs_mcp_transport).
+MCP_STATE = "docs_mcp"
 
 # Streaming/embedding timeout: each streamed chunk resets the read clock, so the
 # read timeout only bounds stalls, not total duration; embeddings are fast.
@@ -467,3 +484,92 @@ async def rag_chat(
         # at async-gen finalization). aclose is idempotent, so a double call is safe.
         background=BackgroundTask(aclose),
     )
+
+
+# --------------------------------------------------------------------------- #
+# MCP server over the same index.                                              #
+# --------------------------------------------------------------------------- #
+
+
+class _IndexedDocs:
+    """The loaded index as the MCP tools read it, searching on the caller's behalf."""
+
+    def __init__(self, store: VectorStore, settings: RagSettings, on_behalf_of: str | None):
+        self._store = store
+        self._settings = settings
+        self._on_behalf_of = on_behalf_of
+        self.default_limit = settings.top_k
+
+    @cached_property
+    def _pages(self) -> dict[str, str]:
+        # Built on first use: initialize and tools/list never read it.
+        pages: dict[str, str] = {}
+        for record in self._store.records:
+            pages.setdefault(record.source, record.title.split(" > ")[0])
+        return pages
+
+    def pages(self) -> dict[str, str]:
+        return self._pages
+
+    async def search(self, query: str, limit: int) -> list[tuple[Record, float]]:
+        try:
+            query_vec = await _embed_query(self._store, query, self._settings, self._on_behalf_of)
+        except HTTPException as exc:
+            raise ToolError(str(exc.detail)) from None
+        if self._store.dim and len(query_vec) != self._store.dim:
+            raise ToolError("The query embedding does not match the index; rebuild the index.")
+        return self._store.search(query_vec, limit)
+
+    async def read(self, name: str) -> str:
+        # Only a page the index names is read, so the name never walks the disk.
+        source = name if name in self._pages else f"{name}.md"
+        if source not in self._pages:
+            raise ToolError("No such page. Call list_docs for the page names.")
+        path = self._settings.corpus_dir / source
+        try:
+            return await asyncio.to_thread(path.read_text, encoding="utf-8")
+        except OSError:
+            raise ToolError("This page's Markdown is not available on this server.") from None
+
+
+class _TransportResponse(Response):
+    """Hand the request to the MCP transport, which writes the response itself."""
+
+    def __init__(self, manager: StreamableHTTPSessionManager) -> None:
+        super().__init__()
+        self._manager = manager
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._manager.handle_request(scope, receive, send)
+
+
+@router.post("/mcp", include_in_schema=False)
+async def rag_mcp(
+    request: Request,
+    user: dict[str, Any] = Depends(verify_api_key),
+) -> Response:
+    """Serve the docs index over MCP's streamable HTTP transport."""
+    _require_rag_enabled(user)
+    manager: StreamableHTTPSessionManager | None = getattr(request.app.state, MCP_STATE, None)
+    if manager is None:
+        raise HTTPException(status_code=503, detail="The docs MCP server is not running.")
+    settings = load_rag_settings()
+    store = await _load_store()
+    if store is None:
+        raise HTTPException(status_code=503, detail="RAG index not built.")
+    # Searches embed through the gateway on the caller's account, as chat does
+    # for the signed-in user; with user auth off there is no account to name.
+    on_behalf_of = user.get("user_id") if user.get("authenticated") else None
+    request.state.docs_index = _IndexedDocs(store, settings, on_behalf_of)
+    return _TransportResponse(manager)
+
+
+@asynccontextmanager
+async def docs_mcp_transport(app: Any) -> AsyncIterator[None]:
+    """Run the docs MCP transport for the life of ``app``."""
+    async with docs_mcp.transport() as manager:
+        setattr(app.state, MCP_STATE, manager)
+        try:
+            yield
+        finally:
+            setattr(app.state, MCP_STATE, None)
