@@ -29,8 +29,10 @@ no published image; build it from source. Images published earlier carry
 `apps/frontend/package.json` identifies no build.
 
 Each release run builds both images from source, even when its commit's tag
-already exists, and signs the build provenance of what it publishes. A tag, or
-the `org.opencontainers.image.revision` label inside an image, says only what
+already exists, and signs the build provenance of what it publishes. It uses no
+build cache: a run on `main` can read cache entries that runs on `dev` wrote, so
+no layer of a release image may come from a cache. A tag, or the
+`org.opencontainers.image.revision` label inside an image, says only what
 whoever pushed it wrote. Before you pin a digest, check that this repository's
 CI built it from `main`:
 

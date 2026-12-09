@@ -345,6 +345,48 @@ def test_release_images_are_built_and_signed_on_hosted_runners() -> None:
         assert jobs[name]["runs-on"] in ("ubuntu-latest", "ubuntu-24.04-arm"), name
 
 
+#: The setup actions a publish job may run, each with the input that stops it
+#: restoring the tool it installs from the GitHub Actions cache.
+PUBLISH_SETUP_CACHE_OFF = {"docker/setup-buildx-action": ("cache-binary", False)}
+
+
+def test_release_images_are_built_without_any_cache() -> None:
+    """No part of a release image comes out of the GitHub Actions cache.
+
+    A run restores cache entries from its own ref and from the default branch,
+    dev, and whatever runs in a job of a run on dev can write dev's entries
+    under any scope name. BuildKit trusts an imported layer: it skips a step
+    whose cache key matches and keeps the stored layer. The release builds
+    imported the cache, so a layer planted from dev went into the image signed
+    as main's build. Main's own entries are no safer: the other jobs of a
+    release run can write them, some of them on the self-hosted runners. So
+    the halves build with ``no-cache`` and import and export no cache, no
+    publish job restores a cache or another job's artifact, and buildx is
+    never restored from the cache.
+    """
+    jobs = _workflow("ci.yml")["jobs"]
+
+    builds = 0
+    for name in PUBLISH_JOBS:
+        for step in jobs[name]["steps"]:
+            where = (name, step.get("name") or step.get("uses"))
+            action = str(step.get("uses", "")).split("@")[0]
+            options = step.get("with") or {}
+            run = str(step.get("run", ""))
+            assert not {"cache-from", "cache-to"} & set(options), where
+            assert not re.search(r"--cache-(?:from|to)\b|type=gha\b", run), where
+            assert not re.match(r"actions/(?:cache|download-artifact)\b", action), where
+            if action == "docker/build-push-action":
+                builds += 1
+                assert options.get("no-cache") is True, where
+            elif re.fullmatch(r"[\w.-]+/setup-[\w.-]+", action):
+                assert action in PUBLISH_SETUP_CACHE_OFF, where
+                key, off = PUBLISH_SETUP_CACHE_OFF[action]
+                assert options.get(key) is off, where
+    # One build per native half of each image.
+    assert builds == 4
+
+
 def test_console_candidate_build_has_no_distribution_identity_inputs() -> None:
     """The canonical console is the white-label artifact W7 promises."""
     jobs = _workflow("ci.yml")["jobs"]
