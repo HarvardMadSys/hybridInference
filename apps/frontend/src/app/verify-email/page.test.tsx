@@ -36,7 +36,7 @@ describe('the email verification page', () => {
     rerender(<VerifyEmailPage />);
 
     expect(await screen.findByText('Email verified successfully!')).toBeInTheDocument();
-    expect(screen.queryByText('Missing verification token')).toBeNull();
+    expect(screen.queryByText('This verification link is invalid or has expired.')).toBeNull();
     expect(verifyEmail).toHaveBeenCalledTimes(1);
     expect(verifyEmail).toHaveBeenCalledWith('verify-token');
   });
@@ -46,7 +46,9 @@ describe('the email verification page', () => {
 
     render(<VerifyEmailPage />);
 
-    expect(await screen.findByText('Missing verification token')).toBeInTheDocument();
+    expect(
+      await screen.findByText('This verification link is invalid or has expired.'),
+    ).toBeInTheDocument();
     expect(verifyEmail).not.toHaveBeenCalled();
   });
 });
@@ -83,7 +85,7 @@ describe('going on to where the sign-up was headed', () => {
 
     render(<VerifyEmailPage />);
 
-    await screen.findByText('Missing verification token');
+    await screen.findByText('This verification link is invalid or has expired.');
     await waitFor(() =>
       expect(screen.getByRole('link', { name: 'Back to Login' })).toHaveAttribute(
         'href',

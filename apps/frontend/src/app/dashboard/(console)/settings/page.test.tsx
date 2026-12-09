@@ -328,7 +328,9 @@ describe('an account that signs in with a login name', () => {
     ).toBeInTheDocument();
     expect(api.bindEmail).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: 'Secret-1' } });
+    fireEvent.change(within(section).getByLabelText(/^Current password/), {
+      target: { value: 'Secret-1' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Send verification email' }));
     await waitFor(() =>
       expect(api.bindEmail).toHaveBeenCalledWith({
@@ -353,7 +355,9 @@ describe('an account that signs in with a login name', () => {
     fireEvent.change(section.querySelector('input[type=email]')!, {
       target: { value: 'admin@e2e-mail.org' },
     });
-    fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: 'Secret-1' } });
+    fireEvent.change(within(section).getByLabelText(/^Current password/), {
+      target: { value: 'Secret-1' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Send verification email' }));
     await waitFor(() =>
       expect(api.bindEmail).toHaveBeenCalledWith({
@@ -376,6 +380,7 @@ describe('changes that need the owner', () => {
 
   it('asks a password account for its current password before changing the email', async () => {
     renderSettings(false);
+    const section = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
     fireEvent.change(screen.getByDisplayValue('user@example.test'), {
       target: { value: 'new@e2e-mail.org' },
     });
@@ -385,7 +390,9 @@ describe('changes that need the owner', () => {
     ).toBeInTheDocument();
     expect(api.bindEmail).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText(/^Current password/), { target: { value: 'Secret-1' } });
+    fireEvent.change(within(section).getByLabelText(/^Current password/), {
+      target: { value: 'Secret-1' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Change Email' }));
     await waitFor(() =>
       expect(api.bindEmail).toHaveBeenCalledWith({
@@ -429,8 +436,8 @@ describe('changes that need the owner', () => {
     user = phoneOnly();
     renderSettings(true);
     const section = screen.getByRole('heading', { name: 'Set Password' }).closest('section')!;
-    fireEvent.change(screen.getByLabelText(/^New Password/), { target: { value: 'Brand-New-1' } });
-    fireEvent.change(screen.getByLabelText(/^Confirm New Password/), {
+    fireEvent.change(screen.getByLabelText(/^New password/), { target: { value: 'Brand-New-1' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm new password/), {
       target: { value: 'Brand-New-1' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Set Password' }));
@@ -583,8 +590,8 @@ describe('confirming through the identity provider', () => {
     const password = section('Set Password');
     expect(within(password).getByText('Identity confirmed. You can continue.')).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText(/^New Password/), { target: { value: 'Brand-New-1' } });
-    fireEvent.change(screen.getByLabelText(/^Confirm New Password/), {
+    fireEvent.change(screen.getByLabelText(/^New password/), { target: { value: 'Brand-New-1' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm new password/), {
       target: { value: 'Brand-New-1' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Set Password' }));
@@ -597,8 +604,8 @@ describe('confirming through the identity provider', () => {
 
   it('does not set a first password before the provider has confirmed', async () => {
     renderSettings(false, true);
-    fireEvent.change(screen.getByLabelText(/^New Password/), { target: { value: 'Brand-New-1' } });
-    fireEvent.change(screen.getByLabelText(/^Confirm New Password/), {
+    fireEvent.change(screen.getByLabelText(/^New password/), { target: { value: 'Brand-New-1' } });
+    fireEvent.change(screen.getByLabelText(/^Confirm new password/), {
       target: { value: 'Brand-New-1' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Set Password' }));

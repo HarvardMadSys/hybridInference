@@ -109,7 +109,7 @@ function DialogTextField({
         rows={rows}
         maxLength={maxLength}
         placeholder={placeholder}
-        className="mt-1 w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-400 focus:border-gray-500 focus:outline-none disabled:opacity-60"
+        className="mt-1 w-full rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-[13px] font-normal text-gray-900 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
       />
     </label>
   );
@@ -541,29 +541,19 @@ export function UserTable(props: UserTableProps) {
 
   const requestDelete = (user: AdminUser) => {
     const label = labelOf(user);
-    const reason = { value: '' };
     confirmation.request({
       title: `Delete ${label}?`,
-      body: (
-        <>
-          <p>This will revoke API keys, purge sessions, and set the account to deleted.</p>
-          <DialogTextField
-            label="Reason for deletion (required)"
-            placeholder="Reason for deletion..."
-            onChange={(value) => {
-              reason.value = value;
-            }}
-          />
-        </>
-      ),
+      body: <p>This will revoke API keys, purge sessions, and set the account to deleted.</p>,
+      requireReason: {
+        label: 'Reason for deletion (required)',
+        placeholder: 'Reason for deletion...',
+      },
       confirmLabel: 'Delete',
       busyLabel: 'Deleting…',
       tone: 'danger',
-      run: async () => {
-        const text = reason.value.trim();
-        if (!text) throw new Error('Enter a reason for the deletion.');
+      run: async (reason) => {
         ensureListed(user.id, label);
-        await props.onDelete(user.id, text);
+        await props.onDelete(user.id, reason);
         collapse();
       },
     });
@@ -642,7 +632,7 @@ export function UserTable(props: UserTableProps) {
         <table className="min-w-full text-sm">
           <thead>
             {/* Column groups make the wide metric block scannable. */}
-            <tr className="border-b border-gray-100 bg-gray-50/70 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+            <tr className="border-b border-gray-100 bg-gray-50/70 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
               <th
                 colSpan={fixedColumns}
                 className="sticky left-0 z-10 bg-gray-50 px-3 pt-2 text-left"
@@ -690,7 +680,7 @@ export function UserTable(props: UserTableProps) {
                 sortHeader({ col: 'cost_today', label: 'Today', className: edge('today') })}
               {visible.has('trend') && (
                 <th
-                  className={`w-16 px-2 py-2 text-left align-bottom font-medium normal-case text-gray-400 ${edge('trend')}`}
+                  className={`w-16 px-2 py-2 text-left align-bottom font-medium normal-case text-gray-500 ${edge('trend')}`}
                 >
                   7d
                 </th>
@@ -785,7 +775,7 @@ export function UserTable(props: UserTableProps) {
           <tbody>
             {users.length === 0 && (
               <tr>
-                <td colSpan={colSpan} className="px-4 py-12 text-center text-[13px] text-gray-400">
+                <td colSpan={colSpan} className="px-4 py-12 text-center text-[13px] text-gray-500">
                   No users match your filters.
                 </td>
               </tr>

@@ -11,6 +11,7 @@ import {
   FIELD_INVALID,
   TEXT_FIELD,
 } from '@/components/features/admin/adminStyles';
+import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { currentInput, type ConfigDraft } from './configDrafts';
@@ -26,6 +27,7 @@ import {
   DEPLOYMENT_TYPES,
   MODEL_TYPES,
   ROUTERS,
+  adapterLabel,
   advancedKeys,
   catalogText,
   catalogWithModels,
@@ -117,7 +119,7 @@ export function ModelCatalogEditor({
   }
 
   return (
-    <div className="max-w-5xl">
+    <div>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -132,7 +134,7 @@ export function ModelCatalogEditor({
               aria-pressed={shown === option}
               disabled={option === 'models' && catalog === null}
               onClick={() => setView(option)}
-              className={`rounded px-2.5 py-0.5 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`inline-flex min-h-[32px] items-center rounded px-3 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 shown === option
                   ? 'bg-white text-gray-900 shadow-sm'
                   : 'text-gray-500 hover:text-gray-900'
@@ -332,7 +334,7 @@ function CatalogForm({
     >
       <datalist id={`${listId}-kinds`}>
         {ADAPTER_KINDS.map((kind) => (
-          <option key={kind} value={kind} />
+          <option key={kind} value={kind} label={adapterLabel(kind)} />
         ))}
       </datalist>
       <div className="flex flex-wrap items-center gap-2">
@@ -491,15 +493,18 @@ function ModelCard({
           onClick={onToggle}
           aria-expanded={open}
           aria-controls={`${baseId}-body`}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          className="flex min-h-8 min-w-0 flex-1 basis-full items-center gap-2 text-left sm:basis-0"
         >
           <span
             aria-hidden
-            className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+            className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
           >
             ▶
           </span>
-          <span className="min-w-0 truncate font-mono text-[13px] font-semibold text-gray-900">
+          <span
+            className="min-w-0 truncate font-mono text-[13px] font-semibold text-gray-900"
+            title={id || undefined}
+          >
             {id || <span className="italic text-red-600">no id</span>}
           </span>
           {name && name !== id ? (
@@ -509,7 +514,7 @@ function ModelCard({
           ) : null}
         </button>
         <div className="flex flex-wrap items-center gap-1.5">
-          {provider ? <span className={CHIP}>{provider}</span> : null}
+          {provider ? <span className={CHIP}>{adapterLabel(provider)}</span> : null}
           <span className={CHIP}>
             {routes ? `${routes.length} ${routes.length === 1 ? 'route' : 'routes'}` : '1 endpoint'}
           </span>
@@ -560,11 +565,11 @@ function ModelCard({
               />
               <TextInput
                 id={fid('provider')}
-                label="Provider"
+                label="Default adapter"
                 mono
                 value={provider}
                 list={kindsListId}
-                hint="Adapter for routes that name no kind."
+                hint="Adapter for routes that name no kind; stored as its ID."
                 onChange={(value) => setText('provider', value)}
               />
               <TextInput
@@ -984,7 +989,7 @@ function AdvancedSection({
       >
         <span
           aria-hidden
-          className={`inline-block text-[10px] text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+          className={`inline-block text-[10px] text-gray-500 transition-transform ${open ? 'rotate-90' : ''}`}
         >
           ▶
         </span>
@@ -1211,20 +1216,19 @@ function SelectInput({
       <label htmlFor={id} className={LABEL}>
         {label}
       </label>
-      <select
+      <Select
         id={id}
         value={value}
+        options={[
+          { value: '', label: defaultLabel },
+          ...all.map((option) => ({ value: option, label: option })),
+        ]}
+        onValueChange={onChange}
         aria-describedby={hint ? `${id}-hint` : undefined}
-        onChange={(event) => onChange(event.target.value)}
-        className={`${TEXT_FIELD}`}
-      >
-        <option value="">{defaultLabel}</option>
-        {all.map((option) => (
-          <option key={option} value={option}>
-            {option}
-          </option>
-        ))}
-      </select>
+        searchable={false}
+        size="lg"
+        className="w-full"
+      />
       {hint ? (
         <p id={`${id}-hint`} className={HINT}>
           {hint}

@@ -22,7 +22,7 @@ export const SOURCE_LOCALE: Locale = 'en';
  */
 export const LOCALE_NAMES: Readonly<Record<Locale, string>> = {
   en: 'English',
-  'zh-CN': '中文',
+  'zh-CN': '简体中文',
 };
 
 export function isLocale(value: unknown): value is Locale {

@@ -300,7 +300,7 @@ describe('Admin → Routing → Models', () => {
   it("saves a model's visibility override and says so", async () => {
     await renderModels();
 
-    chooseOption('Runtime override for gpt-4o-mini', 'internal');
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
     expect(updateModelVisibility).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
     // Who may use a model is confirmed with the administrator's password.

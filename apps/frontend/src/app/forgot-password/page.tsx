@@ -12,6 +12,7 @@ import { useT } from '@/components/providers/useT';
 import { AuthField, AuthNotice } from '@/components/auth/AuthForm';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
+import { useHydrated } from '@/lib/hooks/useHydrated';
 
 /** The forgot-password form is the shared email field on its own. */
 type ForgotPasswordFormData = {
@@ -22,6 +23,7 @@ export default function ForgotPasswordPage() {
   const t = useT();
   const skin = useAuthAppearance();
   const [isLoading, setIsLoading] = useState(false);
+  const hydrated = useHydrated();
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
   // The shared factory rather than a local copy of its message: one slot, one
@@ -91,7 +93,7 @@ export default function ForgotPasswordPage() {
         </>
       }
     >
-      <form onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
+      <form method="post" onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
         {error && <AuthNotice tone="error">{error}</AuthNotice>}
 
         <AuthField
@@ -105,6 +107,7 @@ export default function ForgotPasswordPage() {
             data-auth="control"
             type="email"
             autoComplete="email"
+            disabled={!hydrated}
             {...register('email')}
           />
         </AuthField>
@@ -113,7 +116,7 @@ export default function ForgotPasswordPage() {
           type="submit"
           className={skin.submit}
           data-auth="submit"
-          disabled={isLoading}
+          disabled={isLoading || !hydrated}
           aria-busy={isLoading}
         >
           {isLoading

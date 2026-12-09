@@ -10,6 +10,7 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { withoutSecret } from '@/components/features/admin/confirm/withoutSecret';
+import { useNarrow } from '@/components/features/admin/useNarrow';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import type { ProviderKeysRequest } from '@/components/features/admin/providerSelection';
 import {
@@ -100,6 +101,7 @@ export function ProviderKeysTab({
   onKeysChange,
 }: Props) {
   const toast = useAccountToast();
+  const narrow = useNarrow(767);
   const confirmation = useConfirmAction();
   // A key's tier decides which accounts spend it: the administrator confirms a change.
   const tierPassword = useRef('');
@@ -482,6 +484,118 @@ export function ProviderKeysTab({
     });
   };
 
+  const renderTierControl = (k: ProviderApiKeyItem) => {
+    const drafted = k.id != null && draftId(k) in tierDrafts;
+    if (!k.id) {
+      return <span className="text-[12px] text-gray-500">{minRoleLabel(k.min_role)}</span>;
+    }
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Select<ProviderKeyMinRole>
+          aria-label={`Reserved tier for key ${k.key_prefix}`}
+          value={tierDrafts[draftId(k)] ?? declaredTier(k)}
+          // A draft only; Save changes writes it.
+          onValueChange={(next) => changeTierDraft(k, next)}
+          disabled={confirmation.busy}
+          options={MIN_ROLES.map((r) => ({ value: r, label: minRoleLabel(r) }))}
+          size="sm"
+          className={`w-28 ${drafted ? '!border-amber-400' : ''}`}
+        />
+        {declaredTier(k) !== k.min_role && (
+          // Another record declares something stricter for this same credential,
+          // and the pool enforces that one — say so, or editing this row looks
+          // like it did nothing.
+          <span
+            className="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
+            title="Another record declares a stricter tier for this same credential, so that is what is enforced."
+          >
+            {minRoleLabel(k.min_role)} enforced
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const renderKeyActions = (k: ProviderApiKeyItem) => {
+    const disabled = k.status === 'disabled';
+    if (k.reservation_only) {
+      // Listed only to expose its reservation: an active DB row holds this same
+      // credential and owns enable/disable/delete. Disabling the env side would
+      // tombstone a hash while the key kept serving from that row, which the
+      // endpoint rejects — so offer no action here.
+      return (
+        <span
+          className="px-2 py-1 text-[12px] text-gray-500"
+          title="A DB key holds this same credential — manage it on that row. This entry only carries the reservation."
+        >
+          reservation only
+        </span>
+      );
+    }
+    if (k.source === 'env') {
+      return (
+        <>
+          {disabled ? (
+            <button
+              type="button"
+              onClick={() => void setEnvStatus(k, true)}
+              disabled={!k.id || confirmation.busy}
+              aria-label={`Enable key ${k.key_prefix}`}
+              className="rounded-md px-2 py-1 text-[12px] font-medium text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+            >
+              Enable
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void setEnvStatus(k, false)}
+              disabled={!k.id || confirmation.busy}
+              aria-label={`Disable key ${k.key_prefix}`}
+              className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+            >
+              Disable
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => requestRemoveEnv(k)}
+            disabled={!k.id || confirmation.busy}
+            aria-label={`Delete key ${k.key_prefix}`}
+            className="rounded-md px-2 py-1 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+          >
+            Delete
+          </button>
+        </>
+      );
+    }
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => void setDbStatus(k, disabled)}
+          disabled={!k.id || confirmation.busy}
+          aria-label={`${disabled ? 'Enable' : 'Disable'} key ${k.key_prefix}`}
+          className={
+            disabled
+              ? 'rounded-md px-2 py-1 text-[12px] font-medium text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent'
+              : 'rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent'
+          }
+        >
+          {disabled ? 'Enable' : 'Disable'}
+        </button>
+        <button
+          type="button"
+          onClick={() => requestDelete(k)}
+          disabled={!k.id || confirmation.busy}
+          aria-label={`Delete key ${k.key_prefix}`}
+          className="rounded-md px-2 py-1 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+        >
+          Delete
+        </button>
+      </>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -527,7 +641,61 @@ export function ProviderKeysTab({
             <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           </div>
         ) : sortedKeys.length === 0 ? (
-          <p className="mt-3 text-[13px] text-gray-400">No keys configured for this provider.</p>
+          <p className="mt-3 text-[13px] text-gray-500">No keys configured for this provider.</p>
+        ) : narrow ? (
+          <ul className="mt-3 divide-y divide-gray-100 overflow-hidden rounded-lg border border-gray-200 bg-white">
+            {sortedKeys.map((k) => {
+              const disabled = k.status === 'disabled';
+              return (
+                <li
+                  key={`${k.source}-${k.id ?? k.key_prefix}`}
+                  className={`space-y-2 p-3 text-[13px] ${disabled ? 'opacity-60' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="truncate font-mono text-[12px] text-gray-700">{k.key_prefix}</p>
+                      <p className="mt-0.5 truncate text-gray-600">{k.label ?? '—'}</p>
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      <span
+                        className={
+                          k.source === 'db'
+                            ? 'rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700'
+                            : 'rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+                        }
+                      >
+                        {k.source}
+                      </span>
+                      <span
+                        className={
+                          k.status === 'active'
+                            ? 'rounded bg-green-50 px-1.5 py-0.5 text-[11px] font-medium text-green-700'
+                            : 'rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-500'
+                        }
+                        title={
+                          k.status === 'absent'
+                            ? 'A reservation is stored for this credential, but nothing is configured with it right now. It applies again if the key returns.'
+                            : undefined
+                        }
+                      >
+                        {k.status}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                    <span className="text-gray-500">Reserved for</span>
+                    {renderTierControl(k)}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12px] text-gray-500">
+                      Created {formatRelative(k.created_at)}
+                    </span>
+                    <div className="flex flex-wrap justify-end gap-1">{renderKeyActions(k)}</div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         ) : (
           <div className="mt-3 overflow-x-auto rounded-lg border border-gray-200">
             <table className="min-w-[680px] w-full text-[13px]">
@@ -545,7 +713,6 @@ export function ProviderKeysTab({
               <tbody className="divide-y divide-gray-100 bg-white">
                 {sortedKeys.map((k) => {
                   const disabled = k.status === 'disabled';
-                  const drafted = k.id != null && draftId(k) in tierDrafts;
                   return (
                     <tr
                       key={`${k.source}-${k.id ?? k.key_prefix}`}
@@ -585,115 +752,10 @@ export function ProviderKeysTab({
                           {k.status}
                         </span>
                       </td>
-                      <td className="px-3 py-2">
-                        {k.id ? (
-                          <div className="flex items-center gap-1.5">
-                            <Select<ProviderKeyMinRole>
-                              aria-label={`Reserved tier for key ${k.key_prefix}`}
-                              value={tierDrafts[draftId(k)] ?? declaredTier(k)}
-                              // A draft only; Save changes writes it.
-                              onValueChange={(next) => changeTierDraft(k, next)}
-                              disabled={confirmation.busy}
-                              options={MIN_ROLES.map((r) => ({
-                                value: r,
-                                label: minRoleLabel(r),
-                              }))}
-                              size="sm"
-                              className={`w-28 ${drafted ? '!border-amber-400' : ''}`}
-                            />
-                            {declaredTier(k) !== k.min_role && (
-                              // Another record declares something stricter for this
-                              // same credential, and the pool enforces that one — say
-                              // so, or editing this row looks like it did nothing.
-                              <span
-                                className="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
-                                title="Another record declares a stricter tier for this same credential, so that is what is enforced."
-                              >
-                                {minRoleLabel(k.min_role)} enforced
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-[12px] text-gray-400">
-                            {minRoleLabel(k.min_role)}
-                          </span>
-                        )}
-                      </td>
+                      <td className="px-3 py-2">{renderTierControl(k)}</td>
                       <td className="px-3 py-2 text-gray-500">{formatRelative(k.created_at)}</td>
                       <td className="px-3 py-2 text-right">
-                        <div className="flex justify-end gap-1">
-                          {k.reservation_only ? (
-                            // Listed only to expose its reservation: an active DB row
-                            // holds this same credential and owns enable/disable/
-                            // delete. Disabling the env side would tombstone a hash
-                            // while the key kept serving from that row, which the
-                            // endpoint rejects — so offer no action here.
-                            <span
-                              className="px-2 py-1 text-[12px] text-gray-400"
-                              title="A DB key holds this same credential — manage it on that row. This entry only carries the reservation."
-                            >
-                              reservation only
-                            </span>
-                          ) : k.source === 'env' ? (
-                            <>
-                              {disabled ? (
-                                <button
-                                  type="button"
-                                  onClick={() => void setEnvStatus(k, true)}
-                                  disabled={!k.id || confirmation.busy}
-                                  aria-label={`Enable key ${k.key_prefix}`}
-                                  className="rounded-md px-2 py-1 text-[12px] font-medium text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
-                                >
-                                  Enable
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => void setEnvStatus(k, false)}
-                                  disabled={!k.id || confirmation.busy}
-                                  aria-label={`Disable key ${k.key_prefix}`}
-                                  className="rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
-                                >
-                                  Disable
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => requestRemoveEnv(k)}
-                                disabled={!k.id || confirmation.busy}
-                                aria-label={`Delete key ${k.key_prefix}`}
-                                className="rounded-md px-2 py-1 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
-                              >
-                                Delete
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => void setDbStatus(k, disabled)}
-                                disabled={!k.id || confirmation.busy}
-                                aria-label={`${disabled ? 'Enable' : 'Disable'} key ${k.key_prefix}`}
-                                className={
-                                  disabled
-                                    ? 'rounded-md px-2 py-1 text-[12px] font-medium text-green-700 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent'
-                                    : 'rounded-md px-2 py-1 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent'
-                                }
-                              >
-                                {disabled ? 'Enable' : 'Disable'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => requestDelete(k)}
-                                disabled={!k.id || confirmation.busy}
-                                aria-label={`Delete key ${k.key_prefix}`}
-                                className="rounded-md px-2 py-1 text-[12px] font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
-                              >
-                                Delete
-                              </button>
-                            </>
-                          )}
-                        </div>
+                        <div className="flex justify-end gap-1">{renderKeyActions(k)}</div>
                       </td>
                     </tr>
                   );
@@ -790,7 +852,7 @@ export function ProviderKeysTab({
                 size="lg"
                 className="mt-1 w-full max-w-xs"
               />
-              <p className="mt-1 text-[12px] text-gray-400">
+              <p className="mt-1 text-[12px] text-gray-500">
                 &quot;shared&quot; lets every tier spend this key. Anything higher hides it from
                 lower tiers, and entitled users spend it before the shared keys. Existing keys —
                 env-sourced ones included — can be re-tiered from the table above.

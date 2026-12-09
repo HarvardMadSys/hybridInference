@@ -53,7 +53,7 @@ export function TopOrigins({
   const scope = mode === 'window' ? 'in selected window' : 'this hour';
   return (
     <aside aria-live={announce ? 'polite' : 'off'} className="flex min-w-0 flex-col">
-      <h3 className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-500">
+      <h3 className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-400">
         Top origins · {label}
       </h3>
       {rows.length === 0 ? (
@@ -84,7 +84,7 @@ export function TopOrigins({
                   <span className="flex items-baseline gap-2 text-[13.5px]">
                     <span
                       aria-hidden="true"
-                      className="w-4 shrink-0 text-[11px] tabular-nums text-slate-500"
+                      className="w-4 shrink-0 text-[11px] tabular-nums text-slate-400"
                     >
                       {index + 1}
                     </span>
@@ -93,7 +93,7 @@ export function TopOrigins({
                     >
                       {name}
                     </span>
-                    <span className="text-xs tabular-nums text-slate-500">
+                    <span className="text-xs tabular-nums text-slate-400">
                       {formatValue(origin.value)}
                     </span>
                     <span
@@ -126,7 +126,7 @@ export function TopOrigins({
         </ol>
       )}
       {rows.length > 0 && (
-        <p className="mt-3 text-[11px] leading-snug text-slate-500">
+        <p className="mt-3 text-[11px] leading-snug text-slate-400">
           % of all {formatValue(total)} {unit} {scope}
           {unlocatedShare > 0 ? ` · ${formatShare(unlocatedShare)} unlocated` : ''}
         </p>

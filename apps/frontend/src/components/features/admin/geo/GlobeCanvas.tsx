@@ -744,7 +744,7 @@ export function GlobeCanvas({
         className="relative block h-full w-full cursor-grab touch-none active:cursor-grabbing"
         role="group"
       />
-      <p className="pointer-events-none absolute bottom-3 right-4 text-right text-[11px] text-slate-500">
+      <p className="pointer-events-none absolute bottom-3 right-4 text-right text-[11px] text-slate-400">
         Glow size = {metricLabel(metricModel.metric)} · drag to turn
         {mode === 'hour' ? ' · lit land is in daylight' : ''}
       </p>

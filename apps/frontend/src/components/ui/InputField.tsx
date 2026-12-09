@@ -16,7 +16,7 @@ export const InputField = React.forwardRef<HTMLInputElement, InputFieldProps>(
         ref={ref}
         className={clsx(
           'mt-1.5 w-full rounded-lg border bg-white px-4 py-2.5 text-sm shadow-sm transition-all duration-200',
-          'placeholder:text-gray-400',
+          'placeholder:text-gray-500',
           'hover:border-gray-400',
           error
             ? 'border-red-300 focus:border-red-500 focus:ring-2 focus:ring-red-500/20'

@@ -213,6 +213,40 @@ function TwoActions({
   );
 }
 
+describe('useConfirmAction: a required reason', () => {
+  it('focuses the reason, waits for one, and passes it trimmed to the write', async () => {
+    const run = vi.fn(async (_reason: string) => {});
+    render(<Harness request={{ body: null, requireReason: { label: 'Reason' }, run }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete alpha' }));
+    const dialog = screen.getByRole('dialog');
+    const confirm = within(dialog).getByRole('button', { name: 'Delete' });
+    const reason = within(dialog).getByLabelText('Reason');
+
+    expect(reason).toHaveFocus();
+    expect(confirm).toBeDisabled();
+    fireEvent.change(reason, { target: { value: '   ' } });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(reason, { target: { value: '  spam  ' } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(run).toHaveBeenCalledWith('spam'));
+  });
+
+  it('opens nothing else while the reasoned write runs', async () => {
+    let finish = () => {};
+    const run = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+    render(<Harness request={{ body: null, requireReason: { label: 'Reason' }, run }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete alpha' }));
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'spam' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete alpha' }));
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    await act(async () => finish());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+});
+
 describe('useConfirmAction: an open confirmation is never replaced', () => {
   function deferred() {
     let resolve!: () => void;

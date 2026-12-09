@@ -394,7 +394,7 @@ export function PhoneAuthForm(props: Props) {
                 </span>
                 <svg
                   className={clsx(
-                    'h-3.5 w-3.5 text-gray-400 transition-transform duration-150',
+                    'h-3.5 w-3.5 text-gray-500 transition-transform duration-150',
                     dropdownOpen && 'rotate-180 text-gray-600',
                   )}
                   viewBox="0 0 20 20"
@@ -413,7 +413,7 @@ export function PhoneAuthForm(props: Props) {
               </span>
               <input
                 id={`${purpose}-phone`}
-                className="min-w-0 flex-1 rounded-r-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
+                className="min-w-0 flex-1 rounded-r-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
                 data-auth="control"
                 type="tel"
                 inputMode="tel"
@@ -433,7 +433,7 @@ export function PhoneAuthForm(props: Props) {
                   onChange={(event) => setCountrySearch(event.target.value)}
                   aria-label={t('auth.phone.country_search', 'Search country or code')}
                   placeholder={t('auth.phone.country_search', 'Search country or code')}
-                  className="mb-1.5 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  className="mb-1.5 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   onKeyDown={(event) => {
                     if (event.key === 'ArrowDown' || event.key === 'Enter') {
                       event.preventDefault();
@@ -574,7 +574,7 @@ export function PhoneAuthForm(props: Props) {
           >
             <input
               id={`${purpose}-code`}
-              className="min-w-0 flex-1 rounded-l-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-w-0 flex-1 rounded-l-lg border-0 bg-transparent px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-0 disabled:cursor-not-allowed disabled:opacity-50"
               data-auth="control"
               type="text"
               inputMode="numeric"

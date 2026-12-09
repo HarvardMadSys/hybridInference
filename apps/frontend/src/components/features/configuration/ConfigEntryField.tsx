@@ -4,6 +4,7 @@ import { useId } from 'react';
 
 import { FIELD_INVALID, TEXT_FIELD } from '@/components/features/admin/adminStyles';
 import { Select, type SelectOption } from '@/components/ui/Select';
+import { Switch } from '@/components/ui/Switch';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import {
@@ -83,7 +84,7 @@ function relativeTime(iso: string): string {
 const INPUT_CLASS = TEXT_FIELD;
 const INPUT_ERROR_CLASS = `${TEXT_FIELD} ${FIELD_INVALID}`;
 const LINK_BUTTON_CLASS =
-  'rounded-md px-2 py-1 text-[12px] font-medium text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 disabled:opacity-40';
+  'inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 disabled:opacity-40';
 
 /**
  * One setting: its name and badges, what it is for, and an editor for its type.
@@ -187,7 +188,7 @@ export function ConfigEntryField({
     control = (
       <output id={controlId} className="text-[12px] text-gray-600" aria-describedby={describedBy}>
         {shown}{' '}
-        <span className="text-gray-400">
+        <span className="text-gray-500">
           · {entry.is_set ? 'cannot be changed once set' : 'can no longer be set'}
         </span>
       </output>
@@ -235,27 +236,16 @@ export function ConfigEntryField({
     const on = currentInput(entry, draft) === true;
     control = (
       <div className="flex items-center gap-2">
-        <button
-          id={controlId}
-          type="button"
-          role="switch"
-          aria-checked={on}
-          aria-describedby={describedBy}
-          disabled={disabled}
-          onClick={() => setValue(!on)}
-          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
-            on ? 'bg-gray-900' : 'bg-gray-200'
-          }`}
-        >
-          <span
-            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-              on ? 'translate-x-5' : 'translate-x-0'
-            }`}
-          />
-        </button>
         <span className="text-[12px] text-gray-500" aria-hidden>
           {on ? 'On' : 'Off'}
         </span>
+        <Switch
+          id={controlId}
+          checked={on}
+          aria-describedby={describedBy}
+          disabled={disabled}
+          onCheckedChange={(next) => setValue(next)}
+        />
       </div>
     );
   } else if (entry.type === 'text') {
@@ -323,7 +313,9 @@ export function ConfigEntryField({
         aria-describedby={describedBy}
         aria-invalid={error ? true : undefined}
         onChange={(event) => setValue(event.target.value)}
-        className={`${error ? INPUT_ERROR_CLASS : INPUT_CLASS} ${numeric ? 'max-w-[12rem]' : ''}`}
+        className={`${error ? INPUT_ERROR_CLASS : INPUT_CLASS} ${
+          numeric ? 'max-w-[12rem] text-right tabular-nums' : ''
+        }`}
       />
     );
   }
@@ -357,12 +349,14 @@ export function ConfigEntryField({
               // its JSON view name themselves after this label instead.
               htmlFor={documentEditor ? undefined : controlId}
               // A variable's name is set in mono; a friendly label is not.
-              className={`break-all text-[13px] font-medium text-gray-900 ${compact || label !== entry.key ? '' : 'font-mono'}`}
+              className={`[overflow-wrap:anywhere] text-[13px] font-medium text-gray-900 ${compact || label !== entry.key ? '' : 'font-mono'}`}
             >
               {label}
             </label>
             {showKey && label !== entry.key ? (
-              <span className="break-all font-mono text-[11px] text-gray-400">{entry.key}</span>
+              <span className="font-mono text-[11px] text-gray-500 [overflow-wrap:anywhere]">
+                {entry.key}
+              </span>
             ) : null}
             {badges.map((badge) => (
               <span
@@ -416,14 +410,14 @@ export function ConfigEntryField({
       <div className={split ? 'mt-2 min-w-0 lg:mt-0 lg:max-w-2xl' : undefined}>
         <div className={split ? undefined : 'mt-2'}>{control}</div>
 
-        <div id={notesId} className="mt-1 space-y-0.5 text-[11px]">
+        <div id={notesId} className="mt-1 space-y-0.5 break-words text-[11px]">
           {markSecretPending && offerMarkSecret ? (
             <p className="text-amber-700">
               Becomes secret when you save. This cannot be undone from the console.
             </p>
           ) : null}
           {entry.type === 'list' && !locked && !resetPending ? (
-            <p className="text-gray-400">A comma-separated list.</p>
+            <p className="text-gray-500">A comma-separated list.</p>
           ) : null}
           {usedBy.length > 0 ? (
             <p className="text-gray-500">
@@ -435,8 +429,8 @@ export function ConfigEntryField({
           entry.default !== null &&
           entry.default !== '' &&
           entry.source !== 'default' ? (
-            <p className="text-gray-400">
-              Default: <span className="font-mono">{String(entry.default)}</span>
+            <p className="text-gray-500">
+              Default: <span className="break-all font-mono">{String(entry.default)}</span>
             </p>
           ) : null}
           {entry.immutable && !entry.is_set && !locked ? (
@@ -451,7 +445,7 @@ export function ConfigEntryField({
             <p className="text-red-600">The stored value could not be applied: {entry.invalid}</p>
           ) : null}
           {entry.updated_at && !compact ? (
-            <p className="text-gray-400">
+            <p className="text-gray-500">
               Updated {relativeTime(entry.updated_at)}
               {entry.updated_by ? ` by ${entry.updated_by}` : ''}
             </p>

@@ -188,7 +188,7 @@ describe('BroadcastsTab', () => {
       expect(screen.getByLabelText('Minimum spend today (USD)')).toBeInTheDocument();
       const roles = screen.getByRole('group', { name: 'Roles' });
       // Every role, pro included, receives the broadcast unless it is unticked.
-      for (const role of ['free', 'pro', 'internal', 'admin']) {
+      for (const role of ['Free', 'Pro', 'Internal', 'Admin']) {
         expect(within(roles).getByRole('checkbox', { name: role })).toBeChecked();
       }
       expect(screen.getByRole('group', { name: 'Statuses' })).toBeInTheDocument();
@@ -204,9 +204,9 @@ describe('BroadcastsTab', () => {
       fireEvent.change(spend, { target: { value: '-1' } });
 
       expect(spend).toHaveAttribute('aria-invalid', 'true');
-      expect(screen.getByRole('button', { name: 'Send Now' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Preview & Count' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Send Test to Me' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Preview and count' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Send test to me' })).toBeDisabled();
     });
 
     it('opens a broadcast’s recipients from a button, not only a row click', async () => {
@@ -318,9 +318,9 @@ describe('BroadcastsTab', () => {
     });
   });
 
-  it('runs Preview & Count directly: no confirmation, nothing written', async () => {
+  it('runs Preview and count directly: no confirmation, nothing written', async () => {
     await renderComposed();
-    fireEvent.click(screen.getByRole('button', { name: 'Preview & Count' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
     expect(await screen.findByText(/12 recipient/)).toHaveTextContent(
       '12 recipients match your filters',
     );
@@ -333,10 +333,10 @@ describe('BroadcastsTab', () => {
     it('confirms with the previewed count and timing; Cancel writes nothing; Confirm sends once', async () => {
       vi.mocked(createBroadcast).mockResolvedValue(CREATED);
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Preview & Count' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
       await screen.findByText(/match your filters/);
 
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       const review = await screen.findByRole('dialog', {
         name: 'Send this broadcast to 12 recipients now?',
       });
@@ -355,7 +355,7 @@ describe('BroadcastsTab', () => {
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(createBroadcast).not.toHaveBeenCalled();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       clickInDialog('Send to 12 recipients');
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(vi.mocked(createBroadcast).mock.calls).toEqual([
@@ -371,13 +371,13 @@ describe('BroadcastsTab', () => {
         .mockResolvedValueOnce(previewOf(12))
         .mockResolvedValueOnce(previewOf(7));
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Preview & Count' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
       await screen.findByText(/match your filters/);
 
       // Changing the audience makes that count stale: it is hidden and recounted.
-      fireEvent.click(screen.getByLabelText('free'));
+      fireEvent.click(screen.getByLabelText('Free'));
       expect(screen.queryByText(/match your filters/)).toBeNull();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
 
       const review = await screen.findByRole('dialog', {
         name: 'Send this broadcast to 7 recipients now?',
@@ -392,7 +392,7 @@ describe('BroadcastsTab', () => {
     it('opens no confirmation when the recipient count cannot be computed', async () => {
       vi.mocked(previewBroadcast).mockRejectedValueOnce(new Error('subject is required'));
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       await waitFor(() => expect(toast.error).toHaveBeenCalledWith('subject is required'));
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(createBroadcast).not.toHaveBeenCalled();
@@ -407,14 +407,14 @@ describe('BroadcastsTab', () => {
           }),
       );
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       await screen.findByRole('dialog');
       clickInDialog('Send to 12 recipients');
 
       expect(within(dialog()).getByRole('button', { name: 'Sending…' })).toBeDisabled();
       expect(within(dialog()).getByRole('button', { name: 'Cancel' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Send Now' })).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Send Test to Me' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Send test to me' })).toBeDisabled();
       fireEvent.click(within(dialog()).getByRole('button', { name: 'Sending…' }));
       fireEvent.keyDown(window, { key: 'Escape' });
       expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -430,7 +430,7 @@ describe('BroadcastsTab', () => {
         .mockRejectedValueOnce(new Error('Failed to register broadcast with scheduler'))
         .mockResolvedValueOnce(CREATED);
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       await screen.findByRole('dialog');
       clickInDialog('Send to 12 recipients');
 
@@ -449,13 +449,13 @@ describe('BroadcastsTab', () => {
     it('keeps the draft and a fresh count when the composer is hidden and resumed', async () => {
       vi.mocked(createBroadcast).mockResolvedValue(CREATED);
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Preview & Count' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
       await screen.findByText(/match your filters/);
 
       fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
       fireEvent.click(screen.getByRole('button', { name: 'Resume draft' }));
       expect(screen.getByPlaceholderText('Email subject')).toHaveValue('Hello');
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       await screen.findByRole('dialog', { name: 'Send this broadcast to 12 recipients now?' });
       expect(previewBroadcast).toHaveBeenCalledTimes(1);
       clickInDialog('Send to 12 recipients');
@@ -515,7 +515,7 @@ describe('BroadcastsTab', () => {
       fireEvent.change(screen.getByLabelText('Minimum spend today (CNY)'), {
         target: { value: '35' },
       });
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
 
       const review = await screen.findByRole('dialog', {
         name: 'Send this broadcast to 3 recipients now?',
@@ -540,16 +540,16 @@ describe('BroadcastsTab', () => {
       target: { value: '-1' },
     });
     expect(screen.getByText('Please enter a valid non-negative number.')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Preview & Count' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Send Test to Me' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Send Now' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Preview and count' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Send test to me' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
   });
 
   describe('test send', () => {
     it('sends one test on the click, to the recipient the button names', async () => {
       vi.mocked(sendTestBroadcastEmail).mockResolvedValue(undefined);
       await renderComposed();
-      const button = screen.getByRole('button', { name: 'Send Test to Me' });
+      const button = screen.getByRole('button', { name: 'Send test to me' });
       expect(button).toHaveAttribute(
         'title',
         'Only ops@example.test receives it, with [TEST] before the subject.',
@@ -573,22 +573,22 @@ describe('BroadcastsTab', () => {
           }),
       );
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Test to Me' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
 
       const sending = screen.getByRole('button', { name: 'Sending…' });
       expect(sending).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Send Now' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
       fireEvent.click(sending);
       expect(sendTestBroadcastEmail).toHaveBeenCalledTimes(1);
 
       await act(async () => finish());
-      expect(screen.getByRole('button', { name: 'Send Test to Me' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Send test to me' })).toBeEnabled();
       expect(sendTestBroadcastEmail).toHaveBeenCalledTimes(1);
       expect(createBroadcast).not.toHaveBeenCalled();
     });
 
-    it('opens no send review when a Send Now count lands while a test is sent, and queues none', async () => {
-      // Send Now counts the recipients first; the count is still out when the
+    it('opens no send review when a Send now count lands while a test is sent, and queues none', async () => {
+      // Send now counts the recipients first; the count is still out when the
       // test is sent, and lands while the test send runs.
       let finishCount!: (value: BroadcastPreviewResponse) => void;
       vi.mocked(previewBroadcast).mockImplementationOnce(
@@ -605,8 +605,8 @@ describe('BroadcastsTab', () => {
           }),
       );
       await renderComposed();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Send Test to Me' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
       expect(sendTestBroadcastEmail).toHaveBeenCalledTimes(1);
 
       // The broadcast's review does not open over the running test send…
@@ -615,9 +615,9 @@ describe('BroadcastsTab', () => {
       await act(async () => finishTest());
       expect(vi.mocked(sendTestBroadcastEmail).mock.calls).toEqual([[BASE_REQUEST]]);
 
-      // …nor after it: the send needs Send Now and its own review.
+      // …nor after it: the send needs Send now and its own review.
       expect(screen.queryByRole('dialog')).toBeNull();
-      fireEvent.click(screen.getByRole('button', { name: 'Send Now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
       expect(
         await screen.findByRole('dialog', { name: 'Send this broadcast to 1234 recipients now?' }),
       ).toBeInTheDocument();
@@ -630,7 +630,7 @@ describe('BroadcastsTab', () => {
         new Error('Your account has no email address'),
       );
       await renderComposed();
-      const button = screen.getByRole('button', { name: 'Send Test to Me' });
+      const button = screen.getByRole('button', { name: 'Send test to me' });
       expect(button).toHaveAttribute(
         'title',
         'Your account has no email address, so the server has nowhere to send a test.',
@@ -642,7 +642,7 @@ describe('BroadcastsTab', () => {
       );
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(toast.success).not.toHaveBeenCalled();
-      expect(screen.getByRole('button', { name: 'Send Test to Me' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Send test to me' })).toBeEnabled();
     });
   });
 
@@ -660,7 +660,7 @@ describe('BroadcastsTab', () => {
       const cancel = await screen.findByRole('button', {
         name: 'Cancel scheduled broadcast November maintenance',
       });
-      fireEvent.click(screen.getByRole('button', { name: 'Send Test to Me' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
       // The write flow would ignore a Cancel now, so it waits instead.
       expect(cancel).toBeDisabled();
 

@@ -122,7 +122,7 @@ export function ServiceAccountCreate({
             </label>
             <label className="mt-3 block text-[13px] font-medium text-gray-700">
               Login name{' '}
-              <span className="font-normal text-gray-400">(optional, derived from name)</span>
+              <span className="font-normal text-gray-500">(optional, derived from name)</span>
               <input
                 value={loginName}
                 onChange={(e) => setLoginName(e.target.value)}

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
 /** Compact row actions; return focus to the trigger before opening a dialog. */
 export function KeyActionsMenu({
@@ -18,6 +18,18 @@ export function KeyActionsMenu({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const openAtEnd = useRef(false);
+  const [alignStart, setAlignStart] = useState(false);
+
+  // Right-aligning is the default; near the left edge of the window that would
+  // push the menu offscreen, so it opens to the right of the trigger instead.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const trigger = triggerRef.current;
+    const menu = menuRef.current;
+    if (!trigger || !menu) return;
+    const rect = trigger.getBoundingClientRect();
+    setAlignStart(rect.right - menu.getBoundingClientRect().width < 8);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -77,7 +89,9 @@ export function KeyActionsMenu({
           id={id}
           role="menu"
           aria-label={label}
-          className="absolute right-0 top-full z-20 mt-1 min-w-40 rounded-lg bg-white p-1 shadow-lg ring-1 ring-gray-200"
+          className={`absolute top-full z-20 mt-1 min-w-40 rounded-lg bg-white p-1 shadow-lg ring-1 ring-gray-200 ${
+            alignStart ? 'left-0' : 'right-0'
+          }`}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.preventDefault();

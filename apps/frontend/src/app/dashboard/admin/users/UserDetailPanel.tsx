@@ -33,6 +33,7 @@ import { UserRecentRequests } from './UserRecentRequests';
 import { UserPortraitsPanel } from './UserPortraitsPanel';
 import { UserUsageInsights } from './UserUsageInsights';
 import { UserTagsSection } from './UserTagsSection';
+import { TIER_LABELS } from './filters/TierFilter';
 import {
   BUTTON_DANGER,
   BUTTON_PRIMARY,
@@ -42,9 +43,9 @@ import {
   SECTION,
 } from './ui';
 
-const ROLE_OPTIONS = ['free', 'pro', 'internal', 'admin'].map((role) => ({
+const ROLE_OPTIONS = (['free', 'pro', 'internal', 'admin'] as const).map((role) => ({
   value: role,
-  label: role,
+  label: TIER_LABELS[role],
 }));
 
 export function relTime(s: string | null): string {
@@ -92,12 +93,12 @@ export function NoteIcon({ className = '' }: { className?: string }) {
 /** One figure in a stat strip: label, value and an optional caption. */
 function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
-    <div className="min-w-0 px-4 py-3">
+    <div className="min-w-0 bg-white px-4 py-3">
       <div className="text-[11px] font-medium text-gray-500">{label}</div>
       <div className="mt-0.5 truncate text-[18px] font-semibold tabular-nums text-gray-900">
         {value}
       </div>
-      {sub && <div className="text-[11px] tabular-nums text-gray-400">{sub}</div>}
+      {sub && <div className="text-[11px] tabular-nums text-gray-500">{sub}</div>}
     </div>
   );
 }
@@ -138,7 +139,7 @@ function ActivityStats({ userId, initial }: { userId: string; initial: ActivityS
       <div className="flex items-center justify-between gap-3 border-t border-gray-100 px-4 py-2.5">
         <div>
           <div className="text-[11px] font-medium text-gray-500">Activity stats</div>
-          <p className="text-[11px] text-gray-400">
+          <p className="text-[11px] text-gray-500">
             All-time avg turns &amp; ask-question share — computed on demand.
           </p>
           {error && <p className="text-[11px] text-red-500">Failed to compute. Try again.</p>}
@@ -154,7 +155,7 @@ function ActivityStats({ userId, initial }: { userId: string; initial: ActivityS
   }
 
   return (
-    <div className="grid grid-cols-2 divide-x divide-gray-100 border-t border-gray-100 sm:grid-cols-4">
+    <div className="grid grid-cols-3 gap-px border-t border-gray-100 bg-gray-100">
       <Stat
         label="Avg turns"
         value={data.avg_turns != null ? data.avg_turns.toFixed(1) : '—'}
@@ -376,7 +377,7 @@ function AccountSettings({
     >
       <div className={FIELD_LABEL}>Account settings</div>
 
-      <div className="flex flex-wrap items-end gap-3">
+      <div className="flex flex-wrap items-start gap-3">
         <label className="block">
           <div className="mb-1 text-[11px] font-medium text-gray-500">Role</div>
           {/* A choice only changes the draft. */}
@@ -427,7 +428,7 @@ function AccountSettings({
         <div className="space-y-2" data-testid="disabled-models-panel">
           <div>
             <div className="text-[11px] font-medium text-gray-500">Model access</div>
-            <p className="mt-0.5 text-[12px] text-gray-400">
+            <p className="mt-0.5 text-[12px] text-gray-500">
               Disabled models stay hidden for this user even if their role would normally allow
               them. Models above the user&apos;s role are locked and cannot be enabled here.
             </p>
@@ -451,7 +452,7 @@ function AccountSettings({
                       aria-label={`${model.model_id} requires ${model.effective_required_role} role`}
                     />
                     <span className="truncate font-medium text-gray-500">{model.model_id}</span>
-                    <span className="ml-auto shrink-0 text-[10px] font-semibold text-gray-400">
+                    <span className="ml-auto shrink-0 text-[10px] font-semibold text-gray-500">
                       requires {model.effective_required_role}
                     </span>
                   </label>
@@ -477,7 +478,7 @@ function AccountSettings({
                   />
                   <span
                     className={`truncate font-medium ${
-                      isDisabled ? 'text-gray-400 line-through' : 'text-gray-900'
+                      isDisabled ? 'text-gray-500 line-through' : 'text-gray-900'
                     }`}
                   >
                     {model.model_id}
@@ -503,6 +504,7 @@ function AccountSettings({
         busy={confirmation.savingKey === 'account settings'}
         held={confirmation.busy}
         error={saveError}
+        blocked={invalidQuota ? 'Fix the daily quota before saving.' : null}
         inPlace
       />
     </section>
@@ -584,9 +586,9 @@ function TextSetting({
         maxLength={2000}
         placeholder={placeholder}
         aria-label={name}
-        className="block w-full resize-y rounded-md border border-gray-300 bg-white px-3 py-2 text-[13px] leading-relaxed text-gray-800 placeholder:text-gray-400 focus:border-gray-500 focus:outline-none disabled:opacity-60"
+        className="block w-full resize-y rounded-md border border-gray-300 bg-white px-3 py-2 text-[13px] leading-relaxed text-gray-800 placeholder:text-gray-500 focus:border-gray-500 focus:outline-none disabled:opacity-60"
       />
-      <div className="flex items-start justify-between gap-3 text-[11px] text-gray-400">
+      <div className="flex items-start justify-between gap-3 text-[11px] text-gray-500">
         <span>{next === null ? emptyText : null}</span>
         <span className="shrink-0 tabular-nums">{value.length} / 2000</span>
       </div>
@@ -676,7 +678,7 @@ function SingleSignOn({
                 {identity.provider_name}
               </div>
               <div className="truncate text-[12px] text-gray-600">{identity.email ?? '—'}</div>
-              <div className="text-[11px] text-gray-400">
+              <div className="text-[11px] text-gray-500">
                 Connected {shortDate(identity.linked_at)} · Last sign-in{' '}
                 {relTime(identity.last_login_at)}
               </div>
@@ -771,8 +773,10 @@ function TwoFactorReset({
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
       <div>
-        <div className="text-[13px] font-medium text-gray-900">Two-factor authentication</div>
-        <p className="text-[12px] text-gray-400">
+        <div className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
+          Two-factor authentication
+        </div>
+        <p className="text-[12px] text-gray-500">
           This account has an authenticator app. Remove it if they lost the device.
         </p>
       </div>
@@ -923,7 +927,7 @@ function ServiceAccountKey({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className={FIELD_LABEL}>Service account key</div>
-          <p className="text-[12px] text-gray-400">
+          <p className="text-[12px] text-gray-500">
             {detail.has_key
               ? `Active key ${detail.key_prefix ? `${detail.key_prefix}…` : ''}. Rotate it if it leaked or on schedule.`
               : 'This account has no active key.'}
@@ -1037,12 +1041,12 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
         <div className="flex flex-wrap gap-x-5 gap-y-1 border-b border-gray-100 bg-gray-50/60 px-4 py-2 text-[12px]">
           {facts.map(([k, v]) => (
             <div key={k} className="flex min-w-0 items-center gap-1.5">
-              <span className="text-gray-400">{k}</span>
+              <span className="text-gray-500">{k}</span>
               <span className="truncate font-medium text-gray-700">{v}</span>
             </div>
           ))}
         </div>
-        <div className="grid grid-cols-2 divide-x divide-gray-100 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-px bg-gray-100 sm:grid-cols-4">
           <Stat
             label="Today"
             value={money.value(detail, 'usage_today', { maximumFractionDigits: 2 })}
@@ -1155,7 +1159,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
               header={
                 <div className="flex items-center gap-2">
                   <div className={FIELD_LABEL}>Suspension message</div>
-                  <span className="text-[10px] text-gray-400">Shown to the user at login</span>
+                  <span className="text-[10px] text-gray-500">Shown to the user at login</span>
                 </div>
               }
               emptyText="No message. The user sees the default suspension notice."
@@ -1198,8 +1202,10 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
           {u.status === 'active' && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
               <div>
-                <div className="text-[13px] font-medium text-gray-900">Account access</div>
-                <p className="text-[12px] text-gray-400">
+                <div className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
+                  Account access
+                </div>
+                <p className="text-[12px] text-gray-500">
                   Suspend blocks sign-in and API use; delete revokes keys and sessions.
                 </p>
               </div>
@@ -1248,7 +1254,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
           )}
           {u.status === 'deleted' && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white px-4 py-3">
-              <span className="text-[13px] text-gray-400">
+              <span className="text-[13px] text-gray-500">
                 This user has been deleted. Resume restores the account; its API keys stay revoked.
               </span>
               <div className="flex items-center gap-2">
@@ -1283,11 +1289,11 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             onSave={(next) => onUpdate({ admin_note: next })}
             header={
               <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5 text-[13px] font-semibold text-gray-900">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-gray-500">
                   <NoteIcon className="h-3.5 w-3.5 text-amber-500" />
                   Admin note
                 </div>
-                <span className="inline-flex items-center gap-1 text-[11px] text-gray-400">
+                <span className="inline-flex items-center gap-1 text-[11px] text-gray-500">
                   <svg
                     className="h-3 w-3"
                     viewBox="0 0 20 20"

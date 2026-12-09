@@ -196,7 +196,7 @@ it('sends exactly one PATCH for an account-settings save', async () => {
 
   fireEvent.click(await screen.findByText('fixture@example.test'));
   await screen.findByRole('combobox', { name: 'Role' });
-  chooseOption('Role', 'free');
+  chooseOption('Role', 'Free');
   expect(updateUser).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
 
@@ -221,7 +221,7 @@ it('asks for the password before it raises a role, and sends it with the one PAT
 
   fireEvent.click(await screen.findByText('fixture@example.test'));
   await screen.findByRole('combobox', { name: 'Role' });
-  chooseOption('Role', 'admin');
+  chooseOption('Role', 'Admin');
   fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
 
   const dialog = await screen.findByRole('dialog');
@@ -389,7 +389,7 @@ it('spends a single sign-on confirmation on a raised role, so the next one asks 
 
   fireEvent.click(await screen.findByText('fixture@example.test'));
   await screen.findByRole('combobox', { name: 'Role' });
-  chooseOption('Role', 'admin');
+  chooseOption('Role', 'Admin');
   fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
   const dialog = await screen.findByRole('dialog');
   expect(within(dialog).queryByLabelText('Your password')).not.toBeInTheDocument();

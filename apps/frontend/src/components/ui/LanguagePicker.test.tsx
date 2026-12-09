@@ -57,13 +57,13 @@ afterEach(() => {
 describe('LanguagePicker', () => {
   it("names every language in that language's own name and marks the current one", () => {
     renderIn('zh-CN', <LanguagePicker />);
-    expect(screen.getByRole('radio', { name: '中文' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: '简体中文' })).toBeChecked();
     expect(screen.getByRole('radio', { name: 'English' })).not.toBeChecked();
     expect(screen.getByRole('radio', { name: 'English' }).closest('label')).toHaveAttribute(
       'lang',
       'en',
     );
-    expect(screen.getByRole('radio', { name: '中文' }).closest('label')).toHaveAttribute(
+    expect(screen.getByRole('radio', { name: '简体中文' }).closest('label')).toHaveAttribute(
       'lang',
       'zh-CN',
     );
@@ -86,7 +86,7 @@ describe('LanguagePicker', () => {
     });
 
     renderIn('en', <LanguagePicker />);
-    fireEvent.click(screen.getByRole('radio', { name: '中文' }));
+    fireEvent.click(screen.getByRole('radio', { name: '简体中文' }));
 
     expect(updateLocalePreference).toHaveBeenCalledWith('zh-CN');
     expect(cookie()).toBe(`zh-CN|${NOW}|p|a`);
@@ -100,7 +100,7 @@ describe('LanguagePicker', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     renderIn('en', <LanguagePicker />);
-    fireEvent.click(screen.getByRole('radio', { name: '中文' }));
+    fireEvent.click(screen.getByRole('radio', { name: '简体中文' }));
 
     await waitFor(() => expect(warn).toHaveBeenCalled());
     expect(cookie()).toBe(`zh-CN|${NOW}|p|a`);
@@ -113,7 +113,7 @@ describe('LanguagePicker', () => {
     updateLocalePreference.mockReturnValue(new Promise((resolve) => (answer = resolve)));
 
     const { rerender } = renderIn('en', <LanguagePicker />);
-    fireEvent.click(screen.getByRole('radio', { name: '中文' }));
+    fireEvent.click(screen.getByRole('radio', { name: '简体中文' }));
 
     // The reader switches to B, which adopts its own English.
     signedInAs = 'b';
@@ -138,7 +138,7 @@ describe('LanguagePicker', () => {
     updateLocalePreference.mockReturnValue(new Promise((resolve) => (answer = resolve)));
 
     renderIn('en', <LanguagePicker />);
-    fireEvent.click(screen.getByRole('radio', { name: '中文' }));
+    fireEvent.click(screen.getByRole('radio', { name: '简体中文' }));
     // Meanwhile the reader chose English — from the account menu, or in another tab.
     document.cookie = `hi_locale=${encodeURIComponent(`en|${NOW + 5_000}|p|a`)}; Path=/`;
 
