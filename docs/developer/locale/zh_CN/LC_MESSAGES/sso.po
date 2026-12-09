@@ -496,6 +496,20 @@ msgstr ""
 "后，当部署要求邮箱验证、账号邮箱已验证且账号不是管理员时，邮箱相同的活跃账号会被立即关联。以下两种情况请保持关闭：部署曾在不要求邮箱验证的情况下运行过（那段时间注册的账号未经验证就被标记为已验证）；或者组织会把邮箱地址重新分配给别人（新成员会拿到前任持有者的账号）。"
 
 #: ../developer/sso.md:106
+msgid ""
+"An address added to an existing account in **Account Settings** counts as "
+"verified once that account, signed in, confirms the link mailed to it. "
+"Earlier releases added it as soon as anyone opened the link, a mail "
+"scanner included, so an address added then may not be its account "
+"owner's. If the deployment ran one of them, check the accounts that the "
+"`request_bind_email` entries of the audit log name before you turn "
+"`auto_link` on."
+msgstr ""
+"在 **Account Settings** "
+"中给已有账号添加的地址，要等该账号在登录状态下确认了发到这个地址的链接，才算已验证。早先的版本只要有人打开链接（包括邮件扫描程序）就会添加这个地址，所以那时添加的地址未必属于账号的主人。如果部署运行过这样的版本，请在开启 "
+"`auto_link` 之前，先检查审计日志中 `request_bind_email` 条目所指的账号。"
+
+#: ../developer/sso.md:106
 msgid "Providers that do not report a verified email"
 msgstr "不报告邮箱已验证的身份提供方"
 

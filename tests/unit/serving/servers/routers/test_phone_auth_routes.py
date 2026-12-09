@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from serving.auth.mail_links import hash_link_token
 from serving.schemas_auth import (
     BindEmailRequest,
+    ConfirmEmailBindRequest,
     PhoneBindRequest,
     PhoneCodeRequest,
     PhoneSignupRequest,
@@ -685,7 +686,9 @@ async def test_deleted_after_code_consumption_cannot_create_session_or_cookie(en
 
 
 @pytest.mark.asyncio
-async def test_bind_email_issues_pending_verification_and_completes_on_verify(enabled, monkeypatch):
+async def test_bind_email_issues_pending_verification_and_completes_on_confirm(
+    enabled, monkeypatch
+):
     monkeypatch.setattr(auth_routes, "is_email_enabled", lambda: True)
     monkeypatch.setattr(reauth, "is_sms_enabled", lambda: True)
     store = Store(user())
@@ -707,7 +710,7 @@ async def test_bind_email_issues_pending_verification_and_completes_on_verify(en
     store.bind_user_email.assert_not_called()
     # The new address is mailed the token; the store keeps only its hash.
     [mail] = tasks.tasks
-    assert mail.func is auth_routes.send_verification_email
+    assert mail.func is auth_routes.send_bind_email_verification
     assert mail.args[0] == "newuser@tencent.com"
     token = mail.args[1]
     assert token_kwargs["token_hash"] == hash_link_token(token) != token
@@ -720,9 +723,25 @@ async def test_bind_email_issues_pending_verification_and_completes_on_verify(en
         "used_at": None,
         "pending_email": "newuser@tencent.com",
     }
-    verified = await auth_routes.verify_email(token, BackgroundTasks(), store)
-    assert verified.email_verified is True
-    store.get_verification_token.assert_awaited_once_with(hash_link_token(token))
+    # Opening the link adds nothing; the account confirms it, signed in.
+    opened = await auth_routes.verify_email(token, store)
+    assert opened.email_verified is False
+    assert opened.bind.email == "newuser@tencent.com"
+    store.bind_user_email.assert_not_called()
+    confirmed = await auth_routes.confirm_email_bind(
+        request(),
+        ConfirmEmailBindRequest(token=token),
+        BackgroundTasks(),
+        {"user_id": "existing-user"},
+        store,
+        None,
+    )
+    assert confirmed.email_verified is True
+    # Both find the link by the hash of its token: the store keeps no token.
+    assert [c.args for c in store.get_verification_token.await_args_list] == [
+        (hash_link_token(token),),
+        (hash_link_token(token),),
+    ]
     store.bind_user_email.assert_awaited_once_with("existing-user", "newuser@tencent.com")
     store.mark_verification_used.assert_awaited_once_with(hash_link_token(token))
 

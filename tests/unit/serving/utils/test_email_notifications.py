@@ -219,11 +219,29 @@ def test_a_bind_link_says_an_existing_account_asked_and_names_it(smtp):
     for body in parts.values():
         assert "existing Acme account" in body
         assert "mallory@example.org" in body
-        assert "only if that is your own account" in body
-        assert "nothing changes" in body
+        assert "Only if that is your own account" in body
+        # Opening the link adds nothing: the account confirms it, signed in.
+        assert "where you are signed in to it, and confirm there" in body
+        assert "added only when that account confirms it, and nothing changes" in body
         assert "signing up" not in body and "Welcome" not in body
     assert 'href="https://console.acme.test/verify-email?token=tok-1"' in parts["text/html"]
     assert "https://console.acme.test/verify-email?token=tok-1" in parts["text/plain"]
+
+
+def test_a_bind_link_names_an_account_without_an_email_by_its_username(smtp):
+    # The first-run administrator adding its first address.
+    assert email_mod.send_bind_email_verification(
+        "new@example.com",
+        "tok-1",
+        "https://api.acme.test",
+        account_login_name="admin",
+        account_phone="+8613812345678",
+    )
+
+    _, parts = _only_message(smtp)
+    for body in parts.values():
+        assert "the one that signs in with the username admin." in body
+        assert "5678" not in body
 
 
 def test_a_bind_link_names_a_phone_account_by_its_last_four_digits(smtp):

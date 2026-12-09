@@ -122,9 +122,10 @@ export function EmailBindForm({
         result.email_verified
           ? t('auth.email_bind.updated', 'Email address updated successfully.')
           : fill(
+              // Opening the link adds nothing: this account confirms it, signed in.
               t(
                 'auth.email_bind.sent',
-                'Verification email sent to {email}. Click the link in your inbox to finish verifying.',
+                'We sent a link to {email}. Open it in a browser where you are signed in to this account, and confirm there to add the address.',
               ),
               { email: result.email },
             ),

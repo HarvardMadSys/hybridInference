@@ -230,6 +230,34 @@ class BindEmailResponse(BaseModel):
     email_verified: bool
 
 
+class ConfirmEmailBindRequest(BaseModel):
+    """Add the address of a link ``POST /auth/email/bind`` sent to the account that asked.
+
+    ``token`` is the link's; the account that asked confirms, signed in.
+    """
+
+    token: str = Field(..., min_length=1, max_length=256)
+
+
+class EmailBindAccount(BaseModel):
+    """The account that asked for an address, named by what it signs in with.
+
+    ``kind`` says which: its ``email``, else its ``login_name``, else its
+    verified ``phone``, of which ``value`` holds only the last four digits. The
+    bind mail names it the same way.
+    """
+
+    kind: Literal["email", "login_name", "phone"]
+    value: str
+
+
+class EmailBindLink(BaseModel):
+    """What a link ``POST /auth/email/bind`` sent asks: the address, and for which account."""
+
+    email: str
+    account: EmailBindAccount | None = None
+
+
 # Authentication request/response schemas
 class SignupRequest(BaseModel):
     """User signup request.
@@ -303,10 +331,17 @@ class LogoutResponse(BaseModel):
 
 
 class VerifyEmailResponse(BaseModel):
-    """Email verification response."""
+    """Email verification response.
+
+    ``bind`` is set for a link that adds an address to an existing account
+    (``POST /auth/email/bind``): opening it changes nothing, ``email_verified``
+    is false, and the account that asked adds the address signed in, with
+    ``POST /auth/email/bind/confirm``.
+    """
 
     message: str
     email_verified: bool
+    bind: EmailBindLink | None = None
 
 
 # User info schemas

@@ -1,14 +1,19 @@
 """Binding an email address to a signed-in account, over HTTP against the real store.
 
 ``POST /auth/email/bind`` asks for an address on an account the caller already
-holds; the address's owner only follows the link mailed to it. An
-``ADMIN_EMAILS`` address promotes the account that holds it on its next token,
-so a listed address must never reach an account that is not an administrator
-already: neither at the request nor when the link is followed, which may be
-after the list changed. The mail must say that an existing account asked, and
-name it, so the owner of an address can tell someone else's request from their
-own. Any account may name any address, so how often one address is mailed is
-limited whoever asks, and so is how many addresses one account mails.
+holds and mails the address a link. Opening the link adds nothing: a mail
+scanner opens it, and so does the address's owner when someone else's account
+asked. Only the account that asked adds the address, signed in
+(``POST /auth/email/bind/confirm``), so one person proves both the account and
+the address; otherwise the address, once added, would sign that account in, and
+a single sign-on with ``auto_link`` would be linked to it. An ``ADMIN_EMAILS``
+address promotes the account that holds it on its next token, so a listed
+address must never reach an account that is not an administrator already:
+neither at the request nor at the confirmation, which may be after the list
+changed. The mail must say that an existing account asked, and name it, so the
+owner of an address can tell someone else's request from their own. Any account
+may name any address, so how often one address is mailed is limited whoever
+asks, and so is how many addresses one account mails.
 
 Run with: make test-db-local ARGS="tests/integration/serving/servers/routers/test_email_bind_postgres.py"
 """
@@ -30,8 +35,10 @@ from serving.utils.mail_rate_limit import (
 )
 from tests.fixtures.auth_factories import create_signup_request
 from tests.fixtures.auth_helpers import seed_test_user
+from tests.fixtures.oidc_provider import ISSUER
+from tests.fixtures.sso_app import EMAIL as SSO_EMAIL, location, new_browser, sign_in
 
-pytest_plugins = ["tests.fixtures.auth_backend"]
+pytest_plugins = ["tests.fixtures.auth_backend", "tests.fixtures.sso_app"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
 #: Listed in ADMIN_EMAILS when a test says so; nobody has an account with it.
@@ -96,6 +103,16 @@ async def _bind(client, headers, email: str = VICTIM, password: str = PASSWORD) 
     return response.status_code
 
 
+def _link(mailbox: MagicMock, address: str) -> str:
+    """The token of the one bind link mailed to *address*."""
+    [(_subject, _html, text)] = _mails_to(mailbox, address)
+    return _LINK.search(text).group(1)
+
+
+async def _confirm(client, token: str, headers: dict[str, str] | None = None):
+    return await client.post("/auth/email/bind/confirm", json={"token": token}, headers=headers)
+
+
 async def test_a_listed_address_is_refused_and_promotes_nobody(
     auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox
 ):
@@ -144,11 +161,13 @@ async def test_a_link_for_an_address_listed_after_it_was_sent_binds_nothing(
     assert "signing up" not in text
     token = _LINK.search(text).group(1)
 
-    # The address is listed before its owner follows the link.
+    # The address is listed before the account confirms the link.
     deployment.admin_emails = LISTED
     opened = await auth_app_client.get("/auth/verify-email", params={"token": token})
+    confirmed = await _confirm(auth_app_client, token, headers)
 
-    assert (opened.status_code, opened.json()["detail"]) == (409, REFUSED)
+    assert (opened.status_code, opened.json()["email_verified"]) == (200, False)
+    assert (confirmed.status_code, confirmed.json()["detail"]) == (409, REFUSED)
     row = await op_store.get_user_by_id(requester["id"])
     assert (row["email"], row["email_verified"], row["role"]) == (REQUESTER, True, "free")
     refreshed = await auth_app_client.post("/auth/refresh")
@@ -171,14 +190,107 @@ async def test_an_administrator_binds_its_listed_address(
         "/auth/email/bind", json={"email": LISTED, "password": PASSWORD}, headers=headers
     )
     assert bind.status_code == 200, bind.text
-    [(_subject, _html, text)] = _mails_to(mailbox, LISTED)
-    opened = await auth_app_client.get(
-        "/auth/verify-email", params={"token": _LINK.search(text).group(1)}
-    )
+    confirmed = await _confirm(auth_app_client, _link(mailbox, LISTED), headers)
 
-    assert opened.status_code == 200, opened.text
+    assert confirmed.status_code == 200, confirmed.text
     row = await op_store.get_user_by_id(admin["id"])
     assert (row["email"], row["email_verified"], row["role"]) == (LISTED, True, "admin")
+
+
+# -- who adds the address ----------------------------------------------------
+
+
+async def test_opening_the_link_adds_nothing_and_the_address_stays_its_owner_s(
+    auth_test_app, auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox
+):
+    # Someone else's account asked for the address. Its owner, or a scanner of
+    # their mail, opens the link without signing in, as the console's page
+    # does when it loads.
+    op_store = auth_backend[0]
+    requester = await seed_test_user(op_store, email=REQUESTER)
+    headers = await _signed_in(auth_app_client)
+    assert await _bind(auth_app_client, headers) == 200
+    token = _link(mailbox, VICTIM)
+
+    async with _client_at(auth_test_app, "127.0.0.1") as anyone:
+        opened = [await anyone.get("/auth/verify-email", params={"token": token}) for _ in "ab"]
+
+    assert [response.status_code for response in opened] == [200, 200]
+    # It says which account asked, as the mail did, and adds nothing.
+    assert opened[0].json()["email_verified"] is False
+    assert opened[0].json()["bind"] == {
+        "email": VICTIM,
+        "account": {"kind": "email", "value": REQUESTER},
+    }
+    assert await op_store.get_user_by_email(VICTIM) is None
+    row = await op_store.get_user_by_id(requester["id"])
+    assert (row["email"], row["email_verified"]) == (REQUESTER, True)
+
+    # The address's owner signs up with it; the link then adds it to nobody.
+    signup = await auth_app_client.post(
+        "/auth/signup", json=create_signup_request(email=VICTIM, password="Owner-Pass-12345")
+    )
+    assert signup.status_code == 201, signup.text
+    assert (await _confirm(auth_app_client, token, headers)).status_code == 409
+
+
+async def test_only_the_account_that_asked_adds_the_address_signed_in(
+    auth_test_app, auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox
+):
+    op_store = auth_backend[0]
+    requester = await seed_test_user(op_store, email=REQUESTER)
+    theirs = "victim-work@victim-mail.edu"
+    owner = await seed_test_user(op_store, email=theirs)
+    headers = await _signed_in(auth_app_client)
+    assert await _bind(auth_app_client, headers) == 200
+    token = _link(mailbox, VICTIM)
+
+    # The address's owner confirms it signed in to an account of their own,
+    # or signed in to none.
+    async with _client_at(auth_test_app, "127.0.0.1") as browser:
+        elsewhere = await _confirm(browser, token, await _signed_in(browser, theirs))
+        anonymous = await _confirm(browser, token)
+
+    assert elsewhere.status_code == 409
+    assert elsewhere.json()["detail"].startswith("This link adds the address to another account.")
+    assert anonymous.status_code == 401
+    assert (await op_store.get_user_by_id(requester["id"]))["email"] == REQUESTER
+    assert (await op_store.get_user_by_id(owner["id"]))["email"] == theirs
+    assert await op_store.get_user_by_email(VICTIM) is None
+
+    # The account that asked adds it with the same link, once.
+    confirmed = await _confirm(auth_app_client, token, headers)
+    assert confirmed.status_code == 200, confirmed.text
+    row = await op_store.get_user_by_id(requester["id"])
+    assert (row["email"], row["email_verified"]) == (VICTIM, True)
+    login = await auth_app_client.post("/auth/login", json={"email": VICTIM, "password": PASSWORD})
+    assert login.status_code == 200, login.text
+    [(_subject, _html, text)] = _mails_to(mailbox, REQUESTER)
+    assert VICTIM in text  # the replaced address is told
+
+
+async def test_opening_the_link_hands_no_single_sign_on_of_the_address_to_the_account_that_asked(
+    app, store, sso, idp, deployment, mailbox
+):
+    # With auto_link, the first sign-in through single sign-on is linked to
+    # the account that holds its email, without asking. Had opening the link
+    # added the address, that would be the account that asked.
+    sso.configure(auto_create=True, require_approval=False, auto_link=True)
+    requester = await seed_test_user(store, email=REQUESTER)
+    async with new_browser(app) as browser:
+        assert await _bind(browser, await _signed_in(browser), SSO_EMAIL) == 200
+    async with new_browser(app) as anyone:
+        opened = await anyone.get("/auth/verify-email", params={"token": _link(mailbox, SSO_EMAIL)})
+        assert opened.status_code == 200, opened.text
+
+    async with new_browser(app) as owner:
+        signed_in = await sign_in(owner, idp)
+
+    assert location(signed_in)[1].get("sso") == ["complete"]
+    identity = await store.get_user_identity(ISSUER, "subject-1")
+    assert identity["user_id"] != requester["id"]
+    assert (await store.get_user_by_email(SSO_EMAIL))["id"] == identity["user_id"]
+    assert (await store.get_user_by_id(requester["id"]))["email"] == REQUESTER
 
 
 # -- how often a bind mails ---------------------------------------------------

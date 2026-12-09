@@ -31,12 +31,17 @@ NEW_PASSWORD = "A-new-passw0rd-of-mine"
 @pytest.fixture
 def mailed(monkeypatch):
     """Turn mail on and keep the token of every link the routes send, by kind."""
-    sent: dict[str, list[str]] = {"reset": [], "verify": []}
+    sent: dict[str, list[str]] = {"reset": [], "verify": [], "bind": []}
     monkeypatch.setattr(auth_routes, "is_email_enabled", lambda: True)
     monkeypatch.setattr(
         auth_routes,
         "send_verification_email",
         MagicMock(side_effect=lambda _to, token, _base: sent["verify"].append(token)),
+    )
+    monkeypatch.setattr(
+        auth_routes,
+        "send_bind_email_verification",
+        MagicMock(side_effect=lambda _to, token, _base, **_asker: sent["bind"].append(token)),
     )
     monkeypatch.setattr(
         email_utils,
@@ -190,14 +195,20 @@ async def test_an_email_change_link_read_from_the_table_binds_nothing(
     assert asked.status_code == 200, asked.text
     [stored] = await _read(db_logger, "email_verification_tokens", test_user["id"])
 
-    refused = await auth_app_client.get("/auth/verify-email", params={"token": stored})
+    opened = await auth_app_client.get("/auth/verify-email", params={"token": stored})
+    refused = await auth_app_client.post(
+        "/auth/email/bind/confirm", json={"token": stored}, headers=auth_headers
+    )
 
-    assert refused.status_code == 400
+    assert (opened.status_code, refused.status_code) == (400, 400)
     assert (await operational_store.get_user_by_id(test_user["id"]))["email"] == old_email
-    [token] = mailed["verify"]
+    [token] = mailed["bind"]
     assert stored == hash_link_token(token) != token
 
-    bound = await auth_app_client.get("/auth/verify-email", params={"token": token})
+    # The account that asked adds the address with the token that was mailed.
+    bound = await auth_app_client.post(
+        "/auth/email/bind/confirm", json={"token": token}, headers=auth_headers
+    )
 
     assert bound.status_code == 200, bound.text
     assert (await operational_store.get_user_by_id(test_user["id"]))["email"] == new_email

@@ -50,8 +50,11 @@ from serving.schemas_auth import (
     AccountSummary,
     BindEmailRequest,
     BindEmailResponse,
+    ConfirmEmailBindRequest,
     DeleteAccountRequest,
     DeleteAccountResponse,
+    EmailBindAccount,
+    EmailBindLink,
     ForgotPasswordRequest,
     LoginRequest,
     LoginResponse,
@@ -81,6 +84,7 @@ from serving.setup_state import refresh_setup_state
 from serving.utils import password as password_utils
 from serving.utils.device_cookie import recognized_device, remember_device
 from serving.utils.email import (
+    bind_requester,
     is_email_enabled,
     send_account_deleted_email,
     send_bind_email_verification,
@@ -135,6 +139,30 @@ def get_base_url(request: Request) -> str:
 #: for an address another account holds and for an ``ADMIN_EMAILS`` address, so
 #: it says nothing about which addresses are listed.
 _BIND_REFUSED = "Email address cannot be bound to this account."
+
+
+#: The answer to a bind link confirmed by an account other than the one that asked.
+_BIND_OTHER_ACCOUNT = (
+    "This link adds the address to another account. Sign in to the account that asked "
+    "for it, then open the link again."
+)
+
+
+def _bind_link(owner: dict[str, Any], pending_email: str) -> EmailBindLink:
+    """What a bind link asks, for the page it opens: the address and the account that asked.
+
+    The account is named as the bind mail names it (:func:`bind_requester`):
+    the mail already told whoever holds the link as much.
+    """
+    requester = bind_requester(
+        email=owner.get("email"),
+        login_name=owner.get("login_name"),
+        phone=owner.get("phone") if owner.get("phone_verified") else None,
+    )
+    return EmailBindLink(
+        email=pending_email,
+        account=EmailBindAccount(kind=requester[0], value=requester[1]) if requester else None,
+    )
 
 
 def _binding_promotes(account: dict[str, Any] | None, email: str) -> bool:
@@ -1097,18 +1125,17 @@ async def remove_account(
 @router.get("/verify-email", response_model=VerifyEmailResponse)
 async def verify_email(
     token: str,
-    background_tasks: BackgroundTasks,
     op_store=Depends(get_operational_store),
 ) -> VerifyEmailResponse:
     """Verify user email address using token from email.
 
     Marks user's email as verified, allowing them to generate API keys. A
-    token issued by ``POST /auth/email/bind`` carries the address it proves;
-    following it makes that the account's address and tells the address it
-    replaced. Such a token applies once: following it again changes nothing.
-    One for an ``ADMIN_EMAILS`` address binds nothing unless the account is an
-    administrator by then, as the bind itself is refused: the list, or the
-    account's role, may have changed since the link was sent.
+    token issued by ``POST /auth/email/bind`` carries the address it proves,
+    and opening its link changes nothing: the answer names the address and the
+    account that asked (``bind``), and that account adds it signed in, with
+    ``POST /auth/email/bind/confirm``. A mail scanner, or anyone the address's
+    owner passes the link to, opens it too, and the account that asked may not
+    be theirs. A used one only reports what happened.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1164,29 +1191,112 @@ async def verify_email(
         )
 
     if pending_email:
+        # Binds nothing: what the link asks, for the account that asked to confirm.
         owner = await op_store.get_user_by_id(token_row["user_id"])
-        previous_email = owner.get("email") if owner else None
-        if owner and await organizations.signs_in_through_sso_only(op_store, owner):
-            # Asked for before the account became a member; it cannot change now.
-            raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
-        # Decided again here, against the list and the role as they are now.
-        if _binding_promotes(owner, pending_email) or not await op_store.bind_user_email(
-            token_row["user_id"], pending_email
-        ):
-            raise HTTPException(status_code=409, detail=_BIND_REFUSED)
-        # Reset links already sent to the replaced address go with it, as the
-        # notice below tells that address.
-        await op_store.delete_user_reset_tokens(token_row["user_id"])
-        if previous_email and previous_email.lower() != pending_email.lower():
-            background_tasks.add_task(send_email_changed_email, previous_email, pending_email)
-    else:
-        await op_store.mark_user_email_verified(token_row["user_id"])
+        if not owner:
+            raise HTTPException(status_code=400, detail="Invalid verification token.")
+        return VerifyEmailResponse(
+            message="Sign in to the account that asked for this address to add it.",
+            email_verified=False,
+            bind=_bind_link(owner, pending_email),
+        )
+
+    await op_store.mark_user_email_verified(token_row["user_id"])
     await op_store.mark_verification_used(token_hash)
 
     logger.info(f"Email verified for user: {token_row['user_id']}")
 
     return VerifyEmailResponse(
         message="Email verified successfully. You can now generate your API key.",
+        email_verified=True,
+    )
+
+
+@router.post("/email/bind/confirm", response_model=BindEmailResponse)
+async def confirm_email_bind(
+    request: Request,
+    body: ConfirmEmailBindRequest,
+    background_tasks: BackgroundTasks,
+    current_user=Depends(get_current_user),
+    op_store=Depends(get_operational_store),
+    db_logger=Depends(get_db_logger),
+) -> BindEmailResponse:
+    """Add the address of a link ``POST /auth/email/bind`` sent to the account that asked.
+
+    Only that account, signed in, adds it, as only an account's owner accepts
+    a single sign-on identity waiting for it: the link proves the address, the
+    session proves the account, and a bind needs both from one person. Whoever
+    else holds the link -- the address's owner, when someone else's account
+    asked for it, or a mail scanner -- adds nothing. The address then signs in
+    and receives the account's password resets, reset links already sent to
+    the address it replaced are retired, and that address is told. A link
+    applies once.
+
+    Decided against ``ADMIN_EMAILS`` and the account's role as they are now,
+    as the request was (:func:`_binding_promotes`): the list or the role may
+    have changed since the link was sent.
+
+    Raises:
+        HTTPException: 400 for an unknown, used or expired link; 409 when the
+            signed-in account is not the one that asked, or the address may not
+            be bound to it; 403 for a member of an organization.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    token_hash = hash_link_token(body.token)
+    token_row = await op_store.get_verification_token(token_hash)
+    pending_email = token_row.get("pending_email") if token_row else None
+    if not token_row or not pending_email:
+        raise HTTPException(status_code=400, detail="Invalid verification token.")
+    if token_row["user_id"] != current_user["user_id"]:
+        raise HTTPException(status_code=409, detail=_BIND_OTHER_ACCOUNT)
+    owner = await op_store.get_user_by_id(token_row["user_id"])
+    if not owner:
+        raise HTTPException(status_code=400, detail="Invalid verification token.")
+
+    if token_row["used_at"]:
+        # Applying a used link again could put back an address the account
+        # has since replaced; it only reports what already happened.
+        if owner.get("email") == pending_email and owner.get("email_verified"):
+            return BindEmailResponse(
+                message="This email address is already bound to your account.",
+                email=pending_email,
+                email_verified=True,
+            )
+        raise HTTPException(status_code=400, detail="This verification link has already been used.")
+    if token_row["expires_at"] < datetime.now(UTC):
+        raise HTTPException(
+            status_code=400,
+            detail="Verification token has expired. Please request a new one.",
+        )
+
+    if await organizations.signs_in_through_sso_only(op_store, owner):
+        # Asked for before the account became a member; it cannot change now.
+        raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
+    previous_email = owner.get("email")
+    if _binding_promotes(owner, pending_email) or not await op_store.bind_user_email(
+        owner["id"], pending_email
+    ):
+        raise HTTPException(status_code=409, detail=_BIND_REFUSED)
+    # Reset links already sent to the replaced address go with it, as the
+    # notice below tells that address.
+    await op_store.delete_user_reset_tokens(owner["id"])
+    if previous_email and previous_email.lower() != pending_email.lower():
+        background_tasks.add_task(send_email_changed_email, previous_email, pending_email)
+    await op_store.mark_verification_used(token_hash)
+    await log_admin_action(
+        db_logger,
+        action="bind_email",
+        details={"email": pending_email},
+        actor=user_audit_actor(request, current_user),
+        target=AuditTarget.user(owner["id"]),
+    )
+    logger.info(f"Email bound for user: {owner['id']}")
+    return BindEmailResponse(
+        message="Email address added to your account.",
+        email=pending_email,
         email_verified=True,
     )
 
@@ -1394,11 +1504,12 @@ async def bind_email(
     address is then always proven by a link sent to it, whatever the signup
     verification setting -- an address nobody proved must never be recorded as
     verified. The mail names the account that asked, so the address's owner
-    can tell a request for someone else's account from their own. The current
-    address stays until the link is followed, and it is told when it is
-    replaced. The link is limited per address, per client and per account
-    (:mod:`serving.utils.mail_rate_limit`), so no account, nor several, can
-    flood an inbox with it.
+    can tell a request for someone else's account from their own, and its link
+    adds nothing by being opened: the account that asked confirms it, signed in
+    (:func:`confirm_email_bind`). The current address stays until then, and it
+    is told when it is replaced. The link is limited per address, per client
+    and per account (:mod:`serving.utils.mail_rate_limit`), so no account, nor
+    several, can flood an inbox with it.
 
     An ``ADMIN_EMAILS`` address is refused unless the account is an
     administrator already (:func:`_binding_promotes`): it would promote the
@@ -1471,6 +1582,7 @@ async def bind_email(
         verification_token,
         get_base_url(request),
         account_email=user_row.get("email"),
+        account_login_name=user_row.get("login_name"),
         account_phone=user_row.get("phone") if user_row.get("phone_verified") else None,
     )
     await log_admin_action(
@@ -1481,7 +1593,8 @@ async def bind_email(
         target=AuditTarget.user(user_id),
     )
     return BindEmailResponse(
-        message="Verification email sent. Please check your inbox to complete binding.",
+        message="We sent a link to this address. Open it where you are signed in to this "
+        "account to add the address.",
         email=normalized_email,
         email_verified=False,
     )

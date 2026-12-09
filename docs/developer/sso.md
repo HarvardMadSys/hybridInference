@@ -150,6 +150,13 @@ deployment has ever run without email verification (accounts registered then
 were marked verified without proof), or if the organization reassigns email
 addresses (a new member would get the previous holder's account).
 
+An address added to an existing account in **Account Settings** counts as
+verified once that account, signed in, confirms the link mailed to it. Earlier
+releases added it as soon as anyone opened the link, a mail scanner included,
+so an address added then may not be its account owner's. If the deployment ran
+one of them, check the accounts that the `request_bind_email` entries of the
+audit log name before you turn `auto_link` on.
+
 ### Providers that do not report a verified email
 
 Some providers, Microsoft Entra ID among them, never send `email_verified`. If

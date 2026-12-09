@@ -6,6 +6,7 @@ import socket
 import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from typing import Literal
 from urllib.parse import quote, urlparse
 
 from markdown_it import MarkdownIt
@@ -446,33 +447,70 @@ If you didn't create an account, you can safely ignore this email.
     )
 
 
+#: How a bind link names the account that asked: what it signs in with, and its value.
+BindRequester = tuple[Literal["email", "login_name", "phone"], str]
+
+
+def bind_requester(
+    *, email: str | None, login_name: str | None, phone: str | None
+) -> BindRequester | None:
+    """Name the account that asked for an address by what it signs in with.
+
+    Its email, else its login name, else the last four digits of its phone,
+    which the caller passes only when it is verified; None for an account with
+    none of them. The bind mail and the page its link opens name it so.
+    """
+    if email:
+        return "email", email
+    if login_name:
+        return "login_name", login_name
+    if phone:
+        return "phone", _phone_ending(phone)
+    return None
+
+
+def _requester_phrase(requester: BindRequester | None) -> str:
+    """The words after "an existing account" that say which one."""
+    if requester is None:
+        return ""
+    kind, value = requester
+    if kind == "email":
+        return f", the one that signs in with {value}"
+    if kind == "login_name":
+        return f", the one that signs in with the username {value}"
+    return f", the one that signs in with the mobile number ending in {value}"
+
+
 def send_bind_email_verification(
     to_email: str,
     verification_token: str,
     base_url: str,
     *,
     account_email: str | None = None,
+    account_login_name: str | None = None,
     account_phone: str | None = None,
 ) -> bool:
     """Ask an address whether it may become the sign-in email of an existing account.
 
     Sent by ``POST /auth/email/bind``. Not the sign-up mail: whoever asked
     already has an account and chose its password, so the mail says that an
-    existing account asked for this address, names that account by the email
-    it signs in with now (or the last four digits of its verified phone), and
-    tells the address's owner to follow the link only for an account of their
-    own. Ignored, it changes nothing.
+    existing account asked for this address and names that account by what it
+    signs in with (:func:`bind_requester`). Opening the link adds nothing: the
+    page it opens asks that account, signed in, to confirm, so the mail tells
+    the address's owner to open it where they are signed in to that account,
+    and only if it is their own. Ignored, it changes nothing.
 
     Template transports get the verification template and its data, as for
     :func:`send_verification_email`: the link is the same kind of link.
 
     Args:
         to_email: The address the account asked for.
-        verification_token: The token that binds it, once followed.
+        verification_token: The token of the link.
         base_url: Backend base URL or request origin, validated as for
             :func:`send_verification_email`.
         account_email: The email the account signs in with now, if any.
-        account_phone: The account's verified phone, when it has no email.
+        account_login_name: The account's login name, if it has one.
+        account_phone: The account's phone, only when it is verified.
 
     Returns:
         True if email sent successfully, False otherwise.
@@ -491,22 +529,21 @@ def send_bind_email_verification(
     verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
     site_name = get_site_identity().name
     subject = f"Confirm adding this address to an existing {site_name} account"
-    if account_email:
-        which = f", the one that signs in with {account_email}"
-    elif account_phone:
-        ending = _phone_ending(account_phone)
-        which = f", the one that signs in with the mobile number ending in {ending}"
-    else:
-        which = ""
+    which = _requester_phrase(
+        bind_requester(email=account_email, login_name=account_login_name, phone=account_phone)
+    )
     asked = (
         f"Someone asked to add this address to an existing {site_name} account{which}. "
         "Once it is added, that account signs in with this address and its password "
         "resets are sent here."
     )
-    confirm = "Follow the link only if that is your own account and you asked for this:"
+    confirm = (
+        "Only if that is your own account and you asked for this, open the link in a "
+        "browser where you are signed in to it, and confirm there:"
+    )
     ignore = (
-        "If you did not ask for this, ignore this email: the address is not added, "
-        "and nothing changes."
+        "If you did not ask for this, ignore this email: the address is added only when "
+        "that account confirms it, and nothing changes."
     )
     safe_url = html_lib.escape(verification_url)
 
@@ -521,7 +558,7 @@ def send_bind_email_verification(
                 <a href="{safe_url}"
                    style="background-color: #2563eb; color: white; padding: 12px 24px;
                           text-decoration: none; border-radius: 4px; display: inline-block;">
-                    Add this address to the account
+                    Review the request
                 </a>
             </p>
             <p style="color: #666; font-size: 14px;">

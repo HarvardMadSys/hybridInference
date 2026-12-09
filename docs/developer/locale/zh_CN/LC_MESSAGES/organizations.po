@@ -281,9 +281,9 @@ msgstr "设置、修改或重置密码，以及命令行重置"
 
 #: ../developer/organizations.md
 msgid ""
-"Change the email (`POST /auth/email/bind`, and a link sent before the "
-"account became a member)"
-msgstr "修改邮箱（`POST /auth/email/bind`，以及账号成为成员之前发出的链接）"
+"Change the email (`POST /auth/email/bind`, and confirming a link sent "
+"before the account became a member)"
+msgstr "修改邮箱（`POST /auth/email/bind`，以及确认账号成为成员之前发出的链接）"
 
 #: ../developer/organizations.md
 msgid "Refused (403): the email keeps the account in the organization's domains"

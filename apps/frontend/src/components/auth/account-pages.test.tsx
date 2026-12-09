@@ -32,6 +32,7 @@ vi.mock('@/components/providers', () => ({
 vi.mock('@/lib/api/auth', () => ({
   signup: vi.fn(),
   verifyEmail: vi.fn(),
+  confirmEmailBind: vi.fn(),
   forgotPassword: vi.fn(),
   resetPassword: vi.fn(),
   resendVerification: vi.fn(),

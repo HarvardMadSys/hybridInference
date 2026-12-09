@@ -139,7 +139,8 @@ interface BindEmailResponse {
 /**
  * Bind or change the signed-in account's email. Its owner confirms with the
  * account's password, or a `bind_email` code when it has none; the address is
- * then proven by a link sent to it.
+ * then proven by a link sent to it, which the account confirms signed in
+ * (`confirmEmailBind`).
  */
 export async function bindEmail(data: {
   email: string;
@@ -150,6 +151,20 @@ export async function bindEmail(data: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
+  });
+  return jsonOrThrow(resp);
+}
+
+/**
+ * Add the address of a link `bindEmail` sent to the signed-in account. Only the
+ * account that asked for it may: the gateway refuses any other (409), and
+ * opening the link adds nothing by itself.
+ */
+export async function confirmEmailBind(token: string): Promise<BindEmailResponse> {
+  const resp = await fetchWithAuth(API_BASE, '/auth/email/bind/confirm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
   });
   return jsonOrThrow(resp);
 }
@@ -410,7 +425,32 @@ export async function endAgentSession(agentsUrl: string): Promise<void> {
   }
 }
 
-export async function verifyEmail(token: string): Promise<{ message: string }> {
+/**
+ * The account that asked for an address, named by what it signs in with: its
+ * email, else its login name, else the last four digits of its verified phone.
+ */
+export interface EmailBindAccount {
+  kind: 'email' | 'login_name' | 'phone';
+  value: string;
+}
+
+/** What a link `bindEmail` sent asks: to add `email` to `account`. */
+export interface EmailBindLink {
+  email: string;
+  account?: EmailBindAccount | null;
+}
+
+export interface VerifyEmailResponse {
+  message: string;
+  email_verified?: boolean;
+  /**
+   * Set for a link that adds an address to an existing account: opening it
+   * changed nothing, and that account confirms it with `confirmEmailBind`.
+   */
+  bind?: EmailBindLink | null;
+}
+
+export async function verifyEmail(token: string): Promise<VerifyEmailResponse> {
   const resp = await safeFetch(`${API_BASE}/auth/verify-email?token=${encodeURIComponent(token)}`, {
     method: 'GET',
     credentials: 'include',

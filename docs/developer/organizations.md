@@ -103,7 +103,7 @@ gateway handles each action a member can take on its own account this way:
 | Link an organization account (`POST /auth/sso/identities/link`, the link that waits) | Only one of a connection of its organization |
 | Disconnect an organization account | Refused for the one of its organization (409, `error.type` `organization_identity`). Another one can go, never the last way in (`last_sign_in_method`) |
 | Set, change or reset a password, the command-line reset | Refused |
-| Change the email (`POST /auth/email/bind`, and a link sent before the account became a member) | Refused (403): the email keeps the account in the organization's domains |
+| Change the email (`POST /auth/email/bind`, and confirming a link sent before the account became a member) | Refused (403): the email keeps the account in the organization's domains |
 | Delete the account (`POST /auth/delete-account`) | Refused (403). An organization administrator removes the member instead |
 | Confirm a sensitive action | At a connection of its organization only. A password or a phone code does not confirm |
 | Bind a phone | Allowed. The phone signs nothing in and confirms nothing |

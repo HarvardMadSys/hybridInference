@@ -621,8 +621,8 @@ and sends up to two cards, each an alert type you can mute on its own:
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or
   removing an authenticator, making new recovery codes, connecting a single
-  sign-on identity, or adding or removing a mobile number. Refused attempts are
-  listed as well.
+  sign-on identity, changing its sign-in email, or adding or removing a mobile
+  number. Refused attempts are listed as well.
 
 Administrators are the accounts with the admin role; an internal account
 cannot open Admin, so it is not watched. An address is an IPv4 address or an
@@ -812,12 +812,17 @@ to add one before you list the address: send them to
 `/dashboard/settings#two-factor` on the console, which opens that section for
 any account.
 
-An account cannot add a listed address to itself in
-**Account Settings → Email Address** (`POST /auth/email/bind`) unless it already
-has the `admin` role: whoever asks chose the account's password, and the
-address's owner only follows the link.
-The request is refused like an address another account holds, and so is the
-link if the address was listed in the meantime. To make an existing account an
+**Account Settings → Email Address** (`POST /auth/email/bind`) mails the new
+address a link, and opening the link adds nothing: the page it opens names the
+account that asked, and only that account, signed in, adds the address
+(`POST /auth/email/bind/confirm`). A mail scanner that opens the link, or the
+address's owner following a link that someone else's account asked for, adds
+nothing to that account.
+
+An account cannot add a listed address to itself there unless it already has
+the `admin` role: whoever asks chose the account's password. The request is
+refused like an address another account holds, and so is its confirmation if
+the address was listed in the meantime. To make an existing account an
 administrator, give it the role in **Admin → Users**. Before you list an address
 that already belongs to an account, check there whose account it is: the role
 goes to whichever account holds the address.

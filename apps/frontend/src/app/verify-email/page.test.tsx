@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Next's search parameters follow the address, as its router does once the
@@ -10,10 +10,27 @@ vi.mock('next/navigation', () => ({
   usePathname: () => window.location.pathname,
   useSearchParams: () => new URLSearchParams(window.location.search),
 }));
-vi.mock('@/lib/api/auth', () => ({ verifyEmail: vi.fn(), resendVerification: vi.fn() }));
+vi.mock('@/lib/api/auth', () => ({
+  verifyEmail: vi.fn(),
+  resendVerification: vi.fn(),
+  confirmEmailBind: vi.fn(),
+}));
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 
-import { verifyEmail } from '@/lib/api/auth';
+// Signed out unless a test signs an account in.
+const SIGNED_OUT = { loading: false, isAuthenticated: false, user: null };
+const auth = vi.hoisted(() => ({
+  state: { loading: false, isAuthenticated: false, user: null } as {
+    loading: boolean;
+    isAuthenticated: boolean;
+    user: { id: string; email: string } | null;
+  },
+  refreshUser: vi.fn(),
+}));
+vi.mock('@/components/providers', () => ({ useAuth: () => auth }));
+
+import { confirmEmailBind, verifyEmail } from '@/lib/api/auth';
+import { APIError } from '@/lib/utils/errors';
 import { rememberAuthNext } from '@/lib/utils/authNext';
 import VerifyEmailPage from './page';
 
@@ -22,6 +39,7 @@ const NEXT = '/authorize/key?callback_url=https%3A%2F%2Fagent.example.org%2Fcall
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  auth.state = SIGNED_OUT;
   window.history.replaceState(null, '', '/');
   window.localStorage.clear();
 });
@@ -96,5 +114,150 @@ describe('going on to where the sign-up was headed', () => {
       'href',
       `/signup?next=${encodeURIComponent(NEXT)}`,
     );
+  });
+});
+
+// What GET /auth/verify-email answers for a link that adds an address to an
+// existing account: it added nothing, and names the account that asked.
+const BIND_LINK = {
+  message: 'Sign in to the account that asked for this address to add it.',
+  email_verified: false,
+  bind: {
+    email: 'bob@example.org',
+    account: { kind: 'email' as const, value: 'mallory@example.org' },
+  },
+};
+const REQUEST =
+  'This link adds bob@example.org to the account that signs in with mallory@example.org. ' +
+  'That account then signs in with the address, and its password resets are sent there.';
+
+function openBindLink(): void {
+  vi.mocked(verifyEmail).mockResolvedValueOnce(BIND_LINK);
+  window.history.replaceState(null, '', '/verify-email?token=bind-token');
+}
+
+describe('a link that adds an address to an existing account', () => {
+  it('adds nothing when it opens, and says which account asked', async () => {
+    // The address's owner, or a scanner of their mail, signed in to nothing.
+    openBindLink();
+
+    render(<VerifyEmailPage />);
+
+    expect(await screen.findByText(REQUEST)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Add This Address?' })).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'If it is your account, sign in to it in this browser, then open the link in the email again.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Go to Login' })).toHaveAttribute('href', '/login');
+    expect(screen.queryByRole('button', { name: 'Add the address to this account' })).toBeNull();
+    expect(screen.queryByText('Email Verified')).toBeNull();
+    expect(verifyEmail).toHaveBeenCalledTimes(1);
+    expect(confirmEmailBind).not.toHaveBeenCalled();
+  });
+
+  it('is added only when the signed-in account presses the button', async () => {
+    auth.state = {
+      loading: false,
+      isAuthenticated: true,
+      user: { id: 'u-1', email: 'mallory@example.org' },
+    };
+    vi.mocked(confirmEmailBind).mockResolvedValueOnce({
+      message: 'Email address added to your account.',
+      email: 'bob@example.org',
+      email_verified: true,
+    });
+    openBindLink();
+
+    render(<VerifyEmailPage />);
+
+    const add = await screen.findByRole('button', { name: 'Add the address to this account' });
+    expect(screen.getByText('You are signed in as mallory@example.org.')).toBeInTheDocument();
+    expect(confirmEmailBind).not.toHaveBeenCalled();
+
+    fireEvent.click(add);
+
+    expect(await screen.findByText('Email address added to your account.')).toBeInTheDocument();
+    expect(confirmEmailBind).toHaveBeenCalledTimes(1);
+    expect(confirmEmailBind).toHaveBeenCalledWith('bind-token');
+    expect(screen.getByRole('heading', { name: 'Address Added' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Go to Account Settings' })).toHaveAttribute(
+      'href',
+      '/dashboard/settings',
+    );
+    expect(auth.refreshUser).toHaveBeenCalled();
+  });
+
+  it('offers no button to an account that plainly did not ask', async () => {
+    // The address's owner, signed in to an account of their own.
+    auth.state = {
+      loading: false,
+      isAuthenticated: true,
+      user: { id: 'u-2', email: 'bob@work.example.org' },
+    };
+    openBindLink();
+
+    render(<VerifyEmailPage />);
+
+    expect(
+      await screen.findByText(
+        'You are signed in as bob@work.example.org, which is not the account that asked. If ' +
+          'that one is yours, sign in to it in this browser, then open the link in the email again.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add the address to this account' })).toBeNull();
+    expect(confirmEmailBind).not.toHaveBeenCalled();
+  });
+
+  it('shows the refusal of the gateway, which decides, and adds nothing', async () => {
+    // Named by the end of its number, the account that asked cannot be told
+    // apart here; the gateway refuses any account but that one.
+    auth.state = {
+      loading: false,
+      isAuthenticated: true,
+      user: { id: 'u-2', email: 'bob@work.example.org' },
+    };
+    const refusal =
+      'This link adds the address to another account. Sign in to the account that asked ' +
+      'for it, then open the link again.';
+    vi.mocked(confirmEmailBind).mockRejectedValueOnce(new APIError('UNKNOWN_ERROR', refusal, 409));
+    vi.mocked(verifyEmail).mockResolvedValueOnce({
+      ...BIND_LINK,
+      bind: { email: 'bob@example.org', account: { kind: 'phone', value: '5678' } },
+    });
+    window.history.replaceState(null, '', '/verify-email?token=bind-token');
+
+    render(<VerifyEmailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add the address to this account' }));
+
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+    expect(confirmEmailBind).toHaveBeenCalledWith('bind-token');
+    expect(screen.getByRole('heading', { name: 'Add This Address?' })).toBeInTheDocument();
+    expect(screen.queryByText('Address Added')).toBeNull();
+  });
+
+  it.each([
+    [
+      { kind: 'login_name' as const, value: 'admin' },
+      'the account that signs in with the username admin',
+    ],
+    [
+      { kind: 'phone' as const, value: '5678' },
+      'the account that signs in with the mobile number ending in 5678',
+    ],
+    [null, 'an existing account'],
+  ])('names an account by what it signs in with: %o', async (account, named) => {
+    vi.mocked(verifyEmail).mockResolvedValueOnce({
+      ...BIND_LINK,
+      bind: { email: 'bob@example.org', account },
+    });
+    window.history.replaceState(null, '', '/verify-email?token=bind-token');
+
+    render(<VerifyEmailPage />);
+
+    expect(
+      await screen.findByText(new RegExp(`^This link adds bob@example.org to ${named}\\.`)),
+    ).toBeInTheDocument();
   });
 });

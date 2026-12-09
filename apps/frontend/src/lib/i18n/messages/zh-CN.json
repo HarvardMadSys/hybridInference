@@ -404,8 +404,8 @@
     "text": "发送中…"
   },
   "auth.email_bind.sent": {
-    "source": "Verification email sent to {email}. Click the link in your inbox to finish verifying.",
-    "text": "验证邮件已发送到 {email}，点开邮件里的链接就能完成验证。"
+    "source": "We sent a link to {email}. Open it in a browser where you are signed in to this account, and confirm there to add the address.",
+    "text": "链接已发送到 {email}。请在登录了当前账户的浏览器里打开它，并在页面上确认，地址才会添加。"
   },
   "auth.email_bind.updated": {
     "source": "Email address updated successfully.",
@@ -1263,6 +1263,66 @@
     "source": "Back to Login",
     "text": "返回登录"
   },
+  "auth.verify.bind_account_email": {
+    "source": "the account that signs in with {value}",
+    "text": "用 {value} 登录的账户"
+  },
+  "auth.verify.bind_account_login_name": {
+    "source": "the account that signs in with the username {value}",
+    "text": "用用户名 {value} 登录的账户"
+  },
+  "auth.verify.bind_account_phone": {
+    "source": "the account that signs in with the mobile number ending in {value}",
+    "text": "用尾号为 {value} 的手机号登录的账户"
+  },
+  "auth.verify.bind_account_unnamed": {
+    "source": "an existing account",
+    "text": "一个已有账户"
+  },
+  "auth.verify.bind_body": {
+    "source": "Opening this link added nothing. Only the account that asked can add the address.",
+    "text": "打开这个链接并没有添加任何东西。只有发起请求的账户才能添加这个地址。"
+  },
+  "auth.verify.bind_confirm": {
+    "source": "Add the address to this account",
+    "text": "把这个地址添加到当前账户"
+  },
+  "auth.verify.bind_only_yours": {
+    "source": "Add it only if that is your own account and you asked for this. If not, close this page: nothing changes.",
+    "text": "只有那是你自己的账户、并且是你本人发起的请求时，才添加它。否则直接关闭本页面，什么都不会改变。"
+  },
+  "auth.verify.bind_other_account": {
+    "source": "You are signed in as {account}, which is not the account that asked. If that one is yours, sign in to it in this browser, then open the link in the email again.",
+    "text": "你当前登录的是 {account}，不是发起请求的账户。如果那个账户是你的，请先在这个浏览器里登录它，再重新打开邮件里的链接。"
+  },
+  "auth.verify.bind_request": {
+    "source": "This link adds {email} to {account}. That account then signs in with the address, and its password resets are sent there.",
+    "text": "这个链接会把 {email} 添加到{account}。之后该账户用这个地址登录，它的密码重置邮件也会发到这个地址。"
+  },
+  "auth.verify.bind_sign_in": {
+    "source": "If it is your account, sign in to it in this browser, then open the link in the email again.",
+    "text": "如果那是你的账户，请先在这个浏览器里登录它，再重新打开邮件里的链接。"
+  },
+  "auth.verify.bind_signed_in": {
+    "source": "You are signed in as {account}.",
+    "text": "你当前登录的账户是 {account}。"
+  },
+  "auth.verify.bind_title": {
+    "source": "Add This Address?",
+    "text": "添加这个邮箱地址？"
+  },
+  "auth.verify.bound_body": {
+    "source": "Your account now signs in with this address.",
+    "text": "你的账户现在用这个邮箱地址登录。"
+  },
+  "auth.verify.bound_fallback": {
+    "source": "Email address added.",
+    "text": "邮箱地址已添加。"
+  },
+  "auth.verify.bound_title": {
+    "source": "Address Added",
+    "text": "邮箱地址已添加"
+  },
   "auth.verify.email_label": {
     "source": "Email",
     "text": "邮箱"
@@ -1278,6 +1338,10 @@
   "auth.verify.go_to_login": {
     "source": "Go to Login",
     "text": "前往登录"
+  },
+  "auth.verify.go_to_settings": {
+    "source": "Go to Account Settings",
+    "text": "前往账户设置"
   },
   "auth.verify.kicker": {
     "source": "EMAIL VERIFICATION",
