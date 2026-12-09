@@ -55,19 +55,41 @@ msgid ""
 "router in-process would skip those checks. The calls also carry `X-On-"
 "Behalf-Of: <user id>`, so the signed-in user is charged and their daily "
 "and monthly quotas apply (an account without an API key gets the daily "
-"quota its first key would). The gateway honors that header only on "
-"requests made with `RAG_API_KEY`. Log rows carry `metadata.user_agent = "
+"quota its first key would). Log rows carry `metadata.user_agent = "
 "\"doc_assistant\"`. An upstream `429` is passed through and may mean the "
 "user's daily quota is spent."
 msgstr ""
 "两次调用都使用 `RAG_API_KEY`，因此会经过常规的 `/v1/embeddings` 和 `/v1/chat/completions` "
 "处理器，像任何请求一样记入日志，并计入费用、额度和并发。在进程内直接调用 router 会跳过这些检查。这两次调用还带有 `X-On-"
 "Behalf-Of: <user id>`，因此费用记在已登录用户名下，并受其每日和每月额度约束（没有 API "
-"密钥的账户适用其第一个密钥将获得的每日额度）。网关只在使用 `RAG_API_KEY` 的请求上认可这个请求头。日志行带有 "
-"`metadata.user_agent = \"doc_assistant\"`。上游的 `429` "
-"会原样传回，可能表示该用户的每日额度已用完。"
+"密钥的账户适用其第一个密钥将获得的每日额度）。日志行带有 `metadata.user_agent = "
+"\"doc_assistant\"`。上游的 `429` 会原样传回，可能表示该用户的每日额度已用完。"
 
 #: ../developer/rag-chat.md:20
+msgid ""
+"`RAG_API_KEY` alone acts for no one. Each call also carries `X-On-Behalf-"
+"Of-Assertion`, which the gateway signs for that user, that route and the "
+"model the body names, with a key derived from `API_KEY_SECRET`; it lasts "
+"a minute. The gateway honors `X-On-Behalf-Of` only on `POST "
+"/v1/embeddings` and `POST /v1/chat/completions`, only from `RAG_API_KEY` "
+"and only with an assertion that holds. Without one the request is refused"
+" with `403`, every other route refuses the header with `400`, and another"
+" key's header is ignored. A request made on a user's behalf runs with the"
+" lower of the user's role and the role of the `RAG_API_KEY` account, and "
+"never as an administrator, so it reaches no model that account cannot. "
+"Its `X-Route-Pin` is ignored, and its `X-Probe` marker is never honored, "
+"so it is always logged. The key's own model allowlist and budgets do not "
+"apply to it; the user's quotas, tags and organization do."
+msgstr ""
+"仅凭 `RAG_API_KEY` 不能代表任何人。每次调用还带有 `X-On-Behalf-Of-Assertion`：网关用从 "
+"`API_KEY_SECRET` 派生的密钥，针对该用户、该路由和请求体指定的模型对它签名，有效期一分钟。网关只在 `POST "
+"/v1/embeddings` 和 `POST /v1/chat/completions` 上认可 `X-On-Behalf-"
+"Of`，且请求必须来自 `RAG_API_KEY`、带有有效的断言。没有有效断言的请求以 `403` 拒绝，其他路由一律以 `400` "
+"拒绝这个请求头，其他密钥带的这个请求头会被忽略。代表用户发出的请求以该用户和 `RAG_API_KEY` "
+"账户两者中较低的角色运行，且从不以管理员身份运行，因此访问不到该账户访问不到的模型。它的 `X-Route-Pin` 会被忽略，它的 "
+"`X-Probe` 标记也从不被认可，因此它总会记入日志。该密钥自己的模型允许列表和预算不适用于这类请求；适用的是该用户的额度、标签和组织。"
+
+#: ../developer/rag-chat.md:22
 msgid ""
 "The corpus is the active distribution overlay's "
 "`<overlay>/content/docs/docs/source/*.md`, the Markdown that builds its "
@@ -81,27 +103,33 @@ msgstr ""
 "`<overlay>/content/rag/docs_index.json`。`RAG_CORPUS_DIR` 和 "
 "`RAG_INDEX_PATH` 可覆盖这两个路径；没有 overlay 时必须设置它们。"
 
-#: ../developer/rag-chat.md:22
+#: ../developer/rag-chat.md:24
 msgid "Setting it up"
 msgstr "搭建"
 
-#: ../developer/rag-chat.md:24
+#: ../developer/rag-chat.md:26
 msgid ""
-"Set `RAG_API_KEY` to a user API key, and `RAG_API_BASE_URL` to the "
-"gateway's own address. The default, `http://localhost:8080/v1`, is the "
-"Compose backend's port; if your backend listens elsewhere, every RAG "
-"request fails until you set it. Both are on the admin console's "
-"**Settings** tab, under **Setup** → **Integrations**."
+"Set `RAG_API_KEY` to the API key of an account kept for the assistant, "
+"and `RAG_API_BASE_URL` to the gateway's own address. The default, "
+"`http://localhost:8080/v1`, is the Compose backend's port; if your "
+"backend listens elsewhere, every RAG request fails until you set it. Both"
+" are on the admin console's **Settings** tab, under **Setup** → "
+"**Integrations**. A service account (Admin → Users) suits the key: it "
+"cannot sign in, and its key is shown only once. The account's role must "
+"reach `RAG_CHAT_MODEL` and the index's embedding model, because a request"
+" made for a signed-in user runs with no higher role than this account's."
 msgstr ""
-"把 `RAG_API_KEY` 设为一个用户 API 密钥，把 `RAG_API_BASE_URL` 设为网关自己的地址。默认值 "
+"把 `RAG_API_KEY` 设为一个专供助手使用的账户的 API 密钥，把 `RAG_API_BASE_URL` 设为网关自己的地址。默认值 "
 "`http://localhost:8080/v1` 是 Compose 后端的端口；如果后端监听在别处，不设置它的话每个 RAG "
-"请求都会失败。两者都在管理控制台的 **Settings** 标签页中 **Setup** → **Integrations** 下。"
+"请求都会失败。两者都在管理控制台的 **Settings** 标签页中 **Setup** → **Integrations** "
+"下。服务账户（Admin → Users）适合持有这个密钥：它不能登录，其密钥也只显示一次。该账户的角色必须能访问 "
+"`RAG_CHAT_MODEL` 和索引所用的 embedding 模型，因为为已登录用户发出的请求不会以高于该账户的角色运行。"
 
-#: ../developer/rag-chat.md:25
+#: ../developer/rag-chat.md:27
 msgid "Build the index with a real embedding model, through a gateway:"
 msgstr "通过网关用真实的 embedding 模型构建索引："
 
-#: ../developer/rag-chat.md:31
+#: ../developer/rag-chat.md:33
 msgid ""
 "`RAG_GATEWAY_BASE_URL` chooses the gateway; it defaults to "
 "`http://localhost:8080/v1`, your own, because embedding is billable work."
@@ -115,7 +143,7 @@ msgstr ""
 "密钥。如果 `.env` 中的 `DB_*` "
 "设置能连上网关的数据库，已存储的设置优先于命令行；否则工具会发出警告并使用环境变量（`DB_ENABLED=false` 时不会尝试连接）。"
 
-#: ../developer/rag-chat.md:32
+#: ../developer/rag-chat.md:34
 msgid ""
 "Make the JSON file readable at `RAG_INDEX_PATH`. Compose mounts the "
 "overlay into the backend, so replacing the file under the overlay's "
@@ -125,11 +153,11 @@ msgstr ""
 "让 `RAG_INDEX_PATH` 处的 JSON 文件可读。Compose 会把 overlay 挂载进后端，因此替换 overlay 的 "
 "`content/rag/` 下的文件即可；每个进程会在文件修改时间变化时重新加载索引。"
 
-#: ../developer/rag-chat.md:33
+#: ../developer/rag-chat.md:35
 msgid "Check `GET /v1/rag/status`."
 msgstr "检查 `GET /v1/rag/status`。"
 
-#: ../developer/rag-chat.md:35
+#: ../developer/rag-chat.md:37
 msgid ""
 "Queries are embedded with the embedder recorded in the index. If the "
 "query vector's dimension doesn't match the index, the endpoint fails with"
@@ -141,29 +169,29 @@ msgstr ""
 "后都要重建索引。在没有网关的开发和 CI 环境中，`RAG_EMBEDDER=hash make rag-ingest` "
 "会构建一个离线索引，检索效果较弱。"
 
-#: ../developer/rag-chat.md:37
+#: ../developer/rag-chat.md:39
 msgid ""
 "To check whether the committed index still matches the corpus, without "
 "embedding anything or calling a gateway:"
 msgstr "要检查已提交的索引是否仍与语料一致（不做任何嵌入，也不调用网关）："
 
-#: ../developer/rag-chat.md:43
+#: ../developer/rag-chat.md:45
 msgid ""
 "It exits `0` when the index is current, `1` when it has drifted and `2` "
 "when it cannot tell."
 msgstr "索引是最新的时退出码为 `0`，已经过时为 `1`，无法判断为 `2`。"
 
-#: ../developer/rag-chat.md:45
+#: ../developer/rag-chat.md:47
 msgid "Endpoints"
 msgstr "端点"
 
-#: ../developer/rag-chat.md:47
+#: ../developer/rag-chat.md:49
 msgid ""
 "Both authenticate with the dashboard JWT (`get_current_user`), so the "
 "Next.js chat page calls them with the session token it already holds."
 msgstr "两者都用仪表盘 JWT（`get_current_user`）认证，因此 Next.js 聊天页面用它已有的会话令牌调用它们。"
 
-#: ../developer/rag-chat.md:49
+#: ../developer/rag-chat.md:51
 msgid ""
 "`GET /v1/rag/status` returns `index_loaded`, `num_chunks`, `embed_model`,"
 " `embedder_mode` and `chat_model`."
@@ -171,7 +199,7 @@ msgstr ""
 "`GET /v1/rag/status` 返回 "
 "`index_loaded`、`num_chunks`、`embed_model`、`embedder_mode` 和 `chat_model`。"
 
-#: ../developer/rag-chat.md:50
+#: ../developer/rag-chat.md:52
 #, python-brace-format
 msgid ""
 "`POST /v1/rag/chat` takes `{ messages, top_k?, stream? }` (`top_k` 1–20)."
@@ -186,11 +214,11 @@ msgstr ""
 "`{\"type\":\"sources\", ...}` 事件，再发送 OpenAI 格式的分块，最后是 `[DONE]`；非流式模式返回 `{"
 " answer, sources, model }`。embedding 或生成后端不可用时，返回 `503`。"
 
-#: ../developer/rag-chat.md:52
+#: ../developer/rag-chat.md:54
 msgid "MCP server"
 msgstr "MCP 服务器"
 
-#: ../developer/rag-chat.md:54
+#: ../developer/rag-chat.md:56
 msgid ""
 "`POST /v1/rag/mcp` serves the same index to MCP clients such as Claude "
 "Code, Cursor or Codex, over the streamable HTTP transport of the MCP "
@@ -202,15 +230,15 @@ msgstr ""
 "Codex 等 MCP 客户端：无状态，每条消息一个 JSON 响应，不建会话。`GET` 返回 `405`。调用方用 API key "
 "认证，所以客户端添加时带上 `Authorization: Bearer <key>` 请求头："
 
-#: ../developer/rag-chat.md:60
+#: ../developer/rag-chat.md:62
 msgid "It offers three read-only tools:"
 msgstr "它提供三个只读工具："
 
-#: ../developer/rag-chat.md:62
+#: ../developer/rag-chat.md:64
 msgid "`list_docs` lists every page in the index, by file name and first heading."
 msgstr "`list_docs` 列出索引中的每个页面，给出文件名和第一个标题。"
 
-#: ../developer/rag-chat.md:63
+#: ../developer/rag-chat.md:65
 msgid ""
 "`search_docs` takes `query` and `limit` (1–20, default `RAG_TOP_K`) and "
 "returns the closest chunks with their page and section. It is the "
@@ -224,13 +252,13 @@ msgstr ""
 "去掉生成的检索步骤，因为客户端本身就是模型。查询以调用方的身份做 embedding，因此这次 embedding "
 "记入并计费到调用方的账户；它仍然需要 `RAG_API_KEY`。"
 
-#: ../developer/rag-chat.md:64
+#: ../developer/rag-chat.md:66
 msgid ""
 "`read_doc` returns one page as Markdown, read from `RAG_CORPUS_DIR`. Only"
 " pages the index names can be read."
 msgstr "`read_doc` 以 Markdown 返回一个页面，从 `RAG_CORPUS_DIR` 读取。只能读取索引中出现的页面。"
 
-#: ../developer/rag-chat.md:66
+#: ../developer/rag-chat.md:68
 msgid ""
 "A failed search (quota spent, embedding service down) comes back as a "
 "tool error the model can read. `features.rag: false` turns the server off"
@@ -239,7 +267,7 @@ msgstr ""
 "搜索失败（配额用完、embedding 服务不可用）时，以模型能读到的工具错误返回。`features.rag: false` "
 "会和其他端点一起关闭这个服务器。"
 
-#: ../developer/rag-chat.md:68
+#: ../developer/rag-chat.md:70
 msgid ""
 "With `USER_AUTH_ENABLED` off there is no caller to name, so searches embed"
 " on the `RAG_API_KEY` account, as `/v1/rag/chat` does. Anyone who can "
@@ -251,11 +279,11 @@ msgstr ""
 "账户做 embedding。能访问这种网关的任何人都能消耗该账户的 embedding，包括指向仅限内网部署的浏览器页面，"
 "因为服务器不检查 `Host` 或 `Origin` 请求头。"
 
-#: ../developer/rag-chat.md:68
+#: ../developer/rag-chat.md:72
 msgid "Turning it off"
 msgstr "关闭助手"
 
-#: ../developer/rag-chat.md:70
+#: ../developer/rag-chat.md:74
 msgid ""
 "`features.rag: false` in the `SITE_CONFIGURATION` setting turns the "
 "endpoints off for everyone, admins included: they answer `403` before "
@@ -270,11 +298,11 @@ msgstr ""
 "或不设置则保持开启。站点配置无效时，这些端点都返回 `503`；参见[发行版定制](distribution-"
 "customization.md#activating-a-manifest)。其他模型 API 不受影响。"
 
-#: ../developer/rag-chat.md:72
+#: ../developer/rag-chat.md:76
 msgid "Configuration"
 msgstr "配置"
 
-#: ../developer/rag-chat.md:74
+#: ../developer/rag-chat.md:78
 msgid ""
 "Only `RAG_API_KEY` is required. Each of these is a [stored "
 "setting](configuration.md#settings-stored-in-the-database) under "
@@ -304,8 +332,8 @@ msgid "_(unset)_"
 msgstr "_（未设置）_"
 
 #: ../developer/rag-chat.md
-msgid "User API key the assistant calls the gateway with"
-msgstr "助手调用网关所用的用户 API 密钥"
+msgid "API key the assistant calls the gateway with, of an account kept for it"
+msgstr "助手调用网关所用的 API 密钥，属于专供助手使用的账户"
 
 #: ../developer/rag-chat.md
 msgid "`RAG_API_BASE_URL`"
@@ -461,23 +489,23 @@ msgstr ""
 msgid "Characters shared by neighboring chunks"
 msgstr "相邻分块共享的字符数"
 
-#: ../developer/rag-chat.md:93
+#: ../developer/rag-chat.md:97
 msgid "Limitations"
 msgstr "局限"
 
-#: ../developer/rag-chat.md:95
+#: ../developer/rag-chat.md:99
 msgid ""
 "The index is rebuilt by hand (`make rag-ingest`), so it can lag behind "
 "the docs."
 msgstr "索引需要手动重建（`make rag-ingest`），因此可能落后于文档。"
 
-#: ../developer/rag-chat.md:96
+#: ../developer/rag-chat.md:100
 msgid ""
 "There is no answer caching or reranking, and only the last six messages "
 "of history are sent with a question."
 msgstr "没有回答缓存和重排序，每个问题只附带最近六条历史消息。"
 
-#: ../developer/rag-chat.md:98
+#: ../developer/rag-chat.md:102
 msgid "Code map"
 msgstr "代码位置"
 
@@ -544,6 +572,16 @@ msgstr ""
 #: ../developer/rag-chat.md
 msgid "`/v1/rag/status`, `/v1/rag/chat` and `/v1/rag/mcp`"
 msgstr "`/v1/rag/status`、`/v1/rag/chat` 和 `/v1/rag/mcp`"
+
+#: ../developer/rag-chat.md
+msgid "`apps/backend/serving/on_behalf.py`"
+msgstr ""
+
+#: ../developer/rag-chat.md
+msgid ""
+"The assertion each call made for a user carries, and what such a call may"
+" do"
+msgstr "为用户发出的每次调用所带的断言，以及这类调用能做什么"
 
 #: ../developer/rag-chat.md
 msgid "`apps/frontend/src/app/chat/page.tsx`"

@@ -21,6 +21,7 @@ from fastapi import HTTPException, Request
 
 from serving.servers.auth import verify_api_key
 from serving.storage.base import OperationalStore
+from tests.fixtures.on_behalf import on_behalf_request
 
 KEY = "hyi-limited-key"
 
@@ -64,8 +65,10 @@ def _store(row: dict | None) -> MagicMock:
 
 async def _verify(store, *, x_on_behalf_of: str | None = None) -> dict:
     # Every header explicitly: the dependency's defaults are ``Header`` markers.
+    # A request made on someone's behalf is the docs assistant's, with the
+    # gateway's own assertion for it (tests/fixtures/on_behalf.py).
     return await verify_api_key(
-        request=MagicMock(spec=Request),
+        request=on_behalf_request(x_on_behalf_of) if x_on_behalf_of else MagicMock(spec=Request),
         authorization=f"Bearer {KEY}",
         x_api_key=None,
         x_on_behalf_of=x_on_behalf_of,

@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from serving import on_behalf
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
 from serving.rag.chunker import Chunk
@@ -353,6 +354,7 @@ async def test_gateway_embed_transport_ok(monkeypatch):
         seen["auth"] = request.headers.get("authorization")
         seen["ua"] = request.headers.get("user-agent")
         seen["obo"] = request.headers.get("x-on-behalf-of")
+        seen["assertion"] = request.headers.get(on_behalf.ASSERTION_HEADER)
         seen["body"] = json.loads(request.content)
         return httpx.Response(200, json={"data": [{"embedding": [0.1, 0.2, 0.3]}]})
 
@@ -366,6 +368,7 @@ async def test_gateway_embed_transport_ok(monkeypatch):
     assert seen["body"] == {"model": "bge-m3", "input": "hello"}
     # No on-behalf-of by default: the header is only sent when a user id is passed.
     assert seen["obo"] is None
+    assert seen["assertion"] is None
 
 
 async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
@@ -373,12 +376,72 @@ async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
 
     def handler(request):
         seen["obo"] = request.headers.get("x-on-behalf-of")
+        seen["assertion"] = request.headers.get(on_behalf.ASSERTION_HEADER)
         return httpx.Response(200, json={"data": [{"embedding": [0.5]}]})
 
+    monkeypatch.setenv("API_KEY_SECRET", "test-secret")
     _patch_transport(monkeypatch, handler)
     await rag_module._gateway_embed(_settings(monkeypatch), "bge-m3", "hello", "user-42")
-    # Threaded so /v1/embeddings attributes the row to the real end user.
+    # Threaded so /v1/embeddings attributes the row to the real end user...
     assert seen["obo"] == "user-42"
+    # ...which the gateway takes only with its own assertion of this very call.
+    assert _asserted(seen["assertion"], user_id="user-42", path="/v1/embeddings", model="bge-m3")
+    assert not _asserted(
+        seen["assertion"], user_id="user-43", path="/v1/embeddings", model="bge-m3"
+    )
+    assert not _asserted(
+        seen["assertion"], user_id="user-42", path="/v1/chat/completions", model="bge-m3"
+    )
+    assert not _asserted(seen["assertion"], user_id="user-42", path="/v1/embeddings", model="m2")
+
+
+def _asserted(assertion, *, user_id, path, model) -> bool:
+    """Whether the gateway takes *assertion* for a POST to *path* naming *model*."""
+    route = on_behalf.route_name("POST", path)
+    assert route is not None
+    return on_behalf.asserted_model(assertion, user_id=user_id, route=route) == model
+
+
+async def test_open_chat_stream_asserts_its_call_on_behalf_of_the_user(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["obo"] = request.headers.get("x-on-behalf-of")
+        seen["assertion"] = request.headers.get(on_behalf.ASSERTION_HEADER)
+        return httpx.Response(200, content=b"data: [DONE]\n\n")
+
+    monkeypatch.setenv("API_KEY_SECRET", "test-secret")
+    _patch_transport(monkeypatch, handler)
+    _chunks, aclose = await rag_module._open_chat_stream(
+        _settings(monkeypatch), "qwen3.6-35b", [{"role": "user", "content": "q"}], "user-42"
+    )
+    await aclose()
+
+    assert seen["url"].endswith("/v1/chat/completions")
+    assert seen["obo"] == "user-42"
+    path = "/v1/chat/completions"
+    assert _asserted(seen["assertion"], user_id="user-42", path=path, model="qwen3.6-35b")
+    assert not _asserted(seen["assertion"], user_id="user-42", path=path, model="bge-m3")
+
+
+async def test_without_api_key_secret_the_header_goes_unasserted(monkeypatch):
+    """No secret, no key hashed either: the gateway ignores the header, as it always did."""
+    seen = {}
+
+    def handler(request):
+        seen["obo"] = request.headers.get("x-on-behalf-of")
+        seen["assertion"] = request.headers.get(on_behalf.ASSERTION_HEADER)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    monkeypatch.setenv("API_KEY_SECRET", "")
+    _patch_transport(monkeypatch, handler)
+    out = await rag_module._gateway_chat_json(
+        _settings(monkeypatch), "qwen3.6-35b", [{"role": "user", "content": "q"}], "user-42"
+    )
+
+    assert out == "hi"
+    assert seen == {"obo": "user-42", "assertion": None}
 
 
 async def test_gateway_chat_json_transport_ok_and_payload(monkeypatch):

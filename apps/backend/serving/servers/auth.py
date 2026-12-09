@@ -14,7 +14,7 @@ from typing import Any
 from cryptography.fernet import Fernet
 from fastapi import Depends, Header, HTTPException, Request
 
-from serving import grants, organizations, quota
+from serving import grants, on_behalf, organizations, quota
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.config.app_config import config_value
@@ -432,6 +432,8 @@ def _refuse_suspended_organization(request: Request, identity: dict[str, Any]) -
                 # A live key of this account made the request.
                 "authenticated": True,
                 "credential_state": organizations.SUSPENDED_CODE,
+                # Made on the account's behalf: its probe marker is not honoured.
+                **on_behalf.acting_key(identity),
             },
         )
     )
@@ -825,6 +827,8 @@ def _user_context(
     than the key's owner (``X-On-Behalf-Of``), whose spend no key of theirs made.
     The key's model allowlist, when it has one, applies on the same condition
     (``key_allowed_models``, see :func:`serving.model_access.model_access_denial`).
+    Such an identity carries its capped role and the key that made the request
+    (:data:`serving.on_behalf.ON_BEHALF_KEY_ID`), and so does the context.
 
     The account's user tags ride along (:func:`serving.user_tags.tag_context`):
     the concurrency cap and model allowlist they set apply to the attributed
@@ -897,6 +901,7 @@ def _user_context(
     project_allowed = identity.get("project_allowed_models")
     if api_key_id is not None and project_allowed is not None:
         context[PROJECT_ALLOWED_MODELS_KEY] = list(project_allowed)
+    context.update(on_behalf.acting_key(identity))
     return context
 
 
@@ -1119,11 +1124,15 @@ def _impersonation_service_key_hashes() -> frozenset[str]:
     """Key hashes permitted to act on behalf of another user via ``X-On-Behalf-Of``.
 
     Currently only the RAG doc-assistant service account (``RAG_API_KEY``): the
-    ``/v1/rag/chat`` handler authenticates the real end user by JWT, then embeds
-    the query and generates the answer via gateway self-calls under this single
-    key. Honoring the header for that key lets those self-calls attribute logs,
-    cost, quota, and per-user concurrency to the real end user instead of the
-    shared service account.
+    ``/v1/rag/chat`` handler authenticates the real end user by JWT (and
+    ``/v1/rag/mcp`` by API key), then embeds the query and generates the answer
+    via gateway self-calls under this single key. Honoring the header for that
+    key lets those self-calls attribute logs, cost, quota, and per-user
+    concurrency to the real end user instead of the shared service account.
+
+    The key alone is not enough: each self-call also carries the assertion the
+    gateway signed for it (:mod:`serving.on_behalf`), which
+    :func:`_resolve_effective_identity` checks.
 
     Fails closed: an unset/blank ``RAG_API_KEY`` (or an unset ``API_KEY_SECRET``)
     yields an empty set, disabling impersonation entirely. Recomputed per call (a
@@ -1138,23 +1147,73 @@ def _impersonation_service_key_hashes() -> frozenset[str]:
         return frozenset()
 
 
+async def _requested_model(request: Request) -> Any:
+    """Return the model a request's JSON body names, or None when it cannot be read.
+
+    Decoded once here and kept by the request (``Request.json``): the route
+    reads the same object.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return None
+    return body.get("model") if isinstance(body, dict) else None
+
+
+def _on_behalf_route(request: Request, on_behalf_of: str | None) -> str | None:
+    """Return the name a request carrying ``X-On-Behalf-Of`` is asserted by on its route.
+
+    None for a request without the header. A route that takes no request made
+    on a user's behalf (:data:`serving.on_behalf.ROUTES`) refuses one with 400,
+    whatever key sent it, as the batch routes do: a request that asked to be
+    someone else's is served neither as theirs nor as its caller's.
+    """
+    if not on_behalf_of:
+        return None
+    route = on_behalf.route_name(request.method, request.url.path)
+    if route is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"X-On-Behalf-Of is not supported on {request.method} {request.url.path}",
+        )
+    return route
+
+
 async def _resolve_effective_identity(
     caller: dict[str, Any],
     caller_key_hash: str,
     on_behalf_of: str | None,
     op_store: Any,
+    *,
+    request: Request,
+    route: str | None,
 ) -> dict[str, Any]:
     """Return the identity a request is attributed to (caller, or an impersonated user).
 
-    Normally the caller. When a *trusted* service account (see
+    Normally the caller. When the *trusted* service account (see
     :func:`_impersonation_service_key_hashes`) sends
-    ``X-On-Behalf-Of: <user_id>`` for an existing active user, returns that
-    user's identity instead, so the request attributes to the real end user.
+    ``X-On-Behalf-Of: <user_id>`` for an existing active user, on *route*
+    (:func:`_on_behalf_route`), with the assertion the gateway signed for that
+    user and that route (:data:`serving.on_behalf.ASSERTION_HEADER`,
+    :func:`serving.on_behalf.asserted_model`), and the request's body names the
+    model it asserts, returns that user's identity instead, so the request
+    attributes to the real end user.
 
-    Fails safe to the caller for every off-nominal case — an untrusted caller,
-    a missing/blank target, an unknown or non-active user, or a store miss — so
-    the header can never misattribute a request to a user the caller could not
-    otherwise name, and a bad header never turns auth into a 500.
+    That identity is the user's in quotas, organization, disabled models and
+    tags, but its role is capped (:func:`serving.on_behalf.capped_role`): never
+    above the role of the service account, never admin. It also names the key
+    that made the request (:data:`serving.on_behalf.ON_BEHALF_KEY_ID`), so its
+    probe marker is never honoured.
+
+    The service account's request is refused (403) when the assertion does not
+    hold: the key alone names nobody, and a request that asked to be someone
+    else's is not served as the service account's instead. Another key's
+    header is ignored, and the request is that caller's own.
+
+    Fails safe to the caller for every other off-nominal case — a missing/blank
+    target, an unknown or non-active user, or a store miss — so the header can
+    never misattribute a request to a user the caller could not otherwise name,
+    and a bad header never turns auth into a 500.
 
     A target whose organization is suspended is not such a case: its identity
     is returned with ``organization_suspended`` set, as a key lookup's row
@@ -1173,6 +1232,31 @@ async def _resolve_effective_identity(
             caller.get("user_id"),
         )
         return caller
+    asserted_model = (
+        None
+        if route is None
+        else on_behalf.asserted_model(
+            request.headers.get(on_behalf.ASSERTION_HEADER), user_id=on_behalf_of, route=route
+        )
+    )
+    # The body is read only once the assertion is known to be this gateway's:
+    # a made-up one is refused first, so holding the key does not let anyone
+    # have a body read and decoded outside the intake budget that bounds this
+    # before admission (serving/servers/concurrency.py).
+    if asserted_model is None or await _requested_model(request) != asserted_model:
+        logger.warning(
+            "Refusing X-On-Behalf-Of %r from the service account (user_id=%s): "
+            "no assertion of this gateway's holds for it",
+            on_behalf_of,
+            caller.get("user_id"),
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "X-On-Behalf-Of is honoured only with this gateway's own assertion "
+                "for that user, route and model"
+            ),
+        )
     target = await op_store.get_user_by_id(on_behalf_of) if op_store else None
     if not target or target.get("status") != "active":
         logger.warning(
@@ -1192,7 +1276,9 @@ async def _resolve_effective_identity(
     return {
         "user_id": target["id"],
         "user_name": target.get("user_name"),
-        "role": target.get("role"),
+        # The service account's role at most, and never admin: the request
+        # reaches no model, route pin or admin limit its own key could not.
+        "role": on_behalf.capped_role(target.get("role"), caller.get("role")),
         "quota_daily_cost_usd": daily,
         "quota_monthly_cost_usd": monthly,
         "quota_daily_cost_amount": daily_amount,
@@ -1208,6 +1294,8 @@ async def _resolve_effective_identity(
             key: target.get(key)
             for key in (USER_TAGS_KEY, TAG_MAX_CONCURRENT_KEY, TAG_ALLOWED_MODELS_KEY)
         },
+        # The key that made the request: its probe marker is not honoured.
+        on_behalf.ON_BEHALF_KEY_ID: caller["id"],
     }
 
 
@@ -1337,12 +1425,18 @@ def _quota_exceeded(
     user_id: str,
     role: str,
     refusal: quota.BudgetRefusal,
+    context: dict[str, Any] | None = None,
 ) -> HTTPException:
     """Log the budget rejection and return the 429 every quota-gated route answers.
 
     The refusal's ``*_usd`` values keep their USD meaning; a refusal decided in
     the native ledger also carries the exact native amounts, which the shared
     builder reports with the ``X-Accounting-Currency`` header.
+
+    *context*, the identity the request was authenticated as, carries the key
+    that made a request on the user's behalf
+    (:data:`serving.on_behalf.ON_BEHALF_KEY_ID`) into the rejection log, so its
+    probe marker is not honoured and the rejection is logged.
     """
     error_code = (
         "quota_exceeded" if refusal.scope == "account" else f"{refusal.scope}_budget_exceeded"
@@ -1368,6 +1462,7 @@ def _quota_exceeded(
                 # The caller passed key auth to reach the quota gate, so
                 # the rejection log's probe-trust check sees a real key.
                 "authenticated": True,
+                **on_behalf.acting_key(context),
             },
         )
     )
@@ -1386,13 +1481,19 @@ async def verify_api_key(
     """Verify API key and enforce quotas.
 
     Returns user context dict with user_id, role, etc.
-    Raises HTTPException(401/403/429) on auth/quota failures.
+    Raises HTTPException(400/401/403/429) on auth/quota failures.
 
-    A trusted service account may present ``X-On-Behalf-Of: <user_id>`` to
-    attribute the request (logs, cost, quota, concurrency) to that end user
-    instead of to itself; see :func:`_resolve_effective_identity`. The presented
-    key is still what is authenticated and rate-limited at the transport layer.
+    The docs assistant's service account may present ``X-On-Behalf-Of:
+    <user_id>``, with the assertion the gateway signed for that user, route and
+    model, to attribute the request (logs, cost, quota, concurrency) to that end
+    user instead of to itself; see :func:`_resolve_effective_identity`. Only
+    the routes in :data:`serving.on_behalf.ROUTES` take the header; every other
+    route refuses it with 400. The presented key is still what is authenticated
+    and rate-limited at the transport layer.
     """
+    # A header parameter left out of a direct call is its FastAPI default.
+    on_behalf_of = x_on_behalf_of if isinstance(x_on_behalf_of, str) else None
+    on_behalf_route = _on_behalf_route(request, on_behalf_of)
     # Agent-sandbox capability tokens (issue #1041) are a distinct credential
     # namespace (``ajt.`` vs ``hyi-``) resolved against the job fence rather
     # than the api_keys table, so the sandbox never needs a second credential
@@ -1457,7 +1558,7 @@ async def verify_api_key(
     # Before the first read of the spend counters: see SpendCheck.read_at.
     spend_read_at = time.monotonic()
     caller, key_hash, caller_spend = await _authenticate_by_api_key(
-        request, authorization, x_api_key, op_store, want_spend=not x_on_behalf_of
+        request, authorization, x_api_key, op_store, want_spend=not on_behalf_of
     )
     # The presented key is always the one whose last_used we touch, even when the
     # request is attributed to another user via X-On-Behalf-Of.
@@ -1467,7 +1568,14 @@ async def verify_api_key(
     # user when a trusted service account (the RAG doc-assistant) acts on their
     # behalf. Everything below — quota gate, cost counter, returned context —
     # keys off this identity, so log attribution and per-user concurrency follow.
-    identity = await _resolve_effective_identity(caller, key_hash, x_on_behalf_of, op_store)
+    identity = await _resolve_effective_identity(
+        caller,
+        key_hash,
+        on_behalf_of,
+        op_store,
+        request=request,
+        route=on_behalf_route,
+    )
     effective_user_id = identity["user_id"]
     if identity is not caller:
         # The account the request is charged to is refused like its own key
@@ -1501,6 +1609,7 @@ async def verify_api_key(
             user_id=effective_user_id,
             role=identity.get("role") or "free",
             refusal=refusal,
+            context=identity,
         )
 
     # Update last_used timestamp on the presented key — fire-and-forget

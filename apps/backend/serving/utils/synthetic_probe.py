@@ -12,7 +12,7 @@ therefore split two questions the original implementation conflated:
 * *is this caller allowed to mean it?* — :func:`is_trusted_probe_caller`.
 
 A trusted probe caller is an **authenticated** internal/admin key that is not
-an agent-sandbox credential:
+an agent-sandbox credential and acts for no one else:
 
 * ``authenticated`` — a real key was presented and resolved. Role alone is
   never enough: with auth disabled, ``verify_api_key`` hands every anonymous
@@ -26,6 +26,10 @@ an agent-sandbox credential:
 * not a grant — a grant context carries its *owner's* role while the requests
   are authored by sandboxed agent code, exactly the caller that must not
   self-mark.
+* not on someone's behalf — a context the docs assistant's key made for a
+  signed-in user (``X-On-Behalf-Of``, :mod:`serving.on_behalf`) carries that
+  user's role while the request is the service's, so its marker is never
+  honoured and every such request is logged.
 
 Cost and quota are deliberately **not** part of what the marker controls, for
 trusted and untrusted callers alike: billing is unconditional on every
@@ -38,6 +42,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from serving.config.settings import has_role
+from serving.on_behalf import ON_BEHALF_KEY_ID
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -61,11 +66,14 @@ def is_trusted_probe_caller(user_ctx: Mapping[str, Any] | None) -> bool:
 
     Accepts the full ``verify_api_key`` context as well as the slimmer
     ``{user_id, role, authenticated}`` shape the rejection log carries.
-    ``None`` — no resolved caller — is never trusted.
+    ``None`` — no resolved caller — is never trusted, and neither is a
+    context made on someone's behalf (:data:`~serving.on_behalf.ON_BEHALF_KEY_ID`).
     """
     if not user_ctx:
         return False
     if user_ctx.get("agent_grant_id") or user_ctx.get("agent_job_id"):
+        return False
+    if user_ctx.get(ON_BEHALF_KEY_ID) is not None:
         return False
     if not has_role(user_ctx.get("role") or "free", "internal"):
         return False

@@ -22,6 +22,7 @@ from serving.servers.auth import generate_api_key, hash_api_key, verify_api_key
 from serving.servers.deps import get_router
 from tests.fixtures import organizations_app as shared
 from tests.fixtures.completions import DummyAdapter, _mk_cfg
+from tests.fixtures.on_behalf import on_behalf_request
 from tests.fixtures.organizations_app import (
     HIDDEN,
     _carol,
@@ -347,7 +348,7 @@ async def test_a_model_is_refused_on_behalf_of_a_member_as_for_its_own_key(
     assert off.status_code == 200, off.text
 
     context = await verify_api_key(
-        request=MagicMock(spec=Request),
+        request=on_behalf_request(bob_id),
         authorization=f"Bearer {service_key}",
         x_api_key=None,
         x_on_behalf_of=bob_id,

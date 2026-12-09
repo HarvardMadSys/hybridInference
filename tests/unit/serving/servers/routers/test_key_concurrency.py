@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
-
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -86,41 +84,23 @@ async def test_no_limiter_means_inference_is_unguarded():
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_reports_the_target_cap(monkeypatch):
-    target = {"user_id": "u2", "role": "pro", "max_concurrent_requests": 5}
-    resolve = AsyncMock(return_value=target)
-    monkeypatch.setattr(models, "_resolve_effective_identity", resolve)
+async def test_on_behalf_of_is_refused():
+    """No request is made on a user's behalf here: the key described is the caller's own.
+
+    The docs assistant sends ``X-On-Behalf-Of`` only on the two routes it calls
+    (serving.on_behalf.ROUTES); here it would describe another account's limits.
+    """
     app = _app(
         {"user_id": "service", "role": "free", "authenticated": True, "auth_key_hash": "h"},
         limiter=object(),
     )
 
-    body = await _get(app, headers={"X-On-Behalf-Of": "u2"})
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/v1/key", headers={"X-On-Behalf-Of": "u2"})
 
-    assert body["concurrency"] == {"max_in_flight": 5}
-    resolve.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_on_behalf_of_drops_the_callers_project_cap(monkeypatch):
-    target = {"user_id": "u2", "role": "pro", "max_concurrent_requests": 5}
-    resolve = AsyncMock(return_value=target)
-    monkeypatch.setattr(models, "_resolve_effective_identity", resolve)
-    app = _app(
-        {
-            "user_id": "service",
-            "role": "free",
-            "authenticated": True,
-            "auth_key_hash": "h",
-            "project_id": "proj-1",
-            "project_max_concurrent_requests": 1,
-        },
-        limiter=object(),
-    )
-
-    body = await _get(app, headers={"X-On-Behalf-Of": "u2"})
-
-    assert body["concurrency"] == {"max_in_flight": 5}
+    assert response.status_code == 400
+    assert "X-On-Behalf-Of" in response.json()["detail"]
 
 
 @pytest.mark.asyncio

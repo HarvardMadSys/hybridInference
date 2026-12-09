@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
-from serving import accounting, pricing as pricing_module, spend_ledger
+from serving import accounting, on_behalf, pricing as pricing_module, spend_ledger
 from serving.accounting import AccountingPolicy, get_accounting_policy
 from serving.adapters.base import ModelConfig
 from serving.audit import AuditActor
@@ -34,6 +34,7 @@ from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.on_behalf import CHAT_PATH, on_behalf_request
 
 
 @pytest.fixture(autouse=True)
@@ -767,6 +768,13 @@ async def test_service_impersonation_keeps_the_users_exact_native_quota(monkeypa
         }
     ]
     monkeypatch.setattr(auth, "_impersonation_service_key_hashes", lambda: frozenset({"synthetic"}))
-    effective = await auth._resolve_effective_identity({}, "synthetic", "native-target", store)
+    effective = await auth._resolve_effective_identity(
+        {"id": 7, "user_id": "docs-service", "role": "pro"},
+        "synthetic",
+        "native-target",
+        store,
+        request=on_behalf_request("native-target"),
+        route=on_behalf.ROUTES[CHAT_PATH],
+    )
     assert effective["quota_daily_cost_amount"] == Decimal("1.234567890123")
     assert effective["quota_monthly_cost_amount"] == Decimal("2.345678901234")

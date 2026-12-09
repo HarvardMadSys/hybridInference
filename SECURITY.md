@@ -70,6 +70,13 @@ API keys and sign administrator tokens, so protect database access and backups.
   [Installation](docs/developer/installation.md) covers setup and what rotation
   affects. A blank `ADMIN_TOKEN` disables only the optional legacy admin-token
   path.
+- `RAG_API_KEY`, the docs assistant's key, belongs to an account: use one kept
+  for the assistant, such as a service account, whose key no console session
+  can show again. By itself it acts only as that account. The gateway takes its
+  `X-On-Behalf-Of` only on the assistant's two routes, with the assertion the
+  gateway signs for each call from `API_KEY_SECRET`, and never with a role
+  above that account's or as an administrator (see
+  [Docs RAG Assistant](docs/developer/rag-chat.md#how-it-works)).
 - `ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN`, `OPENINFRA_INGEST_TOKEN` and
   the OpenInfra fine-history password `OPENINFRA_HISTORY_PASSWORD` are shared
   tokens with no account behind them. A set one must be at least 32 printable

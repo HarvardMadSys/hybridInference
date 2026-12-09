@@ -18,7 +18,9 @@ mtime-based invalidation).
 
 Frontend access is gated by ``get_current_user`` (JWT — the same dependency the
 dashboard uses); the upstream model calls are billed to the ``RAG_API_KEY``
-account.
+account, or, for a signed-in user, made on that user's behalf
+(``X-On-Behalf-Of``, with the assertion :mod:`serving.on_behalf` signs for each
+call's user, route and model) and billed to them.
 
 ``/v1/rag/mcp`` serves the same index to MCP clients, authenticated by the
 caller's API key: the retrieval step alone, since the client is a model already.
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +41,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
+from serving import on_behalf
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.rag import docs_mcp
 from serving.rag.config import RagSettings, load_rag_settings
@@ -133,19 +136,32 @@ class RagChatRequest(BaseModel):
 # users of the RAG_API_KEY account.
 _USER_AGENT = "doc_assistant"
 
+# The routes the self-calls are asserted for (serving.on_behalf.ROUTES).
+_EMBEDDINGS_ROUTE = on_behalf.ROUTES["/v1/embeddings"]
+_CHAT_ROUTE = on_behalf.ROUTES["/v1/chat/completions"]
 
-def _auth_headers(settings: RagSettings, on_behalf_of: str | None = None) -> dict[str, str]:
+
+def _auth_headers(
+    settings: RagSettings, on_behalf_of: str | None, *, route: str, model: str
+) -> dict[str, str]:
+    """Headers of a self-call to *route* (a name in :data:`serving.on_behalf.ROUTES`) for *model*."""
     headers = {
         "Authorization": f"Bearer {settings.api_key}",
         "Content-Type": "application/json",
         "User-Agent": _USER_AGENT,
     }
     # Attribute the self-call to the real end user (verified by JWT at
-    # /v1/rag/chat) rather than to the shared RAG_API_KEY account. The gateway
-    # honors this header only for the trusted RAG service key, so a stray value
-    # on any other key is ignored.
+    # /v1/rag/chat, by API key at /v1/rag/mcp) rather than to the shared
+    # RAG_API_KEY account. The gateway honors this header only from the RAG
+    # service key, with the assertion signed here for this user, route and
+    # model: the key alone names nobody.
     if on_behalf_of:
         headers["X-On-Behalf-Of"] = on_behalf_of
+        # Without API_KEY_SECRET no key is hashed either: the header is ignored.
+        with suppress(ValueError):
+            headers[on_behalf.ASSERTION_HEADER] = on_behalf.mint_assertion(
+                on_behalf_of, route, model
+            )
     return headers
 
 
@@ -183,7 +199,7 @@ async def _gateway_embed(
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             resp = await client.post(
                 url,
-                headers=_auth_headers(settings, on_behalf_of),
+                headers=_auth_headers(settings, on_behalf_of, route=_EMBEDDINGS_ROUTE, model=model),
                 json={"model": model, "input": text},
             )
     except httpx.HTTPError as exc:
@@ -221,7 +237,9 @@ async def _gateway_chat_json(
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_JSON) as client:
             resp = await client.post(
-                url, headers=_auth_headers(settings, on_behalf_of), json=payload
+                url,
+                headers=_auth_headers(settings, on_behalf_of, route=_CHAT_ROUTE, model=model),
+                json=payload,
             )
     except httpx.HTTPError as exc:
         logger.warning(f"rag chat call failed: {exc}")
@@ -261,7 +279,10 @@ async def _open_chat_stream(
     }
     client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
     request = client.build_request(
-        "POST", url, headers=_auth_headers(settings, on_behalf_of), json=payload
+        "POST",
+        url,
+        headers=_auth_headers(settings, on_behalf_of, route=_CHAT_ROUTE, model=model),
+        json=payload,
     )
     try:
         resp = await client.send(request, stream=True)

@@ -341,6 +341,7 @@ async def _admit_spend(
             user_id=check.user_id,
             role=user.get("role") or "free",
             refusal=refusal,
+            context=user,
         )
     return reservation
 

@@ -43,6 +43,7 @@ MASKED_HEADERS = frozenset(
         "api-key",
         "cookie",
         "x-on-behalf-of",
+        "x-on-behalf-of-assertion",
     }
 )
 _CREDENTIAL_NAME = re.compile(r"auth|cookie|key|token|secret|passw|session|signature", re.I)

@@ -31,6 +31,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, models
 from serving.storage.base import OperationalStore
 from tests.fixtures.completions import DummyAdapter, _mk_cfg
+from tests.fixtures.on_behalf import on_behalf_request
 
 AGENT = "agent.example.org"
 RESERVED = "reserved-model"
@@ -185,8 +186,17 @@ def _request(secret: str | None) -> MagicMock:
 
 
 async def _verify(store, *, secret: str | None = SECRET, x_on_behalf_of: str | None = None) -> dict:
+    # A request made on someone's behalf is the docs assistant's, with the
+    # gateway's own assertion for it (tests/fixtures/on_behalf.py).
+    request = (
+        _request(secret)
+        if x_on_behalf_of is None
+        else on_behalf_request(
+            x_on_behalf_of, headers={} if secret is None else {SECRET_HEADER: secret}
+        )
+    )
     return await verify_api_key(
-        request=_request(secret),
+        request=request,
         authorization=f"Bearer {KEY}",
         x_api_key=None,
         x_on_behalf_of=x_on_behalf_of,
