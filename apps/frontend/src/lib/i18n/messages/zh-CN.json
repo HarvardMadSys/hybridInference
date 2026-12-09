@@ -5019,13 +5019,9 @@
     "source": "This month: {spent} of {limit} used",
     "text": "本月已用 {spent} / 共 {limit}"
   },
-  "dashboard.usage.more_quota_lead": {
-    "source": "Need more quota? Email",
-    "text": "额度不够用？发邮件到"
-  },
-  "dashboard.usage.more_quota_tail": {
-    "source": "and explain your use case.",
-    "text": "，说说你的使用场景。"
+  "dashboard.usage.quota_dynamic": {
+    "source": "Quotas are dynamically adjusted based on usage and load.",
+    "text": "额度会根据用量和系统负载动态调整。"
   },
   "dashboard.usage.no_key": {
     "source": "You have no active API key. Create one to start using the API.",

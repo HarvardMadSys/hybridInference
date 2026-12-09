@@ -69,6 +69,17 @@ describe('UsageStats max_concurrency', () => {
   });
 });
 
+describe('UsageStats quota note', () => {
+  it('says quotas adjust with usage and load, and asks for no email', () => {
+    mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
+    render(<UsageStats />);
+    expect(
+      screen.getByText('Quotas are dynamically adjusted based on usage and load.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Need more quota/)).not.toBeInTheDocument();
+  });
+});
+
 describe('UsageStats help', () => {
   it('says Today and This Month start at 00:00 UTC, as the quota does', () => {
     mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });

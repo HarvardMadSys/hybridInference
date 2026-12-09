@@ -46,6 +46,10 @@ from serving.accounting_api import monetary_payload
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+#: How quotas are set, told to a user who asks for more or runs out. The
+#: dashboard's ``dashboard.usage.quota_dynamic`` string mirrors it.
+QUOTA_NOTE = "Quotas are dynamically adjusted based on usage and load."
+
 #: What an old row with no configured quota means. Matches ``verify_api_key``
 #: exactly; diverging would make the two doors disagree about the same account.
 DEFAULT_DAILY_QUOTA_USD = 1000.0
@@ -183,7 +187,9 @@ def exceeded_payload(
     Args:
         quota_usd: The account's daily limit.
         spent_usd: What it has already spent today.
-        contact_email: Where to ask for more, if the deployment publishes one.
+        contact_email: The deployment's support address, if it publishes one.
+            Kept in the body for clients that read it; the message no longer
+            names it.
         quota_amount: The exact native limit, when the gate compared natively.
         spent_amount: The exact native spend, when the gate compared natively.
 
@@ -200,11 +206,7 @@ def exceeded_payload(
         "remaining_usd": remaining,
         "reset_at": reset_at.isoformat(),
         "contact_email": contact_email,
-        "message": (
-            f"Need more quota? Email {contact_email} and explain your use case."
-            if contact_email
-            else "Daily quota exhausted. Contact the operator of this deployment."
-        ),
+        "message": f"Daily quota exhausted; it resets at 00:00 UTC. {QUOTA_NOTE}",
         "retry_after": retry_after,
     }
     headers = {
@@ -466,9 +468,7 @@ def refusal_payload(
     if refusal.scope == "account":
         error = "Monthly cost quota exceeded"
         message = (
-            f"Monthly quota exhausted. Need more? Email {contact_email} and explain your use case."
-            if contact_email
-            else "Monthly quota exhausted. Contact the operator of this deployment."
+            f"Monthly quota exhausted; it resets on the 1st of the month, 00:00 UTC. {QUOTA_NOTE}"
         )
         named: dict[str, Any] = {}
     elif refusal.scope == "project":
