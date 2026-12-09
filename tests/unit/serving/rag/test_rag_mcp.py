@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
+from serving.rag import docs_mcp
 from serving.rag.chunker import Chunk
 from serving.rag.embedder import HashEmbedder
 from serving.rag.store import VectorStore
@@ -255,3 +257,15 @@ def test_runs_once_per_application_lifespan(client):
     with TestClient(second) as second_client:
         assert _rpc(second_client, "tools/list").status_code == 200
     assert _rpc(client, "tools/list").status_code == 200
+
+
+async def test_transport_stops_from_another_task():
+    # An application's lifespan may start in one task and end in another:
+    # pytest-asyncio runs an async fixture's setup and teardown in separate
+    # tasks, as tests/fixtures/server_app.py's auth_app does with the app's
+    # lifespan. The SDK's manager holds an anyio task group, which only the
+    # task that entered it may leave.
+    lifetime = docs_mcp.transport()
+    manager = await asyncio.create_task(lifetime.__aenter__())
+    assert manager is not None
+    await asyncio.create_task(lifetime.__aexit__(None, None, None))
