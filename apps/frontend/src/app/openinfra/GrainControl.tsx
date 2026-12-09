@@ -2,17 +2,19 @@
 
 import { useId, useState } from 'react';
 
+import { OPENINFRA_HISTORY_PASSWORD_KEY } from '@/lib/api/client';
 import { fill } from '@/lib/utils/interpolate';
 import type { InfraFormat } from './format';
 import { InfraDialog, smallButton } from './InfraDialog';
 import { GRAINS, grainAccess } from './model';
 
-const PASSWORD_KEY = 'openinfra.history_password';
-
-/** The password this tab last gave for a fine history; '' for none. */
+/**
+ * The password this tab last gave for a fine history; '' for none. A page
+ * that runs the analytics counter drops it (keepDocumentSignedOut).
+ */
 export function savedPassword(): string {
   try {
-    return window.sessionStorage.getItem(PASSWORD_KEY) ?? '';
+    return window.sessionStorage.getItem(OPENINFRA_HISTORY_PASSWORD_KEY) ?? '';
   } catch {
     return '';
   }
@@ -21,8 +23,8 @@ export function savedPassword(): string {
 /** Keep `password` for this tab, or forget the one kept when it is ''. */
 export function savePassword(password: string): void {
   try {
-    if (password) window.sessionStorage.setItem(PASSWORD_KEY, password);
-    else window.sessionStorage.removeItem(PASSWORD_KEY);
+    if (password) window.sessionStorage.setItem(OPENINFRA_HISTORY_PASSWORD_KEY, password);
+    else window.sessionStorage.removeItem(OPENINFRA_HISTORY_PASSWORD_KEY);
   } catch {
     // Without storage the password lasts until the page is reloaded.
   }

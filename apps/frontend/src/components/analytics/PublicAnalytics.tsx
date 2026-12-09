@@ -13,15 +13,11 @@ import {
  * The public pages a visitor may be counted on: ones that hold no credential
  * and carry no token. The sign-in, sign-up and password pages are left out --
  * a form for a password, and a reset or verification token in the URL, which
- * the counter would report -- and so is everything behind a sign-in.
+ * the counter would report -- and so is everything behind a sign-in. So is
+ * /openinfra, which asks for the password to its fine history and keeps it for
+ * the tab: a counted page drops one kept earlier (`keepDocumentSignedOut`).
  */
-const ANALYTICS_PATHS: ReadonlySet<string> = new Set([
-  '/',
-  '/terms',
-  '/stats',
-  '/openinfra',
-  '/team',
-]);
+const ANALYTICS_PATHS: ReadonlySet<string> = new Set(['/', '/terms', '/stats', '/team']);
 
 export function isAnalyticsPath(pathname: string | null): boolean {
   if (!pathname) return false;
@@ -101,6 +97,8 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  * for a visitor with no session (`signedOut`, from the request's cookies), and
  * that document never becomes a signed-in one (`keepDocumentSignedOut`):
  *
+ * - it drops the token and the OpenInfra history password an earlier page in
+ *   the tab may have left in `sessionStorage`;
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,

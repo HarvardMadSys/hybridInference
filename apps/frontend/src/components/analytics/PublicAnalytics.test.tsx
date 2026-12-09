@@ -118,6 +118,28 @@ describe('PublicAnalytics', () => {
     }
   });
 
+  // It asks for the password to its fine history, and keeps it for the tab.
+  it('never loads on the OpenInfra page', async () => {
+    nav.pathname = '/openinfra';
+    address.pathname = '/openinfra';
+    const { container } = render(analytics());
+    await settle();
+
+    expect(counter()).toBeNull();
+    expect(container.innerHTML).not.toContain('statcounter');
+    expect(client.isDocumentKeptSignedOut()).toBe(false);
+  });
+
+  // The new document does not run the counter, so the password is never typed
+  // into one that does.
+  it('reloads the page when the visitor moves on to the OpenInfra page', () => {
+    const { rerender } = render(analytics());
+
+    navigate('/openinfra', rerender);
+
+    expect(address.reload).toHaveBeenCalledOnce();
+  });
+
   it('does not start on a public page reached from one where it could not load', async () => {
     nav.pathname = '/login';
     address.pathname = '/login';
@@ -218,6 +240,29 @@ describe('a document that runs the counter', () => {
     expect(client.getAccessToken()).not.toBeNull();
   });
 
+  // sessionStorage outlives the page that wrote it: a password given on
+  // /openinfra earlier in this tab is still there when a counted page loads.
+  it('holds no OpenInfra history password: it is gone before the counter is added', async () => {
+    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+
+    render(analytics());
+    expect(sessionStorage.getItem('openinfra.history_password')).toBeNull();
+
+    await settle();
+    expect(counter()).not.toBeNull();
+  });
+
+  it('leaves the history password alone in a document that does not run it', async () => {
+    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+    nav.pathname = '/openinfra';
+    address.pathname = '/openinfra';
+
+    render(analytics());
+    await settle();
+
+    expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
+  });
+
   // Every change of account remounts the pages, this component with them.
   it('is decided by the first page the document draws, not again on a remount', async () => {
     nav.pathname = '/login';
@@ -249,8 +294,9 @@ describe('isAnalyticsPath', () => {
   it('matches the public pages, with or without a trailing slash', () => {
     expect(isAnalyticsPath('/')).toBe(true);
     expect(isAnalyticsPath('/stats/')).toBe(true);
-    expect(isAnalyticsPath('/openinfra')).toBe(true);
-    expect(isAnalyticsPath('/openinfra/')).toBe(true);
+    // It asks for a password.
+    expect(isAnalyticsPath('/openinfra')).toBe(false);
+    expect(isAnalyticsPath('/openinfra/')).toBe(false);
     expect(isAnalyticsPath('/openinfra-old')).toBe(false);
     expect(isAnalyticsPath('/terms')).toBe(true);
     expect(isAnalyticsPath('/team')).toBe(true);
