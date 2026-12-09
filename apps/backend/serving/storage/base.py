@@ -2976,8 +2976,8 @@ class LogStore(ABC):
         :meth:`get_user_usage_detail` plus ``cost_amount``; ``previous``, the
         same figures summed over the as many days before the period; and
         ``breakdown``, how the period's newest requests ended, how fast they
-        were, and which models and API keys (``key_id``) they used, or
-        ``None`` when it could not be read in time (see
+        were, and which models and API keys (``key_id``) they used. Either of
+        the last two is ``None`` when it could not be read in time (see
         :mod:`serving.storage.user_activity`). An implementation may answer
         from a cache a minute old.
         """

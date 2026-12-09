@@ -24,7 +24,7 @@ from serving.accounting import AccountingPolicy
 from serving.servers.deps import get_current_user, get_log_store, get_operational_store
 from serving.servers.routers import user_routes
 from serving.servers.routers.admin import metrics as admin_metrics
-from serving.storage import postgres_log, user_activity, user_usage_rollup
+from serving.storage import pools, postgres_log, user_activity, user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 
 _COUNTED = (
@@ -396,6 +396,15 @@ def test_the_read_settings_bound_the_statement_and_its_plan():
         assert setting in settings
 
 
+def test_the_days_before_are_read_under_a_short_timeout():
+    settings = user_activity._PREVIOUS_READ_SETTINGS
+    timeout_ms = int(user_activity.PREVIOUS_STATEMENT_TIMEOUT_SEC * 1000)
+
+    assert settings == f"SET LOCAL statement_timeout = '{timeout_ms}ms'"
+    # Shorter than the general pool's command timeout, which bounds the days.
+    assert user_activity.PREVIOUS_STATEMENT_TIMEOUT_SEC < pools.COMMAND_TIMEOUT_SEC
+
+
 # ---------------------------------------------------------------------------
 # The previous period's totals
 # ---------------------------------------------------------------------------
@@ -481,6 +490,31 @@ async def test_any_other_failure_of_the_breakdown_is_raised():
         )
 
 
+async def test_previous_totals_stopped_at_their_timeout_are_none(monkeypatch):
+    async def stopped(conn, user_id, first_day, last_day):
+        raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
+
+    monkeypatch.setattr(user_usage_rollup, "fetch_usage_days", stopped)
+    conn = _conn(AsyncMock())
+
+    previous = await user_activity.fetch_previous(conn, "u1", date(2026, 11, 26), date(2026, 12, 2))
+
+    assert previous is None
+    conn.transaction.assert_called_once_with(readonly=True)
+
+
+async def test_any_other_failure_of_the_previous_totals_is_raised(monkeypatch):
+    async def gone(conn, user_id, first_day, last_day):
+        raise asyncpg.PostgresConnectionError("gone")
+
+    monkeypatch.setattr(user_usage_rollup, "fetch_usage_days", gone)
+
+    with pytest.raises(asyncpg.PostgresConnectionError):
+        await user_activity.fetch_previous(
+            _conn(AsyncMock()), "u1", date(2026, 11, 26), date(2026, 12, 2)
+        )
+
+
 @pytest.mark.parametrize(
     ("days", "first", "earlier"),
     [(7, date(2026, 12, 3), date(2026, 11, 26)), (30, date(2026, 11, 10), date(2026, 10, 11))],
@@ -488,10 +522,10 @@ async def test_any_other_failure_of_the_breakdown_is_raised():
 async def test_the_activity_reads_its_days_the_days_before_and_their_requests(
     monkeypatch, days, first, earlier
 ):
-    asked: dict = {}
+    asked: dict = {"days": []}
 
     async def fake_days(conn, user_id, first_day, last_day):
-        asked["days"] = (user_id, first_day, last_day)
+        asked["days"].append((user_id, first_day, last_day))
         span = (last_day - first_day).days + 1
         return [_day(first_day + timedelta(days=n), requests=n + 1) for n in range(span)]
 
@@ -501,16 +535,24 @@ async def test_the_activity_reads_its_days_the_days_before_and_their_requests(
 
     monkeypatch.setattr(user_usage_rollup, "fetch_usage_days", fake_days)
     monkeypatch.setattr(user_activity, "fetch_breakdown", fake_breakdown)
+    conn = _conn(AsyncMock())
 
-    activity = await user_activity.fetch_activity(MagicMock(), "u1", days, today=date(2026, 12, 9))
+    activity = await user_activity.fetch_activity(conn, "u1", days, today=date(2026, 12, 9))
 
-    # One read of the rollup, from the start of the period before.
-    assert asked["days"] == ("u1", earlier, date(2026, 12, 9))
+    # The period's days first, then the as many days before, each in a read of
+    # its own: the period's read stays one period long.
+    assert asked["days"] == [
+        ("u1", first, date(2026, 12, 9)),
+        ("u1", earlier, first - timedelta(days=1)),
+    ]
     assert [day["day"] for day in activity["days"]] == [
         first + timedelta(days=n) for n in range(days)
     ]
-    # The days before are added up: requests 1 to days.
+    # The days before are added up: requests 1 to days ...
     assert activity["previous"]["requests"] == days * (days + 1) // 2
+    # ... in a read-only transaction under their own statement timeout.
+    conn.transaction.assert_called_once_with(readonly=True)
+    conn.execute.assert_awaited_once_with(user_activity._PREVIOUS_READ_SETTINGS)
     assert activity["breakdown"] is None
     # The breakdown covers the period's days, to the end of today.
     assert asked["breakdown"] == (
@@ -715,6 +757,17 @@ async def test_the_route_reports_the_previous_periods_totals():
     assert (previous["requests"], previous["cost_usd"]) == (4, 0.5)
     assert previous["reasoning_tokens"] is None
     assert "cost" not in previous and "currency" not in previous
+
+
+async def test_the_route_answers_without_the_previous_totals():
+    log_store = _log_store()
+    log_store.get_user_activity.return_value["previous"] = None
+
+    body = (await _activity(log_store=log_store)).model_dump(mode="json")
+
+    assert body["previous"] is None
+    assert len(body["days"]) == 2
+    assert body["breakdown"]["requests"] == 5
 
 
 async def test_the_route_reports_the_breakdown():

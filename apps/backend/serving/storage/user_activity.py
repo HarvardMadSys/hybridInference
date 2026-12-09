@@ -1,12 +1,13 @@
 """The user dashboard's activity: a period's days, and how its newest requests ended.
 
 ``/user/usage/activity`` answers for one account and the last 7 or 30 UTC days
-(:data:`PERIOD_DAYS`), today the last, with two reads of its usage:
+(:data:`PERIOD_DAYS`), today the last, with three reads of its usage:
 
-- its days, and the totals of the as many days before them, from the daily
-  rollup (:func:`user_usage_rollup.fetch_usage_days`): the source and the
-  definitions of the dashboard's totals (``/user/usage``), so a period's days
-  add up to them;
+- its days, from the daily rollup (:func:`user_usage_rollup.fetch_usage_days`):
+  the source and the definitions of the dashboard's totals (``/user/usage``),
+  so a period's days add up to them;
+- the totals of the as many days before them (:func:`fetch_previous`), from the
+  same rollup, to compare the period with;
 - a breakdown of its newest requests (:func:`fetch_breakdown`): how they ended
   (OK, failed, or waiting for capacity) and, for the failures, with which
   status; their latency, time to first token and output speed; and the models
@@ -25,6 +26,13 @@ more counted live, and that read is then bounded, like ``/user/usage``'s month
 and all-time windows, by the general pool's command timeout
 (``serving.storage.pools.COMMAND_TIMEOUT_SEC``) rather than a shorter one: the
 days are the answer, and there is none without them.
+
+The days before are read the same way, in a statement of their own. They are
+all settled, so normally the rollup has stored every one of them and none is
+counted live. When it lacks them, that read is stopped at
+:data:`PREVIOUS_STATEMENT_TIMEOUT_SEC` and the totals are None: a comparison,
+unlike the days, can be left out, and the period's own read stays one period
+long.
 
 No rollup holds a status, a latency or a model per user, so the breakdown reads
 ``api_logs``, the way ``/user/recent-requests`` reads its window: the account's
@@ -69,6 +77,11 @@ BREAKDOWN_WINDOW = 50_000
 #: breakdown is None rather than holding a general-pool connection for a minute.
 BREAKDOWN_STATEMENT_TIMEOUT_SEC = 5.0
 
+#: How long the read of the days before the period may run, in seconds: as long
+#: as the breakdown's. Stored days take a fraction of that; a read still running
+#: then, counting days the rollup lacks, is stopped and the totals are None.
+PREVIOUS_STATEMENT_TIMEOUT_SEC = 5.0
+
 #: A stream's output speed counts only when it decoded for this long and
 #: produced this many tokens: shorter ones, buffered upstream or nearly empty,
 #: give physically implausible speeds. The thresholds of the admin performance
@@ -92,6 +105,13 @@ _BREAKDOWN_READ_SETTINGS = (
     "SET LOCAL enable_sort = off; "
     "SET LOCAL enable_incremental_sort = off; "
     "SET LOCAL enable_bitmapscan = off"
+)
+
+# Set for the days before the period, in their read-only transaction: the
+# statement timeout. The read is the rollup's own (``fetch_usage_days``), which
+# turns JIT compilation off itself.
+_PREVIOUS_READ_SETTINGS = (
+    f"SET LOCAL statement_timeout = '{int(PREVIOUS_STATEMENT_TIMEOUT_SEC * 1000)}ms'"
 )
 
 # The model a row shows: the one the request asked for, also when automatic
@@ -341,6 +361,29 @@ def total_of(days: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return total
 
 
+async def fetch_previous(
+    conn: asyncpg.Connection, user_id: str, first_day: date, last_day: date
+) -> dict[str, Any] | None:
+    """The totals of *user_id*'s days from *first_day* to *last_day* (:func:`total_of`).
+
+    None when their read ran past :data:`PREVIOUS_STATEMENT_TIMEOUT_SEC` and
+    was stopped.
+    """
+    try:
+        async with conn.transaction(readonly=True):
+            await conn.execute(_PREVIOUS_READ_SETTINGS)
+            days = await user_usage_rollup.fetch_usage_days(conn, user_id, first_day, last_day)
+    except asyncpg.QueryCanceledError:
+        logger.info(
+            "user activity's previous totals stopped after %gs for user_id=%s; "
+            "answered without them",
+            PREVIOUS_STATEMENT_TIMEOUT_SEC,
+            user_id,
+        )
+        return None
+    return total_of(days)
+
+
 def _day_start(day: date) -> datetime:
     """The UTC midnight that starts *day*."""
     return datetime(day.year, day.month, day.day, tzinfo=UTC)
@@ -352,19 +395,18 @@ async def fetch_activity(
     """*user_id*'s activity in the last *days* UTC days, *today* (UTC) the last.
 
     ``days`` has an entry for every day of the period, a quiet one with zeros
-    (:func:`user_usage_rollup.fetch_usage_days`), and ``previous`` the totals
-    of the as many days before it (:func:`total_of`), both from one read of
-    the rollup; ``breakdown`` is that of the period's newest requests
-    (:func:`fetch_breakdown`), or None.
+    (:func:`user_usage_rollup.fetch_usage_days`); ``previous`` the totals of
+    the as many days before it (:func:`fetch_previous`), or None; and
+    ``breakdown`` that of the period's newest requests (:func:`fetch_breakdown`),
+    or None. Each is read in a statement of its own, the days first.
     """
     last_day = today or datetime.now(UTC).date()
     first_day = last_day - timedelta(days=days - 1)
-    both = await user_usage_rollup.fetch_usage_days(
-        conn, user_id, first_day - timedelta(days=days), last_day
-    )
     return {
-        "days": both[days:],
-        "previous": total_of(both[:days]),
+        "days": await user_usage_rollup.fetch_usage_days(conn, user_id, first_day, last_day),
+        "previous": await fetch_previous(
+            conn, user_id, first_day - timedelta(days=days), first_day - timedelta(days=1)
+        ),
         "breakdown": await fetch_breakdown(
             conn, user_id, _day_start(first_day), _day_start(last_day + timedelta(days=1))
         ),

@@ -113,8 +113,8 @@ USER_USAGE_CACHE_ENTRIES = 4096
 #: memory. Its figures are by the day, and its breakdown reads up to
 #: ``user_activity.BREAKDOWN_WINDOW`` request rows: a minute bounds what a user
 #: refreshing the dashboard, or a script polling it, costs the database to one
-#: read per period. An answer whose breakdown was stopped at its timeout is kept
-#: as well, rather than read again at once.
+#: read per period. An answer whose breakdown or previous totals were stopped at
+#: their timeout is kept as well, rather than read again at once.
 USER_ACTIVITY_CACHE_TTL_SEC = 60.0
 
 #: How long a duplicate-account scan's result is reused for the same window and

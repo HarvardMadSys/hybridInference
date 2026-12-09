@@ -426,8 +426,11 @@ export interface UsageActivity {
   period: UsageActivityPeriod;
   /** Every UTC day of the period, oldest first, quiet days included. */
   days: UsageActivityDay[];
-  /** The totals of as many UTC days before the period, to compare with. */
-  previous?: UsageActivityTotals;
+  /**
+   * The totals of as many UTC days before the period, to compare with. Null
+   * when the gateway could not read them in time.
+   */
+  previous?: UsageActivityTotals | null;
   /** Null when the gateway could not read it in time; the days are there all the same. */
   breakdown: UsageActivityBreakdown | null;
 }

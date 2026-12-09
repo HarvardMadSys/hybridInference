@@ -338,7 +338,7 @@ function DailyFigure({
   period,
 }: {
   days: UsageActivityDay[];
-  previous?: UsageActivityTotals;
+  previous?: UsageActivityTotals | null;
   period: UsageActivityPeriod;
 }): JSX.Element {
   const t = useT();

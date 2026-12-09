@@ -1518,9 +1518,10 @@ async def get_usage_activity(
     ``days`` has every UTC day of the period, today the last, with the figures
     ``/user/usage`` reports for a window, read from the same daily rollup: a
     period's days add up to its totals. ``previous`` has the totals of the as
-    many days before the period. ``breakdown`` says how the period's newest
-    requests ended (OK, failed with which status, or waiting for capacity), how
-    fast they were, and which models and API keys they used; it covers at most
+    many days before the period, and is null when they could not be read in
+    time. ``breakdown`` says how the period's newest requests ended (OK, failed
+    with which status, or waiting for capacity), how fast they were, and which
+    models and API keys they used; it covers at most
     :data:`serving.storage.user_activity.BREAKDOWN_WINDOW` requests (``capped``)
     and is null when it could not be read in time. All of it is counted from
     the requests' metadata: no prompt or response is read, and an error's text
@@ -1549,7 +1550,9 @@ async def get_usage_activity(
             )
             for day in activity["days"]
         ],
-        previous=UsageStats(**_usage_stats_fields(activity["previous"])),
+        previous=None
+        if activity["previous"] is None
+        else UsageStats(**_usage_stats_fields(activity["previous"])),
         breakdown=None if breakdown is None else UsageActivityBreakdown.model_validate(breakdown),
     )
 

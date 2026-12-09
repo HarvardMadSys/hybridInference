@@ -704,6 +704,36 @@ async def test_the_previous_period_totals_the_days_before_it(db, days, stored):
         assert earlier["previous"]["requests"] == 1
 
 
+async def test_previous_totals_stopped_at_their_timeout_leave_the_rest(db, monkeypatch):
+    """The days and the breakdown are answered, ``previous`` is None, the connection usable."""
+    await _seed(db)
+    monkeypatch.setattr(
+        user_activity, "_PREVIOUS_READ_SETTINGS", "SET LOCAL statement_timeout = '50ms'"
+    )
+    read_days = user_usage_rollup.fetch_usage_days
+
+    async with db.acquire() as conn:
+        today = await conn.fetchval("SELECT (NOW() AT TIME ZONE 'UTC')::date")
+
+        async def slow_before_the_period(connection, user_id, first_day, last_day):
+            # Only the read of the days before the period, which end before
+            # today, runs past its timeout.
+            if last_day < today:
+                await connection.execute("SELECT pg_sleep(5)")
+            return await read_days(connection, user_id, first_day, last_day)
+
+        monkeypatch.setattr(user_usage_rollup, "fetch_usage_days", slow_before_the_period)
+        activity = await user_activity.fetch_activity(conn, "heavy", 7, today=today)
+        assert await conn.fetchval("SELECT 1") == 1
+
+    assert activity["previous"] is None
+    assert [day["day"] for day in activity["days"]] == [
+        today - timedelta(days=n) for n in range(6, -1, -1)
+    ]
+    assert sum(day["requests"] for day in activity["days"]) > 0
+    assert activity["breakdown"]["requests"] > 0
+
+
 # ---------------------------------------------------------------------------
 # The store
 # ---------------------------------------------------------------------------

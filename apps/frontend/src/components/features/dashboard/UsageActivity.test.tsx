@@ -225,8 +225,11 @@ describe('UsageActivity days', () => {
     );
   });
 
-  it('shows no change without the days before to compare with', () => {
-    loaded({ ...WEEK, previous: undefined });
+  it.each([
+    ['not sent', undefined],
+    ['not read in time', null],
+  ])('shows no change without the days before to compare with (%s)', (_, previous) => {
+    loaded({ ...WEEK, previous });
     renderCard();
 
     expect(screen.queryByText(/Changes compare/)).not.toBeInTheDocument();

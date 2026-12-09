@@ -786,8 +786,12 @@ class UsageActivityResponse(BaseModel):
     days: list[UsageActivityDay] = Field(
         description="Every UTC day of the period, oldest first, today the last"
     )
-    previous: UsageStats = Field(
-        description="The totals of the as many UTC days before the period, to compare with"
+    previous: UsageStats | None = Field(
+        default=None,
+        description=(
+            "The totals of the as many UTC days before the period, to compare with; "
+            "null when they could not be read in time"
+        ),
     )
     breakdown: UsageActivityBreakdown | None = Field(
         default=None,
