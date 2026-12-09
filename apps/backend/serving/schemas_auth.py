@@ -34,10 +34,18 @@ DISPLAY_NAME_MAX_LENGTH = 50
 # forge a line or hide text. Not ``str.isprintable``: that would also refuse
 # the full-width and no-break spaces and the zero-width non-joiner and joiner
 # (U+200C, U+200D) that real names and emoji sequences hold.
-_DISPLAY_NAME_REFUSED = r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
-_REFUSED_CHARACTER = re.compile(_DISPLAY_NAME_REFUSED)
-#: A run of refused characters with the spaces beside it.
-_REFUSED_RUN = re.compile(rf" *{_DISPLAY_NAME_REFUSED}+ *")
+_DISPLAY_NAME_REFUSED = r"\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069"
+_REFUSED_CHARACTER = re.compile(f"[{_DISPLAY_NAME_REFUSED}]")
+#: A run of refused characters and spaces (U+0020), matched whole, so a search
+#: never starts inside one and takes time linear in the name's length. Not
+#: `` *[...]+ *``: a search for that restarts at each space of a long run that
+#: no refused character follows and rescans the rest of the run, in time
+#: quadratic in its length.
+_REFUSED_OR_SPACE_RUN = re.compile(f"[ {_DISPLAY_NAME_REFUSED}]+")
+#: How many characters of a provider's name are read. A display name keeps
+#: ``DISPLAY_NAME_MAX_LENGTH``, far fewer; reading no further bounds the time
+#: a name of any length takes to clean.
+_PROVIDER_NAME_READ_LENGTH = 1_000
 
 
 def check_display_name(value: str) -> str:
@@ -68,21 +76,32 @@ UserName = Annotated[
 ]
 
 
+def _clean_run(run: re.Match[str]) -> str:
+    # Spaces alone are the name's own. A run with a refused character in it
+    # becomes one space when it holds whitespace, so the words it separated
+    # stay apart, and nothing otherwise.
+    text = run.group()
+    if not text.strip(" "):
+        return text
+    return " " if any(char.isspace() for char in text) else ""
+
+
 def display_name_from_provider(value: str | None) -> str | None:
     """Return *value*, a name an identity provider sent, made fit to be a display name.
 
     Cleaned, never refused, so a sign-in does not fail over the provider's
-    data: a run of the characters :func:`check_display_name` refuses becomes
-    one space when it holds whitespace (a tab, a line break or another
-    separator) or has a space beside it, and is dropped otherwise. The result
-    is trimmed and cut to ``DISPLAY_NAME_MAX_LENGTH`` characters; None when
-    fewer than ``DISPLAY_NAME_MIN_LENGTH`` remain.
+    data. Only the first ``_PROVIDER_NAME_READ_LENGTH`` characters are read:
+    this runs on the event loop of a sign-in, in time linear in what it reads.
+    A run of the characters :func:`check_display_name` refuses, together with
+    the spaces around it, becomes one space when it holds whitespace (a space,
+    a tab, a line break or another separator) and is dropped otherwise; runs
+    with only spaces between them count as one. The result is trimmed and cut
+    to ``DISPLAY_NAME_MAX_LENGTH`` characters; None when fewer than
+    ``DISPLAY_NAME_MIN_LENGTH`` remain.
     """
     if not value:
         return None
-    name = _REFUSED_RUN.sub(
-        lambda run: " " if any(char.isspace() for char in run.group()) else "", value
-    )
+    name = _REFUSED_OR_SPACE_RUN.sub(_clean_run, value[:_PROVIDER_NAME_READ_LENGTH])
     name = name.strip()[:DISPLAY_NAME_MAX_LENGTH].rstrip()
     return name if len(name) >= DISPLAY_NAME_MIN_LENGTH else None
 

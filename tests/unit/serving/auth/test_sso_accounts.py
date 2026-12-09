@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -399,6 +400,21 @@ async def test_a_providers_name_is_cleaned_and_never_refuses_the_sign_in(store, 
     (created,) = store.created
     assert created["user_name"] == stored
     assert resolution.user["user_name"] == stored
+
+
+async def test_a_long_name_from_the_provider_does_not_hold_up_the_sign_in(store):
+    # The decision runs on the event loop: while it cleans the name, every
+    # other request on the worker waits. Cleaning once took seconds for a run
+    # of some 20,000 spaces inside a name, growing fourfold as the run doubled.
+    provider = _provider(auto_create=True, require_approval=False)
+
+    started = time.perf_counter()
+    resolution = await _resolve(store, provider, name="Alice" + " " * 100_000 + "Example")
+
+    assert time.perf_counter() - started < 1.0
+    assert resolution.refused is None
+    (created,) = store.created
+    assert created["user_name"] == "Alice"
 
 
 async def test_an_administrator_is_never_created_from_a_providers_assertion(store):
