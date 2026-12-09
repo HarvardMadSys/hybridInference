@@ -1673,7 +1673,7 @@ class CachedOperationalStore(OperationalStore):
     async def create_verification_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
         pending_email: str | None = None,
@@ -1681,28 +1681,22 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         if pending_email is not None:
             return await self._store.create_verification_token(
-                token=token,
+                token_hash=token_hash,
                 user_id=user_id,
                 expires_at=expires_at,
                 pending_email=pending_email,
             )
         return await self._store.create_verification_token(
-            token=token, user_id=user_id, expires_at=expires_at
+            token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
-    async def get_verification_token(self, token: str) -> Row | None:
+    async def get_verification_token(self, token_hash: str) -> Row | None:
         """Delegate to wrapped store."""
-        return await self._store.get_verification_token(token)
+        return await self._store.get_verification_token(token_hash)
 
-    async def get_live_verification_token(
-        self, user_id: str, *, valid_until: datetime
-    ) -> str | None:
+    async def mark_verification_used(self, token_hash: str) -> None:
         """Delegate to wrapped store."""
-        return await self._store.get_live_verification_token(user_id, valid_until=valid_until)
-
-    async def mark_verification_used(self, token: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.mark_verification_used(token)
+        return await self._store.mark_verification_used(token_hash)
 
     async def mark_user_email_verified(self, user_id: str) -> None:
         """Delegate then invalidate user + auth caches so verification is visible immediately."""
@@ -1716,23 +1710,21 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.delete_user_verification_tokens(user_id)
 
-    async def create_reset_token(self, *, token: str, user_id: str, expires_at: datetime) -> None:
+    async def create_reset_token(
+        self, *, token_hash: str, user_id: str, expires_at: datetime
+    ) -> None:
         """Delegate to wrapped store."""
         return await self._store.create_reset_token(
-            token=token, user_id=user_id, expires_at=expires_at
+            token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
-    async def get_reset_token(self, token: str) -> Row | None:
+    async def get_reset_token(self, token_hash: str) -> Row | None:
         """Delegate to wrapped store."""
-        return await self._store.get_reset_token(token)
+        return await self._store.get_reset_token(token_hash)
 
-    async def get_live_reset_token(self, user_id: str, *, valid_until: datetime) -> str | None:
+    async def mark_reset_used(self, token_hash: str) -> None:
         """Delegate to wrapped store."""
-        return await self._store.get_live_reset_token(user_id, valid_until=valid_until)
-
-    async def mark_reset_used(self, token: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.mark_reset_used(token)
+        return await self._store.mark_reset_used(token_hash)
 
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delegate to wrapped store."""
@@ -1744,9 +1736,9 @@ class CachedOperationalStore(OperationalStore):
         await self._cache.delete(self._user_key(user_id))
         return written
 
-    async def redeem_reset_token(self, token: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
         """Delegate, then forget the reset account's cached user row and session liveness."""
-        redemption = await self._store.redeem_reset_token(token, password_hash=password_hash)
+        redemption = await self._store.redeem_reset_token(token_hash, password_hash=password_hash)
         if redemption.user_id is not None:
             await self._cache.delete(self._user_key(redemption.user_id))
             await self._forget_sessions(redemption.user_id)

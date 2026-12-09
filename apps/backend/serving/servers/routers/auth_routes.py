@@ -1,6 +1,5 @@
 """Authentication routes for user signup, login, logout, and email verification."""
 
-import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -27,6 +26,7 @@ from serving.auth.browser_sessions import (
     send_pending_cookie,
     session_live,
 )
+from serving.auth.mail_links import hash_link_token, new_link_token
 from serving.auth.signup_policy import (
     allowlist_is_empty,
     is_domain_allowed,
@@ -343,10 +343,10 @@ async def signup(
     # Send verification email only when verification is required and SMTP is configured.
     # Skipping when SIGNUP_REQUIRE_EMAIL_VERIFICATION=false avoids burning SMTP quota.
     if require_verification and is_email_enabled():
-        verification_token = secrets.token_urlsafe(32)
+        verification_token, token_hash = new_link_token()
         expires_at = datetime.now(UTC) + timedelta(hours=24)
         await op_store.create_verification_token(
-            token=verification_token, user_id=user_id, expires_at=expires_at
+            token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
         # Send email in background so signup returns even if SMTP is slow
@@ -1024,7 +1024,9 @@ async def verify_email(
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    token_row = await op_store.get_verification_token(token)
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    token_hash = hash_link_token(token)
+    token_row = await op_store.get_verification_token(token_hash)
 
     if not token_row:
         raise HTTPException(status_code=400, detail="Invalid verification token.")
@@ -1090,7 +1092,7 @@ async def verify_email(
             background_tasks.add_task(send_email_changed_email, previous_email, pending_email)
     else:
         await op_store.mark_user_email_verified(token_row["user_id"])
-    await op_store.mark_verification_used(token)
+    await op_store.mark_verification_used(token_hash)
 
     logger.info(f"Email verified for user: {token_row['user_id']}")
 
@@ -1112,9 +1114,10 @@ async def forgot_password(
     Sends a password reset link to the user's email if the account exists.
     Always returns success to prevent email enumeration. Rate limited per
     address and per client (:mod:`serving.utils.mail_rate_limit`) before the
-    account is looked up, so a 429 does not depend on it either. A link that
-    is still good for at least half its lifetime is sent again rather than a
-    new one minted.
+    account is looked up, so a 429 does not depend on it either. Each request
+    let through mints a new link, and the links mailed before it stay good
+    until they expire: only the hash of a link's token is stored, so a link
+    cannot be sent again.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1146,18 +1149,15 @@ async def forgot_password(
             message="If an account exists with this email, a password reset link has been sent."
         )
 
-    # Every request let through mails a link that works, the same one while it
-    # has most of its life left: repeated requests add no rows, and someone
-    # asking for another person's reset only sends that person working links.
-    now = datetime.now(UTC)
-    reset_token = await op_store.get_live_reset_token(
-        user_row["id"], valid_until=now + _RESET_LINK_LIFETIME / 2
+    # Every request let through mails a new link that works, and retires none
+    # sent before it: someone asking for another person's reset only sends
+    # that person working links. The mail limiter bounds how many are made.
+    reset_token, token_hash = new_link_token()
+    await op_store.create_reset_token(
+        token_hash=token_hash,
+        user_id=user_row["id"],
+        expires_at=datetime.now(UTC) + _RESET_LINK_LIFETIME,
     )
-    if reset_token is None:
-        reset_token = secrets.token_urlsafe(32)
-        await op_store.create_reset_token(
-            token=reset_token, user_id=user_row["id"], expires_at=now + _RESET_LINK_LIFETIME
-        )
 
     # Send reset email if SMTP is configured
     if is_email_enabled():
@@ -1210,7 +1210,9 @@ async def reset_password(
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    token_row = await op_store.get_reset_token(body.token)
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    token_hash = hash_link_token(body.token)
+    token_row = await op_store.get_reset_token(token_hash)
 
     if not token_row:
         raise _reset_refused("invalid")
@@ -1222,7 +1224,7 @@ async def reset_password(
         raise _reset_refused("expired")
 
     password_hash_str = await password_utils.hash_password_async(body.new_password)
-    redemption = await op_store.redeem_reset_token(body.token, password_hash=password_hash_str)
+    redemption = await op_store.redeem_reset_token(token_hash, password_hash=password_hash_str)
     if redemption.outcome == "sso_only":
         # The link is good; the account became a member of an organization
         # after it was sent, and has no password any more.
@@ -1248,8 +1250,8 @@ async def resend_verification(
 
     Sends a verification email if the user exists and is not verified. Rate
     limited and enumeration-safe like ``POST /auth/forgot-password``, and
-    likewise sends a link that still has half its lifetime again rather than
-    minting another.
+    likewise mints a new link for each request let through, leaving the links
+    sent before it good until they expire.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1268,17 +1270,12 @@ async def resend_verification(
     if user_row["email_verified"]:
         return generic_response
 
-    now = datetime.now(UTC)
-    verification_token = await op_store.get_live_verification_token(
-        user_row["id"], valid_until=now + _VERIFICATION_LINK_LIFETIME / 2
+    verification_token, token_hash = new_link_token()
+    await op_store.create_verification_token(
+        token_hash=token_hash,
+        user_id=user_row["id"],
+        expires_at=datetime.now(UTC) + _VERIFICATION_LINK_LIFETIME,
     )
-    if verification_token is None:
-        verification_token = secrets.token_urlsafe(32)
-        await op_store.create_verification_token(
-            token=verification_token,
-            user_id=user_row["id"],
-            expires_at=now + _VERIFICATION_LINK_LIFETIME,
-        )
 
     # Send email in background so the request returns even if SMTP is slow
     if is_email_enabled():
@@ -1358,11 +1355,11 @@ async def bind_email(
             status_code=409, detail="Email address cannot be bound to this account."
         )
 
-    verification_token = secrets.token_urlsafe(32)
+    verification_token, token_hash = new_link_token()
     expires_at = datetime.now(UTC) + timedelta(hours=24)
     await op_store.delete_user_verification_tokens(user_id)
     await op_store.create_verification_token(
-        token=verification_token,
+        token_hash=token_hash,
         user_id=user_id,
         expires_at=expires_at,
         pending_email=normalized_email,

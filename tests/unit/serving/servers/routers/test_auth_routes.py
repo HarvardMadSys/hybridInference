@@ -15,9 +15,8 @@ class _UsedTokenStore:
         self.marked_verified = False
         self.marked_token_used = False
 
-    async def get_verification_token(self, token: str) -> dict[str, object]:
+    async def get_verification_token(self, token_hash: str) -> dict[str, object]:
         return {
-            "token": token,
             "user_id": "user-1",
             "created_at": datetime.now(UTC) - timedelta(minutes=5),
             "expires_at": self.expires_at,
@@ -31,7 +30,7 @@ class _UsedTokenStore:
         self.marked_verified = True
         self.email_verified = True
 
-    async def mark_verification_used(self, token: str) -> None:
+    async def mark_verification_used(self, token_hash: str) -> None:
         self.marked_token_used = True
 
 

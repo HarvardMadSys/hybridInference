@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serving.auth import reset_password as reset_tool
+from serving.auth.mail_links import hash_link_token
 from serving.config.settings import get_settings
 from serving.servers.routers import auth_routes
 from serving.utils import email as email_utils
@@ -47,9 +48,12 @@ WRONG_PASSWORD = "Invalid email or password"
 
 
 async def _reset_link(store, user_id: str) -> str:
+    """Store a reset link for *user_id*; return the token it mails."""
     token = secrets.token_urlsafe(32)
     await store.create_reset_token(
-        token=token, user_id=user_id, expires_at=datetime.now(UTC) + timedelta(hours=1)
+        token_hash=hash_link_token(token),
+        user_id=user_id,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
     return token
 
@@ -96,7 +100,7 @@ async def test_a_link_that_makes_a_member_takes_the_password_and_the_reset_links
 
     assert await store.get_organization_membership(account_id) is not None
     assert await _password_hash(clean_organizations, account_id) is None
-    assert await store.get_reset_token(link) is None
+    assert await store.get_reset_token(hash_link_token(link)) is None
     refused = await _login(app)
     assert refused.status_code == 401
     assert refused.json()["detail"] == WRONG_PASSWORD
@@ -116,7 +120,7 @@ async def test_an_attach_takes_the_passwords_of_the_accounts_it_makes_members(
 
     assert made["members_added"] == 1
     assert await _password_hash(clean_organizations, account_id) is None
-    assert await store.get_reset_token(link) is None
+    assert await store.get_reset_token(hash_link_token(link)) is None
     assert (await _login(app)).status_code == 401
 
 
@@ -241,7 +245,7 @@ async def test_a_reset_link_is_not_sent_to_a_member_and_an_older_one_sets_nothin
     )
     assert reset.status_code == 403, reset.text
     assert await _password_hash(clean_organizations, alice_id) is None
-    spent = await store.redeem_reset_token(link, password_hash="not-a-real-hash")
+    spent = await store.redeem_reset_token(hash_link_token(link), password_hash="not-a-real-hash")
     assert spent.outcome == "sso_only"
     assert await _password_hash(clean_organizations, alice_id) is None
 

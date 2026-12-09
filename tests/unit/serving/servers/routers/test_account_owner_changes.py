@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import BackgroundTasks, HTTPException, Request
 
+from serving.auth.mail_links import hash_link_token
 from serving.schemas_auth import (
     BindEmailRequest,
     ChangePasswordRequest,
@@ -230,7 +231,6 @@ async def test_an_address_is_never_bound_unproven_even_with_signup_verification_
 
 def token_row(**overrides):
     row = {
-        "token": "link",
         "user_id": "owner",
         "created_at": datetime.now(UTC),
         "expires_at": datetime.now(UTC) + timedelta(hours=1),
@@ -248,8 +248,10 @@ async def test_following_the_link_binds_and_tells_the_replaced_address(setup):
     tasks = BackgroundTasks()
     result = await auth_routes.verify_email("link", tasks, store)
     assert result.email_verified is True
+    # The link is found, and spent, by the hash of its token: the store keeps no token.
+    store.get_verification_token.assert_awaited_once_with(hash_link_token("link"))
     store.bind_user_email.assert_awaited_once_with("owner", "new@e2e-mail.org")
-    store.mark_verification_used.assert_awaited_once_with("link")
+    store.mark_verification_used.assert_awaited_once_with(hash_link_token("link"))
     [task] = tasks.tasks
     assert task.func is auth_routes.send_email_changed_email
     assert task.args == ("owner@e2e-mail.org", "new@e2e-mail.org")

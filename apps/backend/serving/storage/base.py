@@ -1628,38 +1628,32 @@ class OperationalStore(ABC):
         """
 
     # -- email verification tokens -------------------------------------------
+    #
+    # A verification or reset link is stored by the hash of its token
+    # (serving.auth.mail_links), never by the token: a read of these tables
+    # must not yield a link that works. Every method here takes that hash.
 
     @abstractmethod
     async def create_verification_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
         pending_email: str | None = None,
     ) -> None:
-        """Insert a new email verification token."""
+        """Insert a new email verification link, by the hash of its token."""
 
     @abstractmethod
-    async def get_verification_token(self, token: str) -> Row | None:
-        """Fetch verification token row.
+    async def get_verification_token(self, token_hash: str) -> Row | None:
+        """Fetch the verification link whose token hashes to *token_hash*.
 
-        Returns: ``token, user_id, created_at, expires_at, used_at``.
+        Returns: ``user_id, created_at, expires_at, used_at, pending_email``.
         """
 
     @abstractmethod
-    async def get_live_verification_token(
-        self, user_id: str, *, valid_until: datetime
-    ) -> str | None:
-        """Return *user_id*'s newest unused signup verification token valid past *valid_until*.
-
-        A token that proves a new address (``pending_email``) is never
-        returned. None when the account holds no such token.
-        """
-
-    @abstractmethod
-    async def mark_verification_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
+    async def mark_verification_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
 
     @abstractmethod
     async def mark_user_email_verified(self, user_id: str) -> None:
@@ -1675,29 +1669,22 @@ class OperationalStore(ABC):
     async def create_reset_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
     ) -> None:
-        """Insert a new password reset token."""
+        """Insert a new password reset link, by the hash of its token."""
 
     @abstractmethod
-    async def get_reset_token(self, token: str) -> Row | None:
-        """Fetch reset token row.
+    async def get_reset_token(self, token_hash: str) -> Row | None:
+        """Fetch the reset link whose token hashes to *token_hash*.
 
-        Returns: ``token, user_id, created_at, expires_at, used_at``.
+        Returns: ``user_id, created_at, expires_at, used_at``.
         """
 
     @abstractmethod
-    async def get_live_reset_token(self, user_id: str, *, valid_until: datetime) -> str | None:
-        """Return *user_id*'s newest unused password reset token valid past *valid_until*.
-
-        None when the account holds no such token.
-        """
-
-    @abstractmethod
-    async def mark_reset_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
+    async def mark_reset_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
 
     @abstractmethod
     async def delete_user_reset_tokens(self, user_id: str) -> None:
@@ -1714,8 +1701,8 @@ class OperationalStore(ABC):
         return True
 
     @abstractmethod
-    async def redeem_reset_token(self, token: str, *, password_hash: str) -> ResetRedemption:
-        """Spend reset link *token* on a new password, all in one transaction.
+    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+        """Spend the reset link whose token hashes to *token_hash*, all in one transaction.
 
         When the link is live, the account's password becomes *password_hash*,
         every reset link the account holds is deleted, and so is every session

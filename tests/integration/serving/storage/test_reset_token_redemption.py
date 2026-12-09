@@ -4,11 +4,16 @@
 holds and ends its sessions together. Of any number of concurrent redemptions
 of one account's links -- the same link, or sibling links -- exactly one
 resets the password, and a failure part-way leaves everything as it was.
+
+A link is stored, and spent, by the hash of its token. The store still spends
+a link an earlier release stored by the token itself, but never takes a value
+read from the table for a link.
 """
 
 from __future__ import annotations
 
 import asyncio
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -18,6 +23,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.auth.mail_links import hash_link_token, new_link_token
 from serving.servers.deps import get_operational_store
 from serving.servers.routers import auth_routes
 from serving.storage.cache import CachedOperationalStore, InMemoryCache
@@ -83,11 +89,12 @@ async def _account(
 async def _link(
     store: PostgresOperationalStore, user_id: str, *, expires_in: timedelta = timedelta(hours=1)
 ) -> str:
-    token = f"link-{uuid.uuid4().hex}"
+    """Store a reset link for *user_id*; return the hash it is stored, and spent, by."""
+    _token, token_hash = new_link_token()
     await store.create_reset_token(
-        token=token, user_id=user_id, expires_at=datetime.now(UTC) + expires_in
+        token_hash=token_hash, user_id=user_id, expires_at=datetime.now(UTC) + expires_in
     )
-    return token
+    return token_hash
 
 
 async def _state(pool: Any, user_id: str) -> tuple[str | None, list[str], int]:
@@ -155,6 +162,42 @@ async def test_a_live_link_resets_the_password_retires_every_link_and_ends_sessi
     for spent in (link, sibling):
         assert (await store.redeem_reset_token(spent, password_hash="again")).outcome == "invalid"
     assert (await _state(pool, owner))[0] == "hash-after-reset"
+
+
+async def test_a_link_stored_before_links_were_hashed_is_spent_by_its_token(store, pool, accounts):
+    """An earlier release stored the token itself; the link it mailed works until it expires."""
+    owner = await _account(store, accounts)
+    token = secrets.token_urlsafe(32)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO password_reset_tokens (token, user_id, expires_at) VALUES ($1, $2, $3)",
+            token,
+            owner,
+            datetime.now(UTC) + timedelta(hours=1),
+        )
+    await _link(store, owner)
+
+    redemption = await store.redeem_reset_token(
+        hash_link_token(token), password_hash="hash-after-reset"
+    )
+
+    assert redemption == ("reset", owner)
+    assert await _state(pool, owner) == ("hash-after-reset", [], 0)
+
+
+async def test_a_value_read_from_the_table_spends_nothing(store, pool, accounts):
+    """A link presenting the stored hash is looked up by the hash of that hash."""
+    owner = await _account(store, accounts)
+    await _link(store, owner)
+    before = await _state(pool, owner)
+    [stored] = before[1]
+
+    redemption = await store.redeem_reset_token(
+        hash_link_token(stored), password_hash="hash-after-reset"
+    )
+
+    assert redemption == ("invalid", None)
+    assert await _state(pool, owner) == before
 
 
 @pytest.mark.parametrize("case", ["unknown", "expired", "used", "account_gone"])
@@ -279,7 +322,10 @@ async def test_a_reset_that_fails_part_way_leaves_everything_as_it_was(
 async def test_two_requests_with_one_link_reset_the_password_once(store, pool, accounts):
     """The endpoint, through the cached store the gateway runs: one 200, one refusal."""
     owner = await _account(store, accounts)
-    link = await _link(store, owner)
+    link, link_hash = new_link_token()
+    await store.create_reset_token(
+        token_hash=link_hash, user_id=owner, expires_at=datetime.now(UTC) + timedelta(hours=1)
+    )
     app = FastAPI()
     app.include_router(auth_routes.router)
     app.dependency_overrides[get_operational_store] = lambda: CachedOperationalStore(

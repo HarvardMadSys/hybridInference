@@ -7,6 +7,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException, Request, Response
 from pydantic import ValidationError
 
+from serving.auth.mail_links import hash_link_token
 from serving.schemas_auth import (
     BindEmailRequest,
     PhoneBindRequest,
@@ -713,16 +714,23 @@ async def test_bind_email_issues_pending_verification_and_completes_on_verify(en
     assert token_kwargs["user_id"] == "existing-user"
     assert token_kwargs["pending_email"] == "newuser@tencent.com"
     store.bind_user_email.assert_not_called()
+    # The new address is mailed the token; the store keeps only its hash.
+    [mail] = tasks.tasks
+    assert mail.func is auth_routes.send_verification_email
+    assert mail.args[0] == "newuser@tencent.com"
+    token = mail.args[1]
+    assert token_kwargs["token_hash"] == hash_link_token(token) != token
+    assert "token" not in token_kwargs
 
     store.get_verification_token.return_value = {
-        "token": token_kwargs["token"],
         "user_id": "existing-user",
         "created_at": datetime.now(UTC),
         "expires_at": datetime.now(UTC) + timedelta(hours=24),
         "used_at": None,
         "pending_email": "newuser@tencent.com",
     }
-    verified = await auth_routes.verify_email(token_kwargs["token"], BackgroundTasks(), store)
+    verified = await auth_routes.verify_email(token, BackgroundTasks(), store)
     assert verified.email_verified is True
+    store.get_verification_token.assert_awaited_once_with(hash_link_token(token))
     store.bind_user_email.assert_awaited_once_with("existing-user", "newuser@tencent.com")
-    store.mark_verification_used.assert_awaited_once_with(token_kwargs["token"])
+    store.mark_verification_used.assert_awaited_once_with(hash_link_token(token))

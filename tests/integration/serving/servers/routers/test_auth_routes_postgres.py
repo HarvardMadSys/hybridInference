@@ -12,6 +12,7 @@ import pytest_asyncio
 from httpx import AsyncClient
 
 import serving.config.settings as settings_module
+from serving.auth.mail_links import hash_link_token
 from serving.servers.routers.auth_routes import hash_refresh_token
 from tests.fixtures.auth_factories import create_signup_request, create_test_user
 
@@ -847,7 +848,7 @@ class TestEmailVerification:
 
         # Insert verification token
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
@@ -887,7 +888,7 @@ class TestEmailVerification:
         new_email = f"moved-{secrets.token_hex(4)}@example.com"
         token = secrets.token_urlsafe(32)
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=datetime.now(UTC) + timedelta(hours=24),
             pending_email=new_email,
@@ -924,7 +925,7 @@ class TestEmailVerification:
         expires_at = datetime.now(UTC) - timedelta(hours=1)  # Expired
 
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
@@ -946,13 +947,13 @@ class TestEmailVerification:
         expires_at = datetime.now(UTC) + timedelta(hours=24)
 
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
 
         # Mark as used
-        await operational_store.mark_verification_used(token)
+        await operational_store.mark_verification_used(hash_link_token(token))
 
         response = await auth_app_client.get(f"/auth/verify-email?token={token}")
 
@@ -973,11 +974,11 @@ class TestEmailVerification:
 
         await operational_store.update_user_fields(test_user["id"], email_verified=False)
         await operational_store.create_verification_token(
-            token=token,
+            token_hash=hash_link_token(token),
             user_id=test_user["id"],
             expires_at=expires_at,
         )
-        await operational_store.mark_verification_used(token)
+        await operational_store.mark_verification_used(hash_link_token(token))
 
         response = await auth_app_client.get(f"/auth/verify-email?token={token}")
 

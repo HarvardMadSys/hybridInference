@@ -17,7 +17,9 @@ Only requests both windows let through are recorded, as the signup limiter
 does: a refused request never extends its own refusal. Whoever keeps asking for
 someone else's address cannot keep that person from resetting a password
 either, because every request let through mails a working link to that
-person's own inbox (the route resends a live link rather than minting another).
+person's own inbox (a new one each time, and the links mailed before it stay
+good until they expire). The per-address window also bounds how many links an
+account collects.
 
 A request whose client address could not be resolved -- every browser behind
 the console's proxy without trusted-proxy settings is ``"unknown"`` -- is not

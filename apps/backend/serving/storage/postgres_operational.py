@@ -403,6 +403,27 @@ _FIRST_RUN_SETUP_LOCK_SQL = (
     "SELECT pg_advisory_xact_lock(hashtext('hybridinference:first-run-setup'))"
 )
 
+# Finds the reset or verification link whose token hashes to $1. Links are
+# stored, and looked up, by that hash (serving.auth.mail_links), so the token
+# a link carries never reaches the database. A row written by a release that
+# stored the token itself is found too, by hashing it here, so a link mailed
+# before the upgrade works until it expires. Only a row not in digest form is
+# hashed: hashing a digest as well would make the digest, read from the
+# table, a working link. Length alone tells the two apart, as a digest has 64
+# characters and every token had 43 (secrets.token_urlsafe(32)); a row of 64
+# characters is never hashed, so an odd one fails closed. The test costs
+# little more than reading the row, where a pattern match on every row the
+# lookup scans costs some forty times as much. The hashing keeps the lookup
+# off the token's index, which these tables can afford: dead links are swept
+# as links are issued. Transitional: a link lives a day at most, so once a
+# day has passed since the last process of such a release stopped, no raw
+# row is live. A later release then drops the second branch and deletes the
+# rows not in digest form.
+_LINK_TOKEN_MATCHES = (
+    "(token = $1 OR (octet_length(token) <> 64 "
+    "AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = $1))"
+)
+
 
 def _parse_command_tag_count(command_tag: str) -> int:
     """Extract the affected row count from an asyncpg command tag."""
@@ -3672,19 +3693,19 @@ class PostgresOperationalStore(
     async def create_verification_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
         pending_email: str | None = None,
     ) -> None:
-        """Insert a new email verification token."""
+        """Insert a new email verification link, by the hash of its token."""
         async with self._pool.acquire() as conn:
             if pending_email is not None:
                 await conn.execute(
                     "INSERT INTO email_verification_tokens "
                     "(token, user_id, expires_at, pending_email) "
                     "VALUES ($1, $2, $3, $4)",
-                    token,
+                    token_hash,
                     user_id,
                     expires_at,
                     pending_email,
@@ -3693,40 +3714,34 @@ class PostgresOperationalStore(
                 await conn.execute(
                     "INSERT INTO email_verification_tokens (token, user_id, expires_at) "
                     "VALUES ($1, $2, $3)",
-                    token,
+                    token_hash,
                     user_id,
                     expires_at,
                 )
+            # Every request the mail limiter lets through mints a link, so dead
+            # ones are swept here, as identity codes are, rather than by a
+            # scheduled job. For a week they still answer "expired" or
+            # "already verified" rather than "invalid".
+            await conn.execute(
+                "DELETE FROM email_verification_tokens WHERE expires_at < NOW() - INTERVAL '7 days'"
+            )
 
-    async def get_verification_token(self, token: str) -> Row | None:
-        """Fetch verification token row."""
+    async def get_verification_token(self, token_hash: str) -> Row | None:
+        """Fetch the verification link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT token, user_id, created_at, expires_at, used_at, pending_email "
-                "FROM email_verification_tokens WHERE token = $1",
-                token,
+                "SELECT user_id, created_at, expires_at, used_at, pending_email "
+                f"FROM email_verification_tokens WHERE {_LINK_TOKEN_MATCHES}",
+                token_hash,
             )
         return dict(row) if row else None
 
-    async def get_live_verification_token(
-        self, user_id: str, *, valid_until: datetime
-    ) -> str | None:
-        """Return the newest unused signup verification token valid past *valid_until*."""
-        async with self._pool.acquire() as conn:
-            return await conn.fetchval(
-                "SELECT token FROM email_verification_tokens "
-                "WHERE user_id = $1 AND used_at IS NULL AND pending_email IS NULL "
-                "AND expires_at > $2 ORDER BY expires_at DESC LIMIT 1",
-                user_id,
-                valid_until,
-            )
-
-    async def mark_verification_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
+    async def mark_verification_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
             await conn.execute(
-                "UPDATE email_verification_tokens SET used_at = NOW() WHERE token = $1",
-                token,
+                f"UPDATE email_verification_tokens SET used_at = NOW() WHERE {_LINK_TOKEN_MATCHES}",
+                token_hash,
             )
 
     async def mark_user_email_verified(self, user_id: str) -> None:
@@ -3744,47 +3759,40 @@ class PostgresOperationalStore(
     async def create_reset_token(
         self,
         *,
-        token: str,
+        token_hash: str,
         user_id: str,
         expires_at: datetime,
     ) -> None:
-        """Insert a new password reset token."""
+        """Insert a new password reset link, by the hash of its token."""
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO password_reset_tokens (token, user_id, expires_at) "
                 "VALUES ($1, $2, $3)",
-                token,
+                token_hash,
                 user_id,
                 expires_at,
             )
+            # Swept as verification links are (create_verification_token).
+            await conn.execute(
+                "DELETE FROM password_reset_tokens WHERE expires_at < NOW() - INTERVAL '7 days'"
+            )
 
-    async def get_reset_token(self, token: str) -> Row | None:
-        """Fetch reset token row."""
+    async def get_reset_token(self, token_hash: str) -> Row | None:
+        """Fetch the reset link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT token, user_id, created_at, expires_at, used_at "
-                "FROM password_reset_tokens WHERE token = $1",
-                token,
+                "SELECT user_id, created_at, expires_at, used_at "
+                f"FROM password_reset_tokens WHERE {_LINK_TOKEN_MATCHES}",
+                token_hash,
             )
         return dict(row) if row else None
 
-    async def get_live_reset_token(self, user_id: str, *, valid_until: datetime) -> str | None:
-        """Return the newest unused password reset token valid past *valid_until*."""
-        async with self._pool.acquire() as conn:
-            return await conn.fetchval(
-                "SELECT token FROM password_reset_tokens "
-                "WHERE user_id = $1 AND used_at IS NULL AND expires_at > $2 "
-                "ORDER BY expires_at DESC LIMIT 1",
-                user_id,
-                valid_until,
-            )
-
-    async def mark_reset_used(self, token: str) -> None:
-        """Set ``used_at = NOW()`` on the token."""
+    async def mark_reset_used(self, token_hash: str) -> None:
+        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
         async with self._pool.acquire() as conn:
             await conn.execute(
-                "UPDATE password_reset_tokens SET used_at = NOW() WHERE token = $1",
-                token,
+                f"UPDATE password_reset_tokens SET used_at = NOW() WHERE {_LINK_TOKEN_MATCHES}",
+                token_hash,
             )
 
     async def delete_user_reset_tokens(self, user_id: str) -> None:
@@ -3792,8 +3800,8 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM password_reset_tokens WHERE user_id = $1", user_id)
 
-    async def redeem_reset_token(self, token: str, *, password_hash: str) -> ResetRedemption:
-        """Spend reset link *token* on *password_hash*; see the base class.
+    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+        """Spend the reset link whose token hashes to *token_hash*; see the base class.
 
         The account row is locked before any link is read under a lock, as the
         account deletions lock it before deleting its links and sessions, so
@@ -3804,16 +3812,17 @@ class PostgresOperationalStore(
         """
         async with self._pool.acquire() as conn, conn.transaction():
             owner = await conn.fetchval(
-                "SELECT user_id FROM password_reset_tokens WHERE token = $1", token
+                f"SELECT user_id FROM password_reset_tokens WHERE {_LINK_TOKEN_MATCHES}",
+                token_hash,
             )
             if owner is None:
                 return ResetRedemption("invalid")
             if await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", owner) is None:
                 return ResetRedemption("invalid")
             link = await conn.fetchrow(
-                "SELECT used_at, expires_at < NOW() AS expired "
-                "FROM password_reset_tokens WHERE token = $1 AND user_id = $2 FOR UPDATE",
-                token,
+                "SELECT used_at, expires_at < NOW() AS expired FROM password_reset_tokens "
+                f"WHERE {_LINK_TOKEN_MATCHES} AND user_id = $2 FOR UPDATE",
+                token_hash,
                 owner,
             )
             if link is None:

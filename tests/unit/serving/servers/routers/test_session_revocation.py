@@ -88,7 +88,7 @@ def op_store() -> MagicMock:
         for row in sessions_of(user_id):
             row["revoked"] = True
 
-    async def redeem_reset_token(token: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(token_hash: str, *, password_hash: str) -> ResetRedemption:
         # The emailed link is live; spending it ends the account's sessions.
         await delete_user_sessions(USER_ID)
         return ResetRedemption("reset", USER_ID)

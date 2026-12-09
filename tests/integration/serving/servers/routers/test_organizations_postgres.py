@@ -19,6 +19,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 from serving import organizations as organization_rules, quota
+from serving.auth.mail_links import hash_link_token
 from serving.servers.auth import generate_api_key, hash_api_key, verify_api_key
 from serving.storage.base import CostIncrement
 from tests.fixtures import organizations_app as fixtures
@@ -389,7 +390,7 @@ async def test_a_member_neither_deletes_its_account_nor_changes_its_email(
     # A change asked for before the account joined, whose link comes after.
     token = secrets.token_urlsafe(32)
     await store.create_verification_token(
-        token=token,
+        token_hash=hash_link_token(token),
         user_id=alice_id,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
         pending_email="alice@elsewhere.org",
