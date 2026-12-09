@@ -4190,6 +4190,11 @@ class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     api_key: str = Field(..., min_length=1, max_length=4096)
     api_key_label: str | None = Field(None, max_length=255)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
+    #: The signed-in administrator's password, confirming the new provider: its
+    #: Base URL receives the requests routed to it and the key stored for it.
+    #: Empty when an authenticator code or a fresh single sign-on confirms
+    #: instead.
+    password: str | None = Field(None, max_length=1024)
 
 
 class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]

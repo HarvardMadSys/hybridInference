@@ -17,9 +17,9 @@ sends up to two cards to the configured Slack or WeCom channel
 * **Dangerous administrator actions** (``admin_dangerous_action``): an audited
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
   role it did not have, a change to a setting in :data:`SENSITIVE_SETTINGS`
-  or to a secret one, or an experiment started or widened, or experiments
-  turned on or their limits raised, by an administrator or the admin token.
-  Refused attempts count too.
+  or to a secret one, a model created or a route pointed at a new target, or
+  an experiment started or widened, or experiments turned on or their limits
+  raised, by an administrator or the admin token. Refused attempts count too.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -121,12 +121,21 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "provider_definition.create": "added a provider definition",
     "provider_definition.update": "changed a provider definition",
     "provider_definition.delete": "deleted a provider definition",
+    # Where a model's requests, and the provider's keys with them, are sent.
+    "routing.provider_routes.update": "pointed a catalog route at a new target",
+    "routing.provider_routes.candidate.create": "added a route to a model",
     "alerts.mute": "muted an alert type",
     "alerts.snooze": "snoozed all alerts",
     "login_events.purge": "purged sign-in records",
     "auth_blocks.clear": "lifted an auth-failure block",
     "system.restart": "restarted the gateway",
 }
+
+#: Route saves that are dangerous when they send a model's requests somewhere:
+#: a new model's first route, and an edit that changed a route's target (its
+#: audit row says ``verified``, as the save checked the new target first).
+_MODEL_CREATE = "routing.provider_routes.model.create"
+_ROUTE_EDIT = "routing.provider_routes.candidate.update"
 
 #: Experiment saves and global setting changes, dangerous when they run more of
 #: users' requests in shadow (``serving.servers.routers.admin.experiments``).
@@ -293,6 +302,10 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
         if details.get("previous_role") == role:
             return None
         return f"gave an account the {role} role"
+    if action == _MODEL_CREATE:
+        return "created a model with a route to its target"
+    if action == _ROUTE_EDIT and details.get("verified") is True:
+        return "pointed a route at a new target"
     if action in _EXPERIMENT_SAVES:
         # A save that runs more of users' requests in shadow, or runs something
         # new; one that narrows an experiment, or edits a stopped one, is routine.

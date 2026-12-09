@@ -375,7 +375,13 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('API key'), { target: { value: SECRET } });
     }
 
-    it('probes directly, then adds the provider on Add provider, with no confirmation', async () => {
+    function confirmWithPassword() {
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+    }
+
+    it('probes directly, then adds the provider on Add provider, confirmed with the password', async () => {
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
       vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'new_co' });
       await fillAddForm();
@@ -399,6 +405,14 @@ describe('ProviderOverviewTab', () => {
 
       expect(createProviderDefinition).not.toHaveBeenCalled();
 
+      // Its Base URL receives requests and the key: the administrator's password confirms it.
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Enter your password to add this provider.',
+      );
+      expect(createProviderDefinition).not.toHaveBeenCalled();
+
+      confirmWithPassword();
       fireEvent.click(screen.getByRole('button', { name: 'Add' }));
       expect(screen.queryByRole('dialog')).toBeNull();
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
@@ -412,6 +426,7 @@ describe('ProviderOverviewTab', () => {
             api_key: SECRET,
             api_key_label: null,
             probe_model_id: 'm-1',
+            password: 'admin-password',
           },
         ],
       ]);
@@ -430,6 +445,7 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
+      confirmWithPassword();
       fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const adding = screen.getByRole('button', { name: 'Adding…' });
@@ -453,6 +469,7 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
+      confirmWithPassword();
       fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const alert = await screen.findByRole('alert');

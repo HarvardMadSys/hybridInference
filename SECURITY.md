@@ -43,9 +43,10 @@ API keys and sign administrator tokens, so protect database access and backups.
 - The same confirmation guards changing or resetting those settings on the
   Settings tab, raising an account's role, creating an API key for another
   account, changing who may use a model, changing the sign-up allowlist or the
-  tiers a provider key serves, deleting a built-in provider (which takes its
-  routes out of the model catalog), and muting the administrator-activity
-  alerts.
+  tiers a provider key serves, adding a custom provider (its base URL receives
+  the requests routed to it and the key stored for it), deleting a built-in
+  provider (which takes its routes out of the model catalog), and muting the
+  administrator-activity alerts.
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#on-the-settings-tab)).

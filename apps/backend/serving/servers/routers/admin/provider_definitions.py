@@ -979,13 +979,23 @@ async def probe_provider_definition(
     status_code=201,
 )
 async def create_provider_definition(
+    request: Request,
     payload: CreateProviderDefinitionRequest,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
     services=Depends(get_services),
 ) -> ProviderDefinitionItem:
-    """Create a custom OpenAI-compatible provider and its initial key."""
+    """Create a custom OpenAI-compatible provider and its initial key.
+
+    The new provider's Base URL becomes a destination: for the requests a route
+    sends to the provider, and for the key stored with it. The signed-in
+    administrator therefore confirms it (:func:`ask_then_confirm_administrator`),
+    after every other check, so a request refused for another reason spends no
+    sign-in attempt, and before the probe, so nothing is sent unconfirmed.
+    ``ADMIN_TOKEN`` cannot confirm and is refused; a refused confirmation is
+    audited as a failed ``provider_definition.create``.
+    """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not configured")
     if payload.adapter_kind not in SELF_SERVE_ADAPTER_KINDS:
@@ -1006,6 +1016,21 @@ async def create_provider_definition(
 
     cleaned_base_url = await _validate_base_url(payload.default_base_url)
     _strip_chat_completions(cleaned_base_url)
+    await _confirm_recording_refusal(
+        request,
+        op_store,
+        payload.password,
+        action="Adding a provider whose Base URL receives requests and the key stored for it",
+        actor=actor,
+        audited_as="provider_definition.create",
+        provider=provider,
+        details={
+            "provider": provider,
+            "display_name": display_name,
+            "adapter_kind": payload.adapter_kind,
+            "default_base_url": cleaned_base_url,
+        },
+    )
     await _probe_openai_compat(
         default_base_url=cleaned_base_url,
         api_key=payload.api_key,

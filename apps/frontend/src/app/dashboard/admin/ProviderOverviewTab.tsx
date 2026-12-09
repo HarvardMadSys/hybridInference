@@ -131,6 +131,10 @@ interface AddProviderModalProps {
 function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
   const toast = useAccountToast();
   const writes = useConfirmAction();
+  // The new provider's Base URL receives requests and its key: the administrator confirms it.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [displayName, setDisplayName] = useState('');
   const [provider, setProvider] = useState('');
   const [providerTouched, setProviderTouched] = useState(false);
@@ -168,6 +172,7 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     setProbeModelId('');
     resetProbe();
     setSaveError(null);
+    password.current = '';
   }, []);
 
   useEffect(() => {
@@ -205,11 +210,16 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
     }
   };
 
-  // The probe has checked the form, so Add provider writes it at once; a failure
-  // stays in the form with the typed key masked out.
+  // The probe has checked the form, so Add provider writes it at once, with the
+  // confirmation; a failure stays in the form with the typed key masked out.
   const onSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSave) return;
+    const given = password.current;
+    if (!given && !withoutPassword) {
+      setSaveError('Enter your password to add this provider.');
+      return;
+    }
     const payload = {
       provider: provider.trim(),
       display_name: displayName.trim(),
@@ -218,13 +228,17 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
       api_key: apiKey.trim(),
       api_key_label: apiKeyLabel.trim() || null,
       probe_model_id: probeModelId.trim(),
+      // Sent with the provider, so the gateway need not ask: '' when a code or a
+      // fresh single sign-on confirms instead of the password.
+      password: withoutPassword ? '' : given,
     };
     setSaveError(null);
     const failure = await writes.perform({
       run: async () => {
-        await createProviderDefinition(payload).catch((err: unknown) => {
+        await spendSso(() => createProviderDefinition(payload)).catch((err: unknown) => {
           throw new Error(withoutSecret(getErrorMessage(err), payload.api_key));
         });
+        password.current = '';
         toast.success('Provider added');
         await onCreated();
         onClose();
@@ -379,6 +393,13 @@ function AddProviderModal({ open, onClose, onCreated }: AddProviderModalProps) {
                 )}
               </div>
             )}
+            <div className="space-y-1">
+              <p className="text-[12px] text-gray-700">
+                Requests routed to this provider, and the API key stored for it, go to its Base URL.
+                {withoutPassword ? null : ' Confirm adding it with your password.'}
+              </p>
+              <ReauthPassword valueRef={password} label="Your password" />
+            </div>
             {saveError ? (
               <p
                 className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-600 [overflow-wrap:anywhere]"

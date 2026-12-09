@@ -226,9 +226,11 @@ errors, cache hits and throughput.
 Credentials are write-only. Built-in adapter kinds, catalog-owned provider
 names and the names of providers whose keys come from the environment
 (`deepseek`, which `DEEPSEEK_API_KEY` serves, for example) are reserved, so a
-custom provider is never handed the gateway's own keys. Deleting a built-in
-provider takes its routes out of the model catalog, so it asks you to confirm
-first, with a code, your password or a new single sign-on.
+custom provider is never handed the gateway's own keys. Adding a custom
+provider, whose Base URL then receives the requests routed to it and the key
+stored for it, and deleting a built-in provider, which takes its routes out of
+the model catalog, ask you to confirm first, with a code, your password or a new
+single sign-on.
 
 Editing a built-in provider, one the catalog or the gateway declares or that
 only routes added in **Routing** use, renames it in every Admin view. Every

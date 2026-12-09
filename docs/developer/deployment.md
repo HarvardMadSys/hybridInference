@@ -517,7 +517,8 @@ and sends up to two cards, each an alert type you can mute on its own:
   revealing an API key, exporting request logs or reading a batch's prompts,
   downloading or restoring
   a configuration backup, adding, removing or changing provider keys and
-  definitions, muting or snoozing alerts, purging sign-in records, lifting an
+  definitions, creating a model, adding a route or pointing one at a new
+  target, muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend, giving an account the admin or
   internal role, starting an experiment or widening what one runs, and
   turning experiments on or raising their limits. Changing a setting that

@@ -247,6 +247,39 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "routing.provider_routes.update",
+            {"model_id": "m", "new_endpoint_id": "m:mirror-api"},
+            "pointed a catalog route at a new target",
+        ),
+        (
+            "routing.provider_routes.candidate.create",
+            {"model_id": "m", "endpoint_id": "m:mirror-api"},
+            "added a route to a model",
+        ),
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "admin"},
+            "created a model with a route to its target",
+        ),
+        (
+            "routing.provider_routes.candidate.update",
+            {"model_id": "m", "verified": True},
+            "pointed a route at a new target",
+        ),
+        # A weight, limit or deployment edit keeps where the route sends requests.
+        ("routing.provider_routes.candidate.update", {"model_id": "m", "verified": False}, None),
+        ("routing.provider_routes.candidate.update", None, None),
+        ("routing.provider_routes.capabilities.update", {"model_id": "m"}, None),
+    ],
+)
+def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key", "site_update_create"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None

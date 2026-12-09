@@ -4668,6 +4668,13 @@ interface CreateProviderDefinitionPayload extends ProbeProviderDefinitionPayload
   display_name: string;
   adapter_kind: ProviderDefinitionAdapterKind;
   api_key_label?: string | null;
+  /**
+   * The administrator's password, confirming the new provider: its Base URL
+   * receives the requests routed to it and the key stored for it. `''` when a
+   * code or a fresh sign-on confirms instead; without one the gateway asks first
+   * (`ADMIN_CONFIRMATION_REQUIRED`).
+   */
+  password?: string;
 }
 
 export interface UpdateProviderDefinitionPayload {
