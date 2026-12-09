@@ -1312,18 +1312,27 @@ async def _account_quotas(
 
     The account's quotas are stored on each of its API keys (any live one
     answers, :meth:`get_quota_context_for_user`). An account with no live key
-    has none stored, so it gets what its first key would: its role's default
-    daily quota and no monthly quota -- not the far larger default that a key
-    row with no quota stands for. Either way its user tags' quotas hold it
-    (:func:`serving.user_tags.apply_tag_quotas`): the lookup folds them in, and
-    the role default is held to the ones *user*'s row carries.
+    -- its owner revoked them, an administrator revoked, suspended or deleted
+    them, or they expired -- is held to the quota the account records, the
+    one its next key would take
+    (:meth:`~serving.storage.base.OperationalStore.get_account_quota`):
+    losing its keys never lifts a limit an administrator set. A daily quota
+    the record leaves NULL is read as its keys read it, the store's default,
+    while the account holds key rows. Only an account with neither a daily
+    quota recorded nor a key -- one that never held a key -- gets what its
+    first key would: its role's default daily quota, not the far larger
+    default that a key row with no quota stands for. Either way its user
+    tags' quotas hold it (:func:`serving.user_tags.apply_tag_quotas`): the
+    lookup folds them in, and the recorded quota or the role default is held
+    to the ones *user*'s row carries.
 
     The last element is the organization the account is a member of, as the
     columns an identity carries it in (:data:`serving.organizations.ORGANIZATION_COLUMNS`),
-    empty for an account in none. The monthly quota of a member is the lower
-    of the account's own and what its organization has for it (the limit it
-    set for the member, else its default): from the same row for an account
-    with a key, read on its own for one without -- an administrator of the
+    empty for an account in none. The monthly quota is the account's own --
+    the recorded one, for an account with no live key -- and for a member the
+    lower of that and what its organization has for it (the limit it set for
+    the member, else its default): from the same row for an account with a
+    key, read on its own for one without -- an administrator of the
     organization sets a limit for a member that has no key too.
     """
     rows = await op_store.get_quota_context_for_user(user["id"])
@@ -1336,26 +1345,38 @@ async def _account_quotas(
             quota.native_limit(row, "quota_monthly_cost_amount", "quota_monthly_cost_usd"),
             organizations.columns_of(row),
         )
+    record = await op_store.get_account_quota(user["id"])
     scope = await organizations.spend_scope_of(op_store, user["id"]) or {}
-    # Imported here: the router imports this module.
-    from serving.config.runtime_settings import get_runtime_settings_instance
-    from serving.servers.routers.user_routes import get_default_daily_quota_for_role
+    if record is not None and (
+        record.get("quota_daily_cost_usd") is not None or record.get("has_key")
+    ):
+        # The daily quota a key added now would take (``create_key`` with
+        # ``inherit_account_quota``): NULL, the store's default, when the
+        # account's keys carry no quota.
+        daily = record.get("quota_daily_cost_usd")
+        daily_amount = quota.native_limit(record, "quota_daily_cost_amount", "quota_daily_cost_usd")
+    else:
+        # Imported here: the router imports this module.
+        from serving.config.runtime_settings import get_runtime_settings_instance
+        from serving.servers.routers.user_routes import get_default_daily_quota_for_role
 
-    try:
-        runtime_settings = get_runtime_settings_instance()
-    except RuntimeError:
-        runtime_settings = None
-    role = user.get("role") or "free"
-    daily = await get_default_daily_quota_for_role(role, runtime_settings)
+        try:
+            runtime_settings = get_runtime_settings_instance()
+        except RuntimeError:
+            runtime_settings = None
+        role = user.get("role") or "free"
+        daily = await get_default_daily_quota_for_role(role, runtime_settings)
+        daily_amount = get_accounting_policy().from_usd(daily)
+    # The account's own monthly quota, and for a member its organization's
+    # limit (which already counts the record, but not a revoked key's copy):
+    # the lower holds.
+    monthly, monthly_amount = _lowest_monthly_quota(record or {}, scope)
     held = apply_tag_quotas(
         {
             "quota_daily_cost_usd": daily,
-            "quota_daily_cost_amount": get_accounting_policy().from_usd(daily),
-            # The organization's limit for the member, if any.
-            "quota_monthly_cost_usd": scope.get("quota_monthly_cost_usd"),
-            "quota_monthly_cost_amount": quota.native_limit(
-                scope, "quota_monthly_cost_amount", "quota_monthly_cost_usd"
-            ),
+            "quota_daily_cost_amount": daily_amount,
+            "quota_monthly_cost_usd": monthly,
+            "quota_monthly_cost_amount": monthly_amount,
             TAG_QUOTA_DAILY_KEY: user.get(TAG_QUOTA_DAILY_KEY),
             TAG_QUOTA_MONTHLY_KEY: user.get(TAG_QUOTA_MONTHLY_KEY),
         }
@@ -1367,6 +1388,23 @@ async def _account_quotas(
         held["quota_monthly_cost_amount"],
         organizations.columns_of(scope),
     )
+
+
+def _lowest_monthly_quota(*rows: dict[str, Any]) -> tuple[Any, Decimal | None]:
+    """The lowest monthly quota *rows* hold, ``(usd, native amount)``; ``(None, None)`` for none.
+
+    Compared in the ledger currency, a row without its native amount read at
+    the fixed rate (:func:`serving.quota.native_limit`); a row whose quota is
+    NULL sets none.
+    """
+    lowest: tuple[Any, Decimal | None] = (None, None)
+    for row in rows:
+        amount = quota.native_limit(row, "quota_monthly_cost_amount", "quota_monthly_cost_usd")
+        if amount is None or (lowest[1] is not None and lowest[1] <= amount):
+            continue
+        usd = row.get("quota_monthly_cost_usd")
+        lowest = (get_accounting_policy().to_usd(amount) if usd is None else usd, amount)
+    return lowest
 
 
 # The only routes an agent-job token may reach. An allowlist rather than a

@@ -654,6 +654,10 @@ class CachedOperationalStore(OperationalStore):
         """Delegate to wrapped store."""
         return await self._store.get_account_budget_amounts(user_id)
 
+    async def get_account_quota(self, user_id: str) -> Row | None:
+        """Delegate to wrapped store; never cached, so a changed quota holds at once."""
+        return await self._store.get_account_quota(user_id)
+
     async def update_key_settings(
         self, account_id: str, key_prefix: str, changes: dict[str, Any]
     ) -> tuple[Row, Row] | None:

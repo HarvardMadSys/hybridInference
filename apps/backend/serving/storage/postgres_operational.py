@@ -1248,6 +1248,7 @@ REQUEST_PATH_READS = (
     "get_key_spend",
     "session_is_live",
     "get_quota_context_for_user",
+    "get_account_quota",
     "get_agent_grant",
     "get_setting",
     "get_model_visibility_override",
@@ -3110,6 +3111,17 @@ class PostgresOperationalStore(
         return (
             daily if daily is not None else policy.from_usd(quota.DEFAULT_DAILY_QUOTA_USD)
         ), monthly
+
+    async def get_account_quota(self, user_id: str) -> Row | None:
+        """The account's recorded quota, the one its next key takes; None when it has none.
+
+        :data:`ACCOUNT_QUOTA_SOURCE_SQL`'s row, with ``has_key``: the
+        ``account_quotas`` record, else the copy on the account's keys,
+        revoked ones included. A request-path read (:data:`REQUEST_PATH_READS`).
+        """
+        async with self._request_connection() as conn:
+            row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
+        return dict(row) if row is not None else None
 
     async def count_project_keys(self, project_id: str) -> int:
         """Count active keys attached to a project."""

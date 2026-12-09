@@ -1184,6 +1184,26 @@ class OperationalStore(ABC):
         """:meth:`get_account_budgets` in the native ledger amount."""
         raise NotImplementedError
 
+    async def get_account_quota(self, user_id: str) -> Row | None:
+        """The quota the account records, the one its next key takes; None for none.
+
+        For spending on an account that holds no live key -- a request made on
+        its behalf (``X-On-Behalf-Of``) or from the console playground -- which
+        no key lookup answers for (:meth:`get_quota_context_for_user`): its
+        recorded quota holds it all the same, so revoking, suspending or
+        deleting its keys, or letting them expire, never lifts a limit an
+        administrator set.
+
+        The row has ``quota_daily_cost_usd`` and ``quota_monthly_cost_usd``
+        with their native ``*_amount`` beside them (a NULL monthly quota is
+        none), and ``has_key``: whether the account holds a key row at all,
+        revoked ones included. A NULL daily quota with ``has_key`` is the one
+        its keys carry, the store's default; without it nothing has set one.
+        None for an account with no record and no key row, and from a store
+        that keeps none.
+        """
+        return None
+
     @abstractmethod
     async def update_key_settings(
         self, account_id: str, key_prefix: str, changes: dict[str, Any]

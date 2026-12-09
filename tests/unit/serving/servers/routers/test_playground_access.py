@@ -370,6 +370,39 @@ async def test_an_over_quota_user_is_refused_in_every_format() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_user_whose_keys_are_gone_is_held_to_the_quota_their_account_records() -> None:
+    """Revoking every key leaves an administrator's $0 a day, not the role's default."""
+    deployment = _Deployment()
+    store = _Store(
+        live_key=False,
+        account_quota={
+            "quota_daily_cost_usd": 0.0,
+            "quota_monthly_cost_usd": None,
+            "has_key": True,
+        },
+    )
+    async with _client(deployment, INTERNAL, store=store) as client:
+        chat = await _chat(client, "open-model")
+        responses = await _responses(client, "open-model", stream=True)
+        messages = await _messages(client, "open-model", stream=True)
+
+    assert (chat.status_code, responses.status_code, messages.status_code) == (429, 429, 429)
+    assert chat.json()["detail"]["quota_usd"] == 0.0
+    assert deployment.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_user_who_never_held_a_key_gets_their_roles_default_quota() -> None:
+    deployment = _Deployment()
+    store = _Store(live_key=False, account_quota=None)
+    async with _client(deployment, INTERNAL, store=store) as client:
+        response = await _chat(client, "open-model")
+
+    assert response.status_code == 200
+    assert deployment.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_the_playground_bills_the_session_user() -> None:
     """A chat turn's cost is recorded against the signed-in user, with no API key."""
     deployment = _Deployment()

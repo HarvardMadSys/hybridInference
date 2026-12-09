@@ -439,6 +439,56 @@ async def test_the_grant_quota_lookup_answers_with_one_row_per_account(keys):
     assert [str(row["quota_daily_cost_usd"]) for row in rows] == ["12.0000"]
 
 
+def _recorded(row: dict[str, Any] | None) -> tuple[Any, ...] | None:
+    """An account's recorded quota as ``get_account_quota`` answers it."""
+    if row is None:
+        return None
+    return tuple(
+        row[column]
+        for column in (
+            "quota_daily_cost_usd",
+            "quota_monthly_cost_usd",
+            "quota_daily_cost_amount",
+            "quota_monthly_cost_amount",
+            "has_key",
+        )
+    )
+
+
+async def test_the_recorded_account_quota_outlives_the_keys(keys):
+    """What an account without a live key is held to: the quota its next key takes."""
+    store, _pool = keys
+    user = "u-admkey-rec"
+    await _user(store, user)
+    never_held_a_key = await store.get_account_quota(user)
+    await _create(store, user, "rec-first", quota_daily_cost_usd=100.0, inherit_account_quota=True)
+    await store.update_key(user, quota_daily_cost_usd=2, quota_monthly_cost_usd=20)
+
+    await store.revoke_key(user)
+    revoked = await store.get_account_quota(user)
+    await store.revoke_key(user, hard_delete=True)
+    deleted = await store.get_account_quota(user)
+
+    assert never_held_a_key is None
+    # In USD and in the ledger's amounts (USD here).
+    assert _recorded(revoked) == (2, 20, 2, 20, True)
+    # With every key row gone, the account's record still holds it.
+    assert _recorded(deleted) == (2, 20, 2, 20, False)
+
+
+async def test_without_a_record_the_last_revoked_keys_copy_is_the_account_quota(keys):
+    store, pool = keys
+    user = "u-admkey-copy"
+    await _user(store, user)
+    await _key(pool, user, "copy-old", "revoked")
+    await _set_quota(pool, "copy-old", "3.0000", "30.0000")
+
+    recorded = _recorded(await store.get_account_quota(user))
+
+    assert recorded is not None
+    assert (recorded[0], recorded[1], recorded[4]) == (3, 30, True)
+
+
 # --- several keys per account ------------------------------------------------
 
 

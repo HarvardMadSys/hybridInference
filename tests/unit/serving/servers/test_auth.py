@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -687,7 +688,9 @@ async def test_on_behalf_of_trusted_service_key_attributes_to_target(
     assert result["api_key_id"] is None
 
 
-def _on_behalf_store(mock_op_store, *, quota_rows, spent_today=0.0, spent_month=0.0):
+def _on_behalf_store(
+    mock_op_store, *, quota_rows, spent_today=0.0, spent_month=0.0, account_quota=None
+):
     mock_op_store.get_auth_context_by_key_hash.return_value = _service_account_ctx()
     mock_op_store.get_user_by_id = AsyncMock(
         return_value={
@@ -700,6 +703,9 @@ def _on_behalf_store(mock_op_store, *, quota_rows, spent_today=0.0, spent_month=
         }
     )
     mock_op_store.get_quota_context_for_user = AsyncMock(return_value=quota_rows)
+    # The quota the account records, read when no live key answers for it:
+    # None for an account that never held a key.
+    mock_op_store.get_account_quota = AsyncMock(return_value=account_quota)
     mock_op_store.get_user_cost_today = AsyncMock(return_value=spent_today)
     mock_op_store.get_user_cost_period = AsyncMock(return_value=spent_month)
     return mock_op_store
@@ -803,27 +809,71 @@ async def test_on_behalf_of_stops_at_the_end_users_monthly_quota(
     store.get_user_cost_period.assert_awaited_once_with("end-user-1", "month")
 
 
-@pytest.mark.asyncio
-async def test_on_behalf_of_a_keyless_account_gets_its_roles_default_quota(
-    monkeypatch, mock_op_store, mock_ls
-):
-    """No key, so no stored quota: the one its first key would get, not $1000."""
+def _role_default(monkeypatch, daily: float) -> list[str]:
+    """Make *daily* every role's default daily quota; return the roles it was asked for."""
     from serving.servers.routers import user_routes
 
     seen: list[str] = []
 
     async def role_default(role, runtime_settings):
         seen.append(role)
-        return 3
+        return daily
 
     monkeypatch.setattr(user_routes, "get_default_daily_quota_for_role", role_default)
-    store = _on_behalf_store(mock_op_store, quota_rows=[], spent_today=1.0)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_an_account_that_never_held_a_key_gets_its_roles_default_quota(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """No key and no recorded quota: the one its first key would get, not $1000."""
+    seen = _role_default(monkeypatch, 3)
+    store = _on_behalf_store(mock_op_store, quota_rows=[], spent_today=1.0, account_quota=None)
 
     result = await _on_behalf(monkeypatch, store, mock_ls)
 
     assert seen == ["free"]
     assert result["quota_daily_cost_usd"] == 3.0
     assert result["quota_remaining_cost_usd"] == 2.0
+    store.get_account_quota.assert_awaited_once_with("end-user-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spent_today", "spent_month", "window"),
+    [(2.0, 2.0, "day"), (0.5, 6.0, "month")],
+    ids=["daily", "monthly"],
+)
+async def test_on_behalf_of_an_account_whose_keys_are_gone_it_keeps_its_recorded_quota(
+    monkeypatch, mock_op_store, mock_ls, spent_today, spent_month, window
+):
+    """Revoking every key leaves the quota an administrator set: the one a new key would take.
+
+    Not the role's default ($100 here), with no monthly quota at all.
+    """
+    seen = _role_default(monkeypatch, 100)
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[],
+        spent_today=spent_today,
+        spent_month=spent_month,
+        account_quota={
+            "quota_daily_cost_usd": Decimal("1.0000"),
+            "quota_monthly_cost_usd": Decimal("5.0000"),
+            "quota_daily_cost_amount": Decimal("1.0000"),
+            "quota_monthly_cost_amount": Decimal("5.0000"),
+            "has_key": True,
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls)
+
+    assert exc.value.status_code == 429
+    assert (exc.value.detail["scope"], exc.value.detail["window"]) == ("account", window)
+    assert exc.value.detail["quota_usd"] == (1.0 if window == "day" else 5.0)
+    assert seen == []
 
 
 @pytest.mark.asyncio

@@ -90,15 +90,34 @@ class _Deployment:
 
 
 class _Store:
-    """The store surface the playground's quota gate and spend ledger use."""
+    """The store surface the playground's quota gate and spend ledger use.
 
-    def __init__(self, *, daily_quota: float = 100.0, spent_today: float = 0.0) -> None:
+    The account holds a live key carrying ``daily_quota``, unless ``live_key`` is
+    False: then no key answers for it, and the quota it records,
+    ``account_quota`` (None: it never held a key), holds it.
+    """
+
+    def __init__(
+        self,
+        *,
+        daily_quota: float = 100.0,
+        spent_today: float = 0.0,
+        live_key: bool = True,
+        account_quota: dict[str, Any] | None = None,
+    ) -> None:
         self.daily_quota = daily_quota
         self.spent_today = spent_today
+        self.live_key = live_key
+        self.account_quota = account_quota
         self.increments: list[dict[str, Any]] = []
 
     async def get_quota_context_for_user(self, user_id: str) -> list[dict[str, Any]]:
+        if not self.live_key:
+            return []
         return [{"quota_daily_cost_usd": self.daily_quota, "quota_monthly_cost_usd": None}]
+
+    async def get_account_quota(self, user_id: str) -> dict[str, Any] | None:
+        return self.account_quota
 
     async def get_user_preferences(self, user_id: str) -> dict[str, Any]:
         """The playground reads the models that are off for the account; none here."""
