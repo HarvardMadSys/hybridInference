@@ -43,6 +43,16 @@ Connect identity providers; SAML and CAS are not supported.
    to a domain that covers both. Two ports on `localhost` are one host for
    cookies.
 
+   No other host of the site may set these cookies: one that could would
+   finish its own sign-in in someone else's browser. Behind HTTPS
+   (`COOKIE_SECURE` on) their names take the `__Host-` prefix, which a browser
+   accepts only from the host itself. With `COOKIE_DOMAIN` they take
+   `__Secure-`, which every host under that domain can set, so name a domain
+   whose every host you trust. A callback that carries one of these cookies
+   more than once completes nothing and ends as **The sign-in took too long**.
+   So, once, does a sign-in still in progress when the gateway is upgraded to
+   these names.
+
 The sign-in page shows **Log in with SSO** once the provider is saved; until the
 secret is stored and the gateway restarted, it reports that single sign-on is
 unavailable. A user enters their work or school email and is sent to the

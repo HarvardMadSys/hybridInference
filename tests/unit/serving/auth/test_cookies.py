@@ -9,12 +9,15 @@ from starlette.responses import Response
 from serving.auth.cookies import (
     HOST_PREFIX,
     SECURE_PREFIX,
+    CookieScope,
     cookie_values,
     expire_every_copy,
+    gateway_cookie_scope,
     only_cookie,
     prefix_of,
     unprefixed,
 )
+from serving.config.settings import get_settings
 
 
 def _request(*cookie_headers: str, path: str = "/auth/refresh", **headers: str) -> Request:
@@ -130,3 +133,25 @@ def test_a_host_prefixed_cookie_has_one_place():
     assert "domain" not in cookie
     # A browser takes a prefixed cookie, even an expired one, only when Secure.
     assert "secure" in cookie
+
+
+@pytest.mark.parametrize(
+    ("secure", "domain", "expected"),
+    [
+        # Only the host itself can set a __Host- cookie, and only on /.
+        (True, None, CookieScope(HOST_PREFIX, "/", None, True)),
+        (True, "", CookieScope(HOST_PREFIX, "/", None, True)),
+        # Every host under the domain can set a __Secure- one.
+        (True, "example.org", CookieScope(SECURE_PREFIX, "/auth/sso", "example.org", True)),
+        # Over plain HTTP a browser would accept neither prefix.
+        (False, None, CookieScope("", "/auth/sso", None, False)),
+        (False, "example.org", CookieScope("", "/auth/sso", "example.org", False)),
+    ],
+)
+def test_a_gateway_cookie_takes_the_strongest_prefix_the_settings_allow(
+    monkeypatch, secure, domain, expected
+):
+    monkeypatch.setattr(get_settings(), "cookie_secure", secure)
+    monkeypatch.setattr(get_settings(), "cookie_domain", domain)
+
+    assert gateway_cookie_scope("/auth/sso") == expected

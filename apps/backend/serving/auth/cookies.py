@@ -22,10 +22,13 @@ Two defences, used together:
 from __future__ import annotations
 
 import ipaddress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from starlette.requests import cookie_parser
+
+from serving.config.settings import get_settings
 
 if TYPE_CHECKING:
     from fastapi import Request, Response
@@ -72,6 +75,34 @@ def only_cookie(request: Request, name: str) -> str | None:
     """
     values = cookie_values(request, name)
     return values[0] if len(values) == 1 else None
+
+
+@dataclass(frozen=True)
+class CookieScope:
+    """Where one of the gateway's own cookies is kept, and the prefix of its name."""
+
+    prefix: str
+    path: str
+    domain: str | None
+    secure: bool
+
+
+def gateway_cookie_scope(path: str) -> CookieScope:
+    """The scope of a cookie the gateway sets for its own routes, such as single sign-on's.
+
+    ``__Host-`` wherever the deployment allows it, that is with Secure cookies
+    (``COOKIE_SECURE``) and no ``COOKIE_DOMAIN``. That prefix needs ``Path=/``,
+    so *path* applies only otherwise. With ``COOKIE_DOMAIN``, ``__Secure-``:
+    every host under that domain can then set the cookie. Over plain http
+    (``COOKIE_SECURE`` off, a local run) a browser would accept neither
+    prefix, so the name has none.
+    """
+    settings = get_settings()
+    if not settings.cookie_secure:
+        return CookieScope("", path, settings.cookie_domain or None, False)
+    if settings.cookie_domain:
+        return CookieScope(SECURE_PREFIX, path, settings.cookie_domain, True)
+    return CookieScope(HOST_PREFIX, "/", None, True)
 
 
 def _addressed_hosts(request: Request) -> set[str]:

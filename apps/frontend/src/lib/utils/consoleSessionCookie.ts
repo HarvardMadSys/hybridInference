@@ -38,25 +38,40 @@ function unprefixed(name: string): string {
 /**
  * The gateway's other cookies on this origin, each named after the session
  * cookie without its prefix (serving/auth/cookies.py): the device cookie
- * (serving/utils/device_cookie.py).
+ * (serving/utils/device_cookie.py) and single sign-on's flow and link cookies
+ * (serving/servers/routers/sso_routes.py). Those take `__Host-` or `__Secure-`
+ * as the deployment's cookie settings allow, which the console cannot see, so
+ * every spelling is listed.
  */
 function gatewayCookieNames(): string[] {
-  return [...new Set(['refresh_token', unprefixed(configuredSessionName())])].map(
-    (stem) => `${stem}_device`,
-  );
+  const names: string[] = [];
+  for (const stem of new Set(['refresh_token', unprefixed(configuredSessionName())])) {
+    names.push(`${stem}_device`);
+    for (const prefix of ['', ...NAME_PREFIXES]) {
+      for (const purpose of ['login', 'reauth', 'link']) {
+        names.push(`${prefix}${stem}_sso_flow_${purpose}`);
+      }
+      names.push(`${prefix}${stem}_sso_link`);
+    }
+  }
+  return names;
 }
 
-/** Return a Cookie header without the console session, or null if nothing remains. */
+/**
+ * Return a Cookie header without the console session and the gateway's other
+ * cookies, or null if nothing remains. Single sign-on's are kept on `/` where
+ * the deployment allows `__Host-`, so they reach the proxied apps as well.
+ */
 export function withoutConsoleSession(cookie: string | null): string | null {
   if (!cookie) return null;
-  const consoleSessions = consoleSessionCookieNames();
+  const gatewayCookies = new Set([...consoleSessionCookieNames(), ...gatewayCookieNames()]);
   const kept = cookie
     .split(';')
     .map((part) => part.trim())
     .filter((part) => {
       const separator = part.indexOf('=');
       const name = (separator === -1 ? part : part.slice(0, separator)).trim();
-      return part.length > 0 && !consoleSessions.has(name);
+      return part.length > 0 && !gatewayCookies.has(name);
     });
   return kept.length > 0 ? kept.join('; ') : null;
 }

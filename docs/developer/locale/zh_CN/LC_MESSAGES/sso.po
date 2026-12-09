@@ -96,6 +96,22 @@ msgstr ""
 
 #: ../developer/sso.md:46
 msgid ""
+"No other host of the site may set these cookies: one that could would finish "
+"its own sign-in in someone else's browser. Behind HTTPS (`COOKIE_SECURE` "
+"on) their names take the `__Host-` prefix, which a browser accepts only "
+"from the host itself. With `COOKIE_DOMAIN` they take `__Secure-`, which "
+"every host under that domain can set, so name a domain whose every host "
+"you trust. A callback that carries one of these cookies more than once completes "
+"nothing and ends as **The sign-in took too long**. So, once, does a sign-in "
+"still in progress when the gateway is upgraded to these names."
+msgstr ""
+"站点的任何其他主机都不能设置这些 cookie：能设置它们的主机，就能在别人的浏览器里完成它自己发起的登录。在 HTTPS 之后（`COOKIE_SECURE` "
+"开启），它们的名字带 `__Host-` 前缀，浏览器只接受本主机设置的这种 cookie。设置了 `COOKIE_DOMAIN` 时，它们带 "
+"`__Secure-` 前缀，该域下的每个主机都能设置，因此只应填写其下每个主机都可信的域。回调若携带其中某个 cookie 超过一份，就什么也"
+"不完成，并以 **登录已超时** 结束。网关升级到这些名字时仍在进行中的登录，也会这样结束一次。"
+
+#: ../developer/sso.md:46
+msgid ""
 "The sign-in page shows **Log in with SSO** once the provider is saved; "
 "until the secret is stored and the gateway restarted, it reports that "
 "single sign-on is unavailable. A user enters their work or school email "

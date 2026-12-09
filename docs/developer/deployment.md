@@ -122,6 +122,11 @@ default stays `refresh_token`, so an upgrade signs nobody out. The device
 cookie (see [The first admin account](#the-first-admin-account)) keeps its name
 without the prefix, because it lives on `/auth`, a path `__Host-` forbids.
 
+Single sign-on's cookies take a prefix of their own, whatever the session
+cookie is called: `__Host-` behind HTTPS without `COOKIE_DOMAIN`, and
+`__Secure-` with it, which every host under that domain can set. See step 6 of
+[Connect a provider](sso.md#connect-a-provider).
+
 ### Splitting inference traffic at the entry
 
 By default every request goes through the console, so a release or restart of

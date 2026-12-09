@@ -329,6 +329,17 @@ msgstr ""
 "默认值仍是 `refresh_token`，所以升级不会让任何人退出登录。设备 cookie（见[第一个管理员账号](#the-first-admin-account)）"
 "沿用不带前缀的名字，因为它位于 `/auth`，而 `__Host-` 不允许这个路径。"
 
+#: ../developer/deployment.md:116
+msgid ""
+"Single sign-on's cookies take a prefix of their own, whatever the session "
+"cookie is called: `__Host-` behind HTTPS without `COOKIE_DOMAIN`, and `__Secure-` "
+"with it, which every host under that domain can set. See step 6 of [Connect "
+"a provider](sso.md#connect-a-provider)."
+msgstr ""
+"单点登录的 cookie 有自己的名字前缀，与会话 cookie 叫什么无关：在 HTTPS 之后为 `__Host-`；设置了 `COOKIE_DOMAIN` "
+"时则为 `__Secure-`，该域下的每个主机都能设置后者。参见[对接一个身份提供方](sso.md#connect-a-provider)的"
+"第 6 步。"
+
 #: ../developer/deployment.md:85
 msgid "Splitting inference traffic at the entry"
 msgstr "在入口分流推理流量"

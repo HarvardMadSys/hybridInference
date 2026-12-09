@@ -49,6 +49,24 @@ describe('scopeProxiedSetCookie', () => {
     );
   });
 
+  // Single sign-on's cookies take __Host- or __Secure- as the gateway's
+  // settings allow, which the console cannot see, and a __Host- one lies on `/`,
+  // where every request to the relayed apps carries it.
+  it("keeps single sign-on's cookies from the apps behind the console", () => {
+    vi.stubEnv('REFRESH_TOKEN_COOKIE_NAME', '__Host-campus_session');
+
+    for (const name of [
+      '__Host-campus_session_sso_flow_login',
+      '__Secure-campus_session_sso_flow_reauth',
+      'campus_session_sso_flow_link',
+      '__Host-campus_session_sso_link',
+      '__Host-refresh_token_sso_flow_login',
+    ]) {
+      expect(scopeProxiedSetCookie(`${name}=x; Path=/; Secure`, '/agents'), name).toBeNull();
+      expect(withoutConsoleSession(`${name}=b; agent=a`), name).toBe('agent=a');
+    }
+  });
+
   it('drops a nameless cookie', () => {
     expect(scopeProxiedSetCookie('justavalue; Path=/', '/pgadmin')).toBeNull();
     expect(scopeProxiedSetCookie('=value; Path=/', '/pgadmin')).toBeNull();

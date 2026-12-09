@@ -88,13 +88,34 @@ def test_without_an_absolute_public_address_there_is_no_callback_address(monkeyp
     assert sso_routes._redirect_uri(_provider()) is None
 
 
-def test_the_cookies_are_named_after_the_deployments_session_cookie(monkeypatch):
+# Behind HTTPS without COOKIE_DOMAIN only the host itself can set a __Host-
+# cookie; with COOKIE_DOMAIN every host under it can set the __Secure- one; over
+# plain HTTP a browser would accept neither prefix.
+_SCOPES = [(True, None, "__Host-"), (True, "example.org", "__Secure-"), (False, None, "")]
+
+
+@pytest.mark.parametrize(("secure", "domain", "prefix"), _SCOPES)
+def test_the_cookies_are_named_after_the_deployments_session_cookie(
+    monkeypatch, secure, domain, prefix
+):
     monkeypatch.setattr(get_settings(), "refresh_token_cookie_name", "campus_session")
+    monkeypatch.setattr(get_settings(), "cookie_secure", secure)
+    monkeypatch.setattr(get_settings(), "cookie_domain", domain)
 
     # One flow cookie for each purpose: starting one never replaces another's.
     assert [sso_routes._flow_cookie(purpose) for purpose in sso_routes._PURPOSES] == [
-        "campus_session_sso_flow_login",
-        "campus_session_sso_flow_reauth",
-        "campus_session_sso_flow_link",
+        f"{prefix}campus_session_sso_flow_login",
+        f"{prefix}campus_session_sso_flow_reauth",
+        f"{prefix}campus_session_sso_flow_link",
     ]
-    assert sso_routes._link_cookie() == "campus_session_sso_link"
+    assert sso_routes._link_cookie() == f"{prefix}campus_session_sso_link"
+
+
+@pytest.mark.parametrize("session_cookie", ["__Host-campus_session", "__Secure-campus_session"])
+def test_the_session_cookies_own_prefix_is_not_kept(monkeypatch, session_cookie):
+    """The session cookie's prefix asks for a path or domain these cookies may not have."""
+    monkeypatch.setattr(get_settings(), "refresh_token_cookie_name", session_cookie)
+    monkeypatch.setattr(get_settings(), "cookie_secure", True)
+    monkeypatch.setattr(get_settings(), "cookie_domain", "example.org")
+
+    assert sso_routes._link_cookie() == "__Secure-campus_session_sso_link"
