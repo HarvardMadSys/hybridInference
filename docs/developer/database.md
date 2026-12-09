@@ -134,6 +134,15 @@ a migration would block request logging. The design record is
   their key (Admin → Users, or `POST /admin/service-accounts/{id}/rotate-key`):
   the key keeps its row, limits and history, and the old secret stops working
   at once.
+- `users.user_name` is the display name. Sign-up, the profile, first-run setup
+  and a new service account refuse a name that holds a control character (a
+  tab or a line break among them), a line or paragraph separator, or a
+  bidirectional embedding, override or isolate control: in a report or an
+  administrator's view, these forge a line or reorder text.
+  [Single sign-on](sso.md#what-a-sign-in-does) cleans them out of the
+  provider's name instead. Names stored before this rule are kept; this lists
+  the accounts that hold one:
+  `SELECT id FROM users WHERE user_name ~ '[\x01-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]'`.
 - `users.signup_consent` is what an account confirmed when it was created:
   `terms`, `research` (the terms and research consent, asked while
   `signup_research_consent` is on) or `none` (single sign-on, first-run setup,

@@ -159,6 +159,36 @@ async def test_create_service_account_refuses_an_invalid_login_name(client, logi
     op_store.get_user_by_id.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "name", ["Nightly\nbot", "Nightly\tbot", "Nightly\x00bot", "Nightly\u2028bot", "Bot\u202e"]
+)
+@pytest.mark.asyncio
+async def test_create_service_account_refuses_a_name_with_a_control_character(client, name):
+    """The name is a display name like any other, and holds the same characters."""
+    http, op_store, _log_action = client
+    response = await http.post(
+        "/admin/service-accounts",
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"name": name, "login_name": "nightly-bot", "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "name"]
+    op_store.create_service_account.assert_not_awaited()
+    op_store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_service_account_trims_a_line_break_from_the_ends(client):
+    http, op_store, _log_action = client
+    response = await http.post(
+        "/admin/service-accounts",
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"name": " Nightly bot\r\n", "password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 201, response.text
+    assert op_store.create_service_account.await_args.kwargs["user_name"] == "Nightly bot"
+
+
 @pytest.mark.asyncio
 async def test_create_service_account_normalizes_a_given_login_name(client):
     http, op_store, _log_action = client

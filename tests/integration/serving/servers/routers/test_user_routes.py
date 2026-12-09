@@ -932,6 +932,50 @@ class TestUserProfile:
 
         assert response.status_code == 422
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_name",
+        [
+            "ev\x00il",
+            "ev\nil",
+            "a\r\nb",
+            "x\x1b[31my",
+            "a\x7fb",
+            "a\u2028b",
+            "a\u202eb",
+            "\x01\x02",
+        ],
+        ids=["nul", "lf", "crlf", "esc", "del", "line separator", "rlo", "only controls"],
+    )
+    async def test_update_profile_username_with_a_control_character(
+        self, auth_app_client: AsyncClient, test_user, auth_headers, user_name
+    ):
+        """A name with a control character is refused, and the stored name stays.
+
+        A NUL used to reach PostgreSQL, which cannot store it: a 500.
+        """
+        response = await auth_app_client.patch(
+            "/user/profile", headers=auth_headers, json={"user_name": user_name}
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"][0]["loc"] == ["body", "user_name"]
+        me = await auth_app_client.get("/user/me", headers=auth_headers)
+        assert me.json()["user_name"] == test_user["user_name"]
+
+    @pytest.mark.asyncio
+    async def test_update_profile_keeps_the_spaces_and_joiners_of_real_names(
+        self, auth_app_client: AsyncClient, test_user, auth_headers
+    ):
+        """Full-width and no-break spaces and the zero-width joiners are not controls."""
+        for name in ("山田\u3000太郎", "Jean\xa0Dupont", "می\u200cخواهم"):  # noqa: RUF001
+            response = await auth_app_client.patch(
+                "/user/profile", headers=auth_headers, json={"user_name": name}
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["user_name"] == name
+
 
 class TestLLMProberLayout:
     """Test llm-prober layout preference endpoints."""

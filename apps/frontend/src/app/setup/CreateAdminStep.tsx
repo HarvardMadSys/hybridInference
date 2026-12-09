@@ -13,7 +13,7 @@ import {
   normalizeSetupCode,
   SETUP_CODE_LENGTH,
 } from '@/lib/api/setup';
-import { passwordSchema } from '@/lib/schemas/auth';
+import { passwordSchema, REFUSED_NAME_CHARACTER } from '@/lib/schemas/auth';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { navigateTo } from '@/lib/utils/navigation';
 
@@ -31,7 +31,7 @@ const FIELD_RULES = {
   setupCode: `A setup code has ${SETUP_CODE_LENGTH} letters and digits, like ABCD-EFGH-JKLM.`,
   loginName:
     'Use 3–32 lowercase letters, digits, dots, underscores or hyphens, starting with a lowercase letter or digit.',
-  displayName: 'A nickname has 2–50 characters.',
+  displayName: 'A nickname has 2–50 characters, and no control characters or line breaks.',
   password: 'Use at least 8 characters, with an uppercase letter, a lowercase letter and a number.',
 } as const;
 
@@ -46,12 +46,15 @@ const createAdminSchema = z
       .string()
       .trim()
       .regex(/^[a-z0-9][a-z0-9_.-]{2,31}$/, FIELD_RULES.loginName),
-    // Optional; when given, the backend's 2–50 characters.
+    // Optional; when given, the backend's rule: 2–50 characters, none of
+    // them one that no nickname may hold.
     displayName: z
       .string()
       .trim()
       .refine(
-        (value) => value === '' || (value.length >= 2 && value.length <= 50),
+        (value) =>
+          value === '' ||
+          (value.length >= 2 && value.length <= 50 && !REFUSED_NAME_CHARACTER.test(value)),
         FIELD_RULES.displayName,
       ),
     password: passwordSchema,

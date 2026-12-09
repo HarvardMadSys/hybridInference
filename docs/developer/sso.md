@@ -123,6 +123,13 @@ allowlist, but never creates an account for an address on `ADMIN_EMAILS`. To
 let every member in at their first sign-in, set `"auto_create": true` and
 `"require_approval": false`.
 
+The account's display name is the provider's `name` claim. Characters that
+[no display name may hold](database.md#settings-and-first-run-setup) are
+cleaned out rather than refused, so the member still signs in: a tab, a line
+break or another separator becomes a space, the others are dropped, and the
+name is cut to 50 characters. A name shorter than 2 characters once cleaned is
+not kept.
+
 ### Link existing accounts without asking
 
 With `auto_link` on, an active account with the same email is linked at once

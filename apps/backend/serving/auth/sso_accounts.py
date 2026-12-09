@@ -24,7 +24,7 @@ from serving import organizations
 from serving.auth.browser_sessions import email_verification_required
 from serving.config import sso as sso_config
 from serving.config.settings import is_admin_email
-from serving.schemas_auth import SsoIdentity, SsoProviderRef
+from serving.schemas_auth import SsoIdentity, SsoProviderRef, display_name_from_provider
 from serving.setup_state import refresh_setup_state
 from serving.storage import sso as sso_store
 from serving.storage.base import OrganizationSuspendedError
@@ -353,7 +353,9 @@ async def _resolve(
         created = await op_store.create_sso_user(
             user_id=user_id,
             email=email,
-            user_name=identity.name,
+            # Cleaned rather than refused: a name the provider holds must not
+            # keep its member from signing in.
+            user_name=display_name_from_provider(identity.name),
             role=provider.default_role,
             status=status,
             identity_id=identity_id,

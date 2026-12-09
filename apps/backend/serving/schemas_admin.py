@@ -36,7 +36,7 @@ from serving.config.lab_machines import (
 )
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
-from serving.schemas_auth import SsoIdentity, normalize_login_name
+from serving.schemas_auth import SsoIdentity, check_display_name, normalize_login_name
 from serving.schemas_organization import AccountOrganization
 from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
@@ -138,6 +138,16 @@ class CreateServiceAccountRequest(MoneyInput):  # type: ignore[no-any-unimported
         description="The signed-in administrator's password: creating an account "
         "with a live credential always needs it (403 for the admin token)",
     )
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        """Refuse what no display name may hold (``check_display_name``).
+
+        The route trims the ends, so only the characters between them count.
+        """
+        check_display_name(value.strip())
+        return value
 
     @field_validator("login_name")
     @classmethod

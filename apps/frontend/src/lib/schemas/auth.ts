@@ -8,6 +8,15 @@ import { translate, type Translate } from '@/lib/i18n/translate';
  */
 const LOGIN_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$/;
 
+/**
+ * A character no nickname may hold, as the backend refuses it
+ * (`check_display_name` in `serving/schemas_auth.py`): a control character
+ * (tab, line break, NUL and the rest of Unicode's Cc), the line and paragraph
+ * separators, and the bidirectional embedding, override and isolate controls.
+ * Spaces of every script and the zero-width joiners stay allowed.
+ */
+export const REFUSED_NAME_CHARACTER = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+
 export function normalizePhoneWithCountry(raw: string, countryCode = '+1'): string {
   const trimmed = raw.replace(/[\s()-]/g, '');
   if (!trimmed) return '';
@@ -47,15 +56,24 @@ export function createAuthSchemas(t: Translate) {
       t('auth.validation.password_number', 'Password must contain at least one number'),
     );
 
+  const userNameSchema = z
+    .string()
+    .trim()
+    .min(2, t('auth.validation.username_min', 'Nickname must be at least 2 characters'))
+    .max(50, t('auth.validation.username_max', 'Nickname cannot exceed 50 characters'))
+    .refine(
+      (value) => !REFUSED_NAME_CHARACTER.test(value),
+      t(
+        'auth.validation.username_characters',
+        'Nickname cannot contain control characters or line breaks',
+      ),
+    );
+
   const signupFieldsSchema = z.object({
     email: emailSchema,
     password: passwordSchema,
     confirmPassword: z.string(),
-    userName: z
-      .string()
-      .trim()
-      .min(2, t('auth.validation.username_min', 'Nickname must be at least 2 characters'))
-      .max(50, t('auth.validation.username_max', 'Nickname cannot exceed 50 characters')),
+    userName: userNameSchema,
     useCase: z
       .string()
       .trim()
@@ -156,12 +174,7 @@ export function createAuthSchemas(t: Translate) {
   });
 
   const profileUpdateSchema = z.object({
-    userName: z
-      .string()
-      .trim()
-      .min(2, t('auth.validation.username_min', 'Nickname must be at least 2 characters'))
-      .max(50, t('auth.validation.username_max', 'Nickname cannot exceed 50 characters'))
-      .optional(),
+    userName: userNameSchema.optional(),
   });
 
   const emailBindSchema = z.object({

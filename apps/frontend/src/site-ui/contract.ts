@@ -479,6 +479,7 @@ export const AUTH_MESSAGE_KEYS = [
   'auth.validation.password_upper',
   'auth.validation.passwords_differ',
   'auth.validation.use_case_max',
+  'auth.validation.username_characters',
   'auth.validation.username_max',
   'auth.validation.username_min',
   'auth.verify.already_body',

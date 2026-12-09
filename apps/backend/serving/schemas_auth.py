@@ -5,7 +5,14 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, EmailStr, Field, StringConstraints, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    EmailStr,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
@@ -14,7 +21,71 @@ from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
 
-UserName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=50)]
+#: Shortest and longest display name (``users.user_name``), counted after the
+#: ends are trimmed.
+DISPLAY_NAME_MIN_LENGTH = 2
+DISPLAY_NAME_MAX_LENGTH = 50
+
+# What no display name may hold: the control characters (category Cc: tab, line
+# feed, carriage return, NUL, ESC, DEL and the C1 controls), the line and
+# paragraph separators, and the bidirectional embedding, override and isolate
+# controls, which reorder the text shown around them. A name is copied into
+# line-based reports, plain-text mail and admin pages, where any of these can
+# forge a line or hide text. Not ``str.isprintable``: that would also refuse
+# the full-width and no-break spaces and the zero-width non-joiner and joiner
+# (U+200C, U+200D) that real names and emoji sequences hold.
+_DISPLAY_NAME_REFUSED = r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+_REFUSED_CHARACTER = re.compile(_DISPLAY_NAME_REFUSED)
+#: A run of refused characters with the spaces beside it.
+_REFUSED_RUN = re.compile(rf" *{_DISPLAY_NAME_REFUSED}+ *")
+
+
+def check_display_name(value: str) -> str:
+    """Return *value*, a display name, if it holds no character a name may not.
+
+    Raises:
+        ValueError: It holds a control character, a line or paragraph
+            separator, or a bidirectional embedding, override or isolate
+            control.
+    """
+    if _REFUSED_CHARACTER.search(value):
+        raise ValueError(
+            "Name must not contain control characters, line breaks or text-direction controls"
+        )
+    return value
+
+
+#: A display name a person chooses: trimmed, 2-50 characters, and refused
+#: (422) when it holds a character :func:`check_display_name` refuses.
+UserName = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=DISPLAY_NAME_MIN_LENGTH,
+        max_length=DISPLAY_NAME_MAX_LENGTH,
+    ),
+    AfterValidator(check_display_name),
+]
+
+
+def display_name_from_provider(value: str | None) -> str | None:
+    """Return *value*, a name an identity provider sent, made fit to be a display name.
+
+    Cleaned, never refused, so a sign-in does not fail over the provider's
+    data: a run of the characters :func:`check_display_name` refuses becomes
+    one space when it holds whitespace (a tab, a line break or another
+    separator) or has a space beside it, and is dropped otherwise. The result
+    is trimmed and cut to ``DISPLAY_NAME_MAX_LENGTH`` characters; None when
+    fewer than ``DISPLAY_NAME_MIN_LENGTH`` remain.
+    """
+    if not value:
+        return None
+    name = _REFUSED_RUN.sub(
+        lambda run: " " if any(char.isspace() for char in run.group()) else "", value
+    )
+    name = name.strip()[:DISPLAY_NAME_MAX_LENGTH].rstrip()
+    return name if len(name) >= DISPLAY_NAME_MIN_LENGTH else None
+
 
 # The sign-in name of an account created without an email address (the
 # first-run setup administrator). Stored lowercased; it can never contain
@@ -382,9 +453,9 @@ class SetupAdminRequest(BaseModel):
         if value is None or not value.strip():
             return None
         value = value.strip()
-        if not 2 <= len(value) <= 50:
+        if not DISPLAY_NAME_MIN_LENGTH <= len(value) <= DISPLAY_NAME_MAX_LENGTH:
             raise ValueError("Display name must be 2-50 characters")
-        return value
+        return check_display_name(value)
 
 
 AVATAR_URL_PATTERN = re.compile(r"^data:image/(?:webp|png|jpeg);base64,[A-Za-z0-9+/=]+$")

@@ -379,6 +379,28 @@ async def test_a_first_sign_in_without_approval_signs_straight_in(store):
     assert resolution.identity_id == store.created[0]["identity_id"]
 
 
+@pytest.mark.parametrize(
+    ("name", "stored"),
+    [
+        ("Mallory\nUser ID: 01TRUSTED\tadmin", "Mallory User ID: 01TRUSTED admin"),
+        ("Al\x00ice\u202e Example", "Alice Example"),
+        ("A" * 80, "A" * 50),
+        ("\x01\u2028\x02", None),
+    ],
+)
+async def test_a_providers_name_is_cleaned_and_never_refuses_the_sign_in(store, name, stored):
+    # A display name a person chose with these characters is refused; the
+    # provider's is not the member's to fix, so it is cleaned instead.
+    provider = _provider(auto_create=True, require_approval=False)
+
+    resolution = await _resolve(store, provider, name=name)
+
+    assert resolution.refused is None
+    (created,) = store.created
+    assert created["user_name"] == stored
+    assert resolution.user["user_name"] == stored
+
+
 async def test_an_administrator_is_never_created_from_a_providers_assertion(store):
     provider = _provider(auto_create=True, require_approval=False)
 

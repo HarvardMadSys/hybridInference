@@ -177,6 +177,28 @@ class TestSignup:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_name",
+        ["Mal\x00lory", "Mallory\nUser ID: 01TRUSTED", "Mallory\tadmin", "Mal\u202elory"],
+        ids=["nul", "line feed", "tab", "right-to-left override"],
+    )
+    async def test_signup_username_with_a_control_character(
+        self, auth_app_client: AsyncClient, auth_app_services, mock_email_service, user_name
+    ):
+        """A name with a control character is refused on its field and creates nothing.
+
+        A NUL used to reach PostgreSQL, which cannot store it: a 500.
+        """
+        signup_data = create_signup_request(user_name=user_name)
+
+        response = await auth_app_client.post("/auth/signup", json=signup_data)
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"][0]["loc"] == ["body", "user_name"]
+        op_store = auth_app_services.operational_store
+        assert await op_store.get_user_by_email(signup_data["email"]) is None
+
+    @pytest.mark.asyncio
     async def test_signup_missing_fields(self, auth_app_client: AsyncClient):
         """Test signup with missing fields fails."""
         response = await auth_app_client.post(
