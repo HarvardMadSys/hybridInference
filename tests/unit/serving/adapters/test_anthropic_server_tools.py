@@ -12,6 +12,7 @@ pass as before.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import aiohttp
@@ -192,3 +193,27 @@ def test_the_refusal_reaches_the_caller_as_an_invalid_request():
     message = scrub_error_for_user(refused.value, "req_1", 400)
     assert message.startswith("tools.0: the server tool 'web_search_20260209' is not available")
     assert str(refused.value).startswith("400, message=")
+
+
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        (_body(tools=[{"type": "web_search_" + " " * 16_000}]), None),
+        (_body(), {"anthropic-beta": "mcp-client-" + " x" * 8_000}),
+    ],
+    ids=["tool type", "beta"],
+)
+def test_a_long_tool_type_or_beta_is_named_by_its_start(body, headers):
+    """The type and the beta are the caller's text: the refusal quotes their start only.
+
+    Quoted whole, a type of 16,000 spaces came back in the message and was
+    scrubbed on the event loop in time quadratic in its length.
+    """
+    with pytest.raises(ServerToolRefused) as refused:
+        refuse_server_tools(body, headers)
+
+    assert len(refused.value.message) < 250
+    started = time.thread_time()
+    shown = scrub_error_for_user(refused.value, "req_1", 400)
+    assert time.thread_time() - started < 0.2
+    assert "is not available through this gateway" in shown

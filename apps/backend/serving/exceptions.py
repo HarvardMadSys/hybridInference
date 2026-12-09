@@ -454,15 +454,30 @@ _PROVIDER_NAME_TOKENS: tuple[str, ...] = (
     "grok",
 )
 
+# Every pattern below runs over text a caller can make long (an upstream's
+# message quoting the request, a stored "Model '...' not found"), so each finds
+# its matches in one pass over the text. A pattern that can start anywhere in a
+# run of spaces or of dotted labels, and scans the rest of the run before it
+# fails, takes time quadratic in the run's length; such a pattern starts only
+# where the run starts (``(?<!\s)``), or consumes a run it found nothing in.
+
 # Full URLs, e.g. https://api.anthropic.com/v1/messages
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 # aiohttp's ClientResponseError renders the request URL as ", url='https://...'"
-# (and occasionally ", url=URL('https://...')"). Drop the whole segment.
-_AIOHTTP_URL_RE = re.compile(r",?\s*url=(?:URL\()?['\"]?[^'\"\s)]+['\"]?\)?", re.IGNORECASE)
+# (and occasionally ", url=URL('https://...')"). Drop the whole segment, with
+# the comma and spaces before it.
+_AIOHTTP_URL_RE = re.compile(
+    r"(?:,|(?<!\s))\s*url=(?:URL\()?['\"]?[^'\"\s)]+['\"]?\)?", re.IGNORECASE
+)
 # Bare hostnames (no scheme), restricted to common TLDs to avoid mangling
-# model names / file references that merely contain a dot.
+# model names / file references that merely contain a dot. Substitute with
+# ``\1``: a name is removed, and the second branch keeps a run of labels the
+# first found no name in. A search that failed at a run's first label would
+# otherwise start again at each later one; none of those can match when the
+# first did not, so the run is passed over whole.
 _HOSTNAME_RE = re.compile(
-    r"\b(?:[a-z0-9-]+\.)+(?:com|ai|org|net|io|co|dev|app|cloud|gov|cn|us|me|xyz)\b",
+    r"\b(?:[a-z0-9-]+\.)+(?:com|ai|org|net|io|co|dev|app|cloud|gov|cn|us|me|xyz)\b"
+    r"|(\b[a-z0-9-]+(?:\.[a-z0-9-]+)*)",
     re.IGNORECASE,
 )
 _PROVIDER_NAME_RE = re.compile(
@@ -602,6 +617,10 @@ _INTERNAL_HOSTNAME_RE = re.compile(
     re.IGNORECASE,
 )
 _ENDPOINT_LOCATION_RE = re.compile(r"(?<![\w-])(?:local-\d{2,5}|\d{1,3}-api)(?![\w-])")
+# What the removals leave behind: spaces before a closing bracket or before
+# punctuation, matched from where the spaces start.
+_SPACE_BEFORE_CLOSE_RE = re.compile(r"(?<!\s)\s+([\])])")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<!\s)\s+([.,:;])")
 
 
 def _drop_ip_literal(match: re.Match[str]) -> str:
@@ -641,13 +660,38 @@ def _strip_internal_addresses(text: str) -> str:
     text = _INTERNAL_HOSTNAME_RE.sub("", text)
     text = _ENDPOINT_LOCATION_RE.sub("", text)
     # What the removals leave between the words they stood among.
-    text = re.sub(r"\s+([\])])", r"\1", text)
+    text = _SPACE_BEFORE_CLOSE_RE.sub(r"\1", text)
     return re.sub(r"([,;])(?:\s*[,;])+", r"\1", text)
 
 
 _UPSTREAM_BODY_MARKER = "upstream_body="
-_AIOHTTP_MESSAGE_RE = re.compile(r"message=(['\"])(?P<msg>.*?)\1(?:,\s*url=|$)", re.DOTALL)
+_AIOHTTP_MESSAGE_START = "message="
+# Where the message of aiohttp's ``message='...', url=...`` ends, for each quote.
+_AIOHTTP_MESSAGE_END_RE = {
+    quote: re.compile(re.escape(quote) + r"(?:,\s*url=|$)") for quote in ("'", '"')
+}
 _CLAUDE_WRAPPER_PREFIX = "Upstream API error:"
+
+
+def _aiohttp_message(text: str) -> str | None:
+    """Return the message of an aiohttp ``ClientResponseError`` text, or None.
+
+    The first ``message='`` (or ``message="``) whose closing quote is followed by
+    ``, url=`` or ends the text; the message runs to the first such quote. A
+    later ``message=`` with the same quote cannot end where the first did not,
+    so only the first of each quote is tried: one pass over the text, however
+    often it repeats ``message='``.
+    """
+    found: tuple[int, str] | None = None
+    for quote, end_re in _AIOHTTP_MESSAGE_END_RE.items():
+        start = text.find(_AIOHTTP_MESSAGE_START + quote)
+        if start < 0 or (found is not None and found[0] < start):
+            continue
+        body = start + len(_AIOHTTP_MESSAGE_START) + 1
+        end = end_re.search(text, body)
+        if end is not None:
+            found = (start, text[body : end.start()])
+    return found[1] if found is not None else None
 
 
 def _message_from_json(text: str) -> str | None:
@@ -693,9 +737,9 @@ def _extract_upstream_message(raw: str) -> str:
     if _UPSTREAM_BODY_MARKER in text:
         text = text.split(_UPSTREAM_BODY_MARKER, 1)[1].strip()
 
-    match = _AIOHTTP_MESSAGE_RE.search(text)
-    if match:
-        text = match.group("msg").strip()
+    message = _aiohttp_message(text)
+    if message is not None:
+        text = message.strip()
 
     if text.startswith(_CLAUDE_WRAPPER_PREFIX):
         text = text[len(_CLAUDE_WRAPPER_PREFIX) :].strip()
@@ -724,16 +768,46 @@ def scrub_provider_identity(text: str, *, strip_vendor_names: bool = True) -> st
     """
     text = _AIOHTTP_URL_RE.sub("", text)
     text = _URL_RE.sub("", text)
-    text = _HOSTNAME_RE.sub("", text)
+    text = _HOSTNAME_RE.sub(r"\1", text)
     if strip_vendor_names:
         text = _PROVIDER_NAME_RE.sub("", text)
     text = _SECRET_RE.sub(r"\1\2[REDACTED]\3", text)
     text = _API_KEY_TOKEN_RE.sub("[REDACTED]", text)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
     # Tidy up artefacts left behind by the removals above.
-    text = re.sub(r"\s+([.,:;])", r"\1", text)
+    text = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = re.sub(r"\s{2,}", " ", text)
     return text.strip(" \t\n\r,:;-")
+
+
+#: How much of a long text is scrubbed, in multiples of the longest message
+#: shown: a margin for what the scrubbing removes, so that what is shown was
+#: scrubbed together with the text that follows it.
+_SCRUB_WINDOW_FACTOR = 4
+#: Longest word a cut drops (:func:`_scrub_window`): longer than any name,
+#: address or key the scrubbing removes.
+_CUT_WORD_MAX_CHARS = 256
+# The last space in a text, at or after where the search starts.
+_LAST_SPACE_RE = re.compile(r"\s(?=\S*\Z)")
+
+
+def _scrub_window(text: str, max_len: int) -> str:
+    """Return the start of *text* that is scrubbed for a message of *max_len* characters.
+
+    Only the start of a long text can be shown, and scrubbing all of it would
+    cost time in proportion to what a caller sent or an upstream quoted, on the
+    event loop. A cut that falls inside a word drops that word, unless it is
+    longer than :data:`_CUT_WORD_MAX_CHARS`: the start of a host name, an
+    address or a key no longer has the shape the scrubbing removes.
+    """
+    limit = max_len * _SCRUB_WINDOW_FACTOR
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    if text[limit].isspace() or head[-1].isspace():
+        return head
+    space = _LAST_SPACE_RE.search(head, max(0, limit - _CUT_WORD_MAX_CHARS - 1))
+    return head[: space.start()] if space is not None else head
 
 
 def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | None:
@@ -742,11 +816,12 @@ def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | No
     Returns ``None`` when there is no usable message after scrubbing, or when the
     message would reveal that the operator's own upstream account has hit a
     quota/balance/billing limit, so callers can fall back to a generic
-    status-based message.
+    status-based message. A long message is read from its start only
+    (:func:`_scrub_window`): nothing after that can be shown.
     """
     if not raw:
         return None
-    extracted = _extract_upstream_message(raw)
+    extracted = _scrub_window(_extract_upstream_message(raw), max_len)
     # Never reveal that the operator's upstream account has hit a quota/balance
     # limit — fall back to the caller's generic status-based message instead.
     if _reveals_upstream_quota(extracted):
@@ -975,9 +1050,7 @@ def operator_safe_error(exc: BaseException | None, *, max_len: int = 500) -> str
     # (e.g. a large HTML 5xx page), and running every regex substitution over
     # it on each failed attempt is wasted work since only ``max_len`` chars are
     # ever surfaced. A margin above ``max_len`` keeps scrubbing context intact.
-    if len(raw) > max_len * 4:
-        raw = raw[: max_len * 4]
-    cleaned = scrub_provider_identity(raw, strip_vendor_names=False)
+    cleaned = scrub_provider_identity(_scrub_window(raw, max_len), strip_vendor_names=False)
     if not cleaned:
         return None
     if len(cleaned) > max_len:

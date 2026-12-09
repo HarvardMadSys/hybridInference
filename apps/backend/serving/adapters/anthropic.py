@@ -32,6 +32,7 @@ from serving.http import (
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.stream import done_sentinel
 from serving.utils import context as req_ctx
+from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -211,13 +212,13 @@ def refuse_server_tools(body: dict[str, Any], extra_headers: dict[str, str] | No
             if isinstance(kind, str) and kind.startswith(_CLIENT_TOOL_TYPE_PREFIXES):
                 continue
             raise ServerToolRefused(
-                f"tools.{index}: the server tool {kind!r} {unsupported}. "
+                f"tools.{index}: the server tool {echoed_value(kind)} {unsupported}. "
                 "Define your own tool and run it instead."
             )
     betas = (extra_headers or {}).get("anthropic-beta") or ""
     for beta in (part.strip() for part in betas.split(",")):
         if beta.startswith(_SERVER_TOOL_BETA_PREFIXES):
-            raise ServerToolRefused(f"The beta {beta!r} {unsupported}.")
+            raise ServerToolRefused(f"The beta {echoed_value(beta)} {unsupported}.")
 
 
 #: The ``anthropic-version`` values a batch item may carry upstream; the batch

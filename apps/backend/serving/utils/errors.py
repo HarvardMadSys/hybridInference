@@ -75,6 +75,51 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     return value
 
 
+#: Longest text an error message spends naming a value a client sent
+#: (:func:`echoed_value`): more than any level, tool type or beta name.
+ECHOED_VALUE_MAX_CHARS = 64
+
+
+def echoed_value(value: Any, max_chars: int = ECHOED_VALUE_MAX_CHARS) -> str:
+    """Return ``repr(value)`` for an error message, cut to *max_chars* characters.
+
+    A refusal names the value it refuses, so the caller can find it in their
+    request. The value is the caller's and can be as long as the request: a
+    ``reasoning_effort`` of 16,000 spaces came back whole in the message, which
+    the request's row stores and the console scrubs again each time it shows
+    the row. A longer rendering ends in ``…`` where it was cut, and no more of
+    *value* is read than is shown.
+    """
+    shown = _repr_head(value, max_chars + 1)
+    if len(shown) <= max_chars:
+        return shown
+    return shown[: max_chars - 1] + "…"
+
+
+def _repr_head(value: Any, limit: int) -> str:
+    """Return ``repr(value)``, or a start of it at least *limit* characters long.
+
+    A text is cut before it is quoted, and a list or a dict stops at the item
+    that reaches *limit*, so the cost depends on *limit*, not on *value*.
+    """
+    if isinstance(value, str):
+        return repr(value[: max(limit, 0)])
+    if not isinstance(value, list | dict):
+        return repr(value)
+    pairs = isinstance(value, dict)
+    shown = "{" if pairs else "["
+    for item in value.items() if pairs else value:
+        if len(shown) >= limit:
+            return shown
+        if len(shown) > 1:
+            shown += ", "
+        if pairs:
+            key, item = item
+            shown += _repr_head(key, limit - len(shown)) + ": "
+        shown += _repr_head(item, limit - len(shown))
+    return shown + ("}" if pairs else "]")
+
+
 def _input_location(data: Any, loc: tuple[Any, ...], *, missing: bool) -> str:
     """The parts of *loc* that address *data*, field names and list positions, dot-joined.
 
@@ -142,4 +187,10 @@ def summarize_validation_error(exc: ValidationError, data: Any) -> str:
     return text
 
 
-__all__ = ["categorize_exception", "format_exception_for_db", "summarize_validation_error"]
+__all__ = [
+    "ECHOED_VALUE_MAX_CHARS",
+    "categorize_exception",
+    "echoed_value",
+    "format_exception_for_db",
+    "summarize_validation_error",
+]

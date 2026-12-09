@@ -16,6 +16,7 @@ connection. We verify:
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -31,6 +32,7 @@ from serving.servers.routers.user_routes import (
     RECENT_REQUESTS_WINDOW,
     _get_cached_user_request_count,
 )
+from serving.storage.bounded_log import LOGGED_ERROR_MAX_CHARS
 from serving.storage.pools import DatabaseBusyError
 
 
@@ -307,6 +309,46 @@ async def test_a_model_queued_answer_is_marked_though_its_error_is_scrubbed():
     # The flag is what says so: the user's error text is scrubbed of the class name.
     assert "UpstreamModelQueued" not in (queued.error or "")
     assert "upstream.internal" not in (queued.error or "")
+
+
+@pytest.mark.asyncio
+async def test_a_page_of_long_errors_is_scrubbed_in_a_fraction_of_a_second():
+    """Each row's stored error is scrubbed as the page is built, on the event loop.
+
+    The error a row stores is up to 4096 characters of what the caller sent. The
+    patterns that took time quadratic in a run of spaces or of dotted labels
+    spent about a quarter of a second on one such row: a page of 200 held the
+    gateway's only event loop for most of a minute.
+    """
+    runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n"]
+    width = LOGGED_ERROR_MAX_CHARS - len("Model 'ab' not found")
+    rows = [
+        _row(
+            request_id=f"req-{index}",
+            status_code=404,
+            error=f"Model 'a{(run * width)[:width]}b' not found",
+        )
+        for index, run in enumerate((runs * 34)[:200])
+    ]
+    conn = AsyncMock()
+    conn.fetchrow = AsyncMock(return_value={"total": len(rows), "capped": False})
+    conn.fetch = AsyncMock(return_value=rows)
+
+    started = time.thread_time()
+    page = await user_routes.get_recent_requests(
+        limit=200,
+        offset=0,
+        model_id=None,
+        key_prefix=None,
+        current_user={"user_id": "user-1"},
+        db_logger=_db_logger(conn),
+        op_store=None,
+    )
+    elapsed = time.thread_time() - started
+
+    assert len(page.requests) == 200
+    assert all(item.error and len(item.error) <= 500 for item in page.requests)
+    assert elapsed < 2.0
 
 
 def _db_logger(conn):

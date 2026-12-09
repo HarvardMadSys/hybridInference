@@ -9,12 +9,14 @@ message is read out of an error body, and which route is picked to probe with.
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 
 import aiohttp
 import pytest
 
 from serving.admin import provider_key_probe as probe
+from serving.http import MAX_ERROR_BODY_BYTES
 
 KEY = "sk-live-0123456789abcdefSECRET"
 
@@ -50,6 +52,21 @@ def test_a_long_upstream_body_is_cut_to_a_bounded_detail():
     assert detail.startswith("Provider key verification failed with HTTP 502: ")
     assert detail.endswith("...")
     assert len(detail) <= len("Provider key verification failed with HTTP 502: ") + 503
+
+
+@pytest.mark.parametrize(
+    "run", [" ", "a.", "a-", "1."], ids=["spaces", "dotted", "hyphens", "digits"]
+)
+def test_a_whole_upstream_body_is_scrubbed_in_linear_time(run):
+    """The probe scrubs all it read: up to 64 KiB, in milliseconds, whatever it holds."""
+    body = "error: " + run * (MAX_ERROR_BODY_BYTES // len(run)) + " end"
+
+    started = time.thread_time()
+    detail = probe.probe_error_detail(_http_error(400, body), timeout_seconds=20, api_key=KEY)
+    elapsed = time.thread_time() - started
+
+    assert detail.startswith("Provider key verification failed with HTTP 400: error:")
+    assert elapsed < 0.25
 
 
 def test_each_failure_kind_reads_as_what_happened():

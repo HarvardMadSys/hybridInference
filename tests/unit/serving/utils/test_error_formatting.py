@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import aiohttp
@@ -15,7 +16,9 @@ from serving.exceptions import (
     not_model_queued_log_sql,
 )
 from serving.utils.errors import (
+    ECHOED_VALUE_MAX_CHARS,
     categorize_exception,
+    echoed_value,
     format_exception_for_db,
     summarize_validation_error,
 )
@@ -177,3 +180,50 @@ def test_a_model_queued_answer_is_told_apart_by_the_class_its_log_starts_with():
     assert not_model_queued_log_sql("l.") == (
         "(l.error IS NULL OR l.error NOT LIKE 'UpstreamModelQueued:%')"
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value",
+    ["max", "", "it's", 5, 1.5, True, None, ["low", 1], {"effort": [1, {"x": None}]}, [], {}],
+)
+def test_a_short_value_is_echoed_as_its_repr(value):
+    assert echoed_value(value) == repr(value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("make", "start"),
+    [
+        (lambda: " " * 16_000, "'   "),
+        (lambda: "x" * 100, "'xxx"),
+        (lambda: ["y" * 100], "['yyy"),
+        (lambda: {"k" * 100: 1}, "{'kkk"),
+        (lambda: list(range(1_000_000)), "[0, 1, 2, "),
+        (lambda: {str(i): i for i in range(100_000)}, "{'0': 0, '1': 1, "),
+    ],
+    ids=["spaces", "text", "list of text", "dict key", "long list", "long dict"],
+)
+def test_a_long_value_is_echoed_cut_to_a_bound(make, start):
+    """A value a client sent is named by its start: no more of it is read than is shown."""
+    value = make()
+
+    started = time.thread_time()
+    echoed = echoed_value(value)
+    elapsed = time.thread_time() - started
+
+    assert len(echoed) == ECHOED_VALUE_MAX_CHARS
+    assert echoed.startswith(start)
+    assert echoed.endswith("…")
+    assert elapsed < 0.01
+
+
+@pytest.mark.unit
+def test_a_deeply_nested_value_is_echoed_without_walking_it_all():
+    nested: list = []
+    for _ in range(100_000):
+        nested = [nested]
+
+    echoed = echoed_value(nested)
+
+    assert echoed == "[" * (ECHOED_VALUE_MAX_CHARS - 1) + "…"

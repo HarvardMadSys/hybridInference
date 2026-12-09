@@ -9,6 +9,7 @@ those rows only, instead of reading the account's whole history.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ import pytest_asyncio
 from fastapi import HTTPException
 
 from serving.servers.routers import user_routes
+from serving.storage.bounded_log import LOGGED_ERROR_MAX_CHARS
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -172,3 +174,42 @@ async def test_its_statements_read_no_further_than_the_window(pool):
     (scan,) = scans(json.loads(plan)[0]["Plan"])
     assert scan.get("Index Name") == "idx_api_logs_user_cost"
     assert scan["Actual Rows"] <= WINDOW
+
+
+async def test_a_page_of_long_errors_does_not_hold_the_loop(pool, monkeypatch):
+    """A full page of rows whose stored errors are long runs is scrubbed in a fraction of a second.
+
+    Each row's error is scrubbed on the event loop as the page is built. The
+    patterns that took time quadratic in a run of spaces or of dotted labels
+    spent about a quarter of a second on one 4096-character row, so a page of
+    200 held the gateway's only event loop for most of a minute.
+    """
+    pool, users = pool
+    monkeypatch.setattr(user_routes, "RECENT_REQUESTS_WINDOW", 1000)
+    user = f"u-recent-{uuid.uuid4().hex[:10]}"
+    users.append(user)
+    now = datetime.now(UTC)
+    runs = [" ", "a.", "a-", "1.", "a.b-", "\t\n"]
+    width = LOGGED_ERROR_MAX_CHARS - len("Model 'ab' not found")
+    async with pool.acquire() as conn:
+        await conn.executemany(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, metadata, "
+            "status_code, error) VALUES ($1, 'm-a', 'p', $2, $3, '{}'::jsonb, 404, $4)",
+            [
+                (
+                    f"{user}-{i:04d}",
+                    user,
+                    now - timedelta(seconds=i),
+                    f"Model 'a{(run * width)[:width]}b' not found",
+                )
+                for i, run in enumerate((runs * 34)[:200])
+            ],
+        )
+
+    started = time.thread_time()
+    page = await _page(pool, user, limit=200)
+    elapsed = time.thread_time() - started
+
+    assert len(page.requests) == 200
+    assert all(row.error and len(row.error) <= 500 for row in page.requests)
+    assert elapsed < 2.0
