@@ -158,6 +158,20 @@ async def test_changing_email_with_the_password_sends_a_link_to_the_new_address(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("email", ["new@yopmail.com", "new@inbox.yopmail.com"])
+async def test_a_disposable_domain_or_its_subdomain_is_never_bound(setup, email):
+    store = Store(account())
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await bind(store, BindEmailRequest(email=email, password=PASSWORD), tasks=tasks)
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "This email domain is not allowed"
+    store.create_verification_token.assert_not_awaited()
+    store.bind_user_email.assert_not_awaited()
+    assert tasks.tasks == []
+
+
+@pytest.mark.asyncio
 async def test_phone_account_binds_email_with_a_bind_email_code(setup):
     store = Store(phone_account())
     with pytest.raises(HTTPException) as exc:

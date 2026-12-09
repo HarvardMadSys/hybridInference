@@ -1,4 +1,4 @@
-"""Email-domain blocklist for signup."""
+"""Email-domain blocklist for signup, email binding and single sign-on account creation."""
 
 from __future__ import annotations
 
@@ -30,12 +30,20 @@ _RESERVED_TLDS: tuple[str, ...] = (".test", ".example", ".invalid", ".localhost"
 
 
 def is_email_domain_blocked(email: str) -> bool:
-    """Return True if *email* uses a disposable or RFC-2606 reserved domain."""
+    """Return True if *email* uses a disposable or RFC-2606 reserved domain.
+
+    A subdomain of a listed domain is blocked as the domain is, since a
+    disposable service can take mail at any name under its own. Domains are
+    compared label by label, so ``notmailinator.com`` is not taken for
+    ``mailinator.com``.
+    """
     if "@" not in email:
         return False
     domain = email.rsplit("@", 1)[1].strip().lower()
     if not domain:
         return False
-    if domain in BLOCKED_EMAIL_DOMAINS:
+    labels = domain.split(".")
+    # The domain itself, then each parent of it that keeps at least two labels.
+    if any(".".join(labels[index:]) in BLOCKED_EMAIL_DOMAINS for index in range(len(labels) - 1)):
         return True
     return any(domain == tld[1:] or domain.endswith(tld) for tld in _RESERVED_TLDS)
