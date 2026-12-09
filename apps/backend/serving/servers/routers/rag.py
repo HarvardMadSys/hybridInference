@@ -169,7 +169,10 @@ def _require_api_key(settings: RagSettings) -> None:
     if not settings.api_key:
         raise HTTPException(
             status_code=503,
-            detail="RAG is not configured: set RAG_API_KEY to a valid user API key.",
+            detail=(
+                "RAG is not configured: set RAG_API_KEY to the API key of an account "
+                "kept for the assistant."
+            ),
         )
 
 
@@ -177,14 +180,20 @@ def _map_upstream_error(status: int, where: str) -> HTTPException:
     """Translate an upstream status into a client-facing error.
 
     429 (rate/quota) passes through so the caller sees it; an auth failure means
-    our ``RAG_API_KEY`` is bad (a server misconfig, not the client's fault) and
-    maps to 502; anything else maps to 502.
+    our ``RAG_API_KEY`` is bad, or ``RAG_API_BASE_URL`` reaches a gateway that
+    cannot check the assertion each call carries (another ``API_KEY_SECRET``,
+    or a clock more than 30 s apart): a server misconfig, not the client's
+    fault, so it maps to 502; anything else maps to 502.
     """
     if status == 429:
         return HTTPException(status_code=429, detail=f"RAG {where}: rate/quota exceeded.")
     if status in (401, 403):
         return HTTPException(
-            status_code=502, detail=f"RAG {where}: auth failed (check RAG_API_KEY)."
+            status_code=502,
+            detail=(
+                f"RAG {where}: auth failed (check RAG_API_KEY, and that RAG_API_BASE_URL "
+                "reaches this gateway)."
+            ),
         )
     return HTTPException(status_code=502, detail=f"RAG {where}: upstream error ({status}).")
 

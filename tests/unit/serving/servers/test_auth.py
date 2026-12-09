@@ -862,28 +862,34 @@ async def test_on_behalf_of_from_untrusted_key_is_ignored(monkeypatch, mock_op_s
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_unknown_target_falls_back_to_caller(
-    monkeypatch, mock_op_store, mock_ls
+@pytest.mark.parametrize("target", [None, {"id": "ghost", "role": "free", "status": "suspended"}])
+async def test_on_behalf_of_an_unknown_or_inactive_user_is_refused(
+    monkeypatch, mock_op_store, mock_ls, target
 ):
-    """A trusted caller naming an unknown/inactive user falls back to itself."""
+    """Even with the assistant's assertion, it is served neither as that user nor as itself.
+
+    The service account's own role is not capped: answering as it would give
+    the request more than the user it named could have, had they been active.
+    """
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     service_key = "hyi-rag-service"
     _hashed_key(monkeypatch, service_key)
     monkeypatch.setenv("RAG_API_KEY", service_key)
 
     mock_op_store.get_auth_context_by_key_hash.return_value = _service_account_ctx()
-    mock_op_store.get_user_by_id = AsyncMock(return_value=None)
+    mock_op_store.get_user_by_id = AsyncMock(return_value=target)
 
-    result = await verify_api_key(
-        request=on_behalf_request("ghost"),
-        authorization=f"Bearer {service_key}",
-        x_on_behalf_of="ghost",
-        op_store=mock_op_store,
-        log_store=mock_ls,
-    )
+    with pytest.raises(HTTPException) as exc:
+        await verify_api_key(
+            request=on_behalf_request("ghost"),
+            authorization=f"Bearer {service_key}",
+            x_on_behalf_of="ghost",
+            op_store=mock_op_store,
+            log_store=mock_ls,
+        )
 
-    assert result["user_id"] == "rag-account"
-    mock_op_store.get_user_cost_today.assert_awaited_once_with("rag-account")
+    assert exc.value.status_code == 403
+    mock_op_store.get_user_cost_today.assert_not_awaited()
 
 
 @pytest.mark.asyncio

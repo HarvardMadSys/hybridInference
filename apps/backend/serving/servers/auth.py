@@ -1206,14 +1206,12 @@ async def _resolve_effective_identity(
     probe marker is never honoured.
 
     The service account's request is refused (403) when the assertion does not
-    hold: the key alone names nobody, and a request that asked to be someone
-    else's is not served as the service account's instead. Another key's
-    header is ignored, and the request is that caller's own.
-
-    Fails safe to the caller for every other off-nominal case — a missing/blank
-    target, an unknown or non-active user, or a store miss — so the header can
-    never misattribute a request to a user the caller could not otherwise name,
-    and a bad header never turns auth into a 500.
+    hold, and when the user it names is unknown or not active (an account
+    deactivated since the assistant signed for it): the key alone names
+    nobody, and a request that asked to be someone else's is never served as
+    the service account's instead. Another key's header is ignored, and the
+    request is that caller's own; so is a blank one. A bad header never turns
+    auth into a 500.
 
     A target whose organization is suspended is not such a case: its identity
     is returned with ``organization_suspended`` set, as a key lookup's row
@@ -1260,11 +1258,13 @@ async def _resolve_effective_identity(
     target = await op_store.get_user_by_id(on_behalf_of) if op_store else None
     if not target or target.get("status") != "active":
         logger.warning(
-            "X-On-Behalf-Of target %r not found or inactive; "
-            "attributing request to the service account",
+            "Refusing X-On-Behalf-Of %r from the service account: no active user by that id",
             on_behalf_of,
         )
-        return caller
+        raise HTTPException(
+            status_code=403,
+            detail="X-On-Behalf-Of names no active user",
+        )
     # The end user's own quotas, daily and monthly, gate what is spent on their
     # behalf; their spend counters are keyed by user_id, so they meet the same
     # limits as their own key would.
