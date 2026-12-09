@@ -272,7 +272,8 @@ allow.
   `GET /user/organization/members/{user_id}/models` returns the models that
   you let the member use, and the two lists. The organization can turn off
   only those models. Its list does not apply to an organization administrator
-  or to an account with the `admin` role.
+  or to an account with the `admin` role, and for these accounts the `GET`
+  answers 409 as the change does.
 - **API keys.** An organization administrator revokes one API key of a member,
   as the owner of the key does in the console. The key stays revoked, and the
   member can make a new one. `key_id` is the `id` of the key in the panel of

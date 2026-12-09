@@ -14,11 +14,14 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import Request
 
+from routing.routers import FixedRouter
 from serving import organizations as organization_rules
 from serving.model_access import disabled_models_of
 from serving.servers import auth
 from serving.servers.auth import generate_api_key, hash_api_key, verify_api_key
+from serving.servers.deps import get_router
 from tests.fixtures import organizations_app as shared
+from tests.fixtures.completions import DummyAdapter, _mk_cfg
 from tests.fixtures.organizations_app import (
     HIDDEN,
     _carol,
@@ -34,6 +37,29 @@ organization_routes = shared.organization_routes
 clean_organizations = shared.clean_organizations
 members_sign_straight_in = shared.members_sign_straight_in
 deployment_models = shared.deployment_models
+
+FOR_PRO = "model-for-pro-accounts"
+FOR_ADMINISTRATORS = "model-for-platform-administrators"
+
+
+@pytest.fixture
+def role_gated_models(app):
+    """A model for every account, one for ``pro`` and up, and one for administrators only.
+
+    Listed by the real listing, which reads the member's own role;
+    ``deployment_models`` lists the same models to every account.
+    """
+    router = FixedRouter()
+    router.register_route("model-a", [(DummyAdapter(_mk_cfg("model-a")), 1.0)])
+    router.register_route(FOR_PRO, [(DummyAdapter(_mk_cfg(FOR_PRO)), 1.0)], required_role="pro")
+    router.register_route(
+        FOR_ADMINISTRATORS,
+        [(DummyAdapter(_mk_cfg(FOR_ADMINISTRATORS)), 1.0)],
+        admin_only=True,
+    )
+    app.dependency_overrides[get_router] = lambda: router
+    yield router
+    app.dependency_overrides.pop(get_router, None)
 
 
 async def _key(store, user_id: str, name: str) -> tuple[str, int]:
@@ -150,14 +176,54 @@ async def test_the_models_of_an_administrator_and_of_a_stranger_are_not_set(
     own = await alice.put(
         f"/user/organization/members/{alice_id}/models", json=body, headers=headers
     )
+    own_read = await alice.get(f"/user/organization/members/{alice_id}/models", headers=headers)
     other = await alice.put(
         f"/user/organization/members/{stranger_id}/models", json=body, headers=headers
     )
     read = await alice.get(f"/user/organization/members/{stranger_id}/models", headers=headers)
 
-    assert own.status_code == 409
+    assert (own.status_code, own_read.status_code) == (409, 409)
     assert (other.status_code, read.status_code) == (404, 404)
     assert disabled_models_of(await store.get_user_by_id(alice_id)) == []
+
+
+async def test_the_models_of_an_administrator_are_not_shown(
+    app, idp, store, members_sign_straight_in, role_gated_models
+):
+    """An administrator's role reaches models no member's does: the read names none of them."""
+    state = await _organization_with_an_administrator(app, idp, store)
+    root, root_headers = state["root"]
+    alice, headers, alice_id = state["alice"]
+    _bob, _bob_headers, bob_id = state["bob"]
+    _carol_browser, _carol_headers, carol_id = await _carol(app, idp, store)
+    organization_id = state["organization_id"]
+
+    def models(user_id: str):
+        return alice.get(f"/user/organization/members/{user_id}/models", headers=headers)
+
+    # A member is shown what its own role reaches, and no more.
+    assert (await models(bob_id)).json()["available"] == ["model-a"]
+    await store.update_user_fields(bob_id, role="pro")
+    assert (await models(bob_id)).json()["available"] == ["model-a", FOR_PRO]
+
+    # Bob takes the platform's administrator role, Carol the organization's.
+    await store.update_user_fields(bob_id, role="admin")
+    await shared._set_role(root, root_headers, organization_id, carol_id)
+    refused = {
+        "an account with the admin role": await models(bob_id),
+        "another administrator of the organization": await models(carol_id),
+        "the caller": await models(alice_id),
+        # The same handler serves the platform administrator's page of the organization.
+        "on the platform's page": await root.get(
+            f"/admin/organizations/{organization_id}/members/{bob_id}/models",
+            headers=root_headers,
+        ),
+    }
+
+    for who, answer in refused.items():
+        assert answer.status_code == 409, (who, answer.text)
+        assert FOR_ADMINISTRATORS not in answer.text, who
+        assert FOR_PRO not in answer.text and "model-a" not in answer.text, who
 
 
 # -- a key -------------------------------------------------------------------------
