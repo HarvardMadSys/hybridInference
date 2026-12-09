@@ -115,12 +115,13 @@ users, then links there, whatever the proxy targets are. Without it, the tile
 links to `/agents` only when both proxy targets are set. Unlike the private
 targets, the public URL is sent to the browser in the site configuration.
 
-The agent on its own origin, through `AGENT_PUBLIC_URL` with both proxy targets
-unset, is the recommended setup. Under `/agents` the agent shares the console's
-origin, so any script it serves, in a page or in a file it stores, can act as
-the console user signed in to that browser: mint their access tokens and create
-API keys. The proxy narrows what the agent's responses can do (below), but only
-a separate origin removes that shared authority.
+The recommended setup serves the agent on its own hostname, points
+`AGENT_PUBLIC_URL` at it and leaves both proxy targets unset. Under `/agents`
+the agent shares the console's origin, so any script it serves, in a page or in
+a file it stores, can act as the console user signed in to that browser: mint
+their access tokens and create API keys. The proxy narrows what the agent's
+responses can do (below), but only a separate origin removes that shared
+authority.
 
 | Source | Destination | Note |
 |---|---|---|
@@ -142,8 +143,13 @@ a separate origin removes that shared authority.
   require of it).
 - A response that sets no `X-Content-Type-Options` gets `nosniff`, and one that
   sets no `X-Frame-Options` gets `SAMEORIGIN`; the agent's own values are kept.
-  `Service-Worker-Allowed` is never relayed, so a service worker the agent
-  serves cannot claim the console's pages.
+- `Service-Worker-Allowed` is the proxy's own, never the agent's: the directory
+  of the requested path, but never above `/agents/` (`/agents/api/` for the
+  control plane). A browser lets a service worker claim no wider a scope, so one
+  the agent serves cannot claim the console's pages, not even from the bare
+  `/agents`, whose own directory is `/`. Headers that act on the whole origin
+  are not relayed: `Clear-Site-Data`, `NEL`, `Report-To`,
+  `Strict-Transport-Security` and `Alt-Svc`.
 
 ### Gateway route handlers
 
@@ -241,12 +247,14 @@ choices apply to any authenticated proxy written as a route handler:
 - **Keep the app's cookies to the app.** pgAdmin shares the console's origin.
   `scopeProxiedSetCookie()` drops a cookie named like the console's and
   confines the rest to `/pgadmin`, without a `Domain`.
-- **Fill in the headers the app leaves out.** What pgAdmin serves runs with the
-  console session's authority. `guardProxiedAppHeaders()` adds
+- **Fill in the app's headers, and keep them to its paths.** What pgAdmin serves
+  runs with the console session's authority. `guardProxiedAppHeaders()` adds
   `X-Content-Type-Options: nosniff` and `X-Frame-Options: SAMEORIGIN` wherever
-  the app's response sets no value of its own, and never relays
-  `Service-Worker-Allowed`, which would let a service worker claim every
-  console page.
+  the app's response sets no value of its own. It sets `Service-Worker-Allowed`
+  itself, to the directory of the requested path but never above `/pgadmin/`:
+  without it, a service worker served at the bare `/pgadmin` could claim `/` and
+  answer for every console page. It relays no header that acts on the whole
+  origin, such as `Clear-Site-Data` or `NEL`.
 - **Fold upstream-absolute redirects back to paths.** Werkzeug builds absolute
   redirects from the internal container name, which no browser can resolve;
   `foldUpstreamRedirect()` rewrites them to paths, matching on the hostname.

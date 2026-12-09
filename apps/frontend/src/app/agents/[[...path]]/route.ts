@@ -213,6 +213,7 @@ function foldInternalRedirect(
 
 function responseHeaders(
   upstream: Response,
+  publicPath: string,
   upstreamRequestUrl: URL,
   target: RouteTarget,
   targets: RuntimeTargets,
@@ -247,8 +248,9 @@ function responseHeaders(
     if (folded) headers.set('location', folded);
   }
 
-  // What the agent serves runs with the console session's authority.
-  guardProxiedAppHeaders(headers);
+  // What the agent serves runs with the console session's authority. A service
+  // worker it serves stays under the prefix of the service that served it.
+  guardProxiedAppHeaders(headers, publicPath, target.publicPrefix);
   return headers;
 }
 
@@ -287,7 +289,7 @@ async function handle(request: NextRequest): Promise<Response> {
 
   return new NextResponse(upstream.body, {
     status: upstream.status,
-    headers: responseHeaders(upstream, url, target, targets),
+    headers: responseHeaders(upstream, request.nextUrl.pathname, url, target, targets),
   });
 }
 

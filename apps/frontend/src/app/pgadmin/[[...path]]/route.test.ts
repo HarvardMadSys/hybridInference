@@ -8,6 +8,8 @@
 import { NextRequest } from 'next/server';
 import { describe, expect, it, vi } from 'vitest';
 
+import { ORIGIN_WIDE_HEADERS, WORKER_SCRIPT, widestWorkerScope } from '@/test-utils/proxiedApps';
+
 import { GET, POST } from './route';
 
 const VERIFY_URL = '/internal/verify-admin';
@@ -272,21 +274,57 @@ describe('pgAdmin proxy — forwarding', () => {
     expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
   });
 
-  // It lets a service worker served from /pgadmin claim a wider scope, `/`
-  // included, where it would answer for every page of the console.
-  it('never relays Service-Worker-Allowed', async () => {
+  // A browser lets a service worker claim the directory of its script, or what
+  // Service-Worker-Allowed names instead. The directory of a script at the bare
+  // /pgadmin is `/`: a worker served there, header or no header, would answer
+  // for every page of the console. Whatever pgAdmin sends, a worker it serves
+  // stays under /pgadmin, and no wider than its own directory.
+  it.each([
+    // The path, pgAdmin's own Service-Worker-Allowed ('' for none), and the
+    // widest scope a worker served there may claim.
+    ['/pgadmin', '', '/pgadmin/'],
+    ['/pgadmin', '/', '/pgadmin/'],
+    ['/pgadmin/sw.js', '/', '/pgadmin/'],
+    ['/pgadmin/browser/js/sw.js', '/pgadmin/', '/pgadmin/browser/js/'],
+  ])(
+    'keeps a service worker served at %s, with Service-Worker-Allowed "%s", to %s',
+    async (path, allowed, scope) => {
+      stubFetch({
+        verify: () => new Response(null, { status: 200 }),
+        upstream: () =>
+          new Response(WORKER_SCRIPT, {
+            headers: {
+              'content-type': 'text/javascript',
+              ...(allowed ? { 'service-worker-allowed': allowed } : {}),
+            },
+          }),
+      });
+
+      const response = await GET(request(path, admin));
+
+      expect(widestWorkerScope(path, response)).toBe(scope);
+      expect(response.headers.get('service-worker-allowed')).toBe(scope);
+      expect(response.headers.get('content-type')).toBe('text/javascript');
+    },
+  );
+
+  it('relays no header that acts on the whole origin', async () => {
+    const csp = "default-src 'self'";
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
       upstream: () =>
-        new Response('self.addEventListener("fetch", () => {});', {
-          headers: { 'content-type': 'text/javascript', 'service-worker-allowed': '/' },
+        new Response('<html>pgadmin</html>', {
+          headers: { ...ORIGIN_WIDE_HEADERS, 'content-security-policy': csp },
         }),
     });
 
-    const response = await GET(request('/pgadmin/sw.js', admin));
+    const response = await GET(request('/pgadmin/browser/', admin));
 
-    expect(response.headers.has('service-worker-allowed')).toBe(false);
-    expect(response.headers.get('content-type')).toBe('text/javascript');
+    for (const name of Object.keys(ORIGIN_WIDE_HEADERS)) {
+      expect(response.headers.has(name), name).toBe(false);
+    }
+    // One that acts on this response alone is pgAdmin's to set.
+    expect(response.headers.get('content-security-policy')).toBe(csp);
   });
 
   it('folds a redirect aimed at the container back to a path', async () => {

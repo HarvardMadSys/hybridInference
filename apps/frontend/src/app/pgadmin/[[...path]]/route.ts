@@ -208,7 +208,7 @@ function foldUpstreamRedirect(location: string): string | null {
   return `${parsed.pathname}${parsed.search}${parsed.hash}`;
 }
 
-function responseHeaders(upstream: Response): Headers {
+function responseHeaders(upstream: Response, pathname: string): Headers {
   const headers = new Headers();
   upstream.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
@@ -232,8 +232,9 @@ function responseHeaders(upstream: Response): Headers {
     if (folded) headers.set('location', folded);
   }
 
-  // What pgAdmin serves runs with the console session's authority.
-  guardProxiedAppHeaders(headers);
+  // What pgAdmin serves runs with the console session's authority. A service
+  // worker it serves stays under /pgadmin.
+  guardProxiedAppHeaders(headers, pathname, PGADMIN_SCRIPT_NAME);
   return headers;
 }
 
@@ -593,7 +594,7 @@ async function handle(request: NextRequest): Promise<Response> {
   return new NextResponse(upstream.body, {
     status: upstream.status,
     statusText: upstream.statusText,
-    headers: responseHeaders(upstream),
+    headers: responseHeaders(upstream, pathname),
   });
 }
 

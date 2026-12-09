@@ -1,6 +1,8 @@
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ORIGIN_WIDE_HEADERS, WORKER_SCRIPT, widestWorkerScope } from '@/test-utils/proxiedApps';
+
 import { GET, HEAD, PATCH, POST } from './route';
 
 const WEB = 'http://agent-web:3000';
@@ -285,22 +287,61 @@ describe('/agents runtime proxy', () => {
     expect(response.headers.get('x-frame-options')).toBe('DENY');
   });
 
-  // It lets a service worker served from /agents claim a wider scope, `/`
-  // included, where it would answer for every page of the console.
-  it.each(['/agents/sw.js', '/agents/api/v1/files/sw.js'])(
-    'never relays Service-Worker-Allowed from %s',
-    async (path) => {
+  // A browser lets a service worker claim the directory of its script, or what
+  // Service-Worker-Allowed names instead. The directory of a script at the bare
+  // /agents is `/`: a worker served there, header or no header, would answer
+  // for every page of the console. Whatever the agent sends, a worker it serves
+  // stays under the prefix of the service that served it, and no wider than
+  // its own directory.
+  it.each([
+    // The path, the agent's own Service-Worker-Allowed ('' for none), and the
+    // widest scope a worker served there may claim.
+    ['/agents', '', '/agents/'],
+    ['/agents', '/', '/agents/'],
+    ['/agents/', '/', '/agents/'],
+    ['/agents/sw.js', '/', '/agents/'],
+    ['/agents/jobs/job-1/sw.js', '/agents/', '/agents/jobs/job-1/'],
+    ['/agents/api', '', '/agents/api/'],
+    ['/agents/api/v1/files/sw.js', '/', '/agents/api/v1/files/'],
+  ])(
+    'keeps a service worker served at %s, with Service-Worker-Allowed "%s", to %s',
+    async (path, allowed, scope) => {
       stubFetch(
         () =>
-          new Response('self.addEventListener("fetch", () => {});', {
-            headers: { 'content-type': 'text/javascript', 'service-worker-allowed': '/' },
+          new Response(WORKER_SCRIPT, {
+            headers: {
+              'content-type': 'text/javascript',
+              ...(allowed ? { 'service-worker-allowed': allowed } : {}),
+            },
           }),
       );
 
       const response = await GET(request(path));
 
-      expect(response.headers.has('service-worker-allowed')).toBe(false);
+      expect(widestWorkerScope(path, response)).toBe(scope);
+      expect(response.headers.get('service-worker-allowed')).toBe(scope);
       expect(response.headers.get('content-type')).toBe('text/javascript');
+    },
+  );
+
+  it.each(['/agents', '/agents/api/v1/files/upload-1'])(
+    'relays no header from %s that acts on the whole origin',
+    async (path) => {
+      const csp = "default-src 'self'";
+      stubFetch(
+        () =>
+          new Response('{}', {
+            headers: { ...ORIGIN_WIDE_HEADERS, 'content-security-policy': csp },
+          }),
+      );
+
+      const response = await GET(request(path));
+
+      for (const name of Object.keys(ORIGIN_WIDE_HEADERS)) {
+        expect(response.headers.has(name), name).toBe(false);
+      }
+      // One that acts on this response alone is the agent's to set.
+      expect(response.headers.get('content-security-policy')).toBe(csp);
     },
   );
 

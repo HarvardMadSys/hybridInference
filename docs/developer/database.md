@@ -312,10 +312,12 @@ in that browser. The proxies keep each app's cookies under its own path and
 refuse cookies named like the console's, which stops an app from replacing the
 console's session. They add `X-Content-Type-Options: nosniff` and
 `X-Frame-Options: SAMEORIGIN` wherever an app's response sets no value of its
-own, and never relay `Service-Worker-Allowed`, so a file served without a type
-is not run as a page and a service worker cannot take over the console's pages.
-Only a separate origin removes the shared authority:
-give the agent its own with `AGENT_PUBLIC_URL`, as
+own, so a file served without a type is not run as a page. They set
+`Service-Worker-Allowed` themselves, which keeps a service worker an app serves
+under that app's prefix, away from the console's pages, and relay no header
+that acts on the whole origin, such as `Clear-Site-Data` or `NEL`. Only a
+separate origin removes the shared authority: serve the agent on its own
+hostname and point `AGENT_PUBLIC_URL` at it, with both proxy targets unset, as
 [The cloud agent proxy](public-path-table.md#the-cloud-agent-proxy) recommends.
 ```
 
