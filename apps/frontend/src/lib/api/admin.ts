@@ -4733,13 +4733,26 @@ export async function updateProviderDefinition(
   return jsonOrThrow<ProviderDefinitionItem>(resp);
 }
 
+/**
+ * Delete a provider. A built-in provider's routes leave the model catalog with
+ * it, so the administrator confirms that: `password`, or `''` when a code or a
+ * fresh sign-on confirms instead; without one the gateway asks first
+ * (`ADMIN_CONFIRMATION_REQUIRED`). Deleting a custom provider needs none.
+ */
 export async function deleteProviderDefinition(
   provider: string,
+  password?: string,
 ): Promise<DeleteProviderDefinitionResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/provider-definitions/${encodeURIComponent(provider)}`,
-    { method: 'DELETE' },
+    password === undefined
+      ? { method: 'DELETE' }
+      : {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        },
   );
   return jsonOrThrow<DeleteProviderDefinitionResponse>(resp);
 }

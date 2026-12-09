@@ -783,6 +783,10 @@ export function ProviderOverviewTab({
   // The table needs ~980px plus the page gutters; narrower windows get cards.
   const narrow = useNarrow(1099);
   const confirmation = useConfirmAction();
+  // Deleting a built-in provider rewrites the model catalog: the administrator confirms it.
+  const deletePassword = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [providers, setProviders] = useState<ProviderDefinitionItem[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -837,29 +841,46 @@ export function ProviderOverviewTab({
   }, [loaded, providers, routingProviders]);
 
   const requestDelete = (provider: ProviderDefinitionItem) => {
+    const custom = provider.source === 'custom';
+    deletePassword.current = '';
     confirmation.request({
       title: `Delete provider “${provider.display_name}”?`,
       confirmLabel: 'Delete provider',
       busyLabel: 'Deleting…',
       tone: 'danger',
       requireText: provider.provider,
-      body:
-        provider.source === 'custom' ? (
-          <p>
-            This removes the custom provider definition {provider.provider} and its stored provider
-            keys ({formatCount(provider.keys_count, 'key')}). This cannot be undone.
-          </p>
-        ) : (
+      body: custom ? (
+        <p>
+          This removes the custom provider definition {provider.provider} and its stored provider
+          keys ({formatCount(provider.keys_count, 'key')}). This cannot be undone.
+        </p>
+      ) : (
+        <div className="space-y-2">
           <p>
             This removes the built-in provider {provider.provider} from the model catalog: its
             routes are deleted, models left without a route are removed, and its stored provider
             keys ({formatCount(provider.keys_count, 'key')}) are deleted. It stops serving
             immediately, and its catalog routes are not registered again after the next restart.
             This cannot be undone.
+            {withoutPassword ? null : ' Confirm with your password.'}
           </p>
-        ),
+          <ReauthPassword valueRef={deletePassword} label="Your password" />
+        </div>
+      ),
       run: async () => {
-        await deleteProviderDefinition(provider.provider);
+        if (custom) {
+          await deleteProviderDefinition(provider.provider);
+        } else {
+          const given = deletePassword.current;
+          if (!given && !withoutPassword) {
+            throw new Error('Enter your password to delete this provider.');
+          }
+          // An empty password: a code or a fresh single sign-on confirms instead.
+          await spendSso(() =>
+            deleteProviderDefinition(provider.provider, withoutPassword ? '' : given),
+          );
+          deletePassword.current = '';
+        }
         toast.success('Provider deleted');
         await registryChanged();
       },

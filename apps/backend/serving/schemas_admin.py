@@ -4206,6 +4206,16 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     password: str | None = Field(None, max_length=1024)
 
 
+class DeleteProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for ``DELETE /admin/provider-definitions/{provider}``."""
+
+    #: The signed-in administrator's password, confirming that a built-in
+    #: provider leaves the model catalog; empty when an authenticator code or a
+    #: fresh single sign-on confirms instead. Deleting a custom provider needs
+    #: none.
+    password: str | None = Field(None, max_length=1024)
+
+
 class DeleteProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimported]
     """Response for deleting or disabling a provider definition."""
 

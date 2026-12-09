@@ -43,7 +43,9 @@ API keys and sign administrator tokens, so protect database access and backups.
 - The same confirmation guards changing or resetting those settings on the
   Settings tab, raising an account's role, creating an API key for another
   account, changing who may use a model, changing the sign-up allowlist or the
-  tiers a provider key serves, and muting the administrator-activity alerts.
+  tiers a provider key serves, deleting a built-in provider (which takes its
+  routes out of the model catalog), and muting the administrator-activity
+  alerts.
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
   [Configuration](docs/developer/configuration.md#on-the-settings-tab)).
@@ -55,7 +57,12 @@ API keys and sign administrator tokens, so protect database access and backups.
   argument is visible in the process list and stays in shell history.
 - Verifying a provider route sends its stored keys only where they already go:
   the scheme, host and port of the provider's own base URL or of one its routes
-  uses. Saving a route that would send them anywhere else, plain http or another
+  uses. A custom provider's own base URL counts only for the keys added to it in
+  Admin; a key from the environment (`DEEPSEEK_API_KEY` and the like) or the
+  model catalog counts only where one of its live routes already sends it. No
+  custom provider may take the name of a built-in adapter or of a provider whose
+  keys come from the environment, so none is handed the gateway's own keys.
+  Saving a route that would send them anywhere else, plain http or another
   port on the provider's host included, needs the same confirmation first, so
   `ADMIN_TOKEN` cannot do it; so does changing a custom provider's base URL,
   which moves its stored keys. The audit log records every check, Verify's and

@@ -4176,7 +4176,13 @@ def _origin_text(origin: _Origin) -> str:
     return f"{scheme}://{shown}" if port == _DEFAULT_PORTS[scheme] else f"{scheme}://{shown}:{port}"
 
 
-def _origins_given_keys(prepared: PreparedRouteUpdate | PreparedRouteCandidate) -> set[_Origin]:
+def _url_origins(urls: Sequence[str]) -> set[_Origin]:
+    return {origin for url in urls if (origin := _url_origin(url)) is not None}
+
+
+async def _origins_given_keys(
+    op_store, prepared: PreparedRouteUpdate | PreparedRouteCandidate
+) -> set[_Origin]:
     """Where the gateway already sends *prepared*'s keys: scheme, host and port.
 
     The provider's own default base URL (which a deployment's ``*_BASE_URL``
@@ -4184,25 +4190,38 @@ def _origins_given_keys(prepared: PreparedRouteUpdate | PreparedRouteCandidate) 
     live route that draws on the same provider's keys. The scheme and the port
     count as well as the host: plain http to the provider's host would send the
     keys unencrypted, and another port on it is another server.
+
+    A custom provider's own URLs count only for the keys stored for it on the
+    Keys tab. Whoever added the provider chose its Base URL, not the
+    deployment's environment keys, yet a ``*_API_KEY`` setting by the same name
+    pools under it all the same, and so does the key of a catalog route
+    labelled with its name. Such a key already goes only where a live route
+    sends it, so a route that would send it anywhere else is credited with no
+    origin: Verify refuses it, and a save asks the signed-in administrator to
+    confirm first.
     """
-    origins = {
-        origin
-        for url in dynamic_keys.get_registered_base_urls(prepared.key_provider)
-        if (origin := _url_origin(url)) is not None
-    }
+    origins = _url_origins(dynamic_keys.get_registered_base_urls(prepared.key_provider))
     try:
         own = _url_origin(_target_for_provider(prepared.upstream_provider).default_base_url)
     except HTTPException:
         own = None
     if own is not None:
         origins.add(own)
+    if provider_registry.get_provider_definition(prepared.key_provider) is None:
+        return origins
+    stored = await _active_db_keys(op_store, prepared.key_provider)
+    for key in _route_secrets(prepared.adapter):
+        if key not in stored:
+            origins &= _url_origins(
+                dynamic_keys.get_registered_base_urls_sending(prepared.key_provider, key)
+            )
     return origins
 
 
-def _keys_go_to(prepared: PreparedRouteUpdate | PreparedRouteCandidate) -> bool:
+async def _keys_go_to(op_store, prepared: PreparedRouteUpdate | PreparedRouteCandidate) -> bool:
     """Whether the gateway already sends *prepared*'s keys where its base URL points."""
     origin = _url_origin(prepared.base_url)
-    return origin is not None and origin in _origins_given_keys(prepared)
+    return origin is not None and origin in await _origins_given_keys(op_store, prepared)
 
 
 async def _audit_check(
@@ -4282,7 +4301,7 @@ async def _verify_dry_run(
         HTTPException: 422 for a scheme, host or port the keys do not go to;
             400 when the upstream refuses the check.
     """
-    if not _keys_go_to(prepared):
+    if not await _keys_go_to(op_store, prepared):
         await _audit_check(
             op_store,
             actor,
@@ -4337,7 +4356,7 @@ async def _verify_for_save(
             confirmation; 400 when the upstream refuses the check.
         TwoFactorRequiredError: 403 when the session owes a code.
     """
-    if not _keys_go_to(prepared):
+    if not await _keys_go_to(op_store, prepared):
         # No provider name or host in it: the console tells this refusal by its
         # error code, which a message matching another code's words would hide.
         action = "Sending the provider's stored API keys where none of its routes sends them"

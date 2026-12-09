@@ -281,9 +281,19 @@ describe('ProviderOverviewTab', () => {
     fireEvent.change(screen.getByLabelText('Type kimi to confirm'), {
       target: { value: 'kimi' },
     });
+    // Its routes leave the model catalog: the administrator's password confirms it.
+    clickInDialog('Delete provider');
+    expect(await within(confirmDialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to delete this provider.',
+    );
+    expect(deleteProviderDefinition).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     clickInDialog('Delete provider');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['kimi']]);
+    expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['kimi', 'admin-password']]);
     // The keys below list the registry's providers: they read it again.
     await waitFor(() => expect(onRegistryChange).toHaveBeenCalledTimes(1));
   });
@@ -326,6 +336,8 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('Type acme to confirm'), {
         target: { value: 'acme' },
       });
+      // A custom provider takes nothing from the model catalog: no password.
+      expect(screen.queryByLabelText('Your password')).toBeNull();
       clickInDialog('Delete provider');
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['acme']]);

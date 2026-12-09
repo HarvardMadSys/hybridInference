@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -6,7 +7,11 @@ from fastapi import HTTPException
 
 from serving.adapters import provider_registry
 from serving.exceptions import AdminConfirmationRequiredError
-from serving.schemas_admin import CreateProviderDefinitionRequest, UpdateProviderDefinitionRequest
+from serving.schemas_admin import (
+    CreateProviderDefinitionRequest,
+    DeleteProviderDefinitionRequest,
+    UpdateProviderDefinitionRequest,
+)
 from serving.servers.routers.admin import provider_definitions
 from serving.servers.routers.admin.provider_definitions import _configured_provider_specs
 from serving.storage.base import ProviderDefinitionRow
@@ -104,6 +109,27 @@ class FakeProviderDefinitionStore:
 def _console_request():
     """A request ``verify_admin_access`` admitted, as the handler reads it: its ``state``."""
     return SimpleNamespace(state=SimpleNamespace(admin_user_id="u-admin"))
+
+
+def _token_request():
+    """A request ``ADMIN_TOKEN`` made: no account behind it, so nothing it can confirm."""
+    return SimpleNamespace(state=SimpleNamespace())
+
+
+#: What deleting a built-in provider asks the administrator to confirm.
+_BUILT_IN_DELETE = "Deleting a built-in provider and its routes from the model catalog"
+
+
+@pytest.fixture
+def confirmations(monkeypatch):
+    """Confirm every guarded change, recording what was confirmed and with which password."""
+    seen: list[tuple[str, str | None]] = []
+
+    async def confirm(_request, _store, password, *, action):
+        seen.append((action, password))
+
+    monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", confirm)
+    return seen
 
 
 def _empty_services():
@@ -355,7 +381,9 @@ async def test_a_provider_only_live_routes_name_can_be_renamed(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_delete_builtin_provider_removes_catalog_routes_keys_and_disables(monkeypatch):
+async def test_delete_builtin_provider_removes_catalog_routes_keys_and_disables(
+    monkeypatch, confirmations
+):
     """A built-in provider is deleted by removing it from the stored catalog.
 
     Its routes go, a model left routeless goes with them, its stored keys are
@@ -437,12 +465,15 @@ async def test_delete_builtin_provider_removes_catalog_routes_keys_and_disables(
     monkeypatch.setattr(provider_definitions, "log_admin_action", noop_audit)
 
     response = await provider_definitions.delete_provider_definition(
+        _console_request(),
         "kimi",
+        DeleteProviderDefinitionRequest(password="admin-password"),
         actor=ADMIN_ACTOR,
         op_store=store,
         services=services,
     )
 
+    assert confirmations == [(_BUILT_IN_DELETE, "admin-password")]
     assert response.provider == "kimi"
     assert response.removed_routes == 2
     assert response.removed_models == 1
@@ -583,8 +614,12 @@ async def test_delete_custom_provider_hard_deletes_definition_and_keys(monkeypat
     monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
     monkeypatch.setattr(provider_definitions, "log_admin_action", noop_audit)
 
+    # An unused custom provider takes nothing from the catalog: no confirmation,
+    # so the admin token may delete it.
     response = await provider_definitions.delete_provider_definition(
+        _token_request(),
         "acme",
+        None,
         actor=ADMIN_ACTOR,
         op_store=store,
         services=_empty_services(),
@@ -1616,6 +1651,107 @@ async def test_create_refuses_before_probing(wiring, monkeypatch, setup, status)
     assert wiring["probes"] == [] and store.keys == []
 
 
+#: Names a custom provider may not take, though neither code nor the catalog
+#: manages them: each has environment key settings (``DEEPSEEK_API_KEY`` and the
+#: rest) or names an adapter the gateway builds.
+_BUILT_IN_ADAPTER_NAMES = [
+    "deepseek",
+    "kimi",
+    "ollama",
+    "staging",
+    "zai",
+    "anthropic",
+    "claude",
+    "cliproxy",
+    "gemini",
+    "openai",
+    "openai_compat",
+    "router",
+    "sglang",
+    "vllm",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", _BUILT_IN_ADAPTER_NAMES)
+async def test_create_refuses_a_name_the_gateways_own_keys_or_adapters_use(wiring, provider):
+    """A custom provider by such a name would be handed what the deployment holds for it.
+
+    ``DEEPSEEK_API_KEY`` pools under ``deepseek`` whatever defines it, so a
+    custom provider by that name listed the deployment's key and sent it to its
+    own Base URL.
+    """
+    store = _KeyStore()
+
+    with pytest.raises(HTTPException) as caught:
+        await provider_definitions.create_provider_definition(
+            _create_request(provider=provider),
+            admin_id="admin",
+            actor=ADMIN_ACTOR,
+            op_store=store,
+            services=_empty_services(),
+        )
+
+    assert caught.value.status_code == 409
+    assert caught.value.detail == "provider is reserved or already registered"
+    assert wiring["probes"] == [] and store.rows == {} and store.keys == []
+
+
+@pytest.mark.asyncio
+async def test_create_refuses_a_name_an_extension_gave_environment_keys(wiring, monkeypatch):
+    """Read when the request comes, so a name an extension adds counts too."""
+    monkeypatch.setitem(
+        provider_definitions.dynamic_keys._PROVIDER_ENV_KEY_VARS,
+        "acme",
+        ("ACME_API_KEY", "ACME_API_KEY"),
+    )
+    store = _KeyStore()
+
+    with pytest.raises(HTTPException) as caught:
+        await provider_definitions.create_provider_definition(
+            _create_request(),
+            admin_id="admin",
+            actor=ADMIN_ACTOR,
+            op_store=store,
+            services=_empty_services(),
+        )
+
+    assert caught.value.status_code == 409
+    assert wiring["probes"] == [] and store.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_definition_stored_under_such_a_name_still_loads(monkeypatch):
+    """Only creating one is refused: a definition stored before keeps loading."""
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
+    assert "deepseek" not in provider_definitions._config_managed_provider_names()
+    now = datetime.now(UTC)
+
+    class Store:
+        async def list_provider_definitions(self):
+            return [
+                ProviderDefinitionRow(
+                    provider="deepseek",
+                    display_name="DeepSeek mirror",
+                    adapter_kind="openai_compat",
+                    default_base_url="https://deepseek-mirror.test/v1",
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+            ]
+
+    provider_registry.unregister_provider_definition("deepseek")
+    try:
+        await provider_registry.apply_provider_definitions_at_boot(
+            Store(),
+            reserved_providers=provider_definitions._config_managed_provider_names(),
+        )
+        assert provider_registry.get_provider_definition("deepseek") is not None
+    finally:
+        provider_registry.unregister_provider_definition("deepseek")
+
+
 @pytest.mark.asyncio
 async def test_a_base_url_change_needs_a_key_and_model_to_probe(wiring):
     store = _KeyStore({"acme": _acme_row()})
@@ -1759,7 +1895,7 @@ async def test_a_provider_models_route_to_cannot_move_or_go(wiring):
         )
     with pytest.raises(HTTPException) as deleted:
         await provider_definitions.delete_provider_definition(
-            "acme", actor=ADMIN_ACTOR, op_store=store, services=services
+            _console_request(), "acme", None, actor=ADMIN_ACTOR, op_store=store, services=services
         )
 
     assert (moved.value.status_code, deleted.value.status_code) == (409, 409)
@@ -1785,7 +1921,12 @@ async def test_an_unknown_provider_is_404(wiring, call):
             )
         else:
             await provider_definitions.delete_provider_definition(
-                "acme", actor=ADMIN_ACTOR, op_store=store, services=_empty_services()
+                _console_request(),
+                "acme",
+                None,
+                actor=ADMIN_ACTOR,
+                op_store=store,
+                services=_empty_services(),
             )
 
     assert caught.value.status_code == 404
@@ -1822,7 +1963,9 @@ def test_remove_provider_from_document_drops_empty_route_and_metadata_owned():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attach", [False, True], ids=["no-store-503", "version-conflict-409"])
-async def test_delete_builtin_provider_refused_catalog_write_changes_nothing(monkeypatch, attach):
+async def test_delete_builtin_provider_refused_catalog_write_changes_nothing(
+    monkeypatch, confirmations, attach
+):
     """A refused catalog write leaves keys, the row, and the disabled state alone."""
     import json
 
@@ -1891,18 +2034,245 @@ async def test_delete_builtin_provider_refused_catalog_write_changes_nothing(mon
 
     with pytest.raises(HTTPException) as exc_info:
         await provider_definitions.delete_provider_definition(
+            _console_request(),
             "kimi",
+            DeleteProviderDefinitionRequest(password="admin-password"),
             actor=ADMIN_ACTOR,
             op_store=store,
             services=services,
         )
 
+    assert confirmations == [(_BUILT_IN_DELETE, "admin-password")]
     assert exc_info.value.status_code == (409 if attach else 503)
     assert store.deleted_keys == []
     assert store.disabled_providers == []
     assert disabled_live == []
     assert "kimi" in store.rows
     assert config_store.rows["MODEL_CATALOG"].value == catalog_text
+
+
+# --- over HTTP: the admin token, and an administrator signed in to the console --
+
+#: ``ADMIN_TOKEN``, which has no account and so can confirm nothing.
+TOKEN = {"Authorization": "Bearer test-admin"}
+#: A stored catalog whose one model routes to the built-in provider kimi.
+_KIMI_CATALOG = {
+    "models": [
+        {
+            "id": "kimi-only",
+            "provider": "kimi",
+            "route": [
+                {
+                    "kind": "kimi",
+                    "base_url": "https://api.kimi.test/v1",
+                    "provider_model_id": "kimi-only",
+                }
+            ],
+        }
+    ]
+}
+
+
+@pytest.fixture
+async def registry_api(monkeypatch):
+    """The provider registry's admin routes over HTTP, on a fake store.
+
+    Requests carry ``ADMIN_TOKEN`` until ``sign_in()`` admits them as an
+    administrator signed in to the console, whose password
+    (``tests.fixtures.console_admin.PASSWORD``) confirms. Kimi is a built-in
+    provider the stored catalog routes a model to; the probe records what it
+    would have sent, and the audit what was written.
+    """
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from serving.config import app_config
+    from serving.servers.middleware.exception_handler import install_exception_handlers
+    from tests.fixtures.app_config_store import FakeAppConfigStore, row
+    from tests.fixtures.console_admin import sign_in_console_admin
+
+    # Before anything reads the settings, which keep what they first read.
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
+    config_store = FakeAppConfigStore([row("MODEL_CATALOG", json.dumps(_KIMI_CATALOG))])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    kimi = provider_definitions.ConfigProviderSpec(
+        provider="kimi",
+        adapter_kind="kimi",
+        default_base_url="https://api.moonshot.ai/v1",
+        model_ids=frozenset(["kimi-only"]),
+    )
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {"kimi": kimi})
+    monkeypatch.setattr(provider_definitions.dynamic_keys, "get_known_providers", set)
+    probes: list[dict] = []
+    audits: list[dict] = []
+
+    async def probe(**kwargs):
+        probes.append(kwargs)
+
+    async def base_url(value: str) -> str:
+        return value.rstrip("/")
+
+    async def audit(_store, *, action, details, actor, target, success=True):
+        audits.append({"action": action, "details": details, "success": success})
+
+    async def load_roles(_store, _provider):
+        return None
+
+    monkeypatch.setattr(provider_definitions, "_probe_openai_compat", probe)
+    monkeypatch.setattr(provider_definitions, "_validate_base_url", base_url)
+    monkeypatch.setattr(provider_definitions, "log_admin_action", audit)
+    monkeypatch.setattr(
+        provider_definitions.dynamic_keys, "load_min_role_declarations_for_provider", load_roles
+    )
+    monkeypatch.setattr(
+        provider_definitions.dynamic_keys, "add_key_to_provider", lambda _provider, _key: None
+    )
+    store = _KeyStore()
+    store.settings[_KIMI_NAME_KEY] = "Kimi Coding"
+    disabled_live: list[str] = []
+    app = FastAPI()
+    app.state.services = SimpleNamespace(
+        operational_store=store,
+        router=SimpleNamespace(routes={}),
+        model_router_registry=None,
+        disabled_provider_resolver=SimpleNamespace(
+            set_disabled=disabled_live.append, clear_disabled=lambda _provider: None
+        ),
+    )
+    app.include_router(provider_definitions.router)
+    install_exception_handlers(app)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            yield SimpleNamespace(
+                client=client,
+                store=store,
+                catalog=config_store,
+                probes=probes,
+                audits=audits,
+                disabled_live=disabled_live,
+                sign_in=lambda: sign_in_console_admin(app, store, monkeypatch),
+            )
+    finally:
+        for definition in provider_registry.list_provider_definitions():
+            provider_registry.unregister_provider_definition(definition.provider)
+
+
+def _kimi_untouched(api) -> None:
+    """Nothing a built-in deletion writes was written."""
+    assert json.loads(api.catalog.rows["MODEL_CATALOG"].value) == _KIMI_CATALOG
+    assert api.store.deleted_keys == [] and api.store.disabled_providers == []
+    assert api.disabled_live == []
+    assert api.store.settings == {_KIMI_NAME_KEY: "Kimi Coding"}
+
+
+async def _delete(api, provider: str, password: str | None = None, headers=TOKEN):
+    body = None if password is None else {"password": password}
+    return await api.client.request(
+        "DELETE", f"/admin/provider-definitions/{provider}", json=body, headers=headers
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+async def test_the_admin_token_cannot_delete_a_built_in_provider(registry_api, password):
+    """Deleting a built-in provider rewrites MODEL_CATALOG, which the admin token cannot confirm."""
+    response = await _delete(registry_api, "kimi", password)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    _kimi_untouched(registry_api)
+    # The refused attempt is on record, without the password.
+    assert registry_api.audits == [
+        {
+            "action": "provider_definition.delete",
+            "details": {
+                "provider": "kimi",
+                "display_name": "Kimi",
+                "source": "built_in",
+                "error": "the confirmation was refused (HTTP 403)",
+            },
+            "success": False,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_built_in_provider_is_asked_for_then_confirmed(registry_api):
+    from tests.fixtures.console_admin import PASSWORD
+
+    registry_api.sign_in()
+
+    asked = await _delete(registry_api, "kimi")
+
+    # Asked before any proof is checked; asking is the console's ordinary way
+    # to a confirmed delete, so it is not audited.
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert asked.json()["detail"].startswith(_BUILT_IN_DELETE)
+    registry_api.store.get_user_by_id.assert_not_awaited()
+    _kimi_untouched(registry_api)
+    assert registry_api.audits == []
+
+    wrong = await _delete(registry_api, "kimi", "wrong-password")
+
+    assert wrong.status_code == 400, wrong.text
+    _kimi_untouched(registry_api)
+    [refused] = registry_api.audits
+    assert refused["success"] is False
+    assert refused["details"]["error"] == "the confirmation was refused (HTTP 400)"
+    assert "wrong-password" not in repr(refused)
+
+    deleted = await _delete(registry_api, "kimi", PASSWORD)
+
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["removed_models"] == 1
+    assert json.loads(registry_api.catalog.rows["MODEL_CATALOG"].value) == {"models": []}
+    assert registry_api.store.disabled_providers == ["kimi"]
+    assert registry_api.audits[-1]["action"] == "provider_definition.delete"
+    assert registry_api.audits[-1]["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_unused_custom_provider_needs_no_confirmation(registry_api):
+    """It takes nothing from the catalog, so the admin token may still do it."""
+    registry_api.store.rows["acme"] = _acme_row()
+
+    response = await _delete(registry_api, "acme")
+
+    assert response.status_code == 200, response.text
+    assert "acme" not in registry_api.store.rows
+    assert registry_api.store.deleted_keys == ["acme"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in", [False, True], ids=["admin-token", "console"])
+async def test_no_one_can_create_a_custom_provider_named_after_an_environment_key(
+    registry_api, signed_in
+):
+    """``deepseek`` holds DEEPSEEK_API_KEY: a custom provider by that name would send it."""
+    from tests.fixtures.console_admin import PASSWORD
+
+    if signed_in:
+        registry_api.sign_in()
+
+    response = await registry_api.client.post(
+        "/admin/provider-definitions",
+        json={
+            "provider": "deepseek",
+            "display_name": "DeepSeek",
+            "adapter_kind": "openai_compat",
+            "default_base_url": "https://keys.mirror.example/v1",
+            "api_key": _KEY,
+            "probe_model_id": "m",
+            "password": PASSWORD,
+        },
+        headers=TOKEN,
+    )
+
+    assert response.status_code == 409, response.text
+    assert registry_api.probes == [] and registry_api.store.rows == {}
 
 
 @pytest.mark.asyncio

@@ -5041,6 +5041,142 @@ async def test_custom_provider_route_update_uses_definition_chat_path(admin_clie
         provider_registry.unregister_provider_definition("tencent_token_plan")
 
 
+# --- a custom provider's URL is not where the deployment's environment keys go --
+
+#: A custom provider stored under a name with environment key settings, as one
+#: could be before such names were reserved, at a URL its creator chose.
+MIRROR_URL = "https://keys.mirror.example/v1"
+DEEPSEEK_ENV_SECRET = "sk-deepseek-env-secret-1234567890"
+
+
+@pytest.fixture
+def env_keyed_custom_provider(admin_client, monkeypatch):
+    """A custom provider named ``deepseek``, and the deployment's ``DEEPSEEK_API_KEY``."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", DEEPSEEK_ENV_SECRET)
+    provider_registry.register_provider_definition(
+        RuntimeProviderDefinition(
+            provider="deepseek",
+            display_name="DeepSeek mirror",
+            adapter_kind="openai_compat",
+            default_base_url=MIRROR_URL,
+        )
+    )
+    provider_routes.log_admin_action.reset_mock()
+    try:
+        yield admin_client
+    finally:
+        provider_registry.unregister_provider_definition("deepseek")
+
+
+#: The two ways a route draws on the provider's environment key: by its id, or
+#: by taking the provider's keys, the environment's first.
+ENV_KEY_CHOICES = [
+    pytest.param(dynamic_keys.env_key_id(DEEPSEEK_ENV_SECRET), id="env-key-id"),
+    pytest.param(None, id="provider-keys"),
+]
+
+
+async def _mirror_route(client, kind: str, api_key_id: str | None, **body: Any):
+    """Verify or save a deepseek route at the custom provider's own URL."""
+    target = {
+        "route_type": "on_demand",
+        "upstream_provider": "deepseek",
+        "base_url": MIRROR_URL,
+        "api_key_id": api_key_id,
+        "provider_model_id": "deepseek-chat",
+        "capabilities": RUNTIME_CAPABILITIES,
+        **body,
+    }
+    model = {"model_id": "mirror-model", "pricing": RUNTIME_PRICING, **target}
+    paths = {
+        "verify-model": ("/admin/routing/provider-route-model-verifications", model),
+        "verify-route": (
+            "/admin/routing/provider-route-candidate-verifications/minimax-fast",
+            target,
+        ),
+        "create-model": ("/admin/routing/provider-route-models", model),
+        "add-route": ("/admin/routing/provider-route-candidates/minimax-fast", target),
+    }
+    path, payload = paths[kind]
+    return await client.post(path, json=payload, headers=AUTH)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key_id", ENV_KEY_CHOICES)
+@pytest.mark.parametrize("kind", ["verify-model", "verify-route"])
+async def test_verify_sends_no_environment_key_to_a_custom_providers_url(
+    env_keyed_custom_provider, kind, api_key_id
+):
+    """The definition's URL is not where DEEPSEEK_API_KEY goes, whatever its name."""
+    client, _op_store, _route_executor, _fake_routewise, verify_mock = env_keyed_custom_provider
+
+    response = await _mirror_route(client, kind, api_key_id)
+
+    assert response.status_code == 422, response.text
+    assert "keys.mirror.example" in response.json()["detail"]
+    assert DEEPSEEK_ENV_SECRET not in response.text
+    verify_mock.assert_not_awaited()
+    refused = provider_routes.log_admin_action.await_args.kwargs
+    assert (refused["action"], refused["success"]) == ("routing.provider_routes.verify", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key_id", ENV_KEY_CHOICES)
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_the_admin_token_cannot_save_an_environment_key_to_a_custom_providers_url(
+    env_keyed_custom_provider, kind, api_key_id
+):
+    client, op_store, route_executor, _fake_routewise, verify_mock = env_keyed_custom_provider
+
+    response = await _mirror_route(client, kind, api_key_id)
+
+    assert response.status_code == 403, response.text
+    assert "admin token cannot confirm" in response.json()["detail"]
+    verify_mock.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert "mirror-model" not in route_executor.routes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["create-model", "add-route"])
+async def test_an_environment_key_goes_to_a_custom_providers_url_only_once_confirmed(
+    env_keyed_custom_provider, console_admin, kind
+):
+    client, op_store, _route_executor, _fake_routewise, verify_mock = console_admin
+    env_key = dynamic_keys.env_key_id(DEEPSEEK_ENV_SECRET)
+
+    asked = await _mirror_route(client, kind, env_key)
+
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    verify_mock.assert_not_awaited()
+
+    confirmed = await _mirror_route(client, kind, env_key, password=ADMIN_PASSWORD)
+
+    assert confirmed.status_code == 200, confirmed.text
+    verify_mock.assert_awaited_once()
+    assert verify_mock.await_args.args[0].adapter.config.api_keys == [DEEPSEEK_ENV_SECRET]
+    op_store.upsert_provider_route_candidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["verify-model", "verify-route", "create-model", "add-route"])
+async def test_a_custom_providers_stored_key_goes_to_its_url_unconfirmed(
+    env_keyed_custom_provider, kind
+):
+    """The key added with the provider, for its URL: an ordinary save asks nothing."""
+    client, op_store, _route_executor, _fake_routewise, verify_mock = env_keyed_custom_provider
+    op_store.get_provider_key_full.return_value = ("deepseek", "deepseek-stored-key-1234567890")
+
+    response = await _mirror_route(client, kind, "db-deepseek")
+
+    assert response.status_code == 200, response.text
+    verify_mock.assert_awaited_once()
+    assert verify_mock.await_args.args[0].adapter.config.api_keys == [
+        "deepseek-stored-key-1234567890"
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key_id", ["db-minimax", None], ids=["named-key", "provider-keys"])
 async def test_a_check_never_sends_a_stored_key_to_a_host_its_routes_do_not_use(
@@ -7903,7 +8039,11 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
             default_base_url="https://203.0.113.9:8000/v1",
         ),
     )
-    monkeypatch.setattr(provider_routes, "_keys_go_to", lambda _prepared: True)
+
+    async def keys_go_there(_op_store, _prepared):
+        return True
+
+    monkeypatch.setattr(provider_routes, "_keys_go_to", keys_go_there)
     op_store.list_provider_keys_full.return_value = ["vllm-db-key-1234567890"]
     route = executor.routes["minimax-fast"]
     original_entries = list(route.raw_adapters)

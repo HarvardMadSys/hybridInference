@@ -554,9 +554,16 @@ msgstr "**Admin → Routing → Performance** 显示每个模型的各 provider 
 
 #: ../developer/configuration.md:207
 msgid ""
-"Credentials are write-only. Built-in adapter kinds and catalog-owned "
-"provider names are reserved."
-msgstr "凭据只能写入，不能读出。内置的 adapter kind 和目录占用的 provider 名称是保留的。"
+"Credentials are write-only. Built-in adapter kinds, catalog-owned provider "
+"names and the names of providers whose keys come from the environment "
+"(`deepseek`, which `DEEPSEEK_API_KEY` serves, for example) are reserved, so "
+"a custom provider is never handed the gateway's own keys. Deleting a built-"
+"in provider takes its routes out of the model catalog, so it asks you to "
+"confirm first, with a code, your password or a new single sign-on."
+msgstr ""
+"凭据只能写入，不能读出。内置的 adapter kind、目录占用的 provider 名称，以及密钥来自环境变量的 provider "
+"名称（例如由 `DEEPSEEK_API_KEY` 提供密钥的 `deepseek`）都是保留的，因此自定义 provider "
+"永远拿不到网关自己的密钥。删除内置 provider 会把它的路由移出模型目录，所以会先请你确认：用验证码、你的密码或一次新的单点登录。"
 
 #: ../developer/configuration.md:210
 msgid ""
