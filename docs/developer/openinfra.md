@@ -297,12 +297,13 @@ window at most once per point spacing (up to 30 seconds), and sends a matching
   reader's address as a wrong API key does, and once the address is blocked
   this read answers `429` whatever password comes with it; a read without one
   is not counted. The page asks for it once and keeps it for the browser tab.
-  The deployment's analytics counter never runs on this page, and a page that
-  runs it drops the kept password first. It is one shared password that anyone
-  given it can pass on, there to keep the costly reads to people you told, not
-  to protect data: the same samples are public at coarser spacings. A fine
-  history is computed at most once every 30 seconds and sent as
-  `Cache-Control: private`. To change the password, see
+  The deployment's analytics counter never runs on this page. A page that runs
+  it asks for no password and sends or keeps none; it drops a kept one when it
+  loads, and again whenever the browser shows it from its back-forward cache.
+  It is one shared password that anyone given it can pass on, there to keep the
+  costly reads to people you told, not to protect data: the same samples are
+  public at coarser spacings. A fine history is computed at most once every 30
+  seconds and sent as `Cache-Control: private`. To change the password, see
   [Changing a shared token](deployment.md#changing-a-shared-token).
 
 Administrators can download the data with the **Export** button on the page, or

@@ -8,6 +8,7 @@ import {
   keepDocumentSignedOut,
   reloadDocument,
 } from '@/lib/api/client';
+import { usePageRestored } from '@/lib/hooks/usePageRestored';
 
 /**
  * The public pages a visitor may be counted on: ones that hold no credential
@@ -98,7 +99,9 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  * that document never becomes a signed-in one (`keepDocumentSignedOut`):
  *
  * - it drops the token and the OpenInfra history password an earlier page in
- *   the tab may have left in `sessionStorage`;
+ *   the tab may have left in `sessionStorage`, and drops them again whenever
+ *   the browser shows it from its back-forward cache, since a later page in
+ *   the tab may have left them there meanwhile;
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,
@@ -123,6 +126,12 @@ export function PublicAnalytics({
   const pathname = usePathname();
   // Decided once, for the page this document was served as.
   const [eligible] = useState(() => decideDocument(signedOut, pathname));
+
+  // Back from the back-forward cache, with the counter still in it: the tab's
+  // sessionStorage is the one the pages since then wrote to.
+  usePageRestored(() => {
+    if (eligible) keepDocumentSignedOut();
+  });
 
   useEffect(() => {
     if (eligible && !isAnalyticsPath(pathname)) reloadDocument();

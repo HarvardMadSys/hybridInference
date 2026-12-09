@@ -701,6 +701,67 @@ describe('OpenInfraPage', () => {
   });
 });
 
+// A document that runs the analytics counter reloads when it moves here (see
+// src/components/analytics/PublicAnalytics.tsx), but until the new document
+// arrives it still draws this page, and the counter in it could read what is
+// typed into it or kept for the tab.
+describe('OpenInfraPage, in a document that runs the analytics counter', () => {
+  let Content: typeof OpenInfraContent;
+  let grainControl: typeof import('./GrainControl');
+
+  beforeEach(async () => {
+    // Whether a document is kept signed out is module state: fresh modules are
+    // a fresh document.
+    vi.resetModules();
+    const client = await import('@/lib/api/client');
+    ({ OpenInfraContent: Content } = await import('./OpenInfraContent'));
+    grainControl = await import('./GrainControl');
+    client.keepDocumentSignedOut();
+  });
+
+  it('never asks for the password for a granularity that needs one', async () => {
+    window.history.replaceState(null, '', '/openinfra?hours=24');
+    render(<Content />);
+    await loaded();
+
+    fireEvent.change(screen.getByLabelText('Granularity'), { target: { value: '5' } });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24);
+  });
+
+  it('never sends a password kept for the tab, nor asks for one when refused', async () => {
+    // Kept by a page shown since: this one comes back from the browser's cache.
+    window.sessionStorage.setItem('openinfra.history_password', 'kept');
+    window.history.replaceState(null, '', '/openinfra?hours=24&grain=5');
+    api.getOpenInfraHistory.mockImplementation(async (_hours: number, chosen?: HistoryGrain) =>
+      chosen && !chosen.password ? { status: 'password' } : ok(history()),
+    );
+    render(<Content />);
+    await loaded();
+
+    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24));
+    expect(api.getOpenInfraHistory).toHaveBeenCalledWith(24, { grain: 5 });
+    for (const [, chosen] of api.getOpenInfraHistory.mock.calls) {
+      expect(chosen?.password).toBeUndefined();
+    }
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('neither reads nor keeps a password for the tab', () => {
+    window.sessionStorage.setItem('openinfra.history_password', 'kept');
+    expect(grainControl.savedPassword()).toBe('');
+
+    window.sessionStorage.clear();
+    grainControl.savePassword('typed');
+    expect(window.sessionStorage.getItem('openinfra.history_password')).toBeNull();
+  });
+});
+
 describe('OpenInfraPage, the request shape', () => {
   const open = () =>
     fireEvent.click(

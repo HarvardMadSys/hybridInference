@@ -263,6 +263,33 @@ describe('a document that runs the counter', () => {
     expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
   });
 
+  // Back and forward can show a counted page again, its counter still in it,
+  // from the browser's back-forward cache. The pages since then shared its
+  // sessionStorage: one may have signed in, or been given the password.
+  it('drops the token and the history password again when the browser shows it from its cache', async () => {
+    render(analytics());
+    await settle();
+    sessionStorage.setItem('access_token', token('user-a'));
+    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+
+    expect(sessionStorage.getItem('access_token')).toBeNull();
+    expect(sessionStorage.getItem('openinfra.history_password')).toBeNull();
+    expect(client.getAccessToken()).toBeNull();
+  });
+
+  it('leaves them alone when the browser shows a document that does not run it from its cache', () => {
+    render(analytics(false));
+    sessionStorage.setItem('access_token', token('user-a'));
+    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+
+    expect(sessionStorage.getItem('access_token')).not.toBeNull();
+    expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
+  });
+
   // Every change of account remounts the pages, this component with them.
   it('is decided by the first page the document draws, not again on a remount', async () => {
     nav.pathname = '/login';
