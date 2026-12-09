@@ -21,8 +21,8 @@ the next time it is asked for.
 
 Expand only: a new table that earlier code never reads.
 
-Revision ID: 0040_application_accounts
-Revises: 0039_experiments
+Revision ID: 0041_application_accounts
+Revises: 0040_explicit_deployment_type
 Create Date: 2026-12-07
 """
 
@@ -30,8 +30,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0040_application_accounts"
-down_revision = "0039_experiments"
+revision = "0041_application_accounts"
+down_revision = "0040_explicit_deployment_type"
 branch_labels = None
 depends_on = None
 compatibility = "expand"

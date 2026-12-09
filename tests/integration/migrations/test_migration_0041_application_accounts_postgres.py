@@ -1,4 +1,4 @@
-"""``0040_application_accounts``: the accounts an application had made, by handle."""
+"""``0041_application_accounts``: the accounts an application had made, by handle."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 VERSION_TABLE = "hybridinference_alembic_version"
-REVISION = "0040_application_accounts"
-PREVIOUS = "0039_experiments"
+REVISION = "0041_application_accounts"
+PREVIOUS = "0040_explicit_deployment_type"
 
 APP = "agents.example.org"
 DIGEST = "a" * 64
