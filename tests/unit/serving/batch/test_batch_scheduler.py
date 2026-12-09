@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import time
 import types
 from collections import Counter
@@ -1214,12 +1215,12 @@ async def test_retryable_failures_cool_the_model_down(worker, dispatch, threshol
     assert all(c["model_id"] != "flaky" for c in store.claims[claims:])
 
 
-def _route_table(model: str, base_url: str) -> Any:
+def _route_table(model: str, base_url: str, **config: Any) -> Any:
     from routing.routers import FixedRouter
     from serving.adapters.base import ModelConfig
 
     adapter = types.SimpleNamespace(
-        config=ModelConfig(id=model, name=model, provider="p", base_url=base_url)
+        config=ModelConfig(id=model, name=model, provider="p", base_url=base_url, **config)
     )
     router = FixedRouter()
     router.register_route(model, [(adapter, 1.0)])
@@ -2148,6 +2149,77 @@ async def test_a_failed_dispatch_gives_the_reservation_back(worker, dispatch, au
 
     assert ledger._reserved_users == {}
     assert scheduler._role_slots._slots[OWNER].in_use == 0
+
+
+#: About 100k prompt tokens and 20k of output: $3.00 at $15/$75 per million.
+_PRICEY_ITEM = {
+    "model": "m1",
+    "max_tokens": 20_000,
+    "messages": [{"role": "user", "content": "x" * 400_000}],
+}
+
+
+def _priced_route_table(prompt: str, completion: str) -> Any:
+    """``m1`` on a route batch work may use, at these prices (USD per million tokens)."""
+    return _route_table(
+        "m1",
+        "http://localhost:8000",
+        pricing={"prompt": prompt, "completion": completion},
+        context_length=200_000,
+        max_output_length=32_000,
+    )
+
+
+async def test_an_item_reserves_what_it_may_cost_not_the_minimum(worker, dispatch, auth):
+    """Its prompt and the output it allows, at its model's prices, as a request's are."""
+    ledger = SpendLedger(object())
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
+    store = FakeStore()
+    store.add(1, request=_PRICEY_ITEM)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    prompt_tokens = len(json.dumps(dispatch.calls[0]["body"]).encode()) // 4
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
+        (prompt_tokens * 15 + 20_000 * 75) / 1_000_000
+    )
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
+
+
+async def test_near_the_limit_one_item_holds_what_is_left_and_the_rest_wait_unpaused(
+    worker, dispatch, auth
+):
+    """$0.04 left, and items that may cost $3.00 each: one runs on what is left.
+
+    Reserved at the flat $0.01, every one of them ran together on the $0.04.
+    The quota is not spent, so the others wait a moment rather than pausing
+    the owner's batches until it renews.
+    """
+    ledger = SpendLedger(object())
+    check = dataclasses.replace(_spend_check(ledger, quota_usd=1.0), account_spent_usd=0.96)
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: check})
+    store = FakeStore()
+    store.add(3, request=_PRICEY_ITEM)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, caps={"m1": 3}, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1 and store.calls["release_item"] == 2)
+    await settle()
+
+    assert dispatch.running["m1"] == 1
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(0.04)
+    assert store.count("queued") == 2
+    assert OWNER not in store.paused
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
+    assert OWNER not in store.paused
 
 
 # -- the batch's result budget ----------------------------------------------------

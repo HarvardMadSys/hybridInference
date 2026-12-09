@@ -292,13 +292,19 @@ msgstr "配额检查读取计数表（`user_daily_cost`、`api_key_daily_cost`�
 #: ../developer/architecture.md:146
 msgid ""
 "**Requests in flight.** Admission reserves each request's estimated cost "
-"and releases it when the request ends. A request is refused only when not"
-" even `ESTIMATED_REQUEST_COST_USD` fits; an admitted one reserves up to "
+"and releases it when the request ends. The estimate is the prompt and the"
+" output the request allows, at its model's prices. An auto model's is at "
+"the dearest model its tier may serve the caller, because the tier chooses"
+" only after admission, and a batch request is estimated the same way as "
+"any other. A request is refused only when not even "
+"`ESTIMATED_REQUEST_COST_USD` fits; an admitted one reserves up to "
 "`MAX_RESERVED_REQUEST_COST_USD`, so concurrent requests cannot all spend "
 "the same remaining budget."
 msgstr ""
-"**进行中的请求**。准入时为每个请求预留估算费用，请求结束时释放。只有连 `ESTIMATED_REQUEST_COST_USD` "
-"都放不下时才拒绝请求；被准入的请求最多预留 `MAX_RESERVED_REQUEST_COST_USD`，所以并发请求不会都去花同一笔剩余预算。"
+"**进行中的请求**。准入时为每个请求预留估算费用，请求结束时释放。估算的是请求的提示词和它允许的输出，按其模型的价格计算。auto "
+"模型按其层级可能为调用方服务的最贵模型估算，因为层级要到准入之后才选定模型；批量请求的估算方式与其他请求相同。只有连 "
+"`ESTIMATED_REQUEST_COST_USD` 都放不下时才拒绝请求；被准入的请求最多预留 "
+"`MAX_RESERVED_REQUEST_COST_USD`，所以并发请求不会都去花同一笔剩余预算。"
 
 #: ../developer/architecture.md:151
 msgid ""

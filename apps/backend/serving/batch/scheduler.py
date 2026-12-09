@@ -62,6 +62,7 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
+import json
 import os
 import random
 import secrets
@@ -97,6 +98,7 @@ from serving.servers.auth import (
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
     canonical_model_id,
+    request_cost_estimate,
     scope_concurrency_limits,
 )
 from serving.shared_spend.ledger import AccountErased
@@ -1326,7 +1328,9 @@ class BatchScheduler:
             check = spend_check_of(user_ctx)
             if check is not None:
                 try:
-                    reservation, refusal = await check.reserve(operation="batch")
+                    reservation, refusal = await check.reserve(
+                        self._estimated_cost(dispatch_body, entry.model_id), operation="batch"
+                    )
                 except (DatabaseBusyError, AccountErased):
                     # The shared admission could not be made (the database did
                     # not answer in time) or the owner was erased meanwhile:
@@ -1450,6 +1454,28 @@ class BatchScheduler:
             f"{'Project' if exc.scope == 'project' else 'API key'} {'daily' if exc.window == 'day' else 'monthly'} budget spent",
             kind=f"{exc.scope}_budget",
             key_hash=item.get("key_hash"),
+        )
+
+    def _estimated_cost(self, body: Any, model_id: str) -> float:
+        """What the item may cost, reserved while it runs: its own estimate, not the minimum.
+
+        Estimated as an interactive request is
+        (:func:`~serving.servers.concurrency.request_cost_estimate`), from the
+        body the attempt sends, JSON-encoded, and the model it is pinned to;
+        the flat minimum for a body that cannot be encoded.
+        Reserved at the flat minimum alone, an owner's items that may each
+        cost dollars would all run together on the cents a limit has left.
+        """
+        try:
+            raw = json.dumps(body).encode()
+        except Exception:
+            raw = None
+        return request_cost_estimate(
+            raw,
+            body,
+            [model_id],
+            router=getattr(self._services, "router", None),
+            embedding_adapters=getattr(self._services, "embedding_adapters", None),
         )
 
     def _dispatch_body(self, item: dict[str, Any], entry: _InFlight, target: str) -> Any:

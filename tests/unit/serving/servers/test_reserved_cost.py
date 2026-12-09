@@ -2,7 +2,9 @@
 
 The prompt (its body's size, within the model's context window) and the output
 it allows (its ``max_tokens``, within the model's output limit), at the dearest
-of the model's routes, bounded by ``quota.estimate_request_cost``.
+of the model's routes, bounded by ``quota.estimate_request_cost``. An auto
+model's at the dearest of the models its tier may serve the caller; a batch
+item's from the body its attempt sends, by the same estimate.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from typing import Any
 import pytest
 
 from serving import quota
-from serving.servers.concurrency import _reserved_cost
+from serving.servers.concurrency import _reserved_cost, request_cost_estimate
 
 
 def _config(
@@ -38,6 +40,16 @@ def _config(
 def _router(*configs: Any) -> Any:
     adapters = [(types.SimpleNamespace(config=config), 1.0) for config in configs]
     return types.SimpleNamespace(routes={"m": types.SimpleNamespace(adapters=adapters)})
+
+
+def _routes(**configs: Any) -> Any:
+    """A router with a route for each model named, served at its config."""
+    return types.SimpleNamespace(
+        routes={
+            model: types.SimpleNamespace(adapters=[(types.SimpleNamespace(config=config), 1.0)])
+            for model, config in configs.items()
+        }
+    )
 
 
 def _request(payload: dict[str, Any], *, pad_to: int = 0) -> Any:
@@ -120,3 +132,82 @@ def test_the_estimate_is_bounded_both_ways():
 
     assert small == quota.ESTIMATED_REQUEST_COST_USD
     assert large == nan == quota.MAX_RESERVED_REQUEST_COST_USD
+
+
+# -- every surface and a batch item: the body sent and the JSON it holds -------------
+
+
+@pytest.mark.parametrize(
+    ("payload", "output_tokens"),
+    [
+        ({"model": "m", "messages": [], "max_completion_tokens": 700, "max_tokens": 9}, 700),
+        ({"model": "m", "max_tokens": 600, "messages": []}, 600),
+        ({"model": "m", "input": "hi", "max_output_tokens": 500}, 500),
+        ({"model": "m", "input": "hi"}, 8_000),
+    ],
+    ids=["chat-completions", "messages", "responses", "no-limit-named"],
+)
+def test_every_surface_reserves_its_prompt_and_the_output_it_allows(payload, output_tokens):
+    body = json.dumps(payload).encode() + b" " * 40_000
+
+    reserved = request_cost_estimate(
+        body, payload, ["m"], router=_router(_config("2", "10")), embedding_adapters={}
+    )
+
+    assert reserved == pytest.approx(_cost(len(body) // 4, output_tokens, 2, 10))
+
+
+def test_an_embeddings_input_is_estimated_alone():
+    embedding = types.SimpleNamespace(config=_config("4", "9", model_type="embedding"))
+    payload = {"model": "e", "input": ["x"]}
+    body = json.dumps(payload).encode() + b" " * 40_000
+
+    reserved = request_cost_estimate(
+        body,
+        payload,
+        ["e"],
+        router=types.SimpleNamespace(routes={}),
+        embedding_adapters={"e": embedding},
+    )
+
+    assert reserved == pytest.approx(_cost(len(body) // 4, 0, 4, 0))
+
+
+def test_a_body_that_is_not_bytes_is_estimated_at_the_flat_minimum():
+    reserved = request_cost_estimate(
+        None, {"model": "m"}, ["m"], router=_router(_config("9", "9")), embedding_adapters={}
+    )
+
+    assert reserved == quota.ESTIMATED_REQUEST_COST_USD
+
+
+# -- an auto model: the models its tier may serve the caller --------------------------
+
+
+def test_an_auto_model_reserves_at_the_dearest_model_its_tier_may_serve():
+    """Each price and limit at the dearest of every candidate's routes, as for one model's."""
+    router = _routes(
+        cheap=_config("1", "2", context=200_000, max_output=4_000),
+        dear=_config("15", "75", context=50_000, max_output=32_000),
+    )
+    request = _request({"model": "auto"}, pad_to=400_000)
+
+    reserved = _reserved_cost(
+        request, "auto", router=router, embedding_adapters={}, candidates=["cheap", "dear"]
+    )
+
+    assert reserved == pytest.approx(_cost(100_000, 32_000, 15, 75))
+
+
+def test_an_auto_model_whose_tier_offers_the_caller_nothing_reserves_the_flat_minimum():
+    request = _request({"model": "auto"}, pad_to=40_000)
+
+    reserved = _reserved_cost(
+        request,
+        "auto",
+        router=_routes(dear=_config("15", "75")),
+        embedding_adapters={},
+        candidates=[],
+    )
+
+    assert reserved == quota.ESTIMATED_REQUEST_COST_USD

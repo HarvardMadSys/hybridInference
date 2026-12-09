@@ -272,6 +272,7 @@ from fastapi import Depends, HTTPException, Request
 from starlette.requests import ClientDisconnect
 
 from serving import quota
+from serving.auto_mode import auto_mode_for
 from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoadTracker
 from serving.pricing import effective_pricing
 from serving.shared_spend.ledger import AccountErased
@@ -288,7 +289,7 @@ from .deps import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Iterable, Iterator
 
 
 async def _admit_spend(
@@ -308,9 +309,11 @@ async def _admit_spend(
     is what keeps concurrent requests from all fitting into the same remaining
     budget. Raises the same 429 the gate does when the request no longer fits.
     What is reserved is the request's own estimate (:func:`_reserved_cost`),
-    up to what the caller's limits have left. ``None`` for a caller with no
-    check (auth disabled, or a gate that a test replaced): nothing to reserve
-    against.
+    up to what the caller's limits have left: for an auto model, at the
+    dearest model its tier may serve the caller (:func:`_auto_candidates`),
+    since which of them serves is decided only after admission. ``None`` for
+    a caller with no check (auth disabled, or a gate that a test replaced):
+    nothing to reserve against.
 
     In the shared accounting mode the reservation is made in the database
     (:meth:`~serving.spend_ledger.SpendCheck.reserve`) and published in the
@@ -324,9 +327,16 @@ async def _admit_spend(
     check = spend_check_of(user)
     if check is None:
         return None
+    candidates = await _auto_candidates(request, user, model, router)
     try:
         reservation, refusal = await check.reserve(
-            _reserved_cost(request, model, router=router, embedding_adapters=embedding_adapters),
+            _reserved_cost(
+                request,
+                model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                candidates=candidates,
+            ),
             operation=operation,
         )
     except AccountErased:
@@ -346,40 +356,98 @@ async def _admit_spend(
     return reservation
 
 
+async def _auto_candidates(
+    request: Request, user: dict[str, Any], model: str | None, router: Any
+) -> list[str] | None:
+    """The models an auto model's tier may serve this caller; None for any other model.
+
+    The route chooses among them only after admission, so the request is
+    reserved at whichever of them may cost the most. They are the tier's
+    models the caller may use (:meth:`~serving.auto_mode.AutoMode.reachable`),
+    whether or not an endpoint of theirs is admitted now, and every model the
+    tier lists when that cannot be read. None while auto mode is off, when
+    the route answers the name as an unknown model. Never raises.
+    """
+    try:
+        services = getattr(request.app.state, "services", None)
+        auto_mode = await auto_mode_for(model, services)
+        if auto_mode is None or router is None:
+            return None
+        try:
+            reachable = await auto_mode.reachable(
+                model, router, user, getattr(services, "model_visibility_resolver", None)
+            )
+        except Exception:
+            logger.debug("user_concurrency: auto candidates unread", exc_info=True)
+            profile = auto_mode.config.resolve(model)
+            return [candidate.model_id for candidate in profile.candidates] if profile else []
+        return list(reachable)
+    except Exception:
+        logger.debug("user_concurrency: auto candidates skipped", exc_info=True)
+        return None
+
+
 def _reserved_cost(
     request: Request,
     model: str | None,
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
+    candidates: Iterable[str] | None = None,
 ) -> float:
     """What a request may cost, reserved against its caller's limits while it runs.
 
-    In the ledger currency, as the spend ledger counts: the prices are
-    :func:`~serving.pricing.effective_pricing`'s, and the flat minimum is
-    :func:`serving.quota.estimated_request_cost`.
+    :func:`request_cost_estimate` of the body the request sent and the JSON
+    read from it, for the model it names -- or, for an auto model, for
+    *candidates*: the models its tier may serve the caller
+    (:func:`_auto_candidates`). The flat minimum when the body was not read.
+    """
+    return request_cost_estimate(
+        getattr(request, "_body", None),
+        getattr(request, "_json", None),
+        [model] if candidates is None else candidates,
+        router=router,
+        embedding_adapters=embedding_adapters,
+    )
 
-    :func:`serving.quota.estimate_request_cost` of the prompt -- the body's
-    size, a token for every four bytes, at most the model's context window --
-    and of the output the request allows: its ``max_tokens`` (or
-    ``max_completion_tokens``, or the Responses ``max_output_tokens``), at most
-    the model's output limit, and that limit when it names none. Each at the
-    dearest of the model's routes, since any of them may serve it. The flat
-    minimum when the body was not read or the model or its prices are unknown
-    (an auto model's among them). Never raises: an estimate must not cost a
-    request its admission.
+
+def request_cost_estimate(
+    body: Any,
+    payload: Any,
+    models: Iterable[str | None],
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+) -> float:
+    """What a request may cost: what its admission reserves while it runs.
+
+    An interactive request (:func:`_reserved_cost`) and a batch item (the
+    body its attempt sends, :class:`~serving.batch.scheduler.BatchScheduler`)
+    are estimated alike. In the ledger currency, as the spend ledger counts:
+    the prices are :func:`~serving.pricing.effective_pricing`'s, and the flat
+    minimum is :func:`serving.quota.estimated_request_cost`.
+
+    :func:`serving.quota.estimate_request_cost` of the prompt -- *body*, the
+    bytes the request sends, a token for every four, at most the context
+    window -- and of the output *payload*, the JSON they hold, allows: its
+    ``max_tokens`` (or ``max_completion_tokens``, or the Responses
+    ``max_output_tokens``), at most the output limit, and that limit when it
+    names none; an embedding's input only. Each at the dearest of the routes
+    of *models*, since any of them may serve it: the model the request names,
+    or every model an auto model's tier may serve the caller. The flat
+    minimum when there is no body or no model of *models* is known and
+    priced. Never raises: an estimate must not cost a request its admission.
     """
     try:
-        body = getattr(request, "_body", None)
-        if not isinstance(model, str) or not isinstance(body, bytes) or router is None:
+        if not isinstance(body, bytes) or router is None:
             return quota.estimated_request_cost()
-        resolved = resolve_anthropic_alias(model)
-        route = router.routes.get(resolved)
-        if route is not None:
-            configs = [adapter.config for adapter, _weight in route.adapters]
-        else:
-            embedding = (embedding_adapters or {}).get(resolved)
-            configs = [embedding.config] if embedding is not None else []
+        configs = [
+            config
+            for model in models
+            for config in _route_configs(
+                model, router=router, embedding_adapters=embedding_adapters
+            )
+        ]
         prices = [price for price in map(_prices, configs) if price is not None]
         if not prices:
             return quota.estimated_request_cost()
@@ -391,7 +459,7 @@ def _reserved_cost(
         if all(getattr(config, "model_type", "chat") == "embedding" for config in configs):
             output_tokens = 0
         else:
-            output_tokens = _output_allowance(getattr(request, "_json", None), output_limit)
+            output_tokens = _output_allowance(payload, output_limit)
         return quota.estimate_request_cost(
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
@@ -401,6 +469,20 @@ def _reserved_cost(
     except Exception:
         logger.debug("user_concurrency: reservation estimate skipped", exc_info=True)
         return quota.estimated_request_cost()
+
+
+def _route_configs(
+    model: str | None, *, router: Any, embedding_adapters: dict[str, Any] | None
+) -> list[Any]:
+    """The configs of the routes that may serve *model*: its chat route's, else its embedding's."""
+    if not isinstance(model, str):
+        return []
+    resolved = resolve_anthropic_alias(model)
+    route = router.routes.get(resolved)
+    if route is not None:
+        return [adapter.config for adapter, _weight in route.adapters]
+    embedding = (embedding_adapters or {}).get(resolved)
+    return [embedding.config] if embedding is not None else []
 
 
 def _prices(config: Any) -> tuple[float, float] | None:

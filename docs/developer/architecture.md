@@ -144,10 +144,13 @@ The quota check reads the counter tables (`user_daily_cost`,
 adds what they do not show yet:
 
 - **Requests in flight.** Admission reserves each request's estimated cost and
-  releases it when the request ends. A request is refused only when not even
-  `ESTIMATED_REQUEST_COST_USD` fits; an admitted one reserves up to
-  `MAX_RESERVED_REQUEST_COST_USD`, so concurrent requests cannot all spend the
-  same remaining budget.
+  releases it when the request ends. The estimate is the prompt and the output
+  the request allows, at its model's prices. An auto model's is at the dearest
+  model its tier may serve the caller, because the tier chooses only after
+  admission, and a batch request is estimated the same way as any other. A
+  request is refused only when not even `ESTIMATED_REQUEST_COST_USD` fits; an
+  admitted one reserves up to `MAX_RESERVED_REQUEST_COST_USD`, so concurrent
+  requests cannot all spend the same remaining budget.
 - **Costs not yet written.** One writer per store adds finished costs to the
   counters in batches. The ledger keeps counting a cost until its write is
   confirmed, so the delay never lets a request past a limit.

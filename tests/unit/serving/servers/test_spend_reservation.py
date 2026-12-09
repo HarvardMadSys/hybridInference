@@ -19,12 +19,20 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from routing.model_selection import parse_auto_config
+from routing.routers import FixedRouter
+from serving.adapters.base import ModelConfig
+from serving.auto_mode import AUTO_MODE_SETTING_KEY, AutoMode
+from serving.config import runtime_settings as runtime_settings_module
+from serving.config.runtime_settings import RuntimeSettings
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
     enforce_user_concurrency,
     static_limits_provider,
 )
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
+from tests.fixtures.auto_mode_gateway import _SettingsStore
+from tests.fixtures.completions import DummyAdapter, VisibilityResolver
 from tests.fixtures.spend_reservation import (
     KEY_ID,
     LIMITS,
@@ -333,4 +341,88 @@ async def test_near_the_quota_a_request_holds_what_is_left_and_the_next_waits():
         assert refused.json()["detail"]["code"] == "budget_exceeded"
         app.state.gate.set()
         assert (await first).status_code == 200
+    assert _in_flight(store) == 0
+
+
+# -- an auto model: reserved before its tier chooses ----------------------------------
+
+#: The default tier and a named one, each of which may choose ``pricey``.
+_AUTO_SECTION = {
+    "default_profile": "balance",
+    "profiles": {
+        "balance": {"candidates": [{"model": "cheap"}, {"model": "pricey"}]},
+        "intelligence": {"candidates": [{"model": "pricey"}, {"model": "cheap"}]},
+    },
+}
+
+
+def _auto_app(store: MagicMock, monkeypatch, visibility: Any = None) -> Any:
+    """``_app`` serving ``cheap`` ($0.10/$0.20) and ``pricey`` ($15/$75), and auto models over them."""
+    router = FixedRouter()
+    for model_id, prompt, completion in (("cheap", "0.1", "0.2"), ("pricey", "15", "75")):
+        config = ModelConfig(
+            id=model_id,
+            name=model_id,
+            provider=f"provider-{model_id}",
+            base_url="http://test",
+            pricing={"prompt": prompt, "completion": completion},
+            context_length=200_000,
+            max_output_length=32_000,
+        )
+        router.register_route(model_id, [(DummyAdapter(config), 1.0)])
+    app = _app(store, UserConcurrencyLimiter(static_limits_provider(LIMITS)), router)
+    app.state.services = types.SimpleNamespace(
+        auto_mode=AutoMode(parse_auto_config(_AUTO_SECTION)),
+        model_visibility_resolver=visibility,
+    )
+    monkeypatch.setattr(
+        runtime_settings_module,
+        "_runtime_settings",
+        RuntimeSettings(_SettingsStore({AUTO_MODE_SETTING_KEY: True})),
+    )
+    return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["auto", "auto-intelligence"])
+async def test_near_the_quota_an_auto_request_holds_what_is_left_and_the_next_waits(
+    monkeypatch, model
+):
+    """An auto model is reserved at the dearest model its tier may serve, not a flat $0.01.
+
+    The route chooses the model only after admission. Reserved at the flat
+    minimum, four of these were admitted with $0.04 left, each of which may
+    cost $3.00.
+    """
+    store = _store(quota_usd=1.0, spent_usd=0.96)
+    app = _auto_app(store, monkeypatch)
+    body = {**_PRICEY, "model": model}
+
+    async with _client(app) as client:
+        first = asyncio.create_task(client.post("/hold", json=body))
+        await _until(lambda: _in_flight(store) == 1)
+        assert _reserved(store) == pytest.approx(0.04)
+
+        refused = await asyncio.wait_for(client.post("/hold", json=body), 3)
+
+        assert refused.status_code == 429
+        assert refused.json()["detail"]["code"] == "budget_exceeded"
+        app.state.gate.set()
+        assert (await first).status_code == 200
+    assert _in_flight(store) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_auto_request_reserves_only_for_the_models_the_caller_may_use(monkeypatch):
+    """A candidate above the caller's role cannot serve it, so what it costs does not count."""
+    store = _store(quota_usd=100.0)
+    app = _auto_app(store, monkeypatch, visibility=VisibilityResolver({"pricey": "pro"}))
+
+    async with _client(app) as client:
+        held = asyncio.create_task(client.post("/hold", json={**_PRICEY, "model": "auto"}))
+        await _until(lambda: _in_flight(store) == 1)
+        # About 100k prompt tokens and 20k of output, at $0.10/$0.20 per million.
+        assert _reserved(store) == pytest.approx(0.014, rel=0.01)
+        app.state.gate.set()
+        assert (await held).status_code == 200
     assert _in_flight(store) == 0

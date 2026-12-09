@@ -13,11 +13,14 @@ kill switch, and the switch that turns auto on is the runtime setting itself.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
 from serving.servers.auth import verify_api_key
+from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
 from tests.fixtures.auto_mode_gateway import (
     FRONTIER,
     MID,
@@ -567,3 +570,69 @@ async def test_the_anthropic_model_list_offers_the_tiers_too(gateway):
 
     ids = [item["id"] for item in response.json()["data"]]
     assert ids[-4:] == ["auto", "auto-intelligence", "auto-balance", "auto-fast"]
+
+
+# -- What admission reserves ------------------------------------------------------
+
+
+_RESERVED_SURFACES = (
+    pytest.param(
+        "/v1/chat/completions",
+        _chat("auto-intelligence", max_tokens=1_500),
+        1_500,
+        id="chat-completions",
+    ),
+    pytest.param("/v1/messages", _anthropic("auto-intelligence"), 1_024, id="anthropic-messages"),
+    pytest.param(
+        "/v1/responses",
+        {"model": "auto-intelligence", "input": "hi", "max_output_tokens": 2_000},
+        2_000,
+        id="responses",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("path", "body", "output_tokens"), _RESERVED_SURFACES)
+async def test_an_auto_request_is_reserved_at_the_dearest_model_its_tier_may_serve(
+    mock_db_logger, mock_log_store, monkeypatch, path, body, output_tokens
+):
+    """Admission reserves before the tier chooses, so at the price of any model it may choose.
+
+    ``auto-intelligence`` may be served by the frontier model, at $15/$75 per
+    million tokens, or by the mid one, at $1/$2. Reserved at the flat
+    minimum instead, a caller near its limit had every request admitted,
+    and any of them may be served by the frontier model.
+    """
+    ledger = SpendLedger(object())
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=USER["user_id"],
+        key_id=None,
+        read_at=0.0,
+        account_quota_usd=100.0,
+        account_spent_usd=0.0,
+    )
+    gateway = _Gateway(mock_db_logger, mock_log_store, user={**USER, SPEND_CHECK_KEY: check})
+    _capture_interactive_load(gateway, monkeypatch)
+    reserved: list[float] = []
+    for model_id, prices in ((FRONTIER, ("15", "75")), (MID, ("1", "2")), (SMALL, ("0.1", "0.2"))):
+        adapter = gateway.adapters[model_id]
+        adapter.config.pricing = dict(zip(("prompt", "completion"), prices, strict=True))
+
+        async def answer(messages, _original=adapter.chat_completion, **params):
+            reserved.append(float(ledger._reserved_users[USER["user_id"]][0]))
+            return await _original(messages, **params)
+
+        monkeypatch.setattr(adapter, "chat_completion", answer)
+    raw = json.dumps(body).encode()
+
+    transport = ASGITransport(app=gateway.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            path, content=raw, headers={"Content-Type": "application/json"}
+        )
+
+    assert response.status_code == 200
+    assert reserved == [pytest.approx((len(raw) // 4 * 15 + output_tokens * 75) / 1_000_000)]
+    assert ledger._reserved_users == {}
