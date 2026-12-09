@@ -362,7 +362,7 @@ export function ProviderKeysTab({
   const changedTiers = sortedKeys.filter((k) => k.id && draftId(k) in tierDrafts);
   // Unsaved tier changes hold the provider selector and adding a key, which
   // would switch the page to another provider's keys. Leaving the page, for
-  // another Providers page or tab, asks first.
+  // another Routing page or tab, asks first.
   const tiersChanged = changedTiers.length > 0;
   useLeaveGuard(changedTiers.length);
 

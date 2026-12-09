@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * Admin → Providers → Overview: the provider registry, with each provider's
+ * Admin → Routing → Providers: the provider registry, with each provider's
  * switch in and out of routing; the keys of the provider chosen there; and what
  * each key's plan has used of its limits. One page, so "Manage keys" moves down
  * to the keys rather than away, and a provider switched off in the registry
@@ -520,7 +520,7 @@ export function ProviderKeysSection({
   );
 }
 
-/** Admin → Providers → Overview: the registry and its routing switches, then Keys, then Quotas. */
+/** Admin → Routing → Providers: the registry and its routing switches, then Keys, then Quotas. */
 export function ProvidersOverviewPage() {
   const routing = useProviderRouting();
   // The sections share one page, so each reads again what another changed:

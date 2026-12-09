@@ -159,7 +159,7 @@ async function clickSwitch(name: string) {
   });
 }
 
-describe('Providers → Overview: quotas', () => {
+describe('Routing → Providers: quotas', () => {
   beforeEach(() => {
     vi.mocked(getRoutableProviders).mockResolvedValue({ providers: [] });
     vi.mocked(getProviderQuotas).mockResolvedValue({
@@ -212,8 +212,8 @@ describe('Providers → Overview: quotas', () => {
     await screen.findByText('ZAI #1');
   });
 
-  it('opens Keys again on the provider it showed last, after another Providers page', async () => {
-    // The Providers layout keeps the selection while its pages come and go.
+  it('opens Keys again on the provider it showed last, after another Routing page', async () => {
+    // The Routing layout keeps the selection while its pages come and go.
     const { rerender } = render(
       <ProviderSelectionProvider>
         <ProvidersOverviewPage />
@@ -591,7 +591,7 @@ describe('Providers → Overview: quotas', () => {
   });
 });
 
-describe('Providers → Overview: routing switches', () => {
+describe('Routing → Providers: routing switches', () => {
   beforeEach(() => {
     vi.mocked(getRoutableProviders).mockResolvedValue({
       providers: [

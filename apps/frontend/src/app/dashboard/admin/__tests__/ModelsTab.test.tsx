@@ -362,9 +362,9 @@ describe('Admin → Routing → Models', () => {
     });
     expect(fireEvent.click(routing)).toBe(false);
     expect(confirm).toHaveBeenCalledWith(LEAVE_MESSAGE);
-    // Another tab is a page of its own as well.
+    // Another section is a page of its own as well.
     const keys = document.body.appendChild(document.createElement('a'));
-    keys.href = '/dashboard/admin/providers';
+    keys.href = '/dashboard/admin/routing/providers';
     expect(fireEvent.click(keys)).toBe(false);
     keys.remove();
 

@@ -50,7 +50,6 @@ describe('AdminTabNav', () => {
       ['Users', '/dashboard/admin/users'],
       ['Organizations', '/dashboard/admin/organizations'],
       ['Recent Requests', '/dashboard/admin/requests'],
-      ['Providers', '/dashboard/admin/providers'],
       ['Routing', '/dashboard/admin/routing'],
       ['Experiments', '/dashboard/admin/experiments'],
       ['Batches', '/dashboard/admin/batches'],
@@ -62,25 +61,23 @@ describe('AdminTabNav', () => {
     expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
   });
 
-  it('marks Providers as the tab shown on each of its sections', () => {
-    for (const path of ['/dashboard/admin/providers', '/dashboard/admin/providers/performance']) {
-      pathname = path;
-      render(<AdminTabNav />);
-      expect(screen.getByRole('link', { name: 'Providers' })).toHaveAttribute(
-        'aria-current',
-        'page',
-      );
-      cleanup();
-    }
-  });
-
-  it('marks Routing as the tab shown on its routes and on its models', () => {
-    for (const path of ['/dashboard/admin/routing', '/dashboard/admin/routing/models']) {
+  it('marks Routing as the tab shown on each of its sections', () => {
+    for (const path of [
+      '/dashboard/admin/routing',
+      '/dashboard/admin/routing/models',
+      '/dashboard/admin/routing/providers',
+      '/dashboard/admin/routing/performance',
+    ]) {
       pathname = path;
       render(<AdminTabNav />);
       expect(screen.getByRole('link', { name: 'Routing' })).toHaveAttribute('aria-current', 'page');
       cleanup();
     }
+  });
+
+  it('has no Providers tab: providers are a section of Routing', () => {
+    render(<AdminTabNav />);
+    expect(screen.queryByRole('link', { name: 'Providers' })).not.toBeInTheDocument();
   });
 
   it('marks Experiments as the tab shown on the experiments and on their results', () => {

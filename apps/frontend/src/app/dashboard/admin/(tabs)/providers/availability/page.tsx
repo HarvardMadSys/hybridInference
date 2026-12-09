@@ -1,11 +1,11 @@
-import { redirect } from 'next/navigation';
+import { permanentRedirect } from 'next/navigation';
 
-import { PROVIDERS_PATH } from '@/components/features/admin/providerRoutes';
+import { ROUTING_PROVIDERS_PATH } from '@/components/features/admin/routingRoutes';
 
 /**
- * Availability became the registry's Routing column on Providers → Overview.
+ * Availability became the registry's Routing column on Routing → Providers.
  * An old link or bookmark lands there.
  */
 export default function Page() {
-  redirect(PROVIDERS_PATH);
+  permanentRedirect(ROUTING_PROVIDERS_PATH);
 }
