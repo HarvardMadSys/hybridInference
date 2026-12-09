@@ -2973,9 +2973,11 @@ class LogStore(ABC):
         Used by the user dashboard ``/user/usage/activity`` endpoint. Returns
         ``days``, one entry per UTC day of the period, today the last and quiet
         days included, each with ``day`` and the figures of a window of
-        :meth:`get_user_usage_detail` plus ``cost_amount``; and ``breakdown``,
-        how the period's newest requests ended and which models they asked
-        for, or ``None`` when it could not be read in time (see
+        :meth:`get_user_usage_detail` plus ``cost_amount``; ``previous``, the
+        same figures summed over the as many days before the period; and
+        ``breakdown``, how the period's newest requests ended, how fast they
+        were, and which models and API keys (``key_id``) they used, or
+        ``None`` when it could not be read in time (see
         :mod:`serving.storage.user_activity`). An implementation may answer
         from a cache a minute old.
         """

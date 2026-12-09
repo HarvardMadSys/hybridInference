@@ -395,7 +395,7 @@ export interface UsageActivityFailure {
   requests: number;
 }
 
-/** How the period's newest requests ended, their speed, and the models they asked for. */
+/** How the period's newest requests ended, their speed, and the models and API keys they used. */
 export interface UsageActivityBreakdown {
   /** The requests covered: `ok`, `failed` and `queued` add up to it. */
   requests: number;
