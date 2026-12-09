@@ -981,6 +981,26 @@ class DeleteAccountResponse(BaseModel):
 
 
 # Recent requests schemas
+#: The kinds of provider RouteWise chooses among (``routing.routewise.candidates.ProviderType``).
+RouteWiseProviderType = Literal["on_demand", "quota", "concurrency"]
+
+
+class RecentRequestRouteWise(BaseModel):
+    """What a user's request log shows of the RouteWise decision that served a request.
+
+    RouteWise stores its whole decision with the request: each candidate
+    endpoint with its cost and expected latency, the provider accounts' quota
+    and concurrency state, and each failed attempt with its error. An endpoint
+    id names where the endpoint is (``local-12003``, ``12-api``), and an error
+    can quote an internal address. The console shows the kind of provider that
+    served the request and whether a hedge's backup won; the provider is the
+    row's own.
+    """
+
+    selected_provider_type: RouteWiseProviderType | None = None
+    backup_won: bool | None = None
+
+
 class RecentRequestItem(MoneyResponse):
     """A single API request log entry (user-facing)."""
 
@@ -1004,7 +1024,7 @@ class RecentRequestItem(MoneyResponse):
     # capacity and nothing ran. ``error`` is the scrubbed text, which does not
     # say so; the dashboard shows the row as a wait, not as a failed request.
     model_queued: bool = False
-    routewise: dict[str, Any] | None = None
+    routewise: RecentRequestRouteWise | None = None
     # "embedding" for /v1/embeddings traffic; None (legacy) implies a
     # chat/completion request.
     request_type: str | None = None

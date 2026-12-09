@@ -266,6 +266,21 @@ msgstr ""
 "completions router 在转发前去掉。客户端两者都看不到。"
 
 #: ../developer/routing.md:113
+msgid ""
+"The request log keeps `failed_attempts` for operators, each attempt's "
+"`error` as operators are shown it (`attempt_error()` in the same module: "
+"at most 500 characters, without URLs or secrets). A user's own request "
+"history, `GET /user/recent-requests`, shows of a RouteWise decision only "
+"the kind of provider it chose and whether a hedge's backup won: an "
+"endpoint id says where the endpoint is, and an attempt's error can quote "
+"an internal address."
+msgstr ""
+"请求日志为运维人员保留 `failed_attempts`，每次尝试的 `error` 都是运维人员看到的文本（同一模块中的 "
+"`attempt_error()`：最多 500 个字符，不含 URL 和密钥）。用户自己的请求历史 `GET "
+"/user/recent-requests` 对 RouteWise 的决策只显示它选择的 provider 类型，以及对冲的备用路由是否胜出：端点 "
+"id 表明端点在哪里，而尝试的错误可能引用内部地址。"
+
+#: ../developer/routing.md:113
 msgid "Endpoint health and circuit breaking"
 msgstr "端点健康与熔断"
 

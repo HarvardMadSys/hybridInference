@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import primary_amounts
@@ -59,8 +59,10 @@ from serving.schemas_auth import (
     LocalePreferenceUpdate,
     QuotaInfo,
     RecentRequestItem,
+    RecentRequestRouteWise,
     RecentRequestsResponse,
     ResearchConsentResponse,
+    RouteWiseProviderType,
     UsageActivityBreakdown,
     UsageActivityDay,
     UsageActivityResponse,
@@ -193,12 +195,43 @@ def _escape_ilike_substring_term(term: str) -> str:
 #: row's provider, routing detail and error text are withheld with it.
 _SHOWN_MODEL_SQL = "COALESCE(metadata->'auto'->>'requested', model_id)"
 
+#: What a page reads of the RouteWise decision a row stores: the fields
+#: :class:`RecentRequestRouteWise` shows, so nothing else of the decision leaves
+#: the database. NULL for a row without one.
+_SHOWN_ROUTEWISE_SQL = (
+    "CASE WHEN jsonb_typeof(metadata->'routewise') = 'object' THEN jsonb_build_object("
+    + ", ".join(
+        f"'{name}', metadata->'routewise'->'{name}'" for name in RecentRequestRouteWise.model_fields
+    )
+    + ") END"
+)
+
 #: The columns a page shows and filters on, read from the window.
 _RECENT_ROW_COLUMNS = (
     "request_id, user_id, model_id, provider, timestamp, status_code, latency_ms, "
     "ttft_ms, stream, prompt_tokens, completion_tokens, reasoning_tokens, "
     "cache_read_tokens, cache_write_tokens, total_tokens, cost_usd, error, metadata"
 )
+
+
+def _shown_routewise(decision: Any) -> RecentRequestRouteWise | None:
+    """Return what a user's row shows of a stored RouteWise decision, or None without one.
+
+    Each field is taken only when it holds a value of its type, so nothing else
+    of the decision -- an endpoint id, a cost, a failed attempt's error -- can
+    reach the row, whatever the decision holds.
+    """
+    decision = coerce_json_object(decision)
+    if decision is None:
+        return None
+    provider_type = decision.get("selected_provider_type")
+    backup_won = decision.get("backup_won")
+    return RecentRequestRouteWise(
+        selected_provider_type=(
+            provider_type if provider_type in get_args(RouteWiseProviderType) else None
+        ),
+        backup_won=backup_won if isinstance(backup_won, bool) else None,
+    )
 
 
 def _recent_rows_sql(columns: str) -> str:
@@ -1776,7 +1809,7 @@ async def get_recent_requests(
                         prompt_tokens, completion_tokens, reasoning_tokens,
                         cache_read_tokens, cache_write_tokens,
                         total_tokens, cost_usd, error,
-                        metadata->'routewise' AS routewise,
+                        {_SHOWN_ROUTEWISE_SQL} AS routewise,
                         metadata->>'request_type' AS request_type,
                         metadata->'auto'->>'requested' IS NOT NULL AS is_auto,
                         metadata->>'api_key_id' AS api_key_id
@@ -1823,7 +1856,7 @@ async def get_recent_requests(
                 else user_safe_error_for_log(row["error"], row["status_code"])
             ),
             model_queued=is_model_queued_log_error(row["error"]),
-            routewise=None if row["is_auto"] else coerce_json_object(row["routewise"]),
+            routewise=None if row["is_auto"] else _shown_routewise(row["routewise"]),
             request_type=row["request_type"],
             key_prefix=prefixes.get(row["api_key_id"]) if row["api_key_id"] else None,
             **primary_amounts(row),

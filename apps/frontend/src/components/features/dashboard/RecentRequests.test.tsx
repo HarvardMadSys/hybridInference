@@ -84,14 +84,7 @@ describe('RecentRequests', () => {
       data: {
         requests: [
           makeRequest({
-            routewise: {
-              selected_provider_type: 'on_demand',
-              selected_provider: 'openai',
-              selected_endpoint_id: 'openai:key-1',
-              hedging_triggered: true,
-              hedge_backup_provider: 'anthropic',
-              backup_won: false,
-            },
+            routewise: { selected_provider_type: 'on_demand', backup_won: true },
           }),
         ],
         total: 1,
@@ -107,7 +100,7 @@ describe('RecentRequests', () => {
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
 
     expect(screen.getByText('RouteWise')).toBeInTheDocument();
-    expect(screen.getByText('on_demand: openai; hedge -> anthropic')).toBeInTheDocument();
+    expect(screen.getByText('on_demand: anthropic; backup won')).toBeInTheDocument();
   });
 
   it('shows cached tokens in the collapsed token summary', async () => {

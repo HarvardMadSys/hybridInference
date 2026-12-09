@@ -12,6 +12,7 @@ connection. We verify:
 - The cache evicts oldest entries once the size cap is reached.
 - Every read reaches back over the account's newest ``RECENT_REQUESTS_WINDOW``
   rows only, under a statement timeout, and the offset stays inside them.
+- A row shows of its RouteWise decision only the fields the console renders.
 """
 
 from __future__ import annotations
@@ -19,15 +20,19 @@ from __future__ import annotations
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from routing.routewise.candidates import ProviderType
+from serving.schemas_auth import RecentRequestRouteWise, RouteWiseProviderType
 from serving.servers.routers import user_routes
 from serving.servers.routers.user_routes import (
     _RECENT_REQUESTS_COUNT_CACHE,
     _RECENT_REQUESTS_COUNT_TTL_SECONDS,
     _SHOWN_MODEL_SQL,
+    _SHOWN_ROUTEWISE_SQL,
     RECENT_REQUESTS_STATEMENT_TIMEOUT_SEC,
     RECENT_REQUESTS_WINDOW,
     _get_cached_user_request_count,
@@ -222,7 +227,11 @@ def _row(**overrides):
         "total_tokens": 2,
         "cost_usd": 0.001,
         "error": None,
-        "routewise": {"primary_provider": "mid-b:zai-api"},
+        "routewise": {
+            "selected_provider_type": "quota",
+            "backup_won": False,
+            "primary_provider": "mid-b:zai-api",
+        },
         "request_type": None,
         "is_auto": False,
         "api_key_id": None,
@@ -263,10 +272,126 @@ async def test_a_request_for_an_auto_model_shows_the_auto_model_only():
     assert (named.model_id, named.provider, named.routewise) == (
         "mid-b",
         "zai",
-        {"primary_provider": "mid-b:zai-api"},
+        RecentRequestRouteWise(selected_provider_type="quota", backup_won=False),
     )
     assert (auto.model_id, auto.provider, auto.routewise) == ("auto-balance", "auto", None)
     assert "mid-b" not in (auto.error or "")
+
+
+#: A RouteWise decision as the request log stores it for operators: endpoint ids
+#: that say where each endpoint is, a failed attempt's error quoting an internal
+#: address, the candidates' costs and weights, and the provider accounts' state.
+_STORED_DECISION = {
+    "selected_provider_type": "concurrency",
+    "initial_selected_provider_type": "on_demand",
+    "backup_won": True,
+    "hedge_triggered": True,
+    "primary_provider": "mid-b:10-api",
+    "backup_provider": "mid-b:local-12003",
+    "failed_attempts": [
+        {
+            "provider": "sglang",
+            "endpoint_id": "mid-b:sglang-30000",
+            "error_type": "ClientConnectorError",
+            "error": (
+                "Cannot connect to host gpu-node-7.cluster.internal:30000 ssl:default "
+                "[Connect call failed ('10.0.3.7', 30000)]"
+            ),
+        }
+    ],
+    "fallback_excluded_endpoints": ["mid-b:sglang-30000"],
+    "candidate_costs_usd": {"mid-b:local-12003": 0.0, "mid-b:zai-api": 0.0042},
+    "candidate_provider_types": {"mid-b:local-12003": "concurrency", "mid-b:zai-api": "quota"},
+    "lp_weights": {"mid-b:local-12003": 0.7, "mid-b:zai-api": 0.3},
+    "quota_source": {"provider": "zhipu", "usage_label": "5-hour prompts", "unit": "prompts"},
+    "quota_remaining": 477.0,
+    "sc_active": 3,
+    "sc_limit": 4,
+    "budget_usd": 0.01,
+    "api_reference_cost_usd": 0.0042,
+}
+
+
+async def _one_row_page(row):
+    conn = AsyncMock()
+    conn.fetchrow = AsyncMock(return_value={"total": 1})
+    conn.fetch = AsyncMock(return_value=[row])
+    page = await user_routes.get_recent_requests(
+        limit=50,
+        offset=0,
+        model_id=None,
+        key_prefix=None,
+        current_user={"user_id": "user-1"},
+        db_logger=_db_logger(conn),
+        op_store=None,
+    )
+    return conn, page
+
+
+@pytest.mark.asyncio
+async def test_a_routewise_decision_shows_its_user_only_what_the_console_renders():
+    """Endpoint ids, attempts, candidates and the providers' state stay with operators."""
+    conn, page = await _one_row_page(_row(routewise=_STORED_DECISION))
+
+    sql = conn.fetch.call_args.args[0]
+    assert f"{_SHOWN_ROUTEWISE_SQL} AS routewise" in sql
+    assert "metadata->'routewise' AS routewise" not in sql
+    (item,) = page.requests
+    assert item.routewise == RecentRequestRouteWise(
+        selected_provider_type="concurrency", backup_won=True
+    )
+    shown = page.model_dump_json()
+    withheld = (
+        "cluster.internal",
+        "10.0.3.7",
+        "local-12003",
+        "10-api",
+        "sglang",
+        "zai-api",
+        "zhipu",
+        "5-hour",
+        "failed_attempts",
+        "candidate_",
+        "lp_weights",
+        "quota_",
+        "sc_",
+        "budget",
+        "reference_cost",
+        "hedge",
+        "on_demand",
+    )
+    assert [word for word in withheld if word in shown] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        (
+            {"selected_provider_type": "mid-b:local-12003", "backup_won": "yes"},
+            RecentRequestRouteWise(),
+        ),
+        ({"selected_provider_type": ["quota"], "backup_won": 1}, RecentRequestRouteWise()),
+        (
+            '{"selected_provider_type": "quota", "backup_won": false}',
+            RecentRequestRouteWise(selected_provider_type="quota", backup_won=False),
+        ),
+        ("not a decision", None),
+        (["selected_provider_type"], None),
+        (None, None),
+    ],
+)
+async def test_a_decision_field_holding_another_type_is_not_shown(stored, shown):
+    """A field is shown only when it holds a value of its own type."""
+    _, page = await _one_row_page(_row(routewise=stored))
+
+    (item,) = page.requests
+    assert item.routewise == shown
+
+
+def test_the_provider_types_a_row_shows_are_routewises_own():
+    """A kind RouteWise gains is shown too, not dropped as a value of another type."""
+    assert set(get_args(RouteWiseProviderType)) == {kind.value for kind in ProviderType}
 
 
 @pytest.mark.asyncio

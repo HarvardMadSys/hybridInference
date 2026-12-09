@@ -110,6 +110,13 @@ serving layer can attribute the request. Streams carry it in a synthetic chunk
 (`routing_chunk()` in `apps/backend/routing/telemetry.py`) that the
 completions router strips. Clients see neither.
 
+The request log keeps `failed_attempts` for operators, each attempt's `error`
+as operators are shown it (`attempt_error()` in the same module: at most 500
+characters, without URLs or secrets). A user's own request history,
+`GET /user/recent-requests`, shows of a RouteWise decision only the kind of
+provider it chose and whether a hedge's backup won: an endpoint id says where
+the endpoint is, and an attempt's error can quote an internal address.
+
 ## Endpoint health and circuit breaking
 
 Every endpoint has a circuit breaker and a running average of its success
