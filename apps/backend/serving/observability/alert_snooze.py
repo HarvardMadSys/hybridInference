@@ -6,9 +6,13 @@ Unix epoch-seconds float stored in the ``site_settings`` row
 ``slack_alerts_snooze_until`` (``0`` or absent means "not snoozed"), so the
 snooze survives process restarts.
 
-``alert_slack`` consults :func:`is_snoozed` on every send. A short in-process
-cache keeps that hot path off the database; writes update the cache eagerly so
-toggles from the admin API take effect immediately.
+``alert_slack`` consults :func:`is_snoozed` on every send but the
+administrator-activity cards
+(:data:`serving.observability.alert_types.ADMIN_ACTIVITY_ALERT_TYPES`): they
+report what administrator credentials do, the snooze included, so only their
+own confirmed, bounded mute holds them. A short in-process cache keeps that hot
+path off the database; writes update the cache eagerly so toggles from the
+admin API take effect immediately.
 """
 
 from __future__ import annotations

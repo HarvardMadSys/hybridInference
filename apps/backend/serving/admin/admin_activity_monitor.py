@@ -25,16 +25,22 @@ sends up to two cards to the configured Slack or WeCom channel
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
 an ``admin_activity.alerted`` audit row (actor ``system``) records how far it
-covered. A card the channel did not take (it refused it, or alerts are
-snoozed) is not recorded, so the next run reports it again with whatever
-followed. A muted alert type is treated the same way: its findings are held,
-not recorded, and reported once the mute ends. The admin API mutes these types
-only for a bounded time and only for a signed-in administrator who confirms
-(``ADMIN_ACTIVITY_MAX_MUTE_SECONDS``), so the credential they watch cannot
-silence them. Nothing older than :data:`MAX_CATCH_UP`, the longest snooze the
-admin API accepts, is reported. The first run ever covers the last hour, and records that it started
-there (an ``admin_activity.started`` row), so every later run in any process
-starts from a recorded point.
+covered. A card the channel did not take is not recorded, so the next run
+reports it again with whatever followed. A muted alert type is treated the same
+way: its findings are held, not recorded, and reported once the mute ends. The
+global alert snooze does not hold these types (``alert_slack`` sends them
+through it), and the admin API mutes them only for a bounded time and only for
+a signed-in administrator who confirms (``ADMIN_ACTIVITY_MAX_MUTE_SECONDS``),
+so the credential they watch can at most delay them, never silence them.
+
+**Nothing is skipped.** A run starts where the last report ended however long
+ago that was. It lists the findings of the last :data:`MAX_ITEMIZED` of its
+window; a longer backlog (cards refused for more than a week, the monitor off
+or without a channel) has its earlier part counted instead: the card's first
+line says how many administrator actions, and for new addresses sign-ins,
+were not itemized, and from when to when. The first run ever covers the last
+hour, and records that it started there (an ``admin_activity.started`` row), so
+every later run in any process starts from a recorded point.
 
 The monitor reads nothing while no alert channel is configured, and is off
 when the alert rules set ``admin_activity.enabled: false``. It needs the
@@ -80,8 +86,9 @@ RUN_MINUTE = 7
 SETTLE = timedelta(minutes=1)
 #: What the very first run covers.
 FIRST_WINDOW = timedelta(hours=1)
-#: The furthest back a run reports: the longest snooze the admin API accepts.
-MAX_CATCH_UP = timedelta(days=7)
+#: The most of a run's window it reads row by row and lists. Anything before
+#: that in a longer backlog is counted on the card, not dropped.
+MAX_ITEMIZED = timedelta(days=7)
 #: Findings one card lists; the rest are counted.
 MAX_LISTED = 20
 
@@ -433,6 +440,24 @@ _KNOWN_SQL = """
     GROUP BY 1, 2
 """
 
+#: How many of the actions :data:`_ACTIONS_SQL` reads fell in a stretch the
+#: run does not itemize, and how many of the sign-ins :data:`_SIGN_INS_SQL` reads.
+_ACTIONS_COUNT_SQL = """
+    SELECT count(*)
+    FROM admin_audit_log a
+    LEFT JOIN users actor ON actor.id = a.actor_id
+    WHERE a.timestamp > $1 AND a.timestamp <= $2
+      AND (a.actor_type IN ('admin', 'admin_token')
+           OR (a.actor_type = 'user' AND actor.role = 'admin'))
+"""
+_SIGN_INS_COUNT_SQL = """
+    SELECT count(*)
+    FROM login_events e
+    JOIN users u ON u.id = e.user_id
+    WHERE u.role = 'admin'
+      AND e.created_at > $1 AND e.created_at <= $2
+"""
+
 
 def _details(raw: Any) -> dict[str, Any] | None:
     """An audit row's details as a mapping; asyncpg hands JSONB back as text."""
@@ -519,8 +544,36 @@ def _dangerous(action_rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
     return dangerous_findings(rows)
 
 
+async def _unitemized(
+    conn: asyncpg.Connection, alert_type: str, since: datetime, until: datetime
+) -> Finding | None:
+    """The line that counts what a run did not itemize, from *since* to *until*.
+
+    The administrators' and the token's audited actions there, and for new
+    addresses the administrators' sign-ins too; None when there were none.
+    """
+    actions = await conn.fetchval(_ACTIONS_COUNT_SQL, since, until)
+    sign_ins = 0
+    where = "the admin audit log"
+    if alert_type == NEW_ADDRESS_ALERT:
+        sign_ins = await conn.fetchval(_SIGN_INS_COUNT_SQL, since, until)
+        where = "the sign-in records and the admin audit log"
+    counted = [
+        _plural(count, noun)
+        for count, noun in ((sign_ins, "administrator sign-in"), (actions, "administrator action"))
+        if count
+    ]
+    if not counted:
+        return None
+    return Finding(
+        since,
+        f"Not itemized: {' and '.join(counted)} from {_moment(since)} to {_moment(until)}, "
+        f"before the last {MAX_ITEMIZED.days} days, which this card lists; see {where}",
+    )
+
+
 async def _start(conn: asyncpg.Connection, alert_type: str, until: datetime) -> datetime:
-    """Where a run of *alert_type* starts: after the last card, within the catch-up bound.
+    """Where a run of *alert_type* starts: right after the last card, however long ago.
 
     The first run ever records where monitoring started, an hour back, so that
     every later run, in any process, starts from a recorded point: a first
@@ -531,8 +584,7 @@ async def _start(conn: asyncpg.Connection, alert_type: str, until: datetime) -> 
         reported = until - FIRST_WINDOW
         await _write(conn, STARTED_ACTION, alert_type, {"through": reported.isoformat()})
     scanned = _SCANNED_THROUGH.get(alert_type)
-    start = max(reported, scanned) if scanned is not None else reported
-    return max(start, until - MAX_CATCH_UP)
+    return max(reported, scanned) if scanned is not None else reported
 
 
 async def _record(
@@ -627,7 +679,8 @@ async def run_monitor(
 
     ``None`` when another replica's run holds the lock; ``{}`` when the
     monitor is off or no alert channel is configured. A type maps to 0 when
-    it had nothing to report or its card was not delivered. Raises what the
+    it had nothing to report or its card was not delivered; the line counting
+    what a long backlog did not itemize is one finding. Raises what the
     database raises; :func:`monitor_job` is the scheduler's wrapper that never
     does.
     """
@@ -647,15 +700,25 @@ async def run_monitor(
             due = {alert_type: since for alert_type, since in starts.items() if since < until}
             if not due:
                 return reported
+            # Each type lists the last MAX_ITEMIZED of its window at most; the
+            # rest of a longer backlog is counted, in one line before the rest.
+            itemized = {
+                alert_type: max(since, until - MAX_ITEMIZED) for alert_type, since in due.items()
+            }
             # One read of the audited actions for both types, from the earlier
             # start; each type takes the part after its own.
-            actions = await conn.fetch(_ACTIONS_SQL, min(due.values()), until)
+            actions = await conn.fetch(_ACTIONS_SQL, min(itemized.values()), until)
             for alert_type, since in due.items():
-                window = [row for row in actions if row["at"] > since]
+                start = itemized[alert_type]
+                window = [row for row in actions if row["at"] > start]
                 if alert_type == NEW_ADDRESS_ALERT:
-                    findings = await _new_address(conn, since, until, lookback, window)
+                    findings = await _new_address(conn, start, until, lookback, window)
                 else:
                     findings = _dangerous(window)
+                if start > since:
+                    earlier = await _unitemized(conn, alert_type, since, start)
+                    if earlier is not None:
+                        findings.insert(0, earlier)
                 reported[alert_type] = await _report(
                     conn, alert_type, findings, since=since, until=until, config=config
                 )

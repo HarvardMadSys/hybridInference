@@ -57,7 +57,9 @@ API keys and sign administrator tokens, so protect database access and backups.
   [Configuration](docs/developer/configuration.md#on-the-settings-tab)).
   `ADMIN_TOKEN` cannot confirm, so it can do none of these. The
   administrator-activity alerts are muted for at most 24 hours, and what they
-  find while muted is reported when the mute ends. On the host,
+  find while muted is reported when the mute ends. Snoozing all alerts does not
+  hold them, and no report skips what happened since the last one: past a
+  week, a card counts the older actions instead of listing them. On the host,
   `python -m serving.config.manage` can still change any setting. Give it a
   secret on standard input (`set KEY --value-file -`): a value passed as an
   argument is visible in the process list and stays in shell history.

@@ -71,6 +71,10 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.settings import VALID_ROLES
 from serving.observability import alert_mutes
 from serving.observability.alert_snooze import SNOOZE_SETTING_KEY, init_alert_snooze
+from serving.observability.alert_types import (
+    ADMIN_ACTIVITY_ALERT_TYPES,
+    ADMIN_ACTIVITY_MAX_MUTE_SECONDS,
+)
 from serving.schemas_admin import PROVIDER_DISPLAY_NAME_MAX_LENGTH
 from serving.schemas_config import (
     ConfigBackupAppConfigRow,
@@ -338,9 +342,20 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         if not alert_type:
             raise HTTPException(status_code=400, detail=f"invalid alert mute key: {key!r}")
         try:
-            alert_mutes.decode_mute_until(value)
+            until = alert_mutes.decode_mute_until(value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
+        # Held to what ``PUT /admin/alerts/mutes/{type}`` allows, with a minute
+        # for clocks that disagree: the administrator-activity alerts are muted
+        # for at most a day, and never until unmuted.
+        if alert_type in ADMIN_ACTIVITY_ALERT_TYPES and (
+            until is None or until > time.time() + ADMIN_ACTIVITY_MAX_MUTE_SECONDS + 60
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{key}: the administrator-activity alerts are muted for at most "
+                f"{ADMIN_ACTIVITY_MAX_MUTE_SECONDS // 3600} hours, and not until unmuted",
+            )
         return key, value, alert_mutes.MUTE_VALUE_TYPE
 
     if key == SNOOZE_SETTING_KEY:

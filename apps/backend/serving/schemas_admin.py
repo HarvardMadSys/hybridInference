@@ -2122,7 +2122,10 @@ class SnoozeAlertsRequest(BaseModel):
         ...,
         gt=0,
         le=7 * 24 * 60 * 60,
-        description="How long to suppress alerts, in seconds (max 7 days).",
+        description=(
+            "How long to suppress alerts, in seconds (max 7 days). The administrator-activity "
+            "alerts are not suppressed: only their own mute holds them."
+        ),
     )
 
 

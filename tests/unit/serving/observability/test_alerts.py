@@ -314,6 +314,32 @@ class TestResolutionIsNeverSuppressed:
             )
 
 
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+async def test_snooze_does_not_hold_the_administrator_activity_cards(monkeypatch, alert_type):
+    """They report what administrator credentials do; any of those may snooze."""
+    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
+    with (
+        patch(
+            "serving.observability.alert_snooze.is_snoozed",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+        ) as post,
+    ):
+        assert not await alert_slack(AlertSeverity.ERROR, "5xx rate exceeded", {}, dedupe_key="k")
+        post.assert_not_awaited()
+        assert await alert_slack(
+            AlertSeverity.WARN,
+            "Dangerous administrator actions",
+            {"1": "ADMIN_TOKEN snoozed all alerts"},
+            dedupe_key=f"{alert_type}:2026-11-02T11:06:00+00:00",
+            cooldown_sec=0,
+        )
+    post.assert_awaited_once()
+    assert "ADMIN_TOKEN snoozed all alerts" in post.await_args.args[1]
+
+
 class TestStateAlertsResolveOnTheirOnlyEdge:
     """A circuit or store reports one healthy edge, so it must resolve on it."""
 

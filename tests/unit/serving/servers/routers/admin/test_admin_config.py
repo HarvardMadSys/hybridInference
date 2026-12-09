@@ -1544,6 +1544,60 @@ async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, 
     audit.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+@pytest.mark.parametrize("until", ["until unmuted", "two days away"])
+async def test_a_restore_mutes_the_administrator_activity_alerts_for_a_day_at_most(
+    config_client, alert_type, until
+) -> None:
+    """What ``PUT /admin/alerts/mutes/{type}`` refuses these two types, a backup cannot write."""
+    client, store, audit = config_client
+    # Computed here, not at collection: every worker collects the same tests.
+    deadline = None if until == "until unmuted" else time.time() + 2 * 86400
+    key = f"slack_alert_mute:{alert_type}"
+    bundle = {
+        "schema_version": 1,
+        "site_settings": [
+            {"key": key, "value": json.dumps({"until": deadline}), "value_type": "json"}
+        ],
+    }
+    before = dict(store.rows)
+
+    for path in ("/admin/config/restore/preview", "/admin/config/restore"):
+        response = await client.post(path, headers=AUTH, json=bundle)
+        assert response.status_code == 400, (path, response.text)
+        detail = response.json()["detail"]
+        assert key in detail and "at most 24 hours" in detail
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_may_mute_the_administrator_activity_alerts_within_a_day(
+    config_client,
+) -> None:
+    """A day's mute of these types, or any mute of another type, is a confirmed change."""
+    client, _store, _audit = config_client
+    _stock_backup_sources(client._transport.app.state.services.operational_store)
+    bundle = await _exported(client)
+    bundle["site_settings"] += [
+        {
+            "key": "slack_alert_mute:admin_dangerous_action",
+            "value": json.dumps({"until": time.time() + 24 * 3600}),
+            "value_type": "json",
+        },
+        {"key": "slack_alert_mute:provider_down", "value": '{"until": null}', "value_type": "json"},
+    ]
+
+    response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["security_changes"] == [
+        "site_settings:slack_alert_mute:admin_dangerous_action",
+        "site_settings:slack_alert_mute:provider_down",
+    ]
+
+
 # --- the password gate on security-relevant settings (review M1) ------------
 
 ATTACKER_TOKEN = "attacker-chosen-admin-token-0123456789abcdef"
