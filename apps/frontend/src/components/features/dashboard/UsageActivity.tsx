@@ -14,8 +14,10 @@ import { formatLatency } from '@/components/features/console-shared/format';
 import type {
   UsageActivityBreakdown,
   UsageActivityDay,
-  UsageActivityModel,
+  UsageActivityFailure,
+  UsageActivityKey,
   UsageActivityPeriod,
+  UsageActivityTotals,
 } from '@/lib/api/user';
 
 // The chart carries the recharts bundle; the card shows its figures first.
@@ -26,6 +28,9 @@ const SeriesChart = dynamic(() => import('@/components/features/console-shared/S
 
 type Metric = 'requests' | 'tokens' | 'cost';
 type View = 'chart' | 'table';
+
+/** How many UTC days each period has: its days, and the days before it it is compared with. */
+const PERIOD_DAYS: Record<UsageActivityPeriod, number> = { '7d': 7, '30d': 30 };
 
 /** An amount on the axis of the chart: short, as 1.35K, for the axis has room for little. */
 const COMPACT: Intl.NumberFormatOptions = {
@@ -54,8 +59,8 @@ function dayLabel(day: UsageActivityDay, fmt: Formatter): string {
   return fmt.date(day.bucket, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
-/** The spend of a day or a model, native first; never a USD alias read as another currency. */
-function cost(source: UsageActivityDay | UsageActivityModel, money: ReturnType<typeof useMoney>) {
+/** The spend of a day, a span or a group, native first; never a USD alias read as another currency. */
+function cost(source: object, money: ReturnType<typeof useMoney>) {
   return money.amount(source, 'cost') ?? 0;
 }
 
@@ -71,6 +76,91 @@ function percent(value: number, fmt: Formatter): string {
   });
 }
 
+/** A speed in tokens a second: "41.3 tok/s", whole from 100 up. */
+function speed(value: number | null | undefined, t: Translate, fmt: Formatter): string {
+  if (value == null) return '—';
+  return fill(t('dashboard.activity.speed', '{value} tok/s'), {
+    value: fmt.number(value, { maximumFractionDigits: value >= 100 ? 0 : 1 }),
+  });
+}
+
+/**
+ * What a failed request's status says, in a few words and a sentence: from its
+ * status alone, never from what the request or its answer held.
+ */
+function failureReason(status: number, t: Translate): { label: string; hint: string } {
+  if (status === 400 || status === 422) {
+    return {
+      label: t('dashboard.activity.status_invalid', 'Invalid request'),
+      hint: t(
+        'dashboard.activity.status_invalid_hint',
+        'A parameter was missing or not one the model accepts.',
+      ),
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      label: t('dashboard.activity.status_denied', 'Not allowed'),
+      hint: t(
+        'dashboard.activity.status_denied_hint',
+        'The API key was not accepted, or may not use this model.',
+      ),
+    };
+  }
+  if (status === 404) {
+    return {
+      label: t('dashboard.activity.status_not_found', 'Not found'),
+      hint: t('dashboard.activity.status_not_found_hint', 'No such model or endpoint.'),
+    };
+  }
+  if (status === 408 || status === 504) {
+    return {
+      label: t('dashboard.activity.status_timeout', 'Timed out'),
+      hint: t('dashboard.activity.status_timeout_hint', 'The model took too long to answer.'),
+    };
+  }
+  if (status === 413) {
+    return {
+      label: t('dashboard.activity.status_too_large', 'Too large'),
+      hint: t(
+        'dashboard.activity.status_too_large_hint',
+        'The request was larger than the model or the gateway accepts.',
+      ),
+    };
+  }
+  if (status === 429) {
+    return {
+      label: t('dashboard.activity.status_limited', 'Limit reached'),
+      hint: t(
+        'dashboard.activity.status_limited_hint',
+        'A rate, concurrency or spending limit was reached.',
+      ),
+    };
+  }
+  if (status === 499) {
+    return {
+      label: t('dashboard.activity.status_cancelled', 'Cancelled'),
+      hint: t(
+        'dashboard.activity.status_cancelled_hint',
+        'The client closed the connection before the answer was complete.',
+      ),
+    };
+  }
+  if (status >= 500) {
+    return {
+      label: t('dashboard.activity.status_server', 'Server error'),
+      hint: t(
+        'dashboard.activity.status_server_hint',
+        "The gateway or the model's provider failed to answer.",
+      ),
+    };
+  }
+  return {
+    label: t('dashboard.activity.status_other', 'Request refused'),
+    hint: t('dashboard.activity.status_other_hint', 'The gateway did not accept the request.'),
+  };
+}
+
 function periodLabel(period: UsageActivityPeriod, t: Translate): string {
   return period === '7d'
     ? t('dashboard.activity.period_7d', 'Last 7 days')
@@ -79,19 +169,24 @@ function periodLabel(period: UsageActivityPeriod, t: Translate): string {
 
 /**
  * Home's activity card: the account's requests, tokens and spend over the last
- * 7 or 30 UTC days, day by day, as a chart or a table; how its requests ended
- * and how fast they were; and the models they asked for.
+ * 7 or 30 UTC days, day by day, as a chart or a table, each total beside how it
+ * moved from the as many days before; how its requests ended, why the failed
+ * ones failed, and how fast they were; and the models and API keys they used.
  *
  * The days are the figures the usage card adds up (`/user/usage`), from the
  * same daily rollup. The breakdown counts the period's newest requests, up to
- * the number the gateway reads; it says so when the period had more.
+ * the number the gateway reads; it says so when the period had more. All of it
+ * comes from what the gateway records of a request (its model, key, status,
+ * timings, tokens and cost), never from what the request or its answer said.
  */
 export function UsageActivity(): JSX.Element {
   const t = useT();
+  const fmt = useFormatter();
   const titleId = useId();
   const [period, setPeriod] = useState<UsageActivityPeriod>('7d');
   const { data, isLoading, error } = useUsageActivity(period);
   const quiet = data ? data.days.every((day) => day.requests === 0) : false;
+  const days = fmt.number(PERIOD_DAYS[period]);
 
   return (
     <section
@@ -108,6 +203,18 @@ export function UsageActivity(): JSX.Element {
           </h2>
           <p className="mt-0.5 text-xs text-gray-500">
             {t('dashboard.activity.subtitle', 'By UTC day, today included.')}
+            {data?.previous && !quiet && (
+              <>
+                {' '}
+                {fill(
+                  t(
+                    'dashboard.activity.subtitle_compare',
+                    'Changes compare with the {days} days before.',
+                  ),
+                  { days },
+                )}
+              </>
+            )}
           </p>
         </div>
         <Select<UsageActivityPeriod>
@@ -122,7 +229,8 @@ export function UsageActivity(): JSX.Element {
         />
       </div>
 
-      {error && (
+      {/* A failed refresh keeps the figures it had: only nothing to show is a failure. */}
+      {error && !data && (
         <div className="rounded-md bg-red-50 px-4 py-3 text-red-700 ring-1 ring-inset ring-red-200">
           {t(
             'dashboard.activity.load_failed',
@@ -140,12 +248,21 @@ export function UsageActivity(): JSX.Element {
       {!isLoading && data && quiet && (
         <p className="py-8 text-center text-sm text-gray-500">
           {t('dashboard.activity.empty', 'No requests in this period.')}
+          {data.previous && data.previous.requests > 0 && (
+            <>
+              {' '}
+              {fill(t('dashboard.activity.empty_before', 'The {days} days before had {count}.'), {
+                days,
+                count: fmt.number(data.previous.requests),
+              })}
+            </>
+          )}
         </p>
       )}
 
       {!isLoading && data && !quiet && (
         <div className="space-y-6">
-          <DailyFigure days={data.days} />
+          <DailyFigure days={data.days} previous={data.previous} period={period} />
           {data.breakdown ? (
             data.breakdown.requests > 0 && <Breakdown breakdown={data.breakdown} />
           ) : (
@@ -162,8 +279,68 @@ export function UsageActivity(): JSX.Element {
   );
 }
 
+/**
+ * How a total moved from the as many days before: up or down by a share (rounded
+ * down, so a small move never reads as a larger one), new, or unchanged. Nothing
+ * when both are 0. The arrow is for the eye; the words are what is read out.
+ */
+function Change({
+  now,
+  before,
+  period,
+}: {
+  now: number;
+  before: number;
+  period: UsageActivityPeriod;
+}): JSX.Element | null {
+  const t = useT();
+  const fmt = useFormatter();
+  if (now === 0 && before === 0) return null;
+  const days = fmt.number(PERIOD_DAYS[period]);
+  let shown: string;
+  let said: string;
+  if (before === 0) {
+    shown = t('dashboard.activity.change_new', 'New');
+    said = fill(t('dashboard.activity.change_new_said', 'None in the {days} days before'), {
+      days,
+    });
+  } else if (now === before) {
+    shown = t('dashboard.activity.change_same', 'Unchanged');
+    said = fill(t('dashboard.activity.change_same_said', 'The same as the {days} days before'), {
+      days,
+    });
+  } else {
+    const moved = Math.abs(now - before) / before;
+    const share =
+      moved < 0.01
+        ? `<${fmt.number(0.01, { style: 'percent' })}`
+        : fmt.number(Math.floor(moved * 100) / 100, { style: 'percent' });
+    shown = `${now > before ? '▲' : '▼'} ${share}`;
+    said = fill(
+      now > before
+        ? t('dashboard.activity.change_up_said', 'Up {share} on the {days} days before')
+        : t('dashboard.activity.change_down_said', 'Down {share} on the {days} days before'),
+      { share, days },
+    );
+  }
+  return (
+    <span className="block text-xs font-normal text-gray-500" title={said}>
+      <span aria-hidden="true">{shown}</span>
+      <span className="sr-only">{said}</span>
+    </span>
+  );
+}
+
 /** The days of the period, one metric at a time as a chart, or every metric as a table. */
-function DailyFigure({ days }: { days: UsageActivityDay[] }): JSX.Element {
+function DailyFigure({
+  days,
+  previous,
+  period,
+}: {
+  days: UsageActivityDay[];
+  previous?: UsageActivityTotals;
+  period: UsageActivityPeriod;
+}): JSX.Element {
   const t = useT();
   const fmt = useFormatter();
   const money = useMoney();
@@ -173,30 +350,31 @@ function DailyFigure({ days }: { days: UsageActivityDay[] }): JSX.Element {
   const currency = money.sourceCurrency(days[0]);
   const formatCost = (value: number) => money.format(value, undefined, currency);
 
+  // Each figure is read off a day, or off the days before taken together.
   const metrics: Record<
     Metric,
     {
       label: string;
-      of: (day: UsageActivityDay) => number;
+      of: (span: UsageActivityDay | UsageActivityTotals) => number;
       format: (value: number) => string;
       tick: (value: number) => string;
     }
   > = {
     requests: {
       label: t('dashboard.activity.metric_requests', 'Requests'),
-      of: (day) => day.requests,
+      of: (span) => span.requests,
       format: (value) => fmt.number(value),
       tick: (value) => fmt.number(value, COMPACT),
     },
     tokens: {
       label: t('dashboard.activity.metric_tokens', 'Tokens'),
-      of: (day) => day.prompt_tokens + day.completion_tokens,
+      of: (span) => span.prompt_tokens + span.completion_tokens,
       format: (value) => fmt.number(value),
       tick: (value) => fmt.number(value, COMPACT),
     },
     cost: {
       label: t('dashboard.activity.metric_cost', 'Estimated cost'),
-      of: (day) => cost(day, money),
+      of: (span) => cost(span, money),
       format: formatCost,
       tick: (value) => money.format(value, COMPACT, currency),
     },
@@ -212,9 +390,9 @@ function DailyFigure({ days }: { days: UsageActivityDay[] }): JSX.Element {
   return (
     <div>
       <div className="flex flex-wrap items-end justify-between gap-3">
-        {/* Each choice of figure shows its total for the period: one row each
-            on a phone, where three side by side would cut off a label or a
-            month's token count, and side by side from sm up. */}
+        {/* Each choice of figure shows its total for the period and how it
+            moved: one row each on a phone, where three side by side would cut
+            off a label or a month's token count, and side by side from sm up. */}
         <div
           role="group"
           aria-label={t('dashboard.activity.metric', 'Figure shown')}
@@ -239,8 +417,13 @@ function DailyFigure({ days }: { days: UsageActivityDay[] }): JSX.Element {
               <span className="block min-w-0 truncate text-xs font-medium text-gray-500">
                 {metrics[key].label}
               </span>
-              <span className="block shrink-0 text-base font-semibold tabular-nums text-gray-900 sm:mt-0.5 sm:text-lg">
-                {metrics[key].format(total(key))}
+              <span className="block shrink-0 text-right sm:mt-0.5 sm:text-left">
+                <span className="block text-base font-semibold tabular-nums text-gray-900 sm:text-lg">
+                  {metrics[key].format(total(key))}
+                </span>
+                {previous && (
+                  <Change now={total(key)} before={metrics[key].of(previous)} period={period} />
+                )}
               </span>
             </button>
           ))}
@@ -344,12 +527,17 @@ function Figure({
   );
 }
 
-/** How the period's requests ended, how fast they were, and the models they asked for. */
+/**
+ * How the period's requests ended and why the failed ones failed, how fast they
+ * were, and the models and API keys they used.
+ */
 function Breakdown({ breakdown }: { breakdown: UsageActivityBreakdown }): JSX.Element {
   const t = useT();
   const fmt = useFormatter();
   const money = useMoney();
   const { requests, ok, failed, queued } = breakdown;
+  const failures = breakdown.failures ?? [];
+  const keys = breakdown.keys ?? [];
   const modelsTable = t('dashboard.activity.models_table', 'Requests by model');
   const parts: ReadonlyArray<[number, string]> = [
     [ok, 'bg-emerald-500'],
@@ -409,17 +597,33 @@ function Breakdown({ breakdown }: { breakdown: UsageActivityBreakdown }): JSX.El
             tone={failed > 0 ? 'bad' : undefined}
           />
           <Figure
-            label={t('dashboard.activity.avg_latency', 'Average latency')}
-            value={formatLatency(breakdown.avg_latency_ms)}
-            detail={t('dashboard.activity.avg_latency_detail', 'of succeeded requests')}
+            label={t('dashboard.activity.median_latency', 'Median latency')}
+            value={formatLatency(breakdown.p50_latency_ms)}
+            detail={
+              breakdown.p95_latency_ms != null
+                ? fill(
+                    t('dashboard.activity.latency_p95', '95% of succeeded requests within {value}'),
+                    { value: formatLatency(breakdown.p95_latency_ms) },
+                  )
+                : t('dashboard.activity.of_succeeded', 'of succeeded requests')
+            }
           />
           <Figure
-            label={t('dashboard.activity.avg_ttft', 'Time to first token')}
-            value={formatLatency(breakdown.avg_ttft_ms)}
-            detail={t('dashboard.activity.avg_ttft_detail', 'average of streamed requests')}
+            label={t('dashboard.activity.median_ttft', 'Median time to first token')}
+            value={formatLatency(breakdown.p50_ttft_ms)}
+            detail={
+              breakdown.p95_ttft_ms != null
+                ? fill(
+                    t('dashboard.activity.ttft_p95', '95% of streamed requests within {value}'),
+                    { value: formatLatency(breakdown.p95_ttft_ms) },
+                  )
+                : t('dashboard.activity.of_streamed', 'of streamed requests')
+            }
           />
         </div>
       </div>
+
+      {failures.length > 0 && <Failures failures={failures} failed={failed} />}
 
       {breakdown.models.length > 0 && (
         <div>
@@ -440,7 +644,10 @@ function Breakdown({ breakdown }: { breakdown: UsageActivityBreakdown }): JSX.El
                     {t('dashboard.activity.failed', 'Failed')}
                   </th>
                   <th scope="col" className={TH}>
-                    {t('dashboard.activity.model_latency', 'Avg latency')}
+                    {t('dashboard.activity.median_latency', 'Median latency')}
+                  </th>
+                  <th scope="col" className={TH}>
+                    {t('dashboard.activity.output_speed', 'Output speed')}
                   </th>
                   <th scope="col" className={TH}>
                     {t('dashboard.activity.input_tokens', 'Input tokens')}
@@ -476,7 +683,8 @@ function Breakdown({ breakdown }: { breakdown: UsageActivityBreakdown }): JSX.El
                         </span>
                       )}
                     </td>
-                    <td className={TD}>{formatLatency(model.avg_latency_ms)}</td>
+                    <td className={TD}>{formatLatency(model.p50_latency_ms)}</td>
+                    <td className={TD}>{speed(model.output_tokens_per_sec, t, fmt)}</td>
                     <td className={TD}>{fmt.number(model.prompt_tokens)}</td>
                     <td className={TD}>{fmt.number(model.completion_tokens)}</td>
                     <td className={`${TD} pr-4 sm:pr-6`}>{money.tokenCost(model)}</td>
@@ -485,8 +693,156 @@ function Breakdown({ breakdown }: { breakdown: UsageActivityBreakdown }): JSX.El
               </tbody>
             </table>
           </DragScrollArea>
+          <p className="mt-2 text-xs text-gray-500">
+            {t(
+              'dashboard.activity.speed_note',
+              'Output speed is the median of streamed answers long enough to measure, in tokens a second after the first.',
+            )}
+          </p>
         </div>
       )}
+
+      {/* One key says nothing the totals above do not. */}
+      {keys.length > 1 && <Keys keys={keys} />}
+    </div>
+  );
+}
+
+/** Why the failed requests failed: each status, what it means, and how many ended with it. */
+function Failures({
+  failures,
+  failed,
+}: {
+  failures: UsageActivityFailure[];
+  failed: number;
+}): JSX.Element {
+  const t = useT();
+  const fmt = useFormatter();
+
+  return (
+    <div>
+      <h3 className="text-sm font-semibold text-gray-900">
+        {t('dashboard.activity.failures_title', 'Why requests failed')}
+      </h3>
+      <ul className="mt-2 divide-y divide-gray-100 rounded-lg ring-1 ring-inset ring-gray-200">
+        {failures.map((failure) => {
+          const { label, hint } = failureReason(failure.status_code, t);
+          return (
+            <li
+              key={failure.status_code}
+              className="flex items-start justify-between gap-3 px-3 py-2"
+            >
+              <div className="min-w-0">
+                <div className="text-sm text-gray-900">
+                  <span className="mr-2 rounded bg-red-50 px-1.5 py-0.5 font-mono text-xs text-red-700">
+                    {failure.status_code}
+                  </span>
+                  {label}
+                </div>
+                <div className="mt-0.5 text-xs text-gray-500">{hint}</div>
+              </div>
+              <div className="shrink-0 text-right text-sm tabular-nums text-gray-700">
+                {fmt.number(failure.requests)}
+                <div className="text-xs text-gray-500">
+                  {percent(share(failure.requests, failed), fmt)}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/** A key's place in the table: its name and prefix, or what the requests without one were. */
+function KeyName({ entry }: { entry: UsageActivityKey }): JSX.Element {
+  const t = useT();
+  if (entry.source === 'no_key') {
+    return <>{t('dashboard.activity.key_none', 'Without an API key')}</>;
+  }
+  if (entry.source === 'other') {
+    return <>{t('dashboard.activity.key_other', 'Deleted or other keys')}</>;
+  }
+  return (
+    <span className="inline-flex min-w-0 max-w-[18rem] items-baseline gap-2">
+      <span
+        className={clsx('truncate', !entry.name && 'italic text-gray-500')}
+        title={entry.name ?? undefined}
+      >
+        {entry.name ?? t('dashboard.keys.unnamed', 'Unnamed key')}
+      </span>
+      {entry.key_prefix && (
+        <span className="shrink-0 font-mono text-xs text-gray-500">{entry.key_prefix}…</span>
+      )}
+      {entry.active === false && (
+        <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600">
+          {t('dashboard.keys.status_revoked', 'revoked')}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** The requests of each API key, the highest cost first. */
+function Keys({ keys }: { keys: UsageActivityKey[] }): JSX.Element {
+  const t = useT();
+  const fmt = useFormatter();
+  const money = useMoney();
+  const keysTable = t('dashboard.activity.keys_table', 'Requests by API key');
+
+  return (
+    <div>
+      <h3 className="text-sm font-semibold text-gray-900">
+        {t('dashboard.activity.keys_title', 'API keys')}
+      </h3>
+      <DragScrollArea className="-mx-4 mt-2 sm:-mx-6" ariaLabel={keysTable}>
+        <table className="min-w-full" aria-label={keysTable}>
+          <thead>
+            <tr className="border-b border-gray-200">
+              <th scope="col" className={TH_FIRST}>
+                {t('dashboard.activity.key', 'API key')}
+              </th>
+              <th scope="col" className={TH}>
+                {t('dashboard.activity.metric_requests', 'Requests')}
+              </th>
+              <th scope="col" className={TH}>
+                {t('dashboard.activity.failed', 'Failed')}
+              </th>
+              <th scope="col" className={TH}>
+                {t('dashboard.activity.input_tokens', 'Input tokens')}
+              </th>
+              <th scope="col" className={TH}>
+                {t('dashboard.activity.output_tokens', 'Output tokens')}
+              </th>
+              <th scope="col" className={`${TH} pr-4 sm:pr-6`}>
+                {t('dashboard.activity.metric_cost', 'Estimated cost')}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {keys.map((entry) => (
+              <tr
+                key={`${entry.source}:${entry.key_prefix ?? ''}`}
+                className="border-b border-gray-100 last:border-b-0"
+              >
+                <td className={clsx(TD_FIRST, 'whitespace-nowrap')}>
+                  <KeyName entry={entry} />
+                </td>
+                <td className={TD}>{fmt.number(entry.requests)}</td>
+                <td className={TD}>
+                  <span className={entry.failed > 0 ? 'text-red-600' : undefined}>
+                    {fmt.number(entry.failed)}
+                  </span>
+                </td>
+                <td className={TD}>{fmt.number(entry.prompt_tokens)}</td>
+                <td className={TD}>{fmt.number(entry.completion_tokens)}</td>
+                <td className={`${TD} pr-4 sm:pr-6`}>{money.tokenCost(entry)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </DragScrollArea>
     </div>
   );
 }

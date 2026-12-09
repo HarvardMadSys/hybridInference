@@ -3,6 +3,7 @@
 import json
 import time
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1467,30 +1468,78 @@ def _usage_stats_fields(figures: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _named_keys(
+    keys: list[dict[str, Any]], account_keys: Iterable[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """The breakdown's key entries, named from the account's own keys.
+
+    A key the account has keeps its prefix, its name and whether it is active;
+    the requests made without a key are one entry (``no_key``), and those of
+    keys the account no longer has, deleted or not its own, are summed into one
+    more (``other``). The internal key ids are dropped. Highest cost first,
+    then most requests.
+    """
+    known = {int(row["id"]): row for row in account_keys}
+    named: list[dict[str, Any]] = []
+    other: dict[str, Any] | None = None
+    for entry in keys:
+        key_id = entry.pop("key_id")
+        if key_id is None:
+            named.append({"source": "no_key", **entry})
+        elif (row := known.get(int(key_id))) is not None:
+            named.append(
+                {
+                    "source": "key",
+                    "key_prefix": row["key_prefix"],
+                    "name": row["name"] or None,
+                    "active": row["status"] == "active",
+                    **entry,
+                }
+            )
+        elif other is None:
+            other = {"source": "other", **entry}
+            named.append(other)
+        else:
+            for figure, value in entry.items():
+                other[figure] += value
+    named.sort(key=lambda key: (-key["cost_amount"], -key["requests"]))
+    return named
+
+
 @router.get("/usage/activity", response_model=UsageActivityResponse)
 async def get_usage_activity(
     period: Literal["7d", "30d"] = "7d",
     current_user=Depends(get_current_user),
     log_store=Depends(get_log_store),
+    op_store=Depends(get_operational_store),
 ) -> UsageActivityResponse:
     """Get the user's usage day by day over the last 7 or 30 UTC days, and a breakdown.
 
     ``days`` has every UTC day of the period, today the last, with the figures
     ``/user/usage`` reports for a window, read from the same daily rollup: a
-    period's days add up to its totals. ``breakdown`` says how the period's
-    newest requests ended (OK, failed, or waiting for capacity), how fast they
-    were, and which models they asked for; it covers at most
+    period's days add up to its totals. ``previous`` has the totals of the as
+    many days before the period. ``breakdown`` says how the period's newest
+    requests ended (OK, failed with which status, or waiting for capacity), how
+    fast they were, and which models and API keys they used; it covers at most
     :data:`serving.storage.user_activity.BREAKDOWN_WINDOW` requests (``capped``)
-    and is null when it could not be read in time. Both are read as one
-    history read (:func:`serving.storage.pools.history_read_connection`): when
-    it cannot start in time, the answer is a 503 with ``Retry-After``.
+    and is null when it could not be read in time. All of it is counted from
+    the requests' metadata: no prompt or response is read, and an error's text
+    only to tell a "model queued" answer from a failure. The usage is read as
+    one history read (:func:`serving.storage.pools.history_read_connection`):
+    when it cannot start in time, the answer is a 503 with ``Retry-After``.
     """
     if not log_store:
         raise HTTPException(status_code=500, detail="Database not available")
-    activity = await log_store.get_user_activity(
-        current_user["user_id"], user_activity.PERIOD_DAYS[period]
-    )
+    user_id = current_user["user_id"]
+    activity = await log_store.get_user_activity(user_id, user_activity.PERIOD_DAYS[period])
     breakdown = activity["breakdown"]
+    if breakdown is not None:
+        # Keys are named from the account's own list, as the Requests page
+        # names them; without the store they cannot be, and are left out.
+        account_keys = (
+            await op_store.list_account_keys(user_id) if op_store and breakdown["keys"] else []
+        )
+        breakdown["keys"] = _named_keys(breakdown["keys"], account_keys) if op_store else []
     return UsageActivityResponse(
         period=period,
         days=[
@@ -1500,6 +1549,7 @@ async def get_usage_activity(
             )
             for day in activity["days"]
         ],
+        previous=UsageStats(**_usage_stats_fields(activity["previous"])),
         breakdown=None if breakdown is None else UsageActivityBreakdown.model_validate(breakdown),
     )
 

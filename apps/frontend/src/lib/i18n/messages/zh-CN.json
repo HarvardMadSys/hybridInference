@@ -2943,22 +2943,6 @@
     "source": "{name} ({role})",
     "text": "{name}（{role}）"
   },
-  "dashboard.activity.avg_latency": {
-    "source": "Average latency",
-    "text": "平均耗时"
-  },
-  "dashboard.activity.avg_latency_detail": {
-    "source": "of succeeded requests",
-    "text": "按成功的请求计算"
-  },
-  "dashboard.activity.avg_ttft": {
-    "source": "Time to first token",
-    "text": "首 token 延迟"
-  },
-  "dashboard.activity.avg_ttft_detail": {
-    "source": "average of streamed requests",
-    "text": "流式请求的平均值"
-  },
   "dashboard.activity.breakdown_unavailable": {
     "source": "How your requests ended could not be read just now. It will be read again shortly.",
     "text": "暂时读取不到请求结果的统计，稍后会再试一次。"
@@ -2966,6 +2950,30 @@
   "dashboard.activity.capped": {
     "source": "Counts your newest {count} requests of this period, which had more.",
     "text": "这段时间的请求较多，这里只统计了最近的 {count} 个。"
+  },
+  "dashboard.activity.change_down_said": {
+    "source": "Down {share} on the {days} days before",
+    "text": "比前 {days} 天下降 {share}"
+  },
+  "dashboard.activity.change_new": {
+    "source": "New",
+    "text": "新增"
+  },
+  "dashboard.activity.change_new_said": {
+    "source": "None in the {days} days before",
+    "text": "前 {days} 天没有"
+  },
+  "dashboard.activity.change_same": {
+    "source": "Unchanged",
+    "text": "持平"
+  },
+  "dashboard.activity.change_same_said": {
+    "source": "The same as the {days} days before",
+    "text": "与前 {days} 天持平"
+  },
+  "dashboard.activity.change_up_said": {
+    "source": "Up {share} on the {days} days before",
+    "text": "比前 {days} 天增长 {share}"
   },
   "dashboard.activity.day": {
     "source": "Day (UTC)",
@@ -2979,17 +2987,57 @@
     "source": "No requests in this period.",
     "text": "这段时间没有请求。"
   },
+  "dashboard.activity.empty_before": {
+    "source": "The {days} days before had {count}.",
+    "text": "前 {days} 天有 {count} 个请求。"
+  },
   "dashboard.activity.failed": {
     "source": "Failed",
     "text": "失败"
+  },
+  "dashboard.activity.failures_title": {
+    "source": "Why requests failed",
+    "text": "请求失败的原因"
   },
   "dashboard.activity.input_tokens": {
     "source": "Input tokens",
     "text": "输入 token"
   },
+  "dashboard.activity.key": {
+    "source": "API key",
+    "text": "API key"
+  },
+  "dashboard.activity.key_none": {
+    "source": "Without an API key",
+    "text": "未使用 API key"
+  },
+  "dashboard.activity.key_other": {
+    "source": "Deleted or other keys",
+    "text": "已删除或其他 key"
+  },
+  "dashboard.activity.keys_table": {
+    "source": "Requests by API key",
+    "text": "按 API key 统计的请求"
+  },
+  "dashboard.activity.keys_title": {
+    "source": "API keys",
+    "text": "API key"
+  },
+  "dashboard.activity.latency_p95": {
+    "source": "95% of succeeded requests within {value}",
+    "text": "95% 的成功请求在 {value} 内完成"
+  },
   "dashboard.activity.load_failed": {
     "source": "Failed to load your activity. Please try again later.",
     "text": "用量动态加载失败，请稍后再试。"
+  },
+  "dashboard.activity.median_latency": {
+    "source": "Median latency",
+    "text": "延迟中位数"
+  },
+  "dashboard.activity.median_ttft": {
+    "source": "Median time to first token",
+    "text": "首 token 延迟中位数"
   },
   "dashboard.activity.metric": {
     "source": "Figure shown",
@@ -3011,10 +3059,6 @@
     "source": "Model",
     "text": "模型"
   },
-  "dashboard.activity.model_latency": {
-    "source": "Avg latency",
-    "text": "平均耗时"
-  },
   "dashboard.activity.model_queued": {
     "source": "{count} queued",
     "text": "{count} 个排队"
@@ -3031,9 +3075,21 @@
     "source": "{count} of {total} requests",
     "text": "{total} 个请求中的 {count} 个"
   },
+  "dashboard.activity.of_streamed": {
+    "source": "of streamed requests",
+    "text": "按流式请求计算"
+  },
+  "dashboard.activity.of_succeeded": {
+    "source": "of succeeded requests",
+    "text": "按成功的请求计算"
+  },
   "dashboard.activity.outcomes_title": {
     "source": "How your requests ended",
     "text": "请求结果"
+  },
+  "dashboard.activity.output_speed": {
+    "source": "Output speed",
+    "text": "输出速度"
   },
   "dashboard.activity.output_tokens": {
     "source": "Output tokens",
@@ -3055,9 +3111,93 @@
     "source": "Model queued: {count}",
     "text": "模型排队中：{count}"
   },
+  "dashboard.activity.speed": {
+    "source": "{value} tok/s",
+    "text": "{value} token/秒"
+  },
+  "dashboard.activity.speed_note": {
+    "source": "Output speed is the median of streamed answers long enough to measure, in tokens a second after the first.",
+    "text": "输出速度取足够长、可以测量的流式回答的中位数，按首个 token 之后每秒生成的 token 数计算。"
+  },
+  "dashboard.activity.status_cancelled": {
+    "source": "Cancelled",
+    "text": "已取消"
+  },
+  "dashboard.activity.status_cancelled_hint": {
+    "source": "The client closed the connection before the answer was complete.",
+    "text": "回答完成前，客户端关闭了连接。"
+  },
+  "dashboard.activity.status_denied": {
+    "source": "Not allowed",
+    "text": "无权访问"
+  },
+  "dashboard.activity.status_denied_hint": {
+    "source": "The API key was not accepted, or may not use this model.",
+    "text": "API key 未被接受，或无权使用这个模型。"
+  },
+  "dashboard.activity.status_invalid": {
+    "source": "Invalid request",
+    "text": "请求无效"
+  },
+  "dashboard.activity.status_invalid_hint": {
+    "source": "A parameter was missing or not one the model accepts.",
+    "text": "缺少参数，或参数不被模型接受。"
+  },
+  "dashboard.activity.status_limited": {
+    "source": "Limit reached",
+    "text": "达到限额"
+  },
+  "dashboard.activity.status_limited_hint": {
+    "source": "A rate, concurrency or spending limit was reached.",
+    "text": "达到了速率、并发或费用限额。"
+  },
+  "dashboard.activity.status_not_found": {
+    "source": "Not found",
+    "text": "未找到"
+  },
+  "dashboard.activity.status_not_found_hint": {
+    "source": "No such model or endpoint.",
+    "text": "没有这个模型或接口。"
+  },
+  "dashboard.activity.status_other": {
+    "source": "Request refused",
+    "text": "请求被拒绝"
+  },
+  "dashboard.activity.status_other_hint": {
+    "source": "The gateway did not accept the request.",
+    "text": "网关没有接受这个请求。"
+  },
+  "dashboard.activity.status_server": {
+    "source": "Server error",
+    "text": "服务器错误"
+  },
+  "dashboard.activity.status_server_hint": {
+    "source": "The gateway or the model's provider failed to answer.",
+    "text": "网关或模型提供方未能给出回答。"
+  },
+  "dashboard.activity.status_timeout": {
+    "source": "Timed out",
+    "text": "超时"
+  },
+  "dashboard.activity.status_timeout_hint": {
+    "source": "The model took too long to answer.",
+    "text": "模型回答用时过长。"
+  },
+  "dashboard.activity.status_too_large": {
+    "source": "Too large",
+    "text": "请求过大"
+  },
+  "dashboard.activity.status_too_large_hint": {
+    "source": "The request was larger than the model or the gateway accepts.",
+    "text": "请求超出了模型或网关能接受的大小。"
+  },
   "dashboard.activity.subtitle": {
     "source": "By UTC day, today included.",
     "text": "按 UTC 日期统计，包含今天。"
+  },
+  "dashboard.activity.subtitle_compare": {
+    "source": "Changes compare with the {days} days before.",
+    "text": "变化与前 {days} 天相比。"
   },
   "dashboard.activity.succeeded": {
     "source": "Succeeded",
@@ -3066,6 +3206,10 @@
   "dashboard.activity.title": {
     "source": "Activity",
     "text": "用量动态"
+  },
+  "dashboard.activity.ttft_p95": {
+    "source": "95% of streamed requests within {value}",
+    "text": "95% 的流式请求在 {value} 内返回首个 token"
   },
   "dashboard.activity.view": {
     "source": "Show the days as",

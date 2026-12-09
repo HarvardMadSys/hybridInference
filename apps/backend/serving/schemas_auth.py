@@ -670,10 +670,9 @@ class UsageActivityDay(UsageStats):
     bucket: datetime = Field(description="The UTC midnight that starts the day")
 
 
-class UsageActivityModel(MoneyResponse):
-    """One model of the breakdown: the requests that asked for it, and how they ended."""
+class UsageActivityUsage(MoneyResponse):
+    """One group of the breakdown's requests: how they ended, and their tokens and cost."""
 
-    model_id: str
     requests: int = 0
     ok: int = Field(default=0, description="Requests that ended below status 400")
     failed: int = Field(
@@ -689,6 +688,14 @@ class UsageActivityModel(MoneyResponse):
         default=0, description="Input tokens served from the prompt cache; part of prompt_tokens"
     )
     cost_usd: float = 0.0
+
+    cost: float | None = None
+
+
+class UsageActivityModel(UsageActivityUsage):
+    """One model of the breakdown: the requests that asked for it, and how they ended."""
+
+    model_id: str
     avg_latency_ms: float | None = Field(
         default=None, description="Mean latency of the OK requests; null when none recorded one"
     )
@@ -696,12 +703,43 @@ class UsageActivityModel(MoneyResponse):
         default=None,
         description="Mean time to first token of the OK requests that streamed; null for none",
     )
+    p50_latency_ms: float | None = Field(
+        default=None, description="Median latency of the OK requests; null when none recorded one"
+    )
+    output_tokens_per_sec: float | None = Field(
+        default=None,
+        description=(
+            "Median output speed of the OK streams, in tokens a second after the first; "
+            "null when none decoded long enough to measure one"
+        ),
+    )
 
-    cost: float | None = None
+
+class UsageActivityKey(UsageActivityUsage):
+    """The requests made with one API key, or without any."""
+
+    source: Literal["key", "no_key", "other"] = Field(
+        description=(
+            "key: one of the account's API keys; no_key: requests made without an API "
+            "key, such as the console's; other: keys the account no longer has"
+        )
+    )
+    key_prefix: str | None = Field(default=None, description="The key's prefix, for source key")
+    name: str | None = Field(default=None, description="The key's name, if it has one")
+    active: bool | None = Field(
+        default=None, description="Whether the key is still active; null unless source is key"
+    )
+
+
+class UsageActivityFailure(BaseModel):
+    """How many of the breakdown's failed requests ended with one status."""
+
+    status_code: int
+    requests: int
 
 
 class UsageActivityBreakdown(BaseModel):
-    """How the period's newest requests ended, their speed, and the models they asked for."""
+    """How the period's newest requests ended, their speed, and what they used."""
 
     requests: int = Field(description="Requests covered: ok, failed and queued add up to it")
     ok: int
@@ -710,14 +748,34 @@ class UsageActivityBreakdown(BaseModel):
     window: int = Field(description="The most requests a breakdown covers: the newest")
     capped: bool = Field(
         description=(
-            "True when the breakdown reached window: the period may have more "
-            "requests, and the breakdown covers only its newest ones"
+            "True when the period had more requests than window: the breakdown "
+            "covers only its newest ones"
         )
     )
     avg_latency_ms: float | None = None
     avg_ttft_ms: float | None = None
+    p50_latency_ms: float | None = Field(
+        default=None, description="Median latency of the OK requests"
+    )
+    p95_latency_ms: float | None = Field(
+        default=None, description="95th percentile latency of the OK requests"
+    )
+    p50_ttft_ms: float | None = Field(
+        default=None, description="Median time to first token of the OK streams"
+    )
+    p95_ttft_ms: float | None = Field(
+        default=None, description="95th percentile time to first token of the OK streams"
+    )
     models: list[UsageActivityModel] = Field(
         description="One entry per model, the highest cost first, then the most requests"
+    )
+    keys: list[UsageActivityKey] = Field(
+        default_factory=list,
+        description="One entry per API key, the highest cost first, then the most requests",
+    )
+    failures: list[UsageActivityFailure] = Field(
+        default_factory=list,
+        description="The failed requests by status, the commonest first; model-queued excluded",
     )
 
 
@@ -727,6 +785,9 @@ class UsageActivityResponse(BaseModel):
     period: Literal["7d", "30d"]
     days: list[UsageActivityDay] = Field(
         description="Every UTC day of the period, oldest first, today the last"
+    )
+    previous: UsageStats = Field(
+        description="The totals of the as many UTC days before the period, to compare with"
     )
     breakdown: UsageActivityBreakdown | None = Field(
         default=None,

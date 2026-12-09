@@ -331,10 +331,23 @@ export interface UsageActivityDay {
   cost_usd: number;
 }
 
-/** One model of the breakdown: the requests that asked for it, and how they ended. */
-export interface UsageActivityModel {
+/** The totals of a span of days: the figures `/user/usage` reports. */
+export interface UsageActivityTotals {
   currency?: 'USD' | 'CNY';
-  model_id: string;
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number | null;
+  reasoning_tokens_known_requests?: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** A group of the breakdown's requests: how they ended, and their tokens and cost. */
+export interface UsageActivityUsage {
+  currency?: 'USD' | 'CNY';
   requests: number;
   /** Ended below status 400. */
   ok: number;
@@ -346,12 +359,40 @@ export interface UsageActivityModel {
   completion_tokens: number;
   /** Input tokens served from the prompt cache; part of `prompt_tokens`. */
   cached_tokens: number;
+  cost?: number | null;
+  cost_usd: number;
+}
+
+/** One model of the breakdown: the requests that asked for it, and how they ended. */
+export interface UsageActivityModel extends UsageActivityUsage {
+  model_id: string;
   /** Mean latency of the OK requests; null when none recorded one. */
   avg_latency_ms?: number | null;
   /** Mean time to first token of the OK requests that streamed; null for none. */
   avg_ttft_ms?: number | null;
-  cost?: number | null;
-  cost_usd: number;
+  /** Median latency of the OK requests; null when none recorded one. */
+  p50_latency_ms?: number | null;
+  /**
+   * Median output speed of the OK streams, in tokens a second after the first;
+   * null when none decoded long enough to measure one.
+   */
+  output_tokens_per_sec?: number | null;
+}
+
+/** The requests made with one API key, without any, or with keys the account no longer has. */
+export interface UsageActivityKey extends UsageActivityUsage {
+  source: 'key' | 'no_key' | 'other';
+  /** For `source` key: the key's prefix. */
+  key_prefix?: string | null;
+  name?: string | null;
+  /** For `source` key: whether the key is still active. */
+  active?: boolean | null;
+}
+
+/** How many of the breakdown's failed requests ended with one status. */
+export interface UsageActivityFailure {
+  status_code: number;
+  requests: number;
 }
 
 /** How the period's newest requests ended, their speed, and the models they asked for. */
@@ -363,18 +404,30 @@ export interface UsageActivityBreakdown {
   queued: number;
   /** The most requests a breakdown covers: the period's newest. */
   window: number;
-  /** The breakdown reached `window`: the period may have more requests than it covers. */
+  /** The period had more requests than `window`: the breakdown covers its newest. */
   capped: boolean;
   avg_latency_ms?: number | null;
   avg_ttft_ms?: number | null;
+  /** The OK requests' median and 95th percentile latency. */
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  /** The OK streams' median and 95th percentile time to first token. */
+  p50_ttft_ms?: number | null;
+  p95_ttft_ms?: number | null;
   /** The highest cost first, then the most requests. */
   models: UsageActivityModel[];
+  /** The highest cost first, then the most requests. */
+  keys?: UsageActivityKey[];
+  /** The failed requests' statuses, the commonest first; model-queued answers are not failures. */
+  failures?: UsageActivityFailure[];
 }
 
 export interface UsageActivity {
   period: UsageActivityPeriod;
   /** Every UTC day of the period, oldest first, quiet days included. */
   days: UsageActivityDay[];
+  /** The totals of as many UTC days before the period, to compare with. */
+  previous?: UsageActivityTotals;
   /** Null when the gateway could not read it in time; the days are there all the same. */
   breakdown: UsageActivityBreakdown | null;
 }

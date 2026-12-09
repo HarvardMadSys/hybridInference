@@ -8,7 +8,9 @@ kept here as the oracle, and the breakdown to the inserted rows themselves --
 over rows placed on every seam: the periods' first days, the settled day,
 today's start, rows without a timestamp, a status, a cost, a latency or a
 token count, and days the rollup has not stored, has dropped, or stored before
-the sums existed.
+the sums existed. The breakdown's medians and percentiles are held to
+PostgreSQL's ``percentile_cont`` done by hand, its output speeds to the admin
+performance views' measure, and its keys and failures to the rows' own.
 
 Each comparison of the days runs the oracle and the read in one transaction,
 so both see the same ``NOW()`` and the same rows.
@@ -17,6 +19,7 @@ so both see the same ``NOW()`` and the same rows.
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -32,11 +35,11 @@ from tests.fixtures import migrations as mig, postgres
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
 # ---------------------------------------------------------------------------
-# The oracle for the days: the user's rows of the span, summed by UTC day.
+# The oracle for the days: the user's rows of the span, summed by UTC day, and
+# for the previous period's totals, summed at once.
 # ---------------------------------------------------------------------------
 
-_DAYS_ORACLE_SQL = """
-SELECT (timestamp AT TIME ZONE 'UTC')::date AS day,
+_SUMS = """
        COUNT(*) AS requests,
        COALESCE(SUM(cost_usd), 0) AS cost_usd,
        COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount,
@@ -50,42 +53,73 @@ FROM api_logs
 WHERE user_id = $1
   AND timestamp >= ($2::date::timestamp AT TIME ZONE 'UTC')
   AND timestamp < (($3::date + 1)::timestamp AT TIME ZONE 'UTC')
-GROUP BY 1
 """
+_DAYS_ORACLE_SQL = f"SELECT (timestamp AT TIME ZONE 'UTC')::date AS day, {_SUMS} GROUP BY 1"
+_TOTAL_ORACLE_SQL = f"SELECT {_SUMS}"
+
+
+def _figures(row) -> dict:
+    """A day's or a span's figures from a row of the oracle's sums; zeros for no row."""
+    known = int(row["reasoning_known"]) if row else 0
+    return {
+        "requests": int(row["requests"]) if row else 0,
+        "cost_usd": float(row["cost_usd"]) if row else 0.0,
+        "cost_amount": Decimal(row["cost_amount"]) if row else Decimal(0),
+        **{
+            column: int(row[column]) if row else 0
+            for column in (
+                "prompt_tokens",
+                "completion_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+            )
+        },
+        "reasoning_tokens": int(row["reasoning_tokens"]) if known else None,
+        "reasoning_tokens_known_requests": known,
+    }
 
 
 def _oracle_days(rows, first_day, last_day) -> list[dict]:
     by_day = {row["day"]: row for row in rows}
-    days = []
-    for n in range((last_day - first_day).days + 1):
-        day = first_day + timedelta(days=n)
-        row = by_day.get(day)
-        known = int(row["reasoning_known"]) if row else 0
-        days.append(
-            {
-                "day": day,
-                "requests": int(row["requests"]) if row else 0,
-                "cost_usd": float(row["cost_usd"]) if row else 0.0,
-                "cost_amount": Decimal(row["cost_amount"]) if row else Decimal(0),
-                **{
-                    column: int(row[column]) if row else 0
-                    for column in (
-                        "prompt_tokens",
-                        "completion_tokens",
-                        "cache_read_tokens",
-                        "cache_write_tokens",
-                    )
-                },
-                "reasoning_tokens": int(row["reasoning_tokens"]) if known else None,
-                "reasoning_tokens_known_requests": known,
-            }
-        )
-    return days
+    return [
+        {"day": day, **_figures(by_day.get(day))}
+        for day in (first_day + timedelta(days=n) for n in range((last_day - first_day).days + 1))
+    ]
 
 
 # ---------------------------------------------------------------------------
 # The oracle for the breakdown: the inserted rows, counted in Python.
 # ---------------------------------------------------------------------------
+
+
+def _percentile_cont(values: list, fraction: float) -> float | None:
+    """PostgreSQL's ``percentile_cont``: linear between the two nearest ranks."""
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    position = fraction * (len(ordered) - 1)
+    low, high = math.floor(position), math.ceil(position)
+    if low == high:
+        return ordered[low]
+    return ordered[low] + (position - low) * (ordered[high] - ordered[low])
+
+
+def _tenth(value: float | None) -> float | None:
+    return None if value is None else round(value, 1)
+
+
+def _decode_speed(r: dict) -> float | None:
+    """The admin performance views' output speed of an OK stream, or None."""
+    if (r["status_code"] or 0) >= 400 or r["stream"] is not True:
+        return None
+    latency, ttft, completion = r["latency_ms"], r["ttft_ms"], r["completion_tokens"]
+    if ttft is None or ttft <= 0 or latency is None or completion is None:
+        return None
+    if latency - ttft < user_activity.DECODE_MIN_WINDOW_MS:
+        return None
+    if completion < user_activity.DECODE_MIN_TOKENS:
+        return None
+    return (completion - 1) * 1000.0 / (latency - ttft)
 
 
 def _oracle_breakdown(records: list[dict], user_id: str, start, end, window: int) -> dict:
@@ -97,65 +131,92 @@ def _oracle_breakdown(records: list[dict], user_id: str, start, end, window: int
     ]
     # Newest first; no test places two rows of one account at one instant.
     rows.sort(key=lambda r: r["timestamp"], reverse=True)
+    capped = len(rows) > window
     rows = rows[:window]
-    models: dict[str, dict] = {}
-    for r in rows:
-        shown = r["requested"] or r["model_id"]
-        model = models.setdefault(
-            shown,
-            {
-                "model_id": shown,
-                "requests": 0,
-                "ok": 0,
-                "failed": 0,
-                "queued": 0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "cached_tokens": 0,
-                "cost_usd": Decimal(0),
-                "cost_amount": Decimal(0),
-                "latencies": [],
-                "ttfts": [],
-            },
-        )
-        model["requests"] += 1
-        ok = (r["status_code"] or 0) < 400
-        queued = not ok and (r["error"] or "").startswith(MODEL_QUEUED_ERROR_PREFIX)
-        model["ok" if ok else "queued" if queued else "failed"] += 1
-        model["prompt_tokens"] += r["prompt_tokens"] or 0
-        model["completion_tokens"] += r["completion_tokens"] or 0
-        model["cached_tokens"] += r["cache_read_tokens"] or 0
-        model["cost_usd"] += r["cost_usd"] or 0
-        native = r["cost_amount"] if r["cost_amount"] is not None else r["cost_usd"]
-        model["cost_amount"] += native or 0
-        if ok and r["latency_ms"] is not None:
-            model["latencies"].append(r["latency_ms"])
-        if ok and r["ttft_ms"] is not None:
-            model["ttfts"].append(r["ttft_ms"])
+
+    def ok(r: dict) -> bool:
+        return (r["status_code"] or 0) < 400
+
+    def queued(r: dict) -> bool:
+        return not ok(r) and (r["error"] or "").startswith(MODEL_QUEUED_ERROR_PREFIX)
+
+    def usage(group: list[dict]) -> dict:
+        native = [
+            r["cost_amount"] if r["cost_amount"] is not None else r["cost_usd"] for r in group
+        ]
+        return {
+            "requests": len(group),
+            "ok": sum(ok(r) for r in group),
+            "failed": sum(not ok(r) and not queued(r) for r in group),
+            "queued": sum(queued(r) for r in group),
+            "prompt_tokens": sum(r["prompt_tokens"] or 0 for r in group),
+            "completion_tokens": sum(r["completion_tokens"] or 0 for r in group),
+            "cached_tokens": sum(r["cache_read_tokens"] or 0 for r in group),
+            "cost_usd": float(sum((r["cost_usd"] or 0 for r in group), Decimal(0))),
+            "cost_amount": sum((amount or 0 for amount in native), Decimal(0)),
+        }
+
+    def latencies(group: list[dict]) -> list[int]:
+        return [r["latency_ms"] for r in group if ok(r) and r["latency_ms"] is not None]
+
+    def ttfts(group: list[dict]) -> list[int]:
+        return [
+            r["ttft_ms"]
+            for r in group
+            if ok(r) and r["stream"] is True and r["ttft_ms"] is not None
+        ]
 
     def mean(values: list[int]) -> float | None:
         return round(sum(values) / len(values), 1) if values else None
 
-    shaped = {}
-    for shown, model in models.items():
-        latencies, ttfts = model.pop("latencies"), model.pop("ttfts")
-        shaped[shown] = {
-            **model,
-            "cost_usd": float(model["cost_usd"]),
-            "avg_latency_ms": mean(latencies),
-            "avg_ttft_ms": mean(ttfts),
+    def grouped(key) -> dict:
+        groups: dict = {}
+        for r in rows:
+            groups.setdefault(key(r), []).append(r)
+        return groups
+
+    models = {
+        shown: {
+            "model_id": shown,
+            **usage(group),
+            "avg_latency_ms": mean(latencies(group)),
+            "avg_ttft_ms": mean(ttfts(group)),
+            "p50_latency_ms": _tenth(_percentile_cont(latencies(group), 0.5)),
+            "output_tokens_per_sec": _tenth(
+                _percentile_cont([s for s in map(_decode_speed, group) if s is not None], 0.5)
+            ),
         }
-    ok_rows = [r for r in rows if (r["status_code"] or 0) < 400]
+        for shown, group in grouped(lambda r: r["requested"] or r["model_id"]).items()
+    }
+    keys = sorted(
+        (
+            {"key_id": key_id, **usage(group)}
+            for key_id, group in grouped(lambda r: r["key_id"]).items()
+        ),
+        key=lambda k: (-k["cost_amount"], -k["requests"], k["key_id"] is None, k["key_id"] or 0),
+    )
+    failed: dict[int, int] = {}
+    for r in rows:
+        if not ok(r) and not queued(r):
+            failed[r["status_code"]] = failed.get(r["status_code"], 0) + 1
+    failures = sorted(
+        ({"status_code": status, "requests": count} for status, count in failed.items()),
+        key=lambda f: (-f["requests"], f["status_code"]),
+    )
+    totals = usage(rows)
     return {
-        "requests": len(rows),
-        "ok": len(ok_rows),
-        "failed": sum(m["failed"] for m in shaped.values()),
-        "queued": sum(m["queued"] for m in shaped.values()),
+        **{k: totals[k] for k in ("requests", "ok", "failed", "queued")},
         "window": window,
-        "capped": len(rows) >= window,
-        "avg_latency_ms": mean([r["latency_ms"] for r in ok_rows if r["latency_ms"] is not None]),
-        "avg_ttft_ms": mean([r["ttft_ms"] for r in ok_rows if r["ttft_ms"] is not None]),
-        "models": shaped,
+        "capped": capped,
+        "avg_latency_ms": mean(latencies(rows)),
+        "avg_ttft_ms": mean(ttfts(rows)),
+        "p50_latency_ms": _tenth(_percentile_cont(latencies(rows), 0.5)),
+        "p95_latency_ms": _tenth(_percentile_cont(latencies(rows), 0.95)),
+        "p50_ttft_ms": _tenth(_percentile_cont(ttfts(rows), 0.5)),
+        "p95_ttft_ms": _tenth(_percentile_cont(ttfts(rows), 0.95)),
+        "models": models,
+        "keys": keys,
+        "failures": failures,
     }
 
 
@@ -175,20 +236,24 @@ def _assert_breakdown(got: dict, want: dict) -> None:
 # Fixture data
 # ---------------------------------------------------------------------------
 
-_USERS = ["heavy", "light", "quiet", "absent"]
+#: The accounts: one with rows on every seam, one with a few, one with rows
+#: only before every span compared, one with rows only around the previous
+#: periods' first days, and one with none.
+_USERS = ["heavy", "light", "quiet", "earlier", "absent"]
 
 # How the requests ended, and what they recorded: (status, error, model, auto
-# model asked for, latency, time to first token, prompt, completion, cache
-# read, reasoning, cost). Every shape the breakdown tells apart.
+# model asked for, stream, latency, time to first token, prompt, completion,
+# cache read, reasoning, cost). Every shape the breakdown tells apart.
 _SHAPES = [
-    (200, None, "m-a", None, 120, 40, 100, 20, 10, 5, Decimal("0.12345678")),
-    (None, None, "m-b", None, None, None, None, None, None, None, None),
-    (500, "UpstreamError: boom", "m-a", None, 900, None, 50, 0, 0, None, Decimal("0")),
+    (200, None, "m-a", None, True, 120, 40, 100, 20, 10, 5, Decimal("0.12345678")),
+    (None, None, "m-b", None, None, None, None, None, None, None, None, None),
+    (500, "UpstreamError: boom", "m-a", None, True, 900, None, 50, 0, 0, None, Decimal("0")),
     (
         503,
         f"{MODEL_QUEUED_ERROR_PREFIX} waiting for capacity",
         "m-c",
         None,
+        False,
         30,
         None,
         0,
@@ -197,13 +262,14 @@ _SHAPES = [
         None,
         None,
     ),
-    (200, None, "m-a", "auto-x", 300, 80, 7, 3, 0, 0, Decimal("1.5")),
-    (429, "RateLimited: slow down", "m-b", None, 5, None, None, None, None, None, None),
+    (200, None, "m-a", "auto-x", True, 300, 80, 7, 3, 0, 0, Decimal("1.5")),
+    (429, "RateLimited: slow down", "m-b", None, None, 5, None, None, None, None, None, None),
     (
         503,
         "ServiceUnavailable: no endpoint",
         "m-c",
         None,
+        False,
         12,
         None,
         1,
@@ -212,11 +278,13 @@ _SHAPES = [
         None,
         Decimal("0.00000001"),
     ),
+    # Not a stream: its time to first token is not one, and is not counted.
     (
         201,
         None,
         "m-b",
         None,
+        False,
         45,
         15,
         2_000_000_000,
@@ -225,7 +293,17 @@ _SHAPES = [
         2_000_000_000,
         Decimal("2500.00000001"),
     ),
+    # Streams long enough to measure an output speed: 199 tokens over 4.5 s,
+    # and 7 over exactly the shortest window with exactly the fewest tokens ...
+    (200, None, "m-a", None, True, 5000, 500, 40, 200, 0, None, Decimal("0.02")),
+    (200, None, "m-a", None, True, 2400, 400, 10, 8, 0, None, Decimal("0.001")),
+    # ... and ones that are not: a millisecond short, and a token short.
+    (200, None, "m-b", None, True, 2449, 450, 10, 500, 0, None, Decimal("0.003")),
+    (200, None, "m-a", None, True, 9000, 1000, 5, 7, 0, None, None),
 ]
+
+#: The API keys the rows are made with, in turn: None for without one.
+_KEYS = (11, None, 12, 13, 11)
 
 
 @pytest_asyncio.fixture
@@ -255,6 +333,7 @@ async def _log(conn, records: list[dict], user_id, at, shape) -> None:
         error,
         model,
         requested,
+        stream,
         latency,
         ttft,
         prompt,
@@ -263,6 +342,7 @@ async def _log(conn, records: list[dict], user_id, at, shape) -> None:
         reasoning,
         cost,
     ) = shape
+    key_id = _KEYS[len(records) % len(_KEYS)]
     # A native amount unlike its USD value, so the native sum is checked on its
     # own; a row of every other one predates its native column (NULL), which
     # the sums read as its USD value.
@@ -274,6 +354,8 @@ async def _log(conn, records: list[dict], user_id, at, shape) -> None:
         "error": error,
         "model_id": model,
         "requested": requested,
+        "stream": stream,
+        "key_id": key_id,
         "latency_ms": latency,
         "ttft_ms": ttft,
         "prompt_tokens": prompt,
@@ -287,8 +369,9 @@ async def _log(conn, records: list[dict], user_id, at, shape) -> None:
         "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, status_code, "
         "error, metadata, latency_ms, ttft_ms, prompt_tokens, completion_tokens, "
         "cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens, cost_usd, "
-        "cost_amount) "
-        "VALUES ($1, $2, 'p', $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, 1, $13, 0, $14, $15)",
+        "cost_amount, stream, key_id) "
+        "VALUES ($1, $2, 'p', $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, 1, $13, 0, $14, "
+        "$15, $16, $17)",
         uuid.uuid4().hex,
         model,
         user_id,
@@ -304,6 +387,8 @@ async def _log(conn, records: list[dict], user_id, at, shape) -> None:
         reasoning,
         cost,
         native,
+        stream,
+        key_id,
     )
 
 
@@ -336,6 +421,9 @@ async def _seed(pool) -> dict:
             today,
             now - timedelta(seconds=1),
         ]
+        # Out of the first hour of a UTC day the settled day is today, and its
+        # seams are today's: each instant once, so no two rows share one.
+        seams = list(dict.fromkeys(seams))
         n = 0
         for i, at in enumerate(seams):
             # Rows at one seam a millisecond apart: no two at one instant.
@@ -352,6 +440,11 @@ async def _seed(pool) -> dict:
         await _log(conn, records, "light", today + timedelta(minutes=1), _SHAPES[4])
         await _log(conn, records, "light", first_week + timedelta(days=2), _SHAPES[3])
         await _log(conn, records, "quiet", today - timedelta(days=60), _SHAPES[0])
+        # The previous periods' first instants, and the instants before them.
+        for days in user_activity.PERIOD_DAYS.values():
+            previous_start = today - timedelta(days=2 * days - 1)
+            await _log(conn, records, "earlier", previous_start - us, _SHAPES[0])
+            await _log(conn, records, "earlier", previous_start, _SHAPES[7])
         # A row with no user is in no one's figures.
         await _log(conn, records, None, today, _SHAPES[0])
     return {"now": now, "today": today, "settled": settled, "records": records}
@@ -489,11 +582,18 @@ async def test_the_breakdown_counts_the_period_as_its_rows_say(db, days):
                 clock["records"], user_id, start, end, user_activity.BREAKDOWN_WINDOW
             )
             _assert_breakdown(got, want)
-    # The seeded account is counted at all: a mean, each ending, an auto model.
+    # The seeded account is counted at all: each ending, an auto model, a
+    # spread of latencies and times to first token, an output speed between
+    # two streams', keys and requests without one, and more than one failure.
     heavy = _oracle_breakdown(clock["records"], "heavy", start, end, user_activity.BREAKDOWN_WINDOW)
     assert heavy["ok"] and heavy["failed"] and heavy["queued"] and heavy["avg_ttft_ms"]
     assert "auto-x" in heavy["models"]
-    assert "m-a" in heavy["models"]
+    assert heavy["p50_latency_ms"] < heavy["p95_latency_ms"]
+    assert heavy["p50_ttft_ms"] < heavy["p95_ttft_ms"]
+    assert 3.5 < heavy["models"]["m-a"]["output_tokens_per_sec"] < 44.2
+    assert heavy["models"]["m-b"]["output_tokens_per_sec"] is None
+    assert None in {key["key_id"] for key in heavy["keys"]} and len(heavy["keys"]) == 4
+    assert len(heavy["failures"]) == 3
 
 
 async def test_a_capped_breakdown_counts_the_newest_rows(db, monkeypatch):
@@ -507,6 +607,20 @@ async def test_a_capped_breakdown_counts_the_newest_rows(db, monkeypatch):
     want = _oracle_breakdown(clock["records"], "heavy", start, end, 9)
     assert (got["requests"], got["capped"], got["window"]) == (9, True, 9)
     _assert_breakdown(got, want)
+
+
+async def test_a_period_of_exactly_the_window_is_not_capped(db, monkeypatch):
+    clock = await _seed(db)
+    start, end = _period(clock, 7)
+    light = _oracle_breakdown(clock["records"], "light", start, end, 50)["requests"]
+
+    async with db.acquire() as conn:
+        for window in (light + 1, light, light - 1):
+            monkeypatch.setattr(user_activity, "BREAKDOWN_WINDOW", window)
+            got = await user_activity.fetch_breakdown(conn, "light", start, end)
+            want = _oracle_breakdown(clock["records"], "light", start, end, window)
+            _assert_breakdown(got, want)
+            assert got["capped"] is (window < light), window
 
 
 async def test_the_breakdown_reads_no_further_than_its_window(db, monkeypatch):
@@ -529,7 +643,8 @@ async def test_the_breakdown_reads_no_further_than_its_window(db, monkeypatch):
 
     (scan,) = scans(json.loads(plan)[0]["Plan"])
     assert scan.get("Index Name") == "idx_api_logs_user_cost"
-    assert scan["Actual Rows"] <= 5
+    # The window, and the row after it.
+    assert scan["Actual Rows"] <= 5 + 1
 
 
 async def test_a_breakdown_stopped_at_its_timeout_leaves_the_days(db, monkeypatch):
@@ -551,6 +666,42 @@ async def test_a_breakdown_stopped_at_its_timeout_leaves_the_days(db, monkeypatc
     assert activity["breakdown"] is None
     assert len(activity["days"]) == 7
     assert sum(day["requests"] for day in activity["days"]) > 0
+
+
+# ---------------------------------------------------------------------------
+# The previous period
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["live", "stored"])
+@pytest.mark.parametrize("days", sorted(user_activity.PERIOD_DAYS.values()))
+async def test_the_previous_period_totals_the_days_before_it(db, days, stored):
+    """As many days before the period, summed: what the same days' rows add up to."""
+    await _seed(db)
+    if stored:
+        assert await user_usage_rollup.backfill_missing(db) > 40
+
+    async with db.acquire() as conn:
+        for user_id in _USERS:
+            async with conn.transaction(isolation="repeatable_read"):
+                today = await conn.fetchval("SELECT (NOW() AT TIME ZONE 'UTC')::date")
+                first_day = today - timedelta(days=2 * days - 1)
+                last_day = today - timedelta(days=days)
+                oracle = await conn.fetchrow(_TOTAL_ORACLE_SQL, user_id, first_day, last_day)
+                got = await user_activity.fetch_activity(conn, user_id, days, today=today)
+            want = _figures(oracle)
+            # Summed a day at a time, the USD cost may differ in its last digit.
+            want["cost_usd"] = pytest.approx(want["cost_usd"], rel=1e-12, abs=1e-12)
+            assert got["previous"] == want, (user_id, first_day, last_day)
+            assert type(got["previous"]["cost_amount"]) is Decimal
+            # The period's days start the day after.
+            assert got["days"][0]["day"] == last_day + timedelta(days=1)
+
+        # Each period's first instant counts in it, and the instant before not.
+        async with conn.transaction(isolation="repeatable_read"):
+            today = await conn.fetchval("SELECT (NOW() AT TIME ZONE 'UTC')::date")
+            earlier = await user_activity.fetch_activity(conn, "earlier", days, today=today)
+        assert earlier["previous"]["requests"] == 1
 
 
 # ---------------------------------------------------------------------------
