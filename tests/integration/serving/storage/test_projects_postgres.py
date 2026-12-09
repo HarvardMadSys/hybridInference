@@ -10,7 +10,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.exceptions import ProjectNotFoundError
+from serving.exceptions import AccountKeysSuspendedError, ProjectNotFoundError
 from serving.servers.deps import (
     get_current_user,
     get_db_logger,
@@ -302,14 +302,39 @@ async def test_account_quota_edits_reach_the_key_and_grant_identities(store):
         assert float(row["quota_monthly_cost_usd"]) == 20
 
 
-async def test_archive_revokes_suspended_keys_and_auth_rejects_archived_projects(store):
+async def test_archive_waits_for_suspended_keys_and_auth_rejects_archived_projects(store):
+    """A suspended key is not its owner's to revoke, by archiving its project either.
+
+    Its suspension is the account's: while it stands the account gets no new
+    key. Revoked, it would hold nothing, and the owner could add a working key.
+    """
     project_id = "proj_archive_test"
     await store.create_project(project_id=project_id, user_id=_USER, name="Archive suspended")
     await store.create_key(
         key_hash="h-suspended-archive", key_prefix="hyi-sar", user_id=_USER, project_id=project_id
     )
+    await store.update_key(_USER, status="suspended")
+
+    with pytest.raises(AccountKeysSuspendedError):
+        await store.archive_project(_USER, project_id)
+
+    assert await store.get_project(_USER, project_id) is not None
     async with store._pool.acquire() as conn:
-        await conn.execute("UPDATE api_keys SET status = 'suspended' WHERE user_id = $1", _USER)
+        status = await conn.fetchval(
+            "SELECT status FROM api_keys WHERE key_hash = 'h-suspended-archive'"
+        )
+    assert status == "suspended"
+    with pytest.raises(AccountKeysSuspendedError):
+        await store.create_key(
+            key_hash="h-after-archive",
+            key_prefix="hyi-aar",
+            user_id=_USER,
+            inherit_account_quota=True,
+        )
+
+    # Resumed, the key is its owner's again, and archiving revokes it; resuming
+    # the account's keys afterwards does not bring it back.
+    await store.update_key(_USER, status="active")
     assert await store.archive_project(_USER, project_id) == 1
     await store.update_key(_USER, status="active")
     assert await store.get_auth_context_with_spend("h-suspended-archive") is None

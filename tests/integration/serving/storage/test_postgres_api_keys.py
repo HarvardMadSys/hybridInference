@@ -20,6 +20,7 @@ import pytest
 import pytest_asyncio
 
 from migrations.baseline import operational_store
+from serving.exceptions import AccountKeysSuspendedError
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
@@ -262,7 +263,7 @@ async def test_a_users_new_key_inherits_the_account_quota(keys):
     """A key a user adds takes the account's quota, not the role default it was offered."""
     store, pool = keys
     await _user(store, "u-admkey-inh")
-    await _key(pool, "u-admkey-inh", "inh-old", "suspended")
+    await _key(pool, "u-admkey-inh", "inh-old", "active")
     await _set_quota(pool, "inh-old", "42.0000", "500.0000")
 
     await _create(
@@ -276,7 +277,7 @@ async def test_an_inherited_null_quota_stays_null(keys):
     """NULL is the default limit, and a sibling must read the same default -- not the offer."""
     store, pool = keys
     await _user(store, "u-admkey-inhnull")
-    await _key(pool, "u-admkey-inhnull", "inhnull-old", "suspended")
+    await _key(pool, "u-admkey-inhnull", "inhnull-old", "active")
     await _set_quota(pool, "inhnull-old", None)
 
     await _create(
@@ -373,9 +374,9 @@ async def test_an_admin_key_sets_the_account_quota_on_every_live_key(keys):
     """Without inheriting, the given quota becomes the account's; revoked rows keep theirs."""
     store, pool = keys
     await _user(store, "u-admkey-set")
-    await _key(pool, "u-admkey-set", "set-susp", "suspended")
+    await _key(pool, "u-admkey-set", "set-live", "active")
     await _key(pool, "u-admkey-set", "set-dead", "revoked")
-    await _set_quota(pool, "set-susp", "5.0000")
+    await _set_quota(pool, "set-live", "5.0000")
     await _set_quota(pool, "set-dead", "6.0000")
 
     await _create(
@@ -388,7 +389,7 @@ async def test_an_admin_key_sets_the_account_quota_on_every_live_key(keys):
 
     assert await _quotas(pool, "u-admkey-set") == {
         "set-new": ("250.0000", "900.0000"),
-        "set-susp": ("250.0000", "900.0000"),
+        "set-live": ("250.0000", "900.0000"),
         "set-dead": ("6.0000", None),
     }
 
@@ -771,6 +772,229 @@ async def test_rotating_the_only_key_replaces_it(keys):
     assert (await _rows(pool, uid))[f"{_PREFIX}-sole-new"]["status"] == "active"
     await store.revoke_key(uid)
     assert await rotate() is None
+
+
+# --- an administrator's status and expiry bind the keys an account gets -------
+#
+# ``update_key`` writes status and expiry to every unrevoked key as the
+# account's. A key added to the account afterwards, or given a new secret, must
+# not escape them: none while the keys are suspended, and none that outlives
+# the earliest of their expiries.
+
+
+async def _expiries(pool: Any, user_id: str) -> dict[str, datetime | None]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key_prefix, expires_at FROM api_keys WHERE user_id = $1", user_id
+        )
+    return {row["key_prefix"].removeprefix(f"{_PREFIX}-"): row["expires_at"] for row in rows}
+
+
+async def _set_expiry(pool: Any, name: str, expires_at: datetime | None) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE api_keys SET expires_at = $2 WHERE key_prefix = $1",
+            f"{_PREFIX}-{name}",
+            expires_at,
+        )
+
+
+async def _rotate(store: Any, uid: str, name: str | None, new: str) -> Any:
+    """Rotate key ``{_PREFIX}-{name}`` (the only one when None) to ``{_PREFIX}-{new}``."""
+    return await store.rotate_key(
+        uid,
+        None if name is None else f"{_PREFIX}-{name}",
+        new_key_hash=f"hash-{new}",
+        new_key_prefix=f"{_PREFIX}-{new}",
+        api_key_encrypted=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "lift",
+    [
+        pytest.param(lambda s, uid: s.update_key(uid, status="active"), id="resumed"),
+        pytest.param(lambda s, uid: s.revoke_key(uid), id="revoked"),
+    ],
+)
+@pytest.mark.parametrize("inherit", [True, False], ids=["owner", "admin"])
+async def test_no_key_is_added_while_the_accounts_keys_are_suspended(keys, inherit, lift):
+    """Neither its owner nor an administrator adds one until the keys are resumed or revoked.
+
+    Suspended keys do not count against the key ceiling, so each new key used
+    to undo the suspension.
+    """
+    store, pool = keys
+    uid = "u-admkey-susp"
+    await _user(store, uid)
+    await _key(pool, uid, "susp-old", "active")
+    await store.update_key(uid, status="suspended")
+    before = await _rows(pool, uid)
+
+    with pytest.raises(AccountKeysSuspendedError):
+        await _create(store, uid, "susp-new", inherit_account_quota=inherit, max_active_keys=1)
+
+    assert await _rows(pool, uid) == before
+    assert await store.has_suspended_key(uid)
+
+    await lift(store, uid)
+
+    assert not await store.has_suspended_key(uid)
+    await _create(store, uid, "susp-after", inherit_account_quota=inherit)
+    assert (await _rows(pool, uid))[f"{_PREFIX}-susp-after"]["status"] == "active"
+
+
+@pytest.mark.parametrize("ahead", [False, True], ids=["passed", "ahead"])
+@pytest.mark.parametrize("inherit", [True, False], ids=["owner", "admin"])
+async def test_a_new_key_expires_no_later_than_the_accounts_keys(keys, inherit, ahead):
+    """A key added without an expiry of its own takes the account's, passed or not."""
+    store, pool = keys
+    uid = "u-admkey-exp"
+    await _user(store, uid)
+    await _key(pool, uid, "exp-old", "active")
+    deadline = datetime.now(UTC) + (timedelta(days=1) if ahead else -timedelta(minutes=1))
+    await store.update_key(uid, expires_at=deadline)
+
+    await _create(store, uid, "exp-new", inherit_account_quota=inherit)
+
+    assert (await _expiries(pool, uid))["exp-new"] == deadline
+    live = await store.get_auth_context_with_spend("hash-exp-new")
+    assert (live is not None) is ahead
+
+
+async def test_an_admin_key_keeps_its_own_expiry_only_when_it_comes_first(keys):
+    store, pool = keys
+    uid = "u-admkey-own-exp"
+    await _user(store, uid)
+    await _key(pool, uid, "ownexp-old", "active")
+    now = datetime.now(UTC)
+    deadline = now + timedelta(days=2)
+    await store.update_key(uid, expires_at=deadline)
+    sooner = now + timedelta(days=1)
+
+    await _create(store, uid, "ownexp-later", expires_at=now + timedelta(days=30))
+    await _create(store, uid, "ownexp-sooner", expires_at=sooner)
+
+    expiries = await _expiries(pool, uid)
+    assert (expiries["ownexp-later"], expiries["ownexp-sooner"]) == (deadline, sooner)
+
+
+async def test_a_new_key_takes_the_earliest_expiry_among_the_accounts_keys(keys):
+    """Keys made before this release may differ; none without an expiry lifts it.
+
+    Revoked keys hold nothing, as for the account's status: a revoked key's
+    expiry, however early, binds no key made after it.
+    """
+    store, pool = keys
+    uid = "u-admkey-earliest"
+    await _user(store, uid)
+    now = datetime.now(UTC)
+    for name, status, expires_at in (
+        ("earliest-late", "active", now + timedelta(days=2)),
+        ("earliest-soon", "active", now + timedelta(days=1)),
+        ("earliest-none", "active", None),
+        ("earliest-gone", "revoked", now - timedelta(days=1)),
+    ):
+        await _key(pool, uid, name, status)
+        await _set_expiry(pool, name, expires_at)
+
+    await _create(store, uid, "earliest-new", inherit_account_quota=True)
+
+    assert (await _expiries(pool, uid))["earliest-new"] == now + timedelta(days=1)
+
+
+async def test_no_key_is_given_a_new_secret_while_the_accounts_keys_are_suspended(keys):
+    """Nor one made beside the suspended keys before this release refused that."""
+    store, pool = keys
+    uid = "u-admkey-rotsusp"
+    await _user(store, uid)
+    await _key(pool, uid, "rotsusp-held", "suspended")
+    await _key(pool, uid, "rotsusp-live", "active")
+    before = await _rows(pool, uid)
+
+    for name in ("rotsusp-live", None):
+        with pytest.raises(AccountKeysSuspendedError):
+            await _rotate(store, uid, name, "rotsusp-new")
+
+    assert await _rows(pool, uid) == before
+
+
+async def test_a_rotated_key_expires_no_later_than_the_accounts_keys(keys):
+    """A key made without the account's expiry before this release takes it with its new secret."""
+    store, pool = keys
+    uid = "u-admkey-rotexp"
+    await _user(store, uid)
+    await _key(pool, uid, "rotexp-held", "active")
+    await _key(pool, uid, "rotexp-live", "active")
+    deadline = datetime.now(UTC) - timedelta(minutes=1)
+    await _set_expiry(pool, "rotexp-held", deadline)
+
+    rotated = await _rotate(store, uid, "rotexp-live", "rotexp-new")
+
+    assert rotated is not None
+    assert (await _expiries(pool, uid))["rotexp-new"] == deadline
+    assert await store.get_auth_context_with_spend("hash-rotexp-new") is None
+
+
+@asynccontextmanager
+async def _row_held(pool: Any, name: str) -> AsyncIterator[int]:
+    """Hold the row lock of key ``{_PREFIX}-{name}``; yield the holder's backend pid."""
+    async with pool.acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute(
+                "SELECT 1 FROM api_keys WHERE key_prefix = $1 FOR UPDATE", f"{_PREFIX}-{name}"
+            )
+            yield await conn.fetchval("SELECT pg_backend_pid()")
+        finally:
+            await tx.rollback()
+
+
+async def _while_updating(pool: Any, name: str, update: Any, create: Any) -> list[Any]:
+    """Park *update* at key *name*'s row, past its account lock; start *create* behind it.
+
+    Returns both outcomes, an exception as itself.
+    """
+    tasks: list[asyncio.Task[Any]] = []
+    try:
+        async with _row_held(pool, name) as holder:
+            tasks.append(asyncio.create_task(update()))
+            updater = await _blocked_behind(pool, holder)
+            tasks.append(asyncio.create_task(create()))
+            await _blocked_behind(pool, updater)
+    finally:
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), timeout=10
+        )
+    return outcomes
+
+
+@pytest.mark.parametrize("change", ["suspend", "expire"])
+async def test_a_create_that_waited_for_an_update_takes_what_it_wrote(keys, change):
+    """The account's keys are read under its lock, after the update that held it."""
+    store, pool = keys
+    uid = "u-admkey-race"
+    await _account_with_one_key(store, pool, uid, "race")
+    deadline = datetime.now(UTC) + timedelta(days=1)
+    fields: dict[str, Any] = (
+        {"status": "suspended"} if change == "suspend" else {"expires_at": deadline}
+    )
+
+    updated, created = await _while_updating(
+        pool,
+        "race-old",
+        lambda: store.update_key(uid, **fields),
+        lambda: _create(store, uid, "race-new", inherit_account_quota=True),
+    )
+
+    assert updated is None
+    if change == "suspend":
+        assert isinstance(created, AccountKeysSuspendedError)
+        assert set(await _rows(pool, uid)) == {f"{_PREFIX}-race-old"}
+    else:
+        assert created is None
+        assert (await _expiries(pool, uid))["race-new"] == deadline
 
 
 # --- per-key usage: api_key_daily_cost beside the account's counter ----------

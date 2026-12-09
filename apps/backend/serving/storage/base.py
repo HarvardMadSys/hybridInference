@@ -1059,10 +1059,19 @@ class OperationalStore(ABC):
         ``name`` labels the key for its owner. ``max_active_keys`` caps the
         account's active keys, checked atomically with the insert.
 
+        The status and expiry :meth:`update_key` wrote to the account's
+        unrevoked keys are the account's, and bind the new key too, checked
+        atomically with the insert: no key is made while one of them is
+        suspended, and the new key expires no later than the soonest of them,
+        whatever ``expires_at`` asked. The returned row carries the
+        ``expires_at`` the key got.
+
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
+            AccountKeysSuspendedError: One of the account's unrevoked keys is
+                suspended (a :class:`KeyOwnerSuspendedError`).
         """
 
     @abstractmethod
@@ -1072,6 +1081,10 @@ class OperationalStore(ABC):
     @abstractmethod
     async def count_active_keys(self, user_id: str) -> int:
         """Return how many active keys *user_id* holds."""
+
+    @abstractmethod
+    async def has_suspended_key(self, user_id: str) -> bool:
+        """Whether one of *user_id*'s keys is suspended, so the account gets no new key."""
 
     @abstractmethod
     async def list_account_keys(self, account_id: str) -> list[Row]:
@@ -1130,7 +1143,13 @@ class OperationalStore(ABC):
 
     @abstractmethod
     async def archive_project(self, user_id: str, project_id: str) -> int:
-        """Archive a project and revoke its keys; return keys revoked."""
+        """Archive a project and revoke its keys; return keys revoked.
+
+        Raises:
+            AccountKeysSuspendedError: The project holds a suspended key. Its
+                suspension is the account's (:meth:`update_key`), and its owner
+                does not lift it by revoking the key.
+        """
 
     @abstractmethod
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
@@ -1190,9 +1209,16 @@ class OperationalStore(ABC):
         ``{"id", "created_at", "old_key_prefix"}``, or None when the account
         has no such active key.
 
+        A new secret is bound as a new key is (:meth:`create_key`): no key is
+        rotated while one of the account's unrevoked keys is suspended, and the
+        rotated key takes the soonest of their expiries when it comes before
+        its own.
+
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds
                 several active keys.
+            AccountKeysSuspendedError: One of the account's unrevoked keys is
+                suspended.
         """
 
     @abstractmethod
@@ -1214,7 +1240,9 @@ class OperationalStore(ABC):
         """Dynamically update key columns on every unrevoked key *user_id* holds.
 
         Account-level: the quota in particular must stay identical on each of
-        the account's live keys (see :meth:`create_key`).
+        the account's live keys (see :meth:`create_key`). The status and
+        expiry written here bind the keys the account gets later as well
+        (:meth:`create_key`, :meth:`rotate_key`).
         """
 
     @abstractmethod

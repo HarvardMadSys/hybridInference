@@ -25,6 +25,7 @@ from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
 from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
+    AccountKeysSuspendedError,
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
@@ -621,17 +622,19 @@ async def issue_account_key(
     """Create an ordinary API key on an account, the way ``POST /user/api-keys`` does.
 
     The key goes to *project_id*, or to the account's Default project. It takes
-    the account's quota (the role default seeds only an account's first key),
-    counts against :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept
-    encrypted so its owner can reveal it later. API key authorization creates
-    its keys here too, so a key an application receives is the same kind of key
-    as one its owner made by hand. Callers check who may create a key.
+    the account's quota (the role default seeds only an account's first key)
+    and the expiry an administrator set on the account's keys, counts against
+    :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept encrypted so its owner
+    can reveal it later. API key authorization creates its keys here too, so a
+    key an application receives is the same kind of key as one its owner made
+    by hand. Callers check who may create a key.
 
     Raises:
         ProjectNotFoundError: The project is not an active one of the account's.
         APIKeyLimitReachedError: The account already holds the most active keys it may.
         KeyOwnerSuspendedError: The account was suspended, also while the key waited
-            for the account's lock.
+            for the account's lock; or, as :class:`AccountKeysSuspendedError`, an
+            administrator suspended the account's keys.
     """
     if project_id:
         project = await op_store.get_project(user_id, project_id)
@@ -687,8 +690,9 @@ async def create_api_key(
     active keys (up to the :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT` safety
     ceiling), all spending the same account quota: a key added to an account
     takes its quota, and only the first key is seeded with the role default.
-    The body is optional and may
-    give the key a ``name``.
+    It also takes the expiry an administrator set on the account's keys, and
+    while they are suspended no key is added (409). The body is optional and
+    may give the key a ``name``.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -729,8 +733,9 @@ async def create_api_key(
         ) from exc
     except KeyOwnerSuspendedError as exc:
         # The session was admitted, and the account was suspended before the
-        # key was written: a delete of its organization held the key lock.
-        raise HTTPException(status_code=409, detail=KeyOwnerSuspendedError.MESSAGE) from exc
+        # key was written (a delete of its organization held the key lock), or
+        # an administrator suspended its keys, which a new key must not undo.
+        raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
 
     logger.info(f"API key created for user: {current_user['user_id']}")
     await log_admin_action(
@@ -1207,7 +1212,8 @@ async def _rotate_api_key(
     against its budgets and its request history all carry on. An *old_key_prefix* of
     None means the account's only active key, which the store picks under
     the account lock; 409 when there are several. 404 when the account has
-    no such active key.
+    no such active key. 409 while an administrator has the account's keys
+    suspended: a new secret would be a working key again.
     """
     api_key = generate_api_key()
     key_prefix = api_key[:12]
@@ -1224,6 +1230,8 @@ async def _rotate_api_key(
             status_code=409,
             detail="You have several active API keys; regenerate one by its prefix.",
         ) from exc
+    except AccountKeysSuspendedError as exc:
+        raise HTTPException(status_code=409, detail=exc.MESSAGE) from exc
     if not rotated:
         raise HTTPException(status_code=404, detail="No active API key found")
     old_key_prefix = rotated["old_key_prefix"]

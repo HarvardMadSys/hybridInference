@@ -194,6 +194,8 @@ async def application_account_key(
             "This account already holds the most active API keys it may.",
         ) from exc
     except (ProjectNotFoundError, KeyOwnerSuspendedError) as exc:
+        # Also while an administrator has the account's keys suspended
+        # (AccountKeysSuspendedError): a new key must not undo that.
         raise _error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
     revoked = 0
     if issued.key_id is not None:

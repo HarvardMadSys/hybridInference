@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.accounting import get_accounting_policy
 from serving.audit import AuditTarget
+from serving.exceptions import AccountKeysSuspendedError
 from serving.quota import native_limit
 from serving.schemas_auth import (
     ProjectCreateRequest,
@@ -43,6 +44,12 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/user/projects", tags=["User Dashboard"])
 
 _MAX_PROJECTS = 100
+
+#: Why a project holding a key an administrator suspended is not archived.
+_SUSPENDED_KEY_HELD = (
+    "This project holds an API key an administrator suspended. It can be archived "
+    "once an administrator resumes or revokes the account's keys."
+)
 
 #: The unique indexes on an account's active project names, any case.
 #: ``idx_projects_user_name`` is on the owning account. ``idx_projects_org_name``
@@ -343,7 +350,11 @@ async def archive_project(
     op_store=Depends(get_operational_store),
     db_logger=Depends(get_db_logger),
 ) -> dict[str, Any]:
-    """Archive a project and revoke its keys."""
+    """Archive a project and revoke its keys.
+
+    409 while the project holds a key an administrator suspended: the
+    suspension is the account's, and revoking the key would lift it.
+    """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
     existing = await op_store.get_project(current_user["user_id"], project_id)
@@ -353,6 +364,8 @@ async def archive_project(
         raise HTTPException(status_code=409, detail="The Default project cannot be archived.")
     try:
         revoked = await op_store.archive_project(current_user["user_id"], project_id)
+    except AccountKeysSuspendedError as exc:
+        raise HTTPException(status_code=409, detail=_SUSPENDED_KEY_HELD) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail="The project cannot be archived.") from exc
     await log_admin_action(

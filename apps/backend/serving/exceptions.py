@@ -200,6 +200,21 @@ class KeyOwnerSuspendedError(UserFacingError):
         super().__init__(self.MESSAGE)
 
 
+class AccountKeysSuspendedError(KeyOwnerSuspendedError):
+    """An administrator suspended the account's API keys, so it gets no new one.
+
+    The status an administrator sets on an account's keys is the account's
+    (``update_key``): until they are resumed or revoked, no key is added to the
+    account, none of its keys is given a new secret, and its owner revokes none
+    of the suspended ones, by archiving their project either.
+    """
+
+    MESSAGE = (
+        "This account's API keys are suspended, so it cannot be given a new one until "
+        "an administrator resumes or revokes them."
+    )
+
+
 class AmbiguousAPIKeyError(UserFacingError):
     """The account holds several active API keys and the request named none."""
 

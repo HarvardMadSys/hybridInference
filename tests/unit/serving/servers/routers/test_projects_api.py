@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.exceptions import AccountKeysSuspendedError
 from serving.servers.deps import (
     get_current_user,
     get_db_logger,
@@ -203,6 +204,17 @@ async def test_archive_returns_the_revoked_key_count(client, op_store):
     assert response.status_code == 200
     assert response.json()["keys_revoked"] == 2
     op_store.archive_project.assert_awaited_once_with("user-1", "proj_eval")
+
+
+@pytest.mark.asyncio
+async def test_a_project_holding_a_suspended_key_is_not_archived(client, op_store):
+    """Archiving would revoke the key, and with it the suspension of the account's keys."""
+    op_store.archive_project.side_effect = AccountKeysSuspendedError()
+
+    response = await client.post("/user/projects/proj_eval/archive")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == projects._SUSPENDED_KEY_HELD
 
 
 @pytest.mark.asyncio

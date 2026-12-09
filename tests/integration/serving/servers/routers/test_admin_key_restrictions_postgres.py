@@ -1,0 +1,419 @@
+"""An administrator's status and expiry on an account's keys bind every key it gets later.
+
+``PATCH /admin/api-keys/{user_id}`` writes ``status`` and ``expires_at`` to
+every unrevoked key of the account, as the account's (``update_key``). Each way
+the account gets a key afterwards -- the console, API key authorization, an
+application account, an administrator's ``POST /admin/api-keys``, and a
+regenerated key -- must keep to them: no key while the keys are suspended, and
+none that outlives their expiry. Every key is tried on a key-authenticated
+route, through the real cache, as a caller would use it.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import pytest_asyncio
+from fastapi import Depends, FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from serving.config.settings import get_settings
+from serving.exceptions import AccountKeysSuspendedError
+from serving.reserved_models import ENV_APPLICATION_SECRETS, SECRET_HEADER
+from serving.servers.auth import hash_api_key, verify_api_key
+from serving.utils.application_accounts import ENV_ACCOUNT_APPLICATIONS
+from serving.utils.key_authorization import ENV_CALLBACKS
+from serving.utils.key_exchange_rate_limit import reset_key_exchange_rate_limit_state
+from tests.fixtures.auth_helpers import login_and_get_auth_headers, seed_test_user
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+pytest_plugins = ["tests.fixtures.auth_backend"]
+pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
+
+ADMIN_TOKEN = "key-restrictions-admin-token-of-40-chars"
+ADMIN = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+CALLBACK = "https://app.example.org/model-connections/callback"
+VERIFIER = "key-restrictions-verifier-" + "v" * 40
+APPLICATION = "agents.example.org"
+#: Drawn per run: a fixed value here would read as a committed credential.
+APPLICATION_SECRET = secrets.token_hex(32)
+HANDLE = "h" * 43
+
+
+def _challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode()).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+@dataclass
+class Gateway:
+    client: AsyncClient
+    store: Any
+    pool: Any
+
+
+@pytest_asyncio.fixture
+async def gateway(auth_app_services, clean_auth_tables, monkeypatch):
+    """Sign-in, the user, project and admin APIs, both application flows and a key route."""
+    from serving.servers.middleware.error import install_error_handlers
+    from serving.servers.middleware.exception_handler import install_exception_handlers
+    from serving.servers.routers import (
+        admin,
+        application_accounts,
+        auth_routes,
+        key_authorization,
+        projects,
+        user_routes,
+    )
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
+    monkeypatch.setenv("ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv(ENV_CALLBACKS, CALLBACK)
+    monkeypatch.setenv(ENV_ACCOUNT_APPLICATIONS, APPLICATION)
+    monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{APPLICATION}={APPLICATION_SECRET}")
+    get_settings.cache_clear()
+    reset_key_exchange_rate_limit_state()
+
+    app = FastAPI()
+    app.state.services = auth_app_services
+    install_error_handlers(app)
+    install_exception_handlers(app)
+    for module in (
+        auth_routes,
+        user_routes,
+        projects,
+        admin,
+        key_authorization,
+        application_accounts,
+    ):
+        app.include_router(module.router)
+
+    @app.get("/whoami")
+    async def whoami(user_ctx: dict = Depends(verify_api_key)) -> dict[str, Any]:
+        return {"user_id": user_ctx["user_id"]}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield Gateway(client, auth_app_services.operational_store, auth_app_services.db_logger.pool)
+    reset_key_exchange_rate_limit_state()
+    get_settings.cache_clear()
+
+
+@dataclass
+class Account:
+    """An account, the key it started with, and how it gets its next one."""
+
+    user_id: str
+    first_key: str
+    #: ``(status, key)`` of one more key: the key is None when it was refused.
+    issue: Callable[[], Awaitable[tuple[int, str | None]]]
+    #: The owner's session, for an account that signs in.
+    headers: dict[str, str] | None = None
+
+
+async def _signed_in(gw: Gateway, email: str) -> tuple[dict[str, Any], dict[str, str]]:
+    user = await seed_test_user(gw.store, email=email)
+    headers = await login_and_get_auth_headers(gw.client, email=email, password=user["password"])
+    return user, headers
+
+
+async def _started(user_id: str, issue: Any, headers: dict[str, str] | None = None) -> Account:
+    status, key = await issue()
+    assert status in (200, 201) and key is not None, status
+    return Account(user_id, key, issue, headers)
+
+
+async def _console_account(gw: Gateway) -> Account:
+    user, headers = await _signed_in(gw, "restrict-console@signuptest.dev")
+
+    async def issue() -> tuple[int, str | None]:
+        response = await gw.client.post("/user/api-keys", headers=headers, json={"name": "next"})
+        return response.status_code, response.json().get("api_key")
+
+    return await _started(user["id"], issue, headers)
+
+
+async def _authorized_account(gw: Gateway) -> Account:
+    user, headers = await _signed_in(gw, "restrict-authorized@signuptest.dev")
+    request = {
+        "callback_url": CALLBACK,
+        "code_challenge": _challenge(VERIFIER),
+        "code_challenge_method": "S256",
+    }
+
+    async def issue() -> tuple[int, str | None]:
+        approved = await gw.client.post("/v1/auth/keys/code", headers=headers, json=request)
+        if approved.status_code != 200:
+            return approved.status_code, None
+        code = parse_qs(urlsplit(approved.json()["redirect_url"]).query)["code"][0]
+        exchanged = await gw.client.post(
+            "/v1/auth/keys", json={"code": code, "code_verifier": VERIFIER}
+        )
+        return exchanged.status_code, exchanged.json().get("key")
+
+    return await _started(user["id"], issue, headers)
+
+
+async def _application_account(gw: Gateway) -> Account:
+    async def issue() -> tuple[int, str | None]:
+        response = await gw.client.post(
+            "/v1/auth/application-accounts",
+            headers={SECRET_HEADER: APPLICATION_SECRET},
+            json={"application": APPLICATION, "handle": HANDLE},
+        )
+        return response.status_code, response.json().get("key")
+
+    status, key = await issue()
+    assert status == 200 and key is not None, status
+    async with gw.pool.acquire() as conn:
+        user_id = await conn.fetchval(
+            "SELECT user_id FROM api_keys WHERE key_hash = $1", hash_api_key(key)
+        )
+    return Account(user_id, key, issue)
+
+
+async def _minted_account(gw: Gateway) -> Account:
+    """An account whose keys an administrator signed in to the console mints."""
+    admin, admin_headers = await _signed_in(gw, "restrict-admin@signuptest.dev")
+    await gw.store.update_user_fields(admin["id"], role="admin")
+    user = await seed_test_user(gw.store, email="restrict-minted@signuptest.dev")
+
+    async def issue() -> tuple[int, str | None]:
+        response = await gw.client.post(
+            "/admin/api-keys",
+            headers=admin_headers,
+            json={"user_id": user["id"], "password": admin["password"]},
+        )
+        return response.status_code, response.json().get("api_key")
+
+    return await _started(user["id"], issue)
+
+
+_ACCOUNTS = {
+    "console": _console_account,
+    "authorization": _authorized_account,
+    "application": _application_account,
+    "admin": _minted_account,
+}
+
+
+def _message(response: Any) -> str:
+    """The message of an error in the gateway's envelope."""
+    body = response.json()
+    assert "error" in body, (response.status_code, body)
+    return body["error"]["message"]
+
+
+async def _serves(gw: Gateway, key: str) -> bool:
+    """Whether *key* authenticates a request."""
+    response = await gw.client.get("/whoami", headers={"Authorization": f"Bearer {key}"})
+    assert response.status_code in (200, 401), response.text
+    return response.status_code == 200
+
+
+async def _restrict(gw: Gateway, user_id: str, **fields: Any) -> None:
+    response = await gw.client.patch(f"/admin/api-keys/{user_id}", headers=ADMIN, json=fields)
+    assert response.status_code == 200, response.text
+
+
+async def _keys(gw: Gateway, user_id: str) -> list[tuple[str, str]]:
+    async with gw.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key_hash, status FROM api_keys WHERE user_id = $1 ORDER BY id", user_id
+        )
+    return [(row["key_hash"], row["status"]) for row in rows]
+
+
+async def _expiry(gw: Gateway, key: str) -> datetime | None:
+    async with gw.pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT expires_at FROM api_keys WHERE key_hash = $1", hash_api_key(key)
+        )
+
+
+async def _set(gw: Gateway, key: str, column: str, value: Any) -> None:
+    """Write *column* of *key*'s row, as a key made before this release may hold it."""
+    async with gw.pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE api_keys SET {column} = $2 WHERE key_hash = $1", hash_api_key(key), value
+        )
+
+
+@pytest.mark.parametrize("way", list(_ACCOUNTS))
+async def test_no_way_of_getting_a_key_undoes_a_key_suspension(gateway: Gateway, way: str):
+    """Suspended keys do not count against the key ceiling, so each new key undid it."""
+    account = await _ACCOUNTS[way](gateway)
+    await _restrict(gateway, account.user_id, status="suspended")
+    assert not await _serves(gateway, account.first_key)
+    before = await _keys(gateway, account.user_id)
+
+    status, key = await account.issue()
+
+    assert key is None
+    assert status == (403 if way in ("authorization", "application") else 409)
+    assert await _keys(gateway, account.user_id) == before
+
+
+@pytest.mark.parametrize("ahead", [False, True], ids=["passed", "ahead"])
+@pytest.mark.parametrize("way", ["console", "authorization", "application"])
+async def test_every_key_an_account_gets_takes_its_key_expiry(
+    gateway: Gateway, way: str, ahead: bool
+):
+    account = await _ACCOUNTS[way](gateway)
+    deadline = datetime.now(UTC) + (timedelta(days=1) if ahead else -timedelta(minutes=1))
+    await _restrict(gateway, account.user_id, expires_at=deadline.isoformat())
+
+    status, key = await account.issue()
+
+    assert status in (200, 201) and key is not None
+    assert await _expiry(gateway, key) == deadline
+    assert await _serves(gateway, key) is ahead
+
+
+async def test_the_owner_cannot_lift_a_key_suspension_and_resuming_does(gateway: Gateway):
+    account = await _console_account(gateway)
+    headers = account.headers
+    await _restrict(gateway, account.user_id, status="suspended")
+
+    # A suspended key is not the owner's to revoke, and no new key replaces it.
+    revoked = await gateway.client.delete(
+        f"/user/api-keys/{account.first_key[:12]}", headers=headers
+    )
+    created = await gateway.client.post("/user/api-keys", headers=headers)
+    regenerated = await gateway.client.post("/user/api-keys/regenerate", headers=headers)
+
+    assert revoked.status_code == 409
+    assert (created.status_code, _message(created)) == (409, AccountKeysSuspendedError.MESSAGE)
+    assert regenerated.status_code == 409
+
+    await _restrict(gateway, account.user_id, status="active")
+    status, key = await account.issue()
+
+    assert status == 201 and key is not None
+    assert await _serves(gateway, key)
+    assert await _serves(gateway, account.first_key)
+
+
+async def test_archiving_its_project_does_not_lift_a_key_suspension(gateway: Gateway):
+    """Archiving revokes a project's keys. With every suspended key in one project, it undid it."""
+    from serving.servers.routers.projects import _SUSPENDED_KEY_HELD
+
+    account = await _console_account(gateway)
+    headers = account.headers
+    project = await gateway.client.post("/user/projects", headers=headers, json={"name": "Side"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["id"]
+    side = await gateway.client.post(
+        "/user/api-keys", headers=headers, json={"project_id": project_id}
+    )
+    assert side.status_code == 201, side.text
+    revoked = await gateway.client.delete(
+        f"/user/api-keys/{account.first_key[:12]}", headers=headers
+    )
+    assert revoked.status_code == 200, revoked.text
+    await _restrict(gateway, account.user_id, status="suspended")
+    before = await _keys(gateway, account.user_id)
+
+    archived = await gateway.client.post(f"/user/projects/{project_id}/archive", headers=headers)
+    created = await gateway.client.post("/user/api-keys", headers=headers)
+
+    assert (archived.status_code, created.status_code) == (409, 409)
+    assert _message(archived) == _SUSPENDED_KEY_HELD
+    assert _message(created) == AccountKeysSuspendedError.MESSAGE
+    assert await _keys(gateway, account.user_id) == before
+    assert not await _serves(gateway, side.json()["api_key"])
+
+    await _restrict(gateway, account.user_id, status="active")
+    archived = await gateway.client.post(f"/user/projects/{project_id}/archive", headers=headers)
+
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["keys_revoked"] == 1
+
+
+async def test_revoking_an_expired_key_leaves_the_expiry_with_the_others(gateway: Gateway):
+    """An expired key is still active, so its owner may revoke and then remove it.
+
+    The account's other keys carry the same expiry, so a new key still takes it.
+    """
+    account = await _console_account(gateway)
+    _, other = await account.issue()
+    assert other is not None
+    deadline = datetime.now(UTC) - timedelta(minutes=1)
+    await _restrict(gateway, account.user_id, expires_at=deadline.isoformat())
+
+    for step in ("revoked", "deleted"):
+        response = await gateway.client.delete(
+            f"/user/api-keys/{account.first_key[:12]}", headers=account.headers
+        )
+        assert (response.status_code, response.json()["status"]) == (200, step)
+    status, key = await account.issue()
+
+    assert status == 201 and key is not None
+    assert await _expiry(gateway, key) == deadline
+    assert not await _serves(gateway, key)
+    assert not await _serves(gateway, other)
+
+
+async def test_clearing_the_key_expiry_lifts_it(gateway: Gateway):
+    account = await _console_account(gateway)
+    deadline = datetime.now(UTC) - timedelta(minutes=1)
+    await _restrict(gateway, account.user_id, expires_at=deadline.isoformat())
+    _, bound = await account.issue()
+    assert bound is not None
+    assert not await _serves(gateway, bound)
+
+    await _restrict(gateway, account.user_id, expires_at=None)
+    status, key = await account.issue()
+
+    assert status == 201 and key is not None
+    assert await _expiry(gateway, key) is None
+    assert await _serves(gateway, key)
+    assert await _serves(gateway, bound)
+    assert await _serves(gateway, account.first_key)
+
+
+async def test_a_key_made_beside_suspended_ones_is_not_given_a_new_secret(gateway: Gateway):
+    """Such a key, made before this release, is neither rotated nor replaced."""
+    account = await _console_account(gateway)
+    _, beside = await account.issue()
+    assert beside is not None
+    await _restrict(gateway, account.user_id, status="suspended")
+    await _set(gateway, beside, "status", "active")
+    before = await _keys(gateway, account.user_id)
+
+    for path in (f"/user/api-keys/{beside[:12]}/regenerate", "/user/api-keys/regenerate"):
+        response = await gateway.client.post(path, headers=account.headers)
+        assert (response.status_code, _message(response)) == (
+            409,
+            AccountKeysSuspendedError.MESSAGE,
+        ), path
+
+    assert await _keys(gateway, account.user_id) == before
+
+
+async def test_a_regenerated_key_takes_the_accounts_expiry(gateway: Gateway):
+    """A key without the expiry, made before this release, does not keep its new secret past it."""
+    account = await _console_account(gateway)
+    _, beside = await account.issue()
+    assert beside is not None
+    deadline = datetime.now(UTC) - timedelta(minutes=1)
+    await _restrict(gateway, account.user_id, expires_at=deadline.isoformat())
+    await _set(gateway, beside, "expires_at", None)
+    assert await _serves(gateway, beside)
+
+    response = await gateway.client.post(
+        f"/user/api-keys/{beside[:12]}/regenerate", headers=account.headers
+    )
+
+    assert response.status_code == 200, response.text
+    regenerated = response.json()["api_key"]
+    assert await _expiry(gateway, regenerated) == deadline
+    assert not await _serves(gateway, regenerated)

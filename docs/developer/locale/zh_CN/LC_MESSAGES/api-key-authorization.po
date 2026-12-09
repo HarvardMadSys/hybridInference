@@ -612,6 +612,17 @@ msgid ""
 "it on the API keys page cuts the application off."
 msgstr "这个 key 属于用户自己的账号，消耗该账号的配额。在 API keys 页面吊销它即可切断应用的访问。"
 
+#: ../developer/api-key-authorization.md:257
+msgid ""
+"An administrator who suspends an account's API keys or gives them an "
+"expiry (`PATCH /admin/api-keys/{user_id}`) does so for the account: while"
+" its keys are suspended, neither flow gives it a key, and a key it gets "
+"expires no later than they do."
+msgstr ""
+"管理员停用一个账号的 API key 或给它们设置过期时间（`PATCH /admin/api-keys/{user_id}`）时，"
+"作用的是整个账号：这些 key 处于停用状态期间，两种流程都不会给该账号 key；它新得到的 key "
+"也不会晚于它们过期。"
+
 #: ../developer/api-key-authorization.md:256
 msgid "Failed exchanges are limited for each client address."
 msgstr "失败的兑换按客户端地址限流。"

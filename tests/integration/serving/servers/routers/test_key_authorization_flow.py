@@ -224,3 +224,26 @@ async def test_a_suspension_after_approval_stops_the_exchange(
 
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
+
+
+@pytest.mark.asyncio
+async def test_a_key_suspension_after_approval_stops_the_exchange(
+    flow_client: AsyncClient, signed_in, auth_backend, auth_db_logger
+):
+    """An administrator suspended the account's keys, not the account: no key either."""
+    user, headers = signed_in
+    operational_store, _, _, _ = auth_backend
+    assert (await flow_client.post("/user/api-keys", headers=headers)).status_code == 201
+    code = await _approve(flow_client, headers)
+    # As ``PATCH /admin/api-keys/{user_id}`` writes it.
+    await operational_store.update_key(user["id"], status="suspended")
+
+    response = await flow_client.post(
+        "/v1/auth/keys", json={"code": code, "code_verifier": VERIFIER}
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    async with auth_db_logger.pool.acquire() as conn:
+        statuses = await conn.fetch("SELECT status FROM api_keys WHERE user_id = $1", user["id"])
+    assert [row["status"] for row in statuses] == ["suspended"]

@@ -9,7 +9,11 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
-from serving.exceptions import AmbiguousAPIKeyError, LoginNameTakenError
+from serving.exceptions import (
+    AccountKeysSuspendedError,
+    AmbiguousAPIKeyError,
+    LoginNameTakenError,
+)
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin.users import derive_service_login_name
@@ -308,6 +312,23 @@ async def test_rotate_service_account_key_with_several_keys_needs_a_prefix(rotat
     )
     assert response.status_code == 409
     assert "several active API keys" in response.json()["detail"]
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotate_service_account_key_is_refused_while_its_keys_are_suspended(
+    rotating_client,
+):
+    """The store gives no key of an account whose keys are suspended a new secret."""
+    http, op_store, log_action, _accounts = rotating_client
+    op_store.rotate_key.side_effect = AccountKeysSuspendedError()
+    response = await http.post(
+        ROTATE_PATH,
+        headers={"Authorization": "Bearer [REDACTED]"},
+        json={"password": ADMIN_PASSWORD},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysSuspendedError.MESSAGE
     log_action.assert_not_awaited()
 
 
