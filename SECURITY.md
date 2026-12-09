@@ -54,7 +54,7 @@ API keys and sign administrator tokens, so protect database access and backups.
   own such an override refuses it.
   Depending on the account, the administrator confirms with an authenticator
   code, the password, or a new single sign-on login (see
-  [Configuration](docs/developer/configuration.md#on-the-settings-tab)).
+  [Configuration](docs/developer/configuration.md#confirming-a-security-relevant-change)).
   `ADMIN_TOKEN` cannot confirm, so it can do none of these. The
   administrator-activity alerts are muted for at most 24 hours, and what they
   find while muted is reported when the mute ends. Snoozing all alerts does not

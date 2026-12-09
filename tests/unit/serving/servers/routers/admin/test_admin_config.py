@@ -1413,6 +1413,14 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
         "SMS_AUTH_ENABLED",
         "SMS_OTP_MAX_ATTEMPTS",
         "ERASURE_FENCE_PROTOCOL_READY",
+        # The sign-up limits hold back mass registration, and the quota is what
+        # each new account may spend.
+        "SIGNUP_RATE_LIMIT_PER_HOUR",
+        "SIGNUP_RATE_LIMIT_PER_DAY",
+        "SIGNUP_REQUIRE_RESOLVED_CLIENT_IP",
+        "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR",
+        "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY",
+        "SIGNUP_DEFAULT_DAILY_QUOTA_USD",
     ],
 )
 async def test_settings_that_send_mail_silence_alerts_or_widen_access_are_security_relevant(
@@ -1691,6 +1699,112 @@ async def test_resetting_a_security_setting_needs_the_password_too(console_admin
     )
     assert response.status_code == 200, response.text
     assert store.rows["TRUSTED_PROXIES"].source == "reset"
+
+
+#: The sign-up abuse limits: the value a save sends to lift each, as it is
+#: stored, and a value it may hold.
+SIGN_UP_LIMITS = [
+    ("SIGNUP_RATE_LIMIT_PER_HOUR", 100000, "100000", "5"),
+    ("SIGNUP_RATE_LIMIT_PER_DAY", 100000, "100000", "20"),
+    ("SIGNUP_REQUIRE_RESOLVED_CLIENT_IP", False, "false", "true"),
+    ("UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR", 100000, "100000", "5"),
+    ("UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY", 100000, "100000", "20"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "lifted", "_stored", "held"), SIGN_UP_LIMITS)
+async def test_the_admin_token_cannot_lift_a_sign_up_limit(
+    config_client, key, lifted, _stored, held
+) -> None:
+    """They hold back mass registration: the token can neither change nor reset one."""
+    client, store, audit = config_client
+    store.rows[key] = row(key, held)
+    await app_config.refresh()
+    before = dict(store.rows)
+
+    changed = await client.patch(
+        "/admin/config", headers=AUTH, json={"values": {key: lifted}, "password": "anything"}
+    )
+    reset = await client.request(
+        "DELETE", f"/admin/config/{key}", headers=AUTH, json={"password": "anything"}
+    )
+
+    for refused in (changed, reset):
+        assert refused.status_code == 403, refused.text
+        assert "admin token cannot confirm" in refused.json()["detail"]
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "lifted", "stored", "held"), SIGN_UP_LIMITS)
+async def test_a_sign_up_limit_needs_the_administrators_password(
+    console_admin, key, lifted, stored, held
+) -> None:
+    client, store, audit, _account = console_admin
+    store.rows[key] = row(key, held)
+    await app_config.refresh()
+    before = dict(store.rows)
+
+    for extra in ({}, {"password": "wrong"}):
+        refused = await client.patch(
+            "/admin/config", headers=AUTH, json={"values": {key: lifted}, **extra}
+        )
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == "Current password is incorrect."
+    refused = await client.delete(f"/admin/config/{key}", headers=AUTH)
+    assert refused.status_code == 400
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+    response = await client.patch(
+        "/admin/config", headers=AUTH, json={"values": {key: lifted}, "password": ADMIN_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    assert store.rows[key].value == stored
+
+    response = await client.request(
+        "DELETE", f"/admin/config/{key}", headers=AUTH, json={"password": ADMIN_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    assert store.rows[key].source == "reset"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS)
+async def test_a_restore_lists_a_sign_up_limit_and_the_admin_token_cannot_make_it(
+    config_client, key, _lifted, stored, _held
+) -> None:
+    """A backup must not be the way around the confirmation a save asks for."""
+    client, store, audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+
+    async def preview() -> list[str]:
+        response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+        assert response.status_code == 200, response.text
+        return response.json()["security_changes"]
+
+    assert await preview() == []
+    bundle["app_config"].append({"key": key, "value": stored, "secret": False})
+    changes = await preview()
+    assert changes == [f"app_config:{key}"]
+
+    before = dict(store.rows)
+    audit.reset_mock()
+    refused = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": "anything"},
+    )
+
+    assert refused.status_code == 403, refused.text
+    assert "admin token cannot confirm" in refused.json()["detail"]
+    assert store.rows == before
+    audit.assert_not_awaited()
 
 
 # --- a restore that committed is never reported as not made (review L7) -----

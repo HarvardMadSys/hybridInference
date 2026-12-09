@@ -2349,17 +2349,19 @@ def entry(key: str) -> ConfigEntry | None:
 #: Categories every setting of which is security-relevant (:func:`security_relevant`).
 #: The two that hold the application documents are among them: the model catalog
 #: and the routing policy say where requests go, the single sign-on providers who
-#: may sign in.
+#: may sign in. So is sign-up: who hears about new accounts, the quota a new
+#: account starts with, and the per-address limits and captcha that hold back
+#: mass registration.
 SECURITY_CATEGORIES: frozenset[str] = frozenset(
-    {"security", "network", "phone", "privacy", "models", "application"}
+    {"security", "network", "phone", "privacy", "models", "application", "signup"}
 )
 
-#: Security-relevant settings outside :data:`SECURITY_CATEGORIES`: where mail goes,
-#: who hears about new accounts and where users are told to write, the identity
-#: issuer's keys and redirects, which applications may be handed an API key on
-#: a user's account and which models are reserved for them, private batch
-#: webhook targets and who may submit batches, request content storage, whether
-#: alerts are sent at all, and the request body limit.
+#: Security-relevant settings outside :data:`SECURITY_CATEGORIES`: where mail goes
+#: and where users are told to write, the identity issuer's keys and redirects,
+#: which applications may be handed an API key on a user's account and which
+#: models are reserved for them, private batch webhook targets and who may
+#: submit batches, request content storage, whether alerts are sent at all, and
+#: the request body limit.
 SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "EMAIL_PROVIDER",
@@ -2368,7 +2370,6 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
         "SMTP_USER",
         "CLOUDFLARE_ACCOUNT_ID",
         "SMTP_FROM_EMAIL",
-        "SIGNUP_NOTIFY_EMAILS",
         "SITE_SUPPORT_EMAIL",
         "IDENTITY_ISSUER",
         "IDENTITY_ALLOWED_REDIRECTS",
@@ -2391,10 +2392,11 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
 def security_relevant(key: str) -> bool:
     """Whether changing *key* needs the signed-in administrator's confirmation and password.
 
-    What signs and encrypts, who administers and who may sign in, which networks
-    are trusted, where the gateway sends requests, credentials, mail and users,
-    what it stores and whether it reports trouble: every secret, every setting
-    of :data:`SECURITY_CATEGORIES`, every variable a configuration file
+    What signs and encrypts, who administers and who may sign in, how fast
+    accounts may be registered, which networks are trusted, where the gateway
+    sends requests, credentials, mail and users, what it stores and whether it
+    reports trouble: every secret, every setting of
+    :data:`SECURITY_CATEGORIES`, every variable a configuration file
     references or an administrator adds, every ``*_URL`` setting and the keys in
     :data:`SECURITY_SETTING_KEYS`. A name with no entry is a variable a change
     would add, which a configuration file reads. A configuration restore lists

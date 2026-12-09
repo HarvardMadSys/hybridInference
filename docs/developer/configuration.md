@@ -306,13 +306,14 @@ weights and availability apply on top; changing them never edits the catalog.
 
 ### Confirming a security-relevant change
 
-Changing a secret, an application document, or a switch that decides who may
-sign in, whether inference needs a key, what is logged or what an account may
-spend asks the administrator to confirm who they are: with an authenticator
-code if the account has one, otherwise with its password. An account that
-signs in only through single sign-on signs in there again, which confirms one
-change within five minutes. `ADMIN_TOKEN` cannot confirm. A save that would
-need two confirmations sends nothing; save the changes one at a time.
+Changing a secret, an application document, a sign-up setting or abuse limit,
+or a switch that decides who may sign in, whether inference needs a key, what is
+logged or what an account may spend asks the administrator to confirm who they
+are: with an authenticator code if the account has one, otherwise with its
+password. An account that signs in only through single sign-on signs in there
+again, which confirms one change within five minutes. `ADMIN_TOKEN` cannot
+confirm. A save that would need two confirmations sends nothing; save the
+changes one at a time.
 
 Saves are conditional: if someone else saved after you started editing, yours
 is refused and the tab reloads the latest values, keeping your unsaved changes.
