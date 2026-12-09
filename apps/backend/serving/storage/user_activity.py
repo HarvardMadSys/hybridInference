@@ -135,6 +135,10 @@ def breakdown_sql() -> str:
 
     The row after the window, when the period has one, is read too and grouped
     apart from the window's: its groups are the ones ``beyond`` is true for.
+    ``row_number()`` numbers the rows over a ROWS frame, as PostgreSQL 16 does
+    unasked: over the default RANGE frame, an older server reads on past each
+    row to the end of its peers, and so one row more than the window and the
+    one after it.
     """
     return f"""
 SELECT GROUPING(model_id, key_id, status_code) AS grouping_set,
@@ -165,7 +169,7 @@ FROM (
            latency_ms, ttft_ms, prompt_tokens, completion_tokens, cache_read_tokens,
            cost_usd, cost_amount,
            {_DECODE_SPEED} AS decode_speed,
-           row_number() OVER (ORDER BY timestamp DESC, cost_usd DESC)
+           row_number() OVER (ORDER BY timestamp DESC, cost_usd DESC ROWS UNBOUNDED PRECEDING)
                > {BREAKDOWN_WINDOW} AS beyond
     FROM api_logs
     WHERE user_id = $1 AND timestamp >= $2 AND timestamp < $3

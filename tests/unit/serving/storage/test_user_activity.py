@@ -338,8 +338,11 @@ def test_the_statement_reads_the_newest_rows_of_the_window_and_one_more(monkeypa
     assert "ORDER BY timestamp DESC, cost_usd DESC" in sql
     # The window, and the row after it to tell whether there were more ...
     assert "LIMIT 124" in sql
-    # ... which its own groups keep out of the window's.
-    assert "row_number() OVER (ORDER BY timestamp DESC, cost_usd DESC)" in sql
+    # ... which its own groups keep out of the window's. Over a ROWS frame, so
+    # that a server before PostgreSQL 16 reads no row past it to find its peers.
+    assert (
+        "row_number() OVER (ORDER BY timestamp DESC, cost_usd DESC ROWS UNBOUNDED PRECEDING)" in sql
+    )
     assert "> 123 AS beyond" in sql
     assert "WHERE user_id = $1 AND timestamp >= $2 AND timestamp < $3" in sql
     # The model asked for, never the one an auto model served it with.
