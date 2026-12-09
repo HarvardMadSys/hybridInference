@@ -185,7 +185,7 @@ variable** adds a name it does not list yet. Restart the backend after changing
 one. A provider key whose description mentions numbered extras, such as
 `OPENROUTER_API_KEY`, also accepts `OPENROUTER_API_KEY1` to `OPENROUTER_API_KEY20`;
 every one with a value joins the provider's key pool. Keys added in the
-**Keys** section of **Admin → Providers** join the same pool without a restart.
+**Keys** section of **Admin → Routing → Providers** join the same pool without a restart.
 
 ## Verifying the install
 

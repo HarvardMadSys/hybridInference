@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-28 06:22+0000\n"
+"POT-Creation-Date: 2026-12-09 12:27+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/adding-models.md:1
 msgid "Adding a New Model"
@@ -390,12 +390,13 @@ msgstr ""
 #: ../developer/adding-models.md
 msgid ""
 "Which admission process answers at this endpoint in the engine's place. "
-"`\"nimbus\"`: a Nimbus router in admission-only mode beside the engine; its "
-"409 with a `nimbus` object in the body is read as a decline, a request that "
-"reached no engine, and not as an upstream error. Route-level only"
+"`\"nimbus\"`: a Nimbus router in admission-only mode beside the engine; "
+"its 409 with a `nimbus` object in the body is read as a decline, a "
+"request that reached no engine, and not as an upstream error. Route-level"
+" only"
 msgstr ""
-"在该端点代替引擎应答的准入进程。`\"nimbus\"`：部署在引擎旁、以准入模式运行的 Nimbus 路由器；"
-"其请求体中带有 `nimbus` 对象的 409 响应会被视为退回（即未到达引擎的请求），而非上游错误。仅限路由级别设置"
+"在该端点代替引擎应答的准入进程。`\"nimbus\"`：部署在引擎旁、以准入模式运行的 Nimbus 路由器；其请求体中带有 `nimbus` "
+"对象的 409 响应会被视为退回（即未到达引擎的请求），而非上游错误。仅限路由级别设置"
 
 #: ../developer/adding-models.md
 msgid "`route_metadata`"
@@ -458,7 +459,7 @@ msgstr ""
 "跟随 provider 公布的价格；见[自动同步 DeepSeek 价格](#automatic-deepseek-prices)。在路由上设为 "
 "`null` 时，该路由使用自己的价格"
 
-#: ../developer/adding-models.md:78
+#: ../developer/adding-models.md:79
 msgid ""
 "A model also takes `route` (below), `router` and `router_params` (see "
 "[Choosing a router per model](routing.md#choosing-a-router-per-model)), "
@@ -469,7 +470,7 @@ msgstr ""
 "router](routing.md#choosing-a-router-per-model)），以及 "
 "`required_role`，即能看到并调用该模型的最低用户角色。"
 
-#: ../developer/adding-models.md:82
+#: ../developer/adding-models.md:83
 #, python-brace-format
 msgid ""
 "Without `required_role`, a model defaults to `free` only if it has no "
@@ -490,11 +491,11 @@ msgstr ""
 "`required_role: admin` 的旧写法；显式的 `required_role` 会取代它，但 `required_role: "
 "free` 与 `admin_only: true` 同时出现时仍然只对管理员开放。"
 
-#: ../developer/adding-models.md:92
+#: ../developer/adding-models.md:93
 msgid "Reasoning effort in the model listings"
 msgstr "模型列表中的推理强度"
 
-#: ../developer/adding-models.md:94
+#: ../developer/adding-models.md:95
 #, python-brace-format
 msgid ""
 "`/v1/models` lists the `reasoning_effort` values each model accepts, so a"
@@ -510,17 +511,17 @@ msgstr ""
 "`supported`，以及 `low`、`medium`、`high`、`xhigh` 和 `max` 各一个 `{\"supported\":"
 " true|false}`。"
 
-#: ../developer/adding-models.md:101
+#: ../developer/adding-models.md:102
 msgid ""
 "A value is listed only when every route of the model delivers it. A route"
 " delivers:"
 msgstr "只有模型的每条路由都能传递某个取值时，才会列出它。一条路由传递的取值是："
 
-#: ../developer/adding-models.md:104
+#: ../developer/adding-models.md:105
 msgid "the keys of its `reasoning_effort_map`;"
 msgstr "它的 `reasoning_effort_map` 的键；"
 
-#: ../developer/adding-models.md:105
+#: ../developer/adding-models.md:106
 msgid ""
 "otherwise, on the OpenAI-compatible adapter (OpenRouter included) with "
 "`reasoning_effort` in `supported_params`, its `reasoning_efforts`;"
@@ -528,13 +529,13 @@ msgstr ""
 "否则，如果使用兼容 OpenAI 的 adapter（包括 OpenRouter）且 `supported_params` 中有 "
 "`reasoning_effort`，取它的 `reasoning_efforts`；"
 
-#: ../developer/adding-models.md:107
+#: ../developer/adding-models.md:108
 msgid ""
 "otherwise the levels of a matching [deployment preset](#deployment-"
 "presets);"
 msgstr "否则取匹配的[部署预设](#deployment-presets)中的级别；"
 
-#: ../developer/adding-models.md:108
+#: ../developer/adding-models.md:109
 msgid ""
 "otherwise nothing, if `supported_params` leaves `reasoning_effort` out; "
 "the model is then listed with no values (`supported: false`)."
@@ -542,7 +543,7 @@ msgstr ""
 "否则，如果 `supported_params` 中没有 "
 "`reasoning_effort`，则不传递任何取值，模型会以空列表列出（`supported: false`）。"
 
-#: ../developer/adding-models.md:111
+#: ../developer/adding-models.md:112
 msgid ""
 "No effort information is listed (`reasoning: null`) when a route's "
 "adapter does not forward the parameter (`anthropic`, `claude`, `gemini`) "
@@ -553,11 +554,11 @@ msgstr ""
 "`reasoning_effort` 却没有有效的 `reasoning_efforts` 列表，就不列出任何推理强度信息（`reasoning:"
 " null`）。自动模型也不列出。"
 
-#: ../developer/adding-models.md:116
+#: ../developer/adding-models.md:117
 msgid "Mapping reasoning-effort levels on a route"
 msgstr "在路由上映射推理强度档位"
 
-#: ../developer/adding-models.md:118
+#: ../developer/adding-models.md:119
 msgid ""
 "When the level clients send differs from the value a server takes, "
 "declare the translation with `reasoning_effort_map` on the route. Each "
@@ -571,11 +572,11 @@ msgstr ""
 " 或 Messages 中的 `output_config.effort` 发送的值，也是 `/v1/models` "
 "列出的值）。每个值是这台服务器收到的 `reasoning_effort`。"
 
-#: ../developer/adding-models.md:139
+#: ../developer/adding-models.md:140
 msgid "On that route:"
 msgstr "在这条路由上："
 
-#: ../developer/adding-models.md:141
+#: ../developer/adding-models.md:142
 msgid ""
 "Only the keys are accepted, in their order (`low`, `high`, `max` above). "
 "Any other level, including a switch such as `none`, is refused with `400`"
@@ -584,13 +585,13 @@ msgstr ""
 "只接受这些键，并按它们的顺序列出（上例中为 `low`、`high`、`max`）。其他任何级别，包括 `none` "
 "这类开关，都会在发送任何内容之前以 `400` 拒绝。"
 
-#: ../developer/adding-models.md:144
+#: ../developer/adding-models.md:145
 msgid ""
 "The level is translated once, by the route that serves the request. A "
 "retry or fallback starts again from the client's level."
 msgstr "级别只由实际处理请求的路由转换一次。重试或回退会重新从客户端发送的级别开始。"
 
-#: ../developer/adding-models.md:146
+#: ../developer/adding-models.md:147
 msgid ""
 "The route forwards `reasoning_effort` whatever `supported_params` says, "
 "and ignores `reasoning_efforts`."
@@ -598,7 +599,7 @@ msgstr ""
 "无论 `supported_params` 如何设置，该路由都会转发 `reasoning_effort`，并忽略 "
 "`reasoning_efforts`。"
 
-#: ../developer/adding-models.md:148
+#: ../developer/adding-models.md:149
 msgid ""
 "A request without a level sends none, and the gateway adds no default. "
 "Claude Code, for one, sends `output_config.effort: high` when its user "
@@ -607,7 +608,7 @@ msgstr ""
 "没有指定级别的请求不会发送级别，网关也不添加默认值。例如，用户什么都没选时，Claude Code 会发送 "
 "`output_config.effort: high`。"
 
-#: ../developer/adding-models.md:151
+#: ../developer/adding-models.md:152
 msgid ""
 "The map is allowed only on a route, and only on an OpenAI-compatible "
 "kind; on `anthropic`, `claude` or `gemini` it is a configuration error. "
@@ -619,11 +620,11 @@ msgstr ""
 "上属于配置错误。键和值最多 32 个字符，由字母、数字、`_`、`.` 或 `-` 组成。管理员可以在控制台中设置路由的映射；见 [Routing"
 " 标签页](configuration.md#routing-tab)。"
 
-#: ../developer/adding-models.md:156
+#: ../developer/adding-models.md:157
 msgid "Deployment presets"
 msgstr "部署预设"
 
-#: ../developer/adding-models.md:158
+#: ../developer/adding-models.md:159
 msgid ""
 "A trusted backend extension can register a verified mapping with "
 "`register_reasoning_effort_preset` (from "
@@ -643,11 +644,11 @@ msgstr ""
 "OpenRouter 上游，使用 provider `openrouter` 和 kind "
 "`openrouter[<pin>]`。管理员覆盖、路由映射以及路由自己的推理强度声明都优先于预设。"
 
-#: ../developer/adding-models.md:168
+#: ../developer/adding-models.md:169
 msgid "Automatic DeepSeek prices"
 msgstr "自动同步 DeepSeek 价格"
 
-#: ../developer/adding-models.md:170
+#: ../developer/adding-models.md:171
 msgid ""
 "To follow DeepSeek's published prices, set the official model as the "
 "pricing source. It works for any route, self-hosted ones included. It "
@@ -657,7 +658,7 @@ msgstr ""
 "要跟随 DeepSeek 公布的价格，把官方模型设为价格来源。它适用于任何路由，包括自托管的路由。它需要 PostgreSQL，不能与 "
 "`pricing_schedule` 同时使用，支持 `deepseek-flash` 和 `deepseek-v4-pro`。"
 
-#: ../developer/adding-models.md:184
+#: ../developer/adding-models.md:185
 msgid ""
 "Every five minutes the gateway reads DeepSeek's [English price "
 "page](https://api-docs.deepseek.com/quick_start/pricing/) (USD "
@@ -676,7 +677,7 @@ msgstr ""
 "读取今明两年的中国法定节假日。两者都不会收到任何 API key。高峰时段按 UTC 计算，并在边界时刻于本地切换。worker "
 "每十秒重新加载一次已存储的价格，每个请求都沿用开始时的价格。"
 
-#: ../developer/adding-models.md:193
+#: ../developer/adding-models.md:194
 msgid ""
 "A failed fetch or parse keeps the last validated prices and is logged. A "
 "first start needs stored prices or a successful fetch. An unrecognized "
@@ -687,11 +688,11 @@ msgstr ""
 "获取或解析失败时，保留上一次验证过的价格并记录日志。首次启动需要已存储的价格或一次成功的获取。无法识别的页面或日历绝不会变成零价格或空的节假日列表。只有当"
 " UTC 高峰时段都落在同一个中国日历日内时，解析器才接受 DeepSeek 的工作日价格安排。"
 
-#: ../developer/adding-models.md:199
+#: ../developer/adding-models.md:200
 msgid "Calendar-aware prices"
 msgstr "按日历调整价格"
 
-#: ../developer/adding-models.md:201
+#: ../developer/adding-models.md:202
 msgid ""
 "`pricing_schedule` sets prices by UTC time. Before `effective_at`, "
 "`pricing` applies. After it, each window's `pricing` applies inside its "
@@ -708,21 +709,21 @@ msgstr ""
 "UTC 日期使用窗口；其他日期全天使用 `default`，跨夜窗口按当前 UTC "
 "日期判断。这些节假日和价格需要你自己维护。请求沿用开始时选定的价格，即使流式响应跨过了边界。"
 
-#: ../developer/adding-models.md:209
+#: ../developer/adding-models.md:210
 msgid ""
 "For example, higher prices on weekday mornings, except on a listed "
 "holiday:"
 msgstr "例如，工作日早间提高价格，但列出的节假日除外："
 
-#: ../developer/adding-models.md:260
+#: ../developer/adding-models.md:261
 msgid "Route configuration"
 msgstr "路由配置"
 
-#: ../developer/adding-models.md:262
+#: ../developer/adding-models.md:263
 msgid "Routes give one model several endpoints and split its traffic by weight:"
 msgstr "路由为一个模型提供多个端点，并按权重分配流量："
 
-#: ../developer/adding-models.md:283
+#: ../developer/adding-models.md:284
 msgid "A route takes the model fields above, plus:"
 msgstr "路由可以使用上面的模型字段，此外还有："
 
@@ -815,9 +816,8 @@ msgid ""
 "[Outbound concurrency](routing.md#outbound-concurrency)"
 msgstr ""
 "准入类别：`self_hosted`（你自己运行的引擎，局域网上的也算）或 `provider_api`（按 provider key "
-"限制并发，即使经过回环代理）。在模型目录中省略时，启动时会对回环地址和 Docker 宿主机地址推断为 "
-"`self_hosted`，其余推断为 `provider_api`。见[出站并发](routing.md"
-"#outbound-concurrency)"
+"限制并发，即使经过回环代理）。在模型目录中省略时，启动时会对回环地址和 Docker 宿主机地址推断为 `self_hosted`，其余推断为 "
+"`provider_api`。见[出站并发](routing.md#outbound-concurrency)"
 
 #: ../developer/adding-models.md
 msgid "`include_usage_in_stream`"
@@ -857,17 +857,17 @@ msgid ""
 "reasoning-effort-levels-on-a-route)"
 msgstr "只能写在路由上；见[在路由上映射推理强度级别](#mapping-reasoning-effort-levels-on-a-route)"
 
-#: ../developer/adding-models.md:299
+#: ../developer/adding-models.md:300
 msgid ""
 "Without `provider:`, a route's dashboard label is its `kind`, so two "
 "routes of the same kind share one row."
 msgstr "没有 `provider:` 时，路由的仪表盘标签就是它的 `kind`，所以同一 kind 的两条路由会共用一行。"
 
-#: ../developer/adding-models.md:302
+#: ../developer/adding-models.md:303
 msgid "Custom embeddings paths"
 msgstr "自定义 embeddings 路径"
 
-#: ../developer/adding-models.md:304
+#: ../developer/adding-models.md:305
 msgid ""
 "A base URL ending in `/v1` gets `/embeddings`, and any other base gets "
 "`/v1/embeddings` (trailing slashes are removed first). For a gateway with"
@@ -876,7 +876,7 @@ msgstr ""
 "以 `/v1` 结尾的 base URL 会加上 `/embeddings`，其他 base URL 会加上 "
 "`/v1/embeddings`（先去掉末尾的斜杠）。对于使用其他前缀的网关，在路由上设置 `embeddings_path`："
 
-#: ../developer/adding-models.md:329
+#: ../developer/adding-models.md:330
 #, python-brace-format
 msgid ""
 "This route then calls `https://gateway.example/api/v2/embeddings`; its "
@@ -890,11 +890,11 @@ msgstr ""
 "`\"\"` 表示使用默认规则。该字段只能写在路由上，Admin 会拒绝只含空白的值、非字符串值或包含 `..` 的路径段。`${VAR}` "
 "形式的值必须解析为非空路径：否则整个模型目录都不会注册任何模型；如果路由设置了 `optional: true`，则只跳过这条路由。"
 
-#: ../developer/adding-models.md:336
+#: ../developer/adding-models.md:337
 msgid "Supported adapter kinds"
 msgstr "支持的 adapter kind"
 
-#: ../developer/adding-models.md:338
+#: ../developer/adding-models.md:339
 msgid ""
 "Every kind marked OpenAI-compat uses `OpenAICompatAdapter`, with the "
 "provider's profile applied."
@@ -1058,7 +1058,7 @@ msgstr "`anthropic`"
 msgid "Anthropic Messages API directly"
 msgstr "直接调用 Anthropic Messages API"
 
-#: ../developer/adding-models.md:360
+#: ../developer/adding-models.md:361
 msgid ""
 "Any other kind needs a [backend extension](backend-extensions.md) that "
 "registers it. Otherwise Admin refuses the catalog: the kind \"names no "
@@ -1067,11 +1067,11 @@ msgstr ""
 "其他任何 kind 都需要由[后端扩展](backend-extensions.md)注册。否则 Admin 会拒绝该模型目录，并提示该 kind"
 " \"names no adapter kind this gateway has\"。"
 
-#: ../developer/adding-models.md:364
+#: ../developer/adding-models.md:365
 msgid "Weights across routes"
 msgstr "路由之间的权重"
 
-#: ../developer/adding-models.md:366
+#: ../developer/adding-models.md:367
 msgid ""
 "Traffic splits by the catalog weights, and Admin can override a weight "
 "per endpoint without editing the catalog. On a gateway without a "
@@ -1081,26 +1081,22 @@ msgstr ""
 "流量按模型目录中的权重分配，Admin "
 "可以按端点覆盖权重，而无需编辑模型目录。在没有数据库的网关上，路由策略还可以在本地和远程路由之间调整权重。见[路由](routing.md)。"
 
-#: ../developer/adding-models.md:371
+#: ../developer/adding-models.md:372
 msgid "OpenRouter routes"
 msgstr "OpenRouter 路由"
 
-#: ../developer/adding-models.md:373
+#: ../developer/adding-models.md:374
 msgid ""
-"Add the OpenRouter key in **Admin → Providers** (the keys are on its "
-"overview page), then create the model and its OpenRouter route in **Admin"
-" → Routing**. `config/examples/models.openrouter.json` is an example "
-"catalog to import into `MODEL_CATALOG`, including a local model with an "
-"OpenRouter fallback. Add the keys it references as secret settings first,"
-" and check its model ids and prices for your account: the gateway bills "
-"from catalog prices."
-msgstr ""
-"在 **Admin → Providers** 中添加 OpenRouter key（key 在它的概览页上），然后在 **Admin → "
-"Routing** 中创建模型及其 OpenRouter 路由。`config/examples/models.openrouter.json` "
-"是一份可以导入 `MODEL_CATALOG` 的示例模型目录，其中包括一个以 OpenRouter 作为回退的本地模型。导入前先把它引用的 "
-"key 添加为秘密设置项，并按你的账户核对其中的模型 id 和价格：网关按模型目录中的价格计费。"
+"Add the OpenRouter key in **Admin → Routing → Providers** (the keys are "
+"below the provider list), then create the model and its OpenRouter route "
+"in **Admin → Routing**. `config/examples/models.openrouter.json` is an "
+"example catalog to import into `MODEL_CATALOG`, including a local model "
+"with an OpenRouter fallback. Add the keys it references as secret "
+"settings first, and check its model ids and prices for your account: the "
+"gateway bills from catalog prices."
+msgstr "在 **Admin → Routing → Providers** 中添加 OpenRouter key（key 在 provider 列表下方），然后在 **Admin → Routing** 中创建模型及其 OpenRouter 路由。`config/examples/models.openrouter.json` 是一份可以导入 `MODEL_CATALOG` 的示例模型目录，其中包括一个以 OpenRouter 作为回退的本地模型。导入前先把它引用的 key 添加为秘密设置项，并按你的账户核对其中的模型 id 和价格：网关按模型目录中的价格计费。"
 
-#: ../developer/adding-models.md:392
+#: ../developer/adding-models.md:393
 #, python-brace-format
 msgid ""
 "`provider_model_id` is OpenRouter's name for the model, independent of "
@@ -1122,7 +1118,7 @@ msgstr ""
 "slug。每个固定的上游都有自己的 `endpoint_id` 和熔断器，而 `api_logs.provider` 对它们都记为 "
 "`openrouter`。"
 
-#: ../developer/adding-models.md:402
+#: ../developer/adding-models.md:403
 #, python-brace-format
 msgid ""
 "An unpinned route created in Admin can set `openrouter_sort` to `price`, "
@@ -1132,11 +1128,11 @@ msgstr ""
 "在 Admin 中创建的未固定上游的路由可以把 `openrouter_sort` 设为 `price`、`throughput` 或 "
 "`latency`，以 `provider: {sort: <policy>}` 发送。固定上游时以固定为准。"
 
-#: ../developer/adding-models.md:406
+#: ../developer/adding-models.md:407
 msgid "`OpenRouterAdapter` also sends:"
 msgstr "`OpenRouterAdapter` 还会发送："
 
-#: ../developer/adding-models.md:408
+#: ../developer/adding-models.md:409
 msgid ""
 "`X-Title` and `HTTP-Referer`, from `SITE_NAME` and `SITE_PUBLIC_BASE_URL`"
 " (or `SITE_CONFIGURATION`). OpenRouter credits leaderboard placement and "
@@ -1147,7 +1143,7 @@ msgstr ""
 "`SITE_CONFIGURATION`）。OpenRouter 把排行榜排名和免费额度记在这个站点名下。没有公开地址时不发送 `HTTP-"
 "Referer`，没有站点名称时 `X-Title` 为 `HybridInference`。"
 
-#: ../developer/adding-models.md:412
+#: ../developer/adding-models.md:413
 #, python-brace-format
 msgid ""
 "`usage: {include: true}`, plus `stream_options: {include_usage: true}` "
@@ -1159,26 +1155,36 @@ msgstr ""
 "true}`，这样 OpenRouter 会报告每个请求的费用。该费用存为 `upstream_cost_usd`，与之并列的 "
 "`cost_usd` 则是调用方按模型目录价格支付的金额。"
 
-#: ../developer/adding-models.md:426
+#: ../developer/adding-models.md:418
+msgid ""
+"Errors follow the normal fallback and [circuit breaker](routing.md"
+"#endpoint-health-and-circuit-breaking) rules. 401 (a rejected OpenRouter "
+"key) and 407 (an egress proxy) count against the circuit and page. 402 "
+"and 403 do not count by themselves, but on an `api_keys:` pool they "
+"rotate and then mute the key, so an account out of credit soon has no "
+"usable key and the circuit opens. 403 does not page, because providers "
+"also use it to refuse single requests. If every OpenRouter request "
+"returns 401, the gateway's key is wrong: check it in **Admin → Routing → "
+"Providers**."
+msgstr "错误遵循常规的回退和[熔断](routing.md#endpoint-health-and-circuit-breaking)规则。401（OpenRouter key 被拒）和 407（出口代理要求认证）会计入熔断并发出告警。402 和 403 本身不计入，但在 `api_keys:` 池中会触发 key 轮换，随后静默该 key，所以余额耗尽的账户很快就没有可用的 key，熔断器随之打开。403 不发告警，因为 provider 也会用它拒绝单个请求。如果所有 OpenRouter 请求都返回 401，说明网关的 key 有误：请在 **Admin → Routing → Providers** 中检查。"
+
+#: ../developer/adding-models.md:427
 msgid "Troubleshooting"
 msgstr "故障排查"
 
-#: ../developer/adding-models.md:428
+#: ../developer/adding-models.md:429
 msgid "Model not appearing in `/v1/models`"
 msgstr "模型没有出现在 `/v1/models` 里"
 
-#: ../developer/adding-models.md:430
+#: ../developer/adding-models.md:431
 msgid ""
 "At startup the backend logs `Registered N routes from the database route "
 "catalog`, or an error when the catalog is empty or was refused (`The "
-"model catalog (MODEL_CATALOG in Admin > Providers > Models) was not "
+"model catalog (MODEL_CATALOG in Admin > Routing > Models) was not "
 "registered: …`)."
-msgstr ""
-"后端启动时会记录 `Registered N routes from the database route "
-"catalog`；模型目录为空或被拒绝时则记录一条错误（`The model catalog (MODEL_CATALOG in Admin > "
-"Providers > Models) was not registered: …`）。"
+msgstr "后端启动时会记录 `Registered N routes from the database route catalog`；模型目录为空或被拒绝时则记录一条错误（`The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: …`）。"
 
-#: ../developer/adding-models.md:434
+#: ../developer/adding-models.md:435
 #, python-brace-format
 msgid ""
 "A route whose `${VAR}` key or `base_url` is unset drops its model, and "
@@ -1188,27 +1194,27 @@ msgstr ""
 "如果路由中 `${VAR}` 形式的 key 或 `base_url` 未设置，整个模型都会被丢弃，日志会写明模型和变量。把路由标记为 "
 "`optional: true`，则只丢弃这条路由。"
 
-#: ../developer/adding-models.md:437
+#: ../developer/adding-models.md:438
 msgid ""
 "Check the model's required role, and for an Admin Routing model, whether "
 "its route is verified and applied."
 msgstr "检查模型所需的角色；对于在 Admin Routing 中创建的模型，还要检查它的路由是否已验证并生效。"
 
-#: ../developer/adding-models.md:439
+#: ../developer/adding-models.md:440
 msgid ""
 "An alias claimed by two models resolves to the one loaded last, with a "
 "warning in the log."
 msgstr "被两个模型同时声明的别名会解析到最后加载的那个模型，日志中会有警告。"
 
-#: ../developer/adding-models.md:442
+#: ../developer/adding-models.md:443
 msgid "Authentication failures"
 msgstr "鉴权失败"
 
-#: ../developer/adding-models.md:444
+#: ../developer/adding-models.md:445
 msgid "A `401` from the gateway means your gateway API key is missing or invalid."
 msgstr "网关返回的 `401` 表示你的网关 API key 缺失或无效。"
 
-#: ../developer/adding-models.md:445
+#: ../developer/adding-models.md:446
 msgid ""
 "A `401` from the upstream usually means a wrong upstream key. Chat logs "
 "it as `upstream_auth_misconfig`; embeddings log `Embedding request failed"
@@ -1219,7 +1225,7 @@ msgstr ""
 "`upstream_auth_misconfig`；embeddings 请求记录为 `Embedding request failed for "
 "model=...`。有些网关对未知路径也返回 401，所以先检查 URL 和 `embeddings_path`。"
 
-#: ../developer/adding-models.md:449
+#: ../developer/adding-models.md:450
 #, python-brace-format
 msgid ""
 "Only a whole value of the form `${NAME}` is expanded, and only in "
@@ -1230,27 +1236,8 @@ msgstr ""
 "`base_url`、`api_key`、`api_keys`、`provider_model_id` 和路由的 "
 "`embeddings_path` 中展开。"
 
-#: ../developer/adding-models.md:452
+#: ../developer/adding-models.md:453
 msgid ""
 "For a runnable gateway from first request to local server, see the "
 "[Quickstart](router-tutorial.md)."
 msgstr "想从第一个请求一直跑到接入本地服务器，见[快速开始](router-tutorial.md)。"
-
-#: ../developer/adding-models.md:417
-msgid ""
-"Errors follow the normal fallback and [circuit breaker](routing.md"
-"#endpoint-health-and-circuit-breaking) rules. 401 (a rejected OpenRouter "
-"key) and 407 (an egress proxy) count against the circuit and page. 402 "
-"and 403 do not count by themselves, but on an `api_keys:` pool they "
-"rotate and then mute the key, so an account out of credit soon has no "
-"usable key and the circuit opens. 403 does not page, because providers "
-"also use it to refuse single requests. If every OpenRouter request "
-"returns 401, the gateway's key is wrong: check it in **Admin → "
-"Providers**."
-msgstr ""
-"错误遵循常规的回退和[熔断](routing.md#endpoint-health-and-circuit-"
-"breaking)规则。401（OpenRouter key 被拒）和 407（出口代理要求认证）会计入熔断并发出告警。402 和 403 "
-"本身不计入，但在 `api_keys:` 池中会触发 key 轮换，随后静默该 key，所以余额耗尽的账户很快就没有可用的 "
-"key，熔断器随之打开。403 不发告警，因为 provider 也会用它拒绝单个请求。如果所有 OpenRouter 请求都返回 "
-"401，说明网关的 key 有误：请在 **Admin → Providers** 中检查。"
-

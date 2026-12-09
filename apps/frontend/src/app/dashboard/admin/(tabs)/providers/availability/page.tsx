@@ -3,7 +3,7 @@ import { redirect } from 'next/navigation';
 import { PROVIDERS_PATH } from '@/components/features/admin/providerRoutes';
 
 /**
- * Availability became the registry's Routing column on Providers → Overview.
+ * Availability became the registry's Routing column on Routing → Providers.
  * An old link or bookmark lands there.
  */
 export default function Page() {

@@ -158,9 +158,9 @@ under the kind, so one `LOCAL_API_KEY` serves both boxes.
   which would merge its traffic into that provider's reporting and disable
   switch. Admin refuses such a catalog. A stored one registers no catalog
   model, and the backend logs
-  `The model catalog (MODEL_CATALOG in Admin > Providers > Models) was not registered: …`.
+  `The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: …`.
 - `provider_display_name` alone renames a provider without splitting it.
-- If a custom provider created in the Providers tab already uses the label, it
+- If a custom provider created in Routing → Providers already uses the label, it
   keeps its keys and target and the backend logs the clash as an error at
   startup. Rename the label.
 - Rows already written keep their old label until they age out of

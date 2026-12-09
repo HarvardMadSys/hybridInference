@@ -8,7 +8,7 @@ same kind — e.g. two local GPU boxes both served by vLLM — stay separate
 cohorts in the dashboard instead of collapsing into one row. See
 ``serving.servers.registry`` for the parsing side.
 
-An administrator can rename a built-in provider in Admin → Providers. That
+An administrator can rename a built-in provider in Admin → Routing → Providers. That
 name is a ``site_settings`` row, read on every request so each backend process
 shows it as soon as it is saved, and it wins over every other name a built-in
 provider has. A custom provider keeps its name on its definition instead.

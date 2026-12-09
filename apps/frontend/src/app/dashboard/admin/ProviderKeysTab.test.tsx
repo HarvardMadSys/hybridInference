@@ -744,12 +744,12 @@ describe('ProviderKeysTab tier reservation', () => {
       expect(setProviderKeyMinRole).not.toHaveBeenCalled();
     });
 
-    it('asks before leaving the page, for another Providers page or tab', async () => {
+    it('asks before leaving the page, for another Routing page or tab', async () => {
       const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
-      window.history.replaceState(null, '', '/dashboard/admin/providers');
+      window.history.replaceState(null, '', '/dashboard/admin/routing/providers');
       // Another page's link, as the section control above the page renders it.
       const models = document.body.appendChild(document.createElement('a'));
-      models.href = '/dashboard/admin/providers/performance';
+      models.href = '/dashboard/admin/routing/performance';
       try {
         render(<ProviderKeysTab initialProvider="zai" />);
         await screen.findByLabelText(`Reserved tier for key ${dbKey.key_prefix}`);

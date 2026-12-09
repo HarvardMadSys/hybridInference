@@ -1,5 +1,8 @@
-import { PerformanceTab } from '@/components/features/admin/PerformanceTab';
+import { redirect } from 'next/navigation';
 
+import { PROVIDER_PERFORMANCE_PATH } from '@/components/features/admin/providerRoutes';
+
+/** Performance became a section of Routing. An old link or bookmark lands there. */
 export default function Page() {
-  return <PerformanceTab />;
+  redirect(PROVIDER_PERFORMANCE_PATH);
 }

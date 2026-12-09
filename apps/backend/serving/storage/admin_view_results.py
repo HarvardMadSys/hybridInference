@@ -1,6 +1,6 @@
 """The last computed result of each slow admin view, kept in the database.
 
-The Providers tab's performance distributions and TTFT scatter are computed in
+Routing → Performance's distributions and TTFT scatter are computed in
 the background and served from memory (``routers.admin._refreshing_cache``).
 Memory does not survive a restart, and recomputing takes seconds to minutes, so
 each new result is also written here and read back by a process that has none:

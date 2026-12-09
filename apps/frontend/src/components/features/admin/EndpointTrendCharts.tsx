@@ -14,7 +14,7 @@ import type { AdminRequestPerfTrendSeries } from '@/lib/api/admin';
 
 // Two series per chart, so identity is never carried by color alone: both charts
 // ship a legend, and the tooltip names each value. Blue matches the TTFT chart
-// on the Providers tab; this amber is the nearest step to that chart's that
+// on Routing → Performance; this amber is the nearest step to that chart's that
 // still clears 3:1 against a white surface (#f59e0b does not).
 const P50_COLOR = '#3b82f6';
 const P90_COLOR = '#d97706';
