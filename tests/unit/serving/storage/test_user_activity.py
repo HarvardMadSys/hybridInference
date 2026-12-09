@@ -347,7 +347,7 @@ def test_the_statement_reads_the_newest_rows_of_the_window_and_one_more(monkeypa
     assert "GROUP BY beyond, GROUPING SETS ((model_id), (key_id), (status_code), ())" in sql
 
 
-def test_the_statement_reads_no_prompt_response_or_error_text():
+def test_the_statement_reads_no_prompt_or_response_and_tests_only_the_queued_error():
     sql = user_activity.breakdown_sql()
 
     for column in ("prompt", "response", "request_payload", "tools", "last_user_msg_chars"):
