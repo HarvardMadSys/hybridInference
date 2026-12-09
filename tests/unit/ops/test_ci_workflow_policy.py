@@ -345,9 +345,38 @@ def test_release_images_are_built_and_signed_on_hosted_runners() -> None:
         assert jobs[name]["runs-on"] in ("ubuntu-latest", "ubuntu-24.04-arm"), name
 
 
-#: The setup actions a publish job may run, each with the input that stops it
-#: restoring the tool it installs from the GitHub Actions cache.
-PUBLISH_SETUP_CACHE_OFF = {"docker/setup-buildx-action": ("cache-binary", False)}
+#: The only actions a publish job may use, each with the only inputs it may
+#: pass: what the jobs use today. Any other action or input fails the test
+#: below until someone adds it here, so a new way for bytes the job did not
+#: build to reach a release image (an action that restores a cache or
+#: downloads an artifact, a cache input, another builder) is reviewed, not
+#: let through for want of a rule against it.
+PUBLISH_ACTIONS = {
+    "actions/checkout": {"fetch-depth", "persist-credentials"},
+    "docker/setup-buildx-action": {"driver", "cache-binary"},
+    "docker/login-action": {"registry", "username", "password"},
+    "docker/build-push-action": {
+        "context",
+        "file",
+        "platforms",
+        "outputs",
+        "labels",
+        "build-args",
+        "no-cache",
+    },
+    "actions/attest-build-provenance": {"subject-name", "subject-digest"},
+}
+#: Inputs a publish job must always pass, with their values: no build reads or
+#: writes a cache, and buildx is never restored from one.
+PUBLISH_ACTION_SETTINGS = {
+    "docker/build-push-action": {"no-cache": True},
+    "docker/setup-buildx-action": {"cache-binary": False},
+}
+
+
+def _input_variables(env: dict | None) -> list[str]:
+    """Return the ``INPUT_*`` variables *env* sets: an action reads them as inputs."""
+    return [key for key in env or {} if str(key).upper().startswith("INPUT_")]
 
 
 def test_release_images_are_built_without_any_cache() -> None:
@@ -357,32 +386,40 @@ def test_release_images_are_built_without_any_cache() -> None:
     dev, and whatever runs in a job of a run on dev can write dev's entries
     under any scope name. BuildKit trusts an imported layer: it skips a step
     whose cache key matches and keeps the stored layer. The release builds
-    imported the cache, so a layer planted from dev went into the image signed
-    as main's build. Main's own entries are no safer: the other jobs of a
-    release run can write them, some of them on the self-hosted runners. So
-    the halves build with ``no-cache`` and import and export no cache, no
-    publish job restores a cache or another job's artifact, and buildx is
-    never restored from the cache.
-    """
-    jobs = _workflow("ci.yml")["jobs"]
+    imported the cache, so a layer planted from dev could go into the image
+    signed as main's build. Main's own entries are no safer: the other jobs of
+    a release run can write them, some of them on the self-hosted runners. So
+    the halves build with ``no-cache`` and import and export no cache, and
+    buildx is never restored from the cache.
 
+    The publish jobs may use only the actions and inputs ``PUBLISH_ACTIONS``
+    lists, so the test fails closed: an action or input nobody listed fails it,
+    whether or not it touches a cache. Inputs reach an action only through
+    ``with``: an action reads an ``INPUT_*`` variable as an input, so no
+    environment a publish step sees sets one and no script writes one to
+    ``GITHUB_ENV``. No script passes buildx a cache either.
+    """
+    workflow = _workflow("ci.yml")
+    jobs = workflow["jobs"]
+
+    assert not _input_variables(workflow.get("env"))
     builds = 0
     for name in PUBLISH_JOBS:
+        assert not _input_variables(jobs[name].get("env")), name
         for step in jobs[name]["steps"]:
             where = (name, step.get("name") or step.get("uses"))
-            action = str(step.get("uses", "")).split("@")[0]
+            assert not _input_variables(step.get("env")), where
+            if "uses" not in step:
+                assert not re.search(r"--cache-(?:from|to)\b|type=gha\b|INPUT_", step["run"]), where
+                continue
+            action = str(step["uses"]).split("@")[0]
             options = step.get("with") or {}
-            run = str(step.get("run", ""))
-            assert not {"cache-from", "cache-to"} & set(options), where
-            assert not re.search(r"--cache-(?:from|to)\b|type=gha\b", run), where
-            assert not re.match(r"actions/(?:cache|download-artifact)\b", action), where
+            assert action in PUBLISH_ACTIONS, where
+            assert set(options) <= PUBLISH_ACTIONS[action], where
+            for key, value in PUBLISH_ACTION_SETTINGS.get(action, {}).items():
+                assert options.get(key) is value, where
             if action == "docker/build-push-action":
                 builds += 1
-                assert options.get("no-cache") is True, where
-            elif re.fullmatch(r"[\w.-]+/setup-[\w.-]+", action):
-                assert action in PUBLISH_SETUP_CACHE_OFF, where
-                key, off = PUBLISH_SETUP_CACHE_OFF[action]
-                assert options.get(key) is off, where
     # One build per native half of each image.
     assert builds == 4
 
