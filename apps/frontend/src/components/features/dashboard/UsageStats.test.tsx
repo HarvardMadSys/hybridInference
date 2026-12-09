@@ -70,13 +70,27 @@ describe('UsageStats max_concurrency', () => {
 });
 
 describe('UsageStats quota note', () => {
-  it('says quotas adjust with usage and load, and asks for no email', () => {
+  it('invites an email to the support address when the deployment has no note', () => {
     mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
     render(<UsageStats />);
-    expect(
-      screen.getByText('Quotas are dynamically adjusted based on usage and load.'),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Need more quota\? Email/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'admin@example.com' })).toHaveAttribute(
+      'href',
+      'mailto:admin@example.com',
+    );
+  });
+
+  it('shows the deployment’s note as written, in place of the email', () => {
+    const note = 'Quotas are dynamically adjusted based on usage and load.';
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, quota_note: note } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.getByText(note)).toBeInTheDocument();
     expect(screen.queryByText(/Need more quota/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'admin@example.com' })).not.toBeInTheDocument();
   });
 });
 

@@ -124,6 +124,12 @@ reference. Explicit `SITE_*` settings, such as `SITE_NAME` and
 `SITE_SUPPORT_EMAIL`, win over the documents. A deployment that sets neither is
 neutral.
 
+`SITE_QUOTA_NOTE` has no document field. When set, it is what users who run
+out of quota or ask for more are told, in the dashboard and in the `429`
+message, in place of "Need more quota? Email `SITE_SUPPORT_EMAIL` and explain
+your use case." For example, a deployment that raises and lowers quotas with
+load can say so.
+
 ### Runtime branding
 
 Set the `SITE_BRANDING` document in Admin Settings;

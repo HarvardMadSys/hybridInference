@@ -167,6 +167,10 @@ export function UsageStats(): JSX.Element {
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
+  const contactEmail = quota?.contact_email ?? branding.contactEmail;
+  // The deployment's own words (SITE_QUOTA_NOTE), shown as written; without
+  // them, the console's translated invitation to email the support address.
+  const quotaNote = quota?.quota_note?.trim();
   const t = useT();
   const fmt = useFormatter();
   const helpLabel = (label: string) =>
@@ -307,13 +311,22 @@ export function UsageStats(): JSX.Element {
                     )}
                   </div>
                 )}
-                {/* Mirrors the backend's QUOTA_NOTE (serving/quota.py), kept as an i18n key so it translates. */}
-                <div>
-                  {t(
-                    'dashboard.usage.quota_dynamic',
-                    'Quotas are dynamically adjusted based on usage and load.',
-                  )}
-                </div>
+                {quotaNote ? (
+                  <div>{quotaNote}</div>
+                ) : (
+                  contactEmail && (
+                    <div>
+                      {t('dashboard.usage.more_quota_lead', 'Need more quota? Email')}{' '}
+                      <a
+                        className="break-words font-medium text-blue-700 underline-offset-2 hover:underline"
+                        href={`mailto:${contactEmail}`}
+                      >
+                        {contactEmail}
+                      </a>{' '}
+                      {t('dashboard.usage.more_quota_tail', 'and explain your use case.')}
+                    </div>
+                  )
+                )}
               </div>
             </div>
           )}

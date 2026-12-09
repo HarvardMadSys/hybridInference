@@ -10,7 +10,7 @@ from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
 from serving.config.site_identity import get_site_identity
-from serving.quota import QUOTA_NOTE
+from serving.quota import quota_help
 from serving.schemas_organization import OrganizationRef
 from serving.utils.password import validate_password_strength
 from serving.utils.phone_auth import normalize_phone
@@ -610,6 +610,9 @@ class QuotaInfo(MoneyResponse):
     reset_at: datetime | None = None
     reset_timezone: str = "UTC"
     contact_email: str = Field(default_factory=lambda: get_site_identity().support_email)
+    #: The deployment's ``SITE_QUOTA_NOTE``, empty when it has none: the console
+    #: shows it as written, and otherwise its own translated invitation to email.
+    quota_note: str = Field(default_factory=lambda: get_site_identity().quota_note)
     increase_request_message: str = Field(default_factory=lambda: _quota_message())
 
     daily_limit: float | None = None
@@ -620,8 +623,9 @@ class QuotaInfo(MoneyResponse):
 
 
 def _quota_message() -> str:
-    """Tell the user how their quota is set."""
-    return QUOTA_NOTE
+    """Tell the user how to get more quota, in the deployment's own words if it has some."""
+    identity = get_site_identity()
+    return quota_help(contact_email=identity.support_email, quota_note=identity.quota_note)
 
 
 class UsageStats(MoneyResponse):
