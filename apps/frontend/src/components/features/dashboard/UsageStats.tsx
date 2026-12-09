@@ -192,6 +192,10 @@ export function UsageStats(): JSX.Element {
   const quotaCurrency = money.sourceCurrency(quota);
   const remainingToday = money.amount(quota, 'remaining_today') ?? 0;
   const dailyLimit = money.amount(quota, 'daily_limit');
+  // Sent where the gateway holds the account to a monthly limit (a user tag's),
+  // which refuses requests as the daily one does.
+  const monthlyLimit = money.amount(quota, 'monthly_limit');
+  const spentMonth = money.amount(quota, 'spent_month') ?? 0;
 
   const values = {
     cost: stats ? money.value(stats.usage, 'cost') : money.format(0),
@@ -284,6 +288,14 @@ export function UsageStats(): JSX.Element {
                 {dailyLimit != null && dailyLimit > 0 && (
                   <div className="mt-2 max-w-md">
                     <ShareBar value={share(remainingToday, dailyLimit)} />
+                  </div>
+                )}
+                {monthlyLimit != null && (
+                  <div className="mt-2 text-xs text-gray-500">
+                    {fill(t('dashboard.usage.month_used', 'This month: {spent} of {limit} used'), {
+                      spent: money.format(spentMonth, undefined, quotaCurrency),
+                      limit: money.format(monthlyLimit, undefined, quotaCurrency),
+                    })}
                   </div>
                 )}
               </div>

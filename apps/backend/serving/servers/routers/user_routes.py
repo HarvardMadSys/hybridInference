@@ -6,7 +6,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import primary_amounts
@@ -59,6 +59,9 @@ from serving.schemas_auth import (
     RecentRequestItem,
     RecentRequestsResponse,
     ResearchConsentResponse,
+    UsageActivityBreakdown,
+    UsageActivityDay,
+    UsageActivityResponse,
     UsageResponse,
     UsageStats,
     UserInfo,
@@ -85,6 +88,7 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
+from serving.storage import user_activity
 from serving.storage.base import USER_PREFERENCES_MAX_BYTES
 from serving.storage.utils import coerce_json_object
 from serving.user_tags import (
@@ -1440,19 +1444,63 @@ async def get_usage(
             reset_timezone="UTC",
             contact_email=_quota_contact(),
         ),
-        usage=UsageStats(
-            requests=int(period_data.get("requests") or 0),
-            prompt_tokens=int(period_data.get("prompt_tokens") or 0),
-            completion_tokens=int(period_data.get("completion_tokens") or 0),
-            cache_read_tokens=int(period_data.get("cache_read_tokens") or 0),
-            cache_write_tokens=int(period_data.get("cache_write_tokens") or 0),
-            reasoning_tokens=optional_token_count(period_data.get("reasoning_tokens")),
-            reasoning_tokens_known_requests=int(
-                period_data.get("reasoning_tokens_known_requests") or 0
-            ),
-            cost_usd=float(period_data.get("cost_usd") or 0),
-            **primary_amounts(period_data),
-        ),
+        usage=UsageStats(**_usage_stats_fields(period_data)),
+    )
+
+
+def _usage_stats_fields(figures: dict[str, Any]) -> dict[str, Any]:
+    """The fields of a :class:`UsageStats` from a window's or a day's figures.
+
+    *figures* as :meth:`LogStore.get_user_usage_detail` gives a window's, a
+    figure it lacks counted as none.
+    """
+    return {
+        "requests": int(figures.get("requests") or 0),
+        "prompt_tokens": int(figures.get("prompt_tokens") or 0),
+        "completion_tokens": int(figures.get("completion_tokens") or 0),
+        "cache_read_tokens": int(figures.get("cache_read_tokens") or 0),
+        "cache_write_tokens": int(figures.get("cache_write_tokens") or 0),
+        "reasoning_tokens": optional_token_count(figures.get("reasoning_tokens")),
+        "reasoning_tokens_known_requests": int(figures.get("reasoning_tokens_known_requests") or 0),
+        "cost_usd": float(figures.get("cost_usd") or 0),
+        **primary_amounts(figures),
+    }
+
+
+@router.get("/usage/activity", response_model=UsageActivityResponse)
+async def get_usage_activity(
+    period: Literal["7d", "30d"] = "7d",
+    current_user=Depends(get_current_user),
+    log_store=Depends(get_log_store),
+) -> UsageActivityResponse:
+    """Get the user's usage day by day over the last 7 or 30 UTC days, and a breakdown.
+
+    ``days`` has every UTC day of the period, today the last, with the figures
+    ``/user/usage`` reports for a window, read from the same daily rollup: a
+    period's days add up to its totals. ``breakdown`` says how the period's
+    newest requests ended (OK, failed, or waiting for capacity), how fast they
+    were, and which models they asked for; it covers at most
+    :data:`serving.storage.user_activity.BREAKDOWN_WINDOW` requests (``capped``)
+    and is null when it could not be read in time. Both are read as one
+    history read (:func:`serving.storage.pools.history_read_connection`): when
+    it cannot start in time, the answer is a 503 with ``Retry-After``.
+    """
+    if not log_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+    activity = await log_store.get_user_activity(
+        current_user["user_id"], user_activity.PERIOD_DAYS[period]
+    )
+    breakdown = activity["breakdown"]
+    return UsageActivityResponse(
+        period=period,
+        days=[
+            UsageActivityDay(
+                bucket=datetime.combine(day["day"], datetime.min.time(), tzinfo=UTC),
+                **_usage_stats_fields(day),
+            )
+            for day in activity["days"]
+        ],
+        breakdown=None if breakdown is None else UsageActivityBreakdown.model_validate(breakdown),
     )
 
 

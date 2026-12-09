@@ -2931,6 +2931,154 @@
     "source": "Nickname:",
     "text": "昵称："
   },
+  "dashboard.account.member_since": {
+    "source": "Member since:",
+    "text": "注册时间："
+  },
+  "dashboard.account.organization": {
+    "source": "Organization:",
+    "text": "组织："
+  },
+  "dashboard.account.organization_role": {
+    "source": "{name} ({role})",
+    "text": "{name}（{role}）"
+  },
+  "dashboard.activity.avg_latency": {
+    "source": "Average latency",
+    "text": "平均耗时"
+  },
+  "dashboard.activity.avg_latency_detail": {
+    "source": "of succeeded requests",
+    "text": "按成功的请求计算"
+  },
+  "dashboard.activity.avg_ttft": {
+    "source": "Time to first token",
+    "text": "首 token 延迟"
+  },
+  "dashboard.activity.avg_ttft_detail": {
+    "source": "average of streamed requests",
+    "text": "流式请求的平均值"
+  },
+  "dashboard.activity.breakdown_unavailable": {
+    "source": "How your requests ended could not be read just now. It will be read again shortly.",
+    "text": "暂时读取不到请求结果的统计，稍后会再试一次。"
+  },
+  "dashboard.activity.capped": {
+    "source": "Counts your newest {count} requests of this period, which had more.",
+    "text": "这段时间的请求较多，这里只统计了最近的 {count} 个。"
+  },
+  "dashboard.activity.day": {
+    "source": "Day (UTC)",
+    "text": "日期（UTC）"
+  },
+  "dashboard.activity.days_table": {
+    "source": "Activity by day",
+    "text": "每日用量"
+  },
+  "dashboard.activity.empty": {
+    "source": "No requests in this period.",
+    "text": "这段时间没有请求。"
+  },
+  "dashboard.activity.failed": {
+    "source": "Failed",
+    "text": "失败"
+  },
+  "dashboard.activity.input_tokens": {
+    "source": "Input tokens",
+    "text": "输入 token"
+  },
+  "dashboard.activity.load_failed": {
+    "source": "Failed to load your activity. Please try again later.",
+    "text": "用量动态加载失败，请稍后再试。"
+  },
+  "dashboard.activity.metric": {
+    "source": "Figure shown",
+    "text": "显示的指标"
+  },
+  "dashboard.activity.metric_cost": {
+    "source": "Estimated cost",
+    "text": "估算费用"
+  },
+  "dashboard.activity.metric_requests": {
+    "source": "Requests",
+    "text": "请求数"
+  },
+  "dashboard.activity.metric_tokens": {
+    "source": "Tokens",
+    "text": "token 数"
+  },
+  "dashboard.activity.model": {
+    "source": "Model",
+    "text": "模型"
+  },
+  "dashboard.activity.model_latency": {
+    "source": "Avg latency",
+    "text": "平均耗时"
+  },
+  "dashboard.activity.model_queued": {
+    "source": "{count} queued",
+    "text": "{count} 个排队"
+  },
+  "dashboard.activity.models_table": {
+    "source": "Requests by model",
+    "text": "按模型统计的请求"
+  },
+  "dashboard.activity.models_title": {
+    "source": "Models",
+    "text": "模型"
+  },
+  "dashboard.activity.of_requests": {
+    "source": "{count} of {total} requests",
+    "text": "{total} 个请求中的 {count} 个"
+  },
+  "dashboard.activity.outcomes_title": {
+    "source": "How your requests ended",
+    "text": "请求结果"
+  },
+  "dashboard.activity.output_tokens": {
+    "source": "Output tokens",
+    "text": "输出 token"
+  },
+  "dashboard.activity.period": {
+    "source": "Activity period",
+    "text": "统计时段"
+  },
+  "dashboard.activity.period_30d": {
+    "source": "Last 30 days",
+    "text": "最近 30 天"
+  },
+  "dashboard.activity.period_7d": {
+    "source": "Last 7 days",
+    "text": "最近 7 天"
+  },
+  "dashboard.activity.queued": {
+    "source": "Model queued: {count}",
+    "text": "模型排队中：{count}"
+  },
+  "dashboard.activity.subtitle": {
+    "source": "By UTC day, today included.",
+    "text": "按 UTC 日期统计，包含今天。"
+  },
+  "dashboard.activity.succeeded": {
+    "source": "Succeeded",
+    "text": "成功"
+  },
+  "dashboard.activity.title": {
+    "source": "Activity",
+    "text": "用量动态"
+  },
+  "dashboard.activity.view": {
+    "source": "Show the days as",
+    "text": "每日数据的显示方式"
+  },
+  "dashboard.activity.view_chart": {
+    "source": "Chart",
+    "text": "图表"
+  },
+  "dashboard.activity.view_table": {
+    "source": "Table",
+    "text": "表格"
+  },
   "dashboard.docs_link": {
     "source": "Docs",
     "text": "文档"
@@ -4866,6 +5014,10 @@
   "dashboard.usage.max_concurrency": {
     "source": "Max concurrent requests: {limit}",
     "text": "最大并发请求数：{limit}"
+  },
+  "dashboard.usage.month_used": {
+    "source": "This month: {spent} of {limit} used",
+    "text": "本月已用 {spent} / 共 {limit}"
   },
   "dashboard.usage.more_quota_lead": {
     "source": "Need more quota? Email",
