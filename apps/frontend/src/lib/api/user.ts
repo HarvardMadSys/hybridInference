@@ -156,9 +156,9 @@ interface UsageStats {
     max_concurrency?: number;
     reset_at?: string | null;
     reset_timezone?: string;
-    /** The deployment's support address, if any; no quota message names it. */
     contact_email?: string;
-    /** How quotas are set (the backend's QUOTA_NOTE). */
+    /** The deployment's SITE_QUOTA_NOTE, empty when it has none. */
+    quota_note?: string;
     increase_request_message?: string;
   };
   usage: {

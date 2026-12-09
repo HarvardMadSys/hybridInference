@@ -46,10 +46,6 @@ from serving.accounting_api import monetary_payload
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-#: How quotas are set, told to a user who asks for more or runs out. The
-#: dashboard's ``dashboard.usage.quota_dynamic`` string mirrors it.
-QUOTA_NOTE = "Quotas are dynamically adjusted based on usage and load."
-
 #: What an old row with no configured quota means. Matches ``verify_api_key``
 #: exactly; diverging would make the two doors disagree about the same account.
 DEFAULT_DAILY_QUOTA_USD = 1000.0
@@ -174,11 +170,34 @@ async def daily_amounts(
     return cast("Decimal", quota_amount), Decimal(str(spent))
 
 
+def quota_help(*, contact_email: str = "", quota_note: str = "") -> str:
+    """Tell a user who wants more quota what to do about it.
+
+    A deployment's ``SITE_QUOTA_NOTE`` says it in its own words, for example
+    that quotas adjust with usage and load. Without one the user is told where
+    to ask: the support address when the deployment publishes one, its operator
+    when not, never an empty "Email  and ...".
+
+    Args:
+        contact_email: The deployment's support address, or empty.
+        quota_note: The deployment's ``SITE_QUOTA_NOTE``, or empty.
+
+    Returns:
+        One or two sentences for the user.
+    """
+    if quota_note:
+        return quota_note
+    if contact_email:
+        return f"Need more quota? Email {contact_email} and explain your use case."
+    return "Need more quota? Contact the operator of this deployment and explain your use case."
+
+
 def exceeded_payload(
     *,
     quota_usd: float,
     spent_usd: float,
     contact_email: str = "",
+    quota_note: str = "",
     quota_amount: Decimal | None = None,
     spent_amount: Decimal | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -187,9 +206,9 @@ def exceeded_payload(
     Args:
         quota_usd: The account's daily limit.
         spent_usd: What it has already spent today.
-        contact_email: The deployment's support address, if it publishes one.
-            Kept in the body for clients that read it; the message no longer
-            names it.
+        contact_email: Where to ask for more, if the deployment publishes one.
+        quota_note: The deployment's ``SITE_QUOTA_NOTE``; said in place of the
+            invitation to email when set.
         quota_amount: The exact native limit, when the gate compared natively.
         spent_amount: The exact native spend, when the gate compared natively.
 
@@ -206,7 +225,10 @@ def exceeded_payload(
         "remaining_usd": remaining,
         "reset_at": reset_at.isoformat(),
         "contact_email": contact_email,
-        "message": f"Daily quota exhausted; it resets at 00:00 UTC. {QUOTA_NOTE}",
+        "message": (
+            "Daily quota exhausted; it resets at 00:00 UTC. "
+            + quota_help(contact_email=contact_email, quota_note=quota_note)
+        ),
         "retry_after": retry_after,
     }
     headers = {
@@ -418,7 +440,7 @@ def _money_label(usd: float, amount: Decimal | None) -> str:
 
 
 def refusal_payload(
-    refusal: BudgetRefusal, *, contact_email: str = ""
+    refusal: BudgetRefusal, *, contact_email: str = "", quota_note: str = ""
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build the 429 body and headers for *refusal*.
 
@@ -438,6 +460,7 @@ def refusal_payload(
             quota_usd=refusal.limit_usd,
             spent_usd=refusal.spent_usd,
             contact_email=contact_email,
+            quota_note=quota_note,
             quota_amount=refusal.limit_amount,
             spent_amount=refusal.spent_amount,
         )
@@ -467,8 +490,8 @@ def refusal_payload(
     period = "daily" if refusal.window == "day" else "monthly"
     if refusal.scope == "account":
         error = "Monthly cost quota exceeded"
-        message = (
-            f"Monthly quota exhausted; it resets on the 1st of the month, 00:00 UTC. {QUOTA_NOTE}"
+        message = "Monthly quota exhausted; it resets on the 1st of the month, 00:00 UTC. " + (
+            quota_help(contact_email=contact_email, quota_note=quota_note)
         )
         named: dict[str, Any] = {}
     elif refusal.scope == "project":
