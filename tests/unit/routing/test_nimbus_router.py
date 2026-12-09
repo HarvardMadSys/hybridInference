@@ -822,6 +822,46 @@ async def test_a_json_format_goes_to_a_process_that_passes_it_on_and_past_one_th
         assert refuses.calls == 0
 
 
+@pytest.mark.parametrize(
+    ("routes", "local", "unsupported"),
+    [
+        # The filters run one after the other, so what is left takes both.
+        (["both", "tools", "json"], ["both"], None),
+        # The routes that take tools do not pass formats on.
+        (["tools", "json"], [], "response_format"),
+        # No route takes tools, so the format is never looked at.
+        (["json"], [], "tools"),
+    ],
+)
+async def test_tools_and_a_json_format_go_to_a_process_whose_route_takes_both(
+    routes, local, unsupported
+):
+    declares = {
+        "both": {
+            "supports_tools": True,
+            "admission_json_formats": True,
+            "supports_structured_output": True,
+        },
+        "tools": {"supports_tools": True},
+        "json": {"admission_json_formats": True, "supports_structured_output": True},
+    }
+    processes = {
+        name: _Process(port=18001 + index, **declares[name]) for index, name in enumerate(routes)
+    }
+    router = await _nimbus(*processes.values(), _Cloud())
+    asks = {
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        plan = router.surface_plan(MODEL, 10, asks=asks)
+    finally:
+        await router.stop()
+
+    assert plan.local == {processes[name].config.endpoint_id for name in local}
+    assert plan.unsupported == unsupported
+
+
 async def test_a_request_the_caller_keeps_off_the_process_goes_to_the_cloud_as_a_last_resort():
     process, cloud = _Process(), _Cloud()
     router = await _nimbus(process, cloud)

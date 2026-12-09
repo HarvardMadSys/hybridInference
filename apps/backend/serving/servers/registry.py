@@ -543,10 +543,10 @@ def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], 
     """Refuse an ``admission_json_formats`` that could not mean what it says.
 
     It states what the admission process at the route passes on to its engine,
-    so it stands only beside ``admission``, and as a real boolean, since a
-    quoted ``"false"`` would read as on. On, it also needs the model's
-    ``supports_structured_output``, without which the adapter sends the route no
-    format to pass on.
+    so it stands only beside an ``admission`` that names one (``null`` names
+    none), and as a real boolean, since a quoted ``"false"`` would read as on.
+    On, it also needs the model's ``supports_structured_output``, without which
+    the adapter sends the route no format to pass on.
     """
     if "admission_json_formats" not in route:
         return
@@ -555,7 +555,7 @@ def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], 
         raise RegistryConfigError(
             f"admission_json_formats must be a boolean, not {_json_type(value)} ({where})"
         )
-    if "admission" not in route:
+    if route.get("admission") is None:
         raise RegistryConfigError(
             f"admission_json_formats is declared only on a route that declares admission ({where})"
         )

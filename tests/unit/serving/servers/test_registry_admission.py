@@ -117,6 +117,13 @@ def test_json_formats_are_off_unless_declared(tmp_path, monkeypatch):
             _with_formats(declared="        admission_json_formats: true\n"),
             "only on a route that declares admission",
         ),
+        # Nor on one whose admission names no process.
+        (
+            _with_formats(
+                declared="        admission: null\n        admission_json_formats: true\n"
+            ),
+            "only on a route that declares admission",
+        ),
         # A quoted "false" would read as on.
         (
             _with_formats(
