@@ -1183,7 +1183,18 @@ msgstr ""
 "UTF-8 字节，因此过长或只有 HTML 的通知会发送失败；需要长篇或自由格式的 HTML 邮件时请使用 SMTP。SES 发送失败时绝不会退回"
 " SMTP，也不会重试。"
 
-#: ../developer/configuration.md:491
+#: ../developer/configuration.md:494
+msgid ""
+"The verification template also carries the link that adds an address to an "
+"account that already exists (**Account Settings → Email Address**), under a "
+"subject that says so. Word it for both, as the reference template is: "
+"whoever receives that link did not sign up, and a welcome would tell them "
+"they had."
+msgstr ""
+"验证模板也用来发送把地址添加到已有账号的链接（**Account Settings → Email "
+"Address**），这类邮件的主题会说明这一点。请让模板的措辞同时适用于两种邮件，参考模板就是这样写的：收到这种链接的人并没有注册，欢迎语会让他们以为自己注册了。"
+
+#: ../developer/configuration.md:499
 msgid ""
 "The SMS template takes the code and its lifetime in minutes, in that "
 "order. It sends to mainland China numbers only: set "

@@ -529,6 +529,11 @@ limited to 800 UTF-8 bytes, so an oversized or HTML-only notice fails; use SMTP
 for long or free-form HTML mail. A failed SES send never falls back to SMTP and
 is not retried.
 
+The verification template also carries the link that adds an address to an
+account that already exists (**Account Settings → Email Address**), under a
+subject that says so. Word it for both, as the reference template is: whoever
+receives that link did not sign up, and a welcome would tell them they had.
+
 The SMS template takes the code and its lifetime in minutes, in that order. It
 sends to mainland China numbers only: set `SMS_ALLOWED_PREFIXES=+86`, and
 `SMS_DEFAULT_COUNTRY_CODE=86` to accept numbers without a country code. Keep credentials, signatures and template IDs in

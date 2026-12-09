@@ -82,6 +82,7 @@ from serving.utils.device_cookie import recognized_device, remember_device
 from serving.utils.email import (
     is_email_enabled,
     send_account_deleted_email,
+    send_bind_email_verification,
     send_email_changed_email,
     send_new_registration_admin_email,
     send_sso_sign_in_email,
@@ -127,6 +128,24 @@ def get_base_url(request: Request) -> str:
     if base_url:
         return base_url.rstrip("/")
     return f"{request.url.scheme}://{request.url.netloc}"
+
+
+#: The answer to a bind of an address that may not be bound to the account: one
+#: for an address another account holds and for an ``ADMIN_EMAILS`` address, so
+#: it says nothing about which addresses are listed.
+_BIND_REFUSED = "Email address cannot be bound to this account."
+
+
+def _binding_promotes(account: dict[str, Any] | None, email: str) -> bool:
+    """Whether binding *email* would make *account* an administrator it is not yet.
+
+    An ``ADMIN_EMAILS`` address promotes the account that holds it on its next
+    token. A bind is asked for by the account, whose password its requester
+    chose; the address's owner only follows a link. So, as single sign-on never
+    creates an account for a listed address (``serving.auth.sso_accounts``), a
+    listed address is bound only to an account that has the admin role already.
+    """
+    return is_admin_email(email) and (account is None or (account.get("role") or "free") != "admin")
 
 
 async def _refuse_mail_flood(request: Request, kind: MailKind, email: str) -> None:
@@ -1085,6 +1104,9 @@ async def verify_email(
     token issued by ``POST /auth/email/bind`` carries the address it proves;
     following it makes that the account's address and tells the address it
     replaced. Such a token applies once: following it again changes nothing.
+    One for an ``ADMIN_EMAILS`` address binds nothing unless the account is an
+    administrator by then, as the bind itself is refused: the list, or the
+    account's role, may have changed since the link was sent.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1145,11 +1167,11 @@ async def verify_email(
         if owner and await organizations.signs_in_through_sso_only(op_store, owner):
             # Asked for before the account became a member; it cannot change now.
             raise HTTPException(status_code=403, detail=organizations.MEMBER_EMAIL_DETAIL)
-        if not await op_store.bind_user_email(token_row["user_id"], pending_email):
-            raise HTTPException(
-                status_code=409,
-                detail="Email address cannot be bound to this account.",
-            )
+        # Decided again here, against the list and the role as they are now.
+        if _binding_promotes(owner, pending_email) or not await op_store.bind_user_email(
+            token_row["user_id"], pending_email
+        ):
+            raise HTTPException(status_code=409, detail=_BIND_REFUSED)
         # Reset links already sent to the replaced address go with it, as the
         # notice below tells that address.
         await op_store.delete_user_reset_tokens(token_row["user_id"])
@@ -1369,9 +1391,15 @@ async def bind_email(
     becomes a way in: it signs in and it receives password resets. The new
     address is then always proven by a link sent to it, whatever the signup
     verification setting -- an address nobody proved must never be recorded as
-    verified, not least because an ``ADMIN_EMAILS`` address is promoted to
-    administrator on its next token. The current address stays until the link
-    is followed, and it is told when it is replaced.
+    verified. The mail names the account that asked, so the address's owner
+    can tell a request for someone else's account from their own. The current
+    address stays until the link is followed, and it is told when it is
+    replaced.
+
+    An ``ADMIN_EMAILS`` address is refused unless the account is an
+    administrator already (:func:`_binding_promotes`): it would promote the
+    account on its next token, an account whose password the address's owner
+    never chose. The refusal is the one an address another account holds gets.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1415,10 +1443,10 @@ async def bind_email(
     )
 
     existing_user = await op_store.get_user_by_email(normalized_email)
-    if existing_user and existing_user["id"] != user_id:
-        raise HTTPException(
-            status_code=409, detail="Email address cannot be bound to this account."
-        )
+    if (existing_user and existing_user["id"] != user_id) or _binding_promotes(
+        user_row, normalized_email
+    ):
+        raise HTTPException(status_code=409, detail=_BIND_REFUSED)
 
     verification_token, token_hash = new_link_token()
     expires_at = datetime.now(UTC) + timedelta(hours=24)
@@ -1430,7 +1458,12 @@ async def bind_email(
         pending_email=normalized_email,
     )
     background_tasks.add_task(
-        send_verification_email, normalized_email, verification_token, get_base_url(request)
+        send_bind_email_verification,
+        normalized_email,
+        verification_token,
+        get_base_url(request),
+        account_email=user_row.get("email"),
+        account_phone=user_row.get("phone") if user_row.get("phone_verified") else None,
     )
     await log_admin_action(
         db_logger,

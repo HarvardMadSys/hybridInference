@@ -49,6 +49,12 @@ def configured(monkeypatch):
             "token",
         ),
         (
+            email.send_bind_email_verification,
+            ("user@example.org", "test-token", "https://api.example.org"),
+            101,
+            "token",
+        ),
+        (
             email.send_password_reset_email,
             ("user@example.org", "test-token", "https://api.example.org"),
             102,
@@ -86,6 +92,7 @@ def test_account_mail_uses_approved_event_template(
     ("function", "template_file", "path"),
     [
         (email.send_verification_email, "verification.html", "/verify-email"),
+        (email.send_bind_email_verification, "verification.html", "/verify-email"),
         (email.send_password_reset_email, "password-reset.html", "/reset-password"),
     ],
 )

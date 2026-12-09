@@ -207,14 +207,47 @@ def test_without_a_support_address_the_notice_points_at_the_administrator(smtp, 
     assert "contact the administrator" in parts["text/plain"]
 
 
+def test_a_bind_link_says_an_existing_account_asked_and_names_it(smtp):
+    """Not the sign-up mail: the address's owner must be able to tell whose account it is."""
+    assert email_mod.send_bind_email_verification(
+        "new@example.com", "tok-1", "https://api.acme.test", account_email="mallory@example.org"
+    )
+
+    msg, parts = _only_message(smtp)
+    assert msg["To"] == "new@example.com"
+    assert msg["Subject"] == "Confirm adding this address to an existing Acme account"
+    for body in parts.values():
+        assert "existing Acme account" in body
+        assert "mallory@example.org" in body
+        assert "only if that is your own account" in body
+        assert "nothing changes" in body
+        assert "signing up" not in body and "Welcome" not in body
+    assert 'href="https://console.acme.test/verify-email?token=tok-1"' in parts["text/html"]
+    assert "https://console.acme.test/verify-email?token=tok-1" in parts["text/plain"]
+
+
+def test_a_bind_link_names_a_phone_account_by_its_last_four_digits(smtp):
+    assert email_mod.send_bind_email_verification(
+        "new@example.com", "tok-1", "https://api.acme.test", account_phone="+8613812345678"
+    )
+
+    _, parts = _only_message(smtp)
+    for body in parts.values():
+        assert "mobile number ending in 5678" in body
+        assert "13812345678" not in body
+
+
 @pytest.mark.parametrize(
     "send",
     [
         lambda: email_mod.send_email_changed_email("old@example.com", HOSTILE),
         lambda: email_mod.send_email_changed_email(HOSTILE, "new@example.com"),
         lambda: email_mod.send_account_deleted_email(HOSTILE),
+        lambda: email_mod.send_bind_email_verification(
+            "new@example.com", "tok-1", "https://api.acme.test", account_email=HOSTILE
+        ),
     ],
-    ids=["new-address", "old-address", "deleted-address"],
+    ids=["new-address", "old-address", "deleted-address", "binding-account"],
 )
 def test_an_address_is_escaped_in_the_html(smtp, send):
     send()

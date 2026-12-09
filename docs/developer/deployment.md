@@ -800,6 +800,16 @@ a setting marked **Restart required**.
 makes a listed address an administrator when that account signs in. You do not need it
 for the first administrator.
 
+An account cannot add a listed address to itself in
+**Account Settings → Email Address** (`POST /auth/email/bind`) unless it already
+has the `admin` role: whoever asks chose the account's password, and the
+address's owner only follows the link.
+The request is refused like an address another account holds, and so is the
+link if the address was listed in the meantime. To make an existing account an
+administrator, give it the role in **Admin → Users**. Before you list an address
+that already belongs to an account, check there whose account it is: the role
+goes to whichever account holds the address.
+
 ```{warning}
 Never combine open signup (`signup_enabled`), disabled email verification
 (`signup_require_email_verification` off) and `ADMIN_EMAILS` on an instance

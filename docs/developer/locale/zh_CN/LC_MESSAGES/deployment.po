@@ -1950,6 +1950,22 @@ msgstr ""
 "`ADMIN_EMAILS`（位于 **Admin → Settings → Sign-in & security** 的 "
 "**Security** 下）会在列出的邮箱对应的账号登录时把它设为管理员。创建第一个管理员不需要它。"
 
+#: ../developer/deployment.md:695
+msgid ""
+"An account cannot add a listed address to itself in **Account Settings → "
+"Email Address** (`POST /auth/email/bind`) unless it already has the `admin` "
+"role: whoever asks chose the account's password, and the address's owner "
+"only follows the link. The request is refused like an address another "
+"account holds, and so is the link if the address was listed in the meantime. "
+"To make an existing account an administrator, give it the role in **Admin → "
+"Users**. Before you list an address that already belongs to an account, "
+"check there whose account it is: the role goes to whichever account holds "
+"the address."
+msgstr ""
+"除非账号已经拥有 `admin` 角色，它不能在 **Account Settings → Email Address** 中（`POST "
+"/auth/email/bind`）给自己添加列出的地址：账号的密码是提出请求的人选定的，地址的主人只是点开了链接。这样的请求会像添加其他账号已占用的地址一样被拒绝；如果地址在此期间被列入，链接也会被拒绝。要把现有账号设为管理员，请在 "
+"**Admin → Users** 中授予它这个角色。在列出一个已经属于某个账号的地址之前，先在那里确认那是谁的账号：角色会授予持有该地址的账号。"
+
 #: ../developer/deployment.md:696
 msgid ""
 "Never combine open signup (`signup_enabled`), disabled email verification"

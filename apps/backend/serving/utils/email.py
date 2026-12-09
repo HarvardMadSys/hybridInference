@@ -446,6 +446,122 @@ If you didn't create an account, you can safely ignore this email.
     )
 
 
+def send_bind_email_verification(
+    to_email: str,
+    verification_token: str,
+    base_url: str,
+    *,
+    account_email: str | None = None,
+    account_phone: str | None = None,
+) -> bool:
+    """Ask an address whether it may become the sign-in email of an existing account.
+
+    Sent by ``POST /auth/email/bind``. Not the sign-up mail: whoever asked
+    already has an account and chose its password, so the mail says that an
+    existing account asked for this address, names that account by the email
+    it signs in with now (or the last four digits of its verified phone), and
+    tells the address's owner to follow the link only for an account of their
+    own. Ignored, it changes nothing.
+
+    Template transports get the verification template and its data, as for
+    :func:`send_verification_email`: the link is the same kind of link.
+
+    Args:
+        to_email: The address the account asked for.
+        verification_token: The token that binds it, once followed.
+        base_url: Backend base URL or request origin, validated as for
+            :func:`send_verification_email`.
+        account_email: The email the account signs in with now, if any.
+        account_phone: The account's verified phone, when it has no email.
+
+    Returns:
+        True if email sent successfully, False otherwise.
+    """
+    parsed = urlparse(base_url)
+    if not parsed.scheme or not parsed.netloc:
+        logger.error(f"Invalid base_url format: {base_url}")
+        return False
+    if (
+        parsed.scheme == "http"
+        and "localhost" not in parsed.netloc
+        and "127.0.0.1" not in parsed.netloc
+    ):
+        logger.warning(f"Using insecure http protocol for email binding: {base_url}")
+
+    verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
+    site_name = get_site_identity().name
+    subject = f"Confirm adding this address to an existing {site_name} account"
+    if account_email:
+        which = f", the one that signs in with {account_email}"
+    elif account_phone:
+        ending = _phone_ending(account_phone)
+        which = f", the one that signs in with the mobile number ending in {ending}"
+    else:
+        which = ""
+    asked = (
+        f"Someone asked to add this address to an existing {site_name} account{which}. "
+        "Once it is added, that account signs in with this address and its password "
+        "resets are sent here."
+    )
+    confirm = "Follow the link only if that is your own account and you asked for this:"
+    ignore = (
+        "If you did not ask for this, ignore this email: the address is not added, "
+        "and nothing changes."
+    )
+    safe_url = html_lib.escape(verification_url)
+
+    html_body = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h2 style="color: #2563eb;">Add this address to an account?</h2>
+            <p>{html_lib.escape(asked)}</p>
+            <p>{html_lib.escape(confirm)}</p>
+            <p style="margin: 30px 0;">
+                <a href="{safe_url}"
+                   style="background-color: #2563eb; color: white; padding: 12px 24px;
+                          text-decoration: none; border-radius: 4px; display: inline-block;">
+                    Add this address to the account
+                </a>
+            </p>
+            <p style="color: #666; font-size: 14px;">
+                Or copy and paste this link into your browser:<br>
+                <a href="{safe_url}">{safe_url}</a>
+            </p>
+            <p style="color: #666; font-size: 14px;">
+                This link will expire in 24 hours.
+            </p>
+            <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
+            <p style="color: #999; font-size: 12px;">{html_lib.escape(ignore)}</p>
+        </div>
+    </body>
+    </html>
+    """
+
+    text_body = f"""
+Add this address to an account?
+
+{asked}
+
+{confirm}
+
+{verification_url}
+
+This link will expire in 24 hours.
+
+{ignore}
+    """
+
+    return send_email(
+        to_email,
+        subject,
+        html_body,
+        text_body,
+        template="verification",
+        template_data={"site_name": site_name, "token": quote(verification_token, safe="")},
+    )
+
+
 def send_password_reset_email(to_email: str, reset_token: str, base_url: str) -> bool:
     """Send password reset link to user.
 

@@ -143,6 +143,13 @@ def test_missing_address_never_reaches_extension(monkeypatch, recipient):
             "verification",
             {"token": quote("token+/&", safe="")},
         ),
+        # Binding an address mails a link of the same kind, with its own text.
+        (
+            email.send_bind_email_verification,
+            ("user@example.org", "token+/&", "https://api.example.org"),
+            "verification",
+            {"token": quote("token+/&", safe="")},
+        ),
         (
             email.send_password_reset_email,
             ("user@example.org", "token+/&", "https://api.example.org"),
