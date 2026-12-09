@@ -534,9 +534,18 @@ The gateway cannot see a route that reaches the engine itself, past the
 process. Keep the engine reachable from the process alone.
 
 A request the process's route cannot serve as asked goes to the cloud routes
-without being sent to it: a `response_format` other than text, a `tool_choice`
-that forces a call, `parallel_tool_calls: false`, and the legacy `functions`
-and `function_call` fields. The design is in the
+without being sent to it: a `tool_choice` that forces a call,
+`parallel_tool_calls: false`, the legacy `functions` and `function_call`
+fields, and a `response_format` other than text, unless the route passes it on.
+
+A request with a JSON `response_format` (`json_object`, or `json_schema` with a
+`name` and a `schema`) goes to a route that sets `admission_json_formats: true`
+beside `admission`. The field needs the model's `supports_structured_output`,
+by which the adapter sends the route the format.
+Nimbus passes such a format on to its engine where the engine holds the reply
+to it (SGLang with a grammar backend), and its `/router/state` then reports
+`json_formats: true`. Set the field once it does: an older process refuses the
+format with a 400, so the field is off by default. The design is in the
 [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
 
 ## Reserving upstream keys for a tier

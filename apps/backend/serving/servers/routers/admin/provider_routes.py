@@ -2946,8 +2946,10 @@ async def _prepare_route_candidate(
             "base_url": cleaned_base_url,
             "deployment_type": resolved_deployment_type,
             "deployment_type_inferred": resolved_deployment_inferred,
-            # Added providers do not inherit the template engine's admission.
+            # Added providers do not inherit the template engine's admission,
+            # nor what its process passes on to the engine.
             "admission": None,
+            "admission_json_formats": False,
             "api_key": api_key,
             "api_keys": api_keys,
             "provider_model_id": provider_model_id,
