@@ -69,7 +69,11 @@ async def test_chat_charges_the_exact_native_amount():
     await asyncio.gather(*tracker._background_tasks)
     expected = _exact(7, 3)
     assert await _written(store) == POLICY.quantize(expected)
-    assert result.upstream_cost_usd == pytest.approx(float(expected / POLICY.usd_to_currency_rate))
+    assert result.charged == expected
+    assert POLICY.usd_value(result.charged) == pytest.approx(
+        float(expected / POLICY.usd_to_currency_rate)
+    )
+    assert result.upstream_cost_usd is None
 
 
 async def test_a_cancelled_stream_charges_synchronously_and_exactly():

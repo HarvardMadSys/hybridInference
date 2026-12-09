@@ -36,6 +36,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    prompt_variant,
     running_experiment,
     with_timeout,
 )
@@ -242,6 +243,54 @@ async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_doe
     if behaviour == "fails":
         assert paired.shadow.error_class == "connection"
     assert paired.shadow.endpoint_id == CANDIDATE or behaviour != "answers"
+
+
+def _said(messages: list[dict]) -> list[tuple[str, str]]:
+    """Each message's role and text, its text parts joined."""
+    said = []
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content)
+        said.append((message["role"], content))
+    return said
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize("surface", sorted(_SURFACES))
+async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(
+    surface, stream
+):
+    path, body = _SURFACES[surface]
+    candidate = Upstream(model_config("candidate"), text="B answer")
+    experiment = running_experiment(
+        variant=prompt_variant(system="Answer formally.", user="Be concise.")
+    )
+    gw = await gateway(
+        candidate,
+        experiments=(experiment,),
+        response_store=FakeResponseStore(),
+        user_ctx=CALLER,
+    )
+    try:
+        response = await gw.post(path, json_body={"model": MODEL, "stream": stream, **body})
+        await gw.logged()
+        await gw.shadows_end()
+    finally:
+        await gw.close()
+    assert response.status_code == 200, response.text
+    assert "A answer" in response.text and "B answer" not in response.text
+    [users] = gw.prod.calls
+    [shadows] = candidate.calls
+    assert _said(users["messages"]) == [("user", "Hi")]
+    assert _said(shadows["messages"]) == [
+        ("system", "Answer formally."),
+        ("user", "Hi\n\nBe concise."),
+    ]
+    [paired] = gw.store.merged().values()
+    assert paired.variant_kind == "prompt"
+    assert paired.shadow.status == "ok"
+    assert paired.shadow.endpoint_id == CANDIDATE
 
 
 async def test_a_responses_shadow_reads_the_users_history_and_stores_no_turn():

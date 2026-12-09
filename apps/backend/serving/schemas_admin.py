@@ -38,10 +38,28 @@ from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.schemas_auth import SsoIdentity, normalize_login_name
 from serving.schemas_organization import AccountOrganization
+from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
     MAX_WINDOW_HOURS as USER_TAG_MAX_WINDOW_HOURS,
     TAG_NAME_PATTERN as USER_TAG_NAME_PATTERN,
 )
+
+
+def _without_key_application(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Refuse key metadata that names the application that created a key.
+
+    API key authorization writes those fields
+    (``KEY_APPLICATION_METADATA_FIELDS``) into the keys an application creates,
+    and a model reserved for the application is served to those keys alone. An
+    administrator's metadata may hold anything else.
+    """
+    named = sorted(set(metadata or ()) & set(KEY_APPLICATION_METADATA_FIELDS))
+    if named:
+        raise ValueError(
+            f"metadata may not set {', '.join(named)}: API key authorization sets "
+            "them on the keys an application creates"
+        )
+    return metadata
 
 
 class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
@@ -70,6 +88,8 @@ class CreateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
         description="The signed-in administrator's password: needed for a key for any account "
         "other than the caller's own",
     )
+
+    _metadata = field_validator("metadata")(_without_key_application)
     project_id: str | None = Field(
         None, description="Project to bind the key to; the user's Default when omitted"
     )
@@ -272,6 +292,8 @@ class UpdateAPIKeyRequest(MoneyInput):  # type: ignore[no-any-unimported]
 
     quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
     quota_monthly_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
+
+    _metadata = field_validator("metadata")(_without_key_application)
 
 
 class UpdateAPIKeyResponse(MoneyResponse):  # type: ignore[no-any-unimported]
@@ -825,6 +847,24 @@ class ResetUserTwoFactorResponse(BaseModel):
 
     user_id: str
     removed: bool = Field(description="False when the account had none")
+
+
+class RemoveUserPhoneRequest(BaseModel):
+    """Remove another account's phone number."""
+
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when their own account has "
+        "no authenticator to confirm with",
+    )
+
+
+class RemoveUserPhoneResponse(BaseModel):
+    """What removing the phone number did."""
+
+    user_id: str
+    message: str
 
 
 class UpdateUserRequest(MoneyInput):
@@ -2093,8 +2133,16 @@ class MuteAlertTypeRequest(BaseModel):
         le=30 * 24 * 60 * 60,
         description=(
             "How long to mute this alert type, in seconds (max 30 days). "
-            "Omit or send null to mute it until it is unmuted."
+            "Omit or send null to mute it until it is unmuted. The administrator-activity "
+            "types take at most 24 hours and no open-ended mute."
         ),
+    )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, confirming a mute of an "
+        "administrator-activity type; empty when an authenticator code or a fresh single "
+        "sign-on confirms instead",
     )
 
 
@@ -2112,6 +2160,12 @@ class AlertTypeMuteStatus(BaseModel):
     muted_by: str | None = None
     #: Epoch seconds the mute was set, when known.
     muted_at: float | None = None
+    #: The longest mute the type takes, in seconds; None for no limit, in which
+    #: case a mute may also last until lifted. Absent from an older gateway.
+    max_mute_seconds: int | None = None
+    #: Whether muting the type needs the signed-in administrator's confirmation
+    #: (password, authenticator code or fresh single sign-on).
+    mute_needs_confirmation: bool = False
 
 
 class AlertMuteListResponse(BaseModel):
@@ -2303,6 +2357,8 @@ class UpdateModelVisibilityRequest(BaseModel):
     """Request payload for updating a model visibility override."""
 
     required_role: Literal["free", "pro", "internal", "admin"] | None
+    #: The signed-in administrator's password: who may use a model is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class ModelConcurrencyItem(BaseModel):
@@ -2695,6 +2751,7 @@ class ProviderRouteItem(BaseModel):
 
     model_id: str
     strategy: str
+    configured_strategy: str | None = None
     route_id: str
     route_type: str
     provider: str
@@ -2703,7 +2760,9 @@ class ProviderRouteItem(BaseModel):
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     key_provider: str
     base_url: str
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] = "auto"
+    deployment_type: Literal["self_hosted", "provider_api"] = "provider_api"
+    self_hosted: bool = False
+    admission: Literal["nimbus"] | None = None
     api_key_id: str | None = None
     api_key: ProviderRouteApiKeyRef
     provider_model_id: str | None = None
@@ -2752,6 +2811,7 @@ class ListProviderRoutesResponse(BaseModel):
 
     model_id: str
     strategy: str
+    configured_strategy: str | None = None
     provider_options: list[ProviderRouteOption]
     openrouter_provider_options: list[OpenRouterProviderOption] = Field(default_factory=list)
     routes: list[ProviderRouteItem]
@@ -2768,7 +2828,7 @@ class ListAllProviderRoutesResponse(BaseModel):
 class UpdateProviderRouteStrategyRequest(BaseModel):
     """Request payload for updating one model's router strategy."""
 
-    strategy: Literal["fixed", "routewise"]
+    strategy: Literal["fixed", "routewise", "nimbus"]
 
 
 # Text, then each modality the request gate holds media to (image, audio,
@@ -2857,7 +2917,7 @@ class CreateProviderRouteRequest(MoneyInput):
     openrouter_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     base_url: str = Field(..., min_length=1, max_length=2048)
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] = "auto"
+    deployment_type: Literal["self_hosted", "provider_api"] | None = None
     api_key_id: str | None = Field(None, min_length=1, max_length=128)
     provider_model_id: str = Field(..., min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
@@ -2947,15 +3007,15 @@ class UpdateProviderRouteCandidateRequest(RouteCapabilityEdit):
     ``openrouter_provider``, ``openrouter_sort`` or ``api_key_id`` means none
     (OpenRouter auto routing, the provider's default key). An omitted
     ``deployment_type`` keeps the route's declaration while it stays on the
-    same endpoint, and resets to ``auto`` when it moves. The route type and
-    weight are not edited here.
+    same endpoint, and infers an explicit classification from the new host when
+    it moves. The route type and weight are not edited here.
     """
 
     upstream_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     base_url: str | None = Field(None, min_length=1, max_length=2048)
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] | None = None
+    deployment_type: Literal["self_hosted", "provider_api"] | None = None
     api_key_id: str | None = Field(None, min_length=1, max_length=128)
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
@@ -2995,7 +3055,7 @@ class UpdateProviderRouteRequest(RouteCapabilityEdit):
     openrouter_provider: str | None = Field(None, min_length=1, max_length=64)
     openrouter_sort: Literal["price", "throughput", "latency"] | None = None
     base_url: str = Field(..., min_length=1, max_length=2048)
-    deployment_type: Literal["auto", "self_hosted", "provider_api"] | None = None
+    deployment_type: Literal["self_hosted", "provider_api"] | None = None
     api_key_id: str | None = Field(None, min_length=1, max_length=128)
     provider_model_id: str | None = Field(None, min_length=1, max_length=512)
     quota_limit: int | None = Field(None, ge=1)
@@ -3137,15 +3197,16 @@ ExperimentSurface = Literal["chat", "completions", "responses", "messages"]
 
 
 class ExperimentTargetSpec(BaseModel):
-    """Where an engine variant sends the shadow.
+    """Where an engine or a prompt variant sends the shadow.
 
     ``route``: the route ``route_id`` of ``model``, whatever its weight. Without
-    a ``route_id`` (only for a model other than the source), each shadow takes
-    a weighted pick among that model's routes with a weight above 0.
-    ``router``: ``model``'s own router picks, as for that model's own traffic;
-    ``model`` must then be another model, one only administrators may use, whose
-    routes share no endpoint id with a route users reach. A router target takes
-    no Messages requests: that API is served without a router.
+    a ``route_id`` (for an engine variant, only for a model other than the
+    source), each shadow takes a weighted pick among that model's routes with a
+    weight above 0. ``router``: ``model``'s own router picks, as for that
+    model's own traffic; ``model`` must then be another model, one only
+    administrators may use, whose routes share no endpoint id with a route
+    users reach. A router target takes no Messages requests: that API is served
+    without a router.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3155,17 +3216,35 @@ class ExperimentTargetSpec(BaseModel):
     route_id: str | None = None
 
 
-class ExperimentVariantSpec(BaseModel):
-    """What the shadow changes: a kind, and that kind's fields.
+class ExperimentPromptEditSpec(BaseModel):
+    """Text a prompt variant adds to one part of the shadow's prompt.
 
-    ``engine``, the one kind so far, sends the shadow to ``target``; everything
-    before the upstream call runs as it did for the user's request.
+    ``at``: ``start`` or ``end`` of what that part already says. ``text``: 1 to
+    2,000 characters, not only whitespace, added as written.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["engine"]
+    at: Literal["start", "end"]
+    text: str
+
+
+class ExperimentVariantSpec(BaseModel):
+    """What the shadow changes: a kind, and that kind's fields.
+
+    ``engine`` sends the shadow to ``target``; everything before the upstream
+    call runs as it did for the user's request. ``prompt`` also adds text to
+    the shadow's prompt: ``system`` to its system prompt, ``user`` to its last
+    user message, at least one of them; an ``engine`` variant sets neither.
+    Where each API keeps those parts is in ``docs/developer/experiments.md``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["engine", "prompt"]
     target: ExperimentTargetSpec
+    system: ExperimentPromptEditSpec | None = None
+    user: ExperimentPromptEditSpec | None = None
 
 
 class ExperimentFiltersSpec(BaseModel):
@@ -3663,6 +3742,7 @@ __all__ = [
     "ExperimentMetric",
     "ExperimentOutcomes",
     "ExperimentPrimaryArm",
+    "ExperimentPromptEditSpec",
     "ExperimentSample",
     "ExperimentSampleText",
     "ExperimentSamplesResponse",
@@ -4030,6 +4110,15 @@ class AddSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimporte
     """Request body for ``POST /admin/signup-domains``."""
 
     domain: str = Field(..., min_length=1, max_length=255)
+    #: The signed-in administrator's password: the allowlist decides who signs up.
+    password: str | None = Field(None, max_length=1024)
+
+
+class RemoveSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for ``DELETE /admin/signup-domains/{domain}``."""
+
+    #: The signed-in administrator's password: the allowlist decides who signs up.
+    password: str | None = Field(None, max_length=1024)
 
 
 # ---------------------------------------------------------------------------
@@ -4102,6 +4191,9 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
+    #: The signed-in administrator's password, confirming a new Base URL; empty
+    #: when an authenticator code or a fresh single sign-on confirms instead.
+    password: str | None = Field(None, max_length=1024)
 
 
 class DeleteProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimported]
@@ -4277,6 +4369,8 @@ class SetProviderApiKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimpor
     """Request body for ``POST /admin/provider-keys/{id}/min-role``."""
 
     min_role: Literal["free", "pro", "internal", "admin"]
+    #: The signed-in administrator's password: which roles a key serves is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class SetProviderEnvKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimported]
@@ -4289,6 +4383,8 @@ class SetProviderEnvKeyMinRoleRequest(BaseModel):  # type: ignore[no-any-unimpor
     provider: str = Field(..., min_length=1, max_length=64)
     env_key_id: str = Field(..., min_length=1, max_length=128)
     min_role: Literal["free", "pro", "internal", "admin"]
+    #: The signed-in administrator's password: which roles a key serves is confirmed.
+    password: str | None = Field(None, max_length=1024)
 
 
 class SetProviderApiKeyMinRoleResponse(BaseModel):  # type: ignore[no-any-unimported]

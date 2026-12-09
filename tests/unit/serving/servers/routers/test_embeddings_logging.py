@@ -206,7 +206,8 @@ async def test_malformed_response_logged_as_error_not_billable_200():
     assert len(logger.calls) == 1
     _, log_data = logger.calls[0]
     assert log_data["status_code"] == 500
-    assert "invalid embedding response" in log_data["error"]
+    assert log_data["error"].startswith("ValidationError: ")
+    assert "EmbeddingResponse" in log_data["error"]
     # And the paid quota counter is untouched.
     assert op_store.increments == []
 

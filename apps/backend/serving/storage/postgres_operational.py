@@ -16,6 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from serving import quota
 from serving.accounting import AccountingPolicy, get_accounting_policy, money_decimal
+from serving.adapters.upstream_limiter import (
+    infer_deployment_type,
+    resolve_deployment_classification,
+)
 from serving.audit import AuditTarget, audit_columns
 from serving.config.settings import (
     ROLE_RANK,
@@ -47,6 +51,7 @@ from serving.storage.base import (
     ProviderKeyRow,
     ResetRedemption,
     Row,
+    SettingsLimitReached,
     SignupConsent,
 )
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
@@ -387,6 +392,12 @@ _ISO_TIMESTAMP_PATTERN = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d
 # joined users row.
 _JOINED_USER_IDENTITY = "u.email, u.login_name, u.phone, u.phone_verified"
 
+# Serializes the inserts that count site_settings rows against a limit, across
+# every process sharing the database (insert_setting_within_limits).
+_SETTINGS_LIMITS_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('hybridinference:settings-limits', 0))"
+)
+
 # Serializes first-run setup claims across every process sharing the database.
 _FIRST_RUN_SETUP_LOCK_SQL = (
     "SELECT pg_advisory_xact_lock(hashtext('hybridinference:first-run-setup'))"
@@ -468,6 +479,27 @@ _KEY_APPLICATION_COLUMN = (
     "CASE WHEN k.metadata->>'created_by' = 'api_key_authorization' "
     "THEN k.metadata->>'callback_host' END AS key_application"
 )
+
+
+def _keep_key_application(column: str, param: int) -> str:
+    """Return the SET clause writing metadata parameter *param* into *column*.
+
+    An account-wide update writes one metadata object to every live key of the
+    account; each key keeps the fields naming the application that created it
+    (``KEY_APPLICATION_METADATA_FIELDS``), if it has them. A key without them
+    takes the parameter as it is, NULL included.
+    """
+    from .base import KEY_APPLICATION_METADATA_FIELDS
+
+    names = ", ".join(f"'{name}'" for name in KEY_APPLICATION_METADATA_FIELDS)
+    kept = ", ".join(f"'{name}', {column}->'{name}'" for name in KEY_APPLICATION_METADATA_FIELDS)
+    return (
+        f"{column} = CASE WHEN {column} ?| ARRAY[{names}] "
+        f"THEN COALESCE(${param}::jsonb, '{{}}'::jsonb) "
+        f"|| jsonb_strip_nulls(jsonb_build_object({kept})) "
+        f"ELSE ${param}::jsonb END"
+    )
+
 
 #: What the auth lookups add about the presented key itself: its limits, how a
 #: refusal names it, and the application that created it.
@@ -3202,10 +3234,14 @@ class PostgresOperationalStore(
         Revoked rows are never touched: a user keeps old revoked rows after
         regenerating a key, and updating them would silently resurrect dead
         keys.
+
+        ``metadata`` replaces each key's metadata except the application that
+        created the key (:data:`~serving.storage.base.KEY_APPLICATION_METADATA_FIELDS`),
+        which every key keeps as it was and no write here sets.
         """
         if not fields:
             return
-        from .base import API_KEYS_MUTABLE_COLUMNS
+        from .base import API_KEYS_MUTABLE_COLUMNS, KEY_APPLICATION_METADATA_FIELDS
 
         invalid = set(fields) - API_KEYS_MUTABLE_COLUMNS.keys()
         if invalid:
@@ -3223,9 +3259,15 @@ class PostgresOperationalStore(
         params: list[Any] = [user_id]
         for idx, (key, val) in enumerate(fields.items(), start=2):
             col = API_KEYS_MUTABLE_COLUMNS[key]
-            if key == "metadata" and isinstance(val, dict):
-                # jsonb params must be JSON strings (no codec on this pool).
-                val = json.dumps(val)
+            if key == "metadata":
+                set_parts.append(_keep_key_application(col, idx))
+                if isinstance(val, dict):
+                    # jsonb params must be JSON strings (no codec on this pool).
+                    val = json.dumps(
+                        {k: v for k, v in val.items() if k not in KEY_APPLICATION_METADATA_FIELDS}
+                    )
+                params.append(val)
+                continue
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
         sql = (
@@ -4490,6 +4532,39 @@ class PostgresOperationalStore(
                 )
         return result is not None
 
+    async def insert_setting_within_limits(
+        self,
+        key: str,
+        value: str,
+        value_type: str,
+        updated_by: str | None,
+        limits: Sequence[tuple[str, int]],
+    ) -> bool:
+        """Insert a new row unless *key* exists or the row would pass one of *limits*.
+
+        Every call takes one transaction-scoped advisory lock before it counts,
+        so each count sees the rows of every call that held the lock before it.
+        """
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(_SETTINGS_LIMITS_LOCK_SQL)
+            for prefix, most in limits:
+                if not key.startswith(prefix):
+                    continue
+                held = await conn.fetchval(
+                    "SELECT count(*) FROM site_settings WHERE starts_with(key, $1)", prefix
+                )
+                if held >= most:
+                    raise SettingsLimitReached(prefix, most)
+            inserted = await conn.fetchval(
+                "INSERT INTO site_settings (key, value, value_type, updated_at, updated_by) "
+                "VALUES ($1, $2, $3, NOW(), $4) ON CONFLICT (key) DO NOTHING RETURNING key",
+                key,
+                value,
+                value_type,
+                updated_by,
+            )
+        return inserted is not None
+
     async def list_settings(self) -> list[Row]:
         """Return all site_settings rows ordered by key."""
         async with self._pool.acquire() as conn:
@@ -4737,7 +4812,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, created_at, updated_at, "
-                "updated_by, deployment_type "
+                "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
@@ -4749,7 +4824,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, created_at, updated_at, "
-                "updated_by, deployment_type "
+                "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs ORDER BY model_id, route_id"
             )
         return [dict(r) for r in rows]
@@ -4767,15 +4842,25 @@ class PostgresOperationalStore(
         concurrency_limit: int | None,
         updated_by: str | None,
         deployment_type: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a runtime provider route override row."""
+        if deployment_type == "auto":
+            normalized_deployment_type: str | None = infer_deployment_type(base_url)
+            normalized_inferred = True
+        elif deployment_type is None:
+            normalized_deployment_type = None
+            normalized_inferred = False
+        else:
+            normalized_deployment_type = deployment_type
+            normalized_inferred = bool(deployment_type_inferred)
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_route_configs "
                 "(model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, created_at, updated_at, "
-                "updated_by, deployment_type) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW(), $10, $11) "
+                "updated_by, deployment_type, deployment_type_inferred) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW(), $10, $11, $12) "
                 "ON CONFLICT (model_id, route_id) DO UPDATE SET "
                 "provider = EXCLUDED.provider, "
                 "openrouter_sort = EXCLUDED.openrouter_sort, "
@@ -4786,7 +4871,8 @@ class PostgresOperationalStore(
                 "concurrency_limit = EXCLUDED.concurrency_limit, "
                 "updated_at = NOW(), "
                 "updated_by = EXCLUDED.updated_by, "
-                "deployment_type = EXCLUDED.deployment_type",
+                "deployment_type = EXCLUDED.deployment_type, "
+                "deployment_type_inferred = EXCLUDED.deployment_type_inferred",
                 model_id,
                 route_id,
                 provider,
@@ -4797,7 +4883,8 @@ class PostgresOperationalStore(
                 quota_limit,
                 concurrency_limit,
                 updated_by,
-                deployment_type,
+                normalized_deployment_type,
+                normalized_inferred,
             )
 
     async def delete_provider_route_config(self, model_id: str, route_id: str) -> bool:
@@ -4816,7 +4903,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, weight, pricing, capabilities, "
-                "created_at, updated_at, updated_by, deployment_type, endpoint_id "
+                "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
@@ -4828,7 +4915,7 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, weight, pricing, capabilities, "
-                "created_at, updated_at, updated_by, deployment_type, endpoint_id "
+                "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates ORDER BY model_id, route_id"
             )
         return [dict(r) for r in rows]
@@ -4849,18 +4936,22 @@ class PostgresOperationalStore(
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a DB-backed runtime provider route candidate row."""
+        normalized_deployment_type, normalized_inferred = resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO provider_route_candidates "
                 "(model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
                 "provider_model_id, quota_limit, concurrency_limit, weight, pricing, capabilities, "
-                "created_at, updated_at, updated_by, deployment_type, endpoint_id) "
+                "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, "
-                "NOW(), NOW(), $14, $15, $16) "
+                "NOW(), NOW(), $14, $15, $16, $17) "
                 "ON CONFLICT (model_id, route_id) DO UPDATE SET "
                 "route_type = EXCLUDED.route_type, "
                 "provider = EXCLUDED.provider, "
@@ -4880,6 +4971,7 @@ class PostgresOperationalStore(
                 "updated_at = NOW(), "
                 "updated_by = EXCLUDED.updated_by, "
                 "deployment_type = EXCLUDED.deployment_type, "
+                "deployment_type_inferred = EXCLUDED.deployment_type_inferred, "
                 "endpoint_id = EXCLUDED.endpoint_id",
                 model_id,
                 route_id,
@@ -4895,7 +4987,8 @@ class PostgresOperationalStore(
                 json.dumps(pricing) if pricing is not None else None,
                 json.dumps(capabilities) if capabilities is not None else None,
                 updated_by,
-                deployment_type,
+                normalized_deployment_type,
+                normalized_inferred,
                 endpoint_id,
             )
 
@@ -4917,16 +5010,20 @@ class PostgresOperationalStore(
         endpoint_id: str | None,
         previous_endpoint_id: str,
         updated_by: str | None,
+        deployment_type_inferred: bool = False,
     ) -> datetime | None:
         """Edit one runtime provider route candidate in place, moving its weight override."""
         new_endpoint_id = endpoint_id or route_id
+        normalized_deployment_type, normalized_inferred = resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         async with self._pool.acquire() as conn, conn.transaction():
             updated_at = await conn.fetchval(
                 "UPDATE provider_route_candidates SET "
                 "provider = $4, openrouter_sort = $5, base_url = $6, api_key_id = $7, "
                 "provider_model_id = $8, quota_limit = $9, concurrency_limit = $10, "
-                "pricing = $11::jsonb, deployment_type = $12, endpoint_id = $13, "
-                "updated_at = clock_timestamp(), updated_by = $14 "
+                "pricing = $11::jsonb, deployment_type = $12, deployment_type_inferred = $13, "
+                "endpoint_id = $14, updated_at = clock_timestamp(), updated_by = $15 "
                 "WHERE model_id = $1 AND route_id = $2 AND updated_at = $3 "
                 "RETURNING updated_at",
                 model_id,
@@ -4940,7 +5037,8 @@ class PostgresOperationalStore(
                 quota_limit,
                 concurrency_limit,
                 json.dumps(pricing) if pricing is not None else None,
-                deployment_type,
+                normalized_deployment_type,
+                normalized_inferred,
                 endpoint_id,
                 updated_by,
             )

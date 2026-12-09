@@ -141,7 +141,7 @@ Nimbus 按引擎的 decode step 做决定，需要精确的 token 数、引擎�
 
 ### 5.3 路由策略
 
-- 和 `greedy` 一样，是入口这一层的策略：两个池包着共享的 `FixedRouter`，一个限定在模型的本地路由，一个限定在云端路由。池内怎么选路、执行、记账，仍然是 `FixedRouter` 的。
+- Nimbus 是模型的入口策略。本地池通过共享的 `FixedRouter` 联系准入进程。请求转云时，由该模型专属的 `RouteWiseRouter` 在云端池内选路、执行和记账。`router_params.routewise` 可配置这个池的 RouteWise 参数。
 - 每一步经过 `routing.pool_attempts`，`left_unsent` 认 `EngineDeclined`。
 - 它不登记引擎队列，不给派发设期限，不读 `engine_queue_limit`。
 - 和 `greedy` 重复的部分（两个池的构造、云端这一步、`route_offload` 的记录）在实现时抽成共用的，不复制。

@@ -124,6 +124,20 @@ class CostWriteOutcomeUnknown(Exception):
         self.xid = xid
 
 
+class SettingsLimitReached(Exception):
+    """A new ``site_settings`` row would pass a limit on how many rows a key prefix holds.
+
+    Raised by :meth:`OperationalStore.insert_setting_within_limits`, which then
+    wrote nothing.
+    """
+
+    def __init__(self, prefix: str, most: int) -> None:
+        """Record the limit the row would have passed."""
+        super().__init__(f"at most {most} settings may start with {prefix!r}")
+        self.prefix = prefix
+        self.most = most
+
+
 class ResetRedemption(NamedTuple):
     """How :meth:`OperationalStore.redeem_reset_token` ended.
 
@@ -176,6 +190,14 @@ API_KEYS_MUTABLE_COLUMNS: dict[str, str] = {
     "metadata": "metadata",
     "account_id": "account_id",
 }
+
+#: The fields of a key's ``metadata`` that only API key authorization writes,
+#: naming the application that created the key
+#: (``serving.utils.key_authorization.key_metadata``). A model reserved for an
+#: application is served to that application's keys alone
+#: (``serving.reserved_models``), so no administrator's metadata may set them,
+#: and an account-wide metadata write keeps each key's own.
+KEY_APPLICATION_METADATA_FIELDS = ("created_by", "callback_host")
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +261,10 @@ class OperationalStore(ABC):
 
     async def bind_user_phone(self, user_id: str, phone: str) -> bool:
         """Bind a verified phone atomically without replacing or merging identities."""
+        raise RuntimeError("Phone authentication is unavailable in this store")
+
+    async def unbind_user_phone(self, user_id: str, phone: str, *, keep_last_sign_in: bool) -> str:
+        """Remove *phone* from an account, optionally keeping its last way in."""
         raise RuntimeError("Phone authentication is unavailable in this store")
 
     async def bind_user_email(self, user_id: str, email: str) -> bool:
@@ -2258,6 +2284,26 @@ class OperationalStore(ABC):
         """Publish only if the row still has *expected* (None means absent)."""
         raise NotImplementedError("This operational store does not support atomic settings")
 
+    async def insert_setting_within_limits(
+        self,
+        key: str,
+        value: str,
+        value_type: str,
+        updated_by: str | None,
+        limits: Sequence[tuple[str, int]],
+    ) -> bool:
+        """Insert a new row unless *key* exists or the row would pass one of *limits*.
+
+        Each limit is ``(prefix, most)``: at most *most* rows whose key starts
+        with *prefix*, held when *key* starts with it too. The counts and the
+        insert are one step against every other call: two inserts at once
+        cannot both take the last place. Returns False when *key* already exists.
+
+        Raises:
+            SettingsLimitReached: The row would pass a limit; nothing was written.
+        """
+        raise NotImplementedError("This operational store does not support atomic settings")
+
     @abstractmethod
     async def delete_setting(self, key: str) -> bool:
         """Delete a site_settings row by key. Returns True when removed."""
@@ -2389,6 +2435,7 @@ class OperationalStore(ABC):
         concurrency_limit: int | None,
         updated_by: str | None,
         deployment_type: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a runtime provider route override row."""
 
@@ -2421,8 +2468,9 @@ class OperationalStore(ABC):
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Upsert a DB-backed runtime provider route candidate.
 
@@ -2453,6 +2501,7 @@ class OperationalStore(ABC):
         endpoint_id: str | None,
         previous_endpoint_id: str,
         updated_by: str | None,
+        deployment_type_inferred: bool = False,
     ) -> datetime | None:
         """Edit one runtime provider route candidate in place.
 

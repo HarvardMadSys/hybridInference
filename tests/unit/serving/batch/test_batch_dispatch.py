@@ -100,7 +100,7 @@ async def test_cost_and_request_id_are_captured_and_logged_against_the_batch():
     row = await _logged_row(services)
     # 100 prompt tokens at $1/M plus 50 completion tokens at $2/M.
     assert result.cost_usd == pytest.approx(0.0002)
-    assert row["upstream_cost_usd"] == pytest.approx(result.cost_usd)
+    assert row["upstream_cost_usd"] is None
     assert result.request_id is not None
     assert result.request_id == row["request_id"]
     assert row["metadata"]["batch_job_id"] == BATCH_ID

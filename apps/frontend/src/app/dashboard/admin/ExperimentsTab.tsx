@@ -43,8 +43,10 @@ import {
   formatWhen,
   hasExpired,
   labelOf,
+  promptChanges,
   surfacesLabel,
   variantLabel,
+  type PromptChange,
 } from '@/components/features/admin/experimentText';
 import {
   EXPERIMENT_SURFACES,
@@ -66,6 +68,53 @@ import {
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 
 import { ExperimentEditor, type ExperimentSaveHooks } from './ExperimentEditor';
+
+/**
+ * The id prefix of the experiments the research platform (openEval) proposes.
+ * An administrator starts them here, and every save keeps the research policy.
+ */
+export const RESEARCH_ID_PREFIX = 'oe-';
+
+const RESEARCH_NOTE =
+  'Proposed by the research platform (openEval). It takes only the requests of users who ' +
+  "consented to research use, keeps no text and shares no capacity with users' requests; " +
+  'every save keeps those rules.';
+
+/** The longest stretch of an added text the table shows; the whole text is its title. */
+const CHANGE_PREVIEW_CHARS = 80;
+
+function preview(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > CHANGE_PREVIEW_CHARS ? `${flat.slice(0, CHANGE_PREVIEW_CHARS - 1)}…` : flat;
+}
+
+/**
+ * What a prompt variant adds to its shadows' prompts, in full, for the start
+ * confirmation: whoever starts an experiment reads its text first. A
+ * researcher's text gets a note on what an instruction can reveal.
+ */
+function PromptChangeList({ changes, research }: { changes: PromptChange[]; research: boolean }) {
+  if (changes.length === 0) return null;
+  return (
+    <div className="mt-2 space-y-1">
+      <p>Each shadow&apos;s prompt is changed first; the user&apos;s request runs as sent:</p>
+      <ul className="list-disc space-y-1 pl-5">
+        {changes.map((change) => (
+          <li key={change.part}>
+            {change.part}, {change.place}:{' '}
+            <q className="whitespace-pre-wrap break-words">{change.text}</q>
+          </li>
+        ))}
+      </ul>
+      {research ? (
+        <p className="text-[12px] text-amber-800">
+          The researcher wrote this text. Read it before starting: an instruction can make what the
+          target measures depend on what users&apos; prompts say.
+        </p>
+      ) : null}
+    </div>
+  );
+}
 
 /** The gateway's own sentence: the shared mapping reads any 409 as a sign-up conflict. */
 export function experimentErrorMessage(err: unknown): string {
@@ -306,14 +355,21 @@ export function ExperimentsTab() {
         title: `Start experiment ${id}?`,
         confirmLabel: 'Start experiment',
         body: (
-          <p>
-            It runs {formatPercent(experiment.rate)} of the requests to{' '}
-            <code className="text-[12px]">{experiment.source_model}</code> again in shadow, sent to{' '}
-            <code className="text-[12px]">
-              {variantLabel(experiment.variant, experiment.source_model)}
-            </code>
-            , until {formatWhen(experiment.expires_at)}.
-          </p>
+          <>
+            <p>
+              It runs {formatPercent(experiment.rate)} of the requests to{' '}
+              <code className="text-[12px]">{experiment.source_model}</code> again in shadow, sent
+              to{' '}
+              <code className="text-[12px]">
+                {variantLabel(experiment.variant, experiment.source_model)}
+              </code>
+              , until {formatWhen(experiment.expires_at)}.
+            </p>
+            <PromptChangeList
+              changes={promptChanges(experiment.variant)}
+              research={id.startsWith(RESEARCH_ID_PREFIX)}
+            />
+          </>
         ),
       },
     );
@@ -831,6 +887,14 @@ function ExperimentsTable({
                   <div className="font-medium text-gray-900">{experiment.name}</div>
                   <code className="text-[11px] text-gray-500">{id}</code>
                   <span className="ml-1.5 text-[11px] text-gray-400">v{experiment.version}</span>
+                  {id.startsWith(RESEARCH_ID_PREFIX) ? (
+                    <span
+                      className={`${PILL} ml-1.5 bg-teal-50 text-teal-700`}
+                      title={RESEARCH_NOTE}
+                    >
+                      Research (openEval)
+                    </span>
+                  ) : null}
                   {experiment.notes ? (
                     <p
                       className="mt-0.5 max-w-xs truncate text-[11px] text-gray-500"
@@ -856,6 +920,15 @@ function ExperimentsTable({
                       {variantLabel(experiment.variant, experiment.source_model)}
                     </code>
                   </div>
+                  {promptChanges(experiment.variant).map((change) => (
+                    <div
+                      key={change.part}
+                      className="mt-0.5 max-w-xs text-[11px] text-gray-600"
+                      title={change.text}
+                    >
+                      {change.part}, {change.place}: <q>{preview(change.text)}</q>
+                    </div>
+                  ))}
                   {experiment.warnings.length > 0 ? (
                     <div className="mt-1 flex flex-wrap gap-1">
                       {experiment.warnings.map((warning) => (

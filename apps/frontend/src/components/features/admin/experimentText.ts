@@ -37,6 +37,13 @@ export const INACTIVE_REASON_TITLES: Record<string, string> = {
 /** What each kind of variant changes, as the console names it. */
 export const KIND_LABELS: Record<string, string> = {
   engine: 'Engine',
+  prompt: 'Prompt',
+};
+
+/** Where a prompt variant puts its text in a part of the prompt. */
+export const PROMPT_PLACE_LABELS: Record<string, string> = {
+  start: 'at the start',
+  end: 'at the end',
 };
 
 /** The APIs an experiment may copy requests from, as the console names them. */
@@ -108,6 +115,7 @@ export const DECLINE_REASON_LABELS: Record<string, string> = {
   target_unavailable: 'Target unavailable',
   capability: 'Target lacks a capability',
   rerouted: 'Small call rerouted',
+  prompt_not_editable: 'No place for the prompt change',
 };
 
 /** How a shadow ended. */
@@ -161,11 +169,44 @@ export function targetLabel(target: ExperimentTarget, sourceModel: string): stri
   return target.model === sourceModel ? target.route_id : `${target.model} · ${target.route_id}`;
 }
 
-/** What a variant changes, in words: for an engine variant, where its shadows go. */
+/**
+ * Where a variant sends its shadows, in words. A prompt variant's change to
+ * the prompt is {@link promptChanges}.
+ */
 export function variantLabel(variant: ExperimentVariant, sourceModel: string): string {
-  if (variant.kind === 'engine') return targetLabel(variant.target, sourceModel);
+  if (variant.kind === 'engine' || variant.kind === 'prompt') {
+    return targetLabel(variant.target, sourceModel);
+  }
   // A kind this release does not know: name it as sent.
   return labelOf(KIND_LABELS, (variant as { kind: string }).kind);
+}
+
+/** One part of the prompt a prompt variant adds to: which, where in it, and the text. */
+export interface PromptChange {
+  part: string;
+  place: string;
+  text: string;
+}
+
+/** What a prompt variant adds to its shadows' prompt, system prompt first; nothing for another kind. */
+export function promptChanges(variant: ExperimentVariant): PromptChange[] {
+  if (variant.kind !== 'prompt') return [];
+  const changes: PromptChange[] = [];
+  if (variant.system) {
+    changes.push({
+      part: 'System prompt',
+      place: labelOf(PROMPT_PLACE_LABELS, variant.system.at),
+      text: variant.system.text,
+    });
+  }
+  if (variant.user) {
+    changes.push({
+      part: 'User message',
+      place: labelOf(PROMPT_PLACE_LABELS, variant.user.at),
+      text: variant.user.text,
+    });
+  }
+  return changes;
 }
 
 /** The APIs an experiment copies, in words, in the order `every` lists them. */

@@ -278,6 +278,26 @@ describe('several accounts on the browser', () => {
     );
   });
 
+  it('leaves the Cloud Agent’s access policy to the Cloud Agent', async () => {
+    accountsState = [
+      account('user_1', { active: true }),
+      account('user_2', { agent_access: false }),
+    ];
+    validQuery({ client_id: 'openeval' });
+    render(<AuthorizePage />);
+
+    expect(screen.getByText(/Continue to openEval/)).toBeInTheDocument();
+    expect(screen.queryByText(/No access to this application/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: /user_2@example\.test/ }));
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+
+    await waitFor(() => expect(navigateToMock).toHaveBeenCalledTimes(1));
+    expect(createCodeMock).toHaveBeenCalledWith(
+      expect.objectContaining({ client_id: 'openeval' }),
+      'token-for-user_2',
+    );
+  });
+
   it('offers the browser’s accounts to a tab with none active instead of the form', () => {
     authState = { loading: false, isAuthenticated: false, user: null };
     validQuery();

@@ -573,6 +573,9 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('Probe model ID'), { target: { value: 'm-1' } });
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
       save();
 
       const alert = await screen.findByRole('alert');
@@ -607,6 +610,16 @@ describe('ProviderOverviewTab', () => {
       expect(await screen.findByText('Probe successful')).toBeInTheDocument();
       expect(screen.queryByRole('dialog')).toBeNull();
 
+      // The stored keys go to the new Base URL: the administrator's password confirms it.
+      save();
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Enter your password to change the Base URL.',
+      );
+      expect(updateProviderDefinition).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
       save();
       await waitFor(() => expect(screen.queryByLabelText('Base URL')).toBeNull());
       expect(screen.queryByRole('dialog')).toBeNull();
@@ -618,9 +631,24 @@ describe('ProviderOverviewTab', () => {
             default_base_url: 'https://api2.acme.test/v1',
             api_key: SECRET,
             probe_model_id: 'm-1',
+            password: 'admin-password',
           },
         ],
       ]);
+    });
+
+    it('asks no password for a rename that keeps the Base URL', async () => {
+      vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ACME, display_name: 'Acme Corp' });
+      await openEditor();
+
+      expect(screen.queryByLabelText('Your password')).toBeNull();
+      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Acme Corp' } });
+      save();
+
+      await waitFor(() => expect(updateProviderDefinition).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(updateProviderDefinition).mock.calls[0][1]).toEqual({
+        display_name: 'Acme Corp',
+      });
     });
   });
 

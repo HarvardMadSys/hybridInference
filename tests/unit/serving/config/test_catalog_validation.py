@@ -115,7 +115,11 @@ _REFUSED = {
     ),
     "deployment_type unknown": (
         {"models": [_model(route=[_route(deployment_type="local")])]},
-        r"deployment_type must be one of: auto, self_hosted, provider_api \(model 'chat', route 1\)",
+        r"deployment_type must be one of: self_hosted, provider_api \(model 'chat', route 1\)",
+    ),
+    "deployment_type auto refused": (
+        {"models": [_model(route=[_route(deployment_type="auto")])]},
+        r"deployment_type must be one of: self_hosted, provider_api \(model 'chat', route 1\)",
     ),
     "embeddings_path whitespace": (
         {"models": [_model(route=[_route(embeddings_path=" \t ")])]},

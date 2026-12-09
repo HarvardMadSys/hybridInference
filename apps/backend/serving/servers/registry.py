@@ -7,12 +7,15 @@ legacy file and environment registration functions remain compatibility APIs.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import logging
 import math
 import re
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -32,12 +35,17 @@ from serving.adapters import (
     OpenAICompatAdapter,
     OpenRouterAdapter,
 )
-from serving.adapters.base import BaseAdapter, validate_admission, validate_deployment_type
+from serving.adapters.base import (
+    BaseAdapter,
+    validate_admission,
+    validate_persisted_deployment_type,
+)
 from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
     MAX_MAP_ENTRIES,
     validate_effort_map,
 )
+from serving.adapters.upstream_limiter import infer_deployment_type
 from serving.config.app_config import cleared_by_admin, config_value
 from serving.config.app_config_registry import static_entry
 from serving.config.lab_machines import LAB_MACHINE_ID_PATTERN, is_valid_machine_id
@@ -131,6 +139,81 @@ class EmbeddingsPathConfigError(RegistryConfigError):
 
 
 _LOCAL_HOSTS = frozenset(("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"))
+_ENGINE_PROVIDERS = frozenset(("vllm", "sglang"))
+_INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".cluster.local")
+
+
+def _is_non_public_or_internal_host(host: str) -> bool:
+    if not host or host in _LOCAL_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith(_INTERNAL_HOST_SUFFIXES)
+    return not ip.is_global or ip.is_multicast
+
+
+def normalize_legacy_catalog_deployment_types(raw_value: str) -> str | None:
+    """Rewrite legacy ``"deployment_type": "auto"`` entries in a JSON catalog document.
+
+    Concrete local hosts become ``"self_hosted"`` and concrete public non-engine
+    URLs become ``"provider_api"``. Templated URLs (``${...}``), non-public/internal
+    hosts, and remote ``vllm``/``sglang`` routes omit ``deployment_type`` so boot
+    infers the classification after variable expansion while keeping
+    ``deployment_type_inferred=True`` for conservative remote-media SSRF checks.
+
+    Returns the rewritten JSON text when at least one route changed, or ``None``
+    when the document is already clean or not valid JSON.
+    """
+    try:
+        doc = json.loads(raw_value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    models = doc.get("models")
+    if not isinstance(models, list):
+        return None
+
+    changed = False
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        routes = model.get("route")
+        if not isinstance(routes, list):
+            continue
+        model_base_url = model.get("base_url")
+        model_provider = model.get("provider")
+        for route in routes:
+            if not isinstance(route, dict) or route.get("deployment_type") != "auto":
+                continue
+            raw_url = route.get("base_url") or model_base_url
+            raw_kind = route.get("kind") or route.get("provider") or model_provider
+            host = ""
+            if isinstance(raw_url, str) and raw_url.strip():
+                try:
+                    host = (urlsplit(raw_url).hostname or "").lower()
+                except ValueError:
+                    host = ""
+            if host in _LOCAL_HOSTS:
+                route["deployment_type"] = "self_hosted"
+            elif (
+                isinstance(raw_url, str)
+                and raw_url.strip()
+                and "${" not in raw_url
+                and not (
+                    isinstance(raw_kind, str) and raw_kind.strip().lower() in _ENGINE_PROVIDERS
+                )
+                and not _is_non_public_or_internal_host(host)
+            ):
+                route["deployment_type"] = "provider_api"
+            else:
+                route.pop("deployment_type", None)
+            changed = True
+
+    if not changed:
+        return None
+    return json.dumps(doc, indent=2)
 
 
 def _make_provider_id(model_id: str, kind: str, base_url: str) -> str:
@@ -487,7 +570,7 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
         raise RegistryConfigError(f"weight must be a number, 0 or more ({where})")
     if "deployment_type" in route:
         try:
-            validate_deployment_type(route["deployment_type"])
+            validate_persisted_deployment_type(route["deployment_type"])
         except ValueError as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
     if "admission" in route:
@@ -1206,10 +1289,19 @@ def register_from_models_document(
             # already, so a missing credential that skips an optional route
             # below can no longer hide one.
             for route_index, r in enumerate(routes, start=1):
-                deployment_type = validate_deployment_type(r.get("deployment_type", "auto"))
+                raw_deployment_type = (
+                    validate_persisted_deployment_type(r["deployment_type"])
+                    if "deployment_type" in r
+                    else None
+                )
                 kind = r.get("kind") or top_cfg.get("provider")
                 raw_base_url = r.get("base_url") or top_cfg.get("base_url")
                 base_url = expand_env(raw_base_url)
+                deployment_type = (
+                    raw_deployment_type
+                    if raw_deployment_type is not None
+                    else infer_deployment_type(base_url)
+                )
                 weight = float(r.get("weight", 1.0))
                 # Optional routes (e.g. a staging canary) degrade gracefully:
                 # when their env-backed key resolves blank we skip just this
@@ -1363,6 +1455,7 @@ def register_from_models_document(
                 adapter_cfg.pop("type", None)
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
+                adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None
                 adapter_cfg["api_key"] = api_key
                 adapter_cfg["api_keys"] = api_keys
                 # Normalize bracket-form openrouter kind to base "openrouter" for the

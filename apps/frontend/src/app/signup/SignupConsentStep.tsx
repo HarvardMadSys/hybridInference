@@ -628,7 +628,7 @@ function ConsoleConfirmations({
             <p>
               {t(
                 'auth.consent.sharing_body_2',
-                'Before public release, we process the data to remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.',
+                'All data will be anonymized before they are used for research or released: we remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.',
               )}
             </p>
             <p>

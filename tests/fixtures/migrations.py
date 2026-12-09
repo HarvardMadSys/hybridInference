@@ -46,6 +46,23 @@ async def upgrade(database: str, revision: str = "head") -> None:
     await asyncio.to_thread(upgrade_sync, database, revision)
 
 
+def downgrade_sync(database: str, revision: str) -> None:
+    """Roll *database* back to *revision*, from synchronous code."""
+    from alembic import command
+
+    from migrations import alembic_config
+
+    command.downgrade(alembic_config(url(database)), revision)
+
+
+async def downgrade(database: str, revision: str) -> None:
+    """Roll *database* back to *revision*.
+
+    Alembic runs its own event loop, so it gets a thread of its own.
+    """
+    await asyncio.to_thread(downgrade_sync, database, revision)
+
+
 @contextlib.asynccontextmanager
 async def connected(database: str) -> AsyncIterator[Any]:
     """An asyncpg connection to *database* on the test server."""

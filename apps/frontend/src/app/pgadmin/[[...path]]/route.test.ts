@@ -19,7 +19,7 @@ type Upstream = (url: string, init: RequestInit) => Response | Promise<Response>
  * FastAPI, `upstream` for pgAdmin; either may be omitted by a test that
  * expects it never to be reached.
  */
-function stubFetch(handlers: { verify?: () => Response | Promise<Response>; upstream?: Upstream }) {
+function stubFetch(handlers: { verify?: Upstream; upstream?: Upstream }) {
   const verify = vi.fn(handlers.verify ?? (() => new Response(null, { status: 500 })));
   const upstream = vi.fn(handlers.upstream ?? (() => new Response('pgadmin', { status: 200 })));
 
@@ -27,7 +27,7 @@ function stubFetch(handlers: { verify?: () => Response | Promise<Response>; upst
     'fetch',
     vi.fn((input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = String(input);
-      return url.includes(VERIFY_URL) ? verify() : upstream(url, init);
+      return url.includes(VERIFY_URL) ? verify(url, init) : upstream(url, init);
     }),
   );
 
@@ -99,6 +99,34 @@ describe('pgAdmin proxy — denial', () => {
 
     expect(response.status).toBe(403);
     expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe('pgAdmin proxy — the admin check', () => {
+  it("asks with the browser's cookie and User-Agent", async () => {
+    const { verify } = stubFetch({ verify: () => new Response(null, { status: 200 }) });
+    const userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) Chrome/131.0';
+
+    await GET(
+      request('/pgadmin/', {
+        cookie: 'refresh_token=admin',
+        headers: { 'user-agent': userAgent },
+      }),
+    );
+
+    expect(verify).toHaveBeenCalledOnce();
+    const headers = new Headers(verify.mock.calls[0][1].headers);
+    expect(headers.get('cookie')).toBe('refresh_token=admin');
+    expect(headers.get('user-agent')).toBe(userAgent);
+  });
+
+  it('sends no User-Agent of its own when the browser sent none', async () => {
+    const { verify } = stubFetch({ verify: () => new Response(null, { status: 200 }) });
+
+    await GET(request('/pgadmin/', { cookie: 'refresh_token=admin' }));
+
+    const headers = new Headers(verify.mock.calls[0][1].headers);
+    expect(headers.has('user-agent')).toBe(false);
   });
 });
 

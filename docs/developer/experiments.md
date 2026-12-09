@@ -21,12 +21,19 @@ Administrators run experiments from **Admin → Experiments**
 ([The Experiments tab](#the-experiments-tab)), or through the
 [Admin API](#admin-api).
 
+Outside researchers propose experiments through the research platform,
+openEval. Their ids start `oe-`, which no experiment created in Admin may use;
+each keeps a stricter policy (only consenting users' requests, no text, one
+named route as the target), and only an administrator starts one. See
+[Research Platform](research-platform.md).
+
 ## Variants
 
 A variant says what the shadow changes, and its `kind` says which part of the
-gateway that is. This release has one kind, `engine`, which serves the shadow
+gateway that is. This release has two kinds. `engine` serves the shadow
 somewhere else: `{"kind": "engine", "target": <target>}`, with one of four
-kinds of target.
+kinds of target. `prompt` also adds text to the shadow's prompt
+([Prompt variants](#prompt-variants)).
 
 | To compare | Target |
 |---|---|
@@ -50,6 +57,77 @@ and circuit alerts by endpoint id, so the target's router would act on the
 users' route. A router target takes no requests to `/v1/messages`, which sends
 each request to one route of its model without a router: a save naming
 `messages` among its `surfaces` is refused, whether or not it runs.
+
+### Prompt variants
+
+A prompt variant adds text to the shadow's prompt, such as "Be concise." after
+the user's message, and sends the shadow to a target as an engine variant
+does. Only the shadow changes: the user's request runs as they sent it, and its
+outcome is what the shadow is compared with.
+
+```json
+{"kind": "prompt",
+ "target": {"mode": "route", "model": "glm-4.6", "route_id": "glm-4.6:candidate"},
+ "system": null,
+ "user": {"at": "end", "text": "Be concise."}}
+```
+
+`system` adds to the system prompt and `user` to the last user message. At
+least one is set, and one that is not is `null`. Each is
+`{"at": "start" | "end", "text": ...}`: 1 to 2,000 characters, not only
+whitespace, added exactly as written. Each API keeps those parts in its own
+place:
+
+| API | `system` adds to | `user` adds to |
+|---|---|---|
+| `chat`, `/completion` | The leading `system` or `developer` messages: `start` the first, `end` the last; a new first `system` message when there is none | The last `user` message |
+| `/v1/completions` | As chat, once its prompt is served as one user message | That message |
+| `responses` | `instructions`, set when there are none | `input` when it is text, else its last `user` message item |
+| `messages` | `system`, set when there is none | The last `user` turn not made only of `tool_result` blocks; text at its `start` goes after those blocks, which must lead the turn |
+
+The last user message is the last one a person wrote, on every API. Answers to
+tool calls are passed over: chat's `tool` messages, Responses'
+`function_call_output` items, and Messages `user` turns made only of
+`tool_result` blocks. A run of tool calls therefore leaves the change on the
+message that started it, and the next message the person writes takes it over.
+
+Text is joined to what is there by a blank line. Content made of parts, such as
+text beside an image, gets the text as a part of its own: `text`, or
+`input_text` for Responses. A sampled request with no place for the change,
+such as one without a user message, is declined as `prompt_not_editable`; it
+is never run with only part of the change. The copy point sizes the shadow's
+prompt with the text added, so a target whose context window it would pass
+declines it as `capability`.
+
+A `system` change gives a request without a system prompt one. A model whose
+chat template takes no system role answers such a shadow with an error, which
+counts against the target like any other; for such a model, change the user
+message instead.
+
+The target follows the rules of an engine target, with one difference. A route
+target on the source model may leave out the `route_id`, for a weighted pick
+among the source's own live routes: the prompts differ, so this is a
+comparison and not an A/A test. Those routes serve users, so a running
+experiment needs `allow_shared_capacity` ([Engine targets](#engine-targets)).
+
+The comparison is the usual one ([Results](#results)). The change shows in
+completion tokens, answer length, latency, cost, identical answers and finish
+reasons. The shadow's `prompt_tokens` include the text it added. Only adding
+text is built: a variant cannot replace or remove part of a prompt, or change
+a parameter such as `temperature`.
+
+Prompt caching can move latency and cost for a reason other than the
+instruction. A request reuses what earlier requests to the same servers cached
+only as far as its prompt matches theirs from the start, and a change ends the
+match where it adds its text. A `user` change moves on with the conversation,
+so a later turn's shadow matches an earlier turn's only up to where the change
+was in that turn: nearly all of it at the `end`, but only up to the changed
+message at the `start`. A shadow with a `system` change matches the other
+shadows of its conversation throughout, but the users' own requests only up to
+where the text is added, which counts on routes the shadows share with users.
+Each arm's
+`cache_read_tokens`, where the provider reports it, is kept in every sample:
+compare them before reading a latency or cost difference as the instruction's.
 
 A row whose `kind` a process does not know is unreadable there and never runs,
 so an older release never runs a variant it only half understands. The design
@@ -192,6 +270,9 @@ message as it does for the user, and a Responses request reads its
 `previous_response_id` history as its owner. What differs is the variant's
 part, and the services the replay is handed, which write nothing of the user's
 (see [What a shadow can change for users](#what-a-shadow-can-change-for-users)).
+A prompt variant's change is made to the shadow's own reading of those bytes,
+after a legacy prompt becomes a chat message; the body the user's request is
+served from is never changed.
 It runs:
 
 - under a request id of its own, `shd_` and 24 hex digits, which the user's
@@ -246,7 +327,8 @@ A sample the gateway does not run is declined, and its row says why:
 |---|---|
 | `target_unavailable` | The target no longer qualifies (see [Engine targets](#engine-targets)), or a router target's router is not running in this process |
 | `rerouted` | A `/v1/messages` request the small-call reroute could send to another model: the reroute is on (`reasoning_small_call_reroute_enabled`), and the request asks a reasoning model for a small answer |
-| `capability` | The target lacks what the request uses: tools, structured output, an input modality, a context window as long as the prompt, or, for a route behind an admission process, which serves only streams, a request that goes upstream as a stream. A target naming no route picks among the routes that have it |
+| `capability` | The target lacks what the request uses: tools, structured output, an input modality, a context window as long as the prompt (with a prompt variant's text added), or, for a route behind an admission process, which serves only streams, a request that goes upstream as a stream. A target naming no route picks among the routes that have it |
+| `prompt_not_editable` | A prompt variant's request has no place for its change: no user message, or a part of the prompt of a shape no API takes |
 | `backoff` | The target is backing off: a shadow to it timed out, failed to connect or lost its connection, reported an error in its stream, answered 429 or 5xx, or found no capacity. The wait is 30 seconds, doubling to 15 minutes; a shadow that succeeds ends it |
 | `daily_budget`, `daily_requests` | The experiment reached a daily cap |
 | `global_cap`, `experiment_cap`, `target_cap` | Enough shadows are running already: in this process, of this experiment, or to this shared-capacity target |
@@ -259,7 +341,7 @@ A shadow that ran ends with one of these statuses:
 | `error` | It failed: with an HTTP status (`error_class` `http_<code>`), a broken connection, or an error in its stream |
 | `timeout` | It ran past `timeout_s`, or its upstream timed out |
 | `no_capacity` | Nothing reached the target: no free upstream slot or key, an engine declining it, every circuit open |
-| `not_sent` | The gateway would not send it, for a reason of the request's own: its media, or keys kept for roles above its caller's. The target is not backed off |
+| `not_sent` | The gateway would not send it, for a reason of the request's own: its media, keys kept for roles above its caller's, or a prompt with no place for a prompt variant's change (`prompt_not_editable`). The target is not backed off |
 | `cancelled` | The gateway stopped it; `error_class` says why: `experiment_stopped`, `experiment_expired`, `experiment_deleted`, `experiments_off`, `config_stale`, `draining` or `shutdown` |
 
 Shadows stop within about a second when their experiment is stopped, expires
@@ -362,7 +444,9 @@ request's own row.
 The prompt and both answers are kept only when the experiment sets
 `store_text` and the deployment stores full content (`DB_STORE_FULL_CONTENT`),
 bounded as request logs are. Otherwise each answer keeps its length and a keyed
-hash, enough to count identical answers. Rows are deleted after
+hash, enough to count identical answers. The prompt a prompt variant's sample
+keeps is the user's, as they sent it; its shadow's was that prompt with the
+version's change. Rows are deleted after
 `experiments_retention_days`; deleting an experiment deletes its results, and
 an hourly job removes any left behind an hour later. An account's permanent
 deletion removes the rows that name it.
@@ -401,24 +485,26 @@ gateway cannot read is listed above the experiments, to be deleted.
 
 The editor groups the fields: the experiment; what is copied and what its
 shadow changes (the source model, the kind, where shadows go and the target);
-sampling; which requests, the APIs among them; caps; and running. **Engine**
-is the only kind so far. The route picker offers every route of the target
-model, weight-`0` and staging routes included, and says which are disabled and
-which serve users. For a router target, the editor names a route whose
-endpoint id a route of a model users reach also has, which the gateway refuses
-(see [Engine targets](#engine-targets)), and leaves the Messages API unchecked,
-since a router target takes none of its requests; a new experiment copies
-every API its target serves. An API the console does not know,
-saved through a newer gateway, is kept as it is. The editor checks what it can
-before saving, and shows the gateway's reason when a save is refused. A save
-that runs more, or elsewhere, asks for your password, or the code or single
-sign-on your account confirms with, as described under
-[Starting and stopping](#starting-and-stopping). When another administrator
-saved the experiment since you opened it, your changes are kept: saving again
-replaces their version, or **Load the stored experiment** starts again from
-it. An experiment deleted while you edit it is created again from your
-changes. Starting an expired experiment opens the editor, to set a new expiry
-first.
+sampling; which requests, the APIs among them; caps; and running. The kind is
+**Engine** or **Prompt**. A prompt variant adds a section for the text to add
+to the system prompt and to the last user message, each at its start or its
+end; the table shows that text beside the target, and starting the experiment
+shows it in full, with a note when a researcher wrote it. The route picker
+offers every route of the target model, weight-`0` and staging routes included,
+and says which are disabled and which serve users. For a router target, the
+editor names a route whose endpoint id a route of a model users reach also has,
+which the gateway refuses (see [Engine targets](#engine-targets)), and leaves
+the Messages API unchecked, since a router target takes none of its requests; a
+new experiment copies every API its target serves. An API the console does not
+know, saved through a newer gateway, is kept as it is. The editor checks what
+it can before saving, and shows the gateway's reason when a save is refused. A
+save that runs more, or elsewhere, asks for your password, or the code or
+single sign-on your account confirms with, as described under [Starting and
+stopping](#starting-and-stopping). When another administrator saved the
+experiment since you opened it, your changes are kept: saving again replaces
+their version, or **Load the stored experiment** starts again from it. An
+experiment deleted while you edit it is created again from your changes.
+Starting an expired experiment opens the editor, to set a new expiry first.
 
 **Results** shows one experiment at a time. Its picker lists every stored
 experiment, stopped and expired ones included: running ones first, then the
@@ -451,6 +537,8 @@ view; each experiment's **Results** opens its own.
   take is declined as `rerouted`, and a router target takes no Messages
   requests.
 - A staging target keeps what it is sent, under its own account.
+- A prompt variant only adds text, to the system prompt or the last user
+  message; nothing replaces or removes part of a prompt.
 
 ## Admin API
 

@@ -187,6 +187,337 @@ class _HangingManagedTestRouter(_ManagedTestRouter):
         await asyncio.Event().wait()
 
 
+def _register_nimbus_model(client, route_table):
+    services = client.app.state.services
+    model_id = "catalog/demo"
+    engine, cloud = [
+        _compat_adapter(
+            model_id=model_id,
+            provider="chutes",
+            endpoint_id=name,
+            base_url=f"https://{name}.example/v1",
+            provider_model_id="demo",
+        )
+        for name in ("engine", "cloud")
+    ]
+    engine.config.admission = "nimbus"
+    engine.config.deployment_type = "self_hosted"
+    route_table.register_route(model_id, [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            model_id: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+            },
+        },
+        shared_fixed_router=route_table,
+    )
+    services.model_router_registry = registry
+    return model_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "provider"), [("quota", "chutes"), ("concurrency", "featherless")]
+)
+async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route_type, provider):
+    client, op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    owner = services.model_router_registry.get_router(model_id)
+    inner = owner.cloud_routewise_router
+    await provider_routes._start_restored_routewise_routers(services)
+    try:
+        assert services.managed_routers == [owner]
+        assert inner._operational_store is op_store
+        route_url = f"/admin/routing/provider-routes/{model_id}"
+        before = (await client.get(route_url, headers=AUTH)).json()
+        assert before["strategy"] == "nimbus"
+        local_row, cloud_row = before["routes"]
+        assert (local_row["self_hosted"], local_row["admission"]) == (True, "nimbus")
+        assert (cloud_row["self_hosted"], cloud_row["admission"]) == (False, None)
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "example-key")
+        added = await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": route_type,
+                f"{route_type}_limit": 10,
+                "upstream_provider": provider,
+                "base_url": provider_routes._target_for_provider(provider).default_base_url,
+                "provider_model_id": "demo",
+            },
+        )
+        assert added.status_code == 200, added.text
+        row = added.json()
+        assert row["admission"] is None
+        assert row["route_type"] == route_type
+        assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
+        if route_type == "quota":
+            assert next(iter(inner.quota_pools.values())).consume()
+            listed = (await client.get(route_url, headers=AUTH)).json()
+            quota = next(r for r in listed["routes"] if r["route_type"] == "quota")
+            assert quota["quota_remaining"] == 9
+        else:
+            assert row["concurrency_limit"] == 10
+    finally:
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_nimbus_refuses_to_add_a_bare_engine(admin_client, monkeypatch):
+    client, op_store, route_table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    response = await client.post(
+        f"/admin/routing/provider-route-candidates/{model_id}",
+        headers=AUTH,
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "quota",
+            "quota_limit": 10,
+            "upstream_provider": "chutes",
+            "base_url": provider_routes._target_for_provider("chutes").default_base_url,
+            "deployment_type": "self_hosted",
+            "provider_model_id": "demo",
+        },
+    )
+    assert response.status_code == 422
+    assert "must declare Nimbus admission" in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    assert len(route_table.routes[model_id].adapters) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_id", "deployment_type", "expected_detail"),
+    [
+        ("engine", "auto", None),
+        ("engine", "provider_api", "Nimbus admission"),
+        ("cloud", "self_hosted", "Nimbus admission"),
+    ],
+)
+async def test_nimbus_rejects_mismatched_deployment_on_edit_and_restore(
+    admin_client, monkeypatch, route_id, deployment_type, expected_detail
+):
+    client, op_store, route_table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, route_table)
+    baseline = list(route_table.routes[model_id].adapters)
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    target = {
+        "provider": "chutes",
+        "provider_model_id": "demo",
+        "base_url": f"https://{route_id}.example/v1",
+        "deployment_type": deployment_type,
+    }
+    response = await client.put(
+        f"/admin/routing/provider-routes/{model_id}/{route_id}", json=target, headers=AUTH
+    )
+    assert response.status_code == 422
+    if expected_detail is not None:
+        assert expected_detail in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    op_store.list_all_provider_route_configs.return_value = [
+        {"model_id": model_id, "route_id": route_id, **target},
+    ]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    assert route_table.routes[model_id].adapters == baseline
+
+
+@pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
+@pytest.mark.parametrize("route_type", ["quota", "concurrency"])
+def test_engine_admission_excludes_routewise_resources(strategy, route_type):
+    with pytest.raises(HTTPException, match="Nimbus admission") as exc:
+        provider_routes._validate_route_type_for_strategy(route_type, strategy, admission="nimbus")
+    assert exc.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_nimbus_rejects_removing_last_admission_route_and_multimodal_capability(admin_client):
+    client, op_store, route_table, _, _ = admin_client
+    _RouteStateTable(client, op_store, route_table)
+    model_id = _register_nimbus_model(client, route_table)
+
+    delete_resp = await client.post(
+        f"/admin/routing/provider-route-removals/{model_id}/engine",
+        headers=AUTH,
+    )
+    assert delete_resp.status_code == 409
+    assert "last enabled Nimbus admission route" in delete_resp.json()["detail"]
+
+    disable_resp = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": True},
+        headers=AUTH,
+    )
+    assert disable_resp.status_code == 409
+    assert "last enabled Nimbus admission route" in disable_resp.json()["detail"]
+
+    cap_resp = await client.put(
+        f"/admin/routing/provider-route-capabilities/{model_id}/engine",
+        json={**RUNTIME_CAPABILITIES, "input_modalities": ["text", "image"]},
+        headers=AUTH,
+    )
+    assert cap_resp.status_code == 422
+    assert "text input" in cap_resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_nimbus_invalid_multiworker_cloud_candidate_rolls_back_and_keeps_healthy_cloud(
+    admin_client, monkeypatch
+):
+    client, op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+    owner = services.model_router_registry.get_router(model_id)
+    inner = owner.cloud_routewise_router
+    before_endpoints = {c.endpoint_id for c in inner.route_candidates[model_id]}
+    assert len(before_endpoints) == 1
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    monkeypatch.setenv("FEATHERLESS_API_KEY", "example-key")
+    with pytest.raises(RuntimeError, match="single backend worker"):
+        await client.post(
+            f"/admin/routing/provider-route-candidates/{model_id}",
+            headers=AUTH,
+            json={
+                "capabilities": RUNTIME_CAPABILITIES,
+                "route_type": "concurrency",
+                "concurrency_limit": 4,
+                "upstream_provider": "featherless",
+                "base_url": provider_routes._target_for_provider("featherless").default_base_url,
+                "provider_model_id": "demo",
+            },
+        )
+
+    op_store.delete_provider_route_candidate.assert_awaited_once()
+    assert {c.endpoint_id for c in inner.route_candidates[model_id]} == before_endpoints
+    assert len(route_table.routes[model_id].adapters) == 2
+
+
+@pytest.mark.asyncio
+async def test_nimbus_model_can_switch_live_to_routewise_fixed_and_back(admin_client):
+    """Catalog nimbus models can switch live to routewise -> fixed -> nimbus without restart."""
+    from routing.nimbus import NimbusRouter
+    from serving.servers.routewise_compat import RouteWiseRouter
+
+    client, op_store, route_table, _, _ = admin_client
+    _RouteStateTable(client, op_store, route_table)
+    services = client.app.state.services
+    model_id = _register_nimbus_model(client, route_table)
+
+    # 1. Switch nimbus -> routewise (Run 1: RouteWise only), then disable local engine.
+    to_rw = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "routewise"},
+        headers=AUTH,
+    )
+    assert to_rw.status_code == 200, to_rw.text
+    rw_body = to_rw.json()
+    assert rw_body["strategy"] == "routewise"
+    assert rw_body["configured_strategy"] == "nimbus"
+    assert all(r["configured_strategy"] == "nimbus" for r in rw_body["routes"])
+    assert isinstance(services.model_router_registry.get_router(model_id), RouteWiseRouter)
+
+    disable_local = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": True},
+        headers=AUTH,
+    )
+    assert disable_local.status_code == 200, disable_local.text
+
+    # 2. Switch routewise -> fixed (Run 2: OpenRouter default baseline).
+    to_fixed = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "fixed"},
+        headers=AUTH,
+    )
+    assert to_fixed.status_code == 200, to_fixed.text
+    assert to_fixed.json()["strategy"] == "fixed"
+    assert to_fixed.json()["configured_strategy"] == "nimbus"
+
+    # 3. Switching back to nimbus while local admission route is still disabled returns 409.
+    premature_nimbus = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "nimbus"},
+        headers=AUTH,
+    )
+    assert premature_nimbus.status_code == 409
+    assert "Nimbus admission route" in premature_nimbus.json()["detail"]
+
+    # 4. Re-enable local admission route and switch back to nimbus cleanly.
+    enable_local = await client.patch(
+        f"/admin/routing/provider-route-states/{model_id}/engine",
+        json={"disabled": False},
+        headers=AUTH,
+    )
+    assert enable_local.status_code == 200, enable_local.text
+
+    back_to_nimbus = await client.patch(
+        f"/admin/routing/provider-route-strategies/{model_id}",
+        json={"strategy": "nimbus"},
+        headers=AUTH,
+    )
+    assert back_to_nimbus.status_code == 200, back_to_nimbus.text
+    assert back_to_nimbus.json()["strategy"] == "nimbus"
+    restored_router = services.model_router_registry.get_router(model_id)
+    assert isinstance(restored_router, NimbusRouter)
+    op_store.delete_setting.assert_awaited_with(f"model_router_strategy:{model_id}")
+    await restored_router.stop()
+
+
+@pytest.mark.asyncio
+async def test_stored_strategy_change_reverts_when_multiple_models_share_fixed_override(
+    admin_client,
+):
+    """Reverting one model to catalog nimbus works even while another model stays overridden to fixed."""
+    client, _op_store, route_table, _, _ = admin_client
+    services = client.app.state.services
+    model_a = "catalog/demo-a"
+    model_b = "catalog/demo-b"
+    for mid in (model_a, model_b):
+        engine = _compat_adapter(
+            model_id=mid,
+            provider="chutes",
+            endpoint_id=f"{mid}:engine",
+            base_url=f"https://{mid.replace('/', '-')}-engine.example/v1",
+            provider_model_id="demo",
+        )
+        engine.config.admission = "nimbus"
+        engine.config.deployment_type = "self_hosted"
+        cloud = _compat_adapter(
+            model_id=mid,
+            provider="chutes",
+            endpoint_id=f"{mid}:cloud",
+            base_url=f"https://{mid.replace('/', '-')}-cloud.example/v1",
+            provider_model_id="demo",
+        )
+        route_table.register_route(mid, [(engine, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        models_config={
+            mid: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.1}},
+            }
+            for mid in (model_a, model_b)
+        },
+        shared_fixed_router=route_table,
+    )
+    services.model_router_registry = registry
+    # Override both models onto the shared FixedRouter.
+    for mid in (model_a, model_b):
+        change = registry.prepare_router_strategy_change(mid, "fixed")
+        registry.commit_router_strategy_change(change)
+
+    # Clearing model_a's stored override must still signal revert to "nimbus".
+    assert provider_routes._stored_strategy_change(services, model_a, None) == "nimbus"
+    assert provider_routes._stored_strategy_change(services, model_b, "fixed") is None
+
+
 @pytest.mark.asyncio
 async def test_get_provider_routes_lists_routewise_candidates(admin_client, monkeypatch):
     client, _op_store, _router, fake_routewise, _verify_mock = admin_client
@@ -1185,7 +1516,8 @@ async def test_put_provider_route_updates_upstream_and_preserves_route_semantics
         8000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
@@ -1294,7 +1626,8 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
         8000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     retargeted_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert retargeted_adapter.config.provider == "chutes"
@@ -1358,7 +1691,8 @@ async def test_put_provider_route_persists_effective_quota_when_payload_omits_li
         5000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
@@ -1430,7 +1764,8 @@ async def test_put_provider_route_updates_concurrency_limit_for_concurrency_over
         None,
         3,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[1][0]
@@ -1496,7 +1831,8 @@ async def test_put_provider_route_allows_openrouter_pin_matching_route_provider(
         5000,
         None,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
 
     updated_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
@@ -1878,7 +2214,8 @@ async def test_post_provider_route_candidate_adds_runtime_route(admin_client):
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -1936,7 +2273,8 @@ async def test_post_provider_route_candidate_adds_direct_minimax_route(admin_cli
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -2130,7 +2468,8 @@ async def test_post_provider_route_candidate_adds_openrouter_concurrency_route(a
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -2216,10 +2555,14 @@ class _CandidateTable:
         pricing,
         capabilities,
         updated_by,
-        deployment_type="auto",
+        deployment_type=None,
         endpoint_id=None,
+        deployment_type_inferred=False,
     ) -> None:
         stored = self.rows.get((model_id, route_id), {})
+        resolved_deployment, resolved_inferred = provider_routes.resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         self.rows[(model_id, route_id)] = {
             "model_id": model_id,
             "route_id": route_id,
@@ -2236,7 +2579,8 @@ class _CandidateTable:
             "capabilities": (
                 json.dumps(capabilities) if capabilities is not None else stored.get("capabilities")
             ),
-            "deployment_type": deployment_type,
+            "deployment_type": resolved_deployment,
+            "deployment_type_inferred": resolved_inferred,
             "endpoint_id": endpoint_id,
             "created_at": stored.get("created_at", NOW),
             "updated_at": self._now(),
@@ -2261,10 +2605,14 @@ class _CandidateTable:
         endpoint_id,
         previous_endpoint_id,
         updated_by,
+        deployment_type_inferred=False,
     ):
         row = self.rows.get((model_id, route_id))
         if row is None or row["updated_at"] != expected_updated_at:
             return None
+        resolved_deployment, resolved_inferred = provider_routes.resolve_deployment_classification(
+            deployment_type, base_url, inferred=deployment_type_inferred
+        )
         row.update(
             provider=provider,
             openrouter_sort=openrouter_sort,
@@ -2274,7 +2622,8 @@ class _CandidateTable:
             quota_limit=quota_limit,
             concurrency_limit=concurrency_limit,
             pricing=json.dumps(pricing) if pricing is not None else None,
-            deployment_type=deployment_type,
+            deployment_type=resolved_deployment,
+            deployment_type_inferred=resolved_inferred,
             endpoint_id=endpoint_id,
             updated_at=self._now(),
             updated_by=updated_by,
@@ -2610,7 +2959,7 @@ async def test_runtime_route_edit_resets_deployment_type_when_it_moves(admin_cli
     response = await _patch_candidate(client, MINIMAX_ROUTE_ID, OPENROUTER_PARASAIL_TARGET)
 
     assert response.status_code == 200, response.text
-    assert response.json()["deployment_type"] == "auto"
+    assert response.json()["deployment_type"] == "provider_api"
 
 
 @pytest.mark.asyncio
@@ -3027,7 +3376,7 @@ async def test_post_provider_route_candidate_rejects_resource_route_for_fixed_mo
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise strategy"
+    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3338,7 +3687,8 @@ async def test_post_provider_route_model_creates_runtime_model(admin_client):
         RUNTIME_PRICING,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     op_store.set_setting.assert_has_awaits(
         [
@@ -3787,7 +4137,8 @@ async def test_post_provider_route_model_creates_openrouter_concurrency_model(ad
         RUNTIME_PRICING,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -3860,7 +4211,7 @@ async def test_post_provider_route_model_rejects_resource_route_for_fixed_strate
     )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"] == "concurrency routes require routewise strategy"
+    assert response.json()["detail"] == "concurrency routes require routewise or nimbus strategy"
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     verify_mock.assert_not_awaited()
 
@@ -3933,7 +4284,8 @@ async def test_post_provider_route_candidate_persists_pricing_for_runtime_model(
         RUNTIME_PRICING,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     runtime_adapter = route_executor.routes["deepseek-v4-flash"].raw_adapters[-1][0]
     assert runtime_adapter.config.pricing == RUNTIME_PRICING
@@ -5222,7 +5574,8 @@ async def test_post_provider_route_candidate_adds_openrouter_sort_policy(admin_c
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -5287,7 +5640,8 @@ async def test_post_provider_route_candidate_prices_pinned_openrouter_with_sort(
         None,
         RUNTIME_CAPABILITIES,
         "admin-token",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
     )
     verify_mock.assert_awaited_once()
 
@@ -6397,6 +6751,7 @@ async def test_provider_route_restore_refresh_failure_keeps_override_without_key
         2,
         "127.0.0.1",
         deployment_type=None,
+        deployment_type_inferred=False,
     )
 
 
@@ -6534,7 +6889,8 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         None,
         None,
         "seed-admin",
-        deployment_type="auto",
+        deployment_type="provider_api",
+        deployment_type_inferred=True,
         endpoint_id=None,
     )
     op_store.upsert_provider_route_config.assert_awaited_once_with(
@@ -6549,6 +6905,7 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         None,
         "seed-admin",
         deployment_type=None,
+        deployment_type_inferred=False,
     )
 
 
@@ -7103,7 +7460,8 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
     assert response.json()["deployment_type"] == "self_hosted"
     assert response.json()["endpoint_id"] == original_endpoint
     assert op_store.upsert_provider_route_config.await_args.kwargs == {
-        "deployment_type": "self_hosted"
+        "deployment_type": "self_hosted",
+        "deployment_type_inferred": False,
     }
     updated = route.raw_adapters[1][0]
     assert updated.config.deployment_type == "self_hosted"
@@ -7146,13 +7504,20 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
     await apply_persisted_provider_route_configs(client.app.state.services, op_store)
     assert route.raw_adapters[1][0].config.deployment_type == "self_hosted"
 
-    # Explicit auto is a real reset, distinct from an omitted legacy field.
+    # "auto" is no longer accepted as a persisted deployment_type.
     payload["deployment_type"] = "auto"
     response = await client.put(
         f"/admin/routing/provider-routes/{path}", json=payload, headers=AUTH
     )
+    assert response.status_code == 422
+
+    # Explicit provider_api switches the route back from self_hosted.
+    payload["deployment_type"] = "provider_api"
+    response = await client.put(
+        f"/admin/routing/provider-routes/{path}", json=payload, headers=AUTH
+    )
     assert response.status_code == 200, response.text
-    assert response.json()["deployment_type"] == "auto"
+    assert response.json()["deployment_type"] == "provider_api"
 
 
 @pytest.mark.asyncio
@@ -7221,11 +7586,11 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
         headers=AUTH,
     )
     assert response.status_code == 200, response.text
-    assert response.json()["deployment_type"] == "auto"
+    assert response.json()["deployment_type"] == "provider_api"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["local", "", True, 1])
+@pytest.mark.parametrize("value", ["auto", "local", "", True, 1])
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(
@@ -7271,10 +7636,10 @@ async def test_deployment_edit_still_validates_a_new_target(admin_client, base_u
 @pytest.mark.parametrize(
     ("provider", "base_url", "declared_type", "expected_type", "persisted_type"),
     [
-        ("featherless", "https://api.featherless.ai/v2", None, "auto", "auto"),
-        ("openrouter", "https://openrouter.ai/api/v1", None, "auto", "auto"),
+        ("featherless", "https://api.featherless.ai/v2", None, "provider_api", "provider_api"),
+        ("openrouter", "https://openrouter.ai/api/v1", None, "provider_api", "provider_api"),
         ("openrouter", "https://openrouter.ai/api/v1", "self_hosted", "self_hosted", "self_hosted"),
-        # Unmoved and undeclared: the row keeps following the models.yaml value.
+        # Unmoved and undeclared: the row keeps following the model catalog value.
         ("featherless", "api.featherless.ai/v1/", None, "self_hosted", None),
     ],
 )
@@ -7302,7 +7667,8 @@ async def test_moving_route_does_not_inherit_old_endpoint_deployment_type(
     assert response.json()["deployment_type"] == expected_type
     assert verify_mock.await_args.args[0].adapter.config.deployment_type == expected_type
     assert op_store.upsert_provider_route_config.await_args.kwargs == {
-        "deployment_type": persisted_type
+        "deployment_type": persisted_type,
+        "deployment_type_inferred": declared_type is None and persisted_type is not None,
     }
 
     # A pre-migration DB override also omitted ownership. Replay it over the
@@ -7415,7 +7781,7 @@ async def test_route_list_reports_an_override_that_failed_to_apply(admin_client)
     assert listed["source"] == "override"
     assert listed["override_applied"] is False
     assert listed["base_url"] == "http://10.0.0.6:8000/v1"
-    assert listed["deployment_type"] == "auto"
+    assert listed["deployment_type"] == "provider_api"
     assert listed["concurrency_limit"] == 1
 
 
@@ -7505,8 +7871,119 @@ async def test_route_update_audit_records_deployment_type(admin_client):
     audit = provider_routes.log_admin_action.await_args.kwargs
     action, details = audit["action"], audit["details"]
     assert action == "routing.provider_routes.update"
-    assert details["old_deployment_type"] == "auto"
+    assert details["old_deployment_type"] == "provider_api"
     assert details["deployment_type"] == "self_hosted"
+
+
+@pytest.mark.asyncio
+async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_protection(
+    admin_client, monkeypatch
+):
+    """Admin API routes that omit deployment_type keep conservative remote-media SSRF checks."""
+    client, op_store, executor, _routewise, _verify_mock = admin_client
+    table = _CandidateTable(op_store)
+    monkeypatch.setitem(
+        provider_routes.PROVIDER_TARGETS,
+        "vllm",
+        provider_routes.ProviderTarget(
+            provider="vllm",
+            label="vLLM",
+            kind="vllm",
+            key_provider="vllm",
+            default_base_url="https://203.0.113.9:8000/v1",
+        ),
+    )
+    monkeypatch.setattr(provider_routes, "_keys_go_to", lambda _prepared: True)
+    op_store.list_provider_keys_full.return_value = ["vllm-db-key-1234567890"]
+    route = executor.routes["minimax-fast"]
+    original_entries = list(route.raw_adapters)
+
+    # 1. Creating a remote vllm candidate without deployment_type marks it inferred and SSRF-safe.
+    create = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "vllm",
+            "base_url": "https://203.0.113.9:8000/v1",
+            "provider_model_id": "served-vllm",
+            "weight": 1.0,
+        },
+        headers=AUTH,
+    )
+    assert create.status_code == 200, create.text
+    route_id = create.json()["route_id"]
+    assert create.json()["deployment_type"] == "provider_api"
+    created_adapter = route.raw_adapters[-1][0]
+    assert created_adapter.config.deployment_type == "provider_api"
+    assert created_adapter.config.deployment_type_inferred is True
+    assert await created_adapter._engine_reads_our_network() is True
+    assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is True
+
+    # Boot restore preserves deployment_type_inferred=True and SSRF protection.
+    route.raw_adapters[:] = original_entries
+    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
+    restored_candidate = route.raw_adapters[-1][0]
+    assert restored_candidate.config.deployment_type == "provider_api"
+    assert restored_candidate.config.deployment_type_inferred is True
+    assert await restored_candidate._engine_reads_our_network() is True
+
+    # 2. Moving that candidate to a LAN host without declaring deployment_type stays SSRF-safe.
+    moved = await client.patch(
+        f"/admin/routing/provider-route-candidates/minimax-fast/{route_id}",
+        json={
+            "upstream_provider": "minimax",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "provider_model_id": "served-lan",
+        },
+        headers=AUTH,
+    )
+    assert moved.status_code == 200, moved.text
+    moved_adapter = route.raw_adapters[-1][0]
+    assert moved_adapter.config.deployment_type == "provider_api"
+    assert moved_adapter.config.deployment_type_inferred is True
+    assert await moved_adapter._engine_reads_our_network() is True
+    assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is True
+
+    # 3. Explicitly declaring provider_api opts out of remote-media inlining for a LAN proxy.
+    explicit = await client.patch(
+        f"/admin/routing/provider-route-candidates/minimax-fast/{route_id}",
+        json={"deployment_type": "provider_api"},
+        headers=AUTH,
+    )
+    assert explicit.status_code == 200, explicit.text
+    explicit_adapter = route.raw_adapters[-1][0]
+    assert explicit_adapter.config.deployment_type == "provider_api"
+    assert explicit_adapter.config.deployment_type_inferred is False
+    assert await explicit_adapter._engine_reads_our_network() is False
+    assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is False
+
+    # 4. Moving a config route override to a LAN host without declaring deployment_type stays safe.
+    override_resp = await client.put(
+        "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
+        json={
+            "upstream_provider": "featherless",
+            "base_url": "http://10.0.0.6:8000/v1",
+            "provider_model_id": "MiniMaxAI/MiniMax-M2.5",
+        },
+        headers=AUTH,
+    )
+    assert override_resp.status_code == 200, override_resp.text
+    override_adapter = route.raw_adapters[1][0]
+    assert override_adapter.config.deployment_type == "provider_api"
+    assert override_adapter.config.deployment_type_inferred is True
+    assert await override_adapter._engine_reads_our_network() is True
+    persisted_override = _persisted_route_config(op_store)
+    assert persisted_override["deployment_type"] == "provider_api"
+    assert persisted_override["deployment_type_inferred"] is True
+
+    route.raw_adapters[1] = original_entries[1]
+    op_store.list_all_provider_route_configs.return_value = [persisted_override]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    reloaded_override = route.raw_adapters[1][0]
+    assert reloaded_override.config.deployment_type == "provider_api"
+    assert reloaded_override.config.deployment_type_inferred is True
+    assert await reloaded_override._engine_reads_our_network() is True
 
 
 # ---------------------------------------------------------------------------

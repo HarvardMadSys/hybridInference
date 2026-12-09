@@ -177,10 +177,11 @@ async def _admin_read(gw: Gateway, headers: dict):
     return await gw.client.get("/admin/audit-log/actions", headers=headers)
 
 
-async def _open_model(gw: Gateway, headers: dict):
-    return await gw.client.patch(
-        f"/admin/models/{MODEL}/visibility", headers=headers, json={"required_role": "free"}
-    )
+async def _open_model(gw: Gateway, headers: dict, *, password: str | None = None):
+    body: dict[str, Any] = {"required_role": "free"}
+    if password is not None:
+        body["password"] = password
+    return await gw.client.patch(f"/admin/models/{MODEL}/visibility", headers=headers, json=body)
 
 
 # --- adding an authenticator -------------------------------------------------
@@ -507,15 +508,24 @@ async def test_each_further_run_of_wrong_codes_is_held_off_for_longer(gateway):
 
 @pytest.mark.asyncio
 async def test_nothing_changes_while_the_deployment_does_not_require_it(gateway):
-    """The default: an administrator session and the admin token work as before."""
+    """The default: an administrator session and the admin token work as before.
+
+    Changing who may use a model is confirmed by the signed-in administrator (by
+    password: this account has no authenticator), which the admin token cannot
+    give. The token still reaches the route as a writer, not as a reader.
+    """
     headers = gateway.sign_in(ADMIN)
 
     assert (await _admin_read(gateway, headers)).status_code == 200
     # The check itself is skipped, not passed: no extra lookup per request.
     gateway.store.get_session_two_factor.assert_not_awaited()
-    assert (await _open_model(gateway, headers)).status_code == 200
+    assert (await _open_model(gateway, headers, password=PASSWORD)).status_code == 200
     token = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-    assert (await _open_model(gateway, token)).status_code == 200
+    assert (await _admin_read(gateway, token)).status_code == 200
+    refused = await _open_model(gateway, token, password=PASSWORD)
+    assert refused.status_code == 403
+    assert "admin token cannot confirm" in refused.json()["detail"]
+    assert "read-only" not in refused.json()["detail"]
 
 
 @pytest.mark.asyncio

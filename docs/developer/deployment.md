@@ -483,10 +483,11 @@ arrived on. Counts marked `(capped)` are lower bounds.
 **Admin → Settings → Alerts** has two controls, neither of which changes
 `ALERT_RULES`. **Alert Notifications** snoozes every alert for up to 24 hours
 (the admin API accepts up to seven days). **Alert Types** mutes one type, such
-as `auth_ip_blocked`, for an hour, a day, a week or until unmuted. Mutes are
-stored in the database and reach every process within seconds. An incident that
-opens while muted or snoozed closes without a recovery message; one posted
-before still gets its recovery.
+as `auth_ip_blocked`, for an hour, a day, a week or until unmuted; the two
+administrator-activity types below take a mute of at most a day, which the
+signed-in administrator confirms. Mutes are stored in the database and reach
+every process within seconds. An incident that opens while muted or snoozed
+closes without a recovery message; one posted before still gets its recovery.
 
 ### Administrator activity
 
@@ -501,8 +502,9 @@ and sends up to two cards, each an alert type you can mute on its own:
   account has not signed in from is marked as such, because a stolen session
   cookie looks like that.
 - **Dangerous administrator actions** (`admin_dangerous_action`): deleting an
-  account, removing an account's authenticator or disconnecting its single
-  sign-on identity, creating a service account or rotating its API key,
+  account, removing an account's authenticator or mobile number or
+  disconnecting its single sign-on identity, creating a service account or
+  rotating its API key,
   revealing an API key, exporting request logs or reading a batch's prompts,
   downloading or restoring
   a configuration backup, adding, removing or changing provider keys and
@@ -513,8 +515,9 @@ and sends up to two cards, each an alert type you can mute on its own:
   decides where alerts go, who may sign in or sign up, or which client
   addresses the backend believes, or any secret setting, counts too, and so
   does an administrator changing how its own account signs in: setting up or
-  removing an authenticator, making new recovery codes or connecting a single
-  sign-on identity. Refused attempts are listed as well.
+  removing an authenticator, making new recovery codes, connecting a single
+  sign-on identity, or adding or removing a mobile number. Refused attempts are
+  listed as well.
 
 Administrators are the accounts with the admin role; an internal account
 cannot open Admin, so it is not watched. An address is an IPv4 address or an
@@ -525,8 +528,10 @@ Each finding is reported once. When a card is delivered, the backend writes an
 `admin_activity.alerted` row to the audit log saying how far it covered, and
 the next check starts there, whichever replica runs it. A card that is not
 delivered, because the channel refused it or alerts are snoozed, goes out with
-the next check's findings, for up to seven days. A muted type is recorded as
-handled without a card. The first check covers the hour before it and records
+the next check's findings, for up to seven days. A muted type is held the same
+way: its findings go out with the first check after the mute ends. Muting one
+takes at most 24 hours and the signed-in administrator's confirmation, which
+`ADMIN_TOKEN` cannot give. The first check covers the hour before it and records
 an `admin_activity.started` row.
 
 The check reads nothing while no notification channel is set. It needs the
@@ -643,6 +648,12 @@ python ops/admin/create_admin.py --email you@example.com
 It reads the `DB_*` settings from `.env` and prompts for the password when you
 omit `--password`. Any account created this way also completes first-run setup.
 
+Promoting an existing account shows the account and asks you to type its
+address (`--yes` skips the question). A promoted account keeps the password its
+owner chose, so the script refuses an account whose address was never verified,
+or that is not active, such as one waiting for approval. Pass
+`--promote-unverified` only for an account you know is yours.
+
 ### Resetting a forgotten password
 
 The setup administrator has no email, so reset its password where the backend
@@ -709,8 +720,8 @@ a six-digit code. It gets ten recovery codes, shown once.
 administrator access. It is read from the environment only, so an administrator
 session cannot switch it off. With it on:
 
-- a console session reaches the Admin API only after giving a code, and again
-  when it appears in a different kind of client;
+- a console session reaches the Admin API and pgAdmin only after giving a
+  code, and again when it appears in a different kind of client;
 - an administrator without an authenticator has no administrator access until
   they add one, and only an account with one can be given the `admin` role;
 - `ADMIN_TOKEN` is read-only, so move automation that writes with it first.
@@ -806,7 +817,9 @@ takes precedence. With any other C library the backend changes nothing.
 `Too many authentication failures from this IP. Temporarily blocked.` is the
 gateway's own abuse defense. A source with `AUTH_FAILURE_BLOCK_THRESHOLD`
 failed authentications within `AUTH_FAILURE_BLOCK_WINDOW_SEC` (200 in a day by
-default) is refused for `AUTH_FAILURE_BLOCK_DURATION_SEC` (a day).
+default) is refused for `AUTH_FAILURE_BLOCK_DURATION_SEC` (a day). A wrong
+`ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` or `OPENINFRA_INGEST_TOKEN` is a
+failed authentication too.
 
 It usually hits a caller you own whose key was rotated or revoked. The block is
 checked before the key, so fixing the credential does not lift it, and the 429
@@ -831,10 +844,34 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   http://localhost:8080/admin/auth-blocks/clear
 ```
 
-`cleared: false` means nothing was blocked. To exempt a source permanently, list
-it in `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-separated addresses or CIDRs). The
-blocklist lives in each process's memory: a restart clears it, and with several
-workers each keeps its own.
+`cleared: false` means nothing was blocked. A blocked source cannot use the
+admin token either, so send these requests from another address. To exempt a
+source, list it in `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-separated addresses
+or CIDRs) in **Admin → Settings → Sign-in & security**: its failures no longer
+count, and a block it already has stops applying. The blocklist lives in each
+process's memory: a restart clears it, and with several workers each keeps its
+own.
+
+### Changing a shared token
+
+`ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN` are
+each one value that all of its callers present: your scripts and monitors, the
+cloud agent's control plane and the OpenInfra reporters. Once the gateway has a
+new value, a caller still presenting the old one fails every time it calls, and
+the failures count against its address. At `AUTH_FAILURE_BLOCK_THRESHOLD`
+failures the address is blocked, together with every API key used from it. To
+change a token:
+
+1. Add the callers' addresses to `AUTH_FAILURE_BLOCK_EXEMPT_IPS`, keeping the
+   entries already there.
+2. Set the new value on the gateway and on every caller.
+3. Once every caller succeeds again, remove the addresses you added.
+
+A caller whose address the gateway cannot resolve counts instead toward one
+brief block that every unresolved caller of a process shares (200 failures in a
+minute by default), and no entry can exempt it. To exempt such a caller, first
+have the gateway resolve its address; see
+[Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md).
 
 ### Resetting the stack
 

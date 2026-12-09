@@ -21,7 +21,9 @@ from serving.observability import alert_mutes
 from serving.observability.alert_types import ALERT_TYPES
 from serving.observability.alerts import AlertSeverity, alert_slack, reset_dedupe_state
 from serving.servers.deps import AppServices
+from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
+from tests.fixtures.console_admin import PASSWORD, sign_in_console_admin
 
 AUTH = {"Authorization": "Bearer test-admin"}
 
@@ -74,6 +76,37 @@ async def admin_client(monkeypatch):
     reset_dedupe_state()
 
 
+@pytest.fixture
+async def console_client(monkeypatch):
+    """The same app, with an administrator signed in to the console who can confirm."""
+    store = FakeStore()
+    alert_mutes.init_alert_mutes(store)
+    reset_dedupe_state()
+
+    app = FastAPI()
+    install_exception_handlers(app)
+    op_store = MagicMock()
+    app.state.services = AppServices(
+        router=MagicMock(),
+        operational_store=op_store,
+        db_logger=MagicMock(),
+        log_store=MagicMock(),
+    )
+    app.include_router(admin_router.router)
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
+    audit = AsyncMock()
+    monkeypatch.setattr("serving.servers.routers.admin.alerts.log_admin_action", audit)
+    sign_in_console_admin(app, op_store, monkeypatch)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client, store, audit
+
+    alert_mutes.init_alert_mutes(None)
+    reset_dedupe_state()
+
+
 def _by_type(body: dict) -> dict[str, dict]:
     return {item["alert_type"]: item for item in body["types"]}
 
@@ -92,6 +125,14 @@ async def test_lists_every_catalogued_type_and_none_is_muted(admin_client):
     assert blocked["group"] == "Auth"
     assert blocked["key_pattern"] == "auth_ip_blocked"
     assert all(item["muted"] is False and item["muted_until"] is None for item in types)
+    # What a mute of each type takes: the administrator-activity types are
+    # muted for at most a day, once the administrator confirms.
+    assert blocked["max_mute_seconds"] is None
+    assert blocked["mute_needs_confirmation"] is False
+    for alert_type in ("admin_new_address", "admin_dangerous_action"):
+        listed = _by_type(response.json())[alert_type]
+        assert listed["max_mute_seconds"] == 24 * 60 * 60
+        assert listed["mute_needs_confirmation"] is True
 
 
 @pytest.mark.asyncio
@@ -246,3 +287,76 @@ async def test_a_mute_set_here_silences_that_type_on_the_alert_path(admin_client
     assert muted is False
     assert sent is True
     mock_post.assert_awaited_once()
+
+
+ADMIN_ACTIVITY_TYPES = ["admin_new_address", "admin_dangerous_action"]
+
+
+@pytest.mark.parametrize("alert_type", ADMIN_ACTIVITY_TYPES)
+@pytest.mark.asyncio
+async def test_the_admin_token_cannot_mute_an_administrator_activity_type(admin_client, alert_type):
+    client, store, audit = admin_client
+
+    response = await client.put(
+        f"/admin/alerts/mutes/{alert_type}", json={"duration_seconds": 3600}, headers=AUTH
+    )
+
+    assert response.status_code == 403
+    assert "admin token cannot confirm" in response.json()["detail"]
+    assert store.rows == {}
+    audit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("duration", [None, 24 * 60 * 60 + 1])
+@pytest.mark.asyncio
+async def test_an_administrator_activity_type_takes_no_open_ended_or_long_mute(
+    console_client, duration
+):
+    client, store, audit = console_client
+
+    response = await client.put(
+        "/admin/alerts/mutes/admin_dangerous_action",
+        json={"duration_seconds": duration, "password": PASSWORD},
+    )
+
+    assert response.status_code == 400
+    assert "at most 24 hours" in response.json()["detail"]
+    assert store.rows == {}
+    audit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("alert_type", ADMIN_ACTIVITY_TYPES)
+@pytest.mark.asyncio
+async def test_a_signed_in_administrator_confirms_muting_an_administrator_activity_type(
+    console_client, alert_type
+):
+    client, store, audit = console_client
+    path = f"/admin/alerts/mutes/{alert_type}"
+
+    asked = await client.put(path, json={"duration_seconds": 3600})
+    wrong = await client.put(path, json={"duration_seconds": 3600, "password": "guess"})
+
+    # Asking costs no sign-in attempt; a wrong password is refused like a sign-in.
+    assert asked.status_code == 403, asked.text
+    assert asked.json()["error_code"] == "ADMIN_CONFIRMATION_REQUIRED"
+    assert wrong.status_code == 400
+    assert store.rows == {}
+    audit.assert_not_awaited()
+
+    confirmed = await client.put(path, json={"duration_seconds": 3600, "password": PASSWORD})
+
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["muted"] is True
+    audit.assert_awaited_once()
+    assert PASSWORD not in repr(audit.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_other_types_are_muted_without_confirmation(console_client):
+    client, store, _ = console_client
+
+    response = await client.put("/admin/alerts/mutes/circuit_open", json={})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["muted_until"] is None
+    assert "slack_alert_mute:circuit_open" in store.rows

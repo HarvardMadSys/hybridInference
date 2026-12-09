@@ -49,7 +49,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # service accounts (create, rotate-key), organizations (with suspend, restore and delete, and the 16
     # routes of the organization console for one organization:
     # organizations/{organization_id}/overview, /members, ...)
-    expected = 235
+    expected = 236
     # (incl. disable/enable/enable-env and the by-ref disable/enable pair used
     # by the quota dashboard), visibility, concurrency,
     # global + per-model routewise settings/probes/decisions, routing-weight,
@@ -135,6 +135,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # GET/PUT/DELETE, stop, summary, pairs and pair).
     # 231 -> 235: batch/lab-machines GET/PATCH and batch/lab-machines/{id}
     # PUT/DELETE, the switches that let lab routes take batch work.
+    # 235 -> 236: users/{user_id}/phone/remove, removing an account's mobile number.
     routes = [r for r in _admin_api_routes() if r.path.startswith("/admin")]
     assert len(routes) == expected, (
         f"admin route count drifted: expected {expected}, got {len(routes)}"

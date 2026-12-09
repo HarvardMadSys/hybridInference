@@ -55,7 +55,7 @@ from .upstream_limiter import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
 logger = get_logger(__name__)
 
@@ -555,6 +555,22 @@ def unpack_first_choice(
             return choice, {"content": text}
         raise ValueError(f"{provider} returned a choice with no message object")
     return choice, message
+
+
+def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
+    """Return the first non-empty reasoning string from a message or delta dict.
+
+    OpenAI-compatible upstreams disagree on the field name for chain-of-thought
+    output: DeepSeek and vLLM emit ``reasoning_content``, OpenRouter emits
+    ``reasoning``, and several providers emit ``thinking``. Non-string values
+    (such as structured reasoning arrays/objects) are ignored so callers always
+    receive ``str | None``.
+    """
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = message_or_delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 class OpenAICompatAdapter(BaseAdapter):
@@ -1627,6 +1643,7 @@ class OpenAICompatAdapter(BaseAdapter):
         tool_text = StreamText()
         finish_reason = "stop"
         upstream_usage: dict[str, Any] | None = None
+        upstream_provider_name: str | None = None
         prompt_tokens_override: int | None = None
         saw_tool_calls = False
         saw_done = False
@@ -1788,6 +1805,11 @@ class OpenAICompatAdapter(BaseAdapter):
 
                     try:
                         data = json.loads(data_str)
+
+                        if isinstance(data, dict):
+                            raw_provider = data.get("provider")
+                            if isinstance(raw_provider, str) and raw_provider.strip():
+                                upstream_provider_name = raw_provider.strip()
 
                         raw_choices = data.get("choices") if isinstance(data, dict) else None
 
@@ -1956,6 +1978,7 @@ class OpenAICompatAdapter(BaseAdapter):
             usage=final_usage,
             finish_reason=finish_reason,
             usage_info=usage_info,
+            upstream_provider=upstream_provider_name,
         )
         yield final_chunk_str
         yield done_sentinel()
@@ -2014,6 +2037,7 @@ class OpenAICompatAdapter(BaseAdapter):
         calls: dict[int, dict[str, Any]] = {}
         finish_reason = "stop"
         usage: dict[str, Any] | None = None
+        stream_routing: dict[str, Any] | None = None
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
@@ -2022,14 +2046,16 @@ class OpenAICompatAdapter(BaseAdapter):
                     continue
                 if isinstance(payload.get("usage"), dict) and payload["usage"]:
                     usage = payload["usage"]
+                if isinstance(payload.get("_routing"), dict):
+                    stream_routing = {**(stream_routing or {}), **payload["_routing"]}
                 for choice in payload.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
                     delta = choice.get("delta") or {}
                     if isinstance(delta.get("content"), str):
                         text.append(delta["content"])
-                    thought = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(thought, str):
+                    thought = extract_reasoning_text(delta)
+                    if thought:
                         reasoning.append(thought)
                     for call in delta.get("tool_calls") or ():
                         _merge_tool_call(calls, call)
@@ -2045,6 +2071,8 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if usage is not None:
             response["usage"] = usage
+        if stream_routing and (set(stream_routing) - {"provider", "base_url", "endpoint_id"}):
+            response["_routing"] = stream_routing
         return response
 
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
@@ -2061,7 +2089,7 @@ class OpenAICompatAdapter(BaseAdapter):
             model=self.config.id,
             usage=usage,
             tool_calls=tool_calls,
-            reasoning_content=message.get("reasoning_content"),
+            reasoning_content=extract_reasoning_text(message),
             finish_reason=choice.get("finish_reason", "stop"),
         )
         if choice.get("logprobs") is not None:
@@ -2099,12 +2127,22 @@ class OpenAICompatAdapter(BaseAdapter):
             "total_tokens": prompt_tokens + completion_tokens,
         }
 
+    def _augment_routing(
+        self,
+        routing: dict[str, Any],
+        *,
+        upstream_provider: str | None = None,
+    ) -> None:
+        """Attach adapter-specific metadata onto an internal ``_routing`` dict."""
+        del routing, upstream_provider
+
     def _build_final_chunk(
         self,
         *,
         usage: dict[str, Any],
         finish_reason: str,
         usage_info: UsageInfo | None = None,
+        upstream_provider: str | None = None,
     ) -> str:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
@@ -2113,6 +2151,7 @@ class OpenAICompatAdapter(BaseAdapter):
         }
         if usage_info is not None and usage_info.upstream_cost_usd is not None:
             routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
+        self._augment_routing(routing, upstream_provider=upstream_provider)
 
         chunk = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",

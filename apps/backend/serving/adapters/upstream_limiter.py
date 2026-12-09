@@ -117,7 +117,11 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from serving.adapters.base import DeploymentType, validate_deployment_type
+from serving.adapters.base import (
+    DeploymentType,
+    ExplicitDeploymentType,
+    validate_deployment_type,
+)
 from serving.adapters.dispatch_watch import report_queued, report_sent
 from serving.config.settings import get_settings
 from serving.utils import context as req_ctx
@@ -242,6 +246,39 @@ def is_local_endpoint(base_url: str | None, *, deployment_type: DeploymentType =
         # remote so a malformed route is limited rather than exempted.
         return False
     return host in _LOCAL_HOSTS
+
+
+def infer_deployment_type(base_url: str | None) -> ExplicitDeploymentType:
+    """Infer an explicit deployment classification from a route's host."""
+    return "self_hosted" if is_local_endpoint(base_url, deployment_type="auto") else "provider_api"
+
+
+def resolve_deployment_type(
+    deployment_type: str | None,
+    base_url: str | None,
+) -> ExplicitDeploymentType:
+    """Normalize a stored or omitted deployment_type to an explicit classification."""
+    if deployment_type in ("self_hosted", "provider_api"):
+        return deployment_type  # type: ignore[return-value]
+    return infer_deployment_type(base_url)
+
+
+def resolve_deployment_classification(
+    deployment_type: str | None,
+    base_url: str | None,
+    *,
+    inferred: bool = False,
+) -> tuple[ExplicitDeploymentType, bool]:
+    """Return ``(deployment_type, deployment_type_inferred)`` for a route.
+
+    When *deployment_type* is omitted or legacy ``"auto"``, the classification is
+    inferred from *base_url* and marked ``inferred=True`` so remote-media SSRF
+    checks keep conservative handling for LAN/engine hosts rather than treating
+    the inferred ``"provider_api"`` value as an explicit proxy opt-out.
+    """
+    if deployment_type in ("self_hosted", "provider_api"):
+        return deployment_type, bool(inferred)  # type: ignore[return-value]
+    return infer_deployment_type(base_url), True
 
 
 def _engine_address(base_url: str | None) -> str:

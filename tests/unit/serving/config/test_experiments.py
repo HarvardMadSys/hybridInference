@@ -18,6 +18,8 @@ from serving.config.experiments import (
     ExperimentCaps,
     ExperimentFilters,
     ExperimentResolver,
+    PromptEdit,
+    PromptVariant,
     decode_experiment,
     decode_variant,
     encode_experiment,
@@ -35,6 +37,24 @@ ROUTER_SURFACES = ("chat", "completions", "responses")
 
 def _engine(mode: str, model: str, route_id: str | None = None) -> EngineVariant:
     return EngineVariant(EngineTarget(mode=mode, model=model, route_id=route_id))
+
+
+def _prompt(
+    system: PromptEdit | None = None,
+    user: PromptEdit | None = None,
+    *,
+    target: EngineTarget | None = None,
+) -> PromptVariant:
+    """A prompt variant sending its shadows to ``glm-new``, the base experiment's target."""
+    return PromptVariant(
+        target or EngineTarget(mode="route", model="glm-4.6", route_id="glm-new"),
+        system=system,
+        user=user,
+    )
+
+
+#: The change research is most often after: the shadow is asked to be brief.
+CONCISE = PromptEdit(at="end", text="Be concise.")
 
 
 def _experiment(**changes: Any) -> Experiment:
@@ -110,7 +130,12 @@ def test_the_setting_key_holds_the_experiment_id():
             id="list too long",
         ),
         pytest.param(lambda p: p["variant"]["target"].update(mode="shadow"), id="unknown mode"),
-        pytest.param(lambda p: p["variant"].update(kind="prompt"), id="unknown kind"),
+        pytest.param(lambda p: p["variant"].update(kind="request"), id="unknown kind"),
+        # An engine row carries no change to the prompt, and is not read as one.
+        pytest.param(lambda p: p["variant"].update(kind="prompt"), id="prompt without edits"),
+        pytest.param(
+            lambda p: p["variant"].update(system=None, user=None), id="engine with edit keys"
+        ),
         pytest.param(lambda p: p["variant"].pop("kind"), id="variant without a kind"),
         pytest.param(lambda p: p["variant"].update(extra=1), id="unknown variant key"),
         pytest.param(lambda p: p["variant"]["target"].pop("model"), id="target without a model"),
@@ -230,19 +255,103 @@ def test_a_role_cannot_be_both_included_and_excluded():
 
 
 def test_each_variant_kind_reads_its_own_stored_form():
-    assert dict(tm.VARIANT_KINDS) == {"engine": EngineVariant}
+    assert dict(tm.VARIANT_KINDS) == {"engine": EngineVariant, "prompt": PromptVariant}
     variant = _engine("router", "glm-admin")
     assert variant.encode() == {
         "kind": "engine",
         "target": {"mode": "router", "model": "glm-admin", "route_id": None},
     }
     assert decode_variant(variant.encode()) == variant
+    prompt = _prompt(CONCISE)
+    assert prompt.encode() == {
+        "kind": "prompt",
+        "target": {"mode": "route", "model": "glm-4.6", "route_id": "glm-new"},
+        "system": {"at": "end", "text": "Be concise."},
+        "user": None,
+    }
+    assert decode_variant(prompt.encode()) == prompt
     # A kind this process does not know is refused, so a row written by a newer
     # release never runs here with only part of its meaning.
-    with pytest.raises(ValueError, match=r"variant\.kind must be one of engine"):
-        decode_variant({"kind": "prompt", "target": {}})
+    with pytest.raises(ValueError, match=r"variant\.kind must be one of engine, prompt"):
+        decode_variant({"kind": "request", "target": {}})
     with pytest.raises(ValueError, match="variant must be one of the kinds"):
         _experiment(variant=EngineTarget(mode="route", model="glm-4.7"))
+
+
+def test_a_prompt_experiment_survives_its_storage_format():
+    experiment = _experiment(
+        variant=_prompt(PromptEdit(at="start", text="Réponds en français.\n"), CONCISE)
+    )
+    assert decode_experiment(encode_experiment(experiment)) == experiment
+    payload = _payload(experiment)
+    # Kept exactly as written: no trimming, the newline and the accents too.
+    assert payload["variant"]["system"]["text"] == "Réponds en français.\n"
+    assert payload["variant"]["user"] == {"at": "end", "text": "Be concise."}
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda v: v.pop("user"), id="missing edit key"),
+        pytest.param(lambda v: v.update(extra=1), id="unknown variant key"),
+        pytest.param(lambda v: v.update(system=None), id="no edit at all"),
+        pytest.param(lambda v: v["system"].update(at="middle"), id="unknown place"),
+        pytest.param(lambda v: v["system"].pop("at"), id="edit without a place"),
+        pytest.param(lambda v: v["system"].update(mode="replace"), id="unknown edit key"),
+        pytest.param(lambda v: v["system"].update(text=""), id="empty text"),
+        pytest.param(lambda v: v["system"].update(text=" \n\t"), id="only whitespace"),
+        pytest.param(lambda v: v["system"].update(text="x" * 2001), id="text too long"),
+        pytest.param(lambda v: v["system"].update(text=7), id="text as number"),
+        pytest.param(lambda v: v.update(system="Be concise."), id="edit as text"),
+    ],
+)
+def test_a_prompt_row_that_is_not_exactly_a_prompt_variant_is_refused(mutate):
+    payload = _payload(_experiment(variant=_prompt(CONCISE)))
+    mutate(payload["variant"])
+    with pytest.raises(ValueError):
+        decode_experiment(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({}, "adds text to the system prompt"),
+        ({"system": PromptEdit(at="end", text="  ")}, r"variant\.system\.text must not be only"),
+        ({"user": PromptEdit(at="after", text="x")}, r"variant\.user\.at must be one of start"),
+        ({"user": PromptEdit(at="end", text="x" * 2001)}, "at most 2000 characters"),
+        ({"user": PromptEdit(at="end", text="")}, r"variant\.user\.text must not be empty"),
+        ({"system": "Be concise."}, r"variant\.system must be a PromptEdit"),
+    ],
+)
+def test_a_prompt_variant_adds_some_text_somewhere_known(changes, message):
+    with pytest.raises(ValueError, match=message):
+        PromptVariant(EngineTarget(mode="route", model="glm-4.6", route_id="glm-new"), **changes)
+
+
+def test_a_prompt_variant_may_take_its_sources_own_routes():
+    # The prompt differs, so the source's own routes, picked by weight, are a
+    # comparison and not an A/A test, as they would be for an engine variant.
+    own = EngineTarget(mode="route", model="glm-4.6")
+    experiment = _experiment(variant=PromptVariant(own, user=CONCISE))
+    assert experiment.variant.target.route_id is None
+    with pytest.raises(ValueError, match="needs the route_id"):
+        _experiment(variant=EngineVariant(own))
+    # The source's router would serve the shadow as the user's request was served.
+    with pytest.raises(ValueError, match="another model"):
+        _experiment(
+            variant=PromptVariant(EngineTarget(mode="router", model="glm-4.6"), user=CONCISE),
+            filters=ExperimentFilters(surfaces=ROUTER_SURFACES),
+        )
+
+
+def test_a_prompt_variants_router_target_serves_every_api_but_messages():
+    router = _prompt(CONCISE, target=EngineTarget(mode="router", model="glm-admin"))
+    assert router.surfaces() == ROUTER_SURFACES
+    assert _prompt(CONCISE).surfaces() == tm.SURFACES
+    with pytest.raises(ValueError, match="cannot take requests from: messages"):
+        _experiment(variant=router)
+    allowed = _experiment(variant=router, filters=ExperimentFilters(surfaces=ROUTER_SURFACES))
+    assert allowed.variant == router
 
 
 def test_the_surfaces_are_kept_sorted_and_must_name_one_known_api():
@@ -295,6 +404,8 @@ WIDER = [
             "filters": ExperimentFilters(exclude_users=("u-1", "u-2"), surfaces=ROUTER_SURFACES),
         },
     ),
+    # The same target, its shadows asked something else.
+    ("variant", {"variant": _prompt(CONCISE)}),
     ("source", {"source_model": "glm-4.5"}),
     ("sampling", {"sample_by": "request"}),
     ("sampling", {"salt": "salt-2"}),
@@ -332,6 +443,18 @@ NARROWER = [
 @pytest.mark.parametrize("changes", NARROWER)
 def test_a_narrower_save_needs_no_confirmation(changes):
     assert widens(_experiment(), _experiment(**changes), now=NOW) == ()
+
+
+def test_a_new_instruction_is_a_wider_variant():
+    old = _experiment(variant=_prompt(CONCISE))
+    for variant in (
+        _prompt(PromptEdit(at="end", text="Be very concise.")),
+        _prompt(PromptEdit(at="start", text="Be concise.")),
+        _prompt(user=CONCISE),
+        _prompt(CONCISE, CONCISE),
+    ):
+        assert widens(old, _experiment(variant=variant), now=NOW) == ("variant",)
+    assert widens(old, _experiment(variant=_prompt(CONCISE)), now=NOW) == ()
 
 
 def test_starting_an_experiment_is_wider():

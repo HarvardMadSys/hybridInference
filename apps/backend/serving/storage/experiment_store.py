@@ -36,6 +36,17 @@ Outcomes
     abort that says nothing about the variant. Success rates and the paired
     comparisons use only samples whose two arms each succeeded or failed.
 
+Pages
+    A page of samples runs newest first, in one of two orders.
+    :meth:`ExperimentStore.list_samples` follows each sample's exact time and
+    row id, as Admin shows them. :meth:`ExperimentStore.list_samples_by_minute`
+    follows the minute alone, and within a minute a rank its caller derives
+    from the row id, so that the order of the samples of one minute tells
+    neither when each was taken nor which row came first. The research API
+    pages that way. It orders each minute a page needs whole, so it refuses a
+    page that needs a minute holding more than :data:`MAX_MINUTE_SAMPLES`
+    samples (:class:`MinuteSampleLimitReached`).
+
 Deletion
     An account's hard delete removes the rows naming it, in the transaction
     that establishes its tombstone (:func:`purge_user`). An hourly job deletes
@@ -51,6 +62,7 @@ import json
 import math
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -101,6 +113,14 @@ CLIENT_CLOSED_STATUS = 499
 
 #: Rows a page of samples holds at most.
 MAX_PAGE_SIZE = 200
+
+#: What :meth:`ExperimentStore.list_samples_by_minute` orders samples by first.
+_MINUTE = timedelta(minutes=1)
+
+#: The samples that match a page's filters which one minute may hold for
+#: :meth:`ExperimentStore.list_samples_by_minute` to order it. A page reads and
+#: ranks each minute it needs whole, so this bounds what one page reads.
+MAX_MINUTE_SAMPLES = 5_000
 
 #: Groups a breakdown lists at most, the largest first.
 BREAKDOWN_LIMIT = 20
@@ -709,6 +729,28 @@ def mean_interval(mean: float | None, sd: float | None, n: int) -> tuple[float, 
     return (mean - half, mean + half)
 
 
+class MinuteSampleLimitReached(Exception):
+    """A minute a page of samples needs holds more than :data:`MAX_MINUTE_SAMPLES` that match.
+
+    Raised by :meth:`ExperimentStore.list_samples_by_minute`, which orders each
+    minute a page needs whole and so reads no further.
+    """
+
+    def __init__(self, minute: datetime, most: int) -> None:
+        """Record the minute and the limit it passes."""
+        super().__init__(f"more than {most} samples fall in the minute {minute.isoformat()}")
+        self.minute = minute
+        self.most = most
+
+
+def _within_minute_limit(rows: list[Any]) -> None:
+    """Raise :class:`MinuteSampleLimitReached` for the newest minute *rows* hold too many of."""
+    held = Counter(_minute_of(row["created_at"]) for row in rows)
+    over = [minute for minute, count in held.items() if count > MAX_MINUTE_SAMPLES]
+    if over:
+        raise MinuteSampleLimitReached(max(over), MAX_MINUTE_SAMPLES)
+
+
 class ExperimentStore:
     """Postgres-backed store of experiment results."""
 
@@ -961,6 +1003,127 @@ class ExperimentStore:
             cursor = (last["created_at"], last["id"])
         return page, cursor
 
+    async def list_samples_by_minute(
+        self,
+        experiment_id: str,
+        *,
+        rank: Callable[[int], bytes],
+        since: datetime,
+        outcome: str = "all",
+        limit: int = 50,
+        before: tuple[datetime, int] | None = None,
+        version: int | None = None,
+    ) -> tuple[list[dict[str, Any]], tuple[datetime, int] | None]:
+        """A page of the experiment's samples since *since*, newest minute first, without their text.
+
+        Within a minute the samples run by ``rank(row id)``, highest first, and
+        by row id where two ranks are equal: never by their time, which
+        :meth:`list_samples` pages by. *before* is the cursor a previous page
+        returned: the minute of its last sample and that sample's row id.
+        *version* keeps the samples taken under that version only. Returns the
+        page and the cursor of the next one, or None when this is the last.
+
+        Each minute is read whole, through
+        ``idx_experiment_results_experiment_time``: the minute *before* is in,
+        then the newest rows older than it until the page is full, and the rest
+        of the oldest minute the page needs. So beyond the rows it returns, a
+        page reads the rest of its first and last minutes and one row to tell
+        that more follow, all in one read-only snapshot, and orders no minute
+        holding more than :data:`MAX_MINUTE_SAMPLES` rows.
+
+        A pass through the pages returns every sample written before its first
+        page exactly once. One written during the pass comes on a later page
+        when its minute is older than the cursor's, or is the cursor's and its
+        rank is below the cursor's; otherwise the pass misses it. Most samples
+        are written into the newest minute, so a pass may miss some of them, as
+        :meth:`list_samples` misses those newer than its cursor.
+
+        Raises:
+            ValueError: *outcome* names no filter.
+            MinuteSampleLimitReached: A minute the page needs holds more than
+                :data:`MAX_MINUTE_SAMPLES` samples that match.
+        """
+        condition = OUTCOME_FILTERS.get(outcome)
+        if condition is None:
+            raise ValueError(f"unknown outcome filter {outcome!r}")
+        limit = max(1, min(int(limit), MAX_PAGE_SIZE))
+        args: list[Any] = [experiment_id]
+        narrowing = ""
+        if version is not None:
+            args.append(version)
+            narrowing = f"AND experiment_version = ${len(args)} "
+        select = (
+            f"SELECT {_LIST_COLUMNS} FROM {TABLE} "
+            f"WHERE experiment_id = $1 {narrowing}AND {condition} "
+        )
+
+        def order(row: Any) -> tuple[datetime, bytes, int]:
+            return _minute_of(row["created_at"]), rank(row["id"]), row["id"]
+
+        async def fetch(
+            conn: Any, lower: datetime, upper: tuple[datetime, int] | None, newest: int | None
+        ) -> list[Any]:
+            """The rows from *lower* on and before *upper*: only the *newest* when given."""
+            params = [*args, lower]
+            sql = f"{select}AND created_at >= ${len(params)} "
+            if upper is not None:
+                params += [upper[0], upper[1]]
+                sql += f"AND (created_at, id) < (${len(params) - 1}, ${len(params)}) "
+            if newest is not None:
+                params.append(newest)
+                sql += f"ORDER BY created_at DESC, id DESC LIMIT ${len(params)}"
+            return list(await conn.fetch(sql, *params))
+
+        ranked: list[tuple[tuple[datetime, bytes, int], Any]] = []
+        async with (
+            self._connection() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            older_than: tuple[datetime, int] | None = None
+            if before is not None:
+                # The cursor's minute, every row of it ranked: those after the
+                # cursor start the page. No row id is 0, so (minute, 0) is
+                # before every row of a minute.
+                minute = _minute_of(before[0])
+                position = (minute, rank(before[1]), before[1])
+                rows = await fetch(
+                    conn, max(since, minute), (minute + _MINUTE, 0), MAX_MINUTE_SAMPLES + 1
+                )
+                _within_minute_limit(rows)
+                keyed = [(order(row), row) for row in rows]
+                ranked += [item for item in keyed if item[0] < position]
+                older_than = (minute, 0)
+            wanted = limit + 1 - len(ranked)
+            if wanted > 0:
+                rows = await fetch(conn, since, older_than, wanted)
+                last = rows[-1] if len(rows) == wanted else None
+                if (
+                    last is not None
+                    and wanted > 1
+                    and _minute_of(rows[-2]["created_at"]) == _minute_of(last["created_at"])
+                ):
+                    # The rest of the oldest minute the page needs, up to one
+                    # row past the limit. Were the last row the first read of
+                    # its minute, the page would need none of it: sorting after
+                    # every other, the row only tells that more follow.
+                    minute = _minute_of(last["created_at"])
+                    held = sum(_minute_of(row["created_at"]) == minute for row in rows)
+                    rows += await fetch(
+                        conn,
+                        max(since, minute),
+                        (last["created_at"], last["id"]),
+                        max(1, MAX_MINUTE_SAMPLES + 1 - held),
+                    )
+                _within_minute_limit(rows)
+                ranked += [(order(row), row) for row in rows]
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        page = ranked[:limit]
+        cursor = None
+        if len(ranked) > limit:
+            minute, _rank, row_id = page[-1][0]
+            cursor = (minute, row_id)
+        return [_sample_dict(row) for _, row in page], cursor
+
     async def get_sample(
         self, experiment_id: str, shadow_request_id: str, *, since: datetime
     ) -> dict[str, Any] | None:
@@ -1170,6 +1333,11 @@ def _sample_dict(row: Any) -> dict[str, Any]:
         if sample.get(key) is not None:
             sample[key] = float(sample[key])
     return sample
+
+
+def _minute_of(moment: datetime) -> datetime:
+    """The UTC minute *moment* falls in, as its start: its seconds cut."""
+    return moment.astimezone(UTC).replace(second=0, microsecond=0)
 
 
 # -- deletion -----------------------------------------------------------------

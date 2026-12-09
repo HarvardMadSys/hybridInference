@@ -16,6 +16,7 @@ from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
+ExplicitDeploymentType = Literal["self_hosted", "provider_api"]
 DeploymentType = Literal["auto", "self_hosted", "provider_api"]
 
 
@@ -24,6 +25,13 @@ def validate_deployment_type(value: object) -> DeploymentType:
     if not isinstance(value, str) or value not in ("auto", "self_hosted", "provider_api"):
         raise ValueError("deployment_type must be one of: auto, self_hosted, provider_api")
     return cast("DeploymentType", value)
+
+
+def validate_persisted_deployment_type(value: object) -> ExplicitDeploymentType:
+    """Validate a persisted route deployment classification without allowing ``auto``."""
+    if not isinstance(value, str) or value not in ("self_hosted", "provider_api"):
+        raise ValueError("deployment_type must be one of: self_hosted, provider_api")
+    return cast("ExplicitDeploymentType", value)
 
 
 Admission = Literal["nimbus"]
@@ -225,8 +233,12 @@ class ModelConfig:
     # mirrors `provider_type` here during config loading.
     route_metadata: dict[str, Any] = field(default_factory=dict)
     # Deployment ownership, independent of adapter protocol and RouteWise category.
-    # Auto preserves hostname detection; self_hosted also covers LAN/cluster engines.
+    # Auto preserves hostname detection in Python tests; persisted routes are explicit.
     deployment_type: DeploymentType = "auto"
+    # True when a catalog route omitted deployment_type and boot inferred it from
+    # the host; remote-media SSRF checks still apply conservative heuristics for
+    # non-public or engine routes unless provider_api was explicitly declared.
+    deployment_type_inferred: bool = False
     # RouteWise provider category for this endpoint.
     provider_type: str = "on_demand"
     # RouteWise route-level metadata. These fields are not sent upstream; they
@@ -383,7 +395,9 @@ class BaseAdapter(ABC):
 
         return await engine_reads_our_network(
             self.config.base_url,
-            deployment_type=self.config.deployment_type,
+            deployment_type=(
+                "auto" if self.config.deployment_type_inferred else self.config.deployment_type
+            ),
             provider=self.config.provider,
         )
 
@@ -440,6 +454,7 @@ class BaseAdapter(ABC):
         """
         from serving.adapters.anthropic_translator import (
             OPENAI_USAGE_SINK_KEY,
+            ROUTING_SINK_KEY,
             openai_response_to_anthropic,
             openai_usage_record,
         )
@@ -447,9 +462,13 @@ class BaseAdapter(ABC):
         oai_messages, oai_params = self._anthropic_to_openai(body)
         oai_resp = await self.chat_completion(oai_messages, **oai_params)
         resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
-        upstream_usage = oai_resp.get("usage") if isinstance(oai_resp, dict) else None
-        if usage_sink is not None and isinstance(upstream_usage, dict) and upstream_usage:
-            usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
+        if usage_sink is not None and isinstance(oai_resp, dict):
+            upstream_usage = oai_resp.get("usage")
+            if isinstance(upstream_usage, dict) and upstream_usage:
+                usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
+            upstream_routing = oai_resp.get("_routing")
+            if isinstance(upstream_routing, dict) and upstream_routing:
+                usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
         return resp
 
     async def stream_messages(
@@ -468,8 +487,10 @@ class BaseAdapter(ABC):
         ``INPUT_SEED_SINK_KEY``, the estimate message_start is seeded with.
         """
         from serving.adapters.anthropic_translator import (
+            ATTEMPT_START_SINK_KEY,
             INPUT_SEED_SINK_KEY,
             OPENAI_USAGE_SINK_KEY,
+            ROUTING_SINK_KEY,
             OpenAIToAnthropicStreamTranslator,
         )
         from serving.utils.tokens import estimate_prompt_tokens_bounded
@@ -515,7 +536,13 @@ class BaseAdapter(ABC):
                         if isinstance(openai_chunk, str)
                         else openai_chunk
                     )
-                    for ant in translator.feed(data):
+                    frames = list(translator.feed(data))
+                    if usage_sink is not None:
+                        if translator.routing is not None:
+                            usage_sink[ROUTING_SINK_KEY] = translator.routing
+                        if translator.attempt_started_at is not None:
+                            usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
+                    for ant in frames:
                         yield ant
             except Exception:
                 # The upstream failed mid-stream. Emit content the translator
@@ -524,9 +551,14 @@ class BaseAdapter(ABC):
                 # end with a fabricated message_delta/message_stop.
                 # Cancellation is a BaseException and deliberately skips this
                 # branch -- the client is gone and the upstream did not fail.
+                if usage_sink is not None and translator.routing is not None:
+                    usage_sink[ROUTING_SINK_KEY] = translator.routing
                 for ant in translator.abort():
                     yield ant
                 raise
+            finally:
+                if usage_sink is not None and translator.routing is not None:
+                    usage_sink[ROUTING_SINK_KEY] = translator.routing
         # Hand the accumulated usage to the router's DB-logging step. The
         # upstream has finished and finalize() changes no count, so this is
         # done before the terminal events are yielded: a client that leaves

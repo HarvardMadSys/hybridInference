@@ -25,6 +25,7 @@ from .cache_backend import (
     _snapshot,
 )
 from .organizations import DELETED, UPDATED
+from .phone_auth import PHONE_UNBOUND
 from .sso import LINKED
 
 if TYPE_CHECKING:
@@ -1260,6 +1261,16 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(user_id)
         return bound
 
+    async def unbind_user_phone(self, user_id: str, phone: str, *, keep_last_sign_in: bool) -> str:
+        """Remove *phone* from an account, optionally keeping its last way in."""
+        outcome = await self._store.unbind_user_phone(
+            user_id, phone, keep_last_sign_in=keep_last_sign_in
+        )
+        if outcome == PHONE_UNBOUND:
+            await self._cache.delete(self._user_key(user_id))
+            await self.invalidate_user_auth_caches(user_id)
+        return outcome
+
     async def bind_user_email(self, user_id: str, email: str) -> bool:
         """Bind or update a verified email atomically without merging identities."""
         bound = await self._store.bind_user_email(user_id, email)
@@ -2043,6 +2054,19 @@ class CachedOperationalStore(OperationalStore):
             key, expected, value, value_type, updated_by
         )
 
+    async def insert_setting_within_limits(
+        self,
+        key: str,
+        value: str,
+        value_type: str,
+        updated_by: str | None,
+        limits: Sequence[tuple[str, int]],
+    ) -> bool:
+        """Delegate the atomic insert without a process-local cache."""
+        return await self._store.insert_setting_within_limits(
+            key, value, value_type, updated_by, limits
+        )
+
     async def list_settings(self) -> list[Row]:
         """Delegate to wrapped store."""
         return await self._store.list_settings()
@@ -2167,6 +2191,7 @@ class CachedOperationalStore(OperationalStore):
         concurrency_limit: int | None,
         updated_by: str | None,
         deployment_type: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Delegate to wrapped store."""
         await self._store.upsert_provider_route_config(
@@ -2181,6 +2206,7 @@ class CachedOperationalStore(OperationalStore):
             concurrency_limit,
             updated_by,
             deployment_type=deployment_type,
+            deployment_type_inferred=deployment_type_inferred,
         )
 
     async def delete_provider_route_config(self, model_id: str, route_id: str) -> bool:
@@ -2211,8 +2237,9 @@ class CachedOperationalStore(OperationalStore):
         pricing: dict[str, str] | None,
         capabilities: dict[str, Any] | None,
         updated_by: str | None,
-        deployment_type: str = "auto",
+        deployment_type: str | None = None,
         endpoint_id: str | None = None,
+        deployment_type_inferred: bool = False,
     ) -> None:
         """Delegate to wrapped store."""
         await self._store.upsert_provider_route_candidate(
@@ -2232,6 +2259,7 @@ class CachedOperationalStore(OperationalStore):
             updated_by,
             deployment_type=deployment_type,
             endpoint_id=endpoint_id,
+            deployment_type_inferred=deployment_type_inferred,
         )
 
     async def update_provider_route_candidate(
@@ -2252,6 +2280,7 @@ class CachedOperationalStore(OperationalStore):
         endpoint_id: str | None,
         previous_endpoint_id: str,
         updated_by: str | None,
+        deployment_type_inferred: bool = False,
     ) -> datetime | None:
         """Delegate to wrapped store."""
         return await self._store.update_provider_route_candidate(
@@ -2270,6 +2299,7 @@ class CachedOperationalStore(OperationalStore):
             endpoint_id=endpoint_id,
             previous_endpoint_id=previous_endpoint_id,
             updated_by=updated_by,
+            deployment_type_inferred=deployment_type_inferred,
         )
 
     async def list_all_provider_route_states(self) -> list[Row]:

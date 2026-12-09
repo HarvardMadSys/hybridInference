@@ -1,6 +1,7 @@
 """Tests for bootstrap module."""
 
 import asyncio
+import json
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -471,6 +472,74 @@ models:
         # Startup composes Fixed and RouteWise around one process-scoped
         # registry so circuit/availability state cannot split by strategy.
         assert canonical._health_registry is services.router._health_registry
+
+    @pytest.mark.asyncio
+    async def test_nimbus_only_manages_cloud_routewise_through_its_owner(
+        self, mock_env, monkeypatch
+    ):
+        catalog = {
+            "models": [
+                {
+                    "id": "model-a",
+                    "provider": "sglang",
+                    "router": "nimbus",
+                    "aliases": ["alias-a"],
+                    "router_params": {
+                        "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
+                        "routewise": {"envelope_bootstrap_donor_models": ["donor"]},
+                    },
+                    "route": [
+                        {
+                            "kind": "sglang",
+                            "base_url": "https://admission.example/v1",
+                            "deployment_type": "self_hosted",
+                            "admission": "nimbus",
+                        },
+                        {
+                            "kind": "openai_compat",
+                            "base_url": "https://provider.example/v1",
+                            "deployment_type": "provider_api",
+                        },
+                    ],
+                }
+            ]
+        }
+        monkeypatch.setenv("MODEL_CATALOG", json.dumps(catalog))
+        with (
+            patch.object(bootstrap, "_init_db_logger", return_value=None),
+            patch.object(
+                bootstrap, "_bootstrap_routewise_from_logs", new_callable=AsyncMock
+            ) as logs,
+            patch.object(
+                bootstrap, "_bootstrap_routewise_from_probe_samples", new_callable=AsyncMock
+            ) as probes,
+            patch.object(
+                RouteWiseRouter, "start", new_callable=AsyncMock, return_value=True
+            ) as start,
+            patch.object(RouteWiseRouter, "stop", new_callable=AsyncMock) as stop,
+        ):
+            services = await bootstrap.initialize()
+            try:
+                registry = services.model_router_registry
+                owner = registry.get_router("alias-a")
+                inner = owner.cloud_routewise_router
+                assert isinstance(inner, RouteWiseRouter)
+                assert services.managed_routers == [owner]
+                assert inner._health_registry is services.router._health_registry
+                assert logs.await_args.args[1:] == (
+                    [inner],
+                    {id(inner): {"model-a", "alias-a"}},
+                    {id(inner): {"donor": "model-a"}},
+                )
+                assert probes.await_args.args[1:] == ([inner], {id(inner): {"model-a", "alias-a"}})
+                bootstrap._collect_routewise_runtime_routers(
+                    registry, {"model-a"}, services.managed_routers
+                )
+                assert services.managed_routers == [owner]
+                start.assert_awaited_once()
+            finally:
+                await bootstrap.shutdown(services)
+            stop.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_initialize_constructs_user_concurrency_limiter(self, mock_env):

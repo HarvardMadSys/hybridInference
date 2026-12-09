@@ -37,6 +37,7 @@ from serving.servers.routers import (
     openinfra,
     phone_auth_routes,
     qdrant_proxy,
+    research_auth,
 )
 
 if TYPE_CHECKING:
@@ -70,6 +71,10 @@ OTHER = {
     alert_history_auth.require_history_writer: "a writer token of the deployment",
     handoff.require_release: "the release token of the deployment",
     openinfra.require_ingest_token: "the ingest token of the OpenInfra reporters",
+    research_auth.require_research_platform: (
+        "the research platform's credential, a service; the account it reads for a sign-in "
+        "or a reviewer asks serving.organizations.account_available"
+    ),
 }
 
 _PUBLIC = "public: it authenticates nobody"

@@ -188,7 +188,7 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
     # The row's own cost is computed from the same usage and price: it is the charge.
     assert row["pricing"] == PRICING
     assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
-    assert row["upstream_cost_usd"] == pytest.approx(expected)
+    assert row["upstream_cost_usd"] is None
 
 
 @pytest.mark.asyncio

@@ -158,10 +158,19 @@ function ArmDetails({
   );
 }
 
-function TextBlock({ title, text }: { title: string; text: string | null }) {
+function TextBlock({
+  title,
+  text,
+  note = null,
+}: {
+  title: string;
+  text: string | null;
+  note?: string | null;
+}) {
   return (
     <div className="min-w-0">
       <h5 className="mb-1 text-[12px] font-semibold text-gray-900">{title}</h5>
+      {note ? <p className="mb-1 text-[11px] text-gray-500">{note}</p> : null}
       {text === null ? (
         <p className="text-[12px] text-gray-500">Not kept.</p>
       ) : (
@@ -272,7 +281,15 @@ function SampleDetails({
         </AdminNotice>
       ) : text ? (
         <div className="grid gap-3 lg:grid-cols-3">
-          <TextBlock title="Prompt" text={text.prompt} />
+          <TextBlock
+            title="Prompt"
+            text={text.prompt}
+            note={
+              shown.variant_kind === 'prompt'
+                ? `The user's, as sent. The shadow's had version ${shown.experiment_version}'s change added.`
+                : null
+            }
+          />
           <TextBlock title="Answer the user got" text={text.primary_response} />
           <TextBlock title="Shadow's answer" text={text.shadow_response} />
         </div>

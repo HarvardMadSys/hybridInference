@@ -200,7 +200,9 @@ async def test_issuing_a_link_exports_nothing_yet(app, log):
 async def test_a_link_is_refused_without_an_admin_session(app):
     async with _client(app) as client:
         anonymous = await client.post(LINK, params=QUERY)
-        shared_token = await client.post(LINK, params=QUERY, headers=_bearer("test-admin-token"))
+        shared_token = await client.post(
+            LINK, params=QUERY, headers=_bearer("test-admin-token-of-at-least-32-chars")
+        )
 
     assert anonymous.status_code == 401
     # ADMIN_TOKEN has no session to bind a link to; a script downloads directly.

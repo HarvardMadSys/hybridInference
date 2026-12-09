@@ -392,6 +392,29 @@ export interface UserDetail {
 }
 
 /**
+ * Remove another account's mobile number, which signs it in with a code alone:
+ * one the owner lost, or one bound from a session that was not theirs. The
+ * account's sessions stay. Confirmed like any guarded change: by a recent
+ * code, or by `password` when the administrator's own account has no
+ * authenticator. 409 for the administrator's own account.
+ */
+export async function removeUserPhone(
+  userId: string,
+  password?: string,
+): Promise<{ user_id: string; message: string }> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/users/${encodeURIComponent(userId)}/phone/remove`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(password ? { password } : {}),
+    },
+  );
+  return readJson(resp);
+}
+
+/**
  * Remove another account's authenticator app and recovery codes, for someone
  * who lost their device. Confirmed like any guarded change: by a recent code,
  * or by `password` when the administrator's own account has no authenticator.
@@ -718,7 +741,9 @@ export async function hardDeleteUser(
 /**
  * Who made a change. `admin` and `user` are signed-in accounts with a stable
  * `actor_id`; `admin_token` is the shared admin token, which names no account;
- * `anonymous` is a registration, `bootstrap` the first-run setup.
+ * `anonymous` is a registration, `bootstrap` the first-run setup; `service` is
+ * another service with a credential of its own, such as the research platform,
+ * whose credential the entry's details name.
  */
 export type AuditActorType =
   | 'admin'
@@ -726,7 +751,8 @@ export type AuditActorType =
   | 'admin_token'
   | 'anonymous'
   | 'bootstrap'
-  | 'system';
+  | 'system'
+  | 'service';
 
 /** What a change was made to. The list is open: a newer gateway may add kinds. */
 export type AuditTargetType =
@@ -2578,24 +2604,40 @@ export async function listSignupAllowedDomains(): Promise<ListSignupAllowedDomai
   return jsonOrThrow<ListSignupAllowedDomainsResponse>(resp);
 }
 
-export async function addSignupAllowedDomain(domain: string): Promise<SignupAllowedDomain> {
+/**
+ * Add a domain to the sign-up allowlist. The allowlist decides which sign-ups
+ * need no approval, so the administrator confirms the change with their
+ * password, a code or a fresh sign-on, as the gateway asks.
+ */
+export async function addSignupAllowedDomain(
+  domain: string,
+  password?: string,
+): Promise<SignupAllowedDomain> {
   const resp = await fetchWithAuth(API_BASE, '/admin/signup-domains', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ domain }),
+    body: JSON.stringify({ domain, ...(password ? { password } : {}) }),
   });
   return jsonOrThrow<SignupAllowedDomain>(resp);
 }
 
+/** Remove a sign-up allowlist entry, confirmed as {@link addSignupAllowedDomain} is. */
 export async function removeSignupAllowedDomain(
   domain: string,
   isWildcard: boolean,
+  password?: string,
 ): Promise<void> {
   const params = new URLSearchParams({ wildcard: String(isWildcard) });
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/signup-domains/${encodeURIComponent(domain)}?${params.toString()}`,
-    { method: 'DELETE' },
+    password
+      ? {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        }
+      : { method: 'DELETE' },
   );
   if (resp.ok) return; // 204 has no body
   // Delegate to the standard error path; jsonOrThrow throws on !ok.
@@ -2736,6 +2778,13 @@ export interface AlertTypeMute {
   muted_by: string | null;
   /** Epoch seconds the mute was set, when known. */
   muted_at: number | null;
+  /**
+   * The longest mute the type takes, in seconds; `null` (or absent, from an
+   * older gateway) for no limit, when a mute may also last until lifted.
+   */
+  max_mute_seconds?: number | null;
+  /** Whether muting the type needs the administrator's confirmation. */
+  mute_needs_confirmation?: boolean;
 }
 
 interface ListAlertMutesResponse {
@@ -2748,9 +2797,17 @@ export async function listAlertMutes(): Promise<ListAlertMutesResponse> {
 }
 
 /** Mute one alert type for `durationSeconds`, or until unmuted when `null`. */
+/**
+ * Mute an alert type, for `durationSeconds` or until unmuted (`null`). An
+ * administrator-activity type is muted for at most a day, and the
+ * administrator confirms it with their password, or `''` when a code or a
+ * fresh sign-on confirms; the gateway asks (`ADMIN_CONFIRMATION_REQUIRED`)
+ * when no password is sent.
+ */
 export async function muteAlertType(
   alertType: string,
   durationSeconds: number | null,
+  password?: string,
 ): Promise<AlertTypeMute> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -2758,7 +2815,8 @@ export async function muteAlertType(
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ duration_seconds: durationSeconds }),
+      // An empty password says a code or a fresh single sign-on confirms.
+      body: JSON.stringify({ duration_seconds: durationSeconds, ...withPassword(password) }),
     },
   );
   return jsonOrThrow<AlertTypeMute>(resp);
@@ -3029,9 +3087,14 @@ export async function listModelVisibility(): Promise<ListAdminModelVisibilityRes
   return jsonOrThrow<ListAdminModelVisibilityResponse>(resp);
 }
 
+/**
+ * Change the role a model needs. A security setting: the administrator
+ * confirms it with their password, a code or a fresh sign-on, as the gateway asks.
+ */
 export async function updateModelVisibility(
   modelId: string,
   requiredRole: Role | null,
+  password?: string,
 ): Promise<AdminModelVisibilityItem> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -3039,7 +3102,7 @@ export async function updateModelVisibility(
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ required_role: requiredRole }),
+      body: JSON.stringify({ required_role: requiredRole, ...(password ? { password } : {}) }),
     },
   );
   return jsonOrThrow<AdminModelVisibilityItem>(resp);
@@ -3336,12 +3399,13 @@ export async function clearOffloadRoute(modelId: string): Promise<ModelOffloadRo
 const EXPERIMENTS_PATH = '/admin/experiments';
 
 /**
- * Where an engine variant sends the shadow. `route`: the route `route_id` of
- * `model`, whatever its weight; without a `route_id` (only for a model other
- * than the source) each shadow takes a weighted pick among the model's routes
- * with a weight above 0. `router`: `model`'s own router picks, as for its own
- * traffic; `model` must then be another model, one only administrators may
- * use, none of whose routes shares an endpoint id with a route users reach.
+ * Where an engine or a prompt variant sends the shadow. `route`: the route
+ * `route_id` of `model`, whatever its weight; without a `route_id` (for an
+ * engine variant, only for a model other than the source) each shadow takes a
+ * weighted pick among the model's routes with a weight above 0. `router`:
+ * `model`'s own router picks, as for its own traffic; `model` must then be
+ * another model, one only administrators may use, none of whose routes shares
+ * an endpoint id with a route users reach.
  */
 export interface ExperimentTarget {
   mode: 'route' | 'router';
@@ -3350,13 +3414,44 @@ export interface ExperimentTarget {
 }
 
 /**
+ * The longest text a prompt variant adds to one part of the prompt, in
+ * characters as the gateway counts them ({@link promptEditChars}).
+ */
+export const MAX_PROMPT_EDIT_CHARS = 2000;
+
+/**
+ * How many characters the gateway counts in `text`: code points, as Python's
+ * `len` does, so an emoji is one character, not the two UTF-16 units of
+ * `text.length`.
+ */
+export function promptEditChars(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * Text a prompt variant adds to one part of the shadow's prompt, at the
+ * `start` or the `end` of what that part already says: 1 to
+ * {@link MAX_PROMPT_EDIT_CHARS} characters, not only whitespace, kept as
+ * written.
+ */
+export interface ExperimentPromptEdit {
+  at: 'start' | 'end';
+  text: string;
+}
+
+/**
  * What an experiment's shadow changes: a kind, and that kind's fields.
- * `engine`, the one kind so far, sends the shadow to `target`; everything
- * before the upstream call runs as it did for the user's request.
+ * `engine` sends the shadow to `target`; everything before the upstream call
+ * runs as it did for the user's request. `prompt` also adds text to the
+ * shadow's prompt: `system` to its system prompt, `user` to its last user
+ * message, at least one of them; the user's request runs as they sent it. An
+ * `engine` variant sets neither (the gateway answers both as `null`).
  */
 export interface ExperimentVariant {
-  kind: 'engine';
+  kind: 'engine' | 'prompt';
   target: ExperimentTarget;
+  system?: ExperimentPromptEdit | null;
+  user?: ExperimentPromptEdit | null;
 }
 
 export type ExperimentSampleBy = 'conversation' | 'caller' | 'request';
@@ -3989,7 +4084,7 @@ export async function getRoutewiseDecisions(
 
 type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing';
 export type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
-export type RouteDeploymentType = 'auto' | 'self_hosted' | 'provider_api';
+export type RouteDeploymentType = 'self_hosted' | 'provider_api';
 
 export interface ProviderRouteApiKeyRef {
   id: string | null;
@@ -4023,6 +4118,7 @@ export interface ProviderRoute {
   currency?: 'USD' | 'CNY';
   model_id: string;
   strategy: string;
+  configured_strategy?: string | null;
   route_id: string;
   route_type: string;
   provider: string;
@@ -4032,6 +4128,8 @@ export interface ProviderRoute {
   key_provider: string;
   base_url: string;
   deployment_type?: RouteDeploymentType;
+  self_hosted?: boolean;
+  admission?: 'nimbus' | null;
   api_key_id: string | null;
   api_key: ProviderRouteApiKeyRef;
   provider_model_id: string | null;
@@ -4091,6 +4189,7 @@ interface ListProviderRoutesResponse {
   currency?: 'USD' | 'CNY';
   model_id?: string;
   strategy?: string;
+  configured_strategy?: string | null;
   provider_options: ProviderRouteOption[];
   openrouter_provider_options?: OpenRouterProviderOption[];
   routes: ProviderRoute[];
@@ -4139,6 +4238,7 @@ interface UpdateProviderRoutePayload {
  * does not set.
  */
 export type ProviderRouteStrategy = 'fixed' | 'routewise';
+export type SwitchableRouteStrategy = ProviderRouteStrategy | 'nimbus';
 
 export type ProviderRouteType = 'quota' | 'concurrency' | 'on_demand';
 
@@ -4249,7 +4349,7 @@ export async function listOpenRouterProviderOptions(
 
 export async function updateProviderRouteStrategy(
   modelId: string,
-  strategy: ProviderRouteStrategy,
+  strategy: SwitchableRouteStrategy,
 ): Promise<ListProviderRoutesResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -4575,6 +4675,12 @@ export interface UpdateProviderDefinitionPayload {
   default_base_url?: string | null;
   api_key?: string | null;
   probe_model_id?: string | null;
+  /**
+   * The administrator's password, confirming a new Base URL: the provider's
+   * stored keys are sent there. Without one the gateway asks first
+   * (`ADMIN_CONFIRMATION_REQUIRED`); a code or a fresh sign-on also confirms.
+   */
+  password?: string;
 }
 
 interface DeleteProviderDefinitionResponse {
@@ -4758,9 +4864,14 @@ export async function addProviderKey(
 }
 
 /** Reserve a DB-sourced key for a tier ('free' releases it back to every tier). */
+/**
+ * Reserve a stored key for a tier. A security setting: the administrator
+ * confirms it with their password, a code or a fresh sign-on, as the gateway asks.
+ */
 export async function setProviderKeyMinRole(
   id: string,
   minRole: ProviderKeyMinRole,
+  password?: string,
 ): Promise<SetProviderApiKeyMinRoleResponse> {
   const resp = await fetchWithAuth(
     API_BASE,
@@ -4768,7 +4879,7 @@ export async function setProviderKeyMinRole(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ min_role: minRole }),
+      body: JSON.stringify({ min_role: minRole, ...(password ? { password } : {}) }),
     },
   );
   return jsonOrThrow<SetProviderApiKeyMinRoleResponse>(resp);
@@ -4776,17 +4887,24 @@ export async function setProviderKeyMinRole(
 
 /**
  * Reserve an env-sourced key for a tier. Env keys have no row id, so they are
- * addressed by provider + env key id (as with disable/enable-env).
+ * addressed by provider + env key id (as with disable/enable-env). Confirmed
+ * as {@link setProviderKeyMinRole} is.
  */
 export async function setProviderEnvKeyMinRole(
   provider: string,
   envKeyId: string,
   minRole: ProviderKeyMinRole,
+  password?: string,
 ): Promise<SetProviderApiKeyMinRoleResponse> {
   const resp = await fetchWithAuth(API_BASE, '/admin/provider-keys/min-role-env', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider, env_key_id: envKeyId, min_role: minRole }),
+    body: JSON.stringify({
+      provider,
+      env_key_id: envKeyId,
+      min_role: minRole,
+      ...(password ? { password } : {}),
+    }),
   });
   return jsonOrThrow<SetProviderApiKeyMinRoleResponse>(resp);
 }

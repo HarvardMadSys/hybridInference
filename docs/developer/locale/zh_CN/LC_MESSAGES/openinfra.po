@@ -78,11 +78,12 @@ msgstr "开启"
 
 #: ../developer/openinfra.md:37
 msgid ""
-"**Collect.** Set `OPENINFRA_INGEST_TOKEN` to a long random string, such "
-"as the output of `openssl rand -hex 32`. While it is empty, `POST "
-"/internal/openinfra/ingest` answers `404` and nothing is collected."
+"**Collect.** Set `OPENINFRA_INGEST_TOKEN` to a random string of at least "
+"32 characters, such as the output of `openssl rand -hex 32`. While it is "
+"empty, `POST /internal/openinfra/ingest` answers `404` and nothing is "
+"collected."
 msgstr ""
-"**采集**。把 `OPENINFRA_INGEST_TOKEN` 设为一个足够长的随机字符串，例如 `openssl rand -hex 32`"
+"**采集**。把 `OPENINFRA_INGEST_TOKEN` 设为一个至少 32 个字符的随机字符串，例如 `openssl rand -hex 32`"
 " 的输出。它为空时，`POST /internal/openinfra/ingest` 返回 `404`，不采集任何数据。"
 
 #: ../developer/openinfra.md:40
@@ -136,8 +137,10 @@ msgid "empty (not collecting)"
 msgstr "空（不采集）"
 
 #: ../developer/openinfra.md
-msgid "The bearer token reporters present"
-msgstr "reporter 出示的 bearer 令牌"
+msgid ""
+"The bearer token reporters present, at least 32 printable characters "
+"without spaces"
+msgstr "reporter 出示的 bearer 令牌，至少 32 个不含空格的可打印字符"
 
 #: ../developer/openinfra.md
 msgid "`OPENINFRA_ENGINE_ORDER`"

@@ -70,6 +70,26 @@ class PhoneVerifyRequest(PhoneRequest):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
+class PhoneBindRequest(PhoneVerifyRequest):
+    """Bind a verified phone to the signed-in account.
+
+    The owner confirms with ``password``; an account without one confirms by
+    signing in at its identity provider again (purpose ``bind_phone``).
+    """
+
+    password: str | None = Field(default=None, max_length=1024)
+
+
+class PhoneUnbindRequest(BaseModel):
+    """Remove the signed-in account's phone.
+
+    The owner confirms with ``password``; a member of an organization confirms
+    by signing in at its identity provider again (purpose ``unbind_phone``).
+    """
+
+    password: str | None = Field(default=None, max_length=1024)
+
+
 class PhoneSignupRequest(PhoneVerifyRequest):
     """Phone registration with profile and terms acceptance.
 
@@ -890,7 +910,14 @@ class SsoReauthStartRequest(BaseModel):
     #: ``admin_action``: one guarded administrator change
     #: (``serving.servers.routers.admin.reauthentication``).
     purpose: Literal[
-        "set_password", "delete_account", "bind_email", "link_sso", "unlink_sso", "admin_action"
+        "set_password",
+        "delete_account",
+        "bind_email",
+        "bind_phone",
+        "unbind_phone",
+        "link_sso",
+        "unlink_sso",
+        "admin_action",
     ]
     return_to: str | None = Field(default=None, max_length=2048)
 

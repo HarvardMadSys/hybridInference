@@ -24,10 +24,11 @@ import { fill } from '@/lib/utils/interpolate';
  * Two versions, by the deployment's `signup_research_consent` setting
  * (`features.researchConsent`). Off, the default, the terms describe a gateway
  * that logs to operate the service. On, sections 1 and 5 say the service is
- * run for research and that de-identified data may be published, matching the
- * research confirmations the sign-up step then asks for. The research wording
- * is the text deployments running research have published since June 20, 2026,
- * kept word for word.
+ * run for research, that all data will be anonymized before research use or
+ * release, and that de-identified data may be published, matching the research
+ * confirmations the sign-up step then asks for. The research wording is the
+ * text deployments running research have published since June 20, 2026, word
+ * for word, except section 5's anonymization statement, added December 7, 2026.
  */
 
 /** Whether the deployment runs the console's research terms. */
@@ -138,7 +139,7 @@ function useTermsSections(): { title: string; body: string[] }[] {
           ? [
               t(
                 'terms.s5.body_2',
-                'We sanitize all text before analysis where feasible to reduce sensitive or identifying content in analysis workflows. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.',
+                'All data will be anonymized before they are used for research or released: we sanitize all text to remove or redact sensitive or identifying content. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.',
               ),
               t(
                 'terms.s5.body_3',

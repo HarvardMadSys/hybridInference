@@ -362,6 +362,20 @@ def _application_secrets_validator(text: str) -> None:
     validate_application_secrets_setting(text)
 
 
+def _research_credentials_validator(text: str) -> None:
+    """Refuse a research platform credential list the research API could not read."""
+    from serving.servers.routers.research_auth import validate_setting
+
+    validate_setting(text)
+
+
+def _shared_secret_validator(text: str) -> None:
+    """Refuse a shared token that is too short or cannot travel in a header."""
+    from serving.utils.shared_secrets import validate_shared_secret
+
+    validate_shared_secret(text)
+
+
 _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     *(
         ConfigEntry(
@@ -509,10 +523,12 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "admin_token",
         "security",
-        "Optional legacy bearer token for the admin API. Blank disables only this login path.",
+        "Optional legacy bearer token for the admin API: at least 32 printable characters "
+        "without spaces. Blank disables only this login path.",
         "str",
         secret=True,
         one_time=True,
+        validator=_shared_secret_validator,
     ),
     _setting(
         "admin_emails",
@@ -1670,7 +1686,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "IDENTITY_JWT_PRIVATE_KEY",
         "integrations",
         "Unencrypted RSA private key (PEM, 2048 bits or more) that signs identity tokens "
-        "for the cloud agent. Empty means this gateway issues none.",
+        "for the cloud agent and the research platform. Empty means this gateway issues none.",
         type="text",
         secret=True,
     ),
@@ -1689,7 +1705,17 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     ConfigEntry(
         "IDENTITY_ALLOWED_REDIRECTS",
         "integrations",
-        "Comma-separated callback URLs an authorization code may be delivered to, matched exactly.",
+        "Comma-separated callback URLs of the cloud agent (identity client cloud-agent) an "
+        "authorization code may be delivered to, matched exactly.",
+        type="list",
+    ),
+    ConfigEntry(
+        "IDENTITY_OPENEVAL_REDIRECTS",
+        "integrations",
+        "Comma-separated callback URLs of the research platform (identity client openeval) an "
+        "authorization code may be delivered to, matched exactly, such as "
+        "https://research.example.org/auth/callback. Empty means researchers cannot sign in "
+        "to it with their accounts here.",
         type="list",
     ),
     ConfigEntry(
@@ -1754,16 +1780,34 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "GATEWAY_GRANT_DISPATCH_TOKEN",
         "integrations",
         "Shared secret the cloud agent's control plane presents to mint inference grants "
-        "and read the internal API. Empty turns the internal API off.",
+        "and read the internal API: at least 32 printable characters without spaces. Empty "
+        "turns the internal API off.",
         secret=True,
+        validator=_shared_secret_validator,
+    ),
+    ConfigEntry(
+        "RESEARCH_PLATFORM_CREDENTIALS",
+        "integrations",
+        "JSON list of the research platform's credentials for the research API "
+        "(/internal/research): the id, the SHA-256 of each token and its expiry, such as "
+        '[{"id": "openeval-1", "sha256": "<64 hex>", "expires_at": "2027-06-30T00:00:00Z"}]. '
+        "Tokens themselves are never stored. A credential proposes stopped research "
+        "experiments, stops and deletes them, and reads their metrics; only an administrator "
+        "starts one. Empty turns the research API off.",
+        type="text",
+        secret=True,
+        one_time=True,
+        validator=_research_credentials_validator,
     ),
     ConfigEntry(
         "OPENINFRA_INGEST_TOKEN",
         "integrations",
         "Bearer token the OpenInfra reporters on GPU hosts present to POST "
-        "/internal/openinfra/ingest. Empty turns ingestion off. Publishing what they collect "
-        "at /openinfra is the site configuration's features.openinfra.",
+        "/internal/openinfra/ingest: at least 32 printable characters without spaces. Empty "
+        "turns ingestion off. Publishing what they collect at /openinfra is the site "
+        "configuration's features.openinfra.",
         secret=True,
+        validator=_shared_secret_validator,
     ),
     ConfigEntry(
         "OPENINFRA_ENGINE_ORDER",

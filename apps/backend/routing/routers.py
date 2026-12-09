@@ -49,6 +49,7 @@ from routing.prefill_load import (
     priority_for_prefill,
     prompt_anchor,
 )
+from routing.route_scope import adapter_in_endpoint_scope as matches_endpoint_scope
 from routing.route_table import EffectiveRoute, RouteTableSnapshot
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
@@ -961,12 +962,7 @@ def adapter_in_endpoint_scope(adapter: BaseAdapter, scope: frozenset[str] | None
     admits nothing, which is the right reading for a backend that was told it
     owns no endpoint here.
     """
-    if scope is None:
-        return True
-    return (
-        endpoint_id_for_adapter(adapter) in scope
-        or getattr(adapter.config, "provider", None) in scope
-    )
+    return scope is None or matches_endpoint_scope(adapter, scope)
 
 
 def _schedules_by_priority(adapter: BaseAdapter) -> bool:

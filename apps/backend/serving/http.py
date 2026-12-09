@@ -469,23 +469,55 @@ class _LineSplitter:
 
 
 class UpstreamRedirectRefused(aiohttp.ClientResponseError):
-    """An upstream probe was answered with a redirect, which is never followed.
+    """An upstream answered with a redirect, which the gateway never follows.
 
-    A ``ClientResponseError`` carrying the redirect's status, so callers that
-    report an upstream's status report this one; where it pointed is not kept,
-    since it may name an internal address no one validated.
+    Following one would send the request -- its body, and the provider key in
+    whichever header the provider reads it from (aiohttp drops only
+    ``Authorization`` on a redirect to another origin) -- wherever the upstream
+    pointed, an address on the gateway's own network included, which nothing
+    validated. So no session an adapter reaches the network through follows
+    one (:func:`_refusing_redirects`): the shared session and an admin's probe
+    (:func:`probe_session`) raise this instead.
+
+    A ``ClientResponseError`` with status 502: a redirect is no answer the
+    gateway can pass on, so the caller is answered as for any other upstream
+    fault, and routing treats it as one. ``redirect_status`` is the redirect's
+    own status; where it pointed is not kept.
     """
+
+    def __init__(self, *, request_info: aiohttp.RequestInfo, redirect_status: int) -> None:
+        super().__init__(
+            request_info=request_info,
+            history=(),
+            status=502,
+            message=(
+                f"upstream answered with a redirect (HTTP {redirect_status}), which is not followed"
+            ),
+        )
+        self.redirect_status = redirect_status
 
 
 async def _refuse_redirect(
     _session: aiohttp.ClientSession, _ctx: Any, params: aiohttp.TraceRequestRedirectParams
 ) -> None:
+    # Raised before the redirect is followed; aiohttp closes the response, so
+    # its connection is not returned to the pool half read.
     raise UpstreamRedirectRefused(
         request_info=params.response.request_info,
-        history=(),
-        status=params.response.status,
-        message="redirect not followed",
+        redirect_status=params.response.status,
     )
+
+
+def _refusing_redirects() -> aiohttp.TraceConfig:
+    """Return a trace that raises :class:`UpstreamRedirectRefused` instead of following a redirect.
+
+    A session-wide refusal, so it holds for every request made through the
+    session, including those an adapter sends through the session itself
+    rather than through :class:`AsyncHTTPClient`.
+    """
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(_refuse_redirect)
+    return trace
 
 
 #: The session of the upstream probe the current task is running, if any.
@@ -506,12 +538,10 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     (:class:`UpstreamRedirectRefused`). The shared session and its pool, which
     serve inference, are untouched.
     """
-    trace = aiohttp.TraceConfig()
-    trace.on_request_redirect.append(_refuse_redirect)
     session = aiohttp.ClientSession(
         timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
         connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
-        trace_configs=[trace],
+        trace_configs=[_refusing_redirects()],
     )
     token = _PROBE_SESSION.set(session)
     try:
@@ -568,6 +598,9 @@ class AsyncHTTPClient:
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
                 connector=connector,
+                # Nor is a redirect followed: it would carry the request and
+                # its key to wherever the upstream pointed.
+                trace_configs=[_refusing_redirects()],
             )
         return self._session
 

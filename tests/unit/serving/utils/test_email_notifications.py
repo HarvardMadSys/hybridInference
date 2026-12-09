@@ -157,6 +157,20 @@ def test_a_password_change_says_what_happened_and_how_to_recover(smtp, first, ve
     assert "signed out" in parts["text/plain"]
 
 
+def test_a_bound_phone_is_named_by_its_last_four_digits_and_how_to_remove_it(smtp):
+    assert email_mod.send_phone_bound_email("owner@example.com", "+8613812345678") is True
+
+    msg, parts = _only_message(smtp)
+    assert msg["To"] == "owner@example.com"
+    assert msg["Subject"] == "A mobile number was added to your Acme account"
+    for body in parts.values():
+        assert "ending in 5678" in body
+        assert "13812345678" not in body
+        assert "help@acme.test" in body
+    assert 'href="https://console.acme.test/dashboard/settings"' in parts["text/html"]
+    assert "https://console.acme.test/dashboard/settings" in parts["text/plain"]
+
+
 def test_a_member_of_an_organization_is_told_how_its_account_signs_in(smtp):
     """In place of a reset link: the account has no password."""
     assert email_mod.send_sso_sign_in_email("member@example.edu", "Example <University>")

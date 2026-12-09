@@ -46,6 +46,7 @@ from serving.adapters.upstream_limiter import (
     UpstreamSaturated,
 )
 from serving.exceptions import UpstreamModelQueued, UpstreamRequestTimedOut, UpstreamStreamIdleError
+from serving.experiments.prompts import PromptNotEditable
 from serving.storage.experiment_store import ERROR_MAX_CHARS, ArmOutcome, ShadowOutcome
 from serving.storage.utils import calculate_cost
 from serving.utils.errors import format_exception_for_db
@@ -265,8 +266,9 @@ def classify_failure(exc: BaseException) -> Failure:
     that one, which says more about the target. ``no_capacity``: nothing
     reached the target because it had no room, which backs it off.
     ``not_sent``: the gateway would not send this request, for a reason of the
-    request's own (its media, or keys reserved above its caller's role), which
-    says nothing about the target. :func:`counts_against_target` has the whole
+    request's own (its media, keys reserved above its caller's role, or a
+    prompt with no place for a prompt variant's change), which says nothing
+    about the target. :func:`counts_against_target` has the whole
     rule.
     """
     if isinstance(exc, HTTPException):
@@ -287,6 +289,10 @@ def classify_failure(exc: BaseException) -> Failure:
         return Failure(STATUS_TIMEOUT, "timeout")
     if isinstance(exc, RemoteMediaRefused):
         return Failure(STATUS_NOT_SENT, "remote_media_refused", code)
+    if isinstance(exc, PromptNotEditable):
+        # The copy point declines such a request; a replay that still finds no
+        # place for the change sent nothing.
+        return Failure(STATUS_NOT_SENT, "prompt_not_editable")
     if isinstance(exc, KeyPoolRoleRestricted):
         # The pool's keys are reserved above this caller's role, and it serves
         # the roles that own them: no evidence about the target (key_pool.py).

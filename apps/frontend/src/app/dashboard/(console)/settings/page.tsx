@@ -19,6 +19,7 @@ import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT, type Translate } from '@/components/providers/useT';
 import { EmailBindForm } from '@/components/auth/EmailBindForm';
 import { PhoneAuthForm } from '@/components/auth/PhoneAuthForm';
+import { PhoneUnbind } from '@/components/auth/PhoneUnbind';
 import { ssoErrorMessage } from '@/components/auth/ssoMessages';
 import { DangerZone } from '@/components/features/auth/DeleteAccount';
 import {
@@ -82,6 +83,8 @@ type ChangePasswordFormData = z.infer<ReturnType<typeof createPasswordSchema>>;
  */
 const SECTION_OF_PURPOSE: Partial<Record<SsoReauthPurpose, string>> = {
   bind_email: 'settings-email',
+  bind_phone: 'settings-phone',
+  unbind_phone: 'settings-phone',
   set_password: 'settings-password',
   link_sso: 'settings-sso',
   unlink_sso: 'settings-sso',
@@ -156,6 +159,8 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
   const ssoOnly = state.user?.sso_only === true;
   // An account with no password and no phone confirms at its identity provider.
   const passwordReauth = useSsoReauth('set_password');
+  const phoneBindReauth = useSsoReauth('bind_phone');
+  const phoneUnbindReauth = useSsoReauth('unbind_phone');
   const ssoIdentities = useSsoIdentities(state.user?.id ?? null);
   const [ssoError, setSsoError] = useState(ssoReturn.error);
   const showTwoFactor = useShowTwoFactorSettings();
@@ -481,6 +486,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
 
       {features.phoneAuth && (
         <SettingsSection
+          id="settings-phone"
           title={t('auth.phone.settings_title', 'Mobile Number')}
           description={t(
             'auth.phone.bind_hint',
@@ -488,18 +494,38 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
           )}
         >
           {state.user?.phone_verified ? (
-            <div className="flex items-center justify-between rounded-lg border border-gray-200 bg-gray-50/70 px-4 py-3">
-              <span className="text-sm font-medium text-gray-900">
-                {fill(t('auth.phone.bound_number', 'Verified mobile number: {phone}'), {
-                  phone: state.user.phone ?? '',
-                })}
-              </span>
-              <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
-                {t('settings.phone.verified', 'Verified')}
-              </span>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between rounded-lg border border-gray-200 bg-gray-50/70 px-4 py-3">
+                <span className="text-sm font-medium text-gray-900">
+                  {fill(t('auth.phone.bound_number', 'Verified mobile number: {phone}'), {
+                    phone: state.user.phone ?? '',
+                  })}
+                </span>
+                <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
+                  {t('settings.phone.verified', 'Verified')}
+                </span>
+              </div>
+              <PhoneUnbind
+                hasPassword={hasPassword}
+                reauth={phoneUnbindReauth}
+                onSuccess={async () => {
+                  await reloadProfile();
+                  toast.success(
+                    t(
+                      'auth.phone.unbind_success',
+                      'Mobile number removed. Every other device was signed out.',
+                    ),
+                  );
+                }}
+              />
             </div>
           ) : (
-            <PhoneAuthForm purpose="bind" onSuccess={reloadProfile} />
+            <PhoneAuthForm
+              purpose="bind"
+              hasPassword={hasPassword}
+              reauth={phoneBindReauth}
+              onSuccess={reloadProfile}
+            />
           )}
         </SettingsSection>
       )}

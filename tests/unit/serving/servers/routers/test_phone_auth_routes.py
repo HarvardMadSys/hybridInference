@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from serving.schemas_auth import (
     BindEmailRequest,
+    PhoneBindRequest,
     PhoneCodeRequest,
     PhoneSignupRequest,
     PhoneVerifyRequest,
@@ -637,15 +638,27 @@ async def test_phone_only_unverified_identity_refused_even_when_email_gate_disab
 
 
 @pytest.mark.asyncio
-async def test_bind_scopes_code_to_authenticated_user_and_never_creates_user(enabled):
-    store = Store(user(email="original@example.com", email_verified=True))
+async def test_bind_scopes_code_to_authenticated_user_and_never_creates_user(enabled, monkeypatch):
+    # The owner's confirmation is ``test_account_owner_changes``'s subject.
+    confirm = AsyncMock()
+    monkeypatch.setattr(reauth, "confirm_account_owner", confirm)
+    store = Store(
+        {
+            **user(email="original@example.com", email_verified=True),
+            "phone": None,
+            "phone_verified": False,
+        }
+    )
     await routes.bind_phone(
         request(),
-        PhoneVerifyRequest(phone=PHONE, code="123456"),
-        {"user_id": "original-user"},
+        PhoneBindRequest(phone=PHONE, code="123456", password="the-password"),
+        BackgroundTasks(),
+        {"user_id": "original-user", "sid": "sid"},
         store,
         None,
     )
+    assert confirm.await_args.kwargs["purpose"] == "bind_phone"
+    assert confirm.await_args.kwargs["password"] == "the-password"
     assert store.consume_phone_code.call_args.kwargs["user_id"] == "original-user"
     store.bind_user_phone.assert_awaited_once_with("original-user", PHONE)
     store.create_phone_user.assert_not_called()

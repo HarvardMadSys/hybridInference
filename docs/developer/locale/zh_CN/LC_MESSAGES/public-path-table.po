@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-29 18:20+0000\n"
+"POT-Creation-Date: 2026-12-07 18:32+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -595,6 +595,21 @@ msgid "renew / usage / revoke for one grant"
 msgstr "单个 grant 的续期 / 用量查询 / 吊销"
 
 #: ../developer/public-path-table.md
+msgid "`/internal/research/:path*`"
+msgstr "`/internal/research/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/research/[[...path]]/route.ts`"
+msgstr "`src/app/internal/research/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"the research API the research platform (openEval) calls (research "
+"credential, `404` while none is configured; see [Research Platform"
+"](research-platform.md))"
+msgstr "研究平台（openEval）调用的研究 API（使用研究凭据，未配置时返回 `404`；见[研究平台](research-platform.md)）"
+
+#: ../developer/public-path-table.md
 msgid "`/internal/alert-history/events`"
 msgstr "`/internal/alert-history/events`"
 
@@ -625,21 +640,22 @@ msgstr ""
 "接收部署中 GPU 服务器上的上报程序发来的 OpenInfra 快照（`POST`；使用接入令牌，未配置时返回 `404`；见 "
 "[OpenInfra](openinfra.md)）"
 
-#: ../developer/public-path-table.md:162
+#: ../developer/public-path-table.md:163
 msgid ""
 "Each published `/internal` path has a route file of its own. The prefix "
 "is shared with `/internal/verify-admin`, which authenticates a browser "
 "session by cookie, so a catch-all would publish whatever route lands "
 "under `/internal` next without anyone deciding it should be public. "
-"`/internal/agent-grants` is the one sub-prefix published whole, because "
-"every route on that router requires the dispatch token."
+"`/internal/agent-grants` and `/internal/research` are the sub-prefixes "
+"published whole, because every route on each router requires a "
+"credential: the dispatch token, and the research platform's credential."
 msgstr ""
 "每个公开的 `/internal` 路径都有自己的 route 文件。这个前缀与 `/internal/verify-admin` "
 "共用，而后者通过 cookie 认证浏览器会话，因此通配的 handler 会把以后出现在 `/internal` "
-"下的任何路由都公开出去，而没有人决定过它应该公开。`/internal/agent-grants` 是唯一整体公开的子前缀，因为该 router "
-"上的每个路由都要求 dispatch token。"
+"下的任何路由都公开出去，而没有人决定过它应该公开。`/internal/agent-grants` 和 `/internal/research` "
+"是整体公开的子前缀，因为这两个 router 上的每个路由都要求凭据：分别是 dispatch token 和研究平台的凭据。"
 
-#: ../developer/public-path-table.md:169
+#: ../developer/public-path-table.md:171
 #, python-brace-format
 msgid ""
 "Each handler forwards to `${BACKEND_INTERNAL_URL}` plus the same path, if"
@@ -651,7 +667,7 @@ msgstr ""
 "handler 的前缀之下；其他情况一律返回 404。转发代码在 `src/lib/server/gatewayProxy.ts`。与 "
 "rewrite 不同，handler 会："
 
-#: ../developer/public-path-table.md:174
+#: ../developer/public-path-table.md:176
 msgid ""
 "ends the caller's response when the gateway drops the connection after "
 "the response has started (a crash, a restart or a deploy). A rewrite "
@@ -659,7 +675,7 @@ msgid ""
 "up;"
 msgstr "在响应开始后网关断开连接时（崩溃、重启或部署），结束调用方的响应。rewrite 会让调用方一直等下去，直到控制台前面的某个组件放弃；"
 
-#: ../developer/public-path-table.md:177
+#: ../developer/public-path-table.md:179
 msgid ""
 "sets no deadline of its own, where a rewrite ends a response after 30 "
 "seconds without data. The gateway limits every request, and streams send "
@@ -669,13 +685,13 @@ msgstr ""
 "不设置自己的截止时间，而 rewrite 在 30 秒没有数据后就会结束响应。网关会限制每个请求，流式响应每 15 秒发送一次保活；handler"
 " 只关闭在两个方向上一小时都没有任何数据的连接；"
 
-#: ../developer/public-path-table.md:181
+#: ../developer/public-path-table.md:183
 msgid ""
 "answers a gateway it cannot reach with a JSON 502, not Next's plain-text "
 "500."
 msgstr "在连不上网关时返回 JSON 格式的 502，而不是 Next 的纯文本 500。"
 
-#: ../developer/public-path-table.md:183
+#: ../developer/public-path-table.md:185
 msgid ""
 "The gateway receives every request header except the hop-by-hop ones, "
 "with `Host` set to the gateway and the caller's host in `X-Forwarded-"
@@ -691,11 +707,11 @@ msgstr ""
 "才根据连接填入 `X-Forwarded-For`、`-Proto` 和 `-Port`。在信任它们之前，请阅读[控制台之后](trusted-"
 "proxies-and-client-ips.md#behind-the-console)。调用方挂断时，网关上的请求会立即取消。"
 
-#: ../developer/public-path-table.md:192
+#: ../developer/public-path-table.md:194
 msgid "Gateway rewrites (`afterFiles`)"
 msgstr "网关的 rewrite（`afterFiles`）"
 
-#: ../developer/public-path-table.md:194
+#: ../developer/public-path-table.md:196
 #, python-brace-format
 msgid ""
 "These paths only answer `GET`, so a rewrite has no body to copy; Next "
@@ -763,11 +779,11 @@ msgstr "`/public-openinfra/requests`"
 msgid "every request kept for one engine, for that page's request list"
 msgstr "为一个引擎保留的全部请求，供该页面的请求列表使用"
 
-#: ../developer/public-path-table.md:208
+#: ../developer/public-path-table.md:210
 msgid "Why `/pgadmin` is a route handler and not a rewrite"
 msgstr "为什么 `/pgadmin` 是 route handler 而不是 rewrite"
 
-#: ../developer/public-path-table.md:210
+#: ../developer/public-path-table.md:212
 msgid ""
 "pgAdmin must be reachable by admins only, and a rewrite cannot "
 "authenticate: it is a static mapping applied before any of your code "
@@ -781,7 +797,7 @@ msgstr ""
 "`afterFiles` rewrite，在检查调用方之后再代理到 pgAdmin。它的做法适用于任何以 route handler "
 "实现的需认证代理："
 
-#: ../developer/public-path-table.md:216
+#: ../developer/public-path-table.md:218
 msgid ""
 "**Fail closed.** `verifyAdmin()` calls `GET /internal/verify-admin` with "
 "the caller's cookie and a 5-second timeout, and only an explicit `200` "
@@ -792,13 +808,13 @@ msgstr ""
 "admin`，只有明确的 `200` 才放行。handler 把自己当作唯一的守卫，因为 pgAdmin "
 "可能没有自己的登录（`PGADMIN_CONFIG_SERVER_MODE` 设为 `False`）。"
 
-#: ../developer/public-path-table.md:220
+#: ../developer/public-path-table.md:222
 msgid ""
 "**Strip the console's session cookie** before forwarding, so the "
 "credential never reaches the proxied app."
 msgstr "**转发前去掉控制台的会话 cookie**，让这个凭据永远到不了被代理的应用。"
 
-#: ../developer/public-path-table.md:222
+#: ../developer/public-path-table.md:224
 msgid ""
 "**Drop hop-by-hop headers** (RFC 9110 §7.6.1), plus `host` and `content-"
 "length`, which `fetch` derives itself, and drop `content-encoding` on the"
@@ -810,7 +826,7 @@ msgstr ""
 "length`；返回时去掉 `content-encoding`，因为 `fetch` 已经解压了响应体。用 `getSetCookie()` "
 "重新拆分 `Set-Cookie`，因为 `Headers.forEach` 会把重复的值合并在一起。"
 
-#: ../developer/public-path-table.md:227
+#: ../developer/public-path-table.md:229
 msgid ""
 "**Keep the app's cookies to the app.** pgAdmin shares the console's "
 "origin. `scopeProxiedSetCookie()` drops a cookie named like the console's"
@@ -819,7 +835,7 @@ msgstr ""
 "**让应用的 cookie 只属于该应用。** pgAdmin 与控制台同源。`scopeProxiedSetCookie()` 会丢弃与控制台 "
 "cookie 同名的 cookie，并把其余的限定在 `/pgadmin` 下，不设置 `Domain`。"
 
-#: ../developer/public-path-table.md:230
+#: ../developer/public-path-table.md:232
 msgid ""
 "**Fold upstream-absolute redirects back to paths.** Werkzeug builds "
 "absolute redirects from the internal container name, which no browser can"
@@ -829,7 +845,7 @@ msgstr ""
 "**把上游的绝对重定向改写回路径。** Werkzeug "
 "用内部容器名构建绝对重定向，浏览器无法解析这个名字；`foldUpstreamRedirect()` 按主机名匹配，把它们改写成路径。"
 
-#: ../developer/public-path-table.md:233
+#: ../developer/public-path-table.md:235
 msgid ""
 "**Redirect with a bare path.** Behind a tunnel the app sees its bind "
 "address as `Host`, so an absolute URL would point at "
@@ -840,11 +856,11 @@ msgstr ""
 "`https://0.0.0.0:3001/...`。handler 自己写 `Location` 头，因为 "
 "`NextResponse.redirect()` 只接受绝对 URL。"
 
-#: ../developer/public-path-table.md:238
+#: ../developer/public-path-table.md:240
 msgid "The trailing-slash interaction"
 msgstr "尾斜杠重定向的冲突"
 
-#: ../developer/public-path-table.md:240
+#: ../developer/public-path-table.md:242
 msgid ""
 "`next.config.js` sets `skipTrailingSlashRedirect: true`, because proxied "
 "applications own their path semantics. Next removes a trailing slash, "
@@ -861,7 +877,7 @@ msgstr ""
 "`/pgadmin` 和 `/agents` 前缀以外的所有路径重新实现这个重定向：以 308 跳到去掉斜杠的路径，用 `new "
 "URL(request.url)` 构建。它不使用 `nextUrl.clone()`，因为后者会记住传入的斜杠，把请求重定向到它本来的位置。"
 
-#: ../developer/public-path-table.md:249
+#: ../developer/public-path-table.md:251
 msgid ""
 "Gateway paths skip the middleware, which would copy their bodies, so "
 "`redirects()` in `next.config.js` gives a gateway path that ends in a "
@@ -876,11 +892,11 @@ msgstr ""
 "Starlette，它会返回 `307`，带着根据它看到的 `Host` 和协议构建的绝对 `Location`，而在终止 TLS "
 "的入口后面，这个协议是 `http`。"
 
-#: ../developer/public-path-table.md:257
+#: ../developer/public-path-table.md:259
 msgid "Adding a public path"
 msgstr "新增一条公开路径"
 
-#: ../developer/public-path-table.md:259
+#: ../developer/public-path-table.md:261
 msgid ""
 "Add the path to `deploy/public-paths.json`. Mark it `entry_split` only if"
 " the deployments that split their entry should send it straight to the "
@@ -890,7 +906,7 @@ msgstr ""
 "把路径加到 `deploy/public-paths.json`。只有当拆分入口的部署应该把它直接发给网关时，才把它标记为 "
 "`entry_split`；那样它就成了新的分流前缀，这些部署都要重新运行探针。"
 
-#: ../developer/public-path-table.md:263
+#: ../developer/public-path-table.md:265
 msgid ""
 "Choose the mechanism. A gateway path that takes a request body needs a "
 "route handler: a `route.ts` that exports `gatewayRoute('<its prefix>')`, "
@@ -905,7 +921,7 @@ msgstr ""
 "的路径也可以改用 `rewrites()` 中的静态规则。当目标在构建后仍需可配置，或请求需要一项目标服务自己做不了的检查时，单独编写一个 "
 "handler。"
 
-#: ../developer/public-path-table.md:269
+#: ../developer/public-path-table.md:271
 msgid ""
 "Name it specifically. Prefer `/prefix/thing` over `/prefix/:path*` unless"
 " every current and future route under that prefix is authorized by "
@@ -914,14 +930,14 @@ msgstr ""
 "路径要写具体。优先用 `/prefix/thing`，而不是 "
 "`/prefix/:path*`，除非这个前缀下现有和将来的每条路由都从结构上保证了鉴权。"
 
-#: ../developer/public-path-table.md:272
+#: ../developer/public-path-table.md:274
 msgid ""
 "Rebuild the console. Once that image is deployed, a runtime handler's "
 "target can change by recreating the container; a static rewrite target "
 "needs another image build."
 msgstr "重新构建控制台。该镜像部署之后，运行时 handler 的目标可以通过重建容器来修改；静态 rewrite 的目标则需要再构建一次镜像。"
 
-#: ../developer/public-path-table.md:275
+#: ../developer/public-path-table.md:277
 msgid ""
 "Add the path to the tables above. The tests under [The manifest](#the-"
 "manifest) fail until the manifest, the route files, `next.config.js` and "
@@ -929,4 +945,3 @@ msgid ""
 msgstr ""
 "把路径加到上面的表中。在清单、route 文件、`next.config.js` 和中间件的 `matcher` 一致之前，[清单](#the-"
 "manifest)一节中列出的测试都会失败。"
-

@@ -314,11 +314,12 @@ class CostTracker:
         ``metadata["api_key_id"]``), whose own counter is bumped as well.
 
         Returns a *new* :class:`RoutingInfo` (frozen dataclass) with
-        ``upstream_cost_usd`` populated when pricing is available; the cost
-        is recorded in the spend ledger, which counts it against the quota at
-        once and writes the counters in the background, so the response path
-        is never blocked. If pricing is unavailable, returns ``routing``
-        unchanged.
+        ``pricing`` and ``charged`` populated when pricing is available,
+        preserving ``upstream_cost_usd`` as reported by the upstream adapter;
+        the cost is recorded in the spend ledger, which counts it against the
+        quota at once and writes the counters in the background, so the
+        response path is never blocked. If pricing is unavailable, returns
+        ``routing`` unchanged.
 
         The increment is skipped when the computed cost is non-positive
         (matches the prior ``_schedule_cost_increment`` semantics — auth
@@ -355,17 +356,15 @@ class CostTracker:
         )
 
         # Reflect cost back into routing regardless of whether we schedule
-        # the increment, so the log payload sees a consistent value.
-        # ``_compute_cost`` is in the ledger currency; ``upstream_cost_usd`` and
-        # the batch observer are USD contracts, so both carry the USD
-        # equivalent of exactly this charge (the charge itself on a USD ledger,
-        # as before other ledgers existed).
+        # the increment, so downstream billing surfaces see ``routing.charged``.
+        # ``_compute_cost`` is in the ledger currency; the batch observer is a
+        # USD contract and receives the USD equivalent of this charge, while
+        # ``routing.upstream_cost_usd`` stays untouched as the upstream-reported
+        # dollar cost (e.g. OpenRouter ``usage.cost``) or ``None``.
         import dataclasses as _dc
 
         charged_usd = None if cost is None else get_accounting_policy().usd_value(cost)
-        enriched = _dc.replace(
-            routing, pricing=pricing, upstream_cost_usd=charged_usd, charged=cost
-        )
+        enriched = _dc.replace(routing, pricing=pricing, charged=cost)
         # What this request is charged, reported to a batch attempt watching it
         # (serving/batch/attempts.py); nothing outside a batch attempt listens.
         observe_billing(cost_usd=charged_usd, usage=usage)

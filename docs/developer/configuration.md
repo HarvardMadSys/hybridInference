@@ -198,6 +198,12 @@ instance metadata addresses are always refused, in every spelling. A failed
 probe shows the upstream's error message only when it is in the OpenAI error
 format.
 
+The gateway follows no redirect from an upstream, since following one would
+send the request, and the provider key with it, wherever the upstream pointed.
+Verification reports a redirect, and a request an upstream answers with one
+fails as on any other upstream error, with `502`. Set the Base URL to the
+address the redirect names.
+
 To keep Admin off the gateway's own network, set
 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` (**Admin → Settings → Network**). Base
 URLs saved or probed in Admin, and the model queue status address, must then resolve to public addresses, at validation and at every
@@ -409,6 +415,14 @@ is not sent, the console says why (settings still missing, an SMTP server that
 refused the login or TLS, or what a Cloudflare error code means), never
 including a credential. Broadcasts record the same reason for each recipient
 not reached.
+
+`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
+once an SMS provider is configured. A number an account binds in **Settings**
+signs it in with a code alone, so binding one also asks for the account's
+password, or a new sign-in at its identity provider, and the account's verified
+email is told. The owner removes a number the same way, which signs out the
+account's other sessions, unless it is the account's only way in; an
+administrator can remove one in **Admin → Users**.
 
 ### SMTP
 

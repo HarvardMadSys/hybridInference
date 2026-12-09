@@ -403,3 +403,58 @@ async def test_revoke_api_key_hard_delete(admin_client):
 
     assert response.status_code == 200
     op_store.revoke_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"created_by": "api_key_authorization", "callback_host": "agent.example.org"},
+        {"callback_host": "agent.example.org", "team": "ml"},
+        {"created_by": "console"},
+    ],
+)
+async def test_admin_metadata_cannot_name_the_application_that_created_a_key(
+    signed_in_admin, metadata
+):
+    """A model reserved for an application is served to the keys it created (reserved_models).
+
+    API key authorization writes ``created_by`` and ``callback_host`` into those
+    keys. An administrator's metadata, on a new key or on every key of an
+    account, may not.
+    """
+    client, op_store, _log_store, log_action = signed_in_admin
+    op_store.check_active_key_exists.return_value = False
+    op_store.get_key_detail.return_value = {"user_id": "alice", "status": "active"}
+    headers = {"Authorization": "Bearer test-admin"}
+
+    created = await client.post(
+        "/admin/api-keys",
+        headers=headers,
+        json={"user_id": "alice", "metadata": metadata, "password": ADMIN_PASSWORD},
+    )
+    updated = await client.patch(
+        "/admin/api-keys/alice", headers=headers, json={"metadata": metadata}
+    )
+
+    for response in (created, updated):
+        assert response.status_code == 422
+        assert "API key authorization sets them" in response.text
+    op_store.create_key.assert_not_awaited()
+    op_store.update_key.assert_not_awaited()
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_other_admin_metadata_is_still_written(admin_client):
+    client, op_store, _log_store, _log_action = admin_client
+    op_store.get_key_detail.return_value = {"user_id": "alice", "status": "active"}
+
+    response = await client.patch(
+        "/admin/api-keys/alice",
+        headers={"Authorization": "Bearer test-admin"},
+        json={"metadata": {"team": "ml"}},
+    )
+
+    assert response.status_code == 200
+    op_store.update_key.assert_awaited_once_with("alice", metadata={"team": "ml"})

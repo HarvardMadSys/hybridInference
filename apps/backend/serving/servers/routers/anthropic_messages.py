@@ -39,11 +39,27 @@ from routing.prefill_load import (
     priority_for_prefill,
     prompt_anchor,
 )
-from routing.routers import adapter_supports_modalities
+from routing.protocols import RoutingRequestOptions
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    adapter_supports_modalities,
+)
+from routing.telemetry import http_status_of, is_uncharged_failure
 from serving.accounting import Money, get_accounting_policy
 from serving.adapters import dispatch_watch
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
-from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY, normalize_inline_system
+from serving.adapters.anthropic_translator import (
+    ATTEMPT_START_SINK_KEY,
+    INPUT_SEED_SINK_KEY,
+    OPENAI_USAGE_SINK_KEY,
+    ROUTING_SINK_KEY,
+    OpenAIToAnthropicStreamTranslator,
+    merge_stream_routing_chunk,
+    normalize_inline_system,
+    openai_response_to_anthropic,
+    openai_usage_record,
+)
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
@@ -111,17 +127,19 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
+from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
 from serving.storage.bounded_log import bound_rejected_log_payload
-from serving.storage.utils import calculate_cost
+from serving.storage.utils import calculate_cost, json_safe
 from serving.stream import StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import consume_session_fields, session_identity
-from serving.utils.synthetic_probe import probe_marker_in
+from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
 from serving.utils.token_utils import optional_token_count, usage_count
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
@@ -661,6 +679,180 @@ def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter |
     except Exception:  # pragma: no cover - a model the registry cannot build is not nimbus
         return None
     return router if isinstance(router, NimbusRouter) else None
+
+
+def _routewise_router(services: MessagesServices, canonical: str) -> RouteWiseRouter | None:
+    """Return the router of ``canonical`` when it is a top-level RouteWise router."""
+    registry = getattr(services.app_services, "model_router_registry", None)
+    if registry is None:
+        return None
+    try:
+        router = registry.get_router(canonical)
+    except Exception:  # pragma: no cover
+        return None
+    return router if isinstance(router, RouteWiseRouter) else None
+
+
+class _RouteWiseMessagesDispatcher:
+    """Translate ``/v1/messages`` calls onto a :class:`RouteWiseRouter`.
+
+    Used for online ``router: routewise`` models and ``NimbusRouter`` cloud
+    offloads when every candidate route in scope speaks the OpenAI protocol
+    (``native_format == "openai"``). RouteWise owns per-attempt health claims,
+    circuit-breaker recording, reservations, hedging, and pre-first-token
+    re-solve fallback internally; this wrapper supplies the Anthropic<->OpenAI
+    envelope and records the resulting ``_routing`` metadata into ``usage_sink``.
+    """
+
+    native_format = "openai"
+
+    def __init__(
+        self,
+        *,
+        router: RouteWiseRouter,
+        canonical: str,
+        representative_adapter: Any,
+        modalities: frozenset[str],
+        endpoint_scope: frozenset[str] | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        """Bind *router* to one ``/v1/messages`` request context."""
+        self.router = router
+        self.canonical = canonical
+        self.config = representative_adapter.config
+        self._representative = representative_adapter
+        self.modalities = modalities
+        self.endpoint_scope = endpoint_scope
+        self.session_id = session_id
+
+    def _prepare_openai_call(
+        self,
+        body: dict[str, Any],
+        *,
+        request_id: str,
+        stream: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        oai_messages, oai_params = self._representative._anthropic_to_openai(body)
+        oai_params["request_id"] = request_id
+        if self.session_id:
+            oai_params["session_id"] = self.session_id
+        if stream:
+            oai_params["stream"] = True
+        oai_params["routing_options"] = RoutingRequestOptions(
+            required_modalities=self.modalities,
+            endpoint_scope=self.endpoint_scope,
+        )
+        return oai_messages, oai_params
+
+    async def messages(
+        self,
+        body: dict[str, Any],
+        *,
+        request_id: str,
+        usage_sink: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a non-streaming Messages call through ``RouteWiseRouter``."""
+        del extra_headers
+        oai_messages, oai_params = self._prepare_openai_call(
+            body, request_id=request_id, stream=False
+        )
+        try:
+            oai_resp = await self.router.chat_completion(self.canonical, oai_messages, **oai_params)
+        except BaseException as exc:
+            exc_routing = getattr(exc, "_routing", None)
+            if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
+                usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
+            raise
+        resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
+        if usage_sink is not None and isinstance(oai_resp, dict):
+            upstream_usage = oai_resp.get("usage")
+            if isinstance(upstream_usage, dict) and upstream_usage:
+                usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
+            upstream_routing = oai_resp.get("_routing")
+            if isinstance(upstream_routing, dict) and upstream_routing:
+                usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
+        return resp
+
+    async def stream_messages(
+        self,
+        body: dict[str, Any],
+        *,
+        request_id: str,
+        usage_sink: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> AsyncGenerator[bytes, None]:
+        """Dispatch a streaming Messages call through ``RouteWiseRouter``."""
+        del extra_headers
+        oai_messages, oai_params = self._prepare_openai_call(
+            body, request_id=request_id, stream=True
+        )
+        tools = oai_params.get("tools")
+        try:
+            input_estimate = estimate_prompt_tokens_bounded(
+                oai_messages, extra_texts=(json.dumps(tools),) if tools else ()
+            )
+        except Exception:
+            input_estimate = 0
+        if usage_sink is not None:
+            usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
+        translator = OpenAIToAnthropicStreamTranslator(
+            model=body.get("model", ""), input_tokens_estimate=input_estimate
+        )
+        upstream = self.router.stream_chat_completion(self.canonical, oai_messages, **oai_params)
+        async with contextlib.aclosing(upstream) as upstream_iter:
+            try:
+                async for openai_chunk in upstream_iter:
+                    data = (
+                        openai_chunk.encode("utf-8")
+                        if isinstance(openai_chunk, str)
+                        else openai_chunk
+                    )
+                    frames = list(translator.feed(data))
+                    if usage_sink is not None:
+                        if translator.routing is not None:
+                            usage_sink[ROUTING_SINK_KEY] = translator.routing
+                        if translator.attempt_started_at is not None:
+                            usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
+                    for ant in frames:
+                        yield ant
+            except Exception as exc:
+                if usage_sink is not None:
+                    merged_routing = translator.routing
+                    exc_routing = getattr(exc, "_routing", None)
+                    if isinstance(exc_routing, dict) and exc_routing:
+                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
+                    if merged_routing is not None:
+                        usage_sink[ROUTING_SINK_KEY] = merged_routing
+                for ant in translator.abort():
+                    yield ant
+                raise
+            except BaseException as exc:
+                if usage_sink is not None:
+                    merged_routing = translator.routing
+                    exc_routing = getattr(exc, "_routing", None)
+                    if isinstance(exc_routing, dict) and exc_routing:
+                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
+                    if merged_routing is not None:
+                        usage_sink[ROUTING_SINK_KEY] = merged_routing
+                raise
+        translator_usage = translator.usage
+        final_usage: dict[str, Any] = {
+            "input_tokens": translator_usage.get("input_tokens", 0),
+            "output_tokens": translator_usage.get("output_tokens", 0),
+        }
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            if key in translator_usage:
+                final_usage[key] = translator_usage[key]
+        openai_usage = translator.openai_usage
+        if openai_usage is not None:
+            final_usage[OPENAI_USAGE_SINK_KEY] = openai_usage
+        if usage_sink is not None:
+            if translator.routing is not None:
+                final_usage[ROUTING_SINK_KEY] = translator.routing
+            usage_sink.update(final_usage)
+        for ant in translator.finalize():
+            yield ant
 
 
 def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
@@ -1365,6 +1557,7 @@ def _schedule_log_store_task(
     response: dict[str, Any] | str | None = None,
     request_payload: dict[str, Any] | None = None,
     ttft_ms: int | None = None,
+    upstream_cost_usd: float | None = None,
     error: str | None = None,
     operator_error: str | None = None,
     op_store: Any = None,
@@ -1444,7 +1637,7 @@ def _schedule_log_store_task(
             if value is not None or key == "total_tokens"
         }
 
-    log_payload = {
+    log_payload: dict[str, Any] = {
         "request_id": request_id,
         "model_id": model_id,
         "provider": provider,
@@ -1460,6 +1653,8 @@ def _schedule_log_store_task(
         "error": error,
         "request_payload": request_payload,
     }
+    if upstream_cost_usd is not None:
+        log_payload["upstream_cost_usd"] = upstream_cost_usd
     if completions_logger is not None:
         # Same bounded, shutdown-drained queue as every other api_logs surface.
         # The quota-authoritative cost increment remains separate below.
@@ -1859,6 +2054,119 @@ def _resolve_stream_usage(
     return base, estimated
 
 
+def _resolve_messages_log_routing(
+    *,
+    base_metadata: dict[str, Any],
+    raw_routing: Any,
+    fallback_adapter: Any,
+    router_exec: Any,
+    canonical: str,
+    request_id: str,
+    routewise_dispatched: bool,
+) -> tuple[str, dict[str, str], dict[str, Any], float | None, RoutingInfo | None]:
+    """Resolve ``(provider, pricing, metadata, upstream_cost_usd, routing_info)`` for logging."""
+    if isinstance(raw_routing, dict) and raw_routing:
+        routing_info = merge_adapter_routing(
+            RoutingInfo(request_id=request_id, model=canonical),
+            raw_routing,
+        )
+        provider = routing_info.provider or (
+            fallback_adapter.config.provider
+            if not routewise_dispatched and fallback_adapter is not None
+            else "router"
+        )
+        pricing: dict[str, str] | None = None
+        embedded_pricing = raw_routing.get("pricing")
+        if isinstance(embedded_pricing, dict):
+            pricing = embedded_pricing
+        else:
+            route_cfg = getattr(router_exec, "routes", {}).get(canonical)
+            if route_cfg is not None and routing_info.endpoint_id:
+                for cand_adapter, _weight in route_cfg.adapters:
+                    if endpoint_id_for_adapter(cand_adapter) == routing_info.endpoint_id:
+                        pricing = effective_pricing(cand_adapter.config)
+                        break
+            if pricing is None and not routewise_dispatched and fallback_adapter is not None:
+                pricing = effective_pricing(fallback_adapter.config)
+        raw_cost = raw_routing.get("upstream_cost_usd")
+        upstream_cost_usd = (
+            float(raw_cost)
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool)
+            else None
+        )
+        merged_metadata = {
+            **base_metadata,
+            **json_safe({k: v for k, v in raw_routing.items() if k != "upstream_cost_usd"}),
+        }
+        return provider, pricing or {}, merged_metadata, upstream_cost_usd, routing_info
+
+    if routewise_dispatched:
+        stripped_metadata = {k: v for k, v in base_metadata.items() if k != "endpoint_id"}
+        return "router", {}, stripped_metadata, None, None
+    return (
+        fallback_adapter.config.provider,
+        effective_pricing(fallback_adapter.config) or {},
+        base_metadata,
+        None,
+        None,
+    )
+
+
+def _record_messages_routewise_observation(
+    *,
+    completions_logger: Any,
+    routewise_router: RouteWiseRouter,
+    canonical: str,
+    routing: RoutingInfo | dict[str, Any] | None,
+    request_id: str,
+    ttft_ms: int | None,
+    total_latency_ms: float,
+    usage_source: dict[str, Any] | None,
+    success: bool,
+    response_body: Any = None,
+    exc: BaseException | None = None,
+) -> None:
+    """Forward a ``/v1/messages`` outcome to ``RouteWiseRouter.record_observation``."""
+    if completions_logger is None:
+        return
+    prompt_tokens = 0
+    completion_tokens = 0
+    cached_tokens: int | None = None
+    if isinstance(usage_source, dict):
+        openai_usage = usage_source.get(OPENAI_USAGE_SINK_KEY)
+        if isinstance(openai_usage, dict):
+            prompt_tokens = int(openai_usage.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(openai_usage.get("completion_tokens", 0) or 0)
+            cached_tokens = optional_token_count(openai_usage.get("cache_read_tokens"))
+        else:
+            input_toks = int(usage_source.get("input_tokens", 0) or 0)
+            cache_read = optional_token_count(usage_source.get("cache_read_input_tokens"))
+            cache_write = optional_token_count(usage_source.get("cache_creation_input_tokens"))
+            prompt_tokens = input_toks + (cache_read or 0) + (cache_write or 0)
+            completion_tokens = int(usage_source.get("output_tokens", 0) or 0)
+            cached_tokens = cache_read
+    try:
+        completions_logger.record_routing_observation(
+            routewise_router,
+            canonical,
+            routing,
+            request_id=request_id,
+            ttft_ms=float(ttft_ms) if ttft_ms is not None else None,
+            total_latency_ms=total_latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            success=success,
+            cached_tokens=cached_tokens,
+            response_body=response_body,
+            status_code=http_status_of(exc) if exc is not None else None,
+            uncharged=is_uncharged_failure(exc) if exc is not None else False,
+        )
+    except Exception:
+        logger.exception(
+            "record_routing_observation failed on /v1/messages; continuing without aborting log"
+        )
+
+
 def _log_failure(
     log_store,
     *,
@@ -1874,6 +2182,8 @@ def _log_failure(
     error_message: str,
     operator_error: str | None = None,
     completions_logger=None,
+    provider: str | None = None,
+    pricing: dict[str, str] | None = None,
 ) -> None:
     latency_ms = int((time.time() - start) * 1000)
     if log_store:
@@ -1881,11 +2191,11 @@ def _log_failure(
             log_store,
             request_id=request_id,
             model_id=canonical,
-            provider=adapter.config.provider,
+            provider=provider if provider is not None else adapter.config.provider,
             usage={},
             latency_ms=latency_ms,
             status_code=status_code,
-            pricing=effective_pricing(adapter.config) or {},
+            pricing=pricing if pricing is not None else (effective_pricing(adapter.config) or {}),
             metadata=metadata,
             params=params_for_log,
             prompt=messages_for_log,
@@ -1913,6 +2223,8 @@ def _finalize_cancelled_message(
     op_store: Any,
     user_id: str | None,
     completions_logger=None,
+    provider_override: str | None = None,
+    pricing_override: dict[str, str] | None = None,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered.
 
@@ -1938,7 +2250,11 @@ def _finalize_cancelled_message(
     log_metadata: dict[str, Any] = {**metadata, "terminal_state": terminal_state}
     pricing: dict[str, str] = {}
     try:
-        pricing = effective_pricing(adapter.config) or {}
+        pricing = (
+            pricing_override
+            if pricing_override is not None
+            else (effective_pricing(adapter.config) or {})
+        )
         if sent:
             input_tokens = _estimate_request_input_tokens(request_payload)
             usage = {"input_tokens": input_tokens, "output_tokens": 0}
@@ -1963,7 +2279,9 @@ def _finalize_cancelled_message(
             log_store,
             request_id=request_id,
             model_id=canonical,
-            provider=adapter.config.provider,
+            provider=provider_override
+            if provider_override is not None
+            else adapter.config.provider,
             usage=usage,
             latency_ms=int((time.time() - start) * 1000),
             status_code=status_code,
@@ -2719,6 +3037,8 @@ async def execute_messages(
             session_id=declared_session.session_id if declared_session is not None else None,
             request_id=request_id,
         )
+    is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
+    routewise_dispatcher: _RouteWiseMessagesDispatcher | None = None
     nimbus = (
         _nimbus_router(services, canonical)
         if auto_selection is None
@@ -2773,11 +3093,90 @@ async def execute_messages(
             # Its reason is the process's own, known when it declines.
             admission_spill = _Spill(offload=OFFLOAD_LAST_RESORT)
             admission_terms = admission_context(asked.terms)
-        elif offload_reason is None:
-            # Never sent to the process: its route cannot serve the request as
-            # asked, or none could take it at all.
-            offload_reason = asked.offload
-            _log_offload(canonical, offload_reason, request_id)
+        else:
+            if offload_reason is None:
+                # Never sent to the process: its route cannot serve the request as
+                # asked, or none could take it at all.
+                offload_reason = asked.offload
+                _log_offload(canonical, offload_reason, request_id)
+            cloud_rw = nimbus.cloud_routewise_router
+            if isinstance(cloud_rw, RouteWiseRouter) and asked.cloud:
+                cloud_candidates = [
+                    entry[0]
+                    for entry in _route.adapters
+                    if endpoint_id_for_adapter(entry[0]) in asked.cloud
+                ]
+                if cloud_candidates and all(
+                    cand.native_format == "openai" for cand in cloud_candidates
+                ):
+                    try:
+                        for cand in cloud_candidates:
+                            require_source_pricing(cand.config)
+                    except HTTPException as exc:
+                        return _messages_error(
+                            exc.status_code, safe_detail_text(exc.detail, exc.status_code)
+                        )
+                    routewise_dispatcher = _RouteWiseMessagesDispatcher(
+                        router=cloud_rw,
+                        canonical=canonical,
+                        representative_adapter=chosen,
+                        modalities=modalities,
+                        endpoint_scope=asked.cloud,
+                        session_id=(
+                            declared_session.session_id if declared_session is not None else None
+                        ),
+                    )
+    elif (
+        constraints.adapter_requirement is None
+        and not constraints.batch_routes_only
+        and services.dispatch is None
+    ):
+        top_rw = _routewise_router(services, canonical)
+        if top_rw is not None:
+            route_candidates = [entry[0] for entry in _route.adapters]
+            if route_candidates and all(
+                cand.native_format == "openai" for cand in route_candidates
+            ):
+                modalities = message_modalities(body)
+                if modalities:
+                    supported_modalities: set[str] = set()
+                    for cand in route_candidates:
+                        supported_modalities.update(cand.config.input_modalities or ["text"])
+                    unsupported = sorted(modalities - supported_modalities)
+                    if unsupported:
+                        return _unroutable(
+                            400,
+                            f"Model '{model_id}' does not support {unsupported[0]} input",
+                            "unsupported_modality",
+                        )
+                eligible_for_rw = [
+                    entry[0]
+                    for entry in router_exec.eligible_adapters(canonical)
+                    if adapter_supports_modalities(entry[0], modalities)
+                ]
+                if modalities and not eligible_for_rw:
+                    return _unroutable(
+                        503,
+                        f"No provider is currently available for model '{model_id}'",
+                        "no_provider_available",
+                    )
+                try:
+                    for cand in eligible_for_rw or route_candidates:
+                        require_source_pricing(cand.config)
+                except HTTPException as exc:
+                    return _messages_error(
+                        exc.status_code, safe_detail_text(exc.detail, exc.status_code)
+                    )
+                routewise_dispatcher = _RouteWiseMessagesDispatcher(
+                    router=top_rw,
+                    canonical=canonical,
+                    representative_adapter=adapter,
+                    modalities=modalities,
+                    endpoint_scope=None,
+                    session_id=(
+                        declared_session.session_id if declared_session is not None else None
+                    ),
+                )
 
     async def _serve_on_cloud(spill: _Spill) -> MessagesOutcome:
         """Serve the request once more, as the client sent it, on the model's cloud routes.
@@ -2837,30 +3236,35 @@ async def execute_messages(
         if services.dispatch is not None
         else router_exec.endpoint_health_registry
     )
+    owns_endpoint_lifecycle = routewise_dispatcher is None
+    dispatch_target: Any = routewise_dispatcher if routewise_dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
-    # Register before dispatch so the endpoint appears in the health snapshot
-    # even while its first request is still in flight (mirrors FixedRouter).
-    health_registry.ensure(dispatch_endpoint_id)
-    # Claimed here, and not back in ``_pick_dispatch_adapter``: this is the first
-    # point at which the endpoint being called is settled. The reroute above can
-    # resolve a *different* model and throw the first adapter away, so a claim
-    # taken at resolution would be a probe spent on an endpoint nothing is ever
-    # sent to -- exactly the claim-without-dispatch that starves the recovery it
-    # is supposed to orchestrate. Released in the ``finally`` that brackets the
-    # dispatch below, on both the streaming and non-streaming paths.
-    # A route with a reasoning_effort_map refuses a level it does not declare.
-    # The adapter would too, but a stream is committed by then and could only
-    # say so in-band; here, before the endpoint is claimed, it is a plain 400
-    # on both paths, and nothing is sent.
-    if adapter.native_format == "openai" and (refused := _undeclared_mapped_effort(body, adapter)):
-        return _messages_error(400, refused.message)
-    dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
-    if dispatch_claim is None:
-        # Another request is already probing this endpoint. ``eligible_adapters``
-        # filtered on the same rule a moment ago, so this is the lost race, not
-        # the common case -- and it gets the same 503 the empty-eligible path
-        # above gives, which this surface renders as overloaded_error.
-        return _messages_error(503, f"No provider is currently available for model '{model_id}'")
+    dispatch_claim: Any = None
+    if owns_endpoint_lifecycle:
+        # Register before dispatch so the endpoint appears in the health snapshot
+        # even while its first request is still in flight (mirrors FixedRouter).
+        health_registry.ensure(dispatch_endpoint_id)
+        if adapter.native_format == "openai" and (
+            refused := _undeclared_mapped_effort(body, adapter)
+        ):
+            return _messages_error(400, refused.message)
+        dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
+        if dispatch_claim is None:
+            return _messages_error(
+                503, f"No provider is currently available for model '{model_id}'"
+            )
+    else:
+        scoped_eligible = [
+            entry[0]
+            for entry in router_exec.eligible_adapters(
+                canonical, endpoint_scope=routewise_dispatcher.endpoint_scope
+            )
+            if adapter_supports_modalities(entry[0], routewise_dispatcher.modalities)
+        ]
+        if scoped_eligible:
+            refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
+            if all(refusal is not None for refusal in refusals) and refusals[0] is not None:
+                return _messages_error(400, refusals[0].message)
     if carry is not None:
         # From here this pass logs its own outcome (_SpillCarry).
         carry.dispatched = True
@@ -2929,34 +3333,17 @@ async def execute_messages(
     prefill_affinity = affinity_key
 
     def _record_dispatch_failure(endpoint_id: str, **kwargs: Any) -> None:
-        """Record an endpoint failure and drop its warm-prefix hints when it may have lost them.
-
-        The mirror of ``FixedRouter._on_failure``: an endpoint failing with a 5xx
-        or with no answer at all may have lost its radix cache (restart, OOM, a
-        container replaced under the same id), so hints describing that cache
-        stop being evidence. This surface records its own outcomes rather than
-        going through the router, so without this the chat path would forget a
-        restarted backend's hints while Claude Code traffic kept discounting
-        against them -- and a cold continuation stamped interactive is one that
-        preempts. A 4xx, or a failure that never reached the endpoint, leaves
-        them, as it does there.
-        """
+        """Record an endpoint failure and drop its warm-prefix hints when it may have lost them."""
+        if not owns_endpoint_lifecycle:
+            return
         if failure_may_lose_prefix_cache(kwargs.get("exc")):
             prefill_load.forget_endpoint(endpoint_id)
         health_registry.record_failure(endpoint_id, **kwargs)
 
     def _begin_prefill():
-        """Publish this request's priority and charge its prefill to the endpoint.
-
-        Called where the dispatch actually begins, never merely where it is
-        prepared. A lease taken in the handler body would leak on the streaming
-        path: a client that disconnects after the handler returns but before
-        Starlette starts iterating the response generator leaves a generator
-        that never runs, so its ``finally`` never returns the lease and the
-        endpoint stays charged -- and possibly holding an elephant slot --
-        until the process restarts. Selection would then steer traffic away
-        from a replica that is idle, which is worse than not accounting at all.
-        """
+        """Publish this request's priority and charge its prefill to the endpoint."""
+        if not owns_endpoint_lifecycle:
+            return None
         # An experiment's shadow keeps the priority its experiment set
         # (``serving.experiments.context``).
         if schedules_by_priority and services.dispatch is None:
@@ -3073,6 +3460,8 @@ async def execute_messages(
             stream_status_code: int = 200
             stream_error_message: str | None = None
             stream_error_operator: str | None = None
+            stream_exception: BaseException | None = None
+            stream_cancelled = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -3087,7 +3476,7 @@ async def execute_messages(
                 else None
             )
             try:
-                upstream = adapter.stream_messages(
+                upstream = dispatch_target.stream_messages(
                     body,
                     request_id=request_id,
                     usage_sink=request_usage,
@@ -3141,11 +3530,12 @@ async def execute_messages(
                             # delta that carries content, not the mere fact
                             # that the upstream accepted the connection.
                             health_success_recorded = True
-                            health_registry.record_success(dispatch_endpoint_id)
-                            # Prefill is done once content flows; the prompt
-                            # is resident, so the endpoint is decoding and
-                            # its prefix is safe to remember.
-                            prefill_load.release(prefill_lease, prefill_confirmed=True)
+                            if owns_endpoint_lifecycle:
+                                health_registry.record_success(dispatch_endpoint_id)
+                                # Prefill is done once content flows; the prompt
+                                # is resident, so the endpoint is decoding and
+                                # its prefix is safe to remember.
+                                prefill_load.release(prefill_lease, prefill_confirmed=True)
                     return well_formed
 
                 # The adapter runs in the reader's copy of this context.
@@ -3266,7 +3656,8 @@ async def execute_messages(
                                 head = ttft_buffer[: nl + 1]
                                 ttft_buffer = ttft_buffer[nl + 1 :]
                                 if b"event: content_block_delta" in head:
-                                    ttft_ms = int((time.time() - start) * 1000)
+                                    attempt_start = request_usage.get(ATTEMPT_START_SINK_KEY, start)
+                                    ttft_ms = int(max(0.0, time.time() - attempt_start) * 1000)
                                     ttft_buffer = b""
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
@@ -3283,6 +3674,7 @@ async def execute_messages(
                         await reader_task
             except aiohttp.ClientResponseError as exc:
                 stream_failed = True
+                stream_exception = exc
                 # On a 200 SSE stream the error event's `error.type` is the only
                 # signal the client gets to classify the failure, so map the
                 # upstream status to the right Anthropic type (429 ->
@@ -3316,6 +3708,7 @@ async def execute_messages(
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except KeyPoolExhausted as exc:
                 stream_failed = True
+                stream_exception = exc
                 stream_status_code = 429
                 stream_error_message = scrub_error_for_user(None, request_id, 429)
                 stream_error_operator = operator_safe_error(exc)
@@ -3338,23 +3731,9 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except UpstreamSaturated as exc:
-                # This gateway is already holding as many concurrent requests
-                # against the provider account as its adaptive limit allows, and
-                # none came free while this one waited. Same client answer as the
-                # exhausted-pool case above and for the same reason: the fix is to
-                # back off, not to retry immediately, and this surface pins one
-                # adapter up front so there is no fallback chain to try instead.
-                # Retry-after is short because a slot can free at any moment.
-                #
-                # ``_record_dispatch_failure`` is still called for the log trail;
-                # ``endpoint_health`` filters this exception out of the breaker
-                # itself, since the endpoint was never asked.
-                #
-                # A decline by an engine's admission process that no second pass
-                # takes to the cloud is not a rate limit: nothing can serve the
-                # request, which this surface answers as overloaded.
                 declined = isinstance(exc, EngineDeclined)
                 stream_failed = True
+                stream_exception = exc
                 stream_status_code = 503 if declined else 429
                 stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
                 stream_error_operator = operator_safe_error(exc)
@@ -3376,12 +3755,30 @@ async def execute_messages(
                     },
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+            except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+                stream_failed = True
+                stream_exception = exc
+                stream_status_code = 503
+                stream_error_message = scrub_error_for_user(None, request_id, 503)
+                stream_error_operator = operator_safe_error(exc)
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
+                )
+                err = {
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": stream_error_message,
+                    },
+                }
+                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except Exception as exc:
                 # Deliberately not BaseException: a client disconnect arrives as
                 # CancelledError and must pass straight through. The client gave
                 # up, the upstream did not fail, and counting it would let a
                 # flaky network open the circuit for every other caller.
                 stream_failed = True
+                stream_exception = exc
                 stream_status_code = 502
                 stream_error_message = scrub_error_for_user(exc, request_id, 502)
                 stream_error_operator = operator_safe_error(exc)
@@ -3401,6 +3798,7 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except (asyncio.CancelledError, GeneratorExit):
+                stream_cancelled = True
                 # The client went away (its task is cancelled, or this
                 # generator closed), or the gateway's own deadline cancelled
                 # the response. Neither is the upstream's failure, so the stream
@@ -3413,77 +3811,96 @@ async def execute_messages(
                 stream_status_code = 504 if timed_out else 499
                 raise
             finally:
-                # Idempotent: a stream that reached first content already
-                # returned this above. Everything else -- an upstream error, a
-                # client disconnect mid-prefill -- unwinds here, and must not
-                # leave the endpoint charged for a prefill nobody is doing.
-                prefill_load.release(prefill_lease)
-                # Same unwind for the probe. This surface is Claude Code's, where
-                # cancelling a turn mid-stream is routine, and a cancelled stream
-                # records no success -- ``health_success_recorded`` is gated on
-                # first content -- so without this one ESC would cost a
-                # recovering endpoint its whole cooldown.
-                health_registry.end_dispatch(dispatch_claim)
+                if owns_endpoint_lifecycle:
+                    prefill_load.release(prefill_lease)
+                    health_registry.end_dispatch(dispatch_claim)
                 latency_ms = int((time.time() - start) * 1000)
-                # A request its admission process declined sent the engine
-                # nothing: the cloud attempt below writes its row.
-                if log_store and not spilled:
+                if not spilled:
                     final_acc = _finalize_response_acc(response_acc)
-                    # A client disconnect (CancelledError) skips the adapter's
-                    # end-of-stream usage_sink flush, so request_usage is still
-                    # all zero here. Recover the best-available counts rather
-                    # than logging a 0-token row. Failed streams keep their
-                    # zeros: don't attribute usage/cost to an errored request.
+                    raw_routing = request_usage.get(ROUTING_SINK_KEY)
+                    (
+                        served_provider,
+                        served_pricing,
+                        routed_metadata,
+                        upstream_cost_usd,
+                        routing_info,
+                    ) = _resolve_messages_log_routing(
+                        base_metadata=metadata,
+                        raw_routing=raw_routing,
+                        fallback_adapter=adapter,
+                        router_exec=router_exec,
+                        canonical=canonical,
+                        request_id=request_id,
+                        routewise_dispatched=routewise_dispatcher is not None,
+                    )
                     try:
                         if stream_failed or not upstream_dispatch.sent:
-                            # Failed, or cut off before the request left the
-                            # gateway (waiting for a remote image or an outbound
-                            # slot), when no upstream had been asked for anything.
                             resolved_usage, usage_estimated = request_usage, False
                         else:
                             resolved_usage, usage_estimated = _resolve_stream_usage(
                                 request_usage, final_acc, request_payload_for_log
                             )
                     except Exception:
-                        # Usage recovery must never cost us the log row itself.
                         logger.debug(
                             f"[{request_id}] stream usage resolution failed", exc_info=True
                         )
                         resolved_usage, usage_estimated = request_usage, False
-                    log_metadata = (
-                        {**metadata, "usage_estimated": True} if usage_estimated else metadata
+                    is_empty_completion = (
+                        not stream_failed and not _accumulated_output_text(final_acc).strip()
                     )
-                    # A well-formed 200 stream can still end with no deliverable
-                    # content (empty text/thinking, no tool_use) -- no exception,
-                    # but nothing for the user either. Seen on zai/minimax at
-                    # meaningful volume; flag it so these rows are distinguishable
-                    # from a normal completion instead of blending in silently.
-                    if not stream_failed and not _accumulated_output_text(final_acc).strip():
-                        log_metadata = {**log_metadata, "empty_completion": True}
-                    _schedule_log_store_task(
-                        log_store,
-                        request_id=request_id,
-                        model_id=canonical,
-                        provider=adapter.config.provider,
-                        usage=resolved_usage,
-                        latency_ms=latency_ms,
-                        status_code=stream_status_code,
-                        pricing=effective_pricing(adapter.config) or {},
-                        metadata=log_metadata,
-                        params=params_for_log,
-                        prompt=messages_for_log,
-                        response=final_acc,
-                        request_payload=request_payload_for_log,
-                        ttft_ms=ttft_ms,
-                        error=stream_error_message if stream_failed else None,
-                        operator_error=stream_error_operator if stream_failed else None,
-                        op_store=op_store,
-                        user_id=user_ctx.get("user_id"),
-                        completions_logger=completions_logger,
-                        # Billed unless the upstream failed it, whatever status
-                        # a stream the client cut short is logged with.
-                        charge=not stream_failed,
-                    )
+                    if log_store:
+                        log_metadata = (
+                            {**routed_metadata, "usage_estimated": True}
+                            if usage_estimated
+                            else routed_metadata
+                        )
+                        if is_empty_completion:
+                            log_metadata = {**log_metadata, "empty_completion": True}
+                        _schedule_log_store_task(
+                            log_store,
+                            request_id=request_id,
+                            model_id=canonical,
+                            provider=served_provider,
+                            usage=resolved_usage,
+                            latency_ms=latency_ms,
+                            status_code=stream_status_code,
+                            pricing=served_pricing,
+                            metadata=log_metadata,
+                            params=params_for_log,
+                            prompt=messages_for_log,
+                            response=final_acc,
+                            request_payload=request_payload_for_log,
+                            ttft_ms=ttft_ms,
+                            upstream_cost_usd=None if stream_failed else upstream_cost_usd,
+                            error=stream_error_message if stream_failed else None,
+                            operator_error=stream_error_operator if stream_failed else None,
+                            op_store=op_store,
+                            user_id=user_ctx.get("user_id"),
+                            completions_logger=completions_logger,
+                            charge=not stream_failed,
+                        )
+                    if (
+                        routewise_dispatcher is not None
+                        and not stream_cancelled
+                        and not is_synthetic_probe
+                        and ctx.shadow is None
+                        and not isinstance(
+                            stream_exception, (AllCircuitsOpenError, TargetUnavailableError)
+                        )
+                    ):
+                        _record_messages_routewise_observation(
+                            completions_logger=completions_logger,
+                            routewise_router=routewise_dispatcher.router,
+                            canonical=canonical,
+                            routing=routing_info if routing_info is not None else raw_routing,
+                            request_id=request_id,
+                            ttft_ms=ttft_ms,
+                            total_latency_ms=(time.time() - start) * 1000,
+                            usage_source=None if stream_failed else resolved_usage,
+                            success=not stream_failed and not is_empty_completion,
+                            response_body=None if stream_failed else final_acc,
+                            exc=stream_exception if stream_failed else None,
+                        )
             if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
                 # answer is this stream's.
@@ -3501,7 +3918,11 @@ async def execute_messages(
             _gen(),
             headers=sse_headers,
             started=lambda: gen_started,
-            release_unstarted=lambda: health_registry.end_dispatch(dispatch_claim),
+            release_unstarted=(
+                (lambda: health_registry.end_dispatch(dispatch_claim))
+                if owns_endpoint_lifecycle
+                else (lambda: None)
+            ),
         )
 
     prefill_lease = _begin_prefill()
@@ -3510,10 +3931,71 @@ async def execute_messages(
     request_usage: dict[str, Any] = {}
     # Marked when the request leaves the gateway, for billing a cancellation.
     dispatch = dispatch_watch.DispatchRecord()
+
+    def _log_and_observe_ns_failure(
+        exc: BaseException,
+        *,
+        status_code: int,
+        error_message: str,
+        operator_error: str,
+        observe: bool = True,
+    ) -> None:
+        raw_routing = request_usage.get(ROUTING_SINK_KEY) or getattr(exc, "_routing", None)
+        (
+            err_provider,
+            err_pricing,
+            err_metadata,
+            _unused_cost,
+            err_routing_info,
+        ) = _resolve_messages_log_routing(
+            base_metadata=metadata,
+            raw_routing=raw_routing,
+            fallback_adapter=adapter,
+            router_exec=router_exec,
+            canonical=canonical,
+            request_id=request_id,
+            routewise_dispatched=routewise_dispatcher is not None,
+        )
+        if (
+            observe
+            and routewise_dispatcher is not None
+            and not is_synthetic_probe
+            and ctx.shadow is None
+        ):
+            _record_messages_routewise_observation(
+                completions_logger=completions_logger,
+                routewise_router=routewise_dispatcher.router,
+                canonical=canonical,
+                routing=err_routing_info if err_routing_info is not None else raw_routing,
+                request_id=request_id,
+                ttft_ms=None,
+                total_latency_ms=(time.time() - start) * 1000,
+                usage_source=None,
+                success=False,
+                exc=exc,
+            )
+        _log_failure(
+            log_store,
+            request_id=request_id,
+            canonical=canonical,
+            adapter=adapter,
+            metadata=err_metadata,
+            params_for_log=params_for_log,
+            messages_for_log=messages_for_log,
+            request_payload_for_log=request_payload_for_log,
+            start=start,
+            status_code=status_code,
+            error_message=error_message,
+            operator_error=operator_error,
+            completions_logger=completions_logger,
+            provider=err_provider,
+            pricing=err_pricing,
+        )
+
     try:
         with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch, **admission_terms}):
             resp = await _unless_spilled(
-                adapter.messages(
+                dispatch_target.messages(
                     body,
                     request_id=request_id,
                     usage_sink=request_usage,
@@ -3521,49 +4003,25 @@ async def execute_messages(
                 ),
                 admission_spill,
             )
-        if resp is not _SPILLED:
+        if resp is not _SPILLED and owns_endpoint_lifecycle:
             prefill_load.release(prefill_lease, prefill_confirmed=True)
     except HTTPException as exc:
-        # Not str(exc.detail): unlike the router's own HTTPExceptions (static
-        # contract text), one raised from inside adapter.messages() is an
-        # upstream failure being re-shaped, and its detail is whatever the
-        # provider said -- body, host, or key included. scrub_error_for_user
-        # keeps our own UserFacingError messages, surfaces an upstream message
-        # only with provider identity and secrets stripped, and otherwise falls
-        # back to the generic message for the status. The status itself is
-        # passed straight through, so a 429 from here is still a 429.
         error_message = scrub_error_for_user(exc, request_id, exc.status_code)
-        # ``exc=`` throughout: HTTPException/ClientResponseError carry a status,
-        # and the registry drops 4xx client errors on that basis so one caller's
-        # malformed request cannot open the circuit for everyone. The
-        # status-less key-pool refusals below are breaker-exempt; timeouts are not.
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=exc.status_code,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(exc.status_code, error_message, queued=model_queued_cause(exc))
     except aiohttp.ClientResponseError as exc:
         client_status, err_type = _map_upstream_status(exc.status)
-        # For a remapped upstream auth/permission failure, suppress the
-        # provider's message (it would wrongly implicate the user's key) and
-        # use a generic gateway message; otherwise surface the scrubbed body.
         scrub_exc = exc if client_status == exc.status else None
         error_message = scrub_error_for_user(scrub_exc, request_id, client_status)
         logger.exception(f"[{request_id}] Adapter messages() failed")
@@ -3573,22 +4031,11 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
-            # Log the client-facing status so the row matches what the client
-            # saw; the true upstream status survives in operator_error.
+        _log_and_observe_ns_failure(
+            exc,
             status_code=client_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(
             client_status,
@@ -3598,10 +4045,6 @@ async def execute_messages(
             upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
-        # Every upstream key is in cooldown (typically after provider 429/401
-        # muted them). This is a rate-limit condition, not an internal error:
-        # return 429 rate_limit_error so Claude Code applies backoff instead of
-        # hammering with immediate retries for the whole mute window.
         error_message = scrub_error_for_user(None, request_id, 429)
         logger.warning(f"[{request_id}] Adapter messages() failed: key pool exhausted")
         _record_dispatch_failure(
@@ -3610,35 +4053,16 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=429,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(
             429, error_message, headers={"retry-after": str(int(KeyPool.MUTE_SECONDS))}
         )
     except UpstreamSaturated as exc:
-        # The adaptive outbound limit for this provider account is already full
-        # and no slot came free while this request waited. Answered like the
-        # exhausted pool above -- a rate-limit condition the client should back
-        # off on, not an internal fault -- because this surface pins one adapter
-        # up front and has no fallback chain to try instead. The retry-after is
-        # one second, not a mute window: a slot frees the moment any in-flight
-        # generation finishes.
-        #
-        # A decline by an engine's admission process that no second pass takes
-        # to the cloud is not a rate limit: nothing can serve the request.
         saturated_status = 503 if isinstance(exc, EngineDeclined) else 429
         error_message = scrub_error_for_user(None, request_id, saturated_status)
         logger.warning(f"[{request_id}] Adapter messages() failed: upstream concurrency saturated")
@@ -3648,26 +4072,27 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=saturated_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(saturated_status, error_message, headers={"retry-after": "1"})
+    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+        error_message = scrub_error_for_user(None, request_id, 503)
+        logger.warning(
+            f"[{request_id}] RouteWise messages() unavailable: {operator_safe_error(exc)}"
+        )
+        _log_and_observe_ns_failure(
+            exc,
+            status_code=503,
+            error_message=error_message,
+            operator_error=operator_safe_error(exc),
+            observe=False,
+        )
+        return _messages_error(503, error_message, error_type="overloaded_error")
     except TimeoutError as exc:
-        # Upstream exceeded the (generous) completion timeout. Surface a 504
-        # gateway-timeout rather than a generic 502 "Internal server error" so
-        # the client can tell a slow upstream from a real server fault.
         error_message = scrub_error_for_user(None, request_id, 504)
         logger.warning(f"[{request_id}] Adapter messages() timed out")
         _record_dispatch_failure(
@@ -3676,25 +4101,14 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=504,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(504, error_message)
     except Exception as exc:
-        # Not BaseException: a client disconnect cancels this coroutine, and
-        # CancelledError must propagate uncounted -- the upstream did not fail.
         error_message = scrub_error_for_user(exc, request_id, 502)
         logger.exception(f"[{request_id}] Adapter messages() failed")
         _record_dispatch_failure(
@@ -3703,32 +4117,34 @@ async def execute_messages(
             detail=operator_safe_error(exc),
             exc=exc,
         )
-        _log_failure(
-            log_store,
-            request_id=request_id,
-            canonical=canonical,
-            adapter=adapter,
-            metadata=metadata,
-            params_for_log=params_for_log,
-            messages_for_log=messages_for_log,
-            request_payload_for_log=request_payload_for_log,
-            start=start,
+        _log_and_observe_ns_failure(
+            exc,
             status_code=502,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
-            completions_logger=completions_logger,
         )
         return _messages_error(502, error_message)
     except asyncio.CancelledError:
-        # The gateway's deadline or the client gone: not the upstream's failure,
-        # so nothing is recorded against the endpoint. The upstream goes on with
-        # the request, so it is billed and logged, without awaiting anything; a
-        # batch attempt cut off at its deadline is settled by the batch worker.
         if ctx.batch is None:
             timed_out = False
             if ctx.timeout_probe is not None:
                 with contextlib.suppress(Exception):
                     timed_out = bool(ctx.timeout_probe())
+            (
+                cancel_provider,
+                cancel_pricing,
+                cancel_metadata,
+                _unused_cost,
+                _unused_routing,
+            ) = _resolve_messages_log_routing(
+                base_metadata=metadata,
+                raw_routing=request_usage.get(ROUTING_SINK_KEY),
+                fallback_adapter=adapter,
+                router_exec=router_exec,
+                canonical=canonical,
+                request_id=request_id,
+                routewise_dispatched=routewise_dispatcher is not None,
+            )
             _finalize_cancelled_message(
                 sent=dispatch.sent,
                 timed_out=timed_out,
@@ -3737,35 +4153,28 @@ async def execute_messages(
                 request_id=request_id,
                 request_payload=request_payload_for_log,
                 messages_for_log=messages_for_log,
-                metadata=metadata,
+                metadata=cancel_metadata,
                 params_for_log=params_for_log,
                 start=start,
                 log_store=log_store,
                 op_store=op_store,
                 user_id=user_ctx.get("user_id"),
                 completions_logger=completions_logger,
+                provider_override=cancel_provider,
+                pricing_override=cancel_pricing,
             )
         raise
 
     finally:
-        # Every except arm above returns its own error response, so this is the
-        # only place that covers them all. Idempotent, so the confirmed release
-        # on the success path stands.
-        prefill_load.release(prefill_lease)
-        # The probe slot has the same lifetime as the lease and the same failure
-        # mode if it is not returned: the endpoint stays out of every candidate
-        # list until the claim's deadline. Bound to the dispatch, not to a
-        # recorded outcome -- a 4xx is exempted from the breaker and records
-        # nothing at all.
-        health_registry.end_dispatch(dispatch_claim)
+        if owns_endpoint_lifecycle:
+            prefill_load.release(prefill_lease)
+            health_registry.end_dispatch(dispatch_claim)
 
     if resp is _SPILLED and admission_spill is not None:
         # Declined by its admission process: the cloud serves it, and logs it.
         return await _serve_on_cloud(admission_spill)
-    # Every branch above returns, so reaching here means the adapter produced a
-    # response. Recorded before logging so a slow log store can't delay the
-    # recovery signal that closes an open circuit.
-    health_registry.record_success(dispatch_endpoint_id)
+    if owns_endpoint_lifecycle:
+        health_registry.record_success(dispatch_endpoint_id)
     if auto_selection is not None and isinstance(resp, dict) and "model" in resp:
         resp["model"] = auto_selection.requested
 
@@ -3784,7 +4193,22 @@ async def execute_messages(
     if isinstance(request_usage.get(OPENAI_USAGE_SINK_KEY), dict):
         usage_for_log[OPENAI_USAGE_SINK_KEY] = request_usage[OPENAI_USAGE_SINK_KEY]
     latency_ms = int((time.time() - start) * 1000)
-    provider = adapter.config.provider
+    raw_routing = request_usage.get(ROUTING_SINK_KEY)
+    (
+        provider,
+        served_pricing,
+        routed_metadata,
+        upstream_cost_usd,
+        routing_info,
+    ) = _resolve_messages_log_routing(
+        base_metadata=metadata,
+        raw_routing=raw_routing,
+        fallback_adapter=adapter,
+        router_exec=router_exec,
+        canonical=canonical,
+        request_id=request_id,
+        routewise_dispatched=routewise_dispatcher is not None,
+    )
     if log_store:
         _schedule_log_store_task(
             log_store,
@@ -3794,15 +4218,29 @@ async def execute_messages(
             usage=usage_for_log,
             latency_ms=latency_ms,
             status_code=200,
-            pricing=effective_pricing(adapter.config) or {},
-            metadata=metadata,
+            pricing=served_pricing,
+            metadata=routed_metadata,
             params=params_for_log,
             prompt=messages_for_log,
             response=resp if isinstance(resp, dict) else None,
             request_payload=request_payload_for_log,
+            upstream_cost_usd=upstream_cost_usd,
             op_store=op_store,
             user_id=user_ctx.get("user_id"),
             completions_logger=completions_logger,
+        )
+    if routewise_dispatcher is not None and not is_synthetic_probe and ctx.shadow is None:
+        _record_messages_routewise_observation(
+            completions_logger=completions_logger,
+            routewise_router=routewise_dispatcher.router,
+            canonical=canonical,
+            routing=routing_info if routing_info is not None else raw_routing,
+            request_id=request_id,
+            ttft_ms=None,
+            total_latency_ms=(time.time() - start) * 1000,
+            usage_source=usage_for_log,
+            success=True,
+            response_body=resp,
         )
     return MessagesResponse(resp)
 

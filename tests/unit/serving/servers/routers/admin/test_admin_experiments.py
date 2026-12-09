@@ -38,7 +38,11 @@ from serving.config.experiments import (
     EngineTarget,
     EngineVariant,
     Experiment,
+    ExperimentCaps,
+    ExperimentFilters,
     ExperimentResolver,
+    PromptEdit,
+    PromptVariant,
     decode_experiment,
     encode_experiment,
     setting_key,
@@ -50,6 +54,7 @@ from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import experiments, reauthentication
+from serving.storage.base import SettingsLimitReached
 from serving.storage.experiment_store import DailySpend, _summary
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
@@ -194,6 +199,19 @@ def _operational_store(rows: dict[str, dict[str, Any]]) -> MagicMock:
         put(key, value, value_type, updated_by)
         return True
 
+    async def insert_setting_within_limits(key, value, value_type, updated_by, limits):
+        # One step, as the database's is: no other call runs between the counts and the insert.
+        for prefix, most in limits:
+            if (
+                key.startswith(prefix)
+                and sum(1 for other in rows if other.startswith(prefix)) >= most
+            ):
+                raise SettingsLimitReached(prefix, most)
+        if key in rows:
+            return False
+        put(key, value, value_type, updated_by)
+        return True
+
     async def delete_setting(key):
         return rows.pop(key, None) is not None
 
@@ -201,6 +219,7 @@ def _operational_store(rows: dict[str, dict[str, Any]]) -> MagicMock:
     store.list_settings = AsyncMock(side_effect=list_settings)
     store.set_settings = AsyncMock(side_effect=set_settings)
     store.compare_and_set_setting = AsyncMock(side_effect=compare_and_set_setting)
+    store.insert_setting_within_limits = AsyncMock(side_effect=insert_setting_within_limits)
     store.delete_setting = AsyncMock(side_effect=delete_setting)
     store.list_model_visibility_overrides = AsyncMock(return_value=[])
     store.get_user_by_id = AsyncMock(return_value=None)
@@ -349,6 +368,15 @@ def _engine(mode: str, model: str, route_id: str | None = None) -> dict[str, Any
     if route_id is not None:
         target["route_id"] = route_id
     return {"kind": "engine", "target": target}
+
+
+def _prompt(model: str = MODEL, route_id: str | None = "candidate", **edits: Any) -> dict[str, Any]:
+    """A prompt variant as a save sends it: a route target, and *edits* (``system``, ``user``)."""
+    return {**_engine("route", model, route_id), "kind": "prompt", **edits}
+
+
+#: The change a prompt variant makes in these tests: "Be concise." after the user's message.
+CONCISE = {"at": "end", "text": "Be concise."}
 
 
 def _body(**changes: Any) -> dict[str, Any]:
@@ -512,6 +540,8 @@ async def test_starting_an_experiment_is_confirmed_by_the_signed_in_administrato
         ({"rate": 0.9}, "rate"),
         ({"store_text": True}, "text"),
         ({"variant": _engine("route", MODEL, "staging")}, "variant"),
+        # The same target, its shadows asked something else.
+        ({"variant": _prompt(user=CONCISE)}, "variant"),
         ({"priority": "faithful"}, "priority"),
         ({"caps": {"max_in_flight": 8}}, "caps"),
         ({"filters": {"source": "any"}}, "filters"),
@@ -956,11 +986,76 @@ async def test_a_variant_of_an_unknown_kind_is_refused(api):
     response = await api.client.put(
         f"{PATH}/cand",
         headers=ADMIN_TOKEN,
-        json=_body(variant={"kind": "prompt", "target": {"mode": "route", "model": MODEL}}),
+        json=_body(variant={"kind": "request", "target": {"mode": "route", "model": MODEL}}),
     )
 
     assert response.status_code == 422, response.text
     assert api.rows == {}
+
+
+async def test_a_prompt_variant_is_saved_and_shown_with_its_change(console_admin):
+    api = console_admin
+    variant = _prompt(system={"at": "start", "text": "Answer formally."}, user=CONCISE)
+
+    item = await _start(api, variant=variant)
+
+    assert item["variant"] == {
+        "kind": "prompt",
+        "target": {"mode": "route", "model": MODEL, "route_id": "candidate"},
+        "system": {"at": "start", "text": "Answer formally."},
+        "user": {"at": "end", "text": "Be concise."},
+    }
+    assert item["variant_problem"] is None
+    assert api.stored().variant == PromptVariant(
+        EngineTarget(mode="route", model=MODEL, route_id="candidate"),
+        system=PromptEdit(at="start", text="Answer formally."),
+        user=PromptEdit(at="end", text="Be concise."),
+    )
+    # An engine variant is shown as ever, without edits to the prompt.
+    engine = await _start(api, "engine-only")
+    assert (engine["variant"]["system"], engine["variant"]["user"]) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("variant", "status", "message"),
+    [
+        (_prompt(), 400, "adds text to the system prompt"),
+        (_prompt(user={"at": "end", "text": " \n "}), 400, "variant.user.text must not be only"),
+        (_prompt(user={"at": "end", "text": "x" * 2001}), 400, "at most 2000 characters"),
+        (_prompt(system={"at": "middle", "text": "x"}), 422, "start"),
+        (_prompt(user={"text": "x"}), 422, "at"),
+        ({**_engine("route", MODEL, "candidate"), "user": CONCISE}, 400, "changes no prompt"),
+    ],
+)
+async def test_a_prompt_change_must_add_text_somewhere_known(api, variant, status, message):
+    response = await api.client.put(
+        f"{PATH}/cand", headers=ADMIN_TOKEN, json=_body(variant=variant)
+    )
+
+    assert response.status_code == status, response.text
+    assert message in response.text
+    assert api.rows == {}
+
+
+async def test_a_prompt_variant_may_run_on_the_sources_own_routes_sharing_their_capacity(
+    console_admin,
+):
+    api = console_admin
+    own = _prompt(route_id=None, user=CONCISE)
+
+    refused = await api.client.put(f"{PATH}/cand", json=_body(state="running", variant=own))
+    # An engine variant there would repeat the user's own dispatch.
+    same = await api.client.put(
+        f"{PATH}/cand", json=_body(state="running", variant=_engine("route", MODEL))
+    )
+    item = await _start(api, variant=own, allow_shared_capacity=True)
+
+    assert refused.status_code == 422, refused.text
+    assert "already serves users" in refused.json()["detail"]
+    assert same.status_code == 400, same.text
+    assert "needs the route_id" in same.json()["detail"]
+    assert item["variant_problem"] is None
+    assert item["shadow_endpoints"] == [f"{MODEL}:primary"]
 
 
 async def test_shared_capacity_is_accepted_when_asked_for_and_caps_the_copies(console_admin):
@@ -1539,3 +1634,109 @@ async def test_one_pair_comes_with_its_text(api):
     assert (sample["experiment_version"], sample["variant_kind"]) == (1, "engine")
     assert missing.status_code == 404
     assert api.store.get_sample.call_args.kwargs["since"] == experiment.created_at
+
+
+# -- research experiments -----------------------------------------------------
+
+
+def _research(**changes: Any) -> Experiment:
+    """Research experiment ``oe-study`` as the research platform proposed it: stopped."""
+    fields: dict[str, Any] = {
+        "variant": EngineVariant(EngineTarget(mode="route", model=LAB, route_id="lab")),
+        "filters": ExperimentFilters(research_consent_only=True),
+        "caps": ExperimentCaps(max_in_flight=2, daily_requests=500),
+        "created_by": "research:openeval-1",
+        "updated_by": "research:openeval-1",
+    }
+    fields.update(changes)
+    return _experiment("oe-study", **fields)
+
+
+def _research_body(**changes: Any) -> dict[str, Any]:
+    """An administrator's save of ``oe-study`` that keeps the research policy."""
+    body = _body(
+        expected_version=1,
+        variant=_engine("route", LAB, "lab"),
+        filters={"research_consent_only": True},
+        caps={"max_in_flight": 2, "daily_requests": 500},
+    )
+    body.update(changes)
+    return body
+
+
+async def test_an_administrator_creates_no_research_experiment(console_admin):
+    response = await console_admin.client.put(
+        f"{PATH}/oe-new", json=_research_body(expected_version=None)
+    )
+
+    assert response.status_code == 400
+    assert "'oe-'" in response.json()["detail"]
+    assert setting_key("oe-new") not in console_admin.rows
+
+
+async def test_an_administrator_starts_a_research_experiment_that_keeps_its_policy(console_admin):
+    console_admin.seed(_research())
+
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study", json=_research_body(state="running", password=PASSWORD)
+    )
+
+    assert response.status_code == 200, response.text
+    stored = console_admin.stored("oe-study")
+    assert stored.state == "running"
+    assert stored.filters.research_consent_only is True
+    assert (stored.created_by, stored.updated_by) == ("research:openeval-1", "admin@example.com")
+    assert _audited(console_admin)["details"]["widened"] == ["start"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"filters": {"research_consent_only": False}},
+        {"store_text": True},
+        {"allow_shared_capacity": True},
+        {"priority": "faithful"},
+        {"variant": _engine("route", LAB)},
+        {"caps": {"max_in_flight": 2, "daily_requests": None}},
+    ],
+)
+async def test_no_save_of_a_research_experiment_breaks_its_policy(console_admin, changes):
+    console_admin.seed(_research())
+
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study", json=_research_body(**changes, state="running", password=PASSWORD)
+    )
+
+    assert response.status_code == 422, response.text
+    assert "research policy" in response.json()["detail"]
+    assert console_admin.stored("oe-study").state == "stopped"
+
+
+async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin):
+    change = PromptVariant(
+        EngineTarget(mode="route", model=LAB, route_id="lab"),
+        user=PromptEdit(at="end", text="Be concise."),
+    )
+    console_admin.seed(_research(variant=change))
+
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study",
+        json=_research_body(
+            variant=_prompt(LAB, "lab", user=CONCISE), state="running", password=PASSWORD
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert console_admin.stored("oe-study").variant == change
+    assert response.json()["variant"]["user"] == CONCISE
+
+
+async def test_an_administrator_stops_and_deletes_a_research_experiment(api):
+    api.seed(_research(state="running"))
+
+    stopped = await api.client.post(f"{PATH}/oe-study/stop", headers=ADMIN_TOKEN)
+    deleted = await api.client.delete(f"{PATH}/oe-study", headers=ADMIN_TOKEN)
+
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["state"] == "stopped"
+    assert deleted.status_code == 200 and deleted.json()["deleted"] is True

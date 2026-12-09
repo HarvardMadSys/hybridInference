@@ -68,7 +68,8 @@ application's server only.
 
 A request reaches a reserved model when it carries both:
 
-- an API key the application created through API key authorization, and
+- an API key the application created through API key authorization, which
+  the exchange records on the key and an administrator's key metadata cannot, and
 - the application's secret, in the `X-Application-Secret` header.
 
 Every other request is answered as for a model that does not exist: the
