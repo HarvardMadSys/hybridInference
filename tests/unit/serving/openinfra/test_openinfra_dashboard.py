@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 
 import pytest
 
@@ -134,3 +135,98 @@ def test_the_field_lists_match_the_tables_the_migrations_created():
     assert len(rollup) == len(migration._ENGINE_ROLLUP)
     assert {source for _, source in fields.ENGINE_HISTORY} <= set(fields.ENGINE_METRICS)
     assert set(fields.GPU_SAMPLE_FIELDS) <= set(fields.GPU_NUMBERS)
+
+
+#: Live rows as :func:`store.load_snapshot` returns them, every column of the
+#: tables, plus what a reporter sends that the page never shows.
+_NOW = 1_800_000_000_000
+_NODE_ROW = {
+    "id": "gpu-host-1",
+    "hostname": "gpu-host-1",
+    "region": "lab",
+    "cluster": "main",
+    "status": "online",
+    "last_seen_at": _NOW,
+    "created_at": _NOW - 86_400_000,
+    "metadata": '{"interval_s": 1.0, "ip": "10.0.0.5"}',
+    **dict.fromkeys(fields.CPU_FIELDS, 1.0),
+}
+_GPU_ROW = {
+    "id": "gpu-host-1:0",
+    "node_id": "gpu-host-1",
+    "gpu_index": 0,
+    "uuid": "GPU-4c1e6a2b-9d7f-3e11-8a5c-0f2b7d9e6a31",
+    "name": "Test GPU",
+    "driver": "550.54.15",
+    "pstate": "P0",
+    "processes": '[{"pid": 4242, "name": "python3 serve.py"}]',
+    "status": "online",
+    "last_seen_at": _NOW,
+    **dict.fromkeys(fields.GPU_NUMBERS, 1.0),
+}
+_ENGINE_ROW = {
+    "id": "gpu-host-1-chat",
+    "node_id": "gpu-host-1",
+    "name": "chat",
+    "model_name": "org/chat",
+    "endpoint": "http://10.0.0.5:30000",
+    "engine": "sglang",
+    "server_id": "gpu-host-1-chat",
+    "status": "online",
+    "gpu_indexes": "0",
+    "last_seen_at": _NOW,
+    "created_at": _NOW,
+    **dict.fromkeys(fields.ENGINE_METRICS, 1.0),
+}
+
+
+@pytest.fixture
+def live_rows(monkeypatch):
+    """The rows :func:`dashboard.build_dashboard` reads, with no database behind them."""
+    rows = {"node": dict(_NODE_ROW), "gpu": dict(_GPU_ROW), "engine": dict(_ENGINE_ROW)}
+
+    async def snapshot(conn, *, retired=(), now):
+        return [dict(rows["node"])], [dict(rows["gpu"])], [dict(rows["engine"])]
+
+    async def served(conn, *, retired=(), now):
+        return {"hour": {}, "day": {}, "servers": []}
+
+    async def nothing(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(store, "load_snapshot", snapshot)
+    monkeypatch.setattr(store, "load_served", served)
+    monkeypatch.setattr(store, "load_recent_requests", nothing)
+    monkeypatch.setattr(store, "load_request_shapes", nothing)
+    return rows
+
+
+async def test_the_dashboard_lists_only_the_fields_the_page_reads(live_rows):
+    doc = await dashboard.build_dashboard(None, now=_NOW)
+    (node,), (gpu,), (engine,) = doc["nodes"], doc["gpus"], doc["sglang"]
+    # Anonymous readers never see a reporter's metadata, a GPU's serial
+    # number or the processes on it, or the address an engine is scraped at.
+    assert set(node) == {
+        "id",
+        "hostname",
+        "region",
+        "cluster",
+        "status",
+        "last_seen_at",
+        *fields.CPU_FIELDS,
+        "gpu_count",
+        "avg_utilization_pct",
+    }
+    assert not {"uuid", "processes"} & set(gpu)
+    assert {"driver", "pstate", "hostname", "cluster", *fields.GPU_NUMBERS} <= set(gpu)
+    assert not {"endpoint", "created_at"} & set(engine)
+    assert {"model_name", "gpu_indexes", "ttft_avg_s", "gen_throughput"} <= set(engine)
+    for value in ("10.0.0.5", "GPU-4c1e6a2b", "python3"):
+        assert value not in json.dumps(doc)
+
+
+async def test_a_column_a_later_migration_adds_is_not_published(live_rows):
+    for row in live_rows.values():
+        row["reporter_ip"] = "10.0.0.5"
+    doc = await dashboard.build_dashboard(None, now=_NOW)
+    assert "10.0.0.5" not in json.dumps(doc)

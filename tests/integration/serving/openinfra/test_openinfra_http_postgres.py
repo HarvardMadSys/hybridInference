@@ -136,6 +136,55 @@ async def test_a_reported_snapshot_is_on_the_page(client):
     assert [r["cpu_util_pct"] for r in rows["cpu"]] == [12.5]
 
 
+async def test_the_page_leaves_out_what_a_reporter_says_about_itself(client):
+    """A host's metadata, a GPU's serial number and processes, an engine's address."""
+    taken = int(time.time() * 1000)
+    snapshot = {
+        "ts": taken,
+        "node": {
+            "id": "node-a",
+            "hostname": "node-a",
+            "metadata": {"interval_s": 1.0, "ip": "10.0.0.5"},
+            "cpu": {"cpu_util_pct": 12.5},
+        },
+        "gpus": [
+            {
+                "index": 0,
+                "name": "Test GPU",
+                "uuid": "GPU-4c1e6a2b-9d7f-3e11-8a5c-0f2b7d9e6a31",
+                "processes": [{"pid": 4242, "name": "python3 serve.py"}],
+                "utilization_pct": 77,
+            },
+        ],
+        "sglang": [
+            {
+                "server": {
+                    "id": "node-a-chat",
+                    "node_id": "node-a",
+                    "name": "chat-model",
+                    "endpoint": "http://10.0.0.5:30000",
+                },
+                "metrics": {"num_running_reqs": 4},
+            }
+        ],
+    }
+    stored = await client.post(
+        "/internal/openinfra/ingest", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    assert stored.status_code == 200
+
+    page = await client.get("/public-openinfra")
+    assert page.status_code == 200
+    doc = page.json()
+    assert [gpu["name"] for gpu in doc["gpus"]] == ["Test GPU"]
+    assert [engine["name"] for engine in doc["sglang"]] == ["chat-model"]
+    assert "metadata" not in doc["nodes"][0]
+    assert not {"uuid", "processes"} & set(doc["gpus"][0])
+    assert "endpoint" not in doc["sglang"][0]
+    for value in ("10.0.0.5", "GPU-4c1e6a2b", "python3"):
+        assert value not in page.text
+
+
 async def test_dropped_request_events_are_counted_in_the_answer(client, caplog):
     taken = int(time.time() * 1000)
     snapshot = {

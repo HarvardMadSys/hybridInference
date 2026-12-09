@@ -349,8 +349,10 @@ msgid "`sglang[].endpoint`"
 msgstr "`sglang[].endpoint`"
 
 #: ../developer/openinfra.md
-msgid "The address shown for it"
-msgstr "为它显示的地址"
+msgid ""
+"Optional: an address for the database to keep with the engine. The page "
+"does not show it, and without it the reporter sends none"
+msgstr "可选：让数据库随该引擎保存的地址。页面不显示它；未设置时，报告器不发送任何地址"
 
 #: ../developer/openinfra.md
 msgid "`sglang[].gpu_indexes`"
@@ -702,12 +704,17 @@ msgstr "页面读取什么"
 #: ../developer/openinfra.md:250
 msgid ""
 "The reads need no authentication, return only what the page shows, and "
-"answer `404` unless the deployment publishes OpenInfra. However many "
-"people ask, the gateway computes the dashboard at most once every 5 "
+"answer `404` unless the deployment publishes OpenInfra. Of each host, GPU"
+" and engine they list named fields, never the stored row, so whatever "
+"else a reporter sends, such as a host's `metadata`, a GPU's `uuid` and "
+"`processes` or an engine's `endpoint`, stays in the database. However "
+"many people ask, the gateway computes the dashboard at most once every 5 "
 "seconds and a history window at most once per point spacing (up to 30 "
 "seconds), and sends a matching `Cache-Control`."
 msgstr ""
-"这些读取接口无需认证，只返回页面显示的内容，并且除非部署发布了 OpenInfra，否则都返回 `404`。无论有多少人访问，网关每 5 "
+"这些读取接口无需认证，只返回页面显示的内容，并且除非部署发布了 OpenInfra，否则都返回 `404`。对每台主机、每块 GPU "
+"和每个引擎，它们只列出指定的字段，从不返回存储的整行，因此报告器发送的其他内容，例如主机的 `metadata`、GPU 的 `uuid` 和 "
+"`processes` 或引擎的 `endpoint`，都只留在数据库中。无论有多少人访问，网关每 5 "
 "秒最多计算一次仪表盘，每个历史窗口最多每个点间隔计算一次（最长 30 秒），并发送相应的 `Cache-Control`。"
 
 #: ../developer/openinfra.md:256

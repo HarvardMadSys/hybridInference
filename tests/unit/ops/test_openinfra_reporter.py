@@ -116,6 +116,23 @@ def test_the_example_node_configuration_is_valid(monkeypatch):
     assert all({"url", "id", "name", "engine", "gpu_indexes"} <= set(t) for t in targets)
 
 
+def test_an_engine_reports_the_configured_endpoint_never_its_scrape_url():
+    args = argparse.Namespace(node_id="node-a")
+    target = {"url": "http://user:pass@10.0.0.5:30000/v1/loads", "id": "chat", "endpoint": ""}
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+    target["endpoint"] = "http://node-a:30000"
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] == "http://node-a:30000"
+
+
+def test_engines_named_by_flag_or_environment_report_no_endpoint(monkeypatch):
+    url = "http://10.0.0.5:30000/metrics"
+    args = _parse(monkeypatch, "--sglang-url", url, OPENINFRA_URL="https://g.example.org")
+    monkeypatch.setenv("SGLANG_METRICS_URL", url)
+    for target in (*reporter.sglang_targets(args), *reporter.default_sglang_targets()):
+        assert target["url"] == url
+        assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+
+
 SGLANG_METRICS = """\
 sglang:num_running_reqs{{model_name="org/chat"}} 3
 sglang:num_queue_reqs{{model_name="org/chat"}} 1

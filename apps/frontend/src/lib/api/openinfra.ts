@@ -46,7 +46,6 @@ export interface OpenInfraGpu {
   region: string | null;
   cluster: string | null;
   gpu_index: number;
-  uuid: string | null;
   name: string | null;
   driver: string | null;
   memory_total_mb: number | null;
@@ -61,7 +60,6 @@ export interface OpenInfraGpu {
   clocks_mem_mhz: number | null;
   ecc_errors: number | null;
   pstate: string | null;
-  processes: unknown;
   status: OpenInfraStatus;
   last_seen_at: number;
   tensor_active: number | null;
@@ -84,7 +82,6 @@ export interface OpenInfraEngine {
   region: string | null;
   name: string | null;
   model_name: string | null;
-  endpoint: string | null;
   engine: string | null;
   status: OpenInfraStatus;
   /** Comma-separated indexes of the node's GPUs this engine runs on. */

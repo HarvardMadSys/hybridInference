@@ -19,16 +19,22 @@ console's ``/openinfra`` page replaces, so a reader of either knows the other:
 Engines come in the deployment's tab order (``OPENINFRA_ENGINE_ORDER``, by
 name), the unlisted ones after, the busiest first: by the tokens their tab
 served in the last day, then by name. Retired engines are left out everywhere.
+
+Anyone may read the dashboard, so it lists of each host, GPU and engine only
+the fields named here (:data:`_NODE_OUT`, :data:`_GPU_OUT`,
+:data:`_ENGINE_OUT`), never a whole row: what a reporter sends that the page
+does not show, such as a host's ``metadata``, a GPU's ``uuid`` and
+``processes`` or the ``endpoint`` an engine is scraped at, stays in the
+database, and so does a column a later revision adds.
 """
 
 from __future__ import annotations
 
-import json
 import math
 import time
 from typing import TYPE_CHECKING, Any
 
-from serving.openinfra import store
+from serving.openinfra import fields, store
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -71,18 +77,6 @@ def _sum(values: Iterable[Any]) -> float:
     return sum(_finite(values))
 
 
-def _parsed(raw: Any) -> Any:
-    """A stored free-form JSON value, or ``[]`` when it is absent or unreadable."""
-    if raw is None:
-        return []
-    if not isinstance(raw, str):
-        return raw
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return []
-
-
 #: The served totals that count as tokens, as the page adds them up: prompt
 #: tokens read from the cache and computed, and generated tokens.
 _TOKEN_KEYS = ("cache_tokens", "prefill_tokens", "decode_tokens")
@@ -123,42 +117,58 @@ def order_engines(
     return sorted(engines, key=key)
 
 
+#: What the dashboard lists of a host. Not its ``metadata``, which is the
+#: reporter's own description of itself, nor when it was first seen.
+_NODE_OUT = ("id", "hostname", "region", "cluster", "status", "last_seen_at", *fields.CPU_FIELDS)
+
+#: What the dashboard lists of a GPU, after its host's ``hostname``, ``region``
+#: and ``cluster``. Not its ``uuid``, a serial number that identifies the
+#: card, nor its ``processes``, the programs running on it.
+_GPU_OUT = (
+    "id",
+    "node_id",
+    "hostname",
+    "region",
+    "cluster",
+    "gpu_index",
+    "name",
+    "driver",
+    "memory_total_mb",
+    "utilization_pct",
+    "memory_util_pct",
+    "memory_used_mb",
+    "temperature_c",
+    "power_w",
+    "power_limit_w",
+    "fan_speed_pct",
+    "clocks_sm_mhz",
+    "clocks_mem_mhz",
+    "ecc_errors",
+    "pstate",
+    "status",
+    "last_seen_at",
+    "tensor_active",
+    "dram_active",
+    "pcie_tx_bps",
+    "pcie_rx_bps",
+    "nvlink_tx_bps",
+    "nvlink_rx_bps",
+    "sm_occupancy",
+)
+
+
 def _gpu(gpu: dict[str, Any], node: dict[str, Any] | None) -> dict[str, Any]:
-    return {
-        "id": gpu["id"],
-        "node_id": gpu["node_id"],
+    located = {
+        **gpu,
         "hostname": node["hostname"] if node else gpu["node_id"],
         "region": node["region"] if node else None,
         "cluster": node["cluster"] if node else None,
-        "gpu_index": gpu["gpu_index"],
-        "uuid": gpu["uuid"],
-        "name": gpu["name"],
-        "driver": gpu["driver"],
-        "memory_total_mb": gpu["memory_total_mb"],
-        "utilization_pct": gpu["utilization_pct"],
-        "memory_util_pct": gpu["memory_util_pct"],
-        "memory_used_mb": gpu["memory_used_mb"],
-        "temperature_c": gpu["temperature_c"],
-        "power_w": gpu["power_w"],
-        "power_limit_w": gpu["power_limit_w"],
-        "fan_speed_pct": gpu["fan_speed_pct"],
-        "clocks_sm_mhz": gpu["clocks_sm_mhz"],
-        "clocks_mem_mhz": gpu["clocks_mem_mhz"],
-        "ecc_errors": gpu["ecc_errors"],
-        "pstate": gpu["pstate"],
-        "processes": _parsed(gpu["processes"]),
-        "status": gpu["status"],
-        "last_seen_at": gpu["last_seen_at"],
-        "tensor_active": gpu["tensor_active"],
-        "dram_active": gpu["dram_active"],
-        "pcie_tx_bps": gpu["pcie_tx_bps"],
-        "pcie_rx_bps": gpu["pcie_rx_bps"],
-        "nvlink_tx_bps": gpu["nvlink_tx_bps"],
-        "nvlink_rx_bps": gpu["nvlink_rx_bps"],
-        "sm_occupancy": gpu["sm_occupancy"],
     }
+    return {key: located.get(key) for key in _GPU_OUT}
 
 
+#: What the dashboard lists of an engine, after its host's ``hostname`` and
+#: ``region``. Not its ``endpoint``, the address it is scraped at.
 _ENGINE_OUT = (
     "id",
     "node_id",
@@ -166,7 +176,6 @@ _ENGINE_OUT = (
     "region",
     "name",
     "model_name",
-    "endpoint",
     "engine",
     "status",
     "num_running_reqs",
@@ -236,8 +245,7 @@ def fleet_state(gpus: Sequence[dict[str, Any]], queued: float, mean_util: float 
 def _node(node: dict[str, Any], gpus: Sequence[dict[str, Any]]) -> dict[str, Any]:
     own = [gpu for gpu in gpus if gpu["node_id"] == node["id"]]
     return {
-        **node,
-        "metadata": _parsed(node["metadata"]),
+        **{key: node.get(key) for key in _NODE_OUT},
         "gpu_count": len(own),
         "avg_utilization_pct": _avg(gpu["utilization_pct"] for gpu in own),
     }

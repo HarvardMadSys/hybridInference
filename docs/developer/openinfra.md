@@ -91,7 +91,7 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `sglang[].id` | The engine's id, unique across the fleet |
 | `sglang[].name` | Its tab on the page |
 | `sglang[].engine` | `sglang` or `vllm` |
-| `sglang[].endpoint` | The address shown for it |
+| `sglang[].endpoint` | Optional: an address for the database to keep with the engine. The page does not show it, and without it the reporter sends none |
 | `sglang[].gpu_indexes` | The GPUs it runs on; its tab shows only those |
 | `sglang[].api_key_env` | For a `/v1/loads` URL on an engine started with `--api-key`: the environment variable, such as `SGLANG_API_KEY`, that holds the key. Put the variable in `reporter.env`, not the key in the node configuration |
 | `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
@@ -250,7 +250,10 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 ## What the page reads
 
 The reads need no authentication, return only what the page shows, and answer
-`404` unless the deployment publishes OpenInfra. However many people ask, the
+`404` unless the deployment publishes OpenInfra. Of each host, GPU and engine
+they list named fields, never the stored row, so whatever else a reporter
+sends, such as a host's `metadata`, a GPU's `uuid` and `processes` or an
+engine's `endpoint`, stays in the database. However many people ask, the
 gateway computes the dashboard at most once every 5 seconds and a history
 window at most once per point spacing (up to 30 seconds), and sends a matching
 `Cache-Control`.

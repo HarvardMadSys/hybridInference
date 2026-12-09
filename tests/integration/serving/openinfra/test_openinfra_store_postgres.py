@@ -756,13 +756,36 @@ async def test_the_dashboard_document(pool):
     assert kpis["nvlink_gbps"] == 2.0
     assert kpis["ram_total_mb"] == 4096.0
     assert doc["nodes"][0]["gpu_count"] == 2
-    assert doc["nodes"][0]["metadata"] == []
+    assert "metadata" not in doc["nodes"][0]
+    assert "created_at" not in doc["nodes"][0]
     assert doc["gpus"][0]["hostname"] == "node-b"
     assert doc["gpus"][0]["cluster"] == "lab"
-    assert doc["gpus"][0]["processes"] == []
+    assert "processes" not in doc["gpus"][0]
     assert doc["sglang"][0]["hostname"] == "node-b"
     assert "created_at" not in doc["sglang"][0]
     json.dumps(doc)  # every value is plain JSON
+
+
+async def test_what_the_dashboard_leaves_out_is_kept(pool):
+    chat = engine()
+    chat["server"]["endpoint"] = "http://10.0.0.5:30000"
+    gpu = {"index": 0, "uuid": "GPU-1", "processes": [{"pid": 7}], "utilization_pct": 5}
+    await ingest(pool, body(metadata={"ip": "10.0.0.5"}, gpus=[gpu], engines=[chat]), T0)
+    async with pool.acquire() as conn:
+        doc = await dashboard.build_dashboard(conn, now=T0 + 1_000)
+    assert "metadata" not in doc["nodes"][0]
+    assert not {"uuid", "processes"} & set(doc["gpus"][0])
+    assert "endpoint" not in doc["sglang"][0]
+    # The rows keep them, for an administrator reading the database.
+    assert await fetch(pool, "SELECT metadata->>'ip' AS ip FROM openinfra_nodes") == [
+        {"ip": "10.0.0.5"}
+    ]
+    assert await fetch(pool, "SELECT uuid, processes->0->>'pid' AS pid FROM openinfra_gpus") == [
+        {"uuid": "GPU-1", "pid": "7"}
+    ]
+    assert await fetch(pool, "SELECT endpoint FROM openinfra_engines") == [
+        {"endpoint": "http://10.0.0.5:30000"}
+    ]
 
 
 async def test_the_export_document(pool):
