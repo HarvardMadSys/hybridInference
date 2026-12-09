@@ -1,0 +1,236 @@
+"""A session cookie the browser sends more than once, against a real database.
+
+Another host of the site can set a cookie under the session cookie's name, for
+the whole site (``Domain=<site>``) or on a longer path, and the browser then
+sends that copy beside its own. Which one is the browser's cannot be told, so
+no copy is used: a route that reads only the cookie answers 401 and expires
+every copy, a sign-out expires them all, and a sign-in starts a browser session
+of its own.
+
+Run with: make test-db
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import jwt
+import pytest
+import pytest_asyncio
+
+from serving.servers.routers import internal
+from serving.servers.routers.auth_routes import hash_refresh_token
+from serving.utils.jwt import get_jwt_secret
+from tests.fixtures.auth_helpers import seed_test_user
+
+if TYPE_CHECKING:
+    from httpx import AsyncClient, Response
+
+pytest_plugins = ["tests.fixtures.auth_backend"]
+
+pytestmark = pytest.mark.dbtest
+
+#: The host the browser addressed, as the console's relay names it to the gateway.
+CONSOLE_HOST = "console.example.org"
+#: Where a copy another host set can lie: the whole site, on ``/`` or ``/auth``.
+PLANTED = {("example.org", "/"), ("example.org", "/auth"), (None, "/auth")}
+
+
+def session_cookies(response: Response) -> list[dict[str, Any]]:
+    """Each ``Set-Cookie`` for the session cookie in *response*, in order, parsed."""
+    found = []
+    for header in response.headers.get_list("set-cookie"):
+        pair, *attributes = header.split(";")
+        name, _, value = pair.partition("=")
+        if name.strip() != "refresh_token":
+            continue
+        cookie: dict[str, Any] = {"value": value.strip().strip('"')}
+        for attribute in attributes:
+            key, _, setting = attribute.strip().partition("=")
+            cookie[key.lower()] = setting
+        found.append(cookie)
+    return found
+
+
+def expired_places(response: Response) -> set[tuple[str | None, str]]:
+    """The (domain, path) of every session cookie *response* expires."""
+    return {
+        (cookie.get("domain"), cookie["path"])
+        for cookie in session_cookies(response)
+        if cookie.get("max-age") == "0"
+    }
+
+
+def subject(response: Response) -> str:
+    """The account an access token in *response* was issued to."""
+    token = response.json()["access_token"]
+    return jwt.decode(token, get_jwt_secret(), algorithms=["HS256"])["sub"]
+
+
+async def send(client: AsyncClient, method: str, url: str, *copies: str, **kwargs: Any) -> Response:
+    """Send a request whose ``Cookie`` header carries each of *copies* as the session cookie."""
+    client.cookies.clear()
+    headers = {"X-Forwarded-Host": CONSOLE_HOST, **kwargs.pop("headers", {})}
+    if copies:
+        headers["Cookie"] = "; ".join(f"refresh_token={copy}" for copy in copies)
+    return await client.request(method, url, headers=headers, **kwargs)
+
+
+async def sign_in(client: AsyncClient, user: dict[str, Any], *copies: str) -> Response:
+    response = await send(
+        client,
+        "POST",
+        "/auth/login",
+        *copies,
+        json={"email": user["email"], "password": user["password"]},
+    )
+    assert response.status_code == 200, response.text
+    return response
+
+
+def cookie_set_by(response: Response) -> str:
+    """The session cookie *response* leaves the browser holding."""
+    cookies = session_cookies(response)
+    assert cookies and cookies[-1].get("max-age") != "0", cookies
+    return cookies[-1]["value"]
+
+
+async def refreshed_subject(client: AsyncClient, cookie: str) -> str | None:
+    response = await send(client, "POST", "/auth/refresh", cookie)
+    return subject(response) if response.status_code == 200 else None
+
+
+@pytest_asyncio.fixture
+async def stranger(auth_backend, test_user) -> dict[str, Any]:
+    """The account behind the copy another host set: its own, signed in elsewhere."""
+    operational_store, _, _, _ = auth_backend
+    return await seed_test_user(
+        operational_store, email=f"stranger_{uuid4().hex[:12]}@signuptest.dev"
+    )
+
+
+@pytest_asyncio.fixture
+async def own(auth_app_client, test_user) -> str:
+    """The browser's own session cookie, for *test_user*."""
+    return cookie_set_by(await sign_in(auth_app_client, test_user))
+
+
+@pytest_asyncio.fixture
+async def planted(auth_app_client, stranger) -> str:
+    """The cookie another host sets in the browser: the stranger's session."""
+    return cookie_set_by(await sign_in(auth_app_client, stranger))
+
+
+def refused(response: Response) -> None:
+    assert response.status_code == 401, response.text
+    assert response.json()["error"]["type"] == "session_cookie_repeated"
+    assert "access_token" not in response.json()
+    assert expired_places(response) >= PLANTED
+    # The browser's own copy, where the gateway keeps it.
+    assert (None, "/") in expired_places(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planted_last", [True, False])
+async def test_a_refresh_is_refused_and_every_copy_expired(
+    auth_app_client, test_user, stranger, own, planted, planted_last
+):
+    copies = (own, planted) if planted_last else (planted, own)
+
+    refused(await send(auth_app_client, "POST", "/auth/refresh", *copies))
+
+    # Neither copy was used, so neither session moved: each still refreshes alone.
+    assert await refreshed_subject(auth_app_client, own) == test_user["id"]
+    assert await refreshed_subject(auth_app_client, planted) == stranger["id"]
+
+
+@pytest.mark.asyncio
+async def test_the_account_chooser_lists_neither_copy(auth_app_client, own, planted):
+    refused(await send(auth_app_client, "GET", "/auth/accounts", own, planted))
+
+
+@pytest.mark.asyncio
+async def test_switching_is_refused(auth_app_client, test_user, stranger, own, planted):
+    response = await send(
+        auth_app_client, "POST", "/auth/switch", own, planted, json={"user_id": stranger["id"]}
+    )
+
+    refused(response)
+    assert await refreshed_subject(auth_app_client, own) == test_user["id"]
+
+
+@pytest.mark.asyncio
+async def test_removing_an_account_is_refused(auth_app_client, test_user, own, planted):
+    response = await send(
+        auth_app_client, "DELETE", f"/auth/accounts/{test_user['id']}", planted, own
+    )
+
+    refused(response)
+    assert await refreshed_subject(auth_app_client, own) == test_user["id"]
+
+
+@pytest.mark.asyncio
+async def test_logout_all_signs_out_every_session_a_copy_names(
+    auth_app_client, auth_backend, own, planted
+):
+    operational_store, _, _, _ = auth_backend
+
+    response = await send(auth_app_client, "POST", "/auth/logout-all", own, planted)
+
+    assert response.status_code == 200, response.text
+    assert expired_places(response) >= PLANTED | {(None, "/")}
+    for cookie in (own, planted):
+        row = await operational_store.get_browser_session(hash_refresh_token(cookie))
+        assert row is not None and row["revoked"]
+        assert await refreshed_subject(auth_app_client, cookie) is None
+
+
+@pytest.mark.asyncio
+async def test_logout_expires_every_copy(auth_app_client, test_user, stranger, planted):
+    signed_in = await sign_in(auth_app_client, test_user)
+    own = cookie_set_by(signed_in)
+    bearer = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+
+    response = await send(auth_app_client, "POST", "/auth/logout", own, planted, headers=bearer)
+
+    assert response.status_code == 200, response.text
+    # A copy left behind would be the browser's session once its own was gone.
+    assert expired_places(response) >= PLANTED | {(None, "/")}
+    assert await refreshed_subject(auth_app_client, own) is None
+    # Expiring a copy acts as nobody: the other host's session is its own business.
+    assert await refreshed_subject(auth_app_client, planted) == stranger["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planted_last", [True, False])
+async def test_a_sign_in_starts_a_browser_session_of_its_own(
+    auth_app_client, test_user, stranger, planted, planted_last
+):
+    earlier = cookie_set_by(await sign_in(auth_app_client, stranger))
+    copies = (earlier, planted) if planted_last else (planted, earlier)
+
+    response = await sign_in(auth_app_client, test_user, *copies)
+
+    # Every copy is expired ahead of the new cookie, which a browser applies last.
+    cookies = session_cookies(response)
+    assert all(cookie.get("max-age") == "0" for cookie in cookies[:-1])
+    assert expired_places(response) >= PLANTED | {(None, "/")}
+    cookie = cookie_set_by(response)
+    assert cookie not in copies
+    listing = await send(auth_app_client, "GET", "/auth/accounts", cookie)
+    assert [account["id"] for account in listing.json()["accounts"]] == [test_user["id"]]
+    assert await refreshed_subject(auth_app_client, planted) == stranger["id"]
+
+
+@pytest.mark.asyncio
+async def test_pgadmin_admits_no_copy(auth_app_client, auth_test_app, auth_backend, own, stranger):
+    operational_store, _, _, _ = auth_backend
+    auth_test_app.include_router(internal.router)
+    await operational_store.update_user_fields(stranger["id"], role="admin")
+    admin = cookie_set_by(await sign_in(auth_app_client, stranger))
+    assert (await send(auth_app_client, "GET", "/internal/verify-admin", admin)).status_code == 200
+
+    response = await send(auth_app_client, "GET", "/internal/verify-admin", own, admin)
+
+    assert response.status_code == 401

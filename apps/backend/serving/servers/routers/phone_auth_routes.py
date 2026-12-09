@@ -431,7 +431,12 @@ async def phone_login(
         await record("failure", "account_inactive")
         raise HTTPException(403, "Account is not active. Please contact support.")
     await complete_sign_in(
-        op_store, response, browser, user_id=user["id"], auth_session_id=auth_session_id
+        op_store,
+        response,
+        browser,
+        user_id=user["id"],
+        auth_session_id=auth_session_id,
+        request=request,
     )
     return LoginResponse(
         access_token=token,

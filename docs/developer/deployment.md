@@ -87,9 +87,40 @@ warns you:
 | Next.js Server Action guard | Refuse requests carrying a `Next-Action` header (`if ($http_next_action) { return 403; }`), so nobody outside the console can invoke its server actions |
 | Request body cap on `/v1/` | Bound request bodies (commonly `client_max_body_size 50m`). The gateway itself refuses bodies over `REQUEST_MAX_BODY_MB` (32 MiB) |
 | `X-Forwarded-For` rewriting | Overwrite a client-supplied chain, so only hops the proxy added reach the gateway |
+| `Strict-Transport-Security` | Send `Strict-Transport-Security: max-age=31536000; includeSubDomains` with every HTTPS answer, so browsers stop making the plain-HTTP requests that anyone on the network path could answer with cookies for the site; see [Cookies another host can set](#cookies-another-host-can-set) |
 
 The gateway reads forwarded headers only from proxies you authorize, but never
 rewrites them; see [Trusted proxies and client IPs](trusted-proxies-and-client-ips.md).
+
+### Cookies another host can set
+
+A browser sends the console every cookie set for the console's host and for
+each domain above it. Any other host of the same site, such as a staging
+deployment or a documentation host, can set a cookie for the whole site, and so
+can anyone who answers one of the browser's plain-HTTP requests. The browser
+then sends that cookie beside the console's own.
+
+The gateway never chooses between two copies of its session cookie. A request
+that carries it more than once is answered with a 401 whose `error.type` is
+`session_cookie_repeated`, and every copy that reached the request is expired,
+so the browser signs in again from a clean slate. A sign-in from such a browser
+starts a browser session of its own.
+
+That still lets another host sign a browser out. To keep other hosts from
+setting the session cookie at all, give it the `__Host-` prefix in `.env`:
+
+```bash
+REFRESH_TOKEN_COOKIE_NAME=__Host-refresh_token
+```
+
+A browser accepts a `__Host-` cookie only from the host it belongs to, over
+HTTPS, on `/` and without a `Domain`. Compose passes the name to the console
+too. The gateway refuses to start with a `__Host-` name unless `COOKIE_SECURE`
+is on and `COOKIE_DOMAIN` is empty, and with a `__Secure-` name unless
+`COOKIE_SECURE` is on. Renaming the cookie signs every browser out once. The
+default stays `refresh_token`, so an upgrade signs nobody out. The device
+cookie (see [The first admin account](#the-first-admin-account)) keeps its name
+without the prefix, because it lives on `/auth`, a path `__Host-` forbids.
 
 ### Splitting inference traffic at the entry
 
@@ -637,7 +668,8 @@ checks the password:
 | Per address | 20 in an hour | `LOGIN_RATE_LIMIT_PER_HOUR_PER_IP` |
 
 A browser that has signed in to the account before holds a device cookie
-(`<REFRESH_TOKEN_COOKIE_NAME>_device`, valid 180 days) and gets five attempts of
+(`<REFRESH_TOKEN_COOKIE_NAME>_device`, without a `__Host-` or `__Secure-`
+prefix the name may have, valid 180 days) and gets five attempts of
 its own per 15 minutes, so other people's guesses do not lock it out. Changing
 `JWT_SECRET_KEY` invalidates device cookies. Other browsers share the limits
 with their address, and behind the bundled console every browser has the same

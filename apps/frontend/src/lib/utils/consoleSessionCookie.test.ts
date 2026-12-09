@@ -36,6 +36,19 @@ describe('scopeProxiedSetCookie', () => {
     expect(scopeProxiedSetCookie('refresh_token=x', '/agents')).toBeNull();
   });
 
+  // The gateway leaves a prefix off the names it derives: a __Host- cookie must
+  // keep `Path=/`, and the device cookie lives on /auth.
+  it('drops the device cookie of a prefixed session cookie, named without the prefix', () => {
+    vi.stubEnv('REFRESH_TOKEN_COOKIE_NAME', '__Host-campus_session');
+
+    expect(scopeProxiedSetCookie('__Host-campus_session=x; Path=/; Secure', '/agents')).toBeNull();
+    expect(scopeProxiedSetCookie('campus_session_device=x; Path=/auth', '/agents')).toBeNull();
+    expect(scopeProxiedSetCookie('refresh_token_device=x; Path=/auth', '/agents')).toBeNull();
+    expect(withoutConsoleSession('__Host-campus_session=s; refresh_token=t; agent=a')).toBe(
+      'agent=a',
+    );
+  });
+
   it('drops a nameless cookie', () => {
     expect(scopeProxiedSetCookie('justavalue; Path=/', '/pgadmin')).toBeNull();
     expect(scopeProxiedSetCookie('=value; Path=/', '/pgadmin')).toBeNull();

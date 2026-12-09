@@ -37,6 +37,12 @@ on their own (:data:`LIFETIME_SECONDS`). Changing ``JWT_SECRET_KEY``
 invalidates every entry, as did the change to this format (``v2``, which added
 the epoch), and those browsers share the address windows again until their
 next sign-in.
+
+Another host of the site can set a cookie under this one's name, which the
+browser then sends beside its own. Its entries do not verify, so it cannot
+make a browser recognized, but a copy read in place of the browser's own
+would hide the browser's entries. So the entries of every copy are read, and
+a sign-in expires the copies before it sets the cookie anew.
 """
 
 from __future__ import annotations
@@ -52,6 +58,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from serving.auth.cookies import cookie_values, expire_every_copy, unprefixed
 from serving.config.settings import settings
 from serving.utils.jwt import get_jwt_secret
 
@@ -106,8 +113,11 @@ def device_cookie_name() -> str:
 
     Two deployments on one host already give their session cookies different
     names (``REFRESH_TOKEN_COOKIE_NAME``), and so keep their device cookies apart.
+    A ``__Host-`` or ``__Secure-`` prefix on the session cookie's name is left
+    off: ``__Host-`` allows no path but ``/``, and this cookie is kept under
+    :data:`COOKIE_PATH`.
     """
-    return f"{settings.refresh_token_cookie_name}_device"
+    return f"{unprefixed(settings.refresh_token_cookie_name)}_device"
 
 
 def _now() -> int:
@@ -183,6 +193,16 @@ def _entries(value: str | None) -> Iterator[_Entry]:
             yield entry
 
 
+def _request_entries(request: Request) -> Iterator[_Entry]:
+    """Yield the well-formed entries of every copy of the cookie *request* carries.
+
+    Not only the copy ``request.cookies`` would choose: another host can set a
+    copy, and the browser sends it beside its own.
+    """
+    for value in cookie_values(request, device_cookie_name()):
+        yield from _entries(value)
+
+
 def recognized_device(request: Request, identifier: str) -> RecognizedDevice | None:
     """Return the request's valid entry for *identifier*, if any.
 
@@ -190,13 +210,12 @@ def recognized_device(request: Request, identifier: str) -> RecognizedDevice | N
     login name. Returns the entry's rate-limit keys, or None when the request
     carries no unexpired entry the backend issued for that identifier.
     """
-    value = request.cookies.get(device_cookie_name())
-    key = _key() if value else None
+    key = _key() if cookie_values(request, device_cookie_name()) else None
     if key is None:
         return None
     now = _now()
     wanted = _normalize(identifier)
-    for entry in _entries(value):
+    for entry in _request_entries(request):
         if entry.expires > now and _matches(key, entry, wanted):
             return RecognizedDevice(key=entry.nonce.hex(), epoch=entry.epoch.hex())
     return None
@@ -214,6 +233,9 @@ def remember_device(
     :data:`MAX_ENTRIES`. Without *request* the cookie holds the new entry
     alone. Nothing is set for an account with neither an email address nor a
     login name, or while ``JWT_SECRET_KEY`` is unset.
+
+    When *request* carried the cookie more than once, every copy it carried
+    is expired first, so the browser is left with this one alone.
     """
     identifiers = list(
         dict.fromkeys(
@@ -235,9 +257,23 @@ def remember_device(
         )
     ]
     if request is not None:
-        for entry in _entries(request.cookies.get(device_cookie_name())):
-            if entry.expires > now and not any(_matches(key, entry, i) for i in identifiers):
+        seen = {nonce}
+        for entry in _request_entries(request):
+            if entry.nonce in seen or entry.expires <= now:
+                continue
+            seen.add(entry.nonce)
+            if not any(_matches(key, entry, i) for i in identifiers):
                 entries.append(entry)
+        if len(cookie_values(request, device_cookie_name())) > 1:
+            # Before the new cookie: a browser applies Set-Cookie in order.
+            expire_every_copy(
+                request,
+                response,
+                device_cookie_name(),
+                domain=settings.cookie_domain,
+                secure=settings.cookie_secure,
+                samesite=settings.cookie_samesite,
+            )
     response.set_cookie(
         key=device_cookie_name(),
         value=".".join(_encode(entry) for entry in entries[:MAX_ENTRIES]),

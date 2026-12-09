@@ -16,9 +16,34 @@
  */
 import { LOCALE_COOKIE } from '@/lib/i18n/choice';
 
+/** The deployment's session cookie name (`REFRESH_TOKEN_COOKIE_NAME`). */
+function configuredSessionName(): string {
+  return process.env.REFRESH_TOKEN_COOKIE_NAME || 'refresh_token';
+}
+
 /** Session cookies issued by FastAPI: the default name and the deployment's. */
 export function consoleSessionCookieNames(): Set<string> {
-  return new Set(['refresh_token', process.env.REFRESH_TOKEN_COOKIE_NAME || 'refresh_token']);
+  return new Set(['refresh_token', configuredSessionName()]);
+}
+
+/** Cookie name prefixes, which browsers match without regard to case. */
+const NAME_PREFIXES = ['__Host-', '__Secure-'];
+
+/** `name` without its `__Host-` or `__Secure-` prefix. */
+function unprefixed(name: string): string {
+  const prefix = NAME_PREFIXES.find((p) => name.toLowerCase().startsWith(p.toLowerCase()));
+  return prefix ? name.slice(prefix.length) : name;
+}
+
+/**
+ * The gateway's other cookies on this origin, each named after the session
+ * cookie without its prefix (serving/auth/cookies.py): the device cookie
+ * (serving/utils/device_cookie.py).
+ */
+function gatewayCookieNames(): string[] {
+  return [...new Set(['refresh_token', unprefixed(configuredSessionName())])].map(
+    (stem) => `${stem}_device`,
+  );
 }
 
 /** Return a Cookie header without the console session, or null if nothing remains. */
@@ -38,14 +63,13 @@ export function withoutConsoleSession(cookie: string | null): string | null {
 
 /**
  * Every cookie the console and its gateway set on this origin, lower-cased:
- * the session (both names, as above), the device cookie the gateway names after
- * it (serving/utils/device_cookie.py), and the reader's language.
+ * the session (both names, as above), the gateway's other cookies, and the
+ * reader's language.
  */
 function consoleOwnedCookieNames(): Set<string> {
-  const session = process.env.REFRESH_TOKEN_COOKIE_NAME || 'refresh_token';
   return new Set(
-    ['refresh_token', session, 'refresh_token_device', `${session}_device`, LOCALE_COOKIE].map(
-      (name) => name.toLowerCase(),
+    [...consoleSessionCookieNames(), ...gatewayCookieNames(), LOCALE_COOKIE].map((name) =>
+      name.toLowerCase(),
     ),
   );
 }

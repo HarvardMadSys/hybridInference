@@ -432,6 +432,63 @@ def test_a_rule_between_settings_waits_for_the_database(monkeypatch) -> None:
         Settings()
 
 
+def _cookie_environment(monkeypatch, environment: dict[str, str]) -> None:
+    """Set the cookie settings to *environment* over their defaults, whatever ran before."""
+    for name in ("REFRESH_TOKEN_COOKIE_NAME", "COOKIE_SECURE", "COOKIE_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+
+_NEEDS_SECURE = "A __Host- or __Secure- REFRESH_TOKEN_COOKIE_NAME requires COOKIE_SECURE"
+_NEEDS_NO_DOMAIN = "A __Host- REFRESH_TOKEN_COOKIE_NAME requires an empty COOKIE_DOMAIN"
+
+
+@pytest.mark.parametrize(
+    "environment,rule,fields",
+    [
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__Host-refresh_token", "COOKIE_SECURE": "false"},
+            _NEEDS_SECURE,
+            ("refresh_token_cookie_name", "cookie_secure"),
+        ),
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__secure-refresh_token", "COOKIE_SECURE": "false"},
+            _NEEDS_SECURE,
+            ("refresh_token_cookie_name", "cookie_secure"),
+        ),
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__host-refresh_token", "COOKIE_DOMAIN": "example.org"},
+            _NEEDS_NO_DOMAIN,
+            ("refresh_token_cookie_name", "cookie_domain"),
+        ),
+    ],
+)
+def test_a_prefixed_session_cookie_needs_what_its_prefix_does(
+    monkeypatch, environment, rule, fields
+) -> None:
+    """A browser drops such a cookie, so startup refuses the configuration."""
+    _cookie_environment(monkeypatch, environment)
+
+    assert get_settings().broken_rules() == {rule: fields}
+    with pytest.raises(ValueError, match=rule):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"REFRESH_TOKEN_COOKIE_NAME": "__Host-refresh_token"},
+        {"REFRESH_TOKEN_COOKIE_NAME": "__Secure-refresh_token", "COOKIE_DOMAIN": "example.org"},
+        {"COOKIE_SECURE": "false", "COOKIE_DOMAIN": "example.org"},
+    ],
+)
+def test_a_session_cookie_name_its_settings_allow(monkeypatch, environment) -> None:
+    _cookie_environment(monkeypatch, environment)
+
+    assert get_settings().broken_rules() == {}
+
+
 @pytest.mark.parametrize(
     "environment,set_aside",
     [

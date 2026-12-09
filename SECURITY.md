@@ -135,6 +135,11 @@ ports on another interface. The console forwards API routes, so exposing it
 exposes them too. Configure TLS and network access, and follow
 [Trusted Proxies and Client IPs](docs/developer/trusted-proxies-and-client-ips.md)
 before trusting forwarded client addresses for rate limiting and abuse blocking.
+Every other host of the site can set cookies the console's browsers then send:
+name the session cookie `__Host-refresh_token` and send HSTS with
+`includeSubDomains`, as
+[Cookies another host can set](docs/developer/deployment.md#cookies-another-host-can-set)
+describes.
 
 The API allows credentials from the browser origins in `CORS_ALLOWED_ORIGINS`:
 a page on one of them can read what a signed-in browser is sent, so list only

@@ -390,6 +390,9 @@ class TestLogin:
         first_refresh = first.cookies.get("refresh_token")
         assert first_refresh
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         second = await auth_app_client.post(
             "/auth/login", json=credentials, cookies={"refresh_token": first_refresh}
         )
@@ -397,10 +400,12 @@ class TestLogin:
         second_refresh = second.cookies.get("refresh_token")
         assert second_refresh and second_refresh != first_refresh
 
+        auth_app_client.cookies.clear()
         stale = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": first_refresh}
         )
         assert stale.status_code == 401
+        auth_app_client.cookies.clear()
         current = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": second_refresh}
         )
@@ -417,6 +422,9 @@ class TestLogin:
         )
         first_refresh = first.cookies.get("refresh_token")
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         failed = await auth_app_client.post(
             "/auth/login",
             json={"email": test_user["email"], "password": "WrongPassword123!"},
@@ -563,6 +571,9 @@ class TestLogout:
         refresh_token = login_response.cookies.get("refresh_token")
         headers = {"Authorization": f"Bearer {login_response.json()['access_token']}"}
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Logout
         response = await auth_app_client.post(
             "/auth/logout", headers=headers, cookies={"refresh_token": refresh_token}
@@ -621,6 +632,9 @@ class TestRefreshToken:
         )
         refresh_token = login_response.cookies.get("refresh_token")
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Refresh
         response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": refresh_token}
@@ -684,6 +698,9 @@ class TestRefreshToken:
         original_refresh = login_response.cookies.get("refresh_token")
         assert original_refresh
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # First refresh: should rotate.
         first_refresh_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": original_refresh}
@@ -694,12 +711,14 @@ class TestRefreshToken:
         assert rotated_refresh != original_refresh, "refresh token was not rotated"
 
         # Original refresh token must no longer be accepted.
+        auth_app_client.cookies.clear()
         replay_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": original_refresh}
         )
         assert replay_response.status_code == 401
 
         # New refresh token still works.
+        auth_app_client.cookies.clear()
         followup_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": rotated_refresh}
         )
@@ -741,6 +760,9 @@ class TestRefreshToken:
         # Revoke all sessions for the user
         await operational_store.delete_user_sessions(test_user["id"])
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Try to refresh
         response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": refresh_token}
@@ -1069,6 +1091,9 @@ class TestAuthFlow:
         assert login_response.status_code == 200
         refresh_token = login_response.cookies.get("refresh_token")
 
+        # One copy of the cookie, as a browser sends it: the client's jar keeps
+        # another, and a session cookie sent twice is refused.
+        auth_app_client.cookies.clear()
         # Refresh
         refresh_response = await auth_app_client.post(
             "/auth/refresh", cookies={"refresh_token": refresh_token}

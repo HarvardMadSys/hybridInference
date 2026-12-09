@@ -15,6 +15,14 @@ gets back (see ``apps/frontend/src/lib/api/client.ts``).
 A cookie that still holds one account's refresh token, issued before browser
 sessions existed, is upgraded the first time it is presented: a browser session
 is created around that account's session, and the old value is retired.
+
+Another host of the site can set a cookie under the session cookie's name, and
+the browser then sends both. Neither is used (:func:`get_refresh_token_cookie`):
+a route that reads only the cookie answers 401 and expires every copy that
+reached it (:func:`repeated_session_cookie`), and a sign-in starts a browser
+session of its own. Only a ``__Host-`` name, such as
+``REFRESH_TOKEN_COOKIE_NAME=__Host-refresh_token``, keeps other hosts from
+setting the cookie at all; see :mod:`serving.auth.cookies`.
 """
 
 from __future__ import annotations
@@ -25,8 +33,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
+from serving.auth.cookies import (
+    HOST_PREFIX,
+    cookie_values,
+    expire_every_copy,
+    only_cookie,
+    prefix_of,
+)
 from serving.config.settings import get_settings, is_admin_email
 from serving.schemas_auth import AccountSummary, UserInfo
 from serving.utils.jwt import (
@@ -49,9 +65,27 @@ def hash_refresh_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+#: Why a request whose session cookie is repeated is refused (``error.type``).
+SESSION_COOKIE_REPEATED = "session_cookie_repeated"
+
+
 def get_refresh_token_cookie(request: Request) -> str | None:
-    """Read the deployment-scoped session cookie from an incoming request."""
-    return request.cookies.get(get_settings().refresh_token_cookie_name)
+    """Read the deployment-scoped session cookie from an incoming request.
+
+    None when the request carries none, and when it carries the name more than
+    once: which copy is the browser's own cannot be told, so neither is used.
+    """
+    return only_cookie(request, get_settings().refresh_token_cookie_name)
+
+
+def session_cookie_values(request: Request) -> list[str]:
+    """Every value the request carries for the session cookie, in the order sent."""
+    return cookie_values(request, get_settings().refresh_token_cookie_name)
+
+
+def session_cookie_repeated(request: Request) -> bool:
+    """Whether the request carries the session cookie's name more than once."""
+    return len(session_cookie_values(request)) > 1
 
 
 def _refresh_cookie_options() -> dict[str, object]:
@@ -59,14 +93,18 @@ def _refresh_cookie_options() -> dict[str, object]:
 
     Reads from validated `settings` (not raw env) so tests and Pydantic
     field defaults are the single source of truth. Defaults: secure=True,
-    samesite=lax, domain unset.
+    samesite=lax, domain unset. A prefixed name gets what its prefix needs,
+    or a browser would drop the cookie: ``Secure``, and for ``__Host-`` no
+    ``Domain``. Startup refuses a configuration that contradicts the prefix
+    (``Settings.broken_rules``).
     """
     settings = get_settings()
+    prefix = prefix_of(settings.refresh_token_cookie_name)
     return {
         "httponly": True,
-        "secure": settings.cookie_secure,
+        "secure": settings.cookie_secure or bool(prefix),
         "samesite": settings.cookie_samesite,
-        "domain": settings.cookie_domain,
+        "domain": None if prefix == HOST_PREFIX else settings.cookie_domain,
         "path": "/",
     }
 
@@ -89,6 +127,48 @@ def delete_refresh_token_cookie(response: Response) -> None:
         key=get_settings().refresh_token_cookie_name,
         **_refresh_cookie_options(),
     )
+
+
+def clear_session_cookie(request: Request, response: Response) -> None:
+    """Delete the session cookie, and every copy of it when the request carried several.
+
+    A copy the gateway did not set can lie on another domain or path than its
+    own, and only a cookie of the same domain and path replaces it.
+    """
+    if not session_cookie_repeated(request):
+        delete_refresh_token_cookie(response)
+        return
+    settings = get_settings()
+    expire_every_copy(
+        request,
+        response,
+        settings.refresh_token_cookie_name,
+        domain=settings.cookie_domain,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+    )
+
+
+def repeated_session_cookie(request: Request) -> JSONResponse:
+    """Answer a request that carries the session cookie more than once.
+
+    401, as for a browser that has no session, and every copy that reached the
+    request expired with it, so the browser signs in again from a clean slate
+    rather than with a copy another host set.
+    """
+    response = JSONResponse(
+        status_code=401,
+        content={
+            "error": {
+                "type": SESSION_COOKIE_REPEATED,
+                "message": "This browser sent its session cookie more than once. "
+                "Please sign in again.",
+                "code": 401,
+            }
+        },
+    )
+    clear_session_cookie(request, response)
+    return response
 
 
 async def email_verification_required() -> bool:
@@ -275,6 +355,7 @@ async def complete_sign_in(
     *,
     user_id: str,
     auth_session_id: str,
+    request: Request | None = None,
 ) -> None:
     """Add a freshly created session to the browser and make its account active.
 
@@ -283,12 +364,20 @@ async def complete_sign_in(
     One that already has a session for this account has it replaced, and
     revoked. Either way the cookie value changes, because what the browser
     can act as just did.
+
+    When *request*, the sign-in's, carried the session cookie more than once,
+    it joined no browser session (:func:`get_refresh_token_cookie`), and every
+    copy it carried is expired ahead of the new cookie, so none is left to
+    stand beside it.
     """
     if browser is not None and await op_store.attach_browser_session_account(
         browser.id, user_id=user_id, auth_session_id=auth_session_id
     ):
         await rotate_cookie(op_store, response, browser, extend=True)
         return
+    if request is not None and session_cookie_repeated(request):
+        # Before the new cookie: a browser applies Set-Cookie in order.
+        clear_session_cookie(request, response)
     secret = create_refresh_token()
     browser_session_id = generate_ulid()
     await op_store.create_browser_session(

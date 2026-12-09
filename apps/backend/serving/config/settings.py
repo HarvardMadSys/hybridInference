@@ -174,7 +174,8 @@ class Settings(BaseSettings):
     cookie_samesite: str = "lax"
     # Host-only cookies are still shared by every port on the same hostname.
     # A second local deployment can choose a distinct name without changing
-    # the production-compatible default.
+    # the production-compatible default. ``__Host-refresh_token`` keeps every
+    # other host of the site from setting the cookie (docs/developer/deployment.md).
     refresh_token_cookie_name: str = "refresh_token"
 
     # Signup
@@ -547,6 +548,20 @@ class Settings(BaseSettings):
             broken["TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS"] = (
                 "trust_x_real_ip",
                 "trust_proxy_headers",
+            )
+        # A browser keeps a cookie named with either prefix only when it is
+        # Secure, and a __Host- one only without a Domain; it matches the
+        # prefixes without regard to case (serving.auth.cookies).
+        session_cookie = self.refresh_token_cookie_name.lower()
+        if session_cookie.startswith(("__host-", "__secure-")) and not self.cookie_secure:
+            broken["A __Host- or __Secure- REFRESH_TOKEN_COOKIE_NAME requires COOKIE_SECURE"] = (
+                "refresh_token_cookie_name",
+                "cookie_secure",
+            )
+        if session_cookie.startswith("__host-") and self.cookie_domain:
+            broken["A __Host- REFRESH_TOKEN_COOKIE_NAME requires an empty COOKIE_DOMAIN"] = (
+                "refresh_token_cookie_name",
+                "cookie_domain",
             )
         # One deployment alerts through one channel. The legacy Slack name is
         # part of the same channel, so either Slack spelling conflicts with

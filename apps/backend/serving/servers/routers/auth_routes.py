@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
@@ -13,6 +14,7 @@ from serving.auth.browser_sessions import (
     BrowserSession,
     account_summaries,
     account_user_info,
+    clear_session_cookie,
     complete_sign_in,
     delete_refresh_token_cookie,
     email_verification_required,
@@ -21,9 +23,12 @@ from serving.auth.browser_sessions import (
     identity_unverified,
     issue_account_token,
     prepare_sign_in,
+    repeated_session_cookie,
     resolve_browser_session,
     rotate_cookie,
     send_pending_cookie,
+    session_cookie_repeated,
+    session_cookie_values,
     session_live,
 )
 from serving.auth.mail_links import hash_link_token, new_link_token
@@ -196,7 +201,12 @@ async def start_user_session(
         return None
 
     await complete_sign_in(
-        op_store, response, browser, user_id=user_row["id"], auth_session_id=auth_session_id
+        op_store,
+        response,
+        browser,
+        user_id=user_row["id"],
+        auth_session_id=auth_session_id,
+        request=request,
     )
     remember_device(response, user_row, request)
 
@@ -691,7 +701,10 @@ async def logout(
     which takes it off every browser first, logout cannot tell which browser
     still holds the account when the cookie was rotated by another tab, and
     leaving it would let the account be chosen again without a password;
-    signing the browser's other accounts out is the safe way to fail.
+    signing the browser's other accounts out is the safe way to fail. So is
+    a cookie the request carries more than once, whose every copy is
+    cleared: one left behind, set by another host, would be the browser's
+    session once the browser's own was gone.
 
     The session the access token was issued for (its ``sid``) is revoked
     either way. A cookie that no longer resolves may have been rotated by
@@ -705,7 +718,7 @@ async def logout(
     if browser is not None:
         await _sign_out_of_browser(op_store, response, browser, current_user["user_id"])
     else:
-        delete_refresh_token_cookie(response)
+        clear_session_cookie(request, response)
     if current_user.get("sid"):
         await op_store.revoke_session_by_sid(current_user["user_id"], current_user["sid"])
 
@@ -714,15 +727,39 @@ async def logout(
     return LogoutResponse(message="Logged out successfully")
 
 
+async def _revoke_what_cookie_names(op_store: Any, secret: str) -> None:
+    """Sign out the browser session, or the session from before them, a cookie value names."""
+    secret_hash = hash_refresh_token(secret)
+    row = await op_store.get_browser_session(secret_hash)
+    if row is not None:
+        await op_store.revoke_browser_session(row["id"])
+        return
+    session_row = await op_store.get_session_by_token_hash(secret_hash)
+    if session_row:
+        await op_store.revoke_session(session_row["id"])
+
+
 @router.post("/logout-all", response_model=LogoutResponse)
 async def logout_all(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
 ) -> LogoutResponse:
-    """Sign every account out of this browser and drop its cookie."""
+    """Sign every account out of this browser and drop its cookie.
+
+    A cookie the request carries more than once has a copy another host set,
+    and which copy is the browser's own cannot be told. Signing out acts as
+    no account, so every session a copy names is signed out, and every copy
+    is expired.
+    """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+
+    if session_cookie_repeated(request):
+        for secret in session_cookie_values(request):
+            await _revoke_what_cookie_names(op_store, secret)
+        clear_session_cookie(request, response)
+        return LogoutResponse(message="Logged out of all accounts")
 
     browser = await resolve_browser_session(op_store, request, upgrade=False)
     if browser is not None:
@@ -861,14 +898,17 @@ async def refresh(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> RefreshResponse:
+) -> RefreshResponse | JSONResponse:
     """Issue a new access token for the browser's active account.
 
     The cookie is rotated on every refresh. Returns 401 when the browser has
     no active account any more — after signing that account out, say — even
     while other accounts are signed in on it; the console then shows the
-    account chooser.
+    account chooser. Also when the request carries the cookie more than
+    once, whose every copy is then expired (``repeated_session_cookie``).
     """
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     if not get_refresh_token_cookie(request):
         raise HTTPException(
             status_code=401,
@@ -924,14 +964,17 @@ async def list_accounts(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> AccountsResponse:
+) -> AccountsResponse | JSONResponse:
     """List the accounts signed in on this browser, for the account chooser.
 
     Authenticated by the browser's cookie alone, because the chooser is shown
-    when no account is active. A browser without one answers an empty list.
+    when no account is active. A browser without one answers an empty list,
+    and one that sends it more than once a 401 that expires every copy.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     browser = await resolve_browser_session(op_store, request)
     send_pending_cookie(response, browser)
     return AccountsResponse(
@@ -951,7 +994,7 @@ async def switch_account(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> LoginResponse:
+) -> LoginResponse | JSONResponse:
     """Issue a token for another account already signed in on this browser.
 
     No password: the account signed in here earlier and its session is still
@@ -959,9 +1002,14 @@ async def switch_account(
     account, and every other console tab is told to reload. Without, only the
     token is issued, which is how the consent page signs the Cloud Agent in as
     an account the console is not currently using.
+
+    A request that carries the cookie more than once is refused, and every
+    copy expired (``repeated_session_cookie``).
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     browser = await resolve_browser_session(op_store, request)
     if browser is None:
         raise HTTPException(
@@ -1001,14 +1049,18 @@ async def remove_account(
     request: Request,
     response: Response,
     op_store=Depends(get_operational_store),
-) -> AccountsResponse:
+) -> AccountsResponse | JSONResponse:
     """Sign one account out of this browser and drop it from the chooser.
 
     Works for an account whose session has already ended, so the chooser can
-    forget it; the cookie goes with the last account.
+    forget it; the cookie goes with the last account. A request that carries
+    the cookie more than once is refused, and every copy expired
+    (``repeated_session_cookie``).
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
+    if session_cookie_repeated(request):
+        return repeated_session_cookie(request)
     browser = await resolve_browser_session(op_store, request)
     if browser is None or browser.account(user_id) is None:
         raise HTTPException(status_code=404, detail="That account is not signed in here.")
