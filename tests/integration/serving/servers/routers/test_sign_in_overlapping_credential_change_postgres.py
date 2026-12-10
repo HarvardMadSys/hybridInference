@@ -22,6 +22,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from serving.auth import reset_password as reset_command
+from serving.auth.mail_links import hash_link_token
 from serving.utils import password as password_utils
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
@@ -83,7 +84,9 @@ async def _successes(pool: Any, user_id: str) -> int:
 async def _link(op_store: Any, user_id: str) -> str:
     token = secrets.token_urlsafe(32)
     await op_store.create_reset_token(
-        token=token, user_id=user_id, expires_at=datetime.now(UTC) + timedelta(hours=1)
+        token_hash=hash_link_token(token),
+        user_id=user_id,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
     return token
 
