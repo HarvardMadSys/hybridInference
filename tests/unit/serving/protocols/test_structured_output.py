@@ -439,11 +439,21 @@ PAST_THE_LIMITS = {
 
 
 @pytest.mark.parametrize(("schema", "miss"), PAST_THE_LIMITS.values(), ids=PAST_THE_LIMITS)
-def test_a_schema_past_the_limits_holds_the_reply_only_to_being_json(schema, miss):
+def test_a_schema_past_the_limits_holds_the_reply_only_to_being_json(caplog, schema, miss):
+    caplog.set_level(logging.INFO, logger=structured_output.__name__)
+    structured_output._validator.cache_clear()
     wanted = _schema(schema)
 
     assert check_reply(miss, wanted).ok
     assert not check_reply("prose", wanted).ok
+    # Refused as its check was built, not held to JSON after applying it failed.
+    reasons = [
+        record.reason
+        for record in caplog.records
+        if record.getMessage() == "structured_output_unchecked"
+    ]
+    assert len(reasons) == 1
+    assert reasons[0].startswith("schema ")
 
 
 def _decodes(levels: int) -> bool:
