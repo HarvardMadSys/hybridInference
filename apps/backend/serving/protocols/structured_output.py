@@ -251,10 +251,17 @@ def _schema_mismatch(value: Any, wanted: RequestedFormat, budget: CheckBudget) -
 
     None as well when the reply cannot be held to the schema: there is none,
     it is too long, invalid or past the limits of :func:`_schema_past_limits`,
-    or applying it fails or runs out of the request's time. None of that is
-    the reply's fault, so the reply is then held only to being JSON.
+    building the check fails, or applying it fails or runs out of the
+    request's time. None of that is the reply's fault, so the reply is then
+    held only to being JSON.
     """
-    validator = wanted._checked_validator
+    try:
+        validator = wanted._checked_validator
+    except Exception as exc:
+        # Raised from here, it would fail the request after the upstream had
+        # answered, and that reply would go unbilled.
+        _unchecked(type(exc).__name__)
+        return None
     if validator is None:
         return None
     if budget.processor <= 0 or budget.wall <= 0:
@@ -645,7 +652,14 @@ def _validator(schema_text: str) -> Any | None:
     schema: jsonschema would fetch a remote ``$ref`` itself, from wherever it
     points, on the event loop and with no timeout.
     """
-    schema = json.loads(schema_text)
+    try:
+        schema = json.loads(schema_text)
+    except RecursionError:
+        # Decoded a few calls deeper than it was encoded, so a schema nested
+        # near the interpreter's recursion limit can encode and then fail to
+        # decode: far past _MAX_SCHEMA_DEPTH either way.
+        _unchecked("schema nested too deep to decode")
+        return None
     if isinstance(schema, dict):
         schema.pop("$schema", None)
         schema.pop("$id", None)

@@ -446,6 +446,52 @@ def test_a_schema_past_the_limits_holds_the_reply_only_to_being_json(schema, mis
     assert not check_reply("prose", wanted).ok
 
 
+def _decodes(levels: int) -> bool:
+    try:
+        json.loads("[" * levels + "]" * levels)
+    except RecursionError:
+        return False
+    return True
+
+
+def _fewest_levels_json_cannot_decode() -> int:
+    """How many arrays nested in one another ``json`` cannot decode, called from a test."""
+    decoded, refused = 1, 1_024
+    while _decodes(refused):
+        decoded, refused = refused, 2 * refused
+    while refused - decoded > 1:
+        middle = (decoded + refused) // 2
+        if _decodes(middle):
+            decoded = middle
+        else:
+            refused = middle
+    return refused
+
+
+def _nested_arrays(levels: int) -> list[Any]:
+    """*levels* arrays nested in one another, built without recursion."""
+    nested: list[Any] = []
+    for _ in range(levels - 1):
+        nested = [nested]
+    return nested
+
+
+def test_a_schema_nested_near_the_recursion_limit_holds_the_reply_only_to_being_json():
+    # The check encodes the schema, then decodes that text a few calls deeper:
+    # nested just short of the interpreter's limit, the schema encoded and its
+    # decoding raised out of the check, failing the request after the upstream
+    # answered. Every depth near the limit, wherever this interpreter puts it,
+    # each decoded afresh rather than found among the checks built before.
+    structured_output._validator.cache_clear()
+    limit = _fewest_levels_json_cannot_decode()
+    levels = max(1, limit - 64)
+    comment = _nested_arrays(levels)
+
+    while levels < limit + 8:
+        assert check_reply('"x"', _schema({"type": "integer", "$comment": comment})).ok, levels
+        comment, levels = [comment], levels + 1
+
+
 #: Schemas at the limits, still applied: each reply misses its schema.
 AT_THE_LIMITS = {
     "nested-64-deep": (_nested(64), _nested_miss(64)),

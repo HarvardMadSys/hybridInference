@@ -5,8 +5,10 @@ schema on the event loop (``serving.protocols.structured_output``), whichever
 route took it: the chat and legacy completion routes and ``/v1/responses`` all
 serve it through the chat execution, as batch items do. The checks of one
 request share a few milliseconds, and nothing of one request's checks carries
-over to another's. The gateway runs in process with its real routes; only the
-upstream is a stand-in, answering what each test gives it.
+over to another's. A schema the check cannot use, however deeply it nests,
+holds the reply only to being JSON and never fails the request. The gateway
+runs in process with its real routes; only the upstream is a stand-in,
+answering what each test gives it.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.protocols import structured_output
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import compat, completions, responses
@@ -36,6 +39,8 @@ from tests.fixtures.structured_output import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from httpx import Response
 
 pytestmark = pytest.mark.asyncio
 
@@ -204,3 +209,44 @@ async def test_a_schema_is_still_applied_in_full_after_another_callers_costly_re
         assert upstream.calls == 1
         assert sum(taken) < MOST_CHECK_SECONDS
     await ordinary_request()
+
+
+async def test_a_schema_nested_as_deep_as_the_body_parser_takes_never_fails_the_request(
+    monkeypatch,
+):
+    # The check of a schema nested just short of the parser's limit raised
+    # after the upstream had answered: a 500, and that reply went unbilled.
+    # Each schema is decoded afresh, not found among the checks built before.
+    structured_output._validator.cache_clear()
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    body = json.dumps(_chat({"type": "integer", "$comment": "NESTED"}))
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+
+        async def send(levels: int) -> Response:
+            upstream.answer('"x"')
+            return await client.post(
+                "/v1/chat/completions",
+                content=body.replace('"NESTED"', "[" * levels + "]" * levels),
+                headers={"content-type": "application/json"},
+            )
+
+        # The fewest levels the parser refuses, wherever this interpreter puts it.
+        parsed, refused = 1, 1_024
+        while (await send(refused)).status_code != 400:
+            assert refused < 1 << 20, "the body parser took any nesting"
+            parsed, refused = refused, 2 * refused
+        while refused - parsed > 1:
+            middle = (parsed + refused) // 2
+            if (await send(middle)).status_code == 400:
+                refused = middle
+            else:
+                parsed = middle
+
+        for levels in range(max(1, refused - 64), refused):
+            response = await send(levels)
+
+            assert response.status_code == 200, levels
+            assert response.json()["choices"][0]["message"]["content"] == '"x"'
+            assert upstream.calls == 1
