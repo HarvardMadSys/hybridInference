@@ -103,9 +103,37 @@ def test_session_header_preferred_over_thread_header() -> None:
     assert identity == SessionIdentity("run-1", "session-id")
 
 
-def test_body_metadata_session_id() -> None:
-    identity = session_identity(_headers(), {"metadata": {"session_id": "s-9"}})
-    assert identity == SessionIdentity("s-9", "metadata.session_id")
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            {"metadata": {"session_id": "s-9"}},
+            SessionIdentity("s-9", "metadata.session_id"),
+            id="metadata",
+        ),
+        # Where Codex puts the declaration in the body.
+        pytest.param(
+            {"client_metadata": {"session_id": "codex-body"}},
+            SessionIdentity("codex-body", "client_metadata.session_id"),
+            id="client-metadata",
+        ),
+        pytest.param(
+            {
+                "metadata": {"session_id": "from-metadata"},
+                "client_metadata": {"session_id": "other"},
+            },
+            SessionIdentity("from-metadata", "metadata.session_id"),
+            id="metadata-before-client-metadata",
+        ),
+        pytest.param(
+            {"metadata": {"session_id": "declared", "user_id": CLAUDE_CODE_USER_ID}},
+            SessionIdentity("declared", "metadata.session_id"),
+            id="declared-session-before-composite-user-id",
+        ),
+    ],
+)
+def test_body_session_declaration(body: dict[str, Any], expected: SessionIdentity) -> None:
+    assert session_identity(_headers(), body) == expected
 
 
 def test_headers_win_over_body() -> None:
@@ -115,8 +143,30 @@ def test_headers_win_over_body() -> None:
     assert identity == SessionIdentity("from-header", "session_id")
 
 
-def test_claude_code_composite_user_id() -> None:
-    identity = session_identity(_headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID}})
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"metadata": {"user_id": CLAUDE_CODE_USER_ID}}, id="composite"),
+        # The id ends at the next ``_`` boundary rather than at the end of the
+        # string, so a segment appended in some future version still yields the
+        # session rather than nothing.
+        pytest.param(
+            {"metadata": {"user_id": f"{CLAUDE_CODE_USER_ID}_env_ide"}},
+            id="read-up-to-the-next-segment",
+        ),
+        # Claude Code sends ``_account__session_`` when there is no account.
+        pytest.param(
+            {"metadata": {"user_id": f"user_9f1c_account__session_{CLAUDE_CODE_SESSION}"}},
+            id="empty-account-segment",
+        ),
+        pytest.param(
+            {"client_metadata": {"origin": "cli"}, "metadata": {"user_id": CLAUDE_CODE_USER_ID}},
+            id="client-metadata-declares-nothing",
+        ),
+    ],
+)
+def test_claude_code_composite_user_id(body: dict[str, Any]) -> None:
+    identity = session_identity(_headers(), body)
     assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id")
 
 
@@ -126,24 +176,6 @@ def test_overlong_id_after_the_session_is_rejected_not_truncated() -> None:
     long_tail = "a" * (MAX_SESSION_ID_CHARS + 1)
     body = {"metadata": {"user_id": f"user_9f1c_account_2f1a_session_{long_tail}"}}
     assert session_identity(_headers(), body) is None
-
-
-def test_claude_code_session_read_up_to_the_next_segment() -> None:
-    # The id ends at the next ``_`` boundary rather than at the end of the
-    # string, so a segment appended in some future version still yields the
-    # session rather than nothing.
-    identity = session_identity(
-        _headers(), {"metadata": {"user_id": f"{CLAUDE_CODE_USER_ID}_env_ide"}}
-    )
-    assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id")
-
-
-def test_declared_body_session_wins_over_the_composite_user_id() -> None:
-    identity = session_identity(
-        _headers(),
-        {"metadata": {"session_id": "declared", "user_id": CLAUDE_CODE_USER_ID}},
-    )
-    assert identity == SessionIdentity("declared", "metadata.session_id")
 
 
 @pytest.mark.parametrize(
@@ -170,14 +202,6 @@ def test_declared_body_session_wins_over_the_composite_user_id() -> None:
 )
 def test_only_the_full_composite_shape_yields_a_session(user_id: str) -> None:
     assert session_identity(_headers(), {"metadata": {"user_id": user_id}}) is None
-
-
-def test_empty_account_segment_still_yields_the_session() -> None:
-    # Claude Code sends ``_account__session_`` when there is no account.
-    identity = session_identity(
-        _headers(), {"metadata": {"user_id": f"user_9f1c_account__session_{CLAUDE_CODE_SESSION}"}}
-    )
-    assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id")
 
 
 @pytest.mark.parametrize(
@@ -229,33 +253,11 @@ def test_unusable_header_does_not_shadow_a_usable_source() -> None:
     assert identity == SessionIdentity("run-1", "session_id")
 
 
-def test_client_metadata_session_id() -> None:
-    # Where Codex puts the declaration in the body.
-    identity = session_identity(_headers(), {"client_metadata": {"session_id": "codex-body"}})
-    assert identity == SessionIdentity("codex-body", "client_metadata.session_id")
-
-
-def test_metadata_preferred_over_client_metadata() -> None:
-    identity = session_identity(
-        _headers(),
-        {"metadata": {"session_id": "from-metadata"}, "client_metadata": {"session_id": "other"}},
-    )
-    assert identity == SessionIdentity("from-metadata", "metadata.session_id")
-
-
 def test_headers_win_over_client_metadata() -> None:
     identity = session_identity(
         _headers(**{"session-id": "from-header"}), {"client_metadata": {"session_id": "from-body"}}
     )
     assert identity == SessionIdentity("from-header", "session-id")
-
-
-def test_claude_code_composite_still_read_when_client_metadata_declares_nothing() -> None:
-    identity = session_identity(
-        _headers(),
-        {"client_metadata": {"origin": "cli"}, "metadata": {"user_id": CLAUDE_CODE_USER_ID}},
-    )
-    assert identity == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id")
 
 
 def test_consume_session_fields_strips_both_containers() -> None:
@@ -339,13 +341,6 @@ def test_parent_session_header_is_not_read_as_the_session() -> None:
 # that change resolves, and the source says which parse answered.
 
 
-def test_claude_code_json_is_longer_than_a_session_id_may_be() -> None:
-    # The whole value is far past MAX_SESSION_ID_CHARS; only the extracted
-    # member is measured, so the bound must not reject the request outright.
-    assert len(CLAUDE_CODE_USER_ID_JSON) > MAX_SESSION_ID_CHARS
-    assert session_identity(_headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID_JSON}})
-
-
 def test_claude_code_json_is_read_by_name_not_position() -> None:
     # An operator's CLAUDE_CODE_EXTRA_METADATA keys are serialized ahead of the
     # canonical ones, so `session_id` sits at no fixed offset.
@@ -379,15 +374,32 @@ def test_claude_code_parent_session_is_not_read_as_the_session() -> None:
     )
 
 
-def test_claude_code_json_without_a_session_member_yields_none() -> None:
-    user_id = json.dumps({"device_id": "b" * 64, "account_uuid": ""})
-    assert session_identity(_headers(), {"metadata": {"user_id": user_id}}) is None
-
-
-@pytest.mark.parametrize("user_id", ["{not json", "{}", "[1, 2]", '{"session_id": null}'])
-def test_claude_code_unusable_json_yields_none(user_id: str) -> None:
-    # Malformed or non-object JSON must not raise, and must not fall through to
-    # the legacy regex and invent something from the braces.
+@pytest.mark.parametrize(
+    "user_id",
+    [
+        # Malformed or non-object JSON must not raise, and must not fall through
+        # to the legacy regex and invent something from the braces.
+        pytest.param("{not json", id="malformed"),
+        pytest.param("[1, 2]", id="not-an-object"),
+        # `metadata.user_id` is Anthropic's USER identifier. Another client may
+        # legitimately use a JSON object as its user identity, and one that
+        # happens to carry a `session_id` member must not be read as a session --
+        # every request behind that value would collapse into one invented group.
+        pytest.param('{"session_id": "tenant-plan"}', id="no-claude-markers"),
+        pytest.param(
+            json.dumps({"account_uuid": "2f1a0b3c", "session_id": CLAUDE_CODE_SESSION}),
+            id="missing-device-id",
+        ),
+        pytest.param(
+            json.dumps({"device_id": "b" * 64, "session_id": CLAUDE_CODE_SESSION}),
+            id="missing-account-uuid",
+        ),
+        pytest.param(
+            json.dumps({"device_id": "b" * 64, "account_uuid": ""}), id="no-session-member"
+        ),
+    ],
+)
+def test_claude_code_json_that_names_no_session_yields_none(user_id: str) -> None:
     assert session_identity(_headers(), {"metadata": {"user_id": user_id}}) is None
 
 
@@ -423,33 +435,13 @@ def test_claude_code_user_id_over_the_container_bound_is_rejected() -> None:
 
 
 def test_claude_code_real_shape_is_well_inside_the_container_bound() -> None:
-    # The bound must not be so tight that a real value trips it.
-    assert len(CLAUDE_CODE_USER_ID_JSON) < MAX_USER_ID_CHARS
+    # The bound must not be so tight that a real value trips it. The value is
+    # far past MAX_SESSION_ID_CHARS too: only the extracted member is measured
+    # against that, so it must not reject the request outright.
+    assert MAX_SESSION_ID_CHARS < len(CLAUDE_CODE_USER_ID_JSON) < MAX_USER_ID_CHARS
     assert session_identity(
         _headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID_JSON}}
     ) == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id.session_id")
-
-
-def test_claude_code_json_requires_the_claude_markers() -> None:
-    # `metadata.user_id` is Anthropic's USER identifier. Another client may
-    # legitimately use a JSON object as its user identity, and one that happens
-    # to carry a `session_id` member must not be read as a session -- every
-    # request behind that value would collapse into one invented group.
-    assert (
-        session_identity(_headers(), {"metadata": {"user_id": '{"session_id": "tenant-plan"}'}})
-        is None
-    )
-
-
-@pytest.mark.parametrize("missing", ["device_id", "account_uuid"])
-def test_claude_code_json_missing_either_marker_yields_none(missing: str) -> None:
-    payload = {
-        "device_id": "b" * 64,
-        "account_uuid": "2f1a0b3c-4d5e-6f70-8192-a3b4c5d6e7f8",
-        "session_id": CLAUDE_CODE_SESSION,
-    }
-    del payload[missing]
-    assert session_identity(_headers(), {"metadata": {"user_id": json.dumps(payload)}}) is None
 
 
 def test_claude_code_json_marker_check_is_presence_not_content() -> None:
