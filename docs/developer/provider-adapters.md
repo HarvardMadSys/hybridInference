@@ -378,17 +378,21 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
   check runs on the event loop, so it is bounded. It runs none of the schema's
   regexes or formats, and it does not apply a schema of more than 64 KiB of
   JSON text, 64 levels of nesting, 8,192 objects and arrays, 1,000 members in
-  one of them or 2,048 values in `enum` and `const`, nor one with a `$ref`
-  other than a JSON pointer into the schema of up to 32 segments and 512
-  characters, a dynamic or recursive reference or anchor, an `$id` or `$schema`
-  below its root, or `true` or `false` among the branches of an `anyOf` or
-  `oneOf`. The checks of one request, its retries' included, stop after 5 ms of
-  processor time or 10 ms of wall-clock time in all; building the check for a
-  schema text not checked recently can take a few milliseconds more, outside
-  that budget. A reply that is not checked against its schema is held only to
-  being JSON, and `metadata.structured_output` counts it as conforming. The log
-  records `structured_output_unchecked` with the reason; a schema refused when
-  its check is built is logged then, not with each reply. The time limit leaves
+  one of them or 2,048 among the arrays and objects that make up `enum` and
+  `const` values, nor one with a `$ref` other than a JSON pointer into the
+  schema of up to 32 segments and 512 characters, a dynamic or recursive
+  reference or anchor, an `$id` or `$schema` below its root, or `true` or
+  `false` among the branches of an `anyOf` or `oneOf`. The checks of one
+  request, its retries' included, stop at their next step once they have taken
+  5 ms of processor time or 10 ms of wall-clock time in all. The step under way
+  still finishes, and can take time in proportion to the schema, within the
+  limits above, or to the reply: one that describes the reply in an error can
+  take a few times as long as parsing it. Building the check for a schema text
+  not checked recently can take a few milliseconds more, outside that budget. A
+  reply that is not checked against its schema is held only to being JSON, and
+  `metadata.structured_output` counts it as conforming. The log records
+  `structured_output_unchecked` with the reason; a schema refused when its
+  check is built is logged then, not with each reply. The time limit leaves
   larger replies unchecked. How large depends on the machine and on the reply's
   shape: of the order of a few hundred small objects or a thousand integers,
   but only some ten items under a 20-way `anyOf` when each matches one of its

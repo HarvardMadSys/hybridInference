@@ -620,8 +620,9 @@ def _schema_past_limits(schema: Any) -> str | None:
       and how many members each has, which bounds a keyword's own loop over
       its value (``type``, ``required``, ``properties``, an ``allOf`` of
       ``true``);
-    * how many values ``enum`` and ``const`` hold in all, each compared with a
-      part of the reply;
+    * how many members the arrays and objects that make up ``enum`` and
+      ``const`` values have in all, each compared with a part of the reply: a
+      scalar ``const``, compared once, is not counted;
     * a ``$ref`` is ``#`` or a JSON pointer from the root of at most
       :data:`_MAX_POINTER_SEGMENTS` segments and
       :data:`_MAX_REFERENCE_CHARS` characters: referencing's walk down a
@@ -654,7 +655,10 @@ def _schema_past_limits(schema: Any) -> str | None:
         if literal:
             literals += len(node)
             if literals > _MAX_LITERAL_VALUES:
-                return f"schema with more than {_MAX_LITERAL_VALUES} values in enum and const"
+                return (
+                    f"schema with more than {_MAX_LITERAL_VALUES} array and object members"
+                    " in enum and const"
+                )
         depth += 1
         if isinstance(node, list):
             stack += [(item, depth, literal) for item in node if isinstance(item, _CONTAINERS)]

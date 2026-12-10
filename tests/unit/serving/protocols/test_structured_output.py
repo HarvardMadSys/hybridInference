@@ -426,6 +426,14 @@ def _literals(count: int) -> dict[str, Any]:
     return {"type": "integer", "anyOf": [{"enum": values} for values in enums]}
 
 
+def _const_members(count: int) -> dict[str, Any]:
+    """A string's schema whose ``const`` object and its three arrays have *count* members in all."""
+    return {
+        "type": "string",
+        "const": {"a": [0] * 1_000, "b": [0] * 1_000, "c": [0] * (count - 2_003)},
+    }
+
+
 def _deep_pointer() -> dict[str, Any]:
     # 63 KB: a $ref down 5,800 levels of "if", to nowhere. referencing walks a
     # pointer in time quadratic in its length: 0.2 s at each use.
@@ -450,6 +458,7 @@ PAST_THE_LIMITS = {
     "8193-objects-and-arrays": (_with_containers(8_193), '"x"'),
     "1001-members": ({"type": "object", "required": [f"p{i}" for i in range(1_001)]}, "{}"),
     "2049-enum-values": (_literals(2_049), "-1"),
+    "2049-const-members": (_const_members(2_049), "5"),
     "64-kib-enum": ({"enum": [0] * 21_000}, "5"),
     "34-pointer-segments": (_pointer(34), '"x"'),
     "513-character-pointer": (_long_reference(513), '"x"'),
@@ -540,6 +549,9 @@ AT_THE_LIMITS = {
     "8192-objects-and-arrays": (_with_containers(8_192), '"x"'),
     "1000-members": ({"type": "object", "required": [f"p{i}" for i in range(1_000)]}, "{}"),
     "2048-enum-values": (_literals(2_048), "-1"),
+    "2048-const-members": (_const_members(2_048), "5"),
+    # A scalar const is compared once, so it is not counted.
+    "3000-scalar-consts": ({"allOf": [{"allOf": [{"const": 0}] * 1_000}] * 3}, "1"),
     "32-pointer-segments": (_pointer(32), '"x"'),
     "512-character-pointer": (_long_reference(512), '"x"'),
     "percent-encoded-pointer": ({**_pointer(2), "$ref": "#/%24defs/a"}, '"x"'),
