@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -49,7 +49,7 @@ def _load_single_adapter_cfg(tmp_path: Path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
     return router.routes["minimax-test"].adapters[0][0].config
 
 
@@ -110,6 +110,6 @@ def test_route_level_extra_body_still_applied(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
     cfg = router.routes["minimax-test"].adapters[0][0].config
     assert cfg.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}

@@ -17,7 +17,7 @@ import yaml
 from routing.routers import FixedRouter
 from serving.config.distribution import DistributionConfig
 from serving.config.documents import validate
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 REPO = Path(__file__).resolve().parents[3]
 EXAMPLE = REPO / "distributions" / "example"
@@ -105,7 +105,7 @@ def test_example_registry_loads_with_its_fake_upstream_env(
     monkeypatch.setenv("EXAMPLE_UPSTREAM_MODEL", "example-upstream")
 
     router = FixedRouter()
-    count, infos = register_from_models_yaml(router, EXAMPLE / "config" / "models.json")
+    count, infos = register_models_file(router, EXAMPLE / "config" / "models.json")
 
     assert count == 1
     assert [info.model_id for info in infos] == ["example-chat"]

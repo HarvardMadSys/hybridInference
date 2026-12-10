@@ -13,7 +13,8 @@ from serving.servers.model_availability import (
     record_skipped_models,
     reset,
 )
-from serving.servers.registry import ModelLoadReport, register_from_models_yaml
+from serving.servers.registry import ModelLoadReport
+from tests.fixtures.model_catalog import register_models_file
 
 ADMIN = {"user_id": "u-admin", "role": "admin"}
 
@@ -109,7 +110,7 @@ def test_the_registry_reports_what_it_skipped(tmp_path, monkeypatch) -> None:
     )
     report = ModelLoadReport()
 
-    _count, infos = register_from_models_yaml(
+    _count, infos = register_models_file(
         FixedRouter(), models, continue_on_missing_env=True, report=report
     )
 

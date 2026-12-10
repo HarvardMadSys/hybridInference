@@ -20,7 +20,8 @@ from migrations.baseline.ddl import existing_columns
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.servers.auth import log_admin_action
 from serving.storage.audit_schema import ATTRIBUTION_COLUMNS, insert_audit_row
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 

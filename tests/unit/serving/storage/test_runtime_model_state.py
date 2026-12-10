@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 

@@ -11,13 +11,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures.model_catalog import register_models_file
+
 
 @pytest.mark.integration
 def test_models_yaml_drives_router_dispatch(tmp_path):
     from routing.model_router_registry import ModelRouterRegistry
     from routing.routers import FixedRouter
     from routing.routewise.router import RouteWiseRouter
-    from serving.servers import registry as serving_registry
 
     # Each model defines `pricing:` so RouteWise's API-baseline classification
     # has the per-token rates it expects when it runs against the shared
@@ -67,7 +68,7 @@ models:
     p = tmp_path / "models.yaml"
     p.write_text(yaml)
     fixed = FixedRouter()
-    _count, infos = serving_registry.register_from_models_yaml(fixed, Path(p))
+    _count, infos = register_models_file(fixed, Path(p))
 
     models_config: dict[str, dict] = {}
     for info in infos:
@@ -92,7 +93,7 @@ models:
     assert isinstance(r_fixed, FixedRouter)
     assert isinstance(r_rw, RouteWiseRouter)
     # Both fixed-strategy routers must be the SAME instance as the shared
-    # FixedRouter populated by register_from_models_yaml.  Otherwise the
+    # FixedRouter the catalog registered into.  Otherwise the
     # registry hands back a fresh empty FixedRouter and requests fail with
     # "No route configured for model" at dispatch time.
     assert r_default is fixed
@@ -112,7 +113,6 @@ def test_runtime_router_override_switches_strategy(tmp_path):
     from routing.model_router_registry import ModelRouterRegistry
     from routing.routers import FixedRouter
     from routing.routewise.router import RouteWiseRouter
-    from serving.servers import registry as serving_registry
 
     yaml = """
 models:
@@ -134,7 +134,7 @@ models:
     p = tmp_path / "models.yaml"
     p.write_text(yaml)
     fixed = FixedRouter()
-    _count, infos = serving_registry.register_from_models_yaml(fixed, Path(p))
+    _count, infos = register_models_file(fixed, Path(p))
     models_config = {
         info.model_id: {
             "router": info.router,

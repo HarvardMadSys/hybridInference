@@ -2,8 +2,7 @@
 
 CachedOperationalStore wraps any OperationalStore and caches hot-path reads
 behind a CacheBackend interface. The backend interface and the default
-in-memory implementation live in :mod:`serving.storage.cache_backend`; this
-module keeps the store wrapper and re-exports the backend for compatibility.
+in-memory implementation live in :mod:`serving.storage.cache_backend`.
 """
 
 from __future__ import annotations
@@ -19,11 +18,7 @@ from .base import (
     ResetRedemption,
     Row,
 )
-from .cache_backend import (
-    CacheBackend,
-    InMemoryCache as InMemoryCache,
-    _snapshot,
-)
+from .cache_backend import CacheBackend, _snapshot
 from .organizations import DELETED, UPDATED
 from .phone_auth import PHONE_UNBOUND
 from .sso import LINKED
@@ -2713,9 +2708,4 @@ class CachedOperationalStore(OperationalStore):
         return await self._store.list_all_provider_env_key_reservations()
 
 
-__all__ = [
-    "CacheBackend",
-    "CachedOperationalStore",
-    "InMemoryCache",
-    "_snapshot",
-]
+__all__ = ["CachedOperationalStore"]

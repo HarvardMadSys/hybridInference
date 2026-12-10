@@ -446,17 +446,6 @@ async def test_alerter_failed_post_does_not_start_cooldown():
 # ── register_alerter_job ─────────────────────────────────────────────────
 
 
-def _settings_stub(webhook_url="", wecom_url="", slack_alerts_url=""):
-    return MagicMock(
-        slack_webhook_url=webhook_url,
-        slack_alerts_webhook_url=slack_alerts_url,
-        wecom_alerts_webhook_url=wecom_url,
-        failed_request_alert_threshold=20,
-        failed_request_alert_window_minutes=5,
-        failed_request_alert_cooldown_minutes=5,
-    )
-
-
 def _published(config):
     from serving.config import live
 
@@ -511,8 +500,8 @@ async def test_one_job_is_registered_and_paused_without_the_detectors_webhook(we
     assert alerter.last_state == "paused"
 
 
-def test_register_adds_job_when_webhook_set():
-    """A configured webhook URL must register an APScheduler interval job."""
+def test_register_adds_the_job():
+    """Registration adds one APScheduler interval job, whatever the configuration."""
     from serving.admin import failed_request_alerter
 
     fake_scheduler = MagicMock()
@@ -523,9 +512,7 @@ def test_register_adds_job_when_webhook_set():
         "get_scheduler",
         return_value=fake_scheduler,
     ):
-        failed_request_alerter.register_alerter_job(
-            pool, _settings_stub(webhook_url="https://hooks.slack.test/xyz")
-        )
+        failed_request_alerter.register_alerter_job(pool)
 
     fake_scheduler.add_job.assert_called_once()
     _args, kwargs = fake_scheduler.add_job.call_args
@@ -542,9 +529,7 @@ def test_register_no_scheduler_is_safe():
 
     with patch.object(failed_request_alerter, "get_scheduler", return_value=None):
         # Must not raise.
-        failed_request_alerter.register_alerter_job(
-            pool, _settings_stub(webhook_url="https://hooks.slack.test/xyz")
-        )
+        failed_request_alerter.register_alerter_job(pool)
 
 
 @pytest.mark.asyncio

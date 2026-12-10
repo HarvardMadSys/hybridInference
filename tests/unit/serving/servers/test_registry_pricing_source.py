@@ -7,8 +7,8 @@ import yaml
 
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
-from serving.servers.registry import register_from_models_yaml
 from serving.servers.routers.admin.provider_routes import _config_to_dict
+from tests.fixtures.model_catalog import register_models_file
 
 SOURCE = {"provider": "deepseek", "model": "deepseek-flash"}
 
@@ -78,7 +78,7 @@ def test_registry_inherits_source_and_route_can_disable_it(tmp_path):
         )
     )
     router = FixedRouter()
-    register_from_models_yaml(router, path)
+    register_models_file(router, path)
     configs = [adapter.config for adapter, _ in router.routes["price-source-test"].adapters]
     automatic = next(config for config in configs if config.base_url.endswith("8101"))
     manual = next(config for config in configs if config.base_url.endswith("8102"))

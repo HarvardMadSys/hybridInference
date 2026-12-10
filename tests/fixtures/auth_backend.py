@@ -57,7 +57,8 @@ async def _init_pg_backend():
     Returns (db_logger, operational_store, log_store) or raises to skip.
     """
     from serving.config.settings import get_settings
-    from serving.storage.cache import CachedOperationalStore, InMemoryCache
+    from serving.storage.cache import CachedOperationalStore
+    from serving.storage.cache_backend import InMemoryCache
     from serving.storage.postgres_log import PostgresLogStore
     from serving.storage.postgres_operational import PostgresOperationalStore
 

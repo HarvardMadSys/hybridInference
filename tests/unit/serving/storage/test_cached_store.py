@@ -10,11 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from serving.storage.cache import (
-    _AUTH_CONTEXT_TTL,
-    CachedOperationalStore,
-    InMemoryCache,
-)
+from serving.storage.cache import _AUTH_CONTEXT_TTL, CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 
 @pytest.fixture
