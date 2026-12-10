@@ -301,102 +301,66 @@ def test_is_in_networks_empty_means_no_trust():
 # ---------------------------------------------------------------------------
 
 
-def test_non_routable_peer_returns_unknown_no_trusted_proxies():
-    """Docker bridge peer without trustworthy forwarding provenance → "unknown"."""
-    with _settings_env(proxy_headers=False, cf_headers=False):
-        request = _request({}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "unknown"
-        assert info.resolved is False
-
-
-def test_public_peer_used_directly_no_trusted_proxies():
-    """A direct connection from a routable peer is a legitimate client IP."""
-    with _settings_env(proxy_headers=False, cf_headers=False):
-        info = get_client_ip_info(_request({}, peer_ip="8.8.8.8"))
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "socket"
-        assert info.resolved is True
-
-
-def test_direct_private_peer_requires_explicit_client_network():
-    """Private direct peers are usable only with explicit client authorization."""
+@pytest.mark.parametrize(
+    ("direct_client_nets", "peer", "expected"),
+    [
+        # Docker bridge peer without trustworthy forwarding provenance. Issue
+        # #1036: ~43K rows had recorded 172.19.0.1 as the client IP.
+        pytest.param((), "172.19.0.1", ("unknown", "unknown", False), id="non-routable-peer"),
+        # A direct connection from a routable peer is a legitimate client IP.
+        pytest.param((), "8.8.8.8", ("8.8.8.8", "socket", True), id="public-peer"),
+        # An unconfigured CGNAT peer is not treated as an individual client.
+        pytest.param(
+            (), "100.100.12.34", ("unknown", "unknown", False), id="unconfigured-cgnat-peer"
+        ),
+        # Private direct peers are usable only with explicit client authorization,
+        # without trusting forwarding headers.
+        pytest.param(
+            ("10.42.0.0/16",), "10.42.1.7", ("10.42.1.7", "socket", True), id="authorized-rfc1918"
+        ),
+        pytest.param(
+            ("fd00:42::/64",), "fd00:42::7", ("fd00:42::7", "socket", True), id="authorized-ula"
+        ),
+        pytest.param(
+            ("100.64.0.0/10",),
+            "100.100.12.34",
+            ("100.100.12.34", "socket", True),
+            id="authorized-cgnat",
+        ),
+        # Any explicitly configured direct-client CIDR is authoritative, even
+        # over the non-routable classification.
+        pytest.param(
+            ("198.18.0.0/15",),
+            "198.18.1.7",
+            ("198.18.1.7", "socket", True),
+            id="authorized-benchmarking-range",
+        ),
+    ],
+)
+def test_direct_socket_peer(direct_client_nets, peer, expected):
     with _settings_env(
         proxy_headers=False,
         cf_headers=False,
-        direct_client_nets=_networks("10.42.0.0/16"),
+        direct_client_nets=_networks(*direct_client_nets),
     ):
-        info = get_client_ip_info(_request({}, peer_ip="10.42.1.7"))
-        assert info.client_ip == "10.42.1.7"
-        assert info.source == "socket"
-        assert info.resolved is True
+        info = get_client_ip_info(_request({}, peer_ip=peer))
+        assert (info.client_ip, info.source, info.resolved) == expected
 
 
-def test_direct_ula_peer_requires_explicit_client_network():
-    """ULA direct peers can be authorized without trusting forwarding headers."""
-    with _settings_env(
-        proxy_headers=False,
-        cf_headers=False,
-        direct_client_nets=_networks("fd00:42::/64"),
-    ):
-        info = get_client_ip_info(_request({}, peer_ip="fd00:42::7"))
-        assert info.client_ip == "fd00:42::7"
-        assert info.source == "socket"
-        assert info.resolved is True
-
-
-def test_direct_cgnat_peer_requires_explicit_client_network():
-    """CGNAT direct peers can be authorized without trusting forwarding headers."""
-    with _settings_env(
-        proxy_headers=False,
-        cf_headers=False,
-        direct_client_nets=_networks("100.64.0.0/10"),
-    ):
-        info = get_client_ip_info(_request({}, peer_ip="100.100.12.34"))
-        assert info.client_ip == "100.100.12.34"
-        assert info.source == "socket"
-        assert info.resolved is True
-
-
-def test_explicit_direct_client_network_overrides_non_routable_classification():
-    """Any explicitly configured direct-client CIDR is authoritative."""
-    with _settings_env(
-        proxy_headers=False,
-        cf_headers=False,
-        direct_client_nets=_networks("198.18.0.0/15"),
-    ):
-        info = get_client_ip_info(_request({}, peer_ip="198.18.1.7"))
-        assert info.client_ip == "198.18.1.7"
-        assert info.source == "socket"
-        assert info.resolved is True
-
-
-def test_unconfigured_cgnat_peer_stays_unresolved():
-    """An unconfigured CGNAT peer is not treated as an individual client."""
-    with _settings_env(proxy_headers=False, cf_headers=False):
-        info = get_client_ip_info(_request({}, peer_ip="100.100.12.34"))
-        assert info.client_ip == "unknown"
-        assert info.source == "unknown"
-        assert info.resolved is False
-
-
-def test_forged_xff_ignored_without_trusted_peer():
-    """Attacker cannot spoof XFF when peer is not a configured trusted proxy."""
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"x-forwarded-for": "203.0.113.9"}, id="x-forwarded-for"),
+        pytest.param({"cf-connecting-ip": "203.0.113.9"}, id="cf-connecting-ip"),
+    ],
+)
+def test_forged_header_ignored_without_trusted_peer(headers):
+    """Attacker cannot spoof XFF or CF-Connecting-IP when the peer is not a trusted proxy."""
     with _settings_env(proxy_headers=True, cf_headers=False):
-        request = _request({"x-forwarded-for": "203.0.113.9"}, peer_ip="8.8.8.8")
-        info = get_client_ip_info(request)
+        info = get_client_ip_info(_request(headers, peer_ip="8.8.8.8"))
         assert info.client_ip == "8.8.8.8"
         assert info.source == "socket"
-
-
-def test_forged_cf_connecting_ip_ignored_without_trusted_peer():
-    """Attacker cannot spoof CF-Connecting-IP without a trusted peer."""
-    with _settings_env(proxy_headers=True, cf_headers=False):
-        request = _request({"cf-connecting-ip": "203.0.113.9"}, peer_ip="8.8.8.8")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "socket"
+        assert info.trusted_proxy_headers is False
 
 
 def test_no_client_means_unknown():
@@ -434,122 +398,115 @@ def test_unresolved_resolution_warns_once_per_request(caplog):
 # ---------------------------------------------------------------------------
 
 
-def test_trusted_proxy_first_untrusted_hop_is_client():
-    """XFF chain walked right-to-left; first untrusted hop is the client."""
+@pytest.mark.parametrize(
+    ("proxy_nets", "xff", "peer", "client_ip"),
+    [
+        # The chain is walked right-to-left; the first untrusted hop is the client.
+        pytest.param(
+            ("172.16.0.0/12", "10.0.0.0/8"),
+            "1.2.3.4, 10.0.0.1, 172.19.0.1",
+            "172.19.0.1",
+            "1.2.3.4",
+            id="first-untrusted-hop-is-client",
+        ),
+        # When every hop is a trusted proxy, no client can be determined.
+        pytest.param(
+            ("10.0.0.0/8", "172.16.0.0/12"),
+            "10.0.0.1, 172.19.0.1",
+            "172.19.0.1",
+            "unknown",
+            id="all-hops-trusted",
+        ),
+        # A first untrusted hop that is non-routable or malformed ends provenance.
+        pytest.param(
+            ("172.16.0.0/12",),
+            "8.8.8.8, 10.50.0.8, 172.19.0.1",
+            "172.19.0.1",
+            "unknown",
+            id="first-untrusted-hop-rfc1918",
+        ),
+        pytest.param(
+            ("172.16.0.0/12",),
+            "8.8.8.8, fdbd:dc02:19:383::153, 172.19.0.1",
+            "172.19.0.1",
+            "unknown",
+            id="first-untrusted-hop-ula",
+        ),
+        pytest.param(
+            ("172.16.0.0/12",),
+            "8.8.8.8, garbage, 172.19.0.1",
+            "172.19.0.1",
+            "unknown",
+            id="first-untrusted-hop-malformed",
+        ),
+        pytest.param(
+            ("172.16.0.0/12",),
+            "8.8.8.8, , 172.19.0.1",
+            "172.19.0.1",
+            "unknown",
+            id="empty-hop-terminates-provenance",
+        ),
+        # Issue #1036: ~2.4K rows had recorded an operator's fdbd:dc0x:: ULA
+        # address as the client IP.
+        pytest.param(
+            ("2605:340::/48",),
+            "fdbd:dc02:19:383::153, 2605:340::1",
+            "2605:340::1",
+            "unknown",
+            id="operator-ula-behind-ipv6-proxy",
+        ),
+        # Public addresses an attacker prepends do not spoof the identity.
+        pytest.param(
+            ("172.16.0.0/12",),
+            "1.2.3.4, 5.6.7.8, 8.8.8.8, 172.19.0.1",
+            "172.19.0.1",
+            "8.8.8.8",
+            id="attacker-prepends-fake-addresses",
+        ),
+        pytest.param(
+            ("172.16.0.0/12", "fd00::/8"),
+            "8.8.8.8, fd00::1, 172.19.0.1",
+            "172.19.0.1",
+            "8.8.8.8",
+            id="mixed-ipv4-ipv6-chain",
+        ),
+        # An IPv4-mapped IPv6 peer address matches an IPv4 trusted-proxy CIDR.
+        pytest.param(
+            ("172.16.0.0/12",),
+            "8.8.8.8, ::ffff:172.19.0.1",
+            "::ffff:172.19.0.1",
+            "8.8.8.8",
+            id="ipv4-mapped-peer",
+        ),
+        # A pathological trusted-proxy chain cannot make traversal unbounded.
+        pytest.param(
+            ("10.0.0.0/8", "172.16.0.0/12"),
+            ", ".join(["10.0.0.1"] * (MAX_FORWARDED_HOPS + 1)),
+            "172.19.0.1",
+            "unknown",
+            id="hop-limit-fails-closed",
+        ),
+        # Untrusted history beyond the limit cannot invalidate a valid client hop.
+        pytest.param(
+            ("172.16.0.0/12",),
+            ", ".join(["9.9.9.9"] * (MAX_FORWARDED_HOPS + 1) + ["8.8.8.8", "172.19.0.1"]),
+            "172.19.0.1",
+            "8.8.8.8",
+            id="hop-limit-ignores-attacker-history",
+        ),
+    ],
+)
+def test_trusted_proxy_xff_chain(proxy_nets, xff, peer, client_ip):
     with _settings_env(
         proxy_headers=True,
         cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12", "10.0.0.0/8"),
+        proxy_nets=_networks(*proxy_nets),
     ):
-        request = _request(
-            {"x-forwarded-for": "1.2.3.4, 10.0.0.1, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "1.2.3.4"
+        info = get_client_ip_info(_request({"x-forwarded-for": xff}, peer_ip=peer))
+        assert info.client_ip == client_ip
         assert info.source == "x-forwarded-for"
-        assert info.resolved is True
-
-
-def test_trusted_proxy_all_trusted_hops_returns_unknown():
-    """When every XFF hop is a trusted proxy, no client can be determined."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("10.0.0.0/8", "172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "10.0.0.1, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is False
-
-
-def test_trusted_proxy_first_untrusted_private_hop_returns_unknown():
-    """First untrusted hop that is non-routable → "unknown"."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, 10.50.0.8, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is False
-
-
-def test_trusted_proxy_first_untrusted_ula_hop_returns_unknown():
-    """First untrusted hop that is ULA → "unknown"."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, fdbd:dc02:19:383::153, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is False
-
-
-def test_trusted_proxy_first_untrusted_malformed_hop_returns_unknown():
-    """First untrusted hop that is malformed → "unknown"."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, garbage, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is False
-
-
-def test_trusted_proxy_empty_hop_terminates_provenance():
-    """Empty hop between trusted and client terminates provenance with unknown."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, , 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is False
-
-
-def test_trusted_proxy_attacker_prepends_fake_addresses():
-    """Attacker prepending public addresses to XFF does not spoof identity."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "1.2.3.4, 5.6.7.8, 8.8.8.8, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "x-forwarded-for"
+        assert info.resolved is (client_ip != "unknown")
+        assert info.trusted_proxy_headers is True
 
 
 def test_trusted_proxy_x_real_ip_fallback():
@@ -650,77 +607,24 @@ def test_duplicate_singleton_forwarding_header_is_rejected(header):
         assert info.resolved is False
 
 
-def test_forwarded_hop_limit_fails_closed():
-    """A pathological trusted-proxy chain cannot make traversal unbounded."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("10.0.0.0/8", "172.16.0.0/12"),
-    ):
-        chain = ", ".join(["10.0.0.1"] * (MAX_FORWARDED_HOPS + 1))
-        info = get_client_ip_info(
-            _request(
-                {"x-forwarded-for": chain},
-                peer_ip="172.19.0.1",
-            )
-        )
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-
-
-def test_forwarded_hop_limit_ignores_attacker_history_left_of_boundary():
-    """Untrusted XFF history cannot invalidate a valid right-side client hop."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        attacker_history = ["9.9.9.9"] * (MAX_FORWARDED_HOPS + 1)
-        chain = ", ".join([*attacker_history, "8.8.8.8", "172.19.0.1"])
-        info = get_client_ip_info(
-            _request(
-                {"x-forwarded-for": chain},
-                peer_ip="172.19.0.1",
-            )
-        )
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is True
-
-
 # ---------------------------------------------------------------------------
 # Cloudflare header handling
 # ---------------------------------------------------------------------------
 
 
-def test_cf_connecting_ip_when_cloudflare_authorized():
-    """CF-Connecting-IP is authoritative when peer is in Cloudflare-authorized networks."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=True,
-        cf_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {
-                "x-forwarded-for": "1.2.3.4, 8.8.8.8",
-                "cf-connecting-ip": "8.8.8.8",
-            },
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "cf-connecting-ip"
-        assert info.trusted_proxy_headers is True
-
-
-def test_cf_optional_ipv6_ambiguity_does_not_invalidate_primary_ip():
-    """An ambiguous optional IPv6 companion cannot erase a valid primary IP."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=True,
-        cf_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
+@pytest.mark.parametrize(
+    ("headers", "client_ip", "source"),
+    [
+        # CF-Connecting-IP is authoritative when the peer is in Cloudflare-authorized
+        # networks, over XFF too; CF-only authorization counts as trusted headers.
+        pytest.param(
+            {"x-forwarded-for": "1.2.3.4, 8.8.8.8", "cf-connecting-ip": "8.8.8.8"},
+            "8.8.8.8",
+            "cf-connecting-ip",
+            id="cf-connecting-ip",
+        ),
+        # An ambiguous optional IPv6 companion cannot erase a valid primary IP.
+        pytest.param(
             Headers(
                 raw=[
                     (b"cf-connecting-ip", b"8.8.8.8"),
@@ -728,20 +632,79 @@ def test_cf_optional_ipv6_ambiguity_does_not_invalidate_primary_ip():
                     (b"cf-connecting-ipv6", b""),
                 ]
             ),
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "cf-connecting-ip"
-        assert info.resolved is True
+            "8.8.8.8",
+            "cf-connecting-ip",
+            id="ambiguous-optional-ipv6",
+        ),
+        # Pseudo IPv4 "Overwrite headers" yields the real IPv6 address.
+        pytest.param(
+            {"cf-connecting-ip": "240.1.2.3", "cf-connecting-ipv6": "2001:4860:4860:abcd:1234::5"},
+            "2001:4860:4860:abcd:1234::5",
+            "cf-connecting-ipv6",
+            id="pseudo-ipv4-pair",
+        ),
+        # A caller-supplied CF-Connecting-IPv6 must not displace the real IP.
+        pytest.param(
+            {"cf-connecting-ip": "8.8.8.8", "cf-connecting-ipv6": "2001:db8:dead:beef::1"},
+            "8.8.8.8",
+            "cf-connecting-ip",
+            id="forged-ipv6",
+        ),
+        # Adversarial values (P0: validate the CF-derived client).
+        pytest.param(
+            {"cf-connecting-ip": "garbage"}, "unknown", "cf-connecting-ip", id="malformed"
+        ),
+        pytest.param({"cf-connecting-ip": "10.0.0.1"}, "unknown", "cf-connecting-ip", id="rfc1918"),
+        pytest.param(
+            {"cf-connecting-ip": "127.0.0.1"}, "unknown", "cf-connecting-ip", id="loopback"
+        ),
+        pytest.param({"cf-connecting-ip": "fc00::1"}, "unknown", "cf-connecting-ip", id="ula"),
+        # A bare Class-E address without a valid Pseudo IPv4 pair.
+        pytest.param(
+            {"cf-connecting-ip": "240.1.2.3"}, "unknown", "cf-connecting-ip", id="bare-class-e"
+        ),
+        pytest.param(
+            {"cf-connecting-ip": "240.1.2.3", "cf-connecting-ipv6": "127.0.0.1"},
+            "unknown",
+            "cf-connecting-ip",
+            id="pseudo-ipv4-with-invalid-ipv6",
+        ),
+        pytest.param(
+            {"cf-connecting-ip": "240.1.2.3", "cf-connecting-ipv6": "fc00::1"},
+            "unknown",
+            "cf-connecting-ipv6",
+            id="pseudo-ipv4-with-ula-ipv6",
+        ),
+    ],
+)
+def test_cloudflare_authorized_peer(headers, client_ip, source):
+    with _settings_env(
+        proxy_headers=True,
+        cf_headers=True,
+        cf_nets=_networks("172.16.0.0/12"),
+    ):
+        info = get_client_ip_info(_request(headers, peer_ip="172.19.0.1"))
+        assert info.client_ip == client_ip
+        assert info.source == source
+        assert info.resolved is (client_ip != "unknown")
+        assert info.trusted_proxy_headers is True
 
 
-def test_cf_connecting_ip_ignored_with_generic_trust_only():
-    """Generic proxy trust does not authorize CF-Connecting-IP."""
+@pytest.mark.parametrize(
+    "cf_nets",
+    [
+        # Generic proxy trust does not authorize CF-Connecting-IP.
+        pytest.param((), id="generic-trust-only"),
+        # Even with Cloudflare networks configured, the flag must be enabled.
+        pytest.param(("172.16.0.0/12",), id="cloudflare-flag-off"),
+    ],
+)
+def test_cf_connecting_ip_ignored_without_cloudflare_trust(cf_nets):
     with _settings_env(
         proxy_headers=True,
         cf_headers=False,
         proxy_nets=_networks("172.16.0.0/12"),
+        cf_nets=_networks(*cf_nets),
     ):
         request = _request(
             {
@@ -753,64 +716,6 @@ def test_cf_connecting_ip_ignored_with_generic_trust_only():
         info = get_client_ip_info(request)
         assert info.client_ip == "8.8.8.8"
         assert info.source == "x-forwarded-for"
-
-
-def test_cf_connecting_ip_ignored_without_cloudflare_trust_flag():
-    """Even with Cloudflare networks configured, the flag must be enabled."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-        cf_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {
-                "x-forwarded-for": "8.8.8.8",
-                "cf-connecting-ip": "1.2.3.4",
-            },
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "x-forwarded-for"
-
-
-def test_cf_connecting_ipv6_pseudo_ipv4():
-    """Pseudo IPv4 "Overwrite headers" yields the real IPv6 address."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=True,
-        cf_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {
-                "cf-connecting-ip": "240.1.2.3",
-                "cf-connecting-ipv6": "2001:4860:4860:abcd:1234::5",
-            },
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "2001:4860:4860:abcd:1234::5"
-        assert info.source == "cf-connecting-ipv6"
-
-
-def test_forged_cf_connecting_ipv6_rejected():
-    """A caller-supplied CF-Connecting-IPv6 must not displace the real IP."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=True,
-        cf_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {
-                "cf-connecting-ip": "8.8.8.8",
-                "cf-connecting-ipv6": "2001:db8:dead:beef::1",
-            },
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-        assert info.source == "cf-connecting-ip"
 
 
 def test_cf_requires_global_proxy_flag():
@@ -829,143 +734,6 @@ def test_cf_requires_global_proxy_flag():
         info = get_client_ip_info(request)
         assert info.client_ip == "unknown"
         assert info.source == "unknown"
-
-
-# ---------------------------------------------------------------------------
-# Cloudflare adversarial tests (P0: validate CF-derived client)
-# ---------------------------------------------------------------------------
-
-
-def test_cf_malformed_ip_returns_unknown():
-    """Malformed CF-Connecting-IP returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request({"cf-connecting-ip": "garbage"}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ip"
-
-
-def test_cf_rfc1918_returns_unknown():
-    """RFC1918 CF-Connecting-IP returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request({"cf-connecting-ip": "10.0.0.1"}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ip"
-
-
-def test_cf_loopback_returns_unknown():
-    """Loopback CF-Connecting-IP returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request({"cf-connecting-ip": "127.0.0.1"}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ip"
-
-
-def test_cf_ula_returns_unknown():
-    """ULA CF-Connecting-IP returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request({"cf-connecting-ip": "fc00::1"}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ip"
-
-
-def test_cf_bare_class_e_without_pair_returns_unknown():
-    """Bare Class-E address without valid Pseudo IPv4 pair returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request({"cf-connecting-ip": "240.1.2.3"}, peer_ip="172.19.0.1")
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ip"
-
-
-def test_cf_pseudo_ipv4_with_invalid_ipv6_returns_unknown():
-    """Pseudo IPv4 pair with invalid/non-reportable IPv6 returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request(
-            {
-                "cf-connecting-ip": "240.1.2.3",
-                "cf-connecting-ipv6": "127.0.0.1",
-            },
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ip"
-
-
-def test_cf_pseudo_ipv4_with_ula_ipv6_returns_unknown():
-    """Pseudo IPv4 pair with ULA IPv6 returns unknown."""
-    with _settings_env(proxy_headers=True, cf_headers=True, cf_nets=_networks("172.16.0.0/12")):
-        request = _request(
-            {
-                "cf-connecting-ip": "240.1.2.3",
-                "cf-connecting-ipv6": "fc00::1",
-            },
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "cf-connecting-ipv6"
-
-
-# ---------------------------------------------------------------------------
-# Edge cases and adversarial inputs
-# ---------------------------------------------------------------------------
-
-
-def test_mixed_ipv4_ipv6_chain():
-    """Mixed IPv4/IPv6 hops are handled correctly."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12", "fd00::/8"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, fd00::1, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-
-
-def test_ipv4_mapped_peer_trust():
-    """An IPv4-mapped IPv6 peer address matches an IPv4 trusted-proxy CIDR."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, ::ffff:172.19.0.1"},
-            peer_ip="::ffff:172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "8.8.8.8"
-
-
-# ---------------------------------------------------------------------------
-# Production pollution regression tests (issue #1036)
-# ---------------------------------------------------------------------------
-
-
-def test_regression_operator_ula_pollution():
-    """~2.4K rows recorded fdbd:dc0x:: ULA as client IP. Now returns unknown."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("2605:340::/48"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "fdbd:dc02:19:383::153, 2605:340::1"},
-            peer_ip="2605:340::1",
-        )
-        info = get_client_ip_info(request)
-        assert info.client_ip == "unknown"
-        assert info.source == "x-forwarded-for"
-        assert info.resolved is False
 
 
 # ---------------------------------------------------------------------------
@@ -995,32 +763,6 @@ def test_provenance_always_includes_raw_headers():
 # ---------------------------------------------------------------------------
 
 
-def test_trusted_proxy_headers_true_when_trusted():
-    """trusted_proxy_headers is True when global trust enabled AND peer is trusted."""
-    with _settings_env(
-        proxy_headers=True,
-        cf_headers=False,
-        proxy_nets=_networks("172.16.0.0/12"),
-    ):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.trusted_proxy_headers is True
-
-
-def test_trusted_proxy_headers_false_when_peer_untrusted():
-    """trusted_proxy_headers is False when peer is not in trusted CIDRs."""
-    with _settings_env(proxy_headers=True, cf_headers=False):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8"},
-            peer_ip="8.8.8.8",
-        )
-        info = get_client_ip_info(request)
-        assert info.trusted_proxy_headers is False
-
-
 def test_trusted_proxy_headers_false_when_global_disabled():
     """trusted_proxy_headers is False when TRUST_PROXY_HEADERS=0."""
     with _settings_env(proxy_headers=False, cf_headers=False):
@@ -1037,57 +779,27 @@ def test_trusted_proxy_headers_false_when_global_disabled():
 # ---------------------------------------------------------------------------
 
 
-def test_affinity_key_resolved_ip():
-    """Affinity key uses client IP when resolved."""
+@pytest.mark.parametrize(
+    ("auth_key_hash", "grant_id", "resolved", "expected"),
+    [
+        # The client IP is used when resolved.
+        pytest.param(None, None, True, "ip:8.8.8.8", id="resolved-ip"),
+        # None when client provenance is unresolved, never the proxy peer.
+        pytest.param(None, None, False, None, id="unresolved"),
+        # The auth key hash, then the grant ID, are preferred over the IP.
+        pytest.param("mykey", None, True, "mykey", id="auth-key-preferred"),
+        pytest.param(None, "g1", True, "grant:g1", id="grant-preferred"),
+    ],
+)
+def test_affinity_key(auth_key_hash, grant_id, resolved, expected):
     ip_info = ClientIpInfo(
-        client_ip="8.8.8.8",
+        client_ip="8.8.8.8" if resolved else "unknown",
         peer_ip="172.19.0.1",
         source="socket",
         trusted_proxy_headers=False,
-        resolved=True,
+        resolved=resolved,
     )
-    assert derive_affinity_key(None, ip_info) == "ip:8.8.8.8"
-
-
-def test_affinity_key_unresolved():
-    """Affinity key returns None when client provenance is unresolved."""
-    ip_info = ClientIpInfo(
-        client_ip="unknown",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=False,
-    )
-    assert derive_affinity_key(None, ip_info) is None
-
-
-def test_affinity_key_auth_preferred():
-    """Auth key hash is preferred over IP."""
-    ip_info = ClientIpInfo(
-        client_ip="8.8.8.8",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=True,
-    )
-    assert derive_affinity_key("mykey", ip_info) == "mykey"
-
-
-def test_affinity_key_grant_preferred():
-    """Grant ID is preferred over IP."""
-    ip_info = ClientIpInfo(
-        client_ip="8.8.8.8",
-        peer_ip="172.19.0.1",
-        source="socket",
-        trusted_proxy_headers=False,
-        resolved=True,
-    )
-    assert derive_affinity_key(None, ip_info, grant_id="g1") == "grant:g1"
-
-
-# ---------------------------------------------------------------------------
-# Adversarial tests: shared-proxy poisoning topology
-# ---------------------------------------------------------------------------
+    assert derive_affinity_key(auth_key_hash, ip_info, grant_id=grant_id) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1164,8 +876,3 @@ def test_ipv4_mapped_clients_keep_distinct_buckets():
         normalize_ip_bucket(ip) for ip in ("::ffff:192.0.2.1", "::ffff:8.8.8.8", "::ffff:1.1.1.1")
     }
     assert len(buckets) == 3
-
-
-# ---------------------------------------------------------------------------
-# Sabotage test: prove adversarial tests catch the vulnerability
-# ---------------------------------------------------------------------------
