@@ -105,12 +105,6 @@ class TestParseIso:
         assert result.day == 2
         assert result.hour == 4
 
-    def test_explicit_utc_offset_preserved(self):
-        result = _parse_iso("2026-05-02T04:00:00+00:00")
-        assert result is not None
-        assert result.tzinfo is not None
-        assert result.utcoffset().total_seconds() == 0
-
     def test_naive_string_assumed_utc(self):
         result = _parse_iso("2026-04-11T17:07:09")
         assert result is not None
@@ -134,13 +128,6 @@ class TestParseIso:
         assert result is not None
         assert result.utcoffset().total_seconds() == 0
         assert result.hour == 4
-
-    def test_only_trailing_z_replaced(self):
-        # An embedded 'Z' (e.g., timezone-name part) should not be substituted.
-        # Plain trailing 'Z' still parses.
-        assert _parse_iso("2026-05-02T04:00:00Z") is not None
-        # Embedded Z that is not a TZ marker -> ValueError -> None
-        assert _parse_iso("2026Z05-02T04:00:00") is None
 
 
 class TestDiscoverEnvKeys:

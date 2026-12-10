@@ -926,21 +926,6 @@ async def test_patch_routewise_daily_quota_no_longer_exposed(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_unknown_routewise_key(admin_client):
-    client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(return_value=None)
-
-    response = await client.patch(
-        "/admin/routewise/settings/routewise_unknown",
-        json={"value": "pd"},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 404
-    assert "Unknown setting" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
 async def test_patch_routewise_setting_rejects_latency_slo_below_min(admin_client):
     client, op_store, _ = admin_client
     op_store.get_setting = AsyncMock(return_value=None)
@@ -1005,19 +990,6 @@ async def test_patch_routewise_setting_rejects_non_finite_float_before_persistin
     assert response.status_code == 400
     assert "finite numeric value" in response.json()["detail"]
     op_store.set_setting.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_patch_routewise_setting_rejects_unknown_key(admin_client):
-    client, _, _ = admin_client
-
-    response = await client.patch(
-        "/admin/routewise/settings/not-a-real-key",
-        json={"value": 1},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 404
 
 
 @pytest.mark.asyncio

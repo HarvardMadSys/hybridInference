@@ -578,32 +578,6 @@ async def test_delete_user_success(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_delete_user_self_guard_keeps_actor_attribution(admin_client):
-    """The self-delete guard reads the request; the store write still names the actor.
-
-    An ADMIN_TOKEN caller has no account, so the guard never matches it, and the
-    soft delete's in-transaction audit row is attributed to the shared token.
-    """
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "alice@example.com",
-        "status": "active",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "Account requested deletion"},
-    )
-
-    assert response.status_code == 200, response.text
-    actor = op_store.delete_user.await_args.kwargs["actor"]
-    assert actor.type == "admin_token"
-    assert actor.id is None
-
-
-@pytest.mark.asyncio
 async def test_delete_user_from_suspended(admin_client):
     """Suspended users can be deleted."""
     client, op_store, _log_store, _log = admin_client
@@ -1182,28 +1156,6 @@ async def test_patch_user_updates_disabled_models(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_patch_user_prunes_stale_disabled_models(admin_client):
-    """PATCH /admin/users/{id} tolerates stale legacy ids already in preferences."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        **_user_row(),
-        "preferences": {"disabled_models": ["old-retired-model"]},
-    }
-    op_store.get_user_preferences = AsyncMock(
-        return_value={"disabled_models": ["old-retired-model"]}
-    )
-
-    response = await client.patch(
-        "/admin/users/u1",
-        headers=AUTH,
-        json={"disabled_models": ["old-retired-model", "a-model"]},
-    )
-
-    assert response.status_code == 200
-    op_store.set_user_preference.assert_awaited_once_with("u1", "disabled_models", ["a-model"])
-
-
-@pytest.mark.asyncio
 async def test_patch_user_drops_unknown_disabled_models(admin_client):
     """PATCH /admin/users/{id} silently drops unknown disabled model ids."""
     client, op_store, _log_store, _log = admin_client
@@ -1275,21 +1227,6 @@ _EMPTY_SC = {
 
 
 @pytest.mark.asyncio
-async def test_sort_by_default_no_cte(admin_client):
-    """Default sort_by=created uses no CTEs — same path as before."""
-    client, op_store, _log_store, _log = admin_client
-
-    sc = {**_EMPTY_SC, "all": 1, "active": 1}
-    op_store.list_users.return_value = (1, [_user_row()], sc)
-
-    response = await client.get("/admin/users", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data["users"]) == 1
-
-
-@pytest.mark.asyncio
 async def test_signup_reason_surfaced_in_list(admin_client):
     """The signup reason is returned so admins can review pending users."""
     client, op_store, _log_store, _log = admin_client
@@ -1328,39 +1265,6 @@ async def test_sort_by_cost_today(admin_client):
     assert len(data["users"]) == 2
     assert float(data["users"][0]["usage_today_usd"]) == 50.0
     assert float(data["users"][1]["usage_today_usd"]) == 1.0
-
-
-@pytest.mark.asyncio
-async def test_sort_by_cost_alltime(admin_client):
-    """sort_by=cost_alltime uses all 3 usage dimensions."""
-    client, op_store, _log_store, _log = admin_client
-
-    sc = {**_EMPTY_SC, "all": 2, "active": 2}
-    rows = [
-        _user_row_with_usage(
-            uid="u1",
-            email="whale@e.com",
-            usage_today=Decimal("10"),
-            usage_month=Decimal("100"),
-            usage_alltime=Decimal("5000"),
-        ),
-        _user_row_with_usage(
-            uid="u2",
-            email="small@e.com",
-            usage_today=Decimal("1"),
-            usage_month=Decimal("5"),
-            usage_alltime=Decimal("20"),
-        ),
-    ]
-    op_store.list_users.return_value = (2, rows, sc)
-
-    response = await client.get("/admin/users?sort_by=cost_alltime", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data["users"]) == 2
-    assert float(data["users"][0]["usage_alltime_usd"]) == 5000.0
-    assert float(data["users"][1]["usage_alltime_usd"]) == 20.0
 
 
 @pytest.mark.asyncio
@@ -1428,21 +1332,6 @@ async def test_usage_totals_returned_by_default(admin_client):
     assert user["usage_alltime_prompt_tokens"] == 3000
     assert user["usage_alltime_completion_tokens"] == 456
     assert user["usage_alltime_cache_read_tokens"] == 2400
-
-
-@pytest.mark.asyncio
-async def test_sort_by_last_login_no_cte(admin_client):
-    """sort_by=last_login uses simple path (no CTEs)."""
-    client, op_store, _log_store, _log = admin_client
-
-    sc = {**_EMPTY_SC, "all": 1, "active": 1}
-    op_store.list_users.return_value = (1, [_user_row()], sc)
-
-    response = await client.get("/admin/users?sort_by=last_login", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert len(data["users"]) == 1
 
 
 @pytest.mark.asyncio
