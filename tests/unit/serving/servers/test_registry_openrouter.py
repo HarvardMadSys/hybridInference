@@ -70,22 +70,22 @@ def _cfg(**overrides):
     return base
 
 
-def test_make_adapter_bare_openrouter_returns_openrouter_adapter() -> None:
-    adapter = _make_adapter("openrouter", _cfg())
+@pytest.mark.parametrize(
+    ("kind", "pinned"),
+    [
+        pytest.param("openrouter", None, id="bare-returns-openrouter-adapter"),
+        pytest.param("openrouter[fireworks]", "fireworks", id="bracket-sets-pinned-provider"),
+        pytest.param(
+            "openrouter[minimax/highspeed]",
+            "minimax/highspeed",
+            id="bracket-accepts-endpoint-variant",
+        ),
+    ],
+)
+def test_make_adapter_openrouter(kind: str, pinned: str | None) -> None:
+    adapter = _make_adapter(kind, _cfg())
     assert isinstance(adapter, OpenRouterAdapter)
-    assert adapter.config.openrouter_pinned_provider is None
-
-
-def test_make_adapter_bracket_openrouter_sets_pinned_provider() -> None:
-    adapter = _make_adapter("openrouter[fireworks]", _cfg())
-    assert isinstance(adapter, OpenRouterAdapter)
-    assert adapter.config.openrouter_pinned_provider == "fireworks"
-
-
-def test_make_adapter_bracket_openrouter_accepts_endpoint_variant() -> None:
-    adapter = _make_adapter("openrouter[minimax/highspeed]", _cfg())
-    assert isinstance(adapter, OpenRouterAdapter)
-    assert adapter.config.openrouter_pinned_provider == "minimax/highspeed"
+    assert adapter.config.openrouter_pinned_provider == pinned
 
 
 def test_make_adapter_invalid_openrouter_kind_raises() -> None:
