@@ -19,10 +19,9 @@ from serving.auth.signup_policy import (
 
 
 class _FakeStore:
-    """Minimal in-memory store implementing the allowlist contract."""
+    """Minimal in-memory store that says whether its allowlist is empty."""
 
     def __init__(self, rows: list[tuple[str, bool]] | None = None) -> None:
-        # Stored in normalized form: lowercase, no leading "*.".
         self.rows: set[tuple[str, bool]] = set(rows or [])
         self.is_empty_calls = 0
 
