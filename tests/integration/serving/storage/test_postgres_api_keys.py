@@ -1095,13 +1095,10 @@ async def _row_held(pool: Any, name: str) -> AsyncIterator[int]:
             await tx.rollback()
 
 
-async def _while_updating(
-    pool: Any, name: str, update: Any, create: Any, *, until: datetime | None = None
-) -> list[Any]:
+async def _while_updating(pool: Any, name: str, update: Any, create: Any) -> list[Any]:
     """Park *update* at key *name*'s row, past its account lock; start *create* behind it.
 
-    With *until*, both stay parked until that moment has passed. Returns both
-    outcomes, an exception as itself.
+    Returns both outcomes, an exception as itself.
     """
     tasks: list[asyncio.Task[Any]] = []
     try:
@@ -1110,8 +1107,6 @@ async def _while_updating(
             updater = await _blocked_behind(pool, holder)
             tasks.append(asyncio.create_task(create()))
             await _blocked_behind(pool, updater)
-            if until is not None:
-                await asyncio.sleep(max((until - datetime.now(UTC)).total_seconds(), 0) + 0.2)
     finally:
         outcomes = await asyncio.wait_for(
             asyncio.gather(*tasks, return_exceptions=True), timeout=10
@@ -1156,21 +1151,37 @@ async def test_an_expiry_that_passes_while_a_create_waits_refuses_it(keys):
     lock until after it: judged at that transaction's start, the key would be
     made expired from the start.
     """
+    from serving.storage.postgres_operational import _lock_account_keys
+
     store, pool = keys
     uid = "u-admkey-lapse"
     await _account_with_one_key(store, pool, uid, "lapse")
-    deadline = datetime.now(UTC) + timedelta(seconds=1)
 
-    updated, created = await _while_updating(
-        pool,
-        "lapse-old",
-        lambda: store.update_key(uid, expires_at=deadline),
-        lambda: _create(store, uid, "lapse-new", inherit_account_quota=True),
-        until=deadline,
-    )
+    # The administrator's update, written as update_key writes it under the
+    # account's key lock, with the expiry read from the database's clock once
+    # the create waits for that lock inside its transaction. So the expiry
+    # comes after the transaction began and has passed when the lock is
+    # released, with no margin to guess and no clock but the database's.
+    async with pool.acquire() as conn, conn.transaction():
+        await _lock_account_keys(conn, uid)
+        created = asyncio.create_task(_create(store, uid, "lapse-new", inherit_account_quota=True))
+        try:
+            waiter = await _blocked_behind(pool, await conn.fetchval("SELECT pg_backend_pid()"))
+            deadline = await conn.fetchval(
+                "UPDATE api_keys SET expires_at = clock_timestamp() "
+                "WHERE user_id = $1 AND status <> 'revoked' RETURNING expires_at",
+                uid,
+            )
+            began = await pool.fetchval(
+                "SELECT xact_start FROM pg_stat_activity WHERE pid = $1", waiter
+            )
+            assert began < deadline
+        except BaseException:
+            created.cancel()
+            raise
 
-    assert updated is None
-    assert isinstance(created, AccountKeysExpiredError)
+    with pytest.raises(AccountKeysExpiredError):
+        await asyncio.wait_for(created, timeout=10)
     assert set(await _rows(pool, uid)) == {f"{_PREFIX}-lapse-old"}
 
 
