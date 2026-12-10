@@ -604,7 +604,7 @@ class TestModelRouterRegistry:
         from routing.routers import FixedRouter
 
         # Build a shared FixedRouter and pre-register a route on it the way
-        # bootstrap.initialize() does via register_from_models_yaml.
+        # bootstrap.initialize() does via register_from_models_document.
         shared_fixed = FixedRouter()
         adapter = MagicMock()
         adapter.config.provider = "openai_compat"

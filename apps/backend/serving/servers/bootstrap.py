@@ -60,7 +60,8 @@ from serving.storage.accounting_schema import (
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import ErasureFenceUnavailable
 from serving.storage.experiment_store import (

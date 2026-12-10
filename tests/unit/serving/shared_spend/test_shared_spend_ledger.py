@@ -690,7 +690,8 @@ def test_the_shared_mode_hands_out_the_shared_ledger(monkeypatch):
 
 
 def test_the_production_wrapper_reaches_the_same_ledger_as_its_store(monkeypatch):
-    from serving.storage.cache import CachedOperationalStore, InMemoryCache
+    from serving.storage.cache import CachedOperationalStore
+    from serving.storage.cache_backend import InMemoryCache
 
     monkeypatch.setattr(spend_mode, "_mode", "shared")
     inner = _RootStore()
@@ -702,7 +703,8 @@ def test_the_production_wrapper_reaches_the_same_ledger_as_its_store(monkeypatch
 def test_a_store_that_cannot_keep_the_shared_accounting_fails_closed(monkeypatch):
     from serving.shared_spend.ledger import SharedSpendUnsupported
     from serving.storage.base import OperationalStore
-    from serving.storage.cache import CachedOperationalStore, InMemoryCache
+    from serving.storage.cache import CachedOperationalStore
+    from serving.storage.cache_backend import InMemoryCache
 
     monkeypatch.setattr(spend_mode, "_mode", "shared")
     plain = MagicMock(spec=OperationalStore)

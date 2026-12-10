@@ -921,7 +921,8 @@ async def test_the_production_store_wrapper_carries_admission_and_charge_to_one_
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
     from serving.servers.routers.routing_info import Pricing, RoutingInfo
     from serving.spend_ledger import ledger_for
-    from serving.storage.cache import CachedOperationalStore, InMemoryCache
+    from serving.storage.cache import CachedOperationalStore
+    from serving.storage.cache_backend import InMemoryCache
 
     monkeypatch.setattr(spend_mode, "_mode", "shared")
     wrapped = CachedOperationalStore(db.store, InMemoryCache())

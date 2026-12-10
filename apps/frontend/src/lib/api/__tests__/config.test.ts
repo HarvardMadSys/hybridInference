@@ -35,6 +35,9 @@ const EMPTY: ConfigResponse = {
   missing: [],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 beforeEach(() => {
@@ -182,6 +185,16 @@ describe('configuration client', () => {
       used_by: [],
       updated_at: null,
       updated_by: null,
+      locked: false,
+      choices: [],
+      case_sensitive: false,
+      applies_when: null,
+      one_time: false,
+      origin: 'static',
+      security_relevant: false,
+      document: false,
+      group: null,
+      apply_mode: 'live',
       ...overrides,
     });
     const leaky: ConfigResponse = {

@@ -16,7 +16,8 @@ import pytest
 
 from serving.storage import cache as cache_module
 from serving.storage.base import ResetRedemption
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 pytestmark = pytest.mark.asyncio
 

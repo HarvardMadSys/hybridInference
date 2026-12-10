@@ -63,13 +63,12 @@ Rules:
 - History from before attribution stays attributed to the account only.
   Per-key and per-project views start at the day each shipped, because rows
   cannot be attributed with certainty after a key was regenerated.
-- `organizations`, `org_members`, `projects.org_id` and `api_keys.org_id` still
-  exist, written with placeholder values (`'org_p_' || user_id`), because the
-  previous release enforces an organization budget and its startup backfill
-  would otherwise move keys. Nothing in the current release reads them. A
-  contract revision, shipped once this release is the oldest one running,
-  drops them with the three compatibility triggers and moves the two unique
-  indexes onto `projects.user_id`.
+- `organizations`, `org_members`, `projects.org_id` and `api_keys.org_id`
+  were kept, written with placeholder values (`'org_p_' || user_id`), while the
+  previous release enforced an organization budget and its startup backfill
+  would otherwise have moved keys. `0030_legacy_orgs_unused` stopped the writes
+  and moved the two unique indexes onto `projects.user_id`; the contract
+  revision `0042_drop_legacy_objects` dropped them.
 
 ## 3. Request path
 
@@ -152,10 +151,6 @@ Limit validation on write:
 - An allowlist holds canonical model ids (aliases are resolved when written).
   An id the account cannot use, or an empty list, is rejected with 422. `null`
   means all models.
-
-The legacy `POST /user/api-keys/regenerate` rotates the only active key and
-answers 409 when the account has several. `GET /user/api-keys` returns the
-newest active key.
 
 The console has a key detail page (`/dashboard/keys/{key_prefix}`) with spend
 against budgets and the limits form, and a project list and editor.

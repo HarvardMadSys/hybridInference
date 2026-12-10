@@ -19,7 +19,8 @@ from serving.grant_auth import authenticate_grant_model_call
 from serving.shared_spend import mode as spend_mode
 from serving.shared_spend.ledger import SharedSpendLedger
 from serving.spend_ledger import SPEND_CHECK_KEY, ledger_for
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.utils import context as req_ctx
 from tests.fixtures.playground import (
     INTERNAL,

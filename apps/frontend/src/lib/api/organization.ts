@@ -39,7 +39,7 @@ export interface OrganizationRef {
   id: string;
   name: string;
   role: OrganizationRole;
-  /** In the account lists of the platform administrator; absent from an older gateway. */
+  /** In the account lists of the platform administrator; absent from the account's own profile. */
   status?: OrganizationStatus;
 }
 
@@ -70,8 +70,7 @@ export interface OrganizationAdministrator {
 export interface Organization extends Money {
   id: string;
   name: string;
-  /** Absent from a gateway that does not send it yet: read it as `active`. */
-  status?: OrganizationStatus;
+  status: OrganizationStatus;
   created_at: string;
   member_count: number;
   /** `null` is no limit. */
@@ -112,10 +111,9 @@ export interface OrganizationMember extends Money {
   role: OrganizationRole;
   /**
    * An administrator, of the organization or of the platform: the organization
-   * sets no limit of it and does not remove it. Absent from a gateway that
-   * does not send it yet.
+   * sets no limit of it and does not remove it.
    */
-  protected?: boolean;
+  protected: boolean;
   /** The account's status. */
   status: string;
   /** The organization removed this member, so the organization can restore it. */
@@ -136,17 +134,16 @@ export interface OrganizationMember extends Money {
   spent_month?: number | null;
   /**
    * Today, the last 7 days and all time, from the day the account became a
-   * member. They are the same for every period. Absent from a gateway that
-   * does not send them yet.
+   * member. They are the same for every period.
    */
-  spent_today_usd?: number;
+  spent_today_usd: number;
   spent_today?: number | null;
-  spent_7d_usd?: number;
+  spent_7d_usd: number;
   spent_7d?: number | null;
-  spent_alltime_usd?: number;
+  spent_alltime_usd: number;
   spent_alltime?: number | null;
   /** The spend of each of the last 7 UTC days, the oldest first, with today. */
-  spend_days?: SpendDay[];
+  spend_days: SpendDay[];
   /** The limit that applies, and which one it is. */
   monthly_limit_usd?: number | null;
   monthly_limit?: number | null;
@@ -184,8 +181,8 @@ export interface ModelUsage extends Money {
   prompt_tokens: number;
   completion_tokens: number;
   /** The input tokens that the provider read from its cache. */
-  cached_tokens?: number;
-  total_tokens?: number;
+  cached_tokens: number;
+  total_tokens: number;
   cost_usd: number;
   cost?: number | null;
 }
@@ -314,18 +311,17 @@ export interface MemberKey extends Money {
 
 export interface MemberDetail {
   member: OrganizationMember;
-  /** Absent from a gateway that does not send it yet, as the four lists below. */
-  account?: MemberAccount;
+  account: MemberAccount;
   /** The member's spend for each of the last 30 days. */
   days: UsagePoint[];
   models: ModelUsage[];
   requests: OrganizationRequest[];
-  projects?: MemberProject[];
-  keys?: MemberKey[];
+  projects: MemberProject[];
+  keys: MemberKey[];
   /** The models the organization turned off for the member. */
-  disabled_models?: string[];
+  disabled_models: string[];
   /** The models the platform administrator turned off: to read, not to change. */
-  platform_disabled_models?: string[];
+  platform_disabled_models: string[];
 }
 
 /**

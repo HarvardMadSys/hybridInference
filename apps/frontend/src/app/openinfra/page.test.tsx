@@ -730,16 +730,6 @@ describe('OpenInfraPage, the request shape', () => {
     open();
     expect(screen.getByText('No request was logged in this window.')).toBeInTheDocument();
   });
-
-  it('is left out for a gateway that sends none', async () => {
-    const { request_shape: _shape, ...older } = dashboard();
-    api.getOpenInfraDashboard.mockResolvedValue(ok(older));
-    render(<OpenInfraContent />);
-    await loaded();
-    open();
-    expect(screen.queryByText('Request shape distribution')).not.toBeInTheDocument();
-    expect(screen.getAllByRole('table')).toHaveLength(1);
-  });
 });
 
 describe('OpenInfraPage, the route', () => {

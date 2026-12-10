@@ -20,7 +20,6 @@ import pytest
 from routing.routers import FixedRouter
 from serving.batch.dispatch import dispatch_item
 from serving.batch.scheduler import BatchScheduler
-from serving.servers.registry import register_from_models_yaml
 from tests.fixtures.batch_targets import (
     EMBED,
     EMBED_ALIAS,
@@ -31,6 +30,7 @@ from tests.fixtures.batch_targets import (
     _owner,
     _setup,
 )
+from tests.fixtures.model_catalog import register_models_file
 
 _MODELS = """
 models:
@@ -67,7 +67,7 @@ def test_every_registered_embedding_adapter_is_reachable_under_its_config_id(tmp
     path.write_text(_MODELS)
     router, adapters = FixedRouter(), {}
 
-    register_from_models_yaml(router, path, adapters)
+    register_models_file(router, path, adapters)
 
     assert set(adapters) == {
         "emb-canon",

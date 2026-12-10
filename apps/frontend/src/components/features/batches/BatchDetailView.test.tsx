@@ -49,7 +49,7 @@ function detail(overrides: Partial<BatchDetail> = {}): BatchDetail {
     request_counts: { total: 10, completed: 6, failed: 3 },
     cancelled: 1,
     expired: 1,
-    usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+    usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150, cached_input_tokens: 0 },
     cost_usd: 0.5,
     cost_unknown_attempts: 2,
     created_at: 1_790_000_000,
@@ -69,6 +69,7 @@ function detail(overrides: Partial<BatchDetail> = {}): BatchDetail {
     creation: null,
     source: { id: 'file-1', state: 'available', filename: 'requests.jsonl' },
     copy: { state: 'ready', reason: null },
+    started_at: null,
     ...overrides,
   };
 }
@@ -205,15 +206,6 @@ describe('BatchDetailView', () => {
     expect(await screen.findByTestId('batch-category')).toHaveTextContent(
       'With issues' + 'Execution window ran out',
     );
-  });
-
-  it('shows a batch from an older gateway, without a category, by the same rule', async () => {
-    const { category: _omitted, ...withoutCategory } = detail();
-    vi.mocked(getMyBatch).mockResolvedValue(withoutCategory as BatchDetail);
-    render(<BatchDetailView batchId="batch_1" />);
-    const badge = await screen.findByTestId('batch-category');
-    expect(badge).toHaveTextContent('With issues');
-    expect(badge).toHaveTextContent('Some requests failed');
   });
 });
 

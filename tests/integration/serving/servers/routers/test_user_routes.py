@@ -182,32 +182,6 @@ class TestAPIKeyManagement:
         assert float(quota) == 3.5
 
     @pytest.mark.asyncio
-    async def test_get_api_key_info_success(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers
-    ):
-        """Test getting API key info."""
-        response = await auth_app_client.get("/user/api-keys", headers=auth_headers)
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "key_prefix" in data
-        assert "key_masked" in data
-        assert data["key_prefix"] == test_user_with_key["key_prefix"]
-        assert data["api_key"] is None
-        assert "*" in data["key_masked"]  # Should be masked
-        assert "created_at" in data
-        assert "status" in data
-
-    @pytest.mark.asyncio
-    async def test_get_api_key_info_no_key(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        """Test getting API key info when user has no key."""
-        response = await auth_app_client.get("/user/api-keys", headers=auth_headers)
-
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
     async def test_list_api_keys_no_key(
         self, auth_app_client: AsyncClient, test_user, auth_headers
     ):
@@ -242,7 +216,7 @@ class TestAPIKeyManagement:
         assert len(data["keys"]) == 2
         assert data["keys"][0]["status"] == "active"
         assert data["keys"][1]["status"] == "revoked"
-        assert data["keys"][1]["api_key"] is None
+        assert "api_key" not in data["keys"][1]
         assert "key_masked" in data["keys"][0]
         assert "*" in data["keys"][0]["key_masked"]
 
@@ -264,7 +238,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "active"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is True
         assert created["api_key"] not in response.text
 
@@ -303,7 +277,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "revoked"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is True
         assert "*" in keys[0]["key_masked"]
         revealed = await auth_app_client.post(
@@ -339,7 +313,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "active"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is False
         assert "*" in keys[0]["key_masked"]
 
@@ -536,7 +510,9 @@ class TestAPIKeyManagement:
         """Test regenerating API key."""
         old_key_prefix = test_user_with_key["key_prefix"]
 
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
+        response = await auth_app_client.post(
+            f"/user/api-keys/{old_key_prefix}/regenerate", headers=auth_headers
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -566,15 +542,6 @@ class TestAPIKeyManagement:
         assert details["old_key_prefix"] == old_key_prefix
         assert details["new_key_prefix"] == data["key_prefix"]
         assert data["api_key"] not in json.dumps(details)
-
-    @pytest.mark.asyncio
-    async def test_regenerate_api_key_no_existing_key(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        """Test regenerating API key when user has no key fails."""
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
-
-        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_regenerating_one_key_leaves_the_others_live(
@@ -617,7 +584,10 @@ class TestAPIKeyManagement:
             )
 
         rotated = (
-            await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
+            await auth_app_client.post(
+                f"/user/api-keys/{test_user_with_key['key_prefix']}/regenerate",
+                headers=auth_headers,
+            )
         ).json()
 
         async with auth_db_logger.pool.acquire() as conn:
@@ -626,18 +596,6 @@ class TestAPIKeyManagement:
                 rotated["key_prefix"],
             )
         assert float(quota) == 7.25
-
-    @pytest.mark.asyncio
-    async def test_the_unaddressed_regenerate_refuses_to_guess_between_keys(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers
-    ):
-        await auth_app_client.post("/user/api-keys", headers=auth_headers)
-
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
-
-        assert response.status_code == 409
-        listed = (await auth_app_client.get("/user/api-keys/all", headers=auth_headers)).json()
-        assert sum(key["status"] == "active" for key in listed["keys"]) == 2
 
     @pytest.mark.asyncio
     async def test_regenerating_a_revoked_or_unknown_key_is_not_found(
@@ -716,7 +674,9 @@ class TestAPIKeyManagement:
         operational_store, _, _, _ = auth_backend
 
         # Regenerate
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
+        response = await auth_app_client.post(
+            f"/user/api-keys/{test_user_with_key['key_prefix']}/regenerate", headers=auth_headers
+        )
         assert response.status_code == 200
 
         # Verify via store: the user should still have exactly one active key

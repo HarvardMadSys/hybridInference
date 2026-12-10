@@ -512,26 +512,9 @@ class APIKeyResponse(BaseModel):
     created_at: datetime
 
 
-class APIKeyInfo(BaseModel):
-    """API key information (masked)."""
-
-    has_key: bool
-    api_key: str | None = None
-    key_prefix: str | None = None
-    key_masked: str | None = None
-    created_at: datetime | None = None
-    last_used_at: datetime | None = None
-    status: str | None = None
-    project_id: str | None = None
-    project_name: str | None = None
-
-
 class APIKeyListItem(MoneyResponse):
     """Single API key record for the current user."""
 
-    #: Always null: the listing never carries a full key. One saved key is
-    #: shown through ``POST /user/api-keys/{key_prefix}/reveal`` instead.
-    api_key: str | None = None
     key_prefix: str
     key_masked: str
     #: Whether the key's full value is saved, so that its owner can reveal it.

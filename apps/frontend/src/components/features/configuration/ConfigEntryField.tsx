@@ -38,10 +38,10 @@ const BADGE_TONES: Record<BadgeTone, string> = {
 /**
  * Whether a saved change waits for a restart in the process that answered. A
  * key a live group owns is declared restart-required, and is until the group
- * is active; `apply_mode` says which applies now. An older backend omits it.
+ * is active; `apply_mode` says which applies now.
  */
 function appliesAfterRestart(entry: ConfigEntry): boolean {
-  return entry.apply_mode ? entry.apply_mode === 'restart' : entry.restart_required;
+  return entry.apply_mode === 'restart';
 }
 
 function configBadges(entry: ConfigEntry): Array<{ label: string; tone: BadgeTone }> {
@@ -207,13 +207,13 @@ export function ConfigEntryField({
         onChange={onChange}
       />
     );
-  } else if (entry.type !== 'bool' && (entry.choices?.length ?? 0) > 1) {
+  } else if (entry.type !== 'bool' && entry.choices.length > 1) {
     // A choice, such as the email transport: its accepted values, and nothing to
     // mistype. The value is matched as the backend matches it, ignoring case
     // unless the setting is case-sensitive: a stored `info` is LOG_LEVEL's INFO.
     // A value that is none of them still shows, but cannot be chosen again.
     const value = String(currentInput(entry, draft));
-    const choices = entry.choices ?? [];
+    const choices = entry.choices;
     const shown = matchingChoice(entry, value) ?? value;
     const options: SelectOption[] = choices.map((choice) => ({ value: choice, label: choice }));
     if (shown && !choices.includes(shown)) {

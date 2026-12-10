@@ -38,6 +38,16 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -213,8 +223,7 @@ describe('a failed test', () => {
     expect(emailTestFailureMessage(missing)).toMatch(/^SMTP needs SMTP_PASSWORD/);
   });
 
-  it('explains an older backend, a rate limit and an answer without a sentence', () => {
-    expect(emailTestFailureMessage(new APIError('HTTP_404', 'Not Found', 404))).toMatch(/Upgrade/);
+  it('explains a rate limit and an answer without a sentence', () => {
     expect(emailTestFailureMessage(new APIError('RATE_LIMIT_EXCEEDED', 'x', 429))).toMatch(
       /^Wait a few seconds/,
     );

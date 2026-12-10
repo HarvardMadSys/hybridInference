@@ -1,20 +1,13 @@
 """One browser, several signed-in accounts.
 
-The console keeps one HttpOnly cookie per browser. It used to be a single
-account's refresh token; it now names a *browser session*, which lists every
-account signed in on that browser and which of them is active. Each account is
-still signed in through its own ``auth_sessions`` row, so it expires, is revoked
-by a password reset and is removed with its user exactly as a single sign-in
-always was. The cookie keeps its name and its attributes, so the console's
-proxies, which strip it before relaying a request, need no change.
+The console keeps one HttpOnly cookie per browser. It names a *browser
+session*, which lists every account signed in on that browser and which of them
+is active. Each account is signed in through its own ``auth_sessions`` row, so
+it expires, is revoked by a password reset and is removed with its user.
 
 The active account is the browser's, not a tab's: a refresh always answers for
 it, and a tab showing another account learns it has changed from the token it
 gets back (see ``apps/frontend/src/lib/api/client.ts``).
-
-A cookie that still holds one account's refresh token, issued before browser
-sessions existed, is upgraded the first time it is presented: a browser session
-is created around that account's session, and the old value is retired.
 """
 
 from __future__ import annotations
@@ -136,9 +129,6 @@ class BrowserSession:
     secret_hash: str
     active_user_id: str | None
     accounts: list[dict[str, Any]] = field(default_factory=list)
-    # A cookie value this response has to deliver: set when a legacy refresh
-    # cookie was upgraded, whose old value no longer resolves to anything.
-    pending_secret: str | None = None
 
     def account(self, user_id: str | None) -> dict[str, Any] | None:
         """Return the account row for *user_id* when it is signed in here."""
@@ -147,64 +137,20 @@ class BrowserSession:
         return next((row for row in self.accounts if row["user_id"] == user_id), None)
 
 
-async def resolve_browser_session(
-    op_store: Any, request: Request, *, upgrade: bool = True
-) -> BrowserSession | None:
-    """Return the browser session the request's cookie names, or None.
-
-    With *upgrade*, a cookie that is still a single account's refresh token is
-    turned into a browser session holding that account; the caller must then
-    deliver the new cookie (``rotate_cookie`` or ``send_pending_cookie``).
-    """
+async def resolve_browser_session(op_store: Any, request: Request) -> BrowserSession | None:
+    """Return the live browser session the request's cookie names, or None."""
     secret = get_refresh_token_cookie(request)
     if not secret:
         return None
     secret_hash = hash_refresh_token(secret)
-    now = datetime.now(UTC)
-
     row = await op_store.get_browser_session(secret_hash)
-    if row is not None:
-        if row["revoked"] or row["expires_at"] <= now:
-            return None
-        return BrowserSession(
-            id=row["id"],
-            secret_hash=secret_hash,
-            active_user_id=row["active_user_id"],
-            accounts=await op_store.list_browser_session_accounts(row["id"]),
-        )
-
-    if not upgrade:
+    if row is None or row["revoked"] or row["expires_at"] <= datetime.now(UTC):
         return None
-    legacy = await op_store.get_session_by_token_hash(secret_hash)
-    if legacy is None or legacy["revoked"] or legacy["expires_at"] <= now:
-        return None
-
-    new_secret = create_refresh_token()
-    browser_session_id = generate_ulid()
-    await op_store.create_browser_session(
-        browser_session_id=browser_session_id,
-        secret_hash=hash_refresh_token(new_secret),
-        expires_at=legacy["expires_at"],
-    )
-    await op_store.attach_browser_session_account(
-        browser_session_id, user_id=legacy["user_id"], auth_session_id=legacy["id"]
-    )
-    # The old cookie value must stop resolving, or presenting it again would
-    # upgrade the same session into a second browser.
-    await op_store.rotate_session(
-        legacy["id"],
-        new_refresh_token_hash=hash_refresh_token(create_refresh_token()),
-        new_jti=generate_ulid(),
-    )
-    logger.info(
-        "Upgraded a single-account session cookie to browser session %s", browser_session_id
-    )
     return BrowserSession(
-        id=browser_session_id,
-        secret_hash=hash_refresh_token(new_secret),
-        active_user_id=legacy["user_id"],
-        accounts=await op_store.list_browser_session_accounts(browser_session_id),
-        pending_secret=new_secret,
+        id=row["id"],
+        secret_hash=secret_hash,
+        active_user_id=row["active_user_id"],
+        accounts=await op_store.list_browser_session_accounts(row["id"]),
     )
 
 
@@ -231,15 +177,7 @@ async def rotate_cookie(
     if not rotated:
         raise HTTPException(status_code=401, detail="Session has changed. Please login again.")
     browser.secret_hash = secret_hash
-    browser.pending_secret = None
     set_refresh_token_cookie(response, secret)
-
-
-def send_pending_cookie(response: Response, browser: BrowserSession | None) -> None:
-    """Deliver an upgraded cookie when this request produced one and rotates nothing."""
-    if browser is not None and browser.pending_secret:
-        set_refresh_token_cookie(response, browser.pending_secret)
-        browser.pending_secret = None
 
 
 async def prepare_sign_in(op_store: Any, request: Request, user_id: str) -> BrowserSession | None:

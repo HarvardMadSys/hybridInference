@@ -125,15 +125,6 @@ class Store:
         self.mark_verification_used = AsyncMock()
         self.delete_user_reset_tokens = AsyncMock()
         self.record_phone_login_event = AsyncMock()
-        self.get_session_by_token_hash = AsyncMock(
-            return_value={
-                "id": "session",
-                "user_id": "existing-user",
-                "sid": "sid",
-                "revoked": False,
-                "expires_at": datetime.now(UTC) + timedelta(days=1),
-            }
-        )
         self.rotate_session = AsyncMock()
         self.browser_sessions = browser_sessions.install(self)
 

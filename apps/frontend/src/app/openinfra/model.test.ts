@@ -106,8 +106,8 @@ describe('a deployment’s view', () => {
     expect(view.gpus.map((g) => g.id)).toEqual(['node-a:2', 'node-a:3']);
     expect(view.sglang.map((s) => s.id)).toEqual(['node-a-code']);
     expect(view.requests.map((r) => r.server_id)).toEqual(['node-a-code']);
-    expect(view.request_shape?.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
-    expect(view.request_shape?.window_ms).toBe(3_600_000);
+    expect(view.request_shape.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
+    expect(view.request_shape.window_ms).toBe(3_600_000);
     expect(view.kpis.gpus).toBe(2);
     expect(view.kpis.queue_reqs).toBe(9);
     expect(view.kpis.avg_utilization_pct).toBe(52.5);
@@ -119,13 +119,7 @@ describe('a deployment’s view', () => {
     const view = filterDash(data, '');
     expect(view.gpus).toHaveLength(6);
     expect(view.kpis).toBe(data.kpis);
-    expect(view.request_shape?.servers).toHaveLength(2);
-  });
-
-  it('has no request shape when the gateway sends none', () => {
-    const { request_shape: _shape, ...older } = dashboard();
-    expect(filterDash(older, 'code-model').request_shape).toBeUndefined();
-    expect(filterDash(older, '').request_shape).toBeUndefined();
+    expect(view.request_shape.servers).toHaveLength(2);
   });
 
   it('takes the history rows of the same node, GPUs and engine', () => {

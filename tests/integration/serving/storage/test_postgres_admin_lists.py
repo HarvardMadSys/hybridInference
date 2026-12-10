@@ -17,8 +17,11 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from serving.audit import AuditActor, AuditTarget
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
+
+_ADMIN = AuditActor.admin("u-adml-admin", "203.0.113.9")
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -274,7 +277,7 @@ async def test_audit_log_filters_by_action_and_target_and_pages_newest_first(adm
         ("itest.approve", "u-adml-a"),
         ("itest.suspend", "u-adml-a"),
     ]:
-        await store.log_admin_action(admin_ip="203.0.113.9", action=action, target_user_id=target)
+        await store.log_admin_action(action=action, actor=_ADMIN, target=AuditTarget.user(target))
 
     total, rows = await store.list_audit_log(action="itest.suspend", target_user_id="u-adml-a")
     assert total == 2
@@ -297,7 +300,7 @@ async def test_audit_actions_lists_each_recorded_action_once_sorted(admin_store)
     # Only itest.* actions, which the fixture wipes: rows left in the shared
     # database would show up in other tests' audit queries.
     for action in ["itest.z.update", "itest.config.update", "itest.z.update", "itest.approve"]:
-        await store.log_admin_action(admin_ip="203.0.113.9", action=action)
+        await store.log_admin_action(action=action, actor=_ADMIN)
 
     actions = await store.list_audit_actions()
 

@@ -166,28 +166,6 @@ describe('RequestPerformancePanel', () => {
     expect(cells.slice(19)).toEqual(['412', '300', '40', '1.3M']);
   });
 
-  it('shows no request shape for a gateway that does not send one', async () => {
-    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
-      generated_at: '2026-06-30T12:00:00.000Z',
-      days: 1,
-      groups: [
-        makeGroup({
-          prompt_tokens: undefined,
-          cache_read_tokens: undefined,
-          completion_tokens: undefined,
-        }),
-      ],
-      truncated: false,
-    });
-
-    render(<RequestPerformancePanel {...defaultProps} />);
-
-    await screen.findByText('glm-4.6:local-12003');
-    const cells = rowCells('glm-4.6:local-12003');
-    expect(cells.slice(7, 11)).toEqual(['42.4', '40.1', '18.2', '63.7']);
-    expect(cells.slice(11)).toEqual(Array(12).fill('—'));
-  });
-
   it('picks the token unit from the rounded figure', async () => {
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',

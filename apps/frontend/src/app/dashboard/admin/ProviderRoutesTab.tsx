@@ -287,7 +287,7 @@ function overrideNotApplied(route: ProviderRoute) {
 
 /** Why batch work may or may not use a route, for its badge and button. */
 function batchTitle(route: ProviderRoute): string {
-  const local = route.batch_allowed_default === true;
+  const local = route.batch_allowed_default;
   const where = local ? "one of the gateway's own servers" : "not one of the gateway's own servers";
   if (route.batch_allowed_choice == null) {
     return route.batch_allowed
@@ -2285,7 +2285,7 @@ export function ProviderRoutesTab() {
   // (null). Acts on the click, as Disable does, unless it would leave the model
   // with no route batch work may use: its queued batch requests would then fail.
   const setRouteBatch = (route: ProviderRoute, allowed: boolean | null) => {
-    const willAllow = allowed ?? route.batch_allowed_default === true;
+    const willAllow = allowed ?? route.batch_allowed_default;
     const write = async () => {
       setBatchKey(routeKey(route));
       try {
@@ -2307,9 +2307,9 @@ export function ProviderRoutesTab() {
       }
     };
     const anotherBatchRoute = selectedRoutes.some(
-      (item) => routeKey(item) !== routeKey(route) && !item.removed && item.batch_allowed === true,
+      (item) => routeKey(item) !== routeKey(route) && !item.removed && item.batch_allowed,
     );
-    if (!willAllow && route.batch_allowed === true && !anotherBatchRoute) {
+    if (!willAllow && route.batch_allowed && !anotherBatchRoute) {
       confirmation.request({
         title: `Stop batch work on ${route.model_id}?`,
         body: (
@@ -2743,20 +2743,19 @@ export function ProviderRoutesTab() {
                 Offload
               </span>
             )}
-            {route.batch_allowed !== undefined &&
-              (route.batch_allowed || route.batch_allowed_choice === false) && (
-                <span
-                  className={
-                    route.batch_allowed
-                      ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
-                      : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                  }
-                  title={batchTitle(route)}
-                  data-testid={`batch-badge-${route.route_id}`}
-                >
-                  {route.batch_allowed ? 'Batch' : 'No batch'}
-                </span>
-              )}
+            {(route.batch_allowed || route.batch_allowed_choice === false) && (
+              <span
+                className={
+                  route.batch_allowed
+                    ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
+                    : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+                }
+                title={batchTitle(route)}
+                data-testid={`batch-badge-${route.route_id}`}
+              >
+                {route.batch_allowed ? 'Batch' : 'No batch'}
+              </span>
+            )}
             {route.capabilities_overridden && route.capabilities_baseline && (
               <span
                 className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
@@ -2802,22 +2801,16 @@ export function ProviderRoutesTab() {
               >
                 Edit
               </button>
-              {route.batch_allowed !== undefined && (
-                <button
-                  type="button"
-                  onClick={() => setRouteBatch(route, !route.batch_allowed)}
-                  disabled={confirmation.busy}
-                  title={batchTitle(route)}
-                  aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
-                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                >
-                  {batchKey === key
-                    ? 'Saving…'
-                    : route.batch_allowed
-                      ? 'Stop batch'
-                      : 'Allow batch'}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setRouteBatch(route, !route.batch_allowed)}
+                disabled={confirmation.busy}
+                title={batchTitle(route)}
+                aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+              >
+                {batchKey === key ? 'Saving…' : route.batch_allowed ? 'Stop batch' : 'Allow batch'}
+              </button>
               {route.batch_allowed_choice != null && (
                 <button
                   type="button"

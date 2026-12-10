@@ -3,12 +3,12 @@
 import { useT } from '@/components/providers/useT';
 import type { ConsoleBatch } from '@/lib/api/batches';
 
-import { batchCategory, CATEGORY_TONE, categoryLabel, categoryNote } from './batchText';
+import { CATEGORY_TONE, categoryLabel, categoryNote } from './batchText';
 
 /** A batch's category badge, with the short note that says what it leaves out. */
 export function BatchCategoryBadge({ batch }: { batch: ConsoleBatch }) {
   const t = useT();
-  const category = batchCategory(batch);
+  const category = batch.category;
   const note = categoryNote(batch, t);
   return (
     <span className="inline-flex flex-wrap items-center gap-2" data-testid="batch-category">

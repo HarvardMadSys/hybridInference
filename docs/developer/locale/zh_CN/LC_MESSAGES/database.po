@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-07 04:23+0000\n"
+"POT-Creation-Date: 2026-12-10 01:24+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../developer/database.md:1
 msgid "Database"
@@ -337,20 +337,15 @@ msgid "Settings"
 msgstr "设置项"
 
 #: ../developer/database.md
-msgid ""
-"`app_config`, `site_settings`, `config_*`, `routing_config_revisions`, "
-"`route_catalog`"
+msgid "`app_config`, `site_settings`, `config_*`, `routing_config_revisions`"
 msgstr ""
 
 #: ../developer/database.md
 msgid ""
 "Stored settings and documents, secrets included; runtime switches and the"
-" setup marker; the counters that carry changes to every process; and the "
-"previous release's catalog copy, kept for rollback. See [Settings and "
-"first-run setup](#settings-and-first-run-setup)"
-msgstr ""
-"存储的设置项和文档（含密钥）；运行时开关和设置完成标记；把改动传到每个进程的计数器；以及为回滚保留的上一版本模型目录副本。见[设置项与首次运行设置"
-"](#settings-and-first-run-setup)"
+" setup marker; and the counters that carry changes to every process. See "
+"[Settings and first-run setup](#settings-and-first-run-setup)"
+msgstr "存储的设置项和文档（含密钥）；运行时开关和设置完成标记；以及把改动传到每个进程的计数器。见[设置项与首次运行设置](#settings-and-first-run-setup)"
 
 #: ../developer/database.md
 msgid "Accounts and sign-in"
@@ -363,8 +358,7 @@ msgid ""
 "`password_reset_tokens`, `identity_auth_codes`, "
 "`api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, "
 "`user_two_factor`, `two_factor_recovery_codes`, `user_identities`, "
-"`sso_*`, `orgs`, `org_sso_connections`, `org_memberships`, "
-"`organizations`, `org_members`"
+"`sso_*`, `orgs`, `org_sso_connections`, `org_memberships`"
 msgstr ""
 
 #: ../developer/database.md
@@ -374,14 +368,8 @@ msgid ""
 "codes, single sign-on identities, the [organizations](organizations.md) "
 "that own SSO connections with their members, the hashed one-time codes of"
 " [API key authorization](api-key-authorization.md), and the accounts "
-"applications had made for their users, by the hash of each user's handle."
-" `organizations` and `org_members` are no longer written or read, and a "
-"later release drops them"
-msgstr ""
-"账号，账号的项目和 API key（含预算和模型允许列表），会话，登录历史，手机验证码，身份验证器和恢复码，单点登录身份，拥有 SSO "
-"连接的[机构](organizations.md)及其成员，[API key 授权](api-key-"
-"authorization.md)的一次性码（已哈希），以及应用为其用户创建的账号（按每个用户 handle "
-"的哈希记录）。`organizations` 和 `org_members` 不再被写入或读取，之后的版本会删除它们"
+"applications had made for their users, by the hash of each user's handle"
+msgstr "账号，账号的项目和 API key（含预算和模型允许列表），会话，登录历史，手机验证码，身份验证器和恢复码，单点登录身份，拥有 SSO 连接的[机构](organizations.md)及其成员，[API key 授权](api-key-authorization.md)的一次性码（已哈希），以及应用为其用户创建的账号（按每个用户 handle 的哈希记录）"
 
 #: ../developer/database.md
 msgid "User tags"
@@ -559,14 +547,12 @@ msgid "Agents"
 msgstr "Agent"
 
 #: ../developer/database.md
-msgid "`agent_grants`, `agent_invite_tokens`, `agent_provisioned_accounts`"
+msgid "`agent_grants`"
 msgstr ""
 
 #: ../developer/database.md
-msgid ""
-"Short-lived grants this gateway mints for an external agent control "
-"plane, and the invitations and accounts it provisions"
-msgstr "本网关为外部 agent 控制面签发的短期授权，以及它开通的邀请和账号"
+msgid "Short-lived grants this gateway mints for an external agent control plane"
+msgstr "本网关为外部 agent 控制面签发的短期授权"
 
 #: ../developer/database.md
 msgid "Account deletion"
@@ -928,10 +914,11 @@ msgid ""
 "must have given an authenticator code in the same browser. pgAdmin "
 "publishes no host port, so this is the only way in."
 msgstr ""
-"控制台的路由处理器（`apps/frontend/src/app/pgadmin/[[...path]]/route.ts`）只放行 Admin API 也会放行、并经后端验证的管理员会话，出现任何错误都拒绝。开启"
-" `ADMIN_TWO_FACTOR_REQUIRED` 时，该会话还必须已在同一浏览器中提供过验证器验证码。pgAdmin 不发布主机端口，所以这是唯一的入口。"
+"控制台的路由处理器（`apps/frontend/src/app/pgadmin/[[...path]]/route.ts`）只放行 Admin "
+"API 也会放行、并经后端验证的管理员会话，出现任何错误都拒绝。开启 `ADMIN_TWO_FACTOR_REQUIRED` "
+"时，该会话还必须已在同一浏览器中提供过验证器验证码。pgAdmin 不发布主机端口，所以这是唯一的入口。"
 
-#: ../developer/database.md:284
+#: ../developer/database.md:286
 msgid ""
 "pgAdmin's own login, `PGADMIN_EMAIL` and `PGADMIN_PASSWORD`, while "
 "`PGADMIN_CONFIG_SERVER_MODE` is `True` (the default). `False` means no "
@@ -943,7 +930,7 @@ msgstr ""
 " 和 `PGADMIN_PASSWORD`。设为 `False` 则完全没有登录。请在 pgAdmin "
 "首次启动前设置密码：没有密码时它拒绝初始化卷（见 `docker logs hybridinference-pgadmin`）。"
 
-#: ../developer/database.md:289
+#: ../developer/database.md:291
 msgid ""
 "pgAdmin keeps the login it first started with and ignores later changes. "
 "A volume first started without a password signs in as `admin@local.dev` /"
@@ -957,7 +944,7 @@ msgstr ""
 "中修改这个密码。首次启动时关闭了服务器模式的卷没有登录，开启服务器模式后要重置这个卷（见下文）。主密码提示从不出现：Compose 把 "
 "`PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED` 固定为 `\"False\"`。"
 
-#: ../developer/database.md:296
+#: ../developer/database.md:298
 msgid ""
 "For an SSH tunnel, `PGADMIN_PUBLISH=1` publishes pgAdmin on the host's "
 "loopback, port `PGADMIN_PORT` (5050 unless set). Pass it on every "
@@ -969,7 +956,7 @@ msgstr ""
 "端口（未设置时为 5050）。与 profile "
 "一样，每条命令都要带上它。这个端口绕过控制台的检查，主机上的每个账号都能访问，所以绝不要与关闭的服务器模式同时使用。"
 
-#: ../developer/database.md:307
+#: ../developer/database.md:309
 msgid ""
 "pgAdmin and the agent web app (`/agents`) are served on the console's "
 "origin, so a script either app serves runs with the authority of the "
@@ -982,19 +969,19 @@ msgstr ""
 "应用（`/agents`）都在控制台的源上提供，因此其中任一应用提供的脚本都带有该浏览器中已打开的控制台会话的权限。代理把每个应用的 cookie"
 " 限定在各自的路径下，并拒绝与控制台 cookie 同名的 cookie，从而防止应用替换控制台的会话；只有独立的源才能消除这种共享的权限。"
 
-#: ../developer/database.md:314
+#: ../developer/database.md:316
 msgid "Registering the database"
 msgstr "注册数据库"
 
-#: ../developer/database.md:316
+#: ../developer/database.md:318
 msgid "`Servers` → right-click → `Register` → `Server`."
 msgstr "`Servers` → 右键 → `Register` → `Server`。"
 
-#: ../developer/database.md:317
+#: ../developer/database.md:319
 msgid "**General**: any name."
 msgstr "**General**：名字随便起。"
 
-#: ../developer/database.md:318
+#: ../developer/database.md:320
 msgid ""
 "**Connection**: host `postgres`, port `5432`, maintenance database "
 "`DB_NAME`, username `DB_USER`, password `DB_PASSWORD` (the values inside "
@@ -1003,21 +990,21 @@ msgstr ""
 "**Connection**：主机 `postgres`，端口 `5432`，维护数据库 `DB_NAME`，用户名 `DB_USER`，密码 "
 "`DB_PASSWORD`（容器网络内的值，不是主机端口映射）。"
 
-#: ../developer/database.md:322
+#: ../developer/database.md:324
 msgid "Resetting pgAdmin"
 msgstr "重置 pgAdmin"
 
-#: ../developer/database.md:324
+#: ../developer/database.md:326
 msgid ""
 "Its saved connections live in `hybridinference_pgadmin_data`, an ordinary"
 " project volume:"
 msgstr "它保存的连接位于 `hybridinference_pgadmin_data`，这是一个普通的项目卷："
 
-#: ../developer/database.md:333
+#: ../developer/database.md:335
 msgid "pgAdmin over mutual TLS"
 msgstr "通过双向 TLS 访问 pgAdmin"
 
-#: ../developer/database.md:335
+#: ../developer/database.md:337
 msgid ""
 "For a separately hosted pgAdmin behind a gateway that requires client "
 "certificates, set these in the console container's runtime environment "
@@ -1027,7 +1014,7 @@ msgstr ""
 "如果 pgAdmin 单独部署在要求客户端证书的网关之后，请在控制台容器的运行时环境中设置以下变量（Compose 文件不会传递它们，所以要在 "
 "override 中加上它们和密钥挂载；只写在根目录的 `.env` 中不够）："
 
-#: ../developer/database.md:348
+#: ../developer/database.md:350
 msgid ""
 "`PGADMIN_INTERNAL_URL` defaults to `http://pgadmin:80`. With mTLS on, the"
 " URL must be HTTPS with a hostname matching the server certificate, and "
@@ -1085,5 +1072,24 @@ msgstr ""
 #~ "`two_factor_recovery_codes`, `user_identities`, `sso_*`,"
 #~ " `orgs`, `org_sso_connections`, `org_memberships`, "
 #~ "`organizations`, `org_members`"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "`app_config`, `site_settings`, `config_*`, "
+#~ "`routing_config_revisions`, `route_catalog`"
+#~ msgstr ""
+
+#~ msgid ""
+#~ "`users`, `projects`, `api_keys`, `account_quotas`,"
+#~ " `auth_sessions`, `browser_session*`, `login_events`,"
+#~ " `email_verification_tokens`, `password_reset_tokens`, "
+#~ "`identity_auth_codes`, `api_key_authorization_codes`, "
+#~ "`application_accounts`, `phone_auth_*`, `user_two_factor`,"
+#~ " `two_factor_recovery_codes`, `user_identities`, "
+#~ "`sso_*`, `orgs`, `org_sso_connections`, "
+#~ "`org_memberships`, `organizations`, `org_members`"
+#~ msgstr ""
+
+#~ msgid "`agent_grants`, `agent_invite_tokens`, `agent_provisioned_accounts`"
 #~ msgstr ""
 

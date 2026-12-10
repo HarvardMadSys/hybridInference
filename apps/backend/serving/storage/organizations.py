@@ -693,8 +693,6 @@ class PostgresOrganizationsMixin:
         """
         column, value = limit_write("monthly_limit", monthly_limit_usd, monthly_limit_amount)
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -851,8 +849,6 @@ class PostgresOrganizationsMixin:
         one that comes second is told the same.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -909,8 +905,6 @@ class PostgresOrganizationsMixin:
         """
         column, value = limit_write(limit, usd, amount)
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -967,8 +961,6 @@ class PostgresOrganizationsMixin:
         if status not in STATUSES:
             raise ValueError(f"unknown organization status {status!r}")
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1057,8 +1049,6 @@ class PostgresOrganizationsMixin:
         suspended (``suspended_user_ids``) and the ids of the connections.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1164,8 +1154,6 @@ class PostgresOrganizationsMixin:
         memberships are new.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1200,8 +1188,6 @@ class PostgresOrganizationsMixin:
         organization.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.organization(organization_id),
             organization_id=organization_id,
@@ -1250,8 +1236,6 @@ class PostgresOrganizationsMixin:
         if role not in ROLES:
             raise ValueError(f"unknown organization role {role!r}")
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1297,8 +1281,6 @@ class PostgresOrganizationsMixin:
         (``"not_active"``).
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1352,8 +1334,6 @@ class PostgresOrganizationsMixin:
         stay revoked.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1412,8 +1392,6 @@ class PostgresOrganizationsMixin:
         """
         column, value = limit_write("monthly_limit", usd, amount)
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1483,8 +1461,6 @@ class PostgresOrganizationsMixin:
         """
         new = normalize_disabled_models(list(models))
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,
@@ -1531,8 +1507,6 @@ class PostgresOrganizationsMixin:
         authenticates as, whose cached lookups the caller drops.
         """
         audit = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=actor,
             target=AuditTarget.user(user_id),
             organization_id=organization_id,

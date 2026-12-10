@@ -13,9 +13,9 @@ from serving.adapters import dynamic_keys
 from serving.servers.registry import (
     ModelLoadReport,
     register_from_models_document,
-    register_from_models_yaml,
     route_key_provider,
 )
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -54,7 +54,7 @@ def test_route_level_input_modalities_override(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     adapters = router.routes["vmodel"].adapters
     assert len(adapters) == 2
@@ -86,7 +86,7 @@ def test_api_keys_list_is_loaded(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     # In this codebase, RouteConfig.adapters is a list of (adapter, weight)
     # tuples, so we index [0][0] to reach the adapter instance.
@@ -121,7 +121,7 @@ def test_api_key_and_api_keys_both_set_raises(tmp_path, monkeypatch):
 
     router = FixedRouter()
     with pytest.raises(ValueError, match=r"api_key.*api_keys"):
-        register_from_models_yaml(router, yaml_path)
+        register_models_file(router, yaml_path)
 
 
 def test_blank_api_keys_are_dropped_with_warning(tmp_path, monkeypatch, caplog):
@@ -149,7 +149,7 @@ def test_blank_api_keys_are_dropped_with_warning(tmp_path, monkeypatch, caplog):
 
     router = FixedRouter()
     with caplog.at_level("WARNING"):
-        register_from_models_yaml(router, yaml_path)
+        register_models_file(router, yaml_path)
     assert "ZAI_API_KEY_2" in caplog.text or "blank" in caplog.text.lower()
     cfg = router.routes["glm-test"].adapters[0][0].config
     assert cfg.api_keys == ["live-key"]
@@ -179,7 +179,7 @@ def test_all_api_keys_blank_raises(tmp_path, monkeypatch):
 
     router = FixedRouter()
     with pytest.raises(ValueError, match="empty"):
-        register_from_models_yaml(router, yaml_path)
+        register_models_file(router, yaml_path)
 
 
 def test_single_api_key_form_still_works(tmp_path, monkeypatch):
@@ -203,7 +203,7 @@ def test_single_api_key_form_still_works(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
     cfg = router.routes["glm-test"].adapters[0][0].config
     assert cfg.api_key == "single-key"
     assert cfg.api_keys is None
@@ -230,7 +230,7 @@ def test_missing_single_api_key_raises_in_strict_mode(tmp_path, monkeypatch):
 
     router = FixedRouter()
     with pytest.raises(ValueError, match="after env expansion"):
-        register_from_models_yaml(router, yaml_path)
+        register_models_file(router, yaml_path)
 
 
 def test_optional_route_skipped_when_key_unset(tmp_path, monkeypatch):
@@ -262,7 +262,7 @@ def test_optional_route_skipped_when_key_unset(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     # Model survives with only the primary route; the optional staging route
     # is skipped rather than dropping the whole model.
@@ -300,7 +300,7 @@ def test_optional_route_included_when_key_set(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     adapters = router.routes["glm-test"].adapters
     assert len(adapters) == 2
@@ -352,7 +352,7 @@ def test_cleared_provider_key_setting_falls_back_to_the_providers_other_keys(tmp
     _clear_setting("ZAI_API_KEY")
 
     router = FixedRouter()
-    register_from_models_yaml(router, _write_yaml(tmp_path, _ZAI_SINGLE_KEY_YAML))
+    register_models_file(router, _write_yaml(tmp_path, _ZAI_SINGLE_KEY_YAML))
 
     cfg = router.routes["glm-test"].adapters[0][0].config
     assert cfg.api_key is None
@@ -506,7 +506,7 @@ def test_blank_environment_key_is_still_missing(tmp_path, monkeypatch):
 
     router = FixedRouter()
     with pytest.raises(ValueError, match="after env expansion"):
-        register_from_models_yaml(router, _write_yaml(tmp_path, _ZAI_SINGLE_KEY_YAML))
+        register_models_file(router, _write_yaml(tmp_path, _ZAI_SINGLE_KEY_YAML))
 
 
 def test_cleared_setting_outside_the_providers_key_settings_is_still_missing(tmp_path, monkeypatch):
@@ -532,7 +532,7 @@ def test_cleared_setting_outside_the_providers_key_settings_is_still_missing(tmp
 
     router = FixedRouter()
     with pytest.raises(ValueError, match="was cleared"):
-        register_from_models_yaml(router, yaml_path)
+        register_models_file(router, yaml_path)
     assert "glm-test" not in router.routes
 
 
@@ -562,6 +562,6 @@ def test_cleared_entry_beside_a_live_one_is_just_dropped(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     assert router.routes["glm-test"].adapters[0][0].config.api_keys == ["listed-survivor"]

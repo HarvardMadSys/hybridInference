@@ -24,7 +24,6 @@ from serving.auth.browser_sessions import (
     prepare_sign_in,
     resolve_browser_session,
     rotate_cookie,
-    send_pending_cookie,
     session_live,
 )
 from serving.auth.signup_policy import (
@@ -642,8 +641,6 @@ async def _sign_out_of_browser(
     remaining = await op_store.detach_browser_session_account(browser.id, user_id)
     if remaining == 0:
         delete_refresh_token_cookie(response)
-    else:
-        send_pending_cookie(response, browser)
     return remaining
 
 
@@ -701,18 +698,9 @@ async def logout_all(
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    browser = await resolve_browser_session(op_store, request, upgrade=False)
+    browser = await resolve_browser_session(op_store, request)
     if browser is not None:
         await op_store.revoke_browser_session(browser.id)
-    else:
-        # A cookie from before browser sessions: revoke the one session it names.
-        refresh_token = get_refresh_token_cookie(request)
-        if refresh_token:
-            session_row = await op_store.get_session_by_token_hash(
-                hash_refresh_token(refresh_token)
-            )
-            if session_row:
-                await op_store.revoke_session(session_row["id"])
     delete_refresh_token_cookie(response)
     return LogoutResponse(message="Logged out of all accounts")
 
@@ -899,7 +887,6 @@ async def _with_sso_providers(
 @router.get("/accounts", response_model=AccountsResponse)
 async def list_accounts(
     request: Request,
-    response: Response,
     op_store=Depends(get_operational_store),
 ) -> AccountsResponse:
     """List the accounts signed in on this browser, for the account chooser.
@@ -910,7 +897,6 @@ async def list_accounts(
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
     browser = await resolve_browser_session(op_store, request)
-    send_pending_cookie(response, browser)
     return AccountsResponse(
         active_user_id=browser.active_user_id if browser else None,
         accounts=await _with_sso_providers(
@@ -952,8 +938,6 @@ async def switch_account(
         await op_store.set_browser_session_active(browser.id, account["user_id"])
         await rotate_cookie(op_store, response, browser)
         logger.info(f"Browser {browser.id} switched to user {account['user_id']}")
-    else:
-        send_pending_cookie(response, browser)
 
     return LoginResponse(
         access_token=access_token,

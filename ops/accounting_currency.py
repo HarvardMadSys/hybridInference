@@ -7,13 +7,10 @@ other clients. DB connection settings use the gateway's existing configuration.
 
 The tool issues no DDL: the native columns, triggers and audit table come from
 the schema migrations (``python -m migrations upgrade``), which --apply requires
-to be at this release's head.
-
-An applied migration also raises the schema's compatibility floor to
-:data:`LEDGER_REVISION` in the same transaction: code older than that revision
-keeps only a USD ledger, and would charge a native tariff as dollars, so it
-refuses to start on the converted database (``migrations.compat``). A
-repeated, already applied policy changes nothing, the floor included.
+to be at this release's head. Code that keeps only a USD ledger, and would
+charge a native tariff as dollars, cannot start on such a database: its
+compatibility floor is later than that code (``migrations.compat``). A
+repeated, already applied policy changes nothing.
 """
 
 from __future__ import annotations
@@ -34,10 +31,6 @@ from serving.storage.accounting_schema import (
 
 #: Every converted table: the tagged ones, then the untagged rollups.
 _CONVERTED = {**AMOUNT_COLUMNS, **ROLLUP_AMOUNT_COLUMNS}
-
-#: The revision that introduced native ledgers: the oldest code that may run
-#: on one, and the compatibility floor an applied migration sets.
-LEDGER_REVISION = "0022_ledger_currency"
 
 
 async def _read_policy(conn: Any) -> AccountingPolicy:
@@ -208,11 +201,6 @@ async def migrate_currency(
             "updated_at=NOW(), updated_by=EXCLUDED.updated_by",
             MIGRATION_KEY,
             json.dumps(policy.as_dict(), sort_keys=True),
-        )
-        from migrations.compat import raise_floor_outside_revision
-
-        result["compatibility_floor_raised"] = await raise_floor_outside_revision(
-            conn, LEDGER_REVISION, by="ops/accounting_currency.py"
         )
         result["migration_complete"] = True
         result["applied"] = True

@@ -184,7 +184,7 @@ export interface DashboardView {
   kpis: ViewKpis;
   served: OpenInfraDashboard['served'];
   requests: OpenInfraDashboard['requests'];
-  request_shape?: OpenInfraDashboard['request_shape'];
+  request_shape: OpenInfraDashboard['request_shape'];
 }
 
 /** The snapshot's figures, plus the rates a deployment's tiles add. */
@@ -241,7 +241,7 @@ export function filterDash(data: OpenInfraDashboard, deployId: string): Dashboar
       ram_total_mb: sum(nodes.map((item) => item.mem_total_mb)),
     },
     requests: data.requests.filter((r) => r.server_id === server.id),
-    request_shape: data.request_shape && {
+    request_shape: {
       ...data.request_shape,
       servers: data.request_shape.servers.filter((s) => s.server_id === server.id),
     },
@@ -390,9 +390,9 @@ export interface DeploySummary {
  * `ttft_avg_s` is the mean over the requests that began answering in it, and
  * its `ttft_n` counts them, so each row weighs as much as the requests behind
  * it: a quiet minute with one slow prompt no longer counts as much as a busy
- * minute of fast ones, and the result follows the engine's own mean. Rows from
- * before there was a count (an older gateway, or a rollup it wrote) leave
- * every row weighing the same, as the mean did.
+ * minute of fast ones, and the result follows the engine's own mean. Rows
+ * stored before there was a count, rollups included, leave every row weighing
+ * the same, as the mean did.
  */
 export function meanTtft(rows: readonly OpenInfraHistoryRow[]): number | null {
   const values: number[] = [];
