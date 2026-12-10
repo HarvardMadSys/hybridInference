@@ -548,7 +548,9 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "admin_emails",
         "security",
-        "Comma-separated addresses that are administrators when they sign up.",
+        "Comma-separated addresses whose accounts are made administrators when they sign "
+        "in, at a token refresh or at a restart, while they keep the default role. With "
+        "ADMIN_TWO_FACTOR_REQUIRED on, only once they have an authenticator.",
         "list",
     ),
     # The bounds below keep one stored value from signing every user out: the

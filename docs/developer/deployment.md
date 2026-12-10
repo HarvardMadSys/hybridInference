@@ -797,8 +797,20 @@ a setting marked **Restart required**.
 ### Promoting accounts with `ADMIN_EMAILS`
 
 `ADMIN_EMAILS` (under **Security** in **Admin → Settings → Sign-in & security**)
-makes a listed address an administrator when that account signs in. You do not need it
-for the first administrator.
+makes the account with a listed address an administrator when it signs in, at
+its next token refresh and when the gateway restarts, as long as it still has
+the default `free` role. You do not need it for the first administrator.
+
+With `ADMIN_TWO_FACTOR_REQUIRED` on, a listed account is made an administrator
+only once it has an authenticator, as **Admin → Users** gives the role only
+then. Until it has one it signs in with its own role, and its
+**Account Settings** page shows a **Two-Factor Authentication** section that
+says administrator access is off until it has an authenticator. Once its owner
+adds one there, the account's next sign-in or token refresh makes it an
+administrator. Anyone with its password can add theirs first, so ask the owner
+to add one before you list the address: send them to
+`/dashboard/settings#two-factor` on the console, which opens that section for
+any account.
 
 An account cannot add a listed address to itself in
 **Account Settings → Email Address** (`POST /auth/email/bind`) unless it already
@@ -849,8 +861,10 @@ session cannot switch it off. With it on:
 - a console session reaches the Admin API and pgAdmin only after giving a
   code, and again when it appears in a different kind of client;
 - an administrator without an authenticator has no administrator access until
-  they add one, and only an account with one can be given the `admin` role, or
-  be approved, reactivated or resumed while it has it;
+  they add one, and only an account with one is given the `admin` role in
+  **Admin → Users** or through `ADMIN_EMAILS` (`ops/admin/create_admin.py`,
+  which runs on the host, does not ask), or is approved, reactivated or resumed
+  while it has it;
 - `ADMIN_TOKEN` is read-only, so move automation that writes with it first.
 
 Enroll the administrators before you turn it on: until an account has an

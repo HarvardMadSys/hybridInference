@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.auth import two_factor as tf
+from serving.config import settings as settings_module
 from serving.config.settings import get_settings
 from serving.servers.deps import AppServices
 from serving.servers.middleware.exception_handler import install_exception_handlers
@@ -545,6 +546,24 @@ async def test_an_administrator_without_an_authenticator_has_no_admin_access(gat
 
 
 @pytest.mark.asyncio
+async def test_a_listed_account_is_told_administrator_access_waits_for_an_authenticator(
+    gateway, required, monkeypatch
+):
+    """``ADMIN_EMAILS`` raises it only once it has one (``serving.auth.admin_emails``)."""
+    settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", settings)
+    monkeypatch.setattr(settings, "admin_emails", "U-Member@example.test")
+    headers = gateway.sign_in(MEMBER)
+
+    status = await gateway.client.get("/auth/two-factor", headers=headers)
+
+    assert (status.json()["enabled"], status.json()["required"]) == (False, True)
+    # Not an administrator yet: the role comes with the first token after one.
+    refused = await _admin_read(gateway, headers)
+    assert (refused.status_code, refused.json()["detail"]) == (403, "Admin access required.")
+
+
+@pytest.mark.asyncio
 async def test_each_session_gives_a_code_before_it_is_an_administrators(gateway, required):
     await gateway.enroll(ADMIN, gateway.sign_in(ADMIN))
     laptop = gateway.sign_in(ADMIN, sid="sess_laptop")
@@ -832,6 +851,32 @@ async def test_an_administrator_keeps_its_authenticator_where_one_is_required(ga
 
     assert refused.status_code == 409
     assert ADMIN in gateway.fake.factors
+
+
+@pytest.mark.asyncio
+async def test_a_listed_account_keeps_the_authenticator_its_administrator_access_waits_on(
+    gateway, required, monkeypatch
+):
+    # The status calls it required and the console offers no "Turn off": the
+    # gateway refuses it as well, as it does an administrator's.
+    settings = get_settings()
+    monkeypatch.setattr(settings_module, "settings", settings)
+    monkeypatch.setattr(settings, "admin_emails", "U-Member@example.test")
+    headers = gateway.sign_in(MEMBER)
+    await gateway.enroll(MEMBER, headers)
+    status = await gateway.client.get("/auth/two-factor", headers=headers)
+    assert (status.json()["enabled"], status.json()["required"]) == (True, True)
+
+    refused = await gateway.client.delete("/auth/two-factor", headers=headers)
+
+    assert refused.status_code == 409
+    assert MEMBER in gateway.fake.factors
+
+    # Listed no more, it is an ordinary account's to turn off.
+    monkeypatch.setattr(settings, "admin_emails", "")
+    removed = await gateway.client.delete("/auth/two-factor", headers=headers)
+    assert removed.status_code == 200, removed.text
+    assert MEMBER not in gateway.fake.factors
 
 
 @pytest.mark.asyncio

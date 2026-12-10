@@ -1343,16 +1343,24 @@ class PostgresOperationalStore(
         it runs at every start: an address added to the setting promotes its
         account the next time the gateway starts, as long as the account still
         has the default role. An account without an email never matches.
+        While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, only an account with a
+        confirmed authenticator is promoted: the rule sign-in and every token
+        apply (``serving.auth.admin_emails``), here in one statement.
         """
-        admin_emails = _parse_admin_emails(get_settings().admin_emails or "")
+        settings = get_settings()
+        admin_emails = _parse_admin_emails(settings.admin_emails or "")
         if not admin_emails:
             return
         async with self._pool.acquire() as conn:
             tag = await conn.execute(
                 "UPDATE users SET role = 'admin' "
                 "WHERE lower(trim(email)) = ANY($1::text[]) "
-                "AND role IN ('free')",
+                "AND role IN ('free') "
+                "AND (NOT $2::boolean OR EXISTS ("
+                "SELECT 1 FROM user_two_factor t "
+                "WHERE t.user_id = users.id AND t.confirmed_at IS NOT NULL))",
                 admin_emails,
+                bool(settings.admin_two_factor_required),
             )
         seeded = _parse_command_tag_count(tag)
         if seeded:

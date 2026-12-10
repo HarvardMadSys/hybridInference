@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import research_consent, sso_accounts
+from serving.auth.admin_emails import seed_admin_role
 from serving.auth.browser_sessions import (
     MAX_ACCOUNTS_PER_BROWSER,
     BrowserSession,
@@ -658,14 +659,11 @@ async def login(
         await _record("failure", failure_reason="browser_account_limit", user_id=user_row["id"])
         raise exc
 
-    user_role = user_row["role"] or "free"
-
-    # Bootstrap seed: promote ADMIN_EMAILS users to admin when their role is
-    # still at the default 'free'. An account without an email never matches.
-    if user_row["email"] and is_admin_email(user_row["email"]) and user_role == "free":
-        user_role = "admin"
-        await op_store.update_user_fields(user_row["id"], role="admin")
-        logger.info(f"Bootstrap-seeded user {user_row['id']} to admin (ADMIN_EMAILS)")
+    # Bootstrap seed: an ADMIN_EMAILS account still at the default 'free' is
+    # made an administrator, once it has an authenticator where they need one.
+    user_role = await seed_admin_role(
+        op_store, user_id=user_row["id"], email=user_row["email"], role=user_row["role"]
+    )
 
     # Stored only while the account still has the password checked above. A
     # reset or a change that committed since then ended every session, and

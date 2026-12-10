@@ -378,6 +378,23 @@ describe('the settings section', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows an account whose administrator access waits for an authenticator why, without its link', async () => {
+    // An ADMIN_EMAILS address on an account still at its own role, where the
+    // deployment requires a second factor: the gateway makes it an
+    // administrator only once it has one, and says so as `required`.
+    user = { id: 'listed-1', is_admin: false, has_password: true };
+    api.status.mockResolvedValue({ ...OFF, required: true });
+    mount(<Section />);
+
+    expect(
+      await screen.findByText(
+        'Administrator access is off for this account until it has an authenticator app.',
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add authenticator app' })).toBeInTheDocument();
+    expect(screen.queryByText('no section')).not.toBeInTheDocument();
+  });
+
   it('tells an account without a password to set one first', async () => {
     user = { id: 'admin-1', is_admin: true, has_password: false };
     mount(<Section />);

@@ -40,6 +40,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
+from serving.auth.admin_emails import seed_admin_role
 from serving.auth.cookies import (
     HOST_PREFIX,
     cookie_values,
@@ -51,7 +52,7 @@ from serving.auth.cookies import (
     prefix_of,
     session_cookie_name,
 )
-from serving.config.settings import get_settings, is_admin_email
+from serving.config.settings import get_settings
 from serving.schemas_auth import AccountSummary, UserInfo
 from serving.utils.jwt import (
     create_access_token,
@@ -425,12 +426,10 @@ async def complete_sign_in(
 
 async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[str, str]:
     """Mint an access token for one signed-in account; return it and the role it carries."""
-    user_role = account["role"] or "free"
-    # Bootstrap seed, as at login: only an ADMIN_EMAILS account still at 'free'.
-    if account["email"] and is_admin_email(account["email"]) and user_role == "free":
-        user_role = "admin"
-        await op_store.update_user_fields(account["user_id"], role="admin")
-        logger.info(f"Bootstrap-seeded user {account['user_id']} to admin (ADMIN_EMAILS)")
+    # Bootstrap seed, by the rule login applies (serving.auth.admin_emails).
+    user_role = await seed_admin_role(
+        op_store, user_id=account["user_id"], email=account["email"], role=account["role"]
+    )
     access_token, jti = create_access_token(
         user_id=account["user_id"],
         email=account["email"],
