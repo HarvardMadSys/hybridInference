@@ -241,13 +241,15 @@ def _reset_app_config():
     end the worker process at the next lifespan teardown.
     """
     from serving.config import app_config
-    from serving.servers import model_availability, restart
+    from serving.servers import idle_connection, model_availability, restart
 
     app_config.reset_state()
+    idle_connection._forget_idle_timeout()
     model_availability.reset()
     restart.reset()
     yield
     app_config.reset_state()
+    idle_connection._forget_idle_timeout()
     model_availability.reset()
     restart.reset()
 
