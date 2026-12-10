@@ -168,17 +168,30 @@ async def test_small_budget_reasoning_call_is_rerouted(reroute_client, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_large_budget_reasoning_call_passes_through(reroute_client, monkeypatch):
+@pytest.mark.parametrize(
+    ("max_tokens", "content", "enabled"),
+    [
+        # The reasoner handles its own large-budget request.
+        pytest.param(4000, "hi", True, id="large-budget"),
+        # A tool-permission/safety verdict must be adjudicated by the caller's
+        # chosen model.
+        pytest.param(64, SAFETY_PREAMBLE, True, id="tool-safety-check"),
+        # With the admin toggle off, even an eligible call is not rerouted.
+        pytest.param(64, "hi", False, id="toggle-off"),
+    ],
+)
+async def test_a_reasoning_call_stays_on_the_reasoner(
+    reroute_client, monkeypatch, max_tokens, content, enabled
+):
     captured = _patch_upstream(monkeypatch)
-    _enable_reroute(monkeypatch)
+    _enable_reroute(monkeypatch, enabled=enabled)
     body = {
         "model": REASONING_MODEL,
-        "max_tokens": 4000,
-        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": content}],
     }
     r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
     assert r.status_code == 200
-    # No reroute: the reasoner handles its own large-budget request.
     assert captured["json"]["model"] == REASONING_MODEL
     assert "example-reasoner.test" in captured["url"]
 
@@ -198,38 +211,6 @@ async def test_small_budget_non_reasoning_call_passes_through(reroute_client, mo
     assert captured["json"]["model"] == FAST_MODEL
     sent_max = captured["json"].get("max_tokens") or captured["json"].get("max_completion_tokens")
     assert sent_max == 64
-
-
-@pytest.mark.asyncio
-async def test_tool_safety_check_is_never_rerouted(reroute_client, monkeypatch):
-    """A small-budget reasoning call that IS a tool-permission/safety check stays put."""
-    captured = _patch_upstream(monkeypatch)
-    _enable_reroute(monkeypatch)
-    body = {
-        "model": REASONING_MODEL,
-        "max_tokens": 64,
-        "messages": [{"role": "user", "content": SAFETY_PREAMBLE}],
-    }
-    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    # The safety verdict must be adjudicated by the caller's chosen model.
-    assert captured["json"]["model"] == REASONING_MODEL
-    assert "example-reasoner.test" in captured["url"]
-
-
-@pytest.mark.asyncio
-async def test_disabled_toggle_skips_reroute(reroute_client, monkeypatch):
-    """With the admin toggle off, even an eligible call is not rerouted."""
-    captured = _patch_upstream(monkeypatch)
-    _enable_reroute(monkeypatch, enabled=False)
-    body = {
-        "model": REASONING_MODEL,
-        "max_tokens": 64,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    assert captured["json"]["model"] == REASONING_MODEL
 
 
 @pytest.mark.asyncio
