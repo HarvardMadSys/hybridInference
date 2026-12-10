@@ -4,9 +4,10 @@ A reset link, a password change and the operator's reset command each end
 every session the account holds and leave the new password in force. A
 password sign-in checks the password against the user row it read when it
 began: one whose check passed before such a change committed, and whose
-session would be stored after it, is refused as a wrong password, and does
-not make an account in ``ADMIN_EMAILS`` an administrator either. A password
-change that checked the old password before a reset must not undo the reset.
+session would be stored after it, is refused as a wrong password. If the
+change also came before its ``ADMIN_EMAILS`` write, it does not make a listed
+account an administrator either. A password change that checked the old
+password before a reset must not undo the reset.
 
 Each case holds one request right after its password work returns (the only
 patch), runs the credential change to completion, then lets the request go on.

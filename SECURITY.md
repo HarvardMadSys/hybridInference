@@ -75,9 +75,11 @@ API keys and sign administrator tokens, so protect database access and backups.
   confirms, or access to the host. It can still suspend, demote or delete any
   other account at once. An account whose address is in `ADMIN_EMAILS` cannot
   be lowered to `free` at all: `ADMIN_EMAILS` would make it an administrator
-  again at its next sign-in or token refresh. To contain such an
-  administrator, suspend the account, which revokes its sessions, or remove
-  the address from `ADMIN_EMAILS` before taking the role away. The
+  once it qualifies. To contain such an administrator, suspend the account,
+  which revokes its sessions. Send the suspension on its own: a request that
+  also lowers the role to `free` is refused whole and suspends nothing. To
+  take the role away, remove the address from `ADMIN_EMAILS` first and change
+  the role once that has applied, in about ten seconds. The
   administrator-activity alerts are muted for at most 24 hours, and what they
   find while muted is reported when the mute ends. Snoozing all alerts does
   not hold them, and no report skips what happened since the last one: past a

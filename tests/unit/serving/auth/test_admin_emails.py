@@ -6,10 +6,11 @@ asks the store for one conditional write
 (``OperationalStore.promote_listed_account``), saying whether an
 authenticator is required (``ADMIN_TWO_FACTOR_REQUIRED``), what the token
 is for and, for a password sign-in, the password hash it checked; it signs
-the account in as an administrator when that write raised it. When it did not, the account is read again and signs in at the role it
-holds then. Any other account is answered without the store. What the write
-decides, the audit row it leaves and a role changed in between are covered
-against PostgreSQL (``tests/integration/serving/storage/test_admin_emails_seed_postgres.py``).
+the account in as an administrator when that write raised it. When it did
+not, the account is read again and signs in at the role it holds then. Any
+other account is answered without the store. What the write decides, the
+audit row it leaves and a role changed in between are covered against
+PostgreSQL (``tests/integration/serving/storage/test_admin_emails_seed_postgres.py``).
 """
 
 from __future__ import annotations
@@ -83,9 +84,9 @@ async def test_a_listed_free_account_is_raised_by_one_conditional_write(
 
     # The address as read, for the write to require it again; the write, not
     # this read, decides about the authenticator. A password sign-in's write
-    # requires the hash it checked the password against: a sign-in refused
-    # because the password changed meanwhile must raise nothing. A token has
-    # no password to check.
+    # requires the hash it checked the password against: a sign-in whose
+    # password changed before the write must raise nothing. A token has no
+    # password to check.
     assert store.mock_calls == [
         (
             "promote_listed_account",

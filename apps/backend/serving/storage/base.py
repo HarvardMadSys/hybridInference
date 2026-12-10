@@ -700,10 +700,9 @@ class OperationalStore(ABC):
         authenticator leaves it as it is. A password sign-in passes the
         *password_hash* it checked the password against: the account must
         still have it, as for the session it stores (:meth:`create_session`),
-        so a sign-in refused because the password was reset or changed
-        meanwhile raises nothing. When it is raised, an
-        :data:`ADMIN_EMAILS_PROMOTION` audit row is written in the same
-        transaction. Returns whether it was.
+        so a sign-in whose password was reset or changed before this write
+        raises nothing. When it is raised, an :data:`ADMIN_EMAILS_PROMOTION`
+        audit row is written in the same transaction. Returns whether it was.
         """
 
     @abstractmethod

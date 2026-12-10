@@ -497,9 +497,10 @@ async def test_nobody_lowers_an_administrator_in_admin_emails_to_free(gateway, m
             detail = refused.json()["detail"]
             assert detail.startswith(
                 f"{listed['email']} is in ADMIN_EMAILS, which would give the account the "
-                "admin role back at its next sign-in or token refresh."
+                "admin role back once it qualifies."
             ), detail
-            assert "or suspend the account, which revokes its sessions" in detail
+            assert "wait about ten seconds for that to apply before changing the role" in detail
+            assert "suspend it, which revokes its sessions" in detail
 
         assert await _row(pool, listed["id"]) == {"role": "admin", "status": "active"}
         assert await _audit(pool, listed["id"]) == promoted
@@ -511,13 +512,14 @@ async def test_nobody_lowers_an_administrator_in_admin_emails_to_free(gateway, m
         assert suspended.status_code == 200, suspended.text
         assert (await listed_browser.post("/auth/refresh")).status_code == 401
 
-    # Nor does it come back at free.
+    # Nor does it come back at free, and the refusal suggests no suspension: it has one.
     refused = await client.patch(
         target,
         headers=console,
         json={"role": "free", "status": "active", "password": responder["password"]},
     )
     assert refused.status_code == 409, refused.text
+    assert "suspend" not in refused.json()["detail"], refused.text
     assert await _row(pool, listed["id"]) == {"role": "admin", "status": "suspended"}
     assert [dangerous_description(*row) for row in await _audit(pool, listed["id"])] == [
         "gave an account the admin role",
@@ -559,7 +561,7 @@ async def test_an_account_in_admin_emails_keeps_any_other_role_and_free_once_unl
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"].startswith(
             f"{listed['email']} is in ADMIN_EMAILS, which would give the account the "
-            "admin role at its next sign-in or token refresh."
+            "admin role once it qualifies."
         )
         assert await _token_role(listed_browser) == "pro"
         await _sign_in(browser, listed)

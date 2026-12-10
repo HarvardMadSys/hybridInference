@@ -188,17 +188,27 @@ def _raised_again_by_admin_emails(user_row: dict, role: str | None) -> bool:
 def _raised_again_refusal(user_row: dict) -> str:
     """The 409 that refuses to lower *user_row* to ``free`` (:func:`_raised_again_by_admin_emails`).
 
-    ``ADMIN_EMAILS`` is a setting administrators change in Admin (stored in the
-    database once set: the environment only seeds it), so that is where the
-    address goes first. A suspension contains the account at once instead: it
-    keeps the role but revokes every session and key.
+    The account is raised only once it qualifies: an unverified address, or no
+    authenticator where administrators need one, holds the role back until
+    then. ``ADMIN_EMAILS`` is a setting administrators change in Admin (stored
+    in the database once set: the environment only seeds it), so that is where
+    the address goes first, and every backend process takes up the change
+    within about ten seconds: lowered sooner, the account could be raised by
+    a refresh another process serves. An active account can be suspended
+    instead, which contains it at once: it keeps the role but loses every
+    session and key.
     """
     back = " back" if _is_administrator(user_row) else ""
+    contain = (
+        " To contain the account now, suspend it, which revokes its sessions and API keys."
+        if user_row.get("status") == "active"
+        else ""
+    )
     return (
         f"{_user_label(user_row)} is in ADMIN_EMAILS, which would give the account the "
-        f"admin role{back} at its next sign-in or token refresh. Remove the address from "
-        "ADMIN_EMAILS (Admin → Settings → Sign-in & security) first, or suspend the "
-        "account, which revokes its sessions. A role other than free stays."
+        f"admin role{back} once it qualifies. Remove the address from ADMIN_EMAILS "
+        "(Admin → Settings → Sign-in & security), then wait about ten seconds for that to "
+        f"apply before changing the role.{contain} A role other than free stays."
     )
 
 
@@ -1532,11 +1542,13 @@ async def update_user(
     reactivating an account that comes back with a role above ``free``
     (:func:`_confirm_restoring`), which gives it that role.
 
-    An account whose address is in ``ADMIN_EMAILS`` is not lowered to
-    ``free`` at all (409, before anything is asked or written): it would be
-    made an administrator again at its next sign-in or token
+    An account above ``free`` whose address is in ``ADMIN_EMAILS`` is not
+    lowered to ``free`` at all (409, before any confirmation is checked or
+    anything written, so a suspension sent with it is refused too):
+    ``ADMIN_EMAILS`` would make it an administrator once it qualifies
     (:func:`_raised_again_by_admin_emails`). The address comes out of the
-    setting first; a suspension contains such an account at once.
+    setting first, and the role changes once that has applied; a suspension
+    sent on its own contains such an account at once.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
@@ -1567,9 +1579,10 @@ async def update_user(
         if user_id == get_admin_user_id(request) and new_role != "admin":
             raise HTTPException(409, "Cannot demote your own admin role.")
         # Before any confirmation is asked for or checked: ADMIN_EMAILS would
-        # make the account an administrator at its next token, so no
+        # make the account an administrator once it qualifies, so no
         # confirmation could make this change hold, and a demotion that seemed
-        # to would leave a compromised administrator its access.
+        # to would leave a compromised administrator its access. The whole
+        # request is refused, a suspension sent with it included.
         if _raised_again_by_admin_emails(user_row, new_role):
             raise HTTPException(409, _raised_again_refusal(user_row))
 

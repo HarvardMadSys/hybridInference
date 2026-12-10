@@ -423,8 +423,8 @@ async def test_a_listed_account_is_raised_only_while_it_has_the_password_checked
     """``ADMIN_EMAILS`` raises the account by a write that requires the hash checked.
 
     As storing the session does: a reset or change that commits after the
-    check leaves the account as it was (the write declines) and the sign-in
-    refused, recorded as a wrong password.
+    check and before the write leaves the account as it was (the write
+    declines) and the sign-in refused, recorded as a wrong password.
     """
     account = {
         "id": "u1",

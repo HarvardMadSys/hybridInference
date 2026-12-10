@@ -257,7 +257,7 @@ async def test_an_account_changed_after_it_was_read_is_left_as_it_is(pool, liste
 
 
 async def test_a_sign_ins_write_requires_the_password_hash_it_checked(pool, listed):
-    """A password reset or changed after the sign-in's check leaves the account as it is.
+    """A password reset or changed before the sign-in's write leaves the account as it is.
 
     That sign-in is refused (``create_session`` requires the same hash), so
     its write must raise nothing; one with the password the account has now

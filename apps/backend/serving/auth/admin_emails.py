@@ -21,12 +21,13 @@ administrator-activity monitor reports
 (``serving.admin.admin_activity_monitor``).
 
 Taking the role away is the exception: a listed account lowered to ``free``
-would be raised again at its next sign-in or token. So **Admin → Users**
-refuses to give a listed account ``free`` (409, before it asks for a
-confirmation or writes anything: ``serving.servers.routers.admin.users``).
-The address comes out of ``ADMIN_EMAILS`` first, or the account is
-suspended, which revokes its sessions. Any other role an administrator gives
-it stays.
+would be raised once it qualifies. So the gateway refuses to lower a listed
+account to ``free`` (409, before it checks any confirmation or writes
+anything, so a suspension sent with it is refused too:
+``serving.servers.routers.admin.users``). The address comes out of
+``ADMIN_EMAILS`` first, and the role changes once that has applied, or the
+account is suspended on its own, which revokes its sessions. Any other role
+an administrator gives it stays.
 
 While ``ADMIN_TWO_FACTOR_REQUIRED`` is on, an account is raised only once it
 has a confirmed authenticator, as **Admin → Users** gives the role only then
@@ -81,13 +82,14 @@ async def seed_admin_role(
     the address, its verification, the default role and, while administrators
     need a second factor, a confirmed authenticator. A password sign-in passes
     the *password_hash* it checked the password against, and the write
-    requires that too, as storing the sign-in's session does: a sign-in
-    refused because the password was reset or changed meanwhile raises
-    nothing. If it raised the account the answer is ``admin``; if not, the
-    account is read again and the answer is the role it holds now, which
-    another sign-in or the start-up seed may have raised, or an administrator
-    changed, since *role* was read. Nothing is read or written for any other
-    account.
+    requires that too, as storing the sign-in's session does: a sign-in whose
+    password was reset or changed before this write raises nothing. One
+    refused only after it, for a password changed since or a browser cookie
+    rotated meanwhile, has raised the account already. If it raised the
+    account the answer is ``admin``; if not, the account is read again and the
+    answer is the role it holds now, which another sign-in or the start-up seed
+    may have raised, or an administrator changed, since *role* was read.
+    Nothing is read or written for any other account.
     """
     user_role = role or "free"
     if not awaits_promotion(email, user_role, email_verified):

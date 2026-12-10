@@ -820,13 +820,17 @@ or `startup`. The [administrator-activity check](#administrator-activity)
 reports it as a dangerous action. Permanently deleting the account keeps the
 row, with what raised it and without the address.
 
-While its address is listed, an account cannot be given the `free` role: it
-would be made an administrator again at its next sign-in or token refresh.
-**Admin → Users** refuses the change with a 409 that says so, before it asks you
-to confirm anything. To take the admin role away for good, remove the address
-from `ADMIN_EMAILS` first, then change the role once the setting has applied,
-within about ten seconds. To contain a compromised administrator at once,
-suspend the account, which revokes its sessions and API keys. Any role other
+While its address is listed, an account above `free` cannot be lowered to
+`free`, because `ADMIN_EMAILS` would make it an administrator once it
+qualifies, with a verified address and, where `ADMIN_TWO_FACTOR_REQUIRED` asks
+for one, an authenticator. Even where **Admin → Users** asks for your password
+first, the gateway refuses the change with a 409 that says so before it checks
+any confirmation, so no password or code is spent. To take the admin role away
+for good, remove the address from `ADMIN_EMAILS` first, then change the role
+once the setting has applied, within about ten seconds. To contain a
+compromised administrator at once, suspend the account, which revokes its
+sessions and API keys. Send the suspension on its own: a request that also
+lowers the role to `free` is refused whole and suspends nothing. Any role other
 than `free` stays as you give it.
 
 An address is verified once its owner opens a verification link mailed to it

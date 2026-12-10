@@ -3350,12 +3350,14 @@ LOWERED_TO_FREE = [
 async def test_a_listed_account_is_not_lowered_to_free(
     asks_to_confirm, listed_in_admin_emails, monkeypatch, role, status, body
 ):
-    """ADMIN_EMAILS would raise it again at its next token, whatever confirmed the change.
+    """ADMIN_EMAILS would raise it to admin once it qualifies, whatever confirmed the change.
 
     Refused for the console and the admin token alike, before anything is
     asked or checked: with no password, the right one or a wrong one, no
-    sign-in attempt is spent, and nothing is written or audited. Once the
-    address is no longer listed, the same request goes through.
+    sign-in attempt is spent, and nothing is written or audited, a
+    suspension sent with it included. The refusal offers to suspend only an
+    account that is active. Once the address is no longer listed, the same
+    request goes through.
     """
     client, op_store, log_action, accounts = asks_to_confirm
     listed_in_admin_emails("someone@example.com, Alice@Example.com")
@@ -3382,10 +3384,12 @@ async def test_a_listed_account_is_not_lowered_to_free(
             detail = response.json()["detail"]
             assert detail.startswith(
                 f"alice@example.com is in ADMIN_EMAILS, which would give the account the "
-                f"admin role{back} at its next sign-in or token refresh."
+                f"admin role{back} once it qualifies. Remove the address from ADMIN_EMAILS "
+                "(Admin → Settings → Sign-in & security), then wait about ten seconds for "
+                "that to apply before changing the role."
             ), detail
-            assert "Remove the address from ADMIN_EMAILS" in detail
-            assert "or suspend the account, which revokes its sessions" in detail
+            assert ("suspend it, which revokes its sessions" in detail) is (status == "active")
+            assert detail.endswith(" A role other than free stays."), detail
     assert checked == []
     op_store.update_user_fields.assert_not_awaited()
     op_store.suspend_user.assert_not_awaited()
@@ -3404,6 +3408,30 @@ async def test_a_listed_account_is_not_lowered_to_free(
     write.assert_awaited_once()
     # Taking an administrator's role is confirmed then, and only then.
     assert checked == ([ADMIN_PASSWORD] if role == "admin" else [])
+
+
+@pytest.mark.asyncio
+async def test_a_listed_account_that_does_not_qualify_yet_is_not_lowered_either(
+    asks_to_confirm, listed_in_admin_emails
+):
+    """An unverified address waits for its verification, and is raised then.
+
+    So free would not hold either, and the refusal says the role comes once the
+    account qualifies, which its next sign-in or token refresh may not.
+    """
+    client, op_store, log_action, accounts = asks_to_confirm
+    listed_in_admin_emails("alice@example.com")
+    accounts["u1"] = {**_user_row(role="pro"), "email_verified": False}
+
+    response = await client.patch("/admin/users/u1", headers=AUTH, json={"role": "free"})
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"].startswith(
+        "alice@example.com is in ADMIN_EMAILS, which would give the account the "
+        "admin role once it qualifies."
+    )
+    op_store.update_user_fields.assert_not_awaited()
+    log_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
