@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.experiments.edge import capture_for
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -38,6 +38,7 @@ router = APIRouter()
 
 
 @router.post("/completion")
+@estimated_as("chat")
 async def single_completion(
     request: Request,
     http_response: Response,
@@ -86,6 +87,7 @@ async def single_completion(
 
 
 @router.post("/v1/completions")
+@estimated_as("chat")
 async def legacy_completions(
     request: Request,
     http_response: Response,

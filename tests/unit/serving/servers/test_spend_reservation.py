@@ -16,7 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from starlette.requests import Request
 
 from routing.model_selection import parse_auto_config
@@ -318,12 +318,32 @@ async def test_a_request_reserves_what_it_may_cost():
     assert _reserved(store) == 0.0
 
 
+#: A short prompt and 20k of output: $1.50 at $75 per million output tokens.
+_ESSAY = {
+    "model": "pricey",
+    "max_tokens": 20_000,
+    "messages": [{"role": "user", "content": "write a very long essay"}],
+}
+
+#: Requests that may cost dollars: for their prompt, or for the output their
+#: ``max_tokens`` allows beside an output-limit field the Chat Completions API
+#: ignores, set to 1, which must not shrink what the request is reserved at.
+_NEAR_THE_QUOTA = (
+    pytest.param(_PRICEY, id="long-prompt"),
+    pytest.param(_ESSAY, id="long-output"),
+    pytest.param({**_ESSAY, "max_completion_tokens": 1}, id="long-output-max_completion_tokens"),
+    pytest.param({**_ESSAY, "max_output_tokens": 1}, id="long-output-max_output_tokens"),
+)
+
+
 @pytest.mark.asyncio
-async def test_near_the_quota_a_request_holds_what_is_left_and_the_next_waits():
+@pytest.mark.parametrize("body", _NEAR_THE_QUOTA)
+async def test_near_the_quota_a_request_holds_what_is_left_and_the_next_waits(body):
     """$0.04 left: the first is admitted (its worst case does not refuse it) and holds it all.
 
     With a flat $0.01, four of these were admitted, and spent four times what
-    one costs past the quota.
+    one costs past the quota. So were they when the body also set an
+    output-limit field the API ignores to 1, which the estimate read first.
     """
     store = _store(quota_usd=1.0, spent_usd=0.96)
     app = _app(
@@ -331,11 +351,11 @@ async def test_near_the_quota_a_request_holds_what_is_left_and_the_next_waits():
     )
 
     async with _client(app) as client:
-        first = asyncio.create_task(client.post("/hold", json=_PRICEY))
+        first = asyncio.create_task(client.post("/hold", json=body))
         await _until(lambda: _in_flight(store) == 1)
         assert _reserved(store) == pytest.approx(0.04)
 
-        refused = await asyncio.wait_for(client.post("/hold", json=_PRICEY), 3)
+        refused = await asyncio.wait_for(client.post("/hold", json=body), 3)
 
         assert refused.status_code == 429
         assert refused.json()["detail"]["code"] == "budget_exceeded"
@@ -384,19 +404,21 @@ def _auto_app(store: MagicMock, monkeypatch, visibility: Any = None) -> Any:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("request_body", _NEAR_THE_QUOTA)
 @pytest.mark.parametrize("model", ["auto", "auto-intelligence"])
 async def test_near_the_quota_an_auto_request_holds_what_is_left_and_the_next_waits(
-    monkeypatch, model
+    monkeypatch, model, request_body
 ):
     """An auto model is reserved at the dearest model its tier may serve, not a flat $0.01.
 
     The route chooses the model only after admission. Reserved at the flat
     minimum, four of these were admitted with $0.04 left, each of which may
-    cost $3.00.
+    cost dollars -- and, with an ignored output-limit field set to 1, still
+    were once auto models had their estimate.
     """
     store = _store(quota_usd=1.0, spent_usd=0.96)
     app = _auto_app(store, monkeypatch)
-    body = {**_PRICEY, "model": model}
+    body = {**request_body, "model": model}
 
     async with _client(app) as client:
         first = asyncio.create_task(client.post("/hold", json=body))
@@ -423,6 +445,33 @@ async def test_an_auto_request_reserves_only_for_the_models_the_caller_may_use(m
         await _until(lambda: _in_flight(store) == 1)
         # About 100k prompt tokens and 20k of output, at $0.10/$0.20 per million.
         assert _reserved(store) == pytest.approx(0.014, rel=0.01)
+        app.state.gate.set()
+        assert (await held).status_code == 200
+    assert _in_flight(store) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_names_no_api_trusts_no_output_field():
+    """Which output limit a request runs with is its API's to say; unsaid, the model's limit.
+
+    About 100k prompt tokens at $15 and the model's 32k of output at $75 per
+    million: $3.90, however small a limit the body names.
+    """
+    store = _store(quota_usd=100.0)
+    app = _app(
+        store, UserConcurrencyLimiter(static_limits_provider(LIMITS)), _priced_router("15", "75")
+    )
+
+    @app.post("/undeclared", dependencies=[Depends(enforce_user_concurrency)])
+    async def undeclared() -> dict[str, bool]:
+        await app.state.gate.wait()
+        return {"ok": True}
+
+    body = {**_PRICEY, "max_tokens": 1, "max_completion_tokens": 1, "max_output_tokens": 1}
+    async with _client(app) as client:
+        held = asyncio.create_task(client.post("/undeclared", json=body))
+        await _until(lambda: _in_flight(store) == 1)
+        assert _reserved(store) == pytest.approx(3.9, rel=0.01)
         app.state.gate.set()
         assert (await held).status_code == 200
     assert _in_flight(store) == 0

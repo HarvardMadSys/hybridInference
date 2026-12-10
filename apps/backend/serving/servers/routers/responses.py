@@ -41,7 +41,7 @@ from serving.protocols.responses_translator import (
     responses_request_to_chat_params,
 )
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -218,6 +218,7 @@ def _refuse_an_oversized_stored_conversation(previous_response_id: str, size: in
 
 
 @router.post("/v1/responses", response_model=None)
+@estimated_as("responses")
 async def create_response(
     request: Request,
     http_response: Response,

@@ -23,7 +23,7 @@ from serving.model_access import ModelAccessDenial, model_access_denial
 from serving.pricing import effective_pricing, require_embedding_pricing
 from serving.schemas import EmbeddingRequest, EmbeddingResponse, ErrorResponse
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_embedding_adapters,
@@ -168,6 +168,7 @@ _embeddings_body = json_body_after(verify_api_key, EmbeddingRequest)
     # the ``request`` parameter); described here so the API schema shows it.
     openapi_extra=json_body_schema(EmbeddingRequest),
 )
+@estimated_as("embeddings")
 async def create_embeddings(
     http_request: Request,
     authorization: str | None = Header(None),

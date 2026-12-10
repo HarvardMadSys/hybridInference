@@ -2191,20 +2191,58 @@ async def test_an_item_reserves_what_it_may_cost_not_the_minimum(worker, dispatc
     assert ledger._reserved_users == {}
 
 
+#: A short prompt and 20k of output: $1.50 at $75 per million output tokens.
+_ESSAY = [{"role": "user", "content": "write a very long essay"}]
+
+#: Items that may cost dollars on a $15/$75 route: for their prompt, or for
+#: the output the field their target's API forwards allows, beside another
+#: output-limit field set to 1 that the API ignores. Each: its target and body.
+_IGNORED_FIELD_ITEMS = (
+    pytest.param("chat", _PRICEY_ITEM, id="chat-long-prompt"),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "max_tokens": 20_000, "messages": _ESSAY},
+        id="chat-max_completion_tokens",
+    ),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "messages": _ESSAY},
+        id="chat-max_completion_tokens-alone",
+    ),
+    pytest.param(
+        "responses",
+        {
+            "model": "m1",
+            "input": "write a very long essay",
+            "max_tokens": 1,
+            "max_output_tokens": 20_000,
+        },
+        id="responses-max_tokens",
+    ),
+    pytest.param(
+        "messages",
+        {"model": "m1", "max_tokens": 20_000, "max_completion_tokens": 1, "messages": _ESSAY},
+        id="messages-max_completion_tokens",
+    ),
+)
+
+
+@pytest.mark.parametrize(("target", "item"), _IGNORED_FIELD_ITEMS)
 async def test_near_the_limit_one_item_holds_what_is_left_and_the_rest_wait_unpaused(
-    worker, dispatch, auth
+    worker, dispatch, auth, target, item
 ):
     """$0.04 left, and items that may cost $3.00 each: one runs on what is left.
 
-    Reserved at the flat $0.01, every one of them ran together on the $0.04.
-    The quota is not spent, so the others wait a moment rather than pausing
-    the owner's batches until it renews.
+    Reserved at the flat $0.01, every one of them ran together on the $0.04;
+    so they did when an item set an output-limit field its API ignores to 1,
+    which the estimate read first. The quota is not spent, so the others
+    wait a moment rather than pausing the owner's batches until it renews.
     """
     ledger = SpendLedger(object())
     check = dataclasses.replace(_spend_check(ledger, quota_usd=1.0), account_spent_usd=0.96)
     auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: check})
     store = FakeStore()
-    store.add(3, request=_PRICEY_ITEM)
+    store.add(3, request=item, target=target)
     gate = dispatch.hold("m1")
     scheduler = worker(store, caps={"m1": 3}, router=_priced_route_table("15", "75"))
 
@@ -2220,6 +2258,73 @@ async def test_near_the_limit_one_item_holds_what_is_left_and_the_rest_wait_unpa
     await until(lambda: store.count("completed") == 1)
     assert ledger._reserved_users == {}
     assert OWNER not in store.paused
+
+
+#: Each: an item's target, its body, the output it may write, and the limit it forwards.
+_OUTPUT_LIMITS = (
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "max_tokens": 20_000, "messages": []},
+        20_000,
+        id="chat-max_tokens",
+    ),
+    pytest.param(
+        "chat",
+        {"model": "m1", "max_completion_tokens": 1, "messages": []},
+        32_000,
+        id="chat-max_completion_tokens-alone",
+    ),
+    pytest.param(
+        "messages",
+        {"model": "m1", "max_tokens": 20_000, "max_completion_tokens": 1, "messages": []},
+        20_000,
+        id="messages-max_tokens",
+    ),
+    pytest.param(
+        "responses",
+        {"model": "m1", "input": "hi", "max_tokens": 1, "max_output_tokens": 20_000},
+        20_000,
+        id="responses-max_output_tokens",
+    ),
+    pytest.param(
+        "responses",
+        {"model": "m1", "input": "hi", "max_tokens": 1},
+        32_000,
+        id="responses-max_tokens-alone",
+    ),
+)
+
+
+@pytest.mark.parametrize(("target", "item", "output_tokens"), _OUTPUT_LIMITS)
+async def test_an_item_reserves_the_output_its_targets_api_lets_it_write(
+    worker, dispatch, auth, target, item, output_tokens
+):
+    """The field its target's API forwards and no other; without it, the model's output limit.
+
+    The batch API accepts a Chat item with ``max_completion_tokens`` beside
+    ``max_tokens`` (the chat request ignores it), and its attempt runs with
+    ``max_tokens``. Read first, a ``max_completion_tokens`` of 1 reserved the
+    item at the flat minimum.
+    """
+    ledger = SpendLedger(object())
+    auth.outcome = _owner_ctx(**{SPEND_CHECK_KEY: _spend_check(ledger, quota_usd=100.0)})
+    store = FakeStore()
+    store.add(1, request=item, target=target)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, router=_priced_route_table("15", "75"))
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 1)
+    [call] = dispatch.calls
+    assert call["target"] == target
+    prompt_tokens = len(json.dumps(call["body"]).encode()) // 4
+    assert float(ledger._reserved_users[OWNER][0]) == pytest.approx(
+        (prompt_tokens * 15 + output_tokens * 75) / 1_000_000
+    )
+
+    gate.set()
+    await until(lambda: store.count("completed") == 1)
+    assert ledger._reserved_users == {}
 
 
 # -- the batch's result budget ----------------------------------------------------

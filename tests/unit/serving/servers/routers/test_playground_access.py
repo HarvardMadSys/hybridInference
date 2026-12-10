@@ -443,6 +443,68 @@ async def test_the_playground_reserves_the_request_estimate() -> None:
     assert reserved > quota.ESTIMATED_REQUEST_COST_USD
 
 
+async def _reserved_for(send: Callable[..., Any], **extra: Any) -> tuple[float, Any, Any]:
+    """What a playground turn on ``open-model`` reserved while it ran, its answer, and its limit.
+
+    The model costs $1/$100 per million tokens and writes at most 4096.
+    """
+    deployment = _Deployment()
+    deployment.lan.config.pricing = {"prompt": "1", "completion": "100"}
+    deployment.lan.gate = asyncio.Event()
+    store = _Store()
+    async with _client(deployment, INTERNAL, store=store) as client:
+        turn = asyncio.create_task(send(client, "open-model", stream=True, **extra))
+        ledger = ledger_for(store)
+        try:
+            for _ in range(500):
+                if ledger._reserved_users.get("u-internal"):
+                    break
+                await asyncio.sleep(0.01)
+            reserved = float(ledger._reserved_users["u-internal"][0])
+        finally:
+            deployment.lan.gate.set()
+        response = await turn
+    return reserved, response, deployment.lan.params[-1].get("max_tokens")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("send", "extra", "output_tokens"),
+    [
+        pytest.param(_chat, {"max_completion_tokens": 1}, 4096, id="chat-default"),
+        pytest.param(
+            _chat, {"max_completion_tokens": 1, "max_tokens": 2000}, 2000, id="chat-max_tokens"
+        ),
+        pytest.param(
+            _responses,
+            {"max_tokens": 1, "max_output_tokens": 2000},
+            2000,
+            id="responses-max_output_tokens",
+        ),
+        pytest.param(
+            _messages,
+            {"max_tokens": 2000, "max_completion_tokens": 1},
+            2000,
+            id="messages-max_tokens",
+        ),
+    ],
+)
+async def test_the_playground_reserves_the_output_its_api_lets_the_turn_write(
+    send, extra, output_tokens
+) -> None:
+    """An output-limit field the playground's API ignores, set to 1, does not shrink it.
+
+    The chat turn ignores ``max_completion_tokens`` and runs with its own
+    ``max_tokens``, 4096 by default: read first, the field made the turn's
+    reservation the flat minimum.
+    """
+    reserved, response, sent = await _reserved_for(send, **extra)
+
+    assert response.status_code == 200
+    assert sent == output_tokens
+    assert reserved == pytest.approx(output_tokens * 100 / 1_000_000, abs=1e-4)
+
+
 @pytest.mark.asyncio
 async def test_the_new_formats_forward_reasoning_effort() -> None:
     deployment = _ReasoningDeployment()

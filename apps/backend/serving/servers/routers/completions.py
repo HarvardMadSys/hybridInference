@@ -55,7 +55,7 @@ from serving.schemas import (
     required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -990,6 +990,7 @@ async def _render_chat_stream(
         503: {"model": ErrorResponse, "description": "Service Unavailable"},
     },
 )
+@estimated_as("chat")
 async def chat_completions(
     request: Request,
     http_response: Response,

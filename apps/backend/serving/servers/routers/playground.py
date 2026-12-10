@@ -28,6 +28,7 @@ from serving.servers.concurrency import (
     _slot_for_canonical,
     _take_intake_slot,
     _track_interactive_request,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
@@ -587,6 +588,7 @@ def _public_chat_request(body: PlaygroundChatRequest) -> dict[str, Any]:
 # FastAPI would read and decode before any dependency, the role check
 # included: a dependency reads it once the caller is known.
 @router.post("/chat", response_model=None, openapi_extra=json_body_schema(PlaygroundChatRequest))
+@estimated_as("chat")
 async def playground_chat(
     request: Request,
     http_response: Response,
@@ -657,6 +659,7 @@ _RESPONSES_SSE_HEADERS = {
 
 
 @router.post("/responses", response_model=None)
+@estimated_as("responses")
 async def playground_responses(
     request: Request,
     caller: dict[str, Any] = Depends(_require_internal),
@@ -712,6 +715,7 @@ async def playground_responses(
 
 
 @router.post("/messages", response_model=None)
+@estimated_as("messages")
 async def playground_messages(
     request: Request,
     caller: dict[str, Any] = Depends(_require_internal),

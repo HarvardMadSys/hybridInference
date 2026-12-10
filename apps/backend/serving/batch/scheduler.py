@@ -1329,7 +1329,8 @@ class BatchScheduler:
             if check is not None:
                 try:
                     reservation, refusal = await check.reserve(
-                        self._estimated_cost(dispatch_body, entry.model_id), operation="batch"
+                        self._estimated_cost(dispatch_body, entry.model_id, target),
+                        operation="batch",
                     )
                 except (DatabaseBusyError, AccountErased):
                     # The shared admission could not be made (the database did
@@ -1456,13 +1457,15 @@ class BatchScheduler:
             key_hash=item.get("key_hash"),
         )
 
-    def _estimated_cost(self, body: Any, model_id: str) -> float:
+    def _estimated_cost(self, body: Any, model_id: str, target: str) -> float:
         """What the item may cost, reserved while it runs: its own estimate, not the minimum.
 
-        Estimated as an interactive request is
+        Estimated as an interactive request to its target's API is
         (:func:`~serving.servers.concurrency.request_cost_estimate`), from the
-        body the attempt sends, JSON-encoded, and the model it is pinned to;
-        the flat minimum for a body that cannot be encoded.
+        body the attempt sends, JSON-encoded, and the model it is pinned to:
+        the output it allows is the field that API forwards and no other
+        (:data:`~serving.servers.concurrency.OUTPUT_LIMIT_FIELDS`, by the
+        target's name). The flat minimum for a body that cannot be encoded.
         Reserved at the flat minimum alone, an owner's items that may each
         cost dollars would all run together on the cents a limit has left.
         """
@@ -1474,6 +1477,7 @@ class BatchScheduler:
             raw,
             body,
             [model_id],
+            surface=target,
             router=getattr(self._services, "router", None),
             embedding_adapters=getattr(self._services, "embedding_adapters", None),
         )

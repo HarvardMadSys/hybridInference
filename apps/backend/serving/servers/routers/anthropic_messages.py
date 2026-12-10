@@ -118,6 +118,7 @@ from serving.servers.auth import (
 from serving.servers.concurrency import (
     enforce_count_tokens_concurrency,
     enforce_user_concurrency,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
@@ -2674,6 +2675,7 @@ async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
 
 @router.post("/v1/messages", response_model=None)
 @router.post("/anthropic/v1/messages", response_model=None)
+@estimated_as("messages")
 async def anthropic_messages(
     request: Request,
     user_ctx: dict = Depends(verify_api_key),
