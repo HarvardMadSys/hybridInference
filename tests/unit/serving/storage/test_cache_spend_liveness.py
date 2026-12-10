@@ -48,5 +48,3 @@ async def test_spend_lookup_is_delegated_every_time(cache, inner, cached):
     assert await cached.get_user_cost_today("u1") == 12.5
     # Every call reaches the store: two lookups, two delegate calls.
     assert inner.get_user_cost_today.await_count == 2
-
-

@@ -100,5 +100,3 @@ async def test_static_helper_constructs_async_provider():
     p = static_limits_provider({"free": 2, "pro": 3, "internal": 10, "admin": 10})
     snapshot = await p()
     assert snapshot == {"free": 2, "pro": 3, "internal": 10, "admin": 10}
-
-
