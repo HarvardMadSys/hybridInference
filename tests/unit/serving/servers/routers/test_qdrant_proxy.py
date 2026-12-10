@@ -2190,6 +2190,7 @@ class TestUnconfirmedCreates:
         [
             pytest.param("ws-1", status.HTTP_409_CONFLICT, id="exists"),
             pytest.param("ws:1", status.HTTP_422_UNPROCESSABLE_CONTENT, id="invalid-name"),
+            pytest.param("ws-1", status.HTTP_403_FORBIDDEN, id="forbidden"),
         ],
     )
     async def test_a_create_qdrant_refused_is_answered_as_it_is(
@@ -2199,10 +2200,13 @@ class TestUnconfirmedCreates:
         scoped = _scoped(name)
         if refused == status.HTTP_409_CONFLICT:
             mock_upstream.add_collection(scoped, strict_mode=STRICT_MODE)
+        if refused == status.HTTP_403_FORBIDDEN:
+            mock_upstream.create_status = refused
 
         resp = await client.put(
             f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION
         )
+        await mock_upstream.settled()
 
         assert resp.status_code == refused
         assert scoped in resp.json()["status"]["error"]
@@ -2210,6 +2214,7 @@ class TestUnconfirmedCreates:
             ("GET", "/collections"),
             ("PUT", f"/collections/{scoped}"),
         ]
+        assert (scoped in mock_upstream.collections) is (refused == status.HTTP_409_CONFLICT)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("why", ["no-connection", "no-connection-in-time"])
@@ -3803,23 +3808,34 @@ class TestUnconfirmedIndexes:
         assert ("path" in self._indexed(mock_upstream)) is stays
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("collection", "refused"),
+        [
+            pytest.param("gone", status.HTTP_404_NOT_FOUND, id="no-collection"),
+            pytest.param("mine", status.HTTP_403_FORBIDDEN, id="forbidden"),
+        ],
+    )
     async def test_an_index_create_qdrant_refused_is_answered_as_it_is(
-        self, client: AsyncClient, mock_upstream
+        self, client: AsyncClient, mock_upstream, collection: str, refused: int
     ):
         """A 4xx means nothing was made: Qdrant's answer, and no request of the proxy's own."""
         mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
-        name = _scoped("gone")
+        if refused == status.HTTP_403_FORBIDDEN:
+            mock_upstream.index_status = refused
+        name = _scoped(collection)
 
         resp = await client.put(
-            "/v1/qdrant/collections/gone/index",
+            f"/v1/qdrant/collections/{collection}/index",
             json={"field_name": "path", "field_schema": "keyword"},
         )
+        await mock_upstream.settled()
 
-        assert resp.status_code == status.HTTP_404_NOT_FOUND
+        assert resp.status_code == refused
         assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
             ("GET", f"/collections/{name}"),
             ("PUT", f"/collections/{name}/index"),
         ]
+        assert "path" not in self._indexed(mock_upstream)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("why", ["no-connection", "no-connection-in-time"])

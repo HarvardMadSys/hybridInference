@@ -29,14 +29,14 @@ would, and :meth:`FakeQdrant.settled` waits until they are applied.
 ``create_status = 500`` stands for a distributed Qdrant that answers a create
 it stopped waiting for with an error and applies it all the same (unless
 ``applies_creates`` is False): the error is answered at once, before the
-create is applied when something holds it back. ``create_answer_delay`` stands
-for an answer that comes after the collection is made: past the caller's
-timeout, none at all. ``delete_status`` does the same for a delete of a
-collection or of an index: a 5xx is answered at once and the delete applied
-all the same, a 4xx refuses it. ``index_status``, ``applies_indexes``,
-``index_answer_delay`` and ``while_indexing`` stand for the same as their
-create counterparts, for an index create. :data:`IDE_COLLECTION` is the
-collection the proxy exists for.
+create is applied when something holds it back; a 4xx refuses the create, and
+nothing is applied. ``create_answer_delay`` stands for an answer that comes
+after the collection is made: past the caller's timeout, none at all.
+``delete_status`` does the same for a delete of a collection or of an index: a
+5xx is answered at once and the delete applied all the same, a 4xx refuses it.
+``index_status``, ``applies_indexes``, ``index_answer_delay`` and
+``while_indexing`` stand for the same as their create counterparts, for an
+index create. :data:`IDE_COLLECTION` is the collection the proxy exists for.
 """
 
 from __future__ import annotations
@@ -173,10 +173,11 @@ class FakeQdrant:
         self.create_delay = 0.0
         self.while_creating: Callable[[str], None] | None = None
         #: The status a valid create is answered with in place of 200 (or of
-        #: 409, for a name Qdrant holds): that of a create whose commit Qdrant
-        #: stopped waiting for, which it applies all the same unless
-        #: ``applies_creates`` is False. It is answered at once, without
-        #: waiting for the create to be applied.
+        #: 409, for a name Qdrant holds). A 5xx is that of a create whose
+        #: commit Qdrant stopped waiting for, which it applies all the same
+        #: unless ``applies_creates`` is False: answered at once, without
+        #: waiting for the create to be applied. A 4xx is a refusal: nothing
+        #: is applied.
         self.create_status = 200
         self.applies_creates = True
         #: Seconds between making a collection and answering its create with
@@ -188,10 +189,11 @@ class FakeQdrant:
         #: the same. A 4xx is a refusal: nothing is deleted.
         self.delete_status = 200
         #: As ``create_status`` and the rest, for a payload index: the status a
-        #: create is answered with in place of 200, at once, and applied all
-        #: the same unless ``applies_indexes`` is False; the seconds between
-        #: indexing the field and answering; what another gateway process does
-        #: meanwhile, called with the collection's name.
+        #: create is answered with in place of 200 -- a 5xx at once, and
+        #: applied all the same unless ``applies_indexes`` is False; a 4xx a
+        #: refusal, applied never --; the seconds between indexing the field
+        #: and answering; what another gateway process does meanwhile, called
+        #: with the collection's name.
         self.index_status = 200
         self.applies_indexes = True
         self.index_answer_delay = 0.0
@@ -343,6 +345,9 @@ class FakeQdrant:
     async def _create(self, name: str, data: bytes | None) -> tuple[int, bytes, str]:
         if not 1 <= len(name) <= 255 or any(char in _REFUSED_NAME_CHARS for char in name):
             return _error(422, f"Validation error in path parameters: collection name {name!r}")
+        if 400 <= self.create_status < 500:
+            # Refused: nothing is taken, so nothing is applied.
+            return _error(self.create_status, f"Forbidden: collection `{name}` is not created")
         applying = self._take(self._apply_create(name, data))
         if self.create_status != 200:
             # Answered without waiting for the create, once it is queued:
@@ -404,6 +409,8 @@ class FakeQdrant:
         field = qdrant_field(asked) if isinstance(asked, str) else None
         if field is None:
             return _error(400, f"Bad request: field_name {asked!r} is no path")
+        if 400 <= self.index_status < 500:
+            return _error(self.index_status, f"Forbidden: index `{field}` is not created")
         index = {**index, "field_name": field}
         applying = self._take(self._apply_index(name, index))
         if self.index_status != 200:
