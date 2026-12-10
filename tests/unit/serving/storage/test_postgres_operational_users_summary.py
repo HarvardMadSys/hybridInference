@@ -97,10 +97,14 @@ class TestGetUserCostHistory:
         points = await store.get_user_cost_history("nope", days=7)
         assert points == []
 
-    async def test_zero_days_returns_empty_without_query(self, store, pg_conn):
-        points = await store.get_user_cost_history("u1", days=0)
+    @pytest.mark.parametrize(
+        "days", [pytest.param(0, id="zero-days"), pytest.param(-3, id="negative-days")]
+    )
+    async def test_no_days_returns_empty_without_query(self, store, pg_conn, days):
+        points = await store.get_user_cost_history("u1", days=days)
         assert points == []
         pg_conn.fetch.assert_not_awaited()
+
 
 # ------------------------------------------------------------------
 # get_bulk_user_cost_history

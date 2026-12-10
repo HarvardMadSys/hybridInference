@@ -14,6 +14,14 @@ def test_non_chat_prompt_returns_none() -> None:
     assert agent_name_from_prompt(["You are Claude"]) is None  # no dict messages
 
 
+def test_extracts_first_token_after_you_are() -> None:
+    prompt = [
+        {"role": "system", "content": "You are Claude Code, Anthropic's official CLI."},
+        {"role": "user", "content": "hi"},
+    ]
+    assert agent_name_from_prompt(prompt) == "Claude"
+
+
 @pytest.mark.parametrize(
     ("content", "expected"),
     [
