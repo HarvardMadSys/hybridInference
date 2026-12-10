@@ -127,68 +127,25 @@ class TestSignup:
         assert response.status_code == 409  # Conflict
 
     @pytest.mark.asyncio
-    async def test_signup_weak_password(self, auth_app_client: AsyncClient):
-        """Test signup with weak password fails."""
-        response = await auth_app_client.post(
-            "/auth/signup",
-            json={
-                "email": "weakpass@example.com",
-                "password": "123",
-                "user_name": "Weak Pass",
-                "accepted_tos": True,
-            },
-        )
-
-        assert response.status_code == 422  # Validation error
-
-    @pytest.mark.asyncio
-    async def test_signup_invalid_email(self, auth_app_client: AsyncClient):
-        """Test signup with invalid email format fails."""
-        response = await auth_app_client.post(
-            "/auth/signup",
-            json={
-                "email": "not-an-email",
-                "password": "SecurePass123!",
-                "user_name": "Invalid Email",
-                "accepted_tos": True,
-            },
-        )
-
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_signup_missing_username(self, auth_app_client: AsyncClient):
-        """Test signup without username fails."""
-        signup_data = create_signup_request()
-        signup_data.pop("user_name")
-
-        response = await auth_app_client.post("/auth/signup", json=signup_data)
-
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_signup_blank_username(self, auth_app_client: AsyncClient):
-        """Test signup with blank username fails."""
-        signup_data = create_signup_request(user_name="  ")
-
-        response = await auth_app_client.post("/auth/signup", json=signup_data)
-
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_signup_missing_fields(self, auth_app_client: AsyncClient):
-        """Test signup with missing fields fails."""
-        response = await auth_app_client.post(
-            "/auth/signup",
-            json={"email": "missing@example.com"},
-        )
-
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_signup_missing_tos_acceptance(self, auth_app_client: AsyncClient):
-        signup_data = create_signup_request()
-        signup_data.pop("accepted_tos")
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            pytest.param({"password": "123"}, id="weak-password"),
+            pytest.param({"email": "not-an-email"}, id="invalid-email"),
+            pytest.param({"user_name": None}, id="missing-username"),
+            pytest.param({"user_name": "  "}, id="blank-username"),
+            pytest.param({"accepted_tos": None}, id="missing-tos-acceptance"),
+        ],
+    )
+    async def test_signup_refuses_an_invalid_request(
+        self, auth_app_client: AsyncClient, changes: dict
+    ):
+        """A field that fails validation, or is missing (None here), is a 422."""
+        signup_data = {
+            key: value
+            for key, value in {**create_signup_request(), **changes}.items()
+            if value is not None
+        }
 
         response = await auth_app_client.post("/auth/signup", json=signup_data)
 
@@ -711,17 +668,26 @@ class TestRoleBootstrap:
     """Test bootstrap promotion from ADMIN_EMAILS."""
 
     @pytest.mark.asyncio
-    async def test_login_bootstrap_promotes_free_user_to_admin(
+    @pytest.mark.parametrize(
+        ("role", "role_after"),
+        [
+            pytest.param("free", "admin", id="promotes-a-free-user-to-admin"),
+            # An explicitly assigned non-free role is not overwritten.
+            pytest.param("internal", "internal", id="does-not-repromote-a-non-free-user"),
+        ],
+    )
+    async def test_login_bootstrap(
         self,
         auth_app_client: AsyncClient,
         auth_backend,
         auth_test_user,
         monkeypatch,
+        role: str,
+        role_after: str,
     ) -> None:
-        """Login should promote matching free users to admin."""
         operational_store, _, _, _ = auth_backend
         monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
-        await _set_user_role(operational_store, auth_test_user["id"], "free")
+        await _set_user_role(operational_store, auth_test_user["id"], role)
 
         response = await auth_app_client.post(
             "/auth/login",
@@ -733,50 +699,32 @@ class TestRoleBootstrap:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["user"]["role"] == "admin"
-        assert data["user"]["is_admin"] is True
-        assert await _get_user_role(operational_store, auth_test_user["id"]) == "admin"
+        assert data["user"]["role"] == role_after
+        assert data["user"]["is_admin"] is (role_after == "admin")
+        assert await _get_user_role(operational_store, auth_test_user["id"]) == role_after
 
     @pytest.mark.asyncio
-    async def test_login_bootstrap_does_not_repromote_non_free_user(
+    @pytest.mark.parametrize(
+        ("role", "role_after"),
+        [
+            pytest.param("free", "admin", id="promotes-a-free-user-to-admin"),
+            # An explicitly assigned non-free role is not overwritten.
+            pytest.param("internal", "internal", id="does-not-repromote-a-non-free-user"),
+        ],
+    )
+    async def test_refresh_bootstrap(
         self,
         auth_app_client: AsyncClient,
         auth_backend,
         auth_test_user,
         monkeypatch,
+        role: str,
+        role_after: str,
     ) -> None:
-        """Login should not overwrite an explicitly assigned non-free role."""
         operational_store, _, _, _ = auth_backend
+        refresh_token = f"test-refresh-bootstrap-{role}"
         monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
-        await _set_user_role(operational_store, auth_test_user["id"], "internal")
-
-        response = await auth_app_client.post(
-            "/auth/login",
-            json={
-                "email": auth_test_user["email"],
-                "password": auth_test_user["password"],
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["user"]["role"] == "internal"
-        assert data["user"]["is_admin"] is False
-        assert await _get_user_role(operational_store, auth_test_user["id"]) == "internal"
-
-    @pytest.mark.asyncio
-    async def test_refresh_bootstrap_promotes_free_user_to_admin(
-        self,
-        auth_app_client: AsyncClient,
-        auth_backend,
-        auth_test_user,
-        monkeypatch,
-    ) -> None:
-        """Refresh should promote matching free users to admin."""
-        operational_store, _, _, _ = auth_backend
-        refresh_token = "test-refresh-bootstrap-admin"
-        monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
-        await _set_user_role(operational_store, auth_test_user["id"], "free")
+        await _set_user_role(operational_store, auth_test_user["id"], role)
         await _create_refresh_session(operational_store, auth_test_user["id"], refresh_token)
 
         response = await auth_app_client.post(
@@ -785,46 +733,15 @@ class TestRoleBootstrap:
         )
 
         assert response.status_code == 200
-        assert await _get_user_role(operational_store, auth_test_user["id"]) == "admin"
+        assert await _get_user_role(operational_store, auth_test_user["id"]) == role_after
 
         me_response = await auth_app_client.get(
             "/user/me",
             headers={"Authorization": f"Bearer {response.json()['access_token']}"},
         )
         assert me_response.status_code == 200
-        assert me_response.json()["role"] == "admin"
-        assert me_response.json()["is_admin"] is True
-
-    @pytest.mark.asyncio
-    async def test_refresh_bootstrap_does_not_repromote_non_free_user(
-        self,
-        auth_app_client: AsyncClient,
-        auth_backend,
-        auth_test_user,
-        monkeypatch,
-    ) -> None:
-        """Refresh should not overwrite an explicitly assigned non-free role."""
-        operational_store, _, _, _ = auth_backend
-        refresh_token = "test-refresh-bootstrap-internal"
-        monkeypatch.setattr(settings_module.settings, "admin_emails", auth_test_user["email"])
-        await _set_user_role(operational_store, auth_test_user["id"], "internal")
-        await _create_refresh_session(operational_store, auth_test_user["id"], refresh_token)
-
-        response = await auth_app_client.post(
-            "/auth/refresh",
-            cookies={"refresh_token": refresh_token},
-        )
-
-        assert response.status_code == 200
-        assert await _get_user_role(operational_store, auth_test_user["id"]) == "internal"
-
-        me_response = await auth_app_client.get(
-            "/user/me",
-            headers={"Authorization": f"Bearer {response.json()['access_token']}"},
-        )
-        assert me_response.status_code == 200
-        assert me_response.json()["role"] == "internal"
-        assert me_response.json()["is_admin"] is False
+        assert me_response.json()["role"] == role_after
+        assert me_response.json()["is_admin"] is (role_after == "admin")
 
 
 class TestEmailVerification:

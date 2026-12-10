@@ -63,38 +63,30 @@ class TestSignupAllowlist:
         assert await _user_status(op_store, signup_data["email"]) == "active"
 
     @pytest.mark.asyncio
-    async def test_exact_match_auto_approves(
+    @pytest.mark.parametrize(
+        ("is_wildcard", "email"),
+        [
+            pytest.param(False, "bob@trusted-corp.io", id="exact-match"),
+            pytest.param(True, "carol@team.trusted-corp.io", id="wildcard-match"),
+        ],
+    )
+    async def test_a_listed_domain_auto_approves(
         self,
         auth_app_client: AsyncClient,
         auth_app_services,
         clean_auth_tables,
         mock_email_service,
+        is_wildcard: bool,
+        email: str,
     ):
         op_store = auth_app_services.operational_store
-        await _add_domain(op_store, "trusted-corp.io", is_wildcard=False)
+        await _add_domain(op_store, "trusted-corp.io", is_wildcard=is_wildcard)
         invalidate_allowlist_cache()
 
-        signup_data = create_signup_request(email="bob@trusted-corp.io")
+        signup_data = create_signup_request(email=email)
         response = await auth_app_client.post("/auth/signup", json=signup_data)
         assert response.status_code == 201
-        assert await _user_status(op_store, "bob@trusted-corp.io") == "active"
-
-    @pytest.mark.asyncio
-    async def test_wildcard_match_auto_approves(
-        self,
-        auth_app_client: AsyncClient,
-        auth_app_services,
-        clean_auth_tables,
-        mock_email_service,
-    ):
-        op_store = auth_app_services.operational_store
-        await _add_domain(op_store, "trusted-corp.io", is_wildcard=True)
-        invalidate_allowlist_cache()
-
-        signup_data = create_signup_request(email="carol@team.trusted-corp.io")
-        response = await auth_app_client.post("/auth/signup", json=signup_data)
-        assert response.status_code == 201
-        assert await _user_status(op_store, "carol@team.trusted-corp.io") == "active"
+        assert await _user_status(op_store, email) == "active"
 
     @pytest.mark.asyncio
     async def test_non_listed_domain_pending_and_emails_admin(
