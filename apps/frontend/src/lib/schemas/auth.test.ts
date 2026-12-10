@@ -141,7 +141,8 @@ describe('auth schemas', () => {
 });
 
 describe('nicknames', () => {
-  const CHARACTERS_MESSAGE = 'Nickname cannot contain control characters or line breaks';
+  const CHARACTERS_MESSAGE =
+    'Nickname cannot contain control characters, line breaks or text-direction controls';
   const signup = (userName: string) =>
     signupSchema.safeParse({
       email: 'user@example.org',
@@ -187,7 +188,7 @@ describe('nicknames', () => {
     const { profileUpdateSchema: zhProfile } = createAuthSchemas(catalogTranslator(zhCN));
 
     expect(zhProfile.safeParse({ userName: 'ev\til' }).error?.issues[0]?.message).toBe(
-      '昵称不能包含控制字符或换行符',
+      '昵称不能包含控制字符、换行符或文字方向控制符',
     );
   });
 });

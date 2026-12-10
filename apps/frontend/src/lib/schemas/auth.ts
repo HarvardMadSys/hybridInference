@@ -65,7 +65,7 @@ export function createAuthSchemas(t: Translate) {
       (value) => !REFUSED_NAME_CHARACTER.test(value),
       t(
         'auth.validation.username_characters',
-        'Nickname cannot contain control characters or line breaks',
+        'Nickname cannot contain control characters, line breaks or text-direction controls',
       ),
     );
 

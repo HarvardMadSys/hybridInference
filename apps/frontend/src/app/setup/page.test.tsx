@@ -276,7 +276,9 @@ describe('step 1: create administrator', () => {
       ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText('A nickname has 2–50 characters, and no control characters or line breaks.'),
+      screen.getByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
     ).toBeInTheDocument();
     expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
     expect(screen.getByText('Passwords do not match.')).toBeInTheDocument();
@@ -294,7 +296,7 @@ describe('step 1: create administrator', () => {
 
     expect(
       await screen.findByText(
-        'A nickname has 2–50 characters, and no control characters or line breaks.',
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
       ),
     ).toBeInTheDocument();
     expect(createSetupAdmin).not.toHaveBeenCalled();

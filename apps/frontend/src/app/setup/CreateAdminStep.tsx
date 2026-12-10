@@ -31,7 +31,8 @@ const FIELD_RULES = {
   setupCode: `A setup code has ${SETUP_CODE_LENGTH} letters and digits, like ABCD-EFGH-JKLM.`,
   loginName:
     'Use 3–32 lowercase letters, digits, dots, underscores or hyphens, starting with a lowercase letter or digit.',
-  displayName: 'A nickname has 2–50 characters, and no control characters or line breaks.',
+  displayName:
+    'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
   password: 'Use at least 8 characters, with an uppercase letter, a lowercase letter and a number.',
 } as const;
 
