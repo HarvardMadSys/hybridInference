@@ -29,28 +29,26 @@ def rt(mock_store):
 
 
 class TestCoerce:
-    def test_bool_true_values(self, rt):
-        assert rt._coerce("true", "bool") is True
-        assert rt._coerce("True", "bool") is True
-        assert rt._coerce("1", "bool") is True
-        assert rt._coerce("yes", "bool") is True
-
-    def test_bool_false_values(self, rt):
-        assert rt._coerce("false", "bool") is False
-        assert rt._coerce("0", "bool") is False
-        assert rt._coerce("no", "bool") is False
-
-    def test_int(self, rt):
-        assert rt._coerce("42", "int") == 42
-
-    def test_float(self, rt):
-        assert rt._coerce("3.14", "float") == 3.14
-
-    def test_str(self, rt):
-        assert rt._coerce("hello", "str") == "hello"
-
-    def test_none(self, rt):
-        assert rt._coerce(None, "bool") is None
+    @pytest.mark.parametrize(
+        ("raw", "value_type", "expected"),
+        [
+            pytest.param("true", "bool", True, id="bool-true"),
+            pytest.param("True", "bool", True, id="bool-true-capitalized"),
+            pytest.param("1", "bool", True, id="bool-one"),
+            pytest.param("yes", "bool", True, id="bool-yes"),
+            pytest.param("false", "bool", False, id="bool-false"),
+            pytest.param("0", "bool", False, id="bool-zero"),
+            pytest.param("no", "bool", False, id="bool-no"),
+            pytest.param("42", "int", 42, id="int"),
+            pytest.param("3.14", "float", 3.14, id="float"),
+            pytest.param("hello", "str", "hello", id="str"),
+            pytest.param(None, "bool", None, id="none"),
+        ],
+    )
+    def test_coerce(self, rt, raw, value_type, expected):
+        value = rt._coerce(raw, value_type)
+        assert value == expected
+        assert type(value) is type(expected)
 
 
 class TestFallback:

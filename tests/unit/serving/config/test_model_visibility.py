@@ -14,11 +14,20 @@ class _Store:
 
 
 @pytest.mark.asyncio
-async def test_invalidate_model_forces_fresh_read():
+@pytest.mark.parametrize(
+    ("fresh_row", "expected"),
+    [
+        pytest.param(
+            {"model_id": "glm-4.7", "required_role": "admin"}, "admin", id="changed-override"
+        ),
+        pytest.param(None, "internal", id="missing-override-returns-default"),
+    ],
+)
+async def test_invalidate_model_forces_fresh_read(fresh_row, expected):
     store = _Store()
     store.get_model_visibility_override.side_effect = [
         {"model_id": "glm-4.7", "required_role": "free"},
-        {"model_id": "glm-4.7", "required_role": "admin"},
+        fresh_row,
     ]
     resolver = ModelVisibilityResolver(store, ttl=30.0)
 
@@ -27,24 +36,7 @@ async def test_invalidate_model_forces_fresh_read():
     second = await resolver.get_effective_required_role("glm-4.7", "internal")
 
     assert first == "free"
-    assert second == "admin"
-
-
-@pytest.mark.asyncio
-async def test_missing_override_after_invalidation_returns_default_again():
-    store = _Store()
-    store.get_model_visibility_override.side_effect = [
-        {"model_id": "glm-4.7", "required_role": "free"},
-        None,
-    ]
-    resolver = ModelVisibilityResolver(store, ttl=30.0)
-
-    first = await resolver.get_effective_required_role("glm-4.7", "internal")
-    resolver.invalidate_model("glm-4.7")
-    second = await resolver.get_effective_required_role("glm-4.7", "internal")
-
-    assert first == "free"
-    assert second == "internal"
+    assert second == expected
 
 
 @pytest.mark.asyncio

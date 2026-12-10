@@ -35,11 +35,6 @@ def test_trusted_direct_client_networks_parse():
     )
 
 
-def test_trusted_direct_client_networks_invalid_cidr_fails():
-    with pytest.raises(ValueError, match="trusted_direct_client_networks entry"):
-        Settings(trusted_direct_client_networks="not-a-cidr")
-
-
 def test_forwarding_trust_flags_are_typed_settings():
     s = Settings(
         trust_proxy_headers=True,
@@ -72,26 +67,25 @@ def test_x_real_ip_trust_requires_master_switch():
         Settings(trust_x_real_ip=True)
 
 
-def test_trusted_proxies_invalid_cidr_fails():
-    with pytest.raises(ValueError, match="trusted_proxies entry"):
-        Settings(trusted_proxies="not-a-cidr")
-
-
-def test_trusted_proxies_unaligned_network_fails():
-    """A host address must not silently widen an authorized proxy range."""
-    with pytest.raises(ValueError, match="trusted_proxies entry"):
-        Settings(trusted_proxies="172.19.0.2/24")
-
-
-def test_trusted_cloudflare_invalid_cidr_fails():
-    with pytest.raises(ValueError, match="trusted_cloudflare_networks entry"):
-        Settings(trusted_cloudflare_networks="not-a-cidr")
-
-
-def test_trusted_cloudflare_unaligned_network_fails():
-    """A host address must not silently widen Cloudflare authorization."""
-    with pytest.raises(ValueError, match="trusted_cloudflare_networks entry"):
-        Settings(trusted_cloudflare_networks="172.19.0.2/24")
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("trusted_proxies", "not-a-cidr", id="proxies-invalid-cidr"),
+        # A host address must not silently widen an authorized proxy range.
+        pytest.param("trusted_proxies", "172.19.0.2/24", id="proxies-unaligned-network"),
+        pytest.param("trusted_cloudflare_networks", "not-a-cidr", id="cloudflare-invalid-cidr"),
+        # A host address must not silently widen Cloudflare authorization.
+        pytest.param(
+            "trusted_cloudflare_networks", "172.19.0.2/24", id="cloudflare-unaligned-network"
+        ),
+        pytest.param(
+            "trusted_direct_client_networks", "not-a-cidr", id="direct-client-invalid-cidr"
+        ),
+    ],
+)
+def test_an_invalid_network_entry_fails(field, value):
+    with pytest.raises(ValueError, match=f"{field} entry"):
+        Settings(**{field: value})
 
 
 def test_trusted_proxies_env_var_with_whitespace(monkeypatch):
