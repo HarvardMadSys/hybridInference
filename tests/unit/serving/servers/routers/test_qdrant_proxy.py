@@ -1981,6 +1981,14 @@ def _removals(mock_logger, lines: tuple[str, ...] = _REMOVAL_LINES) -> list[tupl
     ]
 
 
+def _never_sent(why: str) -> aiohttp.ClientError:
+    """What aiohttp raises for a request it never sent: no connection made, or none came in time."""
+    if why == "no-connection":
+        no_connection = SimpleNamespace(host="qdrant", port=6333, ssl=True)
+        return aiohttp.ClientConnectorError(no_connection, ConnectionRefusedError(111, "no"))
+    return aiohttp.ConnectionTimeoutError("Connection timeout to host http://qdrant:6333")
+
+
 class TestUnconfirmedCreates:
     """A create Qdrant answered with an error, or not in time, may have been made all the same.
 
@@ -2204,6 +2212,32 @@ class TestUnconfirmedCreates:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("why", ["no-connection", "no-connection-in-time"])
+    async def test_a_create_qdrant_never_got_is_not_checked(
+        self, client: AsyncClient, mock_upstream, monkeypatch, why: str
+    ):
+        """A create never sent made nothing: no read, no delete, nothing to remember."""
+        answer = mock_upstream.request
+
+        async def unsent(method, url, **kwargs):
+            if method == "PUT":
+                raise _never_sent(why)
+            return await answer(method, url, **kwargs)
+
+        monkeypatch.setattr(mock_upstream, "request", unsent)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await client.put("/v1/qdrant/collections/ws-1", json=IDE_COLLECTION)
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", "/collections")
+        ]
+        assert _unconfirmed_outcomes(mock_logger) == []
+        assert _removals(mock_logger) == []
+        assert qdrant_proxy._unconfirmed_removals == {}
+
+    @pytest.mark.asyncio
     async def test_over_the_wire_a_create_answered_too_late_is_checked_and_kept(
         self, client: AsyncClient, over_tcp: FakeQdrant, monkeypatch
     ):
@@ -2306,6 +2340,64 @@ class TestRemovals:
         assert len(reached) == (0 if answer == "not-sent" else 1)
         assert _removals(mock_logger) == logged
         assert (name in mock_upstream.collections) is stays
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("what", ["collection", "index"])
+    async def test_a_removal_that_found_no_connection_in_time_was_never_sent(
+        self, over_tcp: FakeQdrant, monkeypatch, what: str
+    ):
+        """The gateway's own HTTP client has no connection free: Qdrant never gets the delete.
+
+        Waiting for a connection is bounded apart from the whole request
+        (``_UPSTREAM_CONNECT_TIMEOUT_S``), so the delete fails as one never
+        sent, and is logged as not done, not as one Qdrant may still apply.
+        """
+        import serving.http
+        from serving.config.settings import get_settings
+        from serving.http import AsyncHTTPClient
+
+        # One connection in the pool, held by a request Qdrant is slow to answer.
+        monkeypatch.setattr(serving.http, "upstream_connection_limit", lambda: 1)
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_CONNECT_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(qdrant_proxy, "_UPSTREAM_TIMEOUT_S", 5)
+        name = _scoped("ws-1")
+        over_tcp.add_collection(
+            name, strict_mode=STRICT_MODE, payload_schema={"path": {"data_type": "keyword"}}
+        )
+        base_url = get_settings().qdrant_base_url
+        http = AsyncHTTPClient.shared()
+        taken, answered = asyncio.Event(), asyncio.Event()
+        answer = over_tcp.request
+
+        async def slow(method, url, **kwargs):
+            if url.endswith("/slow"):
+                taken.set()
+                await answered.wait()
+            return await answer(method, url, **kwargs)
+
+        monkeypatch.setattr(over_tcp, "request", slow)
+        holder = asyncio.create_task(http.request("GET", f"{base_url}/slow"))
+        await taken.wait()
+        try:
+            with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+                if what == "collection":
+                    await qdrant_proxy._delete_collection(
+                        http, base_url, {}, name, TEST_USER_ID, "request-1"
+                    )
+                else:
+                    await qdrant_proxy._drop_index(
+                        http, base_url, {}, name, "path", TEST_USER_ID, "request-1"
+                    )
+        finally:
+            answered.set()
+            await holder
+
+        lines = _REMOVAL_LINES if what == "collection" else _DROP_LINES
+        assert _removals(mock_logger, lines) == [("error", lines[1])]
+        assert mock_logger.error.call_args.kwargs["extra"]["upstream_status"] == 0
+        assert [r["method"] for r in over_tcp.requests] == ["GET"]
+        assert "path" in over_tcp.collections[name]["payload_schema"]
+        assert qdrant_proxy._unconfirmed_removals == {}
 
 
 class TestNamesStillBeingRemoved:
@@ -3728,6 +3820,33 @@ class TestUnconfirmedIndexes:
             ("GET", f"/collections/{name}"),
             ("PUT", f"/collections/{name}/index"),
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("why", ["no-connection", "no-connection-in-time"])
+    async def test_an_index_create_qdrant_never_got_is_not_checked(
+        self, client: AsyncClient, mock_upstream, monkeypatch, why: str
+    ):
+        """An index create never sent made nothing: no read, no drop, nothing to remember."""
+        name = _scoped("mine")
+        answer = mock_upstream.request
+
+        async def unsent(method, url, **kwargs):
+            if method == "PUT":
+                raise _never_sent(why)
+            return await answer(method, url, **kwargs)
+
+        monkeypatch.setattr(mock_upstream, "request", unsent)
+
+        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
+            resp = await self._index(client, "path")
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert [(r["method"], r["path"]) for r in mock_upstream.requests] == [
+            ("GET", f"/collections/{name}")
+        ]
+        assert _index_outcomes(mock_logger) == []
+        assert _removals(mock_logger, _DROP_LINES) == []
+        assert qdrant_proxy._unconfirmed_removals == {}
 
     @pytest.mark.asyncio
     async def test_an_index_create_cut_short_is_not_kept(self, mock_upstream):

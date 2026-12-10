@@ -206,6 +206,13 @@ MAX_FIELD_NAME_LENGTH = 256
 #: Qdrant for is held to it, so Qdrant does not work on after the proxy gave up.
 _UPSTREAM_TIMEOUT_S = 30
 
+#: How long, of that, the proxy waits for a connection to Qdrant: for a pooled
+#: one to come free, or a new one to be made. A request still waiting when it
+#: runs out has not been sent, and fails as one Qdrant never got
+#: (``aiohttp.ConnectionTimeoutError``, :data:`_NOT_SENT`, which says when an
+#: earlier attempt may have been) rather than as one Qdrant may have taken.
+_UPSTREAM_CONNECT_TIMEOUT_S = 10
+
 #: Most removals of one account's collections and payload indexes that this
 #: process may have sent without Qdrant confirming them
 #: (:data:`_unconfirmed_removals`). Past it, the account creates no collection
@@ -919,7 +926,9 @@ async def _upstream(
         url=url,
         data=data,
         headers=dict(headers),
-        timeout=aiohttp.ClientTimeout(total=_UPSTREAM_TIMEOUT_S),
+        timeout=aiohttp.ClientTimeout(
+            total=_UPSTREAM_TIMEOUT_S, connect=_UPSTREAM_CONNECT_TIMEOUT_S
+        ),
         max_body_bytes=MAX_RESPONSE_BYTES,
     )
 
@@ -1060,7 +1069,15 @@ def _collection_limit_reached() -> HTTPException:
 _NO_ANSWER = (aiohttp.ClientError, TimeoutError)
 
 #: Of :data:`_NO_ANSWER`, what is raised before the request reached Qdrant: no
-#: connection was made, so Qdrant never took it.
+#: connection was made, or none came free in time
+#: (:data:`_UPSTREAM_CONNECT_TIMEOUT_S`), so Qdrant never took it -- but for
+#: one case the proxy cannot tell apart. The HTTP client (aiohttp) sends a PUT
+#: or a DELETE a second time, on another connection, when the one it sent it
+#: on is closed, or fails, before the answer; if that second connection is
+#: not made, one of these is raised, although the first attempt may have
+#: reached Qdrant. That takes Qdrant dropping a connection in the middle of a
+#: request and then taking no new one, as it may while it restarts, which no
+#: tenant can bring about.
 _NOT_SENT = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 
 
@@ -1127,10 +1144,13 @@ async def _remove(client: Any, url: str, headers: Mapping[str, str]) -> tuple[bo
     """Send the proxy's own DELETE of *url*: whether Qdrant removed what it names, and the status.
 
     True for a 2xx, or a 404: nothing is there. False when Qdrant refused the
-    delete (another 4xx) or never got it. None when it may still be applied:
-    Qdrant took it and did not answer in time, or answered with a 5xx -- a
-    distributed Qdrant answers a delete whose commit it stopped waiting for
-    with a 500, and applies it all the same. The status is 0 for no answer.
+    delete (another 4xx) or, as far as the proxy can tell, never got it: no
+    connection was made, or none came free in time (:data:`_NOT_SENT`, which
+    says when an earlier attempt may have reached Qdrant all the same). None
+    when it may still be applied: Qdrant took it and did not answer in time,
+    or answered with a 5xx -- a distributed Qdrant answers a delete whose
+    commit it stopped waiting for with a 500, and applies it all the same. The
+    status is 0 for no answer.
     """
     try:
         status, _, _ = await _upstream(client, "DELETE", url, _key_only(headers))
@@ -1279,7 +1299,13 @@ async def _create_collection(
     Qdrant did not bound it, or the account went past its share -- is deleted
     again, as is one whose create was cut short before it was checked. After a
     2xx the request is then refused; after an error the client gets that
-    error, or a 502 for no answer, whatever the check found.
+    error, or a 502 for no answer, whatever the check found. A create that
+    never reached Qdrant (no connection was made, or none came free in time)
+    made nothing, and is not checked. The proxy cannot tell it from a create
+    the HTTP client tried twice: the first attempt reached Qdrant, which
+    closed the connection before answering, and the second found no
+    connection (:data:`_NOT_SENT`). Such a create, which may have been
+    applied, is not checked either.
 
     After an error, a collection that is not there yet is deleted as well, and
     so is one of a name the process was still deleting, whether there or not
@@ -1321,6 +1347,10 @@ async def _create_collection(
         try:
             try:
                 status, body, content_type = await send()
+            except _NOT_SENT:
+                # Never reached Qdrant: nothing was made.
+                made = False
+                raise
             except _NO_ANSWER:
                 # No answer is no refusal: kept or deleted there, not again below.
                 if made:
@@ -1529,6 +1559,9 @@ async def _create_payload_index(
     field the process was still dropping is dropped unread; the client gets
     Qdrant's error, or a 502 for no answer. An index that cannot be read back,
     or whose create was cut short before it was checked, is dropped as well.
+    A create that never reached Qdrant made nothing, and is not checked; nor,
+    as for a collection, is one whose first attempt reached Qdrant and whose
+    second found no connection (:data:`_NOT_SENT`).
 
     A create for a field indexed already is forwarded and not read back: the
     field is counted already, and a read cannot tell the index it had from
@@ -1555,6 +1588,10 @@ async def _create_payload_index(
         try:
             try:
                 status, body, content_type = await send()
+            except _NOT_SENT:
+                # Never reached Qdrant: nothing was made.
+                made = False
+                raise
             except _NO_ANSWER:
                 # No answer is no refusal: kept or dropped there, not again below.
                 if made:

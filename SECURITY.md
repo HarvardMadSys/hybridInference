@@ -223,7 +223,8 @@ instance hold (the limits are constants in
   is counted already.
 
 A delete or drop the proxy sends to undo a create can fail. One Qdrant
-refused, or never got (no connection was made), is logged as an error,
+refused, or never got as far as the proxy can tell (no connection was made,
+or none came free within 10 seconds), is logged as an error,
 `qdrant_proxy collection_not_removed` or
 `qdrant_proxy payload_index_not_removed`: the collection or index stays, and
 can take the account past its share. One Qdrant answered with a 5xx, or not
