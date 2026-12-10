@@ -52,7 +52,7 @@ function page(id: string, hasMore = false): ConsoleBatchPage {
     request_counts: { total: 1, completed: 1, failed: 0 },
     cancelled: 0,
     expired: 0,
-    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, cached_input_tokens: 0 },
     cost_usd: 0,
     cost_unknown_attempts: 0,
     created_at: 1,
@@ -130,6 +130,8 @@ describe('Batch usage', () => {
     prompt_tokens: 12_900_000,
     completion_tokens: 4_200,
     unknown_cost_attempts: 1066,
+    cached_tokens: 0,
+    cache_unrecorded_batches: 0,
   };
   const empty = { object: 'list', data: [], has_more: false, last_id: null } as ConsoleBatchPage;
 
@@ -181,20 +183,6 @@ describe('Batch usage', () => {
     ).not.toBeNull();
     expect(tile('Tokens')?.textContent).toContain('12.9M');
     expect(tile('Known cost')?.textContent).toContain('+ 1,066 unpriced attempts');
-  });
-
-  it('keeps expired requests in failed for a gateway that does not report them', async () => {
-    const { expired: _omitted, ...older } = usage;
-    vi.mocked(getBatchSummary).mockResolvedValue({
-      users: [{ ...older, user_id: 'owner-1', last_created_at: 1 }],
-      totals: older,
-    });
-    vi.mocked(listAllBatches).mockResolvedValue(empty);
-    render(<BatchesTab />);
-
-    const row = await screen.findByTestId('usage-owner-1');
-    expect(row.textContent).toContain('1,200 failed');
-    expect(row.textContent).not.toContain('expired');
   });
 
   it('lists only the selected user, and every user again on a second select', async () => {
@@ -337,22 +325,6 @@ describe('Owner names and cached input', () => {
     expect(row.textContent).toContain('Ada');
     expect(row.textContent).toContain('old-batch-owner');
     expect(row.textContent).toContain('Cached: not recorded');
-  });
-
-  it('shows nothing about caching for a gateway that does not report it', async () => {
-    const { cached_tokens: _c, cache_unrecorded_batches: _u, ...older } = usage;
-    vi.mocked(getBatchSummary).mockResolvedValue({
-      users: [{ ...older, user_id: 'u-1', last_created_at: 1 }],
-      totals: older,
-    });
-    vi.mocked(listAllBatches).mockResolvedValue(page('any-batch'));
-    render(<BatchesTab />);
-
-    const user = await screen.findByTestId('usage-u-1');
-    expect(user.textContent).not.toContain('cached');
-    expect(within(user).getByRole('button', { name: 'u-1' })).not.toBeNull();
-    const row = await screen.findByTestId('batch-any-batch');
-    expect(row.textContent).not.toMatch(/cached/i);
   });
 });
 

@@ -142,9 +142,9 @@ export interface PendingSsoLink {
    * account a member, which signs in through single sign-on only and loses
    * its password. The gateway answers for the provider alone, because this is
    * read before the owner signs in; a platform administrator keeps its
-   * password. Absent from an older gateway.
+   * password.
    */
-  sso_only_after_link?: boolean;
+  sso_only_after_link: boolean;
 }
 
 /**
@@ -217,9 +217,9 @@ export interface SsoIdentities {
   /**
    * The connection of an organization that this account could link, when
    * linking would leave it with single sign-on only: its password is then
-   * removed. `null` for every other account, and absent from an older gateway.
+   * removed. `null` for every other account.
    */
-  sso_only_provider?: SsoProviderRef | null;
+  sso_only_provider: SsoProviderRef | null;
 }
 
 /** The identities that can sign in to the signed-in account, and what linking one would do. */

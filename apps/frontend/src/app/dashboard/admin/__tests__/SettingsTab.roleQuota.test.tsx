@@ -110,6 +110,7 @@ const cnyQuotaSetting = {
   min_amount: 0,
   max: null,
   max_amount: null,
+  security_relevant: false,
 };
 
 /** The harness renders the page; the runtime's accounting unit comes from the state above. */

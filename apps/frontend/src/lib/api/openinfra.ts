@@ -228,8 +228,8 @@ export interface OpenInfraDashboard {
   sglang: OpenInfraEngine[];
   served: { hour: ServedBucket; day: ServedBucket; servers: ServedServer[] };
   requests: OpenInfraRequestEvent[];
-  /** Each engine's request shape over the last `window_ms`. Absent from an older gateway. */
-  request_shape?: { window_ms: number; servers: OpenInfraRequestShape[] };
+  /** Each engine's request shape over the last `window_ms`. */
+  request_shape: { window_ms: number; servers: OpenInfraRequestShape[] };
 }
 
 /**

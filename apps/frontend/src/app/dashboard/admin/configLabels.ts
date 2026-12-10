@@ -258,10 +258,9 @@ const PROVIDER_SETTING = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*?)_(API_KEY|BASE_URL)$/
  * one known only by its variable's name.
  */
 export function configLabel(
-  entry: Pick<ConfigEntry, 'key' | 'category'> & { origin?: ConfigEntry['origin'] },
+  entry: Pick<ConfigEntry, 'key' | 'category' | 'origin'>,
 ): string | undefined {
-  // An older backend says nothing of an entry's origin: its entries are built in.
-  if (entry.origin !== undefined && entry.origin !== 'static') return undefined;
+  if (entry.origin !== 'static') return undefined;
   // The email card's own names, for a backend whose email is listed as fields.
   if (entry.category === EMAIL_CATEGORY) {
     if (entry.key === EMAIL_PROVIDER_KEY) return 'Delivery service';

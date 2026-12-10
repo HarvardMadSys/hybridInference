@@ -46,6 +46,8 @@ function alertType(overrides: Partial<AlertTypeMute> = {}): AlertTypeMute {
     muted_until: null,
     muted_by: null,
     muted_at: null,
+    max_mute_seconds: null,
+    mute_needs_confirmation: false,
     ...overrides,
   };
 }

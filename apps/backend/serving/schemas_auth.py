@@ -515,9 +515,6 @@ class APIKeyResponse(BaseModel):
 class APIKeyListItem(MoneyResponse):
     """Single API key record for the current user."""
 
-    #: Always null: the listing never carries a full key. One saved key is
-    #: shown through ``POST /user/api-keys/{key_prefix}/reveal`` instead.
-    api_key: str | None = None
     key_prefix: str
     key_masked: str
     #: Whether the key's full value is saved, so that its owner can reveal it.

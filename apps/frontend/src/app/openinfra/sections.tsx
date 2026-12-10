@@ -553,13 +553,11 @@ export function EngineCards({
 
 /**
  * The shape of each engine's requests over the last hour or so: the tokens one
- * reads, reuses from cache and writes, as a mean and three percentiles. A
- * gateway that sends no shape gets no card.
+ * reads, reuses from cache and writes, as a mean and three percentiles.
  */
 export function RequestShape({ view, f }: { view: DashboardView; f: InfraFormat }) {
   const { t } = f;
   const shape = view.request_shape;
-  if (!shape) return null;
   const names = new Map(view.sglang.map((s) => [s.id, s.name || s.id]));
   // The engines of the view, in its order; an engine that left it has no row.
   const rows = shape.servers.filter((s) => names.has(s.server_id));

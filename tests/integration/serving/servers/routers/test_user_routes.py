@@ -216,7 +216,7 @@ class TestAPIKeyManagement:
         assert len(data["keys"]) == 2
         assert data["keys"][0]["status"] == "active"
         assert data["keys"][1]["status"] == "revoked"
-        assert data["keys"][1]["api_key"] is None
+        assert "api_key" not in data["keys"][1]
         assert "key_masked" in data["keys"][0]
         assert "*" in data["keys"][0]["key_masked"]
 
@@ -238,7 +238,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "active"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is True
         assert created["api_key"] not in response.text
 
@@ -277,7 +277,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "revoked"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is True
         assert "*" in keys[0]["key_masked"]
         revealed = await auth_app_client.post(
@@ -313,7 +313,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "active"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is False
         assert "*" in keys[0]["key_masked"]
 

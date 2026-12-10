@@ -63,7 +63,7 @@ function settingLabel(key: string): string {
 
 const isQuotaSetting = (setting: RuntimeSettingItem) => setting.key.startsWith('user_daily_quota_');
 
-/** The unit a role quota is edited and sent in: the ledger's, USD from an older gateway. */
+/** The unit a role quota is edited and sent in: the ledger's; a USD ledger names none. */
 const quotaCurrency = (setting: RuntimeSettingItem): LedgerCurrency =>
   setting.currency === 'CNY' ? 'CNY' : 'USD';
 

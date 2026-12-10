@@ -14,9 +14,8 @@ import { TWO_FACTOR_ANCHOR } from './TwoFactorSettings';
  * so the pages are not mounted until it has given one: they would load into a
  * wall of refusals. An account with no authenticator is sent to add one.
  *
- * A status that cannot be read (a gateway older than this console) opens the
- * pages as before; the gateway's own check is what decides, and a refused
- * request still raises the console's code prompt.
+ * A status that cannot be read opens the pages: the gateway's own check is
+ * what decides, and a refused request still raises the console's code prompt.
  *
  * Not translated: administration is in English throughout.
  */

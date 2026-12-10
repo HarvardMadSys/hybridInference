@@ -91,7 +91,7 @@ async def test_lists_the_accounts_projects_and_masked_keys(client, op_store):
     assert key["key_masked"] != key["key_prefix"]
     # An administrator never gets a way to reveal the owner's saved key.
     assert key["revealable"] is False
-    assert key["api_key"] is None
+    assert "api_key" not in key
     assert "ciphertext" not in response.text
     op_store.list_projects.assert_awaited_once_with("user-1")
     op_store.list_account_keys.assert_awaited_once_with("user-1")

@@ -187,11 +187,9 @@ export function UsageStats(): JSX.Element {
   // Null when no request in the period reported a reasoning count (a native
   // Anthropic upstream never does), which is not the same as a reported 0.
   const reasoningTokens = stats?.usage.reasoning_tokens;
-  const reasoningKnown = stats?.usage.reasoning_tokens_known_requests;
+  const reasoningKnown = stats?.usage.reasoning_tokens_known_requests ?? 0;
   const reasoningUnreported = reasoningTokens == null && requests > 0;
-  // An older backend sends no count of reporting requests; read its sum as complete.
-  const reasoningPartial =
-    reasoningTokens != null && reasoningKnown != null && reasoningKnown < requests;
+  const reasoningPartial = reasoningTokens != null && reasoningKnown < requests;
   // Cache reads are a subset of input tokens; clamp in case a provider
   // reports them outside the prompt count.
   const cacheReadShare = share(cacheReadTokens, promptTokens);

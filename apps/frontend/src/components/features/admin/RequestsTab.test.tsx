@@ -47,6 +47,7 @@ function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRece
     latency_ms: 1200,
     prompt_tokens: 100,
     completion_tokens: 50,
+    batch_job_id: null,
     ...overrides,
   };
 }
@@ -109,6 +110,7 @@ describe('RequestsTab row expansion', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestContent).mockResolvedValue({
       prompt: 'hello world',
@@ -120,6 +122,8 @@ describe('RequestsTab row expansion', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -277,6 +281,7 @@ describe('RequestsTab session labelling', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestContent).mockResolvedValue({
       prompt: 'hello world',
@@ -306,6 +311,8 @@ describe('RequestsTab session labelling', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -434,6 +441,8 @@ describe('RequestsTab session labelling', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     render(<RequestsTab />);
 
@@ -468,10 +477,15 @@ describe('RequestsTab client disconnect classification', () => {
               error_count: 3,
               client_disconnect_count: 17,
               avg_latency_ms: 950,
+              batch_request_count: 0,
+              batch_error_count: 0,
             },
           ],
+          batch_requests: 0,
+          batch_error_requests: 0,
         },
       ],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestContent).mockResolvedValue({
       prompt: 'hello world',
@@ -505,6 +519,8 @@ describe('RequestsTab client disconnect classification', () => {
       total: 2,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -610,6 +626,8 @@ describe('RequestsTab client disconnect classification', () => {
       total: 2,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     render(<RequestsTab />);
 
@@ -645,6 +663,7 @@ describe('RequestsTab credential state', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -664,6 +683,8 @@ describe('RequestsTab credential state', () => {
       total: requests.length,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   }
 
@@ -754,6 +775,7 @@ describe('RequestsTab total and paging', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -773,6 +795,8 @@ describe('RequestsTab total and paging', () => {
       total: 50,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
       ...page,
     });
   }
@@ -855,6 +879,7 @@ describe('RequestsTab sources', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -885,6 +910,8 @@ describe('RequestsTab sources', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -991,6 +1018,8 @@ describe('RequestsTab sources', () => {
       total: 0,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     render(<RequestsTab source="batch" />);
 
@@ -1005,9 +1034,9 @@ describe('RequestsTab volume by source', () => {
     start: '2026-06-30T11:00:00.000Z',
     end: '2026-06-30T12:00:00.000Z',
   };
-  const metrics = (source?: 'interactive') => ({
+  const metrics = () => ({
     generated_at: '2026-06-30T12:30:00.000Z',
-    ...(source ? { source } : {}),
+    source: 'interactive' as const,
     windows: [
       {
         key: '1d',
@@ -1049,7 +1078,7 @@ describe('RequestsTab volume by source', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getRequestMetrics).mockResolvedValue(metrics('interactive'));
+    vi.mocked(getRequestMetrics).mockResolvedValue(metrics());
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       days: 1,
@@ -1068,6 +1097,8 @@ describe('RequestsTab volume by source', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -1130,7 +1161,7 @@ describe('RequestsTab volume by source', () => {
   });
 
   it('keeps an error-heavy bar red instead of the neutral ink', async () => {
-    const base = metrics('interactive');
+    const base = metrics();
     vi.mocked(getRequestMetrics).mockResolvedValue({
       ...base,
       windows: [
@@ -1159,14 +1190,6 @@ describe('RequestsTab volume by source', () => {
     const segment = bar.querySelector('[data-segment="interactive"]') as HTMLElement;
     expect(segment).toHaveClass('bg-red-400');
     expect(segment).not.toHaveClass('request-volume-ink');
-  });
-
-  it("keeps an older gateway's bars plain: it counts every request and ignores a stretch", async () => {
-    vi.mocked(getRequestMetrics).mockResolvedValue(metrics());
-    render(<RequestsTab />);
-
-    expect(await screen.findByText(/batch requests included/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^List the requests of / })).toBeNull();
   });
 
   it('opens the batch list on the stretch the address names', async () => {
@@ -1198,6 +1221,7 @@ describe('RequestsTab research export', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -1217,6 +1241,8 @@ describe('RequestsTab research export', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     vi.mocked(exportRequests).mockResolvedValue(undefined);
   });

@@ -74,10 +74,13 @@ const runtimeDocument = {
     rag: false,
   },
   branding: runtimeBranding,
+  setup: { required: false },
+  configuration: { incomplete: false },
+  accounting: { currency: 'USD' },
 };
 
 describe('resolveRuntimeSiteConfig', () => {
-  it('reads a phone-input policy without requiring it from older backends', () => {
+  it('reads a phone-input policy only while the gateway publishes one', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).phoneAuthPolicy).toBeUndefined();
     expect(
       resolveRuntimeSiteConfig({
@@ -94,7 +97,7 @@ describe('resolveRuntimeSiteConfig', () => {
   });
 
   it('offers single sign-on only when the gateway publishes the block', () => {
-    // An older gateway, or one with no provider enabled, sends no key at all.
+    // A gateway with no provider enabled sends no key at all.
     expect(resolveRuntimeSiteConfig(runtimeDocument).sso).toEqual({ enabled: false });
     expect(resolveRuntimeSiteConfig({ ...runtimeDocument, sso: null }).sso).toEqual({
       enabled: false,
@@ -376,19 +379,6 @@ describe('resolveRuntimeSiteConfig', () => {
     }
   });
 
-  it('keeps runtime branding when a document predates the nav link field', () => {
-    const { nav: _omitted, ...linksWithoutNav } = runtimeBranding.links;
-    const resolved = resolveRuntimeSiteConfig({
-      ...runtimeDocument,
-      branding: { ...runtimeBranding, links: linksWithoutNav },
-    });
-
-    // The whole document must survive an older backend, not fall back to the
-    // neutral build-time identity over one absent optional key.
-    expect(resolved.branding.navLinks).toEqual([]);
-    expect(resolved.branding.siteHost).toBe('runtime.example.test');
-  });
-
   it('rejects unusable nav links', () => {
     for (const nav of [
       [{ label: 'Runtime Project', url: 'javascript:alert(1)' }],
@@ -503,15 +493,7 @@ describe('first-run setup and configuration health', () => {
     });
   });
 
-  it('treats a gateway without them as set up and complete', () => {
-    expect(resolveRuntimeSiteConfig(runtimeDocument)).toMatchObject({
-      setup: { required: false },
-      configuration: { incomplete: false },
-    });
-    expect(
-      resolveRuntimeSiteConfig({ ...runtimeDocument, setup: null, configuration: null }),
-    ).toMatchObject({ setup: { required: false }, configuration: { incomplete: false } });
-
+  it('starts set up and complete until the gateway says otherwise', () => {
     expect(buildTimeSiteConfig.setup).toEqual({ required: false });
     expect(buildTimeSiteConfig.configuration).toEqual({ incomplete: false });
   });
@@ -530,8 +512,10 @@ describe('first-run setup and configuration health', () => {
   it.each([
     { setup: { required: 'yes' } },
     { setup: true },
+    { setup: null },
     { configuration: { incomplete: 1 } },
     { configuration: {} },
+    { configuration: null },
   ])('refuses a malformed state rather than guessing: %j', (state) => {
     expect(() => resolveRuntimeSiteConfig({ ...runtimeDocument, ...state })).toThrow(
       SiteConfigLoadError,
@@ -539,7 +523,7 @@ describe('first-run setup and configuration health', () => {
   });
 });
 
-it('reads the accounting currency while preserving older USD deployments', () => {
+it('reads the accounting currency', () => {
   expect(resolveRuntimeSiteConfig(runtimeDocument).accounting).toEqual({ currency: 'USD' });
   expect(
     resolveRuntimeSiteConfig({

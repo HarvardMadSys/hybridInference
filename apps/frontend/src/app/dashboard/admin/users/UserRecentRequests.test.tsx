@@ -30,6 +30,7 @@ function makeRequest(index: number): AdminRecentRequestItem {
     latency_ms: 1200,
     prompt_tokens: 100,
     completion_tokens: 50,
+    batch_job_id: null,
   };
 }
 
@@ -39,6 +40,8 @@ function mockPage(page: Partial<AdminRecentRequestsResponse>) {
     total: 25,
     limit: 25,
     offset: 0,
+    total_exact: true,
+    has_more: false,
     ...page,
   });
 }

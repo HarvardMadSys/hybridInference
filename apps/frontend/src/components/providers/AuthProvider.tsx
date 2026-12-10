@@ -84,7 +84,7 @@ export interface AuthUser {
   /**
    * The deployment asks for research consent and this account has not given
    * it: the console shows the research terms before its pages, Admin
-   * excepted, until it agrees or signs out. Absent from an older gateway.
+   * excepted, until it agrees or signs out.
    */
   research_consent_required?: boolean;
   /** When the account was created (ISO 8601), as `/user/me` says. */
@@ -237,9 +237,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           is_admin: me.is_admin,
           locale: me.locale ?? null,
           sso_reauth_provider: me.sso_reauth_provider ?? null,
-          organization: me.organization ?? null,
-          sso_only: me.sso_only ?? false,
-          research_consent_required: me.research_consent_required ?? false,
+          organization: me.organization,
+          sso_only: me.sso_only,
+          research_consent_required: me.research_consent_required,
           created_at: me.created_at,
         },
       });

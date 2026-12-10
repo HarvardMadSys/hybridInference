@@ -68,6 +68,8 @@ const WEEK: OrganizationOverview = {
       errors: 9,
       prompt_tokens: 1,
       completion_tokens: 1,
+      cached_tokens: 0,
+      total_tokens: 2,
       cost_usd: 32.87,
     },
     {
@@ -76,6 +78,8 @@ const WEEK: OrganizationOverview = {
       errors: 20,
       prompt_tokens: 1,
       completion_tokens: 1,
+      cached_tokens: 0,
+      total_tokens: 2,
       cost_usd: 49.92,
     },
     {
@@ -84,6 +88,8 @@ const WEEK: OrganizationOverview = {
       errors: 0,
       prompt_tokens: 1,
       completion_tokens: 1,
+      cached_tokens: 0,
+      total_tokens: 2,
       cost_usd: 0,
     },
   ],
@@ -277,7 +283,6 @@ describe('the organization overview', () => {
           completion_tokens: 30_000,
           cached_tokens: 8000,
         },
-        // A gateway that does not send the cached tokens yet.
         { ...WEEK.models[1], prompt_tokens: 5000, completion_tokens: 700 },
       ],
     });
@@ -310,6 +315,11 @@ describe('the organization overview', () => {
       cost_usd: cost,
       spent_month_usd: cost,
       monthly_limit_source: 'none' as const,
+      protected: false,
+      spent_today_usd: 0,
+      spent_7d_usd: 0,
+      spent_alltime_usd: 0,
+      spend_days: [],
     });
     answer({ ...WEEK, top_members: [member('Lei', 24.46, 982), member('An', 9.5, 120)] });
 

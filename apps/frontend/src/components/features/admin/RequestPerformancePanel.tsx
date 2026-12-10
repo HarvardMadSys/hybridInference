@@ -91,29 +91,18 @@ const STAT_LABELS = ['Mean', 'Median', 'P10', 'P90'] as const;
 const COLUMN_COUNT = 3 + METRIC_COLUMNS.length * STAT_LABELS.length;
 
 /** Mean / median / P10 / P90 cells for one metric of one served route. */
-function MetricCells({
-  dist,
-  kind,
-}: {
-  // Undefined when the gateway predates the metric.
-  dist: AdminRequestPerfDistribution | undefined;
-  kind: MetricKind;
-}) {
+function MetricCells({ dist, kind }: { dist: AdminRequestPerfDistribution; kind: MetricKind }) {
   // A group can have traffic but no measurable samples (e.g. every response
   // decoded in under the throughput floor), so render the whole metric as
   // undefined rather than four zeros.
   const values: Array<number | null> =
-    dist && dist.count > 0 ? [dist.mean, dist.p50, dist.p10, dist.p90] : [null, null, null, null];
+    dist.count > 0 ? [dist.mean, dist.p50, dist.p10, dist.p90] : [null, null, null, null];
   return (
     <>
       {values.map((value, index) => (
         <td
           key={index}
-          title={
-            dist && index === 0
-              ? `Measured on ${dist.count.toLocaleString()} request(s)`
-              : undefined
-          }
+          title={index === 0 ? `Measured on ${dist.count.toLocaleString()} request(s)` : undefined}
           className={`whitespace-nowrap px-2 py-2 text-right text-[11px] tabular-nums text-gray-700 ${
             index === 0 ? 'border-l border-gray-100' : ''
           }`}
@@ -142,14 +131,9 @@ function sampleSummary(group: AdminRequestPerfGroup): string {
   const parts = [
     `TTFT measured on ${group.ttft_ms.count.toLocaleString()}`,
     `decode throughput on ${group.decode_throughput_tps.count.toLocaleString()}`,
+    `token usage on ${group.prompt_tokens.count.toLocaleString()}`,
+    `cached tokens on ${group.cache_read_tokens.count.toLocaleString()}`,
   ];
-  // A gateway older than the request shape sends neither figure.
-  if (group.prompt_tokens) {
-    parts.push(
-      `token usage on ${group.prompt_tokens.count.toLocaleString()}`,
-      `cached tokens on ${(group.cache_read_tokens?.count ?? 0).toLocaleString()}`,
-    );
-  }
   return `${group.request_count.toLocaleString()} successful streaming request(s); ${parts.join(', ')}`;
 }
 

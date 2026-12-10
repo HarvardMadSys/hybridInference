@@ -120,8 +120,8 @@ export function UserRow({
   const rowHeight = compact ? 'h-10' : 'h-14';
   const edge = (id: ColumnId) => (groupStarts.has(id) ? 'border-l border-gray-100' : '');
   const cellBucket = todayCostBucket(today, pageMedianToday);
-  const input = user.usage_alltime_prompt_tokens ?? null;
-  const cacheRead = user.usage_alltime_cache_read_tokens ?? null;
+  const input = user.usage_alltime_prompt_tokens;
+  const cacheRead = user.usage_alltime_cache_read_tokens;
   const hitRatio = cacheHitRatio(cacheRead, input);
   const label = userAccountLabel(user);
   // The identity cell is sticky so it stays in view when the table scrolls
@@ -353,7 +353,7 @@ export function UserRow({
       )}
       {visible.has('output') && (
         <TokenTotalCell
-          value={user.usage_alltime_completion_tokens ?? null}
+          value={user.usage_alltime_completion_tokens}
           noun="output tokens"
           edge={edge('output')}
         />

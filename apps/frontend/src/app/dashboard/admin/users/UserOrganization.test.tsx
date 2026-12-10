@@ -6,6 +6,8 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chooseOption } from '@/test-utils/select';
 
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   getUserProjects: vi.fn(() => new Promise(() => {})),
@@ -58,6 +60,12 @@ const USER: UserRow = {
   usage_alltime_usd: '0',
   usage_alltime_requests: 0,
   usage_alltime_tokens: 0,
+  is_service_account: false,
+  usage_alltime_prompt_tokens: 0,
+  usage_alltime_completion_tokens: 0,
+  usage_alltime_cache_read_tokens: 0,
+  organization: null,
+  tags: [],
 };
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -221,6 +229,16 @@ describe('the organization of an account in the Users table', () => {
       usage_month_usd: 0,
       usage_month_requests: 0,
       last_request_at: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     } as unknown as UserDetail);
     table([administrator], true);
 
@@ -300,6 +318,16 @@ describe('the organization of an account in the Users table', () => {
       usage_month_usd: 0,
       usage_month_requests: 0,
       last_request_at: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     } as unknown as UserDetail);
     table([held], true);
 

@@ -35,7 +35,6 @@ import {
 } from '@/components/features/admin/batchUsage';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import {
-  batchCategory,
   CATEGORY_TONE,
   categoryNote,
   outcomeCounts,
@@ -81,8 +80,8 @@ function plural(count: number, one: string, many: string): string {
 /**
  * Input and output tokens, shortened, with the exact counts on hover, and the
  * part of the input served from a prompt cache. `cached` is null for a batch
- * stored before cache hits were recorded and undefined from an older gateway;
- * `unrecorded` counts such batches within a total, which leave it out.
+ * stored before cache hits were recorded; `unrecorded` counts such batches
+ * within a total, which leave it out.
  */
 function Tokens({
   input,
@@ -92,7 +91,7 @@ function Tokens({
 }: {
   input: number;
   output: number;
-  cached?: number | null;
+  cached: number | null;
   unrecorded?: number;
 }) {
   return (
@@ -109,7 +108,7 @@ function Tokens({
         >
           Cached: not recorded
         </span>
-      ) : cached !== undefined ? (
+      ) : (
         <span
           className="block text-[11px] text-gray-500"
           title={`${cached.toLocaleString('en-US')} input tokens served from a prompt cache, as the upstream reported them; part of the input above.${
@@ -122,7 +121,7 @@ function Tokens({
           {unrecorded === 0 && input > 0 && cached > 0 ? ` (${sharePercent(cached, input)})` : ''}
           {unrecorded > 0 ? ` · ${plural(unrecorded, 'batch', 'batches')} not recorded` : ''}
         </span>
-      ) : null}
+      )}
     </>
   );
 }
@@ -185,7 +184,7 @@ function StatusBadge({ batch }: { batch: ConsoleBatch }) {
   return (
     <>
       <span
-        className={`${PILL} whitespace-nowrap ring-1 ring-inset ${CATEGORY_TONE[batchCategory(batch)]}`}
+        className={`${PILL} whitespace-nowrap ring-1 ring-inset ${CATEGORY_TONE[batch.category]}`}
       >
         {statusLabel(batch.status, translate)}
       </span>

@@ -79,6 +79,16 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -115,6 +125,9 @@ const CONFIG: ConfigResponse = {
   missing: ['SMTP_PASSWORD', 'ZAI_API_KEY'],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 const RUNTIME_SETTINGS = {
@@ -123,6 +136,7 @@ const RUNTIME_SETTINGS = {
       key: 'signup_enabled',
       value: true,
       value_type: 'bool',
+      security_relevant: false,
       default_value: true,
       description: 'Allow new user signups',
     },
@@ -130,6 +144,7 @@ const RUNTIME_SETTINGS = {
       key: 'signup_require_email_verification',
       value: true,
       value_type: 'bool',
+      security_relevant: false,
       default_value: true,
       description: 'Require email verification for new signups',
     },
@@ -204,6 +219,7 @@ beforeEach(() => {
     key,
     value,
     value_type: 'bool',
+    security_relevant: false,
     default_value: true,
     description: '',
   }));

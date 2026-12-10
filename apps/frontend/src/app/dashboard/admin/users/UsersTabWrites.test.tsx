@@ -72,6 +72,8 @@ vi.mock('next/navigation', () => {
     usePathname: () => '/dashboard/admin/users',
   };
 });
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   listUsers: vi.fn(),
   getBulkUsageTotals: vi.fn(),
@@ -147,6 +149,17 @@ function detail(overrides: Partial<UserDetail> = {}): UserDetail {
     avg_turns: null,
     avg_user_turns: null,
     ask_question_fraction: null,
+    organization: null,
+    two_factor_enabled: false,
+    sso_identities: [],
+    tag_memberships: [],
+    tag_limits: {
+      quota_daily_cost: null,
+      quota_monthly_cost: null,
+      max_concurrent_requests: null,
+      allowed_models: null,
+      currency: 'USD',
+    },
     ...overrides,
   };
 }
@@ -163,13 +176,15 @@ function mockList(status: string) {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
 });
 afterEach(cleanup);
 
@@ -324,6 +339,8 @@ function mockPendingList(...ids: string[]) {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
 }
 

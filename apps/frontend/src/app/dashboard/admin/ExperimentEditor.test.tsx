@@ -80,7 +80,7 @@ function visibilityItem(
     baseline_required_role: role,
     override_required_role: null,
     effective_required_role: role,
-    ...(reservedFor ? { reserved_for: reservedFor } : {}),
+    reserved_for: reservedFor ?? [],
   };
 }
 
@@ -407,7 +407,7 @@ describe('ExperimentEditor', () => {
     vi.clearAllMocks();
     vi.mocked(listExperiments).mockResolvedValue(makeExperimentList());
     vi.mocked(listProviderRoutes).mockResolvedValue({ provider_options: [], routes: ROUTES });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: VISIBILITY });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: VISIBILITY, applications: [] });
   });
 
   afterEach(() => {

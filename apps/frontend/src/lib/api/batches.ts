@@ -45,12 +45,8 @@ export interface ConsoleBatch {
   target: BatchTarget | null;
   endpoint: string | null;
   status: BatchStatus;
-  /**
-   * The console's group of `status` (see `BatchCategory`); what the page shows
-   * first. Absent from a gateway older than the categories (during a rolling
-   * upgrade): use `batchCategory`, which falls back to the same rule.
-   */
-  category?: BatchCategory;
+  /** The console's group of `status` (see `BatchCategory`); what the page shows first. */
+  category: BatchCategory;
   phase: string | null;
   models: string[];
   /** Requests in the batch, and how many have completed or failed (cancelled ones apart). */
@@ -63,18 +59,17 @@ export interface ConsoleBatch {
     total_tokens: number;
     /**
      * The part of `input_tokens` the upstream served from its prompt cache.
-     * Null for a batch stored before cache hits were recorded; absent from an
-     * older gateway.
+     * Null for a batch stored before cache hits were recorded.
      */
-    cached_input_tokens?: number | null;
+    cached_input_tokens: number | null;
   };
   /** What the batch's finished attempts were billed; attempts of unknown cost are not in it. */
   cost_usd: number;
   /** Attempts whose cost is unknown (an upstream may have run without reporting back). */
   cost_unknown_attempts: number;
   created_at: number | null;
-  /** When its requests began to run; null while it is validating. Absent from an older gateway. */
-  started_at?: number | null;
+  /** When its requests began to run; null while it is validating. */
+  started_at: number | null;
   expires_at: number | null;
   ended_at: number | null;
   results_expires_at: number | null;
@@ -158,22 +153,8 @@ export interface ConsoleBatchPage {
   data: ConsoleBatch[];
   has_more: boolean;
   last_id: string | null;
-  /** Present (true) from a gateway that filters by category; absent from an older one. */
-  category_filter?: boolean;
   /** The category this page was filtered by, as the gateway applied it (null: none). */
   category?: BatchCategory | null;
-}
-
-/**
- * The gateway that answered did not filter by the category asked for: one
- * older than the categories, which ignores the parameter and would return
- * every batch. Its page must not be shown as filtered.
- */
-export class BatchCategoryFilterUnavailable extends Error {
-  constructor() {
-    super('This gateway cannot filter batches by category yet.');
-    this.name = 'BatchCategoryFilterUnavailable';
-  }
 }
 
 /**
@@ -218,12 +199,7 @@ export async function listMyBatches(
   if (filters.category) params.set('category', filters.category);
   if (filters.q?.trim()) params.set('q', filters.q.trim());
   const resp = await fetchWithAuth(API_BASE, `/user/batches?${params.toString()}`);
-  const page = await jsonOrThrow<ConsoleBatchPage>(resp);
-  // Checked on every page: during an upgrade another gateway may answer the next one.
-  if (filters.category && (page.category_filter !== true || page.category !== filters.category)) {
-    throw new BatchCategoryFilterUnavailable();
-  }
-  return page;
+  return jsonOrThrow<ConsoleBatchPage>(resp);
 }
 
 /** One of the signed-in user's batches, with how it was created and whether it can be copied. */
@@ -437,11 +413,8 @@ export interface PreflightReport {
   };
   params: Partial<Record<'temperature' | 'max_tokens', ParamDistribution>>;
   other_params: Record<string, number>;
-  /**
-   * Lines carrying a parameter past the first 50 that `other_params` lists.
-   * Absent from a gateway older than that cap, which lists every parameter.
-   */
-  other_params_other_rows?: number;
+  /** Lines carrying a parameter past the first 50 that `other_params` lists. */
+  other_params_other_rows: number;
   model_resolution: { requested: string; canonical: string } | null;
   valid: boolean;
   request_count: number;
@@ -623,17 +596,17 @@ export interface AdminBatchUserSummary {
   cancelled: number;
   /**
    * Requests that never started before their batch's window closed: a part of
-   * `failed`, as in each batch's counts. Absent from a gateway older than it.
+   * `failed`, as in each batch's counts.
    */
-  expired?: number;
+  expired: number;
   cost_usd: number;
   prompt_tokens: number;
   completion_tokens: number;
   unknown_cost_attempts: number;
   /** Of `prompt_tokens`, those served from a prompt cache, over the batches that recorded it. */
-  cached_tokens?: number;
+  cached_tokens: number;
   /** Batches stored before cached input was recorded: left out of `cached_tokens`. */
-  cache_unrecorded_batches?: number;
+  cache_unrecorded_batches: number;
   last_created_at: number | null;
   /** The owner's display (or login) name and email, when the account has them. */
   user_name?: string | null;

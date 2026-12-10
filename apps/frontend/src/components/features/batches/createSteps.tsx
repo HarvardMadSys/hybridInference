@@ -507,8 +507,7 @@ export function ConfigureStep({
     maxTokensAllowed ? null : 'max_tokens',
   ].filter(Boolean);
   const others = Object.entries(identified.other_params);
-  // Absent from an older gateway, which lists every parameter.
-  const otherParamsOtherRows = identified.other_params_other_rows ?? 0;
+  const otherParamsOtherRows = identified.other_params_other_rows;
   const nameInvalid = !draft.name.trim() || draft.name.length > 128;
   const modelMissing = draft.modelMode === 'override' ? !draft.model : !fileModelUsable;
   return (

@@ -3,13 +3,12 @@
 import { useCallback, useState } from 'react';
 import Link from 'next/link';
 
-import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
 import {
   ConfigCategorySection,
   ConfigurationNotices,
   useConfigurationEditor,
 } from '@/components/features/admin/ConfigurationEditor';
-import { ADMIN_ROUTING_PATH, ADMIN_SETTINGS_PATH } from '@/components/features/configuration/paths';
+import { ADMIN_ROUTING_PATH } from '@/components/features/configuration/paths';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 
 import { ModelConcurrencySection } from './ModelConcurrencySection';
@@ -55,13 +54,6 @@ export function ModelsTab() {
       concurrencyUnsaved,
   );
 
-  // A backend older than the catalog's category of its own lists it with the
-  // other application documents, on Settings.
-  const catalogOnSettings =
-    editor.config !== null &&
-    catalog === undefined &&
-    editor.config.entries.some((entry) => entry.key === 'MODEL_CATALOG');
-
   return (
     <div className="space-y-4">
       <p className="max-w-3xl text-[12px] leading-relaxed text-gray-500">
@@ -73,19 +65,6 @@ export function ModelsTab() {
         .
       </p>
       <ConfigurationNotices editor={editor} showMissing={false} />
-      {catalogOnSettings ? (
-        <AdminNotice tone="warning">
-          This backend lists the model catalog with the other application documents: edit it on{' '}
-          <Link
-            href={`${ADMIN_SETTINGS_PATH}?tab=general#config-application`}
-            prefetch={false}
-            className={LINK}
-          >
-            Settings → General → Advanced settings
-          </Link>
-          .
-        </AdminNotice>
-      ) : null}
       <div className="flex flex-col gap-8 pt-2">
         <ConfigCategorySection editor={editor} categoryId={MODEL_CATALOG_CATEGORY} />
         <ModelVisibilitySection onToast={onToast} onUnsavedChange={reportVisibility} />
