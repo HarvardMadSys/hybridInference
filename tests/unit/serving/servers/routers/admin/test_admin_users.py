@@ -307,11 +307,19 @@ async def test_list_users_filters_service_accounts(admin_client):
     assert op_store.list_users.await_args.kwargs["role"] is None
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("role=banana", id="role"),
+        pytest.param("sort_by=invalid", id="sort-by"),
+        pytest.param("quota_state=bogus", id="quota-state"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_list_users_rejects_an_unknown_role(admin_client):
+async def test_list_users_rejects_an_unknown_value(admin_client, query):
     client, op_store, _log_store, _log = admin_client
 
-    response = await client.get("/admin/users?role=banana", headers=AUTH)
+    response = await client.get(f"/admin/users?{query}", headers=AUTH)
 
     assert response.status_code == 422
     op_store.list_users.assert_not_awaited()
@@ -896,11 +904,18 @@ async def test_patch_user_stores_a_note_trimmed(admin_client, field, sent, store
     assert mock_log.await_args.kwargs["details"]["values"][field] == stored
 
 
+@pytest.mark.parametrize(
+    ("field", "stored"),
+    [
+        pytest.param("admin_note", "watch this user", id="admin-note"),
+        pytest.param("suspension_message", "Suspended for review.", id="suspension-message"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_get_user_detail_returns_admin_note(admin_client):
-    """GET /admin/users/{id}/detail surfaces the stored admin note."""
+async def test_get_user_detail_returns_a_stored_note(admin_client, field, stored):
+    """GET /admin/users/{id}/detail surfaces the stored note."""
     client, op_store, log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {**_user_row(), "admin_note": "watch this user"}
+    op_store.get_user_by_id.return_value = {**_user_row(), field: stored}
     op_store.get_active_key_by_account.return_value = None
     log_store.get_user_detail_usage = AsyncMock(
         return_value={"avg_turns": None, "avg_user_turns": None}
@@ -909,7 +924,7 @@ async def test_get_user_detail_returns_admin_note(admin_client):
     response = await client.get("/admin/users/u1/detail", headers=AUTH)
 
     assert response.status_code == 200
-    assert response.json()["admin_note"] == "watch this user"
+    assert response.json()[field] == stored
     assert response.json()["two_factor_enabled"] is False
 
 
@@ -927,25 +942,6 @@ async def test_get_user_detail_says_whether_the_account_has_an_authenticator(adm
 
     assert pending.json()["two_factor_enabled"] is False
     assert confirmed.json()["two_factor_enabled"] is True
-
-
-@pytest.mark.asyncio
-async def test_get_user_detail_returns_suspension_message(admin_client):
-    """GET /admin/users/{id}/detail surfaces the stored suspension message."""
-    client, op_store, log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        **_user_row(),
-        "suspension_message": "Suspended for review.",
-    }
-    op_store.get_active_key_by_account.return_value = None
-    log_store.get_user_detail_usage = AsyncMock(
-        return_value={"avg_turns": None, "avg_user_turns": None}
-    )
-
-    response = await client.get("/admin/users/u1/detail", headers=AUTH)
-
-    assert response.status_code == 200
-    assert response.json()["suspension_message"] == "Suspended for review."
 
 
 @pytest.mark.asyncio
@@ -1200,16 +1196,6 @@ async def test_sort_by_combined_with_filter_and_search(admin_client):
     data = response.json()
     assert len(data["users"]) == 1
     assert float(data["users"][0]["usage_month_usd"]) == 42.0
-
-
-@pytest.mark.asyncio
-async def test_sort_by_invalid_value_returns_422(admin_client):
-    """sort_by=invalid returns 422 validation error."""
-    client, _op_store, _log_store, _log = admin_client
-
-    response = await client.get("/admin/users?sort_by=invalid", headers=AUTH)
-
-    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -1799,16 +1785,6 @@ async def test_list_users_passes_a_filter_through(admin_client, param, sent, for
     value = op_store.list_users.await_args.kwargs[param]
     assert value == forwarded
     assert type(value) is type(forwarded)
-
-
-@pytest.mark.asyncio
-async def test_list_users_quota_state_invalid_returns_422(admin_client):
-    """Unknown quota_state returns 422."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.list_users = AsyncMock(return_value=(0, [], {}))
-    op_store.list_user_activity_providers = AsyncMock(return_value=[])
-    resp = await client.get("/admin/users?quota_state=bogus", headers=AUTH)
-    assert resp.status_code == 422
 
 
 @pytest.mark.asyncio
