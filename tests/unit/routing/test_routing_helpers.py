@@ -11,7 +11,7 @@ import pytest
 from routing.streaming import has_non_empty_content
 from routing.telemetry import failed_attempt, routing_chunk
 
-_KEYED_URL = "https://generativelanguage.example.com/v1beta/models/m:generateContent?key=AIzaSyA-0123456789abcdefghijklmnopqrstu"
+_KEYED_URL = "https://generativelanguage.example.com/v1beta/models/m:generateContent?key=not-a-real-key"
 
 
 def _adapter(
@@ -63,7 +63,7 @@ def test_failed_attempt_preserves_hedge_string_coercion():
     [
         (ValueError(f"fetch failed for {_KEYED_URL} (500)"), "fetch failed for (500)"),
         (
-            ValueError("Bearer sk-abcdefghijklmnopqrstuvwxyz012345 refused"),
+            ValueError("Bearer sk-test-abcdefghijklmnopqrstuvwxyz refused"),
             "Bearer [REDACTED] refused",
         ),
         (ValueError(_KEYED_URL), "ValueError"),

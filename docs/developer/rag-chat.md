@@ -110,6 +110,6 @@ Only `RAG_API_KEY` is required. Each of these is a [stored setting](configuratio
 | `apps/backend/serving/rag/ingest.py` | `python -m serving.rag.ingest` CLI |
 | `apps/backend/serving/rag/docs_mcp.py` | MCP tools, served with the MCP Python SDK |
 | `apps/backend/serving/servers/routers/rag.py` | `/v1/rag/status`, `/v1/rag/chat` and `/v1/rag/mcp` |
-| `apps/backend/serving/on_behalf.py` | The assertion each call made for a user carries, and what such a call may do |
+| `apps/backend/serving/auth/on_behalf.py` | The assertion each call made for a user carries, and what such a call may do |
 | `apps/frontend/src/app/chat/page.tsx` | Chat UI (`/chat`, behind `ProtectedRoute`) |
 | `apps/frontend/src/lib/api/chat.ts` | Streaming SSE client |

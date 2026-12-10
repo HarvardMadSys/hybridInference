@@ -181,7 +181,7 @@ def test_a_word_longer_than_any_name_is_cut_where_the_text_is():
         ("see -foo.com now", "see - now"),
         ("a.co-op and b.dev-x", "op and -x"),
         ("x a.b.c.d.e.f.g.com.", "x."),
-        ("deep.label.chain.v1.2 api.example.io", "deep.label.chain.v1.2"),
+        ("deep.label.chain.v1.2 svc.example.io", "deep.label.chain.v1.2"),
         ("path /srv/app.py and data.json", "path /srv/app.py and data.json"),
         # Each request URL goes with the comma and the spaces before it.
         ("x url=a, url=b y", "x y"),

@@ -88,7 +88,7 @@ async def test_on_behalf_of_is_refused():
     """No request is made on a user's behalf here: the key described is the caller's own.
 
     The docs assistant sends ``X-On-Behalf-Of`` only on the two routes it calls
-    (serving.on_behalf.ROUTES); here it would describe another account's limits.
+    (serving.auth.on_behalf.ROUTES); here it would describe another account's limits.
     """
     app = _app(
         {"user_id": "service", "role": "free", "authenticated": True, "auth_key_hash": "h"},

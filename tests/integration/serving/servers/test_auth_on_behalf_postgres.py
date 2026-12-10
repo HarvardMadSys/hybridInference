@@ -25,8 +25,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
-from serving import on_behalf
 from serving.adapters.base import BaseAdapter, ModelConfig, UsageInfo
+from serving.auth import on_behalf
 from serving.rag.config import load_rag_settings
 from serving.servers.auth import generate_api_key, hash_api_key
 from serving.servers.concurrency import UserConcurrencyLimiter, static_limits_provider

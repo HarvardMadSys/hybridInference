@@ -49,7 +49,7 @@ def test_reserved_names_are_blocked(email):
         "a@xmailinator.com",
         "a@mailinator.com.evil.org",
         "a@mailinator.co",
-        "a@gmail.com",
+        "a@x.com",
         "a@cs.university.edu",
         # No domain to judge.
         "not-an-address",

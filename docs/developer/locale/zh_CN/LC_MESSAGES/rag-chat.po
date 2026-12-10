@@ -577,7 +577,7 @@ msgid "`/v1/rag/status`, `/v1/rag/chat` and `/v1/rag/mcp`"
 msgstr "`/v1/rag/status`、`/v1/rag/chat` 和 `/v1/rag/mcp`"
 
 #: ../developer/rag-chat.md
-msgid "`apps/backend/serving/on_behalf.py`"
+msgid "`apps/backend/serving/auth/on_behalf.py`"
 msgstr ""
 
 #: ../developer/rag-chat.md

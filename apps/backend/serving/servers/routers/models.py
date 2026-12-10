@@ -442,7 +442,7 @@ async def describe_key(
     shared project cap), or ``null`` when unlimited. The project slot is shared
     across all keys in the project. ``X-On-Behalf-Of`` is refused (400), as on
     every route that takes no request made on a user's behalf
-    (:data:`serving.on_behalf.ROUTES`): the key described is the caller's own.
+    (:data:`serving.auth.on_behalf.ROUTES`): the key described is the caller's own.
     When no limiter is configured, inference is unguarded and the cap is
     ``null``.
     """

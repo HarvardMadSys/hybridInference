@@ -11,7 +11,7 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.datastructures import Headers
 
-from serving import on_behalf
+from serving.auth import on_behalf
 from serving.rag.config import load_rag_settings
 from serving.servers.auth import (
     decrypt_api_key,

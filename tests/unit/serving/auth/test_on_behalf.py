@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from serving import on_behalf
+from serving.auth import on_behalf
 from serving.config.settings import get_settings
 from tests.fixtures.on_behalf import forged_assertion, with_claims
 

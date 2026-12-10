@@ -13,10 +13,11 @@ from fastapi import Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
-from serving import accounting, on_behalf, pricing as pricing_module, spend_ledger
+from serving import accounting, pricing as pricing_module, spend_ledger
 from serving.accounting import AccountingPolicy, get_accounting_policy
 from serving.adapters.base import ModelConfig
 from serving.audit import AuditActor
+from serving.auth import on_behalf
 from serving.config.settings import get_settings
 from serving.grants import mint_grant_token
 from serving.pricing import (

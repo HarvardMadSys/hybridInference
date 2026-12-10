@@ -91,7 +91,7 @@ def test_attempt_record_ignores_unusable_routing_metadata(routing: object) -> No
 def test_attempt_record_keeps_its_error_as_operators_are_shown_it() -> None:
     """The same text as the single router's record: no URL, query or key."""
     exc = RuntimeError(
-        "fetch failed for https://api.example.com/v1/chat?key=sk-proj-abcdefghijklmnopqrstuvwx (500)"
+        "fetch failed for https://api.example.com/v1/chat?key=not-a-real-key (500)"
     )
 
     record = attempt_record("cloud", "combo:zai-api", exc)

@@ -19,7 +19,7 @@ mtime-based invalidation).
 Frontend access is gated by ``get_current_user`` (JWT — the same dependency the
 dashboard uses); the upstream model calls are billed to the ``RAG_API_KEY``
 account, or, for a signed-in user, made on that user's behalf
-(``X-On-Behalf-Of``, with the assertion :mod:`serving.on_behalf` signs for each
+(``X-On-Behalf-Of``, with the assertion :mod:`serving.auth.on_behalf` signs for each
 call's user, route and model) and billed to them.
 
 ``/v1/rag/mcp`` serves the same index to MCP clients, authenticated by the
@@ -41,7 +41,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
-from serving import on_behalf
+from serving.auth import on_behalf
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.rag import docs_mcp
 from serving.rag.config import RagSettings, load_rag_settings
@@ -136,7 +136,7 @@ class RagChatRequest(BaseModel):
 # users of the RAG_API_KEY account.
 _USER_AGENT = "doc_assistant"
 
-# The routes the self-calls are asserted for (serving.on_behalf.ROUTES).
+# The routes the self-calls are asserted for (serving.auth.on_behalf.ROUTES).
 _EMBEDDINGS_ROUTE = on_behalf.ROUTES["/v1/embeddings"]
 _CHAT_ROUTE = on_behalf.ROUTES["/v1/chat/completions"]
 
@@ -144,7 +144,7 @@ _CHAT_ROUTE = on_behalf.ROUTES["/v1/chat/completions"]
 def _auth_headers(
     settings: RagSettings, on_behalf_of: str | None, *, route: str, model: str
 ) -> dict[str, str]:
-    """Headers of a self-call to *route* (a name in :data:`serving.on_behalf.ROUTES`) for *model*."""
+    """Headers of a self-call to *route* (a name in :data:`serving.auth.on_behalf.ROUTES`) for *model*."""
     headers = {
         "Authorization": f"Bearer {settings.api_key}",
         "Content-Type": "application/json",

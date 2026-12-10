@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from serving.on_behalf import ON_BEHALF_KEY_ID
+from serving.auth.on_behalf import ON_BEHALF_KEY_ID
 from serving.utils.synthetic_probe import is_trusted_probe_caller
 
 

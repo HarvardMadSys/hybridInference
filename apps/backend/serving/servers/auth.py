@@ -14,9 +14,10 @@ from typing import Any
 from cryptography.fernet import Fernet
 from fastapi import Depends, Header, HTTPException, Request
 
-from serving import grants, on_behalf, organizations, quota
+from serving import grants, organizations, quota
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditActor, AuditTarget, audit_columns
+from serving.auth import on_behalf
 from serving.config.app_config import config_value
 from serving.config.settings import get_settings, has_role
 from serving.config.site_identity import get_site_identity
@@ -833,7 +834,7 @@ def _user_context(
     The key's model allowlist, when it has one, applies on the same condition
     (``key_allowed_models``, see :func:`serving.model_access.model_access_denial`).
     Such an identity carries its capped role and the key that made the request
-    (:data:`serving.on_behalf.ON_BEHALF_KEY_ID`), and so does the context.
+    (:data:`serving.auth.on_behalf.ON_BEHALF_KEY_ID`), and so does the context.
 
     The account's user tags ride along (:func:`serving.user_tags.tag_context`):
     the concurrency cap and model allowlist they set apply to the attributed
@@ -1136,7 +1137,7 @@ def _impersonation_service_key_hashes() -> frozenset[str]:
     concurrency to the real end user instead of the shared service account.
 
     The key alone is not enough: each self-call also carries the assertion the
-    gateway signed for it (:mod:`serving.on_behalf`), which
+    gateway signed for it (:mod:`serving.auth.on_behalf`), which
     :func:`_resolve_effective_identity` checks.
 
     Fails closed: an unset/blank ``RAG_API_KEY`` (or an unset ``API_KEY_SECRET``)
@@ -1169,7 +1170,7 @@ def _on_behalf_route(request: Request, on_behalf_of: str | None) -> str | None:
     """Return the name a request carrying ``X-On-Behalf-Of`` is asserted by on its route.
 
     None for a request without the header. A route that takes no request made
-    on a user's behalf (:data:`serving.on_behalf.ROUTES`) refuses one with 400,
+    on a user's behalf (:data:`serving.auth.on_behalf.ROUTES`) refuses one with 400,
     whatever key sent it, as the batch routes do: a request that asked to be
     someone else's is served neither as theirs nor as its caller's.
     """
@@ -1199,15 +1200,15 @@ async def _resolve_effective_identity(
     :func:`_impersonation_service_key_hashes`) sends
     ``X-On-Behalf-Of: <user_id>`` for an existing active user, on *route*
     (:func:`_on_behalf_route`), with the assertion the gateway signed for that
-    user and that route (:data:`serving.on_behalf.ASSERTION_HEADER`,
-    :func:`serving.on_behalf.asserted_model`), and the request's body names the
+    user and that route (:data:`serving.auth.on_behalf.ASSERTION_HEADER`,
+    :func:`serving.auth.on_behalf.asserted_model`), and the request's body names the
     model it asserts, returns that user's identity instead, so the request
     attributes to the real end user.
 
     That identity is the user's in quotas, organization, disabled models and
-    tags, but its role is capped (:func:`serving.on_behalf.capped_role`): never
+    tags, but its role is capped (:func:`serving.auth.on_behalf.capped_role`): never
     above the role of the service account, never admin. It also names the key
-    that made the request (:data:`serving.on_behalf.ON_BEHALF_KEY_ID`), so its
+    that made the request (:data:`serving.auth.on_behalf.ON_BEHALF_KEY_ID`), so its
     probe marker is never honoured.
 
     The service account's request is refused (403) when the assertion does not
@@ -1440,7 +1441,7 @@ def _quota_exceeded(
 
     *context*, the identity the request was authenticated as, carries the key
     that made a request on the user's behalf
-    (:data:`serving.on_behalf.ON_BEHALF_KEY_ID`) into the rejection log, so its
+    (:data:`serving.auth.on_behalf.ON_BEHALF_KEY_ID`) into the rejection log, so its
     probe marker is not honoured and the rejection is logged.
     """
     error_code = (
@@ -1494,7 +1495,7 @@ async def verify_api_key(
     <user_id>``, with the assertion the gateway signed for that user, route and
     model, to attribute the request (logs, cost, quota, concurrency) to that end
     user instead of to itself; see :func:`_resolve_effective_identity`. Only
-    the routes in :data:`serving.on_behalf.ROUTES` take the header; every other
+    the routes in :data:`serving.auth.on_behalf.ROUTES` take the header; every other
     route refuses it with 400. The presented key is still what is authenticated
     and rate-limited at the transport layer.
     """

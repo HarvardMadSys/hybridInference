@@ -27,7 +27,7 @@ an agent-sandbox credential and acts for no one else:
   are authored by sandboxed agent code, exactly the caller that must not
   self-mark.
 * not on someone's behalf — a context the docs assistant's key made for a
-  signed-in user (``X-On-Behalf-Of``, :mod:`serving.on_behalf`) carries that
+  signed-in user (``X-On-Behalf-Of``, :mod:`serving.auth.on_behalf`) carries that
   user's role while the request is the service's, so its marker is never
   honoured and every such request is logged.
 
@@ -41,8 +41,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from serving.auth.on_behalf import ON_BEHALF_KEY_ID
 from serving.config.settings import has_role
-from serving.on_behalf import ON_BEHALF_KEY_ID
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -67,7 +67,7 @@ def is_trusted_probe_caller(user_ctx: Mapping[str, Any] | None) -> bool:
     Accepts the full ``verify_api_key`` context as well as the slimmer
     ``{user_id, role, authenticated}`` shape the rejection log carries.
     ``None`` — no resolved caller — is never trusted, and neither is a
-    context made on someone's behalf (:data:`~serving.on_behalf.ON_BEHALF_KEY_ID`).
+    context made on someone's behalf (:data:`~serving.auth.on_behalf.ON_BEHALF_KEY_ID`).
     """
     if not user_ctx:
         return False

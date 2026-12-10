@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from serving import on_behalf
+from serving.auth import on_behalf
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
 from serving.rag.chunker import Chunk

@@ -1,9 +1,9 @@
 """A request the docs assistant makes on a signed-in user's behalf, as ``verify_api_key`` sees it.
 
 The gateway takes ``X-On-Behalf-Of`` only on the routes of
-:data:`serving.on_behalf.ROUTES`, and only with the assertion it signed for that
+:data:`serving.auth.on_behalf.ROUTES`, and only with the assertion it signed for that
 user, that route and the model the request's body names, in
-:data:`serving.on_behalf.ASSERTION_HEADER`. :func:`on_behalf_request` is such a
+:data:`serving.auth.on_behalf.ASSERTION_HEADER`. :func:`on_behalf_request` is such a
 request: a spec'd mock whose JSON body names *model* and whose headers carry the
 assertion. Minting one needs an ``API_KEY_SECRET``, as hashing the key does.
 
@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi import Request
 from starlette.datastructures import Headers
 
-from serving import on_behalf
+from serving.auth import on_behalf
 
 #: The model the docs assistant asks for in these requests.
 MODEL = "docs-chat"
