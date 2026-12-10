@@ -42,6 +42,13 @@ _SECRET_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)bearer\s+[a-z0-9._~+/=-]+")
 
+#: What :func:`format_exception_for_db` ends an error it cut with. The cut falls
+#: where the length does, inside a word as readily as between two, so a reader
+#: that scrubs the error reads its end as cut
+#: (``serving.exceptions.user_safe_error_for_log``). Stored rows carry it, so it
+#: does not change.
+TRUNCATED_SUFFIX = "...[truncated]"
+
 
 def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     """Return capped, secret-redacted operator-facing error text for api_logs.error.
@@ -49,7 +56,8 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     Operators keep full provider context (status, message, URL, upstream body);
     only credentials are redacted. The user-facing endpoints scrub provider
     identity separately at read time. The upstream response body, when present,
-    is appended so the actual provider error survives into the log.
+    is appended so the actual provider error survives into the log. Text longer
+    than *max_len* is cut to that length, ending in :data:`TRUNCATED_SUFFIX`.
 
     The exception class name is always prefixed. It used to appear only when
     ``str(exc)`` was empty, so a message-less exception stayed identifiable but
@@ -71,7 +79,7 @@ def format_exception_for_db(exc: BaseException, max_len: int = 4000) -> str:
     value = _SECRET_RE.sub(r"\1\2[REDACTED]\3", value)
     value = _BEARER_RE.sub("Bearer [REDACTED]", value)
     if len(value) > max_len:
-        return value[: max_len - 14] + "...[truncated]"
+        return value[: max_len - len(TRUNCATED_SUFFIX)] + TRUNCATED_SUFFIX
     return value
 
 
@@ -189,6 +197,7 @@ def summarize_validation_error(exc: ValidationError, data: Any) -> str:
 
 __all__ = [
     "ECHOED_VALUE_MAX_CHARS",
+    "TRUNCATED_SUFFIX",
     "categorize_exception",
     "echoed_value",
     "format_exception_for_db",

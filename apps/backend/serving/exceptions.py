@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.utils import context as req_ctx
+from serving.utils.errors import TRUNCATED_SUFFIX
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -848,13 +849,16 @@ _OPERATOR_SCRUB_FACTOR = 4
 _QUOTA_MARKER_MAX_CHARS = max(len(marker) for marker in _UPSTREAM_QUOTA_MARKERS)
 
 
-def _scrub_start(text: str, limit: int, scrub: Callable[[str], str]) -> str:
+def _scrub_start(text: str, limit: int, scrub: Callable[[str], str], *, cut: bool = False) -> str:
     """Return what *scrub* shows of *text*, scrubbing at most its first *limit* characters.
 
     Only the start of a long text can be shown, and scrubbing all of it would
     cost time in proportion to what a caller sent or an upstream quoted, on the
-    event loop. A text no longer than *limit* is scrubbed whole. A longer one
-    is cut, and once scrubbed it loses what the cut leaves in doubt: its last
+    event loop. A text no longer than *limit* is scrubbed whole, unless it is
+    *cut*: the start of a longer text, which ends where a length fell rather
+    than where the text did (a stored error its writer cut,
+    :func:`user_safe_error_for_log`). A longer text is cut here. Once scrubbed,
+    a cut text loses what the cut leaves in doubt: its last
     :data:`_CUT_WORDS_DROPPED` words, or its last :data:`_CUT_CHARS_DROPPED`
     characters where those words are longer, as in a text of a few long words.
     Whether a pattern removes a word can depend on what follows it. A name, an
@@ -879,7 +883,7 @@ def _scrub_start(text: str, limit: int, scrub: Callable[[str], str]) -> str:
     :data:`_CUT_WORDS_DROPPED` words and :data:`_CUT_CHARS_DROPPED` characters
     shows nothing.
     """
-    if len(text) <= limit:
+    if len(text) <= limit and not cut:
         return scrub(text)
     scrubbed = scrub(text[:limit])
     words = scrubbed.rsplit(None, _CUT_WORDS_DROPPED)
@@ -893,7 +897,9 @@ def _scrub_for_user(text: str) -> str:
     return scrub_provider_identity(_strip_internal_addresses(text))
 
 
-def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | None:
+def user_safe_upstream_error(
+    raw: str | None, *, max_len: int = 500, cut: bool = False
+) -> str | None:
     """Return the upstream provider's message, with provider identity removed.
 
     Returns ``None`` when there is no usable message after scrubbing, or when the
@@ -903,6 +909,12 @@ def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | No
     is read from its start only: a quota is looked for there and in a marker the
     cut falls in, and the start is scrubbed without what the cut leaves in
     doubt (:func:`_scrub_start`).
+
+    *cut* says that *raw* is itself only the start of a message, cut where a
+    length fell (:func:`user_safe_error_for_log`). What follows that cut is
+    gone, so a quota marker it split cannot be read whole; the end of *raw*
+    loses what the cut leaves in doubt, as a long message's start does, and
+    with it any part of such a marker.
     """
     if not raw:
         return None
@@ -912,7 +924,7 @@ def user_safe_upstream_error(raw: str | None, *, max_len: int = 500) -> str | No
     # A marker the cut falls in is read whole.
     if _reveals_upstream_quota(extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]):
         return None
-    msg = _scrub_start(extracted, _USER_SCRUB_MAX_CHARS, _scrub_for_user)
+    msg = _scrub_start(extracted, _USER_SCRUB_MAX_CHARS, _scrub_for_user, cut=cut)
     if not msg:
         return None
     if len(msg) > max_len:
@@ -1045,6 +1057,13 @@ def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | N
     message is empty or would reveal an upstream quota/balance limit -- so a
     failed row never renders blank. Text a handler stored itself, which has no
     class name in front (``Model 'x' not found``), is shown scrubbed.
+
+    The writer keeps the start of a long error and ends it in
+    ``utils.errors.TRUNCATED_SUFFIX``. Its cut falls where the length does:
+    inside a name, an address, a key or a quota marker as readily as between
+    two words, and before the ``timed out`` that gets a host removed. Such a
+    row is read as the start of a longer message, which loses what the cut
+    leaves in doubt (``cut`` in :func:`user_safe_upstream_error`).
     """
     if not raw or not raw.strip():
         return None
@@ -1052,6 +1071,9 @@ def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | N
         generic_message_for_status(status_code) if status_code is not None else "Request failed"
     )
     text = raw.strip()
+    cut = text.endswith(TRUNCATED_SUFFIX)
+    if cut:
+        text = text[: -len(TRUNCATED_SUFFIX)]
     stored = _STORED_EXCEPTION_RE.match(text)
     if stored is not None and _UPSTREAM_BODY_MARKER not in text:
         message = text[stored.end() :].strip()
@@ -1061,7 +1083,7 @@ def user_safe_error_for_log(raw: str | None, status_code: int | None) -> str | N
             return message or generic
         if not _STORED_UPSTREAM_ANSWER_RE.match(message):
             return generic
-    return user_safe_upstream_error(text, max_len=_LOG_MESSAGE_MAX_CHARS) or generic
+    return user_safe_upstream_error(text, max_len=_LOG_MESSAGE_MAX_CHARS, cut=cut) or generic
 
 
 def scrub_error_for_user(

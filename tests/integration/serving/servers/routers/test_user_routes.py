@@ -880,6 +880,74 @@ class TestRecentRequests:
         assert shown == lead + "Connection to timed out (connect timeout=10)"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("before", "after", "shown"),
+        [
+            pytest.param(
+                "Connection to engine-a",
+                " timed out (connect timeout=10) and more",
+                "Upstream said: the request",
+                id="a host before timed out",
+            ),
+            pytest.param(
+                "Connect call failed ('gpu-node-7', 8000",
+                ", 0, 0) and more",
+                "Upstream said: the request failed. Connect",
+                id="a socket address",
+            ),
+            pytest.param(
+                "You exceeded your current quo",
+                "ta, please check your plan.",
+                "Upstream said: the request failed. You",
+                id="a quota phrase",
+            ),
+        ],
+    )
+    async def test_recent_requests_show_none_of_what_a_stored_errors_cut_fell_in(
+        self,
+        auth_app_client: AsyncClient,
+        test_user_with_key,
+        auth_headers,
+        auth_db_logger,
+        before,
+        after,
+        shown,
+    ):
+        """A stored error its writer cut loses the words the cut leaves in doubt.
+
+        ``format_exception_for_db`` keeps the start of a long error and marks
+        where it cut it, wherever the length falls. Read as a whole message, the
+        row showed the host before a ``timed out`` the cut dropped, the host of a
+        socket address it left open and the words of a quota phrase it split, all
+        of which the live answer hides. The row now ends four words before the cut.
+        """
+        import aiohttp
+
+        from serving.utils.errors import TRUNCATED_SUFFIX, format_exception_for_db
+
+        stored = "ClientPayloadError: Response payload is not completed | upstream_body="
+        kept = len(format_exception_for_db(ValueError("x" * 8000))) - len(TRUNCATED_SUFFIX)
+        lead = "Upstream said: the request failed. "
+        answer = aiohttp.ClientPayloadError("Response payload is not completed")
+        answer.error_body = (  # type: ignore[attr-defined]
+            lead + " " * (kept - len(stored) - len(lead) - len(before)) + before + after
+        )
+        error = format_exception_for_db(answer)
+        assert error.endswith(before + TRUNCATED_SUFFIX)
+
+        assert (
+            await _shown_error(
+                auth_app_client,
+                auth_headers,
+                auth_db_logger,
+                test_user_with_key["id"],
+                error=error,
+                status_code=502,
+            )
+            == shown
+        )
+
+    @pytest.mark.asyncio
     async def test_recent_requests_show_a_deeply_nested_error_as_text(
         self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
     ):

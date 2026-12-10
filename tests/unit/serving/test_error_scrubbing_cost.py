@@ -15,7 +15,9 @@ last tests here pin the cases where a faster pattern could have differed.
 
 Only the start of a long message is scrubbed. The tests of a cut pin that what
 it shows is the start of what scrubbing the whole message shows, wherever it
-falls in a name, an address or a key written as an error quotes one.
+falls in a name, an address or a key written as an error quotes one. A stored
+row whose writer cut it holds only the start of an error, and the tests of the
+writer's cut pin that it shows the start of what the live answer showed.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from serving.exceptions import (
 )
 from serving.http import MAX_ERROR_BODY_BYTES
 from serving.storage.bounded_log import LOGGED_ERROR_MAX_CHARS
+from serving.utils.errors import TRUNCATED_SUFFIX, format_exception_for_db
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -127,9 +130,24 @@ _OPERATOR_CUT_IN_PARAMS = [
     pytest.param(*CUT_IN[name], id=name)
     for name in ("a key in a long word", "a public host in a long word", "a key after a url")
 ]
+#: Quota phrases a cut can fall in, each with the marker that hides it: a marker
+#: of one word, and one of four, as many as a marker has.
+QUOTA_PHRASES = {
+    "a one-word marker": ("You exceeded your current quota", "quota"),
+    "a four-word marker": ("Sorry, the balance is too low", "balance is too low"),
+}
+_QUOTA_PARAMS = [pytest.param(*case, id=name) for name, case in QUOTA_PHRASES.items()]
 #: Where :func:`operator_safe_error` cuts a message, for the 500 characters it
 #: returns at most: four times that, and the 512 characters a cut can lose.
 OPERATOR_CUT = 4 * 500 + 512
+#: How ``format_exception_for_db`` stores a streamed answer, up to the body it quotes.
+STREAMED = "ClientPayloadError: Response payload is not completed | upstream_body="
+#: Characters of a long error ``format_exception_for_db`` keeps, before the
+#: :data:`TRUNCATED_SUFFIX` that marks where it cut the error.
+KEPT_BY_THE_WRITER = len(format_exception_for_db(ValueError("x" * 8000))) - len(TRUNCATED_SUFFIX)
+#: Text after the part of an upstream's body a test looks at: enough that the
+#: writer cuts the error wherever the test puts the cut.
+AFTER = " and the rest of what the upstream said"
 
 
 def _cpu_seconds(scrub: Callable[[], object]) -> float:
@@ -230,6 +248,59 @@ def test_a_stored_row_shows_what_scrubbing_all_of_it_shows(before, after, shown)
     assert user_safe_error_for_log(row, 400) == (
         generic_message_for_status(400) if shown is None else LEAD + shown
     )
+
+
+def _streamed_answer(body: str) -> aiohttp.ClientPayloadError:
+    """A streamed answer that broke off, quoting the upstream's *body*."""
+    answer = aiohttp.ClientPayloadError("Response payload is not completed")
+    answer.error_body = body  # type: ignore[attr-defined]
+    return answer
+
+
+def _cut_by_the_writer(text: str, *, back: int) -> tuple[aiohttp.ClientPayloadError, str]:
+    """An answer whose body holds *text*, and its row, cut *back* characters before *text* ends."""
+    answer = _streamed_answer(_padded(text, end=KEPT_BY_THE_WRITER - len(STREAMED) + back) + AFTER)
+    row = format_exception_for_db(answer)
+    assert row.endswith(text[: len(text) - back] + TRUNCATED_SUFFIX)
+    return answer, row
+
+
+@pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
+def test_a_row_its_writer_cut_shows_the_start_of_what_the_live_answer_shows(text, secret):
+    """A row its writer cut shows none of a name, an address or a key the cut fell in.
+
+    ``format_exception_for_db`` keeps the start of a long error, cut where its
+    length falls, and marks the cut. The row was then scrubbed as if it were
+    the whole message: the start of what the cut fell in, and a host whose
+    ``timed out`` lay past it, were shown, which the live answer, scrubbing the
+    whole body, removes.
+    """
+    for back in range(min(len(text), 48) + 1):
+        answer, row = _cut_by_the_writer(text, back=back)
+        live = scrub_error_for_user(answer, None, 502)
+
+        shown = user_safe_error_for_log(row, 502)
+
+        assert shown is not None and secret not in shown
+        assert secret not in live and live.startswith(shown)
+
+
+@pytest.mark.parametrize(("phrase", "marker"), _QUOTA_PARAMS)
+def test_a_row_its_writer_cut_in_a_quota_marker_shows_none_of_the_marker(phrase, marker):
+    """A quota marker the writer's cut split is not shown, as the live answer shows none of it.
+
+    The quota check finds no marker in what is left of one, and the rest of
+    the message was shown up to the cut. What the row shows now ends four
+    words before the cut, and no marker has more: it is a start of the message
+    before the marker.
+    """
+    for back in range(1, len(marker)):
+        answer, row = _cut_by_the_writer(phrase, back=back)
+        assert scrub_error_for_user(answer, None, 502) == generic_message_for_status(502)
+
+        shown = user_safe_error_for_log(row, 502)
+
+        assert shown is not None and (LEAD + phrase[: -len(marker)]).startswith(shown)
 
 
 @pytest.mark.parametrize("cut", [2000, LOGGED_ERROR_MAX_CHARS])
