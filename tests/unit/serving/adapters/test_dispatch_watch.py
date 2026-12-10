@@ -28,7 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from serving.adapters.anthropic import AnthropicAdapter, _opens_reasoning
+from serving.adapters.anthropic import AnthropicAdapter, ServerToolRefused, _opens_reasoning
 from serving.adapters.base import ModelConfig
 from serving.adapters.claude import ClaudeAdapter
 from serving.adapters.dispatch_watch import (
@@ -1168,10 +1168,9 @@ def _messages_request(**fields: Any) -> dict[str, Any]:
     [
         ({"max_tokens": 64_000}, 64_000),
         ({"max_tokens": 700}, 700),
-        ({"max_tokens": 64_000, "max_completion_tokens": 1}, 64_000),
         ({}, 4096),
     ],
-    ids=["beyond-the-route-limit", "small", "stray-field", "none-sent"],
+    ids=["beyond-the-route-limit", "small", "none-sent"],
 )
 async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, block, fields, cap):
     """Forwarded unclamped, so the upstream may think up to the client's own max_tokens.
@@ -1194,6 +1193,28 @@ async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, 
     assert body.get("max_tokens") == fields.get("max_tokens")
     assert cap_at_thinking == cap
     assert record.hidden_reasoning_cap == cap
+
+
+async def test_the_passthrough_refuses_another_apis_limit_field_before_it_sends(monkeypatch):
+    """``max_completion_tokens`` is not a Messages field, so it bounds nothing here.
+
+    The passthrough refuses it with the other fields whose cost it cannot bill,
+    before anything is sent, so no cap is reported for it.
+    """
+    sent: list[dict[str, Any]] = []
+    adapter = _serve_anthropic(monkeypatch, _thought_then_answer(THINKING), sent)
+    record = DispatchRecord()
+
+    with _recorded(record), pytest.raises(ServerToolRefused, match="max_completion_tokens"):
+        async for _frame in adapter.stream_messages(
+            _messages_request(max_tokens=64_000, max_completion_tokens=1),
+            request_id="req-1",
+            usage_sink={},
+        ):
+            pass
+
+    assert sent == []
+    assert not record.hidden_reasoning
 
 
 async def test_the_passthrough_reports_nothing_for_an_answer_without_thinking(monkeypatch):
