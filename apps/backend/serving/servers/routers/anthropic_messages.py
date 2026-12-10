@@ -428,8 +428,47 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
 #: How many ``loc`` paths a 422 body will name. A caller controls how many
 #: validation errors one request produces -- a 500-element array of malformed
 #: objects yields 500 entries -- so the field list is capped to keep the
-#: response bounded. The log line below carries the full set either way.
+#: response bounded. The log line below carries more of them.
 _MAX_REPORTED_VALIDATION_FIELDS = 10
+
+#: How many validation errors the log line renders. It keeps 2,000 characters,
+#: which a few dozen fill, and a body can fail once per element it holds:
+#: rendering every one cost as much as the body held, to be cut to that.
+_MAX_LOGGED_VALIDATION_ERRORS = 64
+
+#: Most characters of one ``loc`` segment, or of an error's type or message,
+#: that the log line or the 422 renders, and most segments of a ``loc``. A
+#: ``dict[str, ...]`` field's key is a segment, and the caller's, of any length.
+_MAX_VALIDATION_TEXT_CHARS = 256
+_MAX_VALIDATION_LOC_PARTS = 32
+
+
+def _short(value: Any) -> Any:
+    """*value*, cut to :data:`_MAX_VALIDATION_TEXT_CHARS` if it is longer text."""
+    if isinstance(value, str) and len(value) > _MAX_VALIDATION_TEXT_CHARS:
+        return value[:_MAX_VALIDATION_TEXT_CHARS] + "…"
+    return value
+
+
+def _bounded_loc(loc: Any) -> Any:
+    """*loc* itself, or its first segments each cut short when it is longer than that."""
+    if not isinstance(loc, tuple | list):
+        return _short(loc)
+    if len(loc) <= _MAX_VALIDATION_LOC_PARTS and not any(
+        isinstance(part, str) and len(part) > _MAX_VALIDATION_TEXT_CHARS for part in loc
+    ):
+        return loc
+    return tuple(_short(part) for part in loc[:_MAX_VALIDATION_LOC_PARTS])
+
+
+def _logged_validation_error(error: Any) -> Any:
+    """The type, ``loc`` and message of one validation error, each bounded, for the log line."""
+    if not isinstance(error, dict):
+        return "<error>"
+    logged = {key: _short(error[key]) for key in ("type", "loc", "msg") if key in error}
+    if "loc" in logged:
+        logged["loc"] = _bounded_loc(error["loc"])
+    return logged
 
 
 def _validation_field_paths(errors: list[Any] | None) -> list[str]:
@@ -452,10 +491,13 @@ def _validation_field_paths(errors: list[Any] | None) -> list[str]:
     raised by hand carries whatever it was given.
     """
     paths: list[str] = []
-    for err in errors or []:
+    # The first errors only: errors that share their paths would be read to
+    # the end of a list as long as the body.
+    for err in (errors or [])[:_MAX_LOGGED_VALIDATION_ERRORS]:
         if not isinstance(err, dict):
             continue
-        path = ".".join(str(part) for part in (err.get("loc") or ()))
+        loc = _bounded_loc(err.get("loc") or ())
+        path = ".".join(str(part) for part in (loc if isinstance(loc, tuple | list) else (loc,)))
         path = path.encode("utf-8", "backslashreplace").decode("utf-8")
         if path and path not in paths:
             paths.append(path)
@@ -551,12 +593,7 @@ async def anthropic_aware_validation_exception_handler(
     # on route names to identify credentials: mounts and future endpoints
     # must receive the same protection. ``ctx`` can carry submitted values too.
     detail = (
-        str(
-            [
-                {key: error[key] for key in ("type", "loc", "msg") if key in error}
-                for error in errors
-            ]
-        )
+        str([_logged_validation_error(error) for error in errors[:_MAX_LOGGED_VALIDATION_ERRORS]])
         if errors is not None
         else _unrenderable_validation_detail(exc, errors_failure)
     )

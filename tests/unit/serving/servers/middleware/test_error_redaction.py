@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import logging
 import pathlib
+from typing import Any
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -84,6 +85,13 @@ class NamedBody(BaseModel):
     """A length-checked string: pydantic refuses a lone surrogate in it (``string_unicode``)."""
 
     name: str = Field(max_length=50)
+
+
+class ListBody(BaseModel):
+    """An unbounded list, as ``UpdateUserRequest.disabled_models`` is, and a map of the caller's keys."""
+
+    names: list[str] = []
+    counts: dict[str, int] = {}
 
 
 #: A JSON body whose string holds a ``\ud800`` escape, which decodes to a lone
@@ -563,6 +571,78 @@ class TestEnvelope5RequestValidation:
         )
         assert len(paths) == anthropic_messages._MAX_REPORTED_VALIDATION_FIELDS
         assert not any("sk-secret" in p for p in paths)
+
+    def test_the_log_line_renders_a_bounded_number_of_errors(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A body fails once per element it holds, and the line keeps 2,000 characters.
+
+        Every error was rendered, and the text cut to that length afterwards.
+        """
+        rendered = 0
+
+        class _Loc(tuple):
+            def __repr__(self) -> str:
+                nonlocal rendered
+                rendered += 1
+                return super().__repr__()
+
+        errors = [
+            {"type": "missing", "loc": _Loc(("body", "items", i)), "msg": "Field required"}
+            for i in range(5_000)
+        ]
+
+        def fail() -> None:
+            raise RequestValidationError(errors)
+
+        client.app.add_api_route("/probe/many-errors", fail, methods=["POST"])  # type: ignore[attr-defined]
+        with caplog.at_level(logging.WARNING, logger="serving.servers.routers.anthropic_messages"):
+            response = client.post("/probe/many-errors")
+
+        assert response.status_code == 422
+        assert rendered == anthropic_messages._MAX_LOGGED_VALIDATION_ERRORS
+        records = [r for r in caplog.records if r.msg == "request_validation_error"]
+        assert "'items', 0)" in records[0].detail
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # One error per element: a few dozen fill the log line.
+            {"names": [1] * 100_000},
+            # One error, whose path holds the caller's key, as long as the body.
+            {"counts": {"k" * 1_000_000: "not-an-int"}},
+        ],
+        ids=["many-errors", "long-key"],
+    )
+    def test_a_body_model_route_answers_a_bounded_422(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture, body: dict[str, Any]
+    ) -> None:
+        """However the body fails, the 422 names a few short paths."""
+
+        def validate(payload: ListBody) -> None:  # pragma: no cover - refused
+            return None
+
+        client.app.add_api_route("/probe/list-body", validate, methods=["POST"])  # type: ignore[attr-defined]
+        with caplog.at_level(logging.WARNING, logger="serving.servers.routers.anthropic_messages"):
+            response = client.post("/probe/list-body", json=body)
+
+        assert response.status_code == 422
+        assert len(response.text) < 4_000
+        assert "body." in response.json()["error"]["message"]
+        records = [r for r in caplog.records if r.msg == "request_validation_error"]
+        assert "'body'" in records[0].detail
+
+    def test_one_error_renders_a_bounded_line(self) -> None:
+        """A ``loc`` segment can be a caller's key of any length, and a ``loc`` as deep as the body."""
+        key = "k" * 1_000_000
+        error = {"type": "int_parsing", "loc": ("body", "counts", key), "msg": "m" * 100_000}
+        deep = {"type": "missing", "loc": ("body", *range(10_000)), "msg": "Field required"}
+
+        assert len(str(anthropic_messages._logged_validation_error(error))) < 1_000
+        assert len(str(anthropic_messages._logged_validation_error(deep))) < 1_000
+        (path,) = anthropic_messages._validation_field_paths([error])
+        assert path.startswith("body.counts.kkk")
+        assert len(path) < 300
 
     @pytest.mark.parametrize(
         "path",
