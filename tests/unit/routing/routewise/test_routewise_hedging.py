@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import time
 from datetime import UTC
@@ -21,6 +22,16 @@ from routing.routewise.hedging import (
     HedgedAdapter,
     HedgeStreamRaceTimeout,
 )
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    OUTPUT_CAP_BOUND,
+    DispatchRecord,
+    OutputFloor,
+    report_hidden_reasoning,
+    report_sent,
+    report_usage,
+)
+from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -2282,6 +2293,132 @@ class TestStreamingReqCtxUpdate:
 
             assert ctx_snapshots[0]["provider"] == "fast-primary"
             assert ctx_snapshots[0]["endpoint_id"] == "ep:fast"
+
+
+# ===========================================================================
+# TestStreamingDispatchRecord
+# ===========================================================================
+
+#: Each leg's adapter streams these: an SSE chunk is yielded, anything else
+#: called (and awaited) -- the reports a real adapter makes as it reads.
+_Step = Any
+
+
+def _reporting_adapter(provider: str, steps: list[_Step]) -> MagicMock:
+    """A leg that reports to the request's dispatch record as it streams, like a real adapter."""
+    adapter = _make_fake_adapter(provider=provider)
+
+    async def _stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[str, None]:
+        for step in steps:
+            if isinstance(step, str):
+                yield step
+            else:
+                result = step()
+                if inspect.isawaitable(result):
+                    await result
+
+    adapter.stream_chat_completion = _stream
+    return adapter
+
+
+def _content(text: str) -> str:
+    return f'data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}\n\n'
+
+
+def _hang() -> Any:
+    """Still generating: the client leaves first."""
+    return asyncio.Event().wait()
+
+
+@pytest.mark.unit
+class TestStreamingDispatchRecord:
+    """A stream the client cuts off is billed for the leg it relays (``dispatch_watch``).
+
+    Each leg's reports are its own, whatever task reads it, and once the race
+    is decided the loser's are forgotten: never its usage billed in place of
+    the winner's floor, nor its floor on the winner's answer.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_cut_after_the_backup_won_is_billed_for_the_backup(self):
+        clock = [0.0]
+        record = DispatchRecord(clock=lambda: clock[0])
+        primary = _reporting_adapter(
+            "slow-primary",
+            [
+                report_sent,
+                lambda: report_usage({"prompt_tokens": 900, "completion_tokens": 40}),
+                _hang,
+            ],
+        )
+        backup = _reporting_adapter(
+            "fast-backup",
+            [report_sent, lambda: report_hidden_reasoning(1500), _content("quick"), _hang],
+        )
+        hedged = HedgedAdapter(
+            primary=primary, backup=backup, hedge_threshold_sec=0.01, event_sink=_FakeEventSink()
+        )
+
+        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            async for chunk in stream:
+                if "quick" in chunk:
+                    break
+            clock[0] = 3600.0
+            usage, floor = record.reported_usage, record.output_floor(1000.0)
+            await stream.aclose()
+
+        assert hedged.backup_won
+        # Not the loser's usage, which would bill the cut for the text relayed.
+        assert usage is None
+        assert floor == OutputFloor(1500, OUTPUT_CAP_BOUND)
+
+    @pytest.mark.asyncio
+    async def test_a_cut_after_the_primary_won_bills_none_of_the_backups_reports(self):
+        clock = [0.0]
+        record = DispatchRecord(clock=lambda: clock[0])
+        primary = _reporting_adapter(
+            "primary",
+            [
+                report_sent,
+                lambda: asyncio.sleep(0.05),
+                _content("first"),
+                lambda: report_usage({"prompt_tokens": 900, "completion_tokens": 7}),
+                _content("more"),
+                _hang,
+            ],
+        )
+        ran: list[str] = []
+        backup = _reporting_adapter(
+            "backup",
+            [
+                lambda: ran.append("backup"),
+                report_sent,
+                lambda: report_usage({"prompt_tokens": 950, "completion_tokens": 1}),
+                lambda: report_hidden_reasoning(5000),
+                _hang,
+            ],
+        )
+        hedged = HedgedAdapter(
+            primary=primary, backup=backup, hedge_threshold_sec=0.01, event_sink=_FakeEventSink()
+        )
+
+        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            async for chunk in stream:
+                if "more" in chunk:
+                    break
+            clock[0] = 3600.0
+            usage, floor = record.reported_usage, record.output_floor(1000.0)
+            await stream.aclose()
+
+        assert not hedged.backup_won
+        assert ran == ["backup"]  # it was raced, and reported
+        # What the primary reported after it won, read in the caller's task, is
+        # its own; the backup's reasoning floors nothing it did not relay.
+        assert usage == {"prompt_tokens": 900, "completion_tokens": 7}
+        assert floor == NO_FLOOR
+        assert record.hidden_reasoning is False
 
 
 # ===========================================================================

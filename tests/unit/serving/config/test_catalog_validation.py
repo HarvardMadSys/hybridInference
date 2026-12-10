@@ -69,6 +69,9 @@ _ACCEPTED = {
             )
         ]
     },
+    "hides_reasoning on an OpenAI-compatible route": {
+        "models": [_model(route=[_route(hides_reasoning=True), _route(hides_reasoning=False)])]
+    },
 }
 
 
@@ -90,6 +93,26 @@ def test_a_model_without_a_name_is_shown_by_its_id():
     assert router.routes["chat"].adapters[0][0].config.name == "chat"
 
 
+def test_hides_reasoning_reaches_the_route_that_declares_it_only():
+    """Each route of a model says for itself whether its upstream reasons out of sight."""
+    document = {
+        "models": [
+            _model(
+                route=[
+                    _route(hides_reasoning=True),
+                    _route(base_url="http://localhost:10/v1"),
+                    _route(base_url="http://localhost:11/v1", hides_reasoning=False),
+                ]
+            )
+        ]
+    }
+
+    router = _register(document)
+
+    flags = [adapter.config.hides_reasoning for adapter, _ in router.routes["chat"].adapters]
+    assert flags == [True, False, False]
+
+
 # --- what registration refuses, Admin refuses, with the same reason ------------
 
 _REFUSED = {
@@ -104,6 +127,34 @@ _REFUSED = {
     "include_usage_in_stream on the model": (
         {"models": [_model(include_usage_in_stream=True)]},
         r"include_usage_in_stream must be declared on a route.*\(model 'chat'\)",
+    ),
+    "hides_reasoning quoted": (
+        {"models": [_model(route=[_route(hides_reasoning="true")])]},
+        r"hides_reasoning must be a boolean, not a string \(model 'chat', route 1\)",
+    ),
+    "hides_reasoning null": (
+        {"models": [_model(route=[_route(hides_reasoning=None)])]},
+        "hides_reasoning must be a boolean, not null",
+    ),
+    "hides_reasoning on the model": (
+        {"models": [_model(hides_reasoning=True)]},
+        r"hides_reasoning must be declared on a route.*\(model 'chat'\)",
+    ),
+    "hides_reasoning on a native adapter": (
+        {
+            "models": [
+                _model(
+                    route=[
+                        _route(
+                            kind="anthropic",
+                            base_url="https://api.anthropic.com",
+                            hides_reasoning=True,
+                        )
+                    ]
+                )
+            ]
+        },
+        r"hides_reasoning is read by the OpenAI-compatible adapter.*\(model 'chat', route 1\)",
     ),
     "null_cache_details_means_miss on the model": (
         {"models": [_model(null_cache_details_means_miss=True)]},
@@ -282,6 +333,7 @@ _SECRET = "sk-live-do-not-show-0042"
         ("MODEL_CATALOG", {"models": [_model(route=[_route(provider=f"{_SECRET}!")])]}),
         ("MODEL_CATALOG", {"models": [_model(route=[_route(kind=_SECRET)])]}),
         ("MODEL_CATALOG", {"models": [_model(route=[_route(include_usage_in_stream=_SECRET)])]}),
+        ("MODEL_CATALOG", {"models": [_model(route=[_route(hides_reasoning=_SECRET)])]}),
         (
             "MODEL_CATALOG",
             {"models": [_model(route=[_route(reasoning_effort_map={"low": f"{_SECRET}!"})])]},

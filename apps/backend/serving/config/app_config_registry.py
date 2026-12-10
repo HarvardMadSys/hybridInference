@@ -1281,6 +1281,22 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         minimum=1,
         maximum=256,
     ),
+    # Read each time a cut-off stream is billed, by
+    # serving.adapters.dispatch_watch.hidden_reasoning_rate, which falls back to
+    # the same default for a missing or invalid value.
+    ConfigEntry(
+        "HIDDEN_REASONING_TOKENS_PER_SECOND",
+        "routing",
+        "Fastest an upstream is taken to generate reasoning it does not show, in tokens "
+        "per second. A stream the client cuts off after such reasoning, before the "
+        "upstream reported its usage, is billed at least this many output tokens for "
+        "each second since the request was sent, up to the output cap it was sent "
+        "with. Keep it at or above the fastest such route: below a route's real speed, "
+        "a cut stream there is billed less than the upstream charges.",
+        type="int",
+        default="2000",
+        minimum=1,
+    ),
     # --- batch inference ---------------------------------------------------
     # Read through serving.batch.config, which falls back to the same defaults
     # and bounds; tests/unit/serving/config/test_app_config_registry.py holds the two

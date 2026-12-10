@@ -60,7 +60,12 @@ from serving.adapters.anthropic_translator import (
     openai_response_to_anthropic,
     openai_usage_record,
 )
-from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    OutputFloor,
+    hidden_reasoning_rate,
+)
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
 from serving.adapters.reasoning_effort import (
@@ -141,7 +146,11 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import consume_session_fields, session_identity
 from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
-from serving.utils.token_utils import optional_token_count, usage_count
+from serving.utils.token_utils import (
+    optional_token_count,
+    usage_count,
+    with_completion_at_least,
+)
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
@@ -1931,11 +1940,14 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     return estimate_prompt_tokens_bounded(est_messages, extra_texts=tool_texts)
 
 
-def _accumulated_output_text(response_acc: dict | None) -> str:
-    """Concatenate assistant text/thinking/tool-call JSON from the accumulated response.
+def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:
+    """Concatenate assistant text, thinking and tool calls from the accumulated response.
 
     Used for an output-token estimate when the upstream omitted usage. Expects a
-    finalized accumulator (tool_use ``input`` already resolved).
+    finalized accumulator (tool_use ``input`` already resolved). A tool call
+    counts its name as well as its arguments, as the chat surface counts it:
+    the model generated both, and a call with no arguments is still an answer.
+    Thinking text is left out when *thinking* is false.
     """
     if not isinstance(response_acc, dict):
         return ""
@@ -1946,9 +1958,12 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
         btype = block.get("type")
         if btype == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
-        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+        elif btype == "thinking" and thinking and isinstance(block.get("thinking"), str):
             parts.append(block["thinking"])
         elif btype == "tool_use":
+            name = block.get("name")
+            if isinstance(name, str):
+                parts.append(name)
             inp = block.get("input")
             if isinstance(inp, str):
                 parts.append(inp)
@@ -1958,10 +1973,27 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
     return "".join(parts)
 
 
+def _relayed_output(response_acc: dict | None) -> bool:
+    """Whether the stream relayed anything generated: text, thinking text or a tool call.
+
+    A tool call counts from the block that opens it, before any argument has
+    arrived: its name alone can be the answer (one tool per choice).
+    """
+    if not isinstance(response_acc, dict):
+        return False
+    return any(
+        isinstance(block, dict) and block.get("type") == "tool_use"
+        for block in response_acc.get("content") or []
+    ) or bool(_accumulated_output_text(response_acc))
+
+
 def _resolve_stream_usage(
     request_usage: dict[str, Any],
     response_acc: dict | None,
     request_payload: dict[str, Any] | None,
+    *,
+    output_floor: int = 0,
+    withheld_text: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts.
 
@@ -1985,7 +2017,11 @@ def _resolve_stream_usage(
       2. Estimate input tokens from the request payload (messages, system and
          tool definitions).
       3. Output: the larger of any observed count and an estimate from the
-         accumulated assistant content.
+         accumulated assistant content and *withheld_text* (generated text a
+         processor kept from the client, ``DispatchRecord.withheld_output``),
+         and at least *output_floor*: the floor a stream cut off after
+         reasoning it did not show is billed (:func:`_hidden_reasoning_floor`),
+         0 for any other.
 
     Returns ``(usage, estimated)`` where ``usage`` is the Anthropic-shaped dict
     and ``estimated`` is True when any field was filled by estimation.
@@ -2054,12 +2090,75 @@ def _resolve_stream_usage(
         value = acc_usage.get("output_tokens")
         if isinstance(value, int) and value > 0:
             observed_output = value
-    est_out = _bounded_text_tokens(_accumulated_output_text(response_acc))
+    est_out = max(
+        _bounded_text_tokens(_accumulated_output_text(response_acc) + withheld_text),
+        output_floor,
+    )
     base["output_tokens"] = max(observed_output, est_out)
     if est_out > observed_output:
         estimated = True
 
     return base, estimated
+
+
+def _hidden_reasoning_floor(response_acc: dict | None, dispatch: DispatchRecord) -> OutputFloor:
+    """The least output a stream cut off before its usage is billed, when it reasoned out of sight.
+
+    Anthropic bills thinking as output whether its text is omitted or
+    summarized, and counts it only in the terminal ``message_delta``; an
+    OpenAI-compatible upstream that reasons, asked or by default
+    (``hides_reasoning``), counts what it reasoned only in its final usage. A
+    stream cut off after part of the answer would otherwise be billed for its
+    relayed text alone. The adapter that read such reasoning reports it with
+    the most output its request let the upstream generate, as sent: the
+    ``max_tokens`` the native passthrough forwarded as the client wrote it, the
+    one a translated route sent after clamping it, or the route's
+    ``max_output_length`` when it sent none. Never a field of the client's body
+    that no upstream saw. Once anything generated -- answer, tool call or
+    thinking summary -- was relayed, the floor is that cap or, when less, what
+    the relayed attempt can have generated since it was sent at
+    ``HIDDEN_REASONING_TOKENS_PER_SECOND`` (``DispatchRecord.output_floor``);
+    :data:`NO_FLOOR` before then, and when no adapter reported hidden reasoning.
+    """
+    if not _relayed_output(response_acc):
+        return NO_FLOOR
+    return dispatch.output_floor(hidden_reasoning_rate())
+
+
+def _with_reported_usage(
+    request_usage: dict[str, Any],
+    reported: dict[str, Any] | None,
+    response_acc: dict | None,
+    *,
+    withheld_text: str = "",
+) -> tuple[dict[str, Any], bool]:
+    """*request_usage*, or the usage an adapter reported mid-stream when it flushed none.
+
+    A translated stream's adapter flushes the upstream's usage into the sink
+    only once the upstream finished. One that read the usage as it arrived
+    (``dispatch_watch.report_usage``: Gemini's usage metadata) has the counts so
+    far for a stream cut off before then. They are the upstream's, but its
+    completion count can trail what the stream relayed, or be missing, so the
+    completion is at least an estimate of the relayed output
+    (``token_utils.with_completion_at_least``): text and tool calls, and
+    thinking text and *withheld_text* (generated text a processor kept from
+    the client) unless a reasoning count was reported, which counts them.
+    Returns the usage and whether that estimate raised it.
+    """
+    if (
+        not reported
+        or OPENAI_USAGE_SINK_KEY in request_usage
+        or request_usage.get("input_tokens")
+        or request_usage.get("output_tokens")
+    ):
+        return request_usage, False
+    record = openai_usage_record(reported)
+    reasoning_counted = bool(record.get("reasoning_tokens"))
+    relayed = _accumulated_output_text(response_acc, thinking=not reasoning_counted)
+    if not reasoning_counted:
+        relayed += withheld_text
+    record, raised = with_completion_at_least(record, _bounded_text_tokens(relayed))
+    return {**request_usage, OPENAI_USAGE_SINK_KEY: record}, raised
 
 
 def _resolve_messages_log_routing(
@@ -3471,6 +3570,9 @@ async def execute_messages(
             stream_error_operator: str | None = None
             stream_exception: BaseException | None = None
             stream_cancelled = False
+            # Whether the upstream's own output count reached the stream: the
+            # terminal message_delta's usage, which a cut-off stream lacks.
+            usage_reported = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -3519,7 +3621,7 @@ async def execute_messages(
                     nothing either way; the return exists so the wire and the
                     accounting cannot disagree about what was delivered.
                     """
-                    nonlocal sse_buffer, response_acc, health_success_recorded
+                    nonlocal sse_buffer, response_acc, health_success_recorded, usage_reported
                     events, sse_buffer = _parse_sse_chunk(sse_buffer, raw)
                     well_formed = bool(events)
                     for event_type, data in events:
@@ -3533,6 +3635,13 @@ async def execute_messages(
                             well_formed = False
                             continue
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
+                        if (
+                            event_type == "message_delta"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("usage"), dict)
+                            and "output_tokens" in payload["usage"]
+                        ):
+                            usage_reported = True
                         if not health_success_recorded and _is_content_delta(event_type, payload):
                             # Same success signal as
                             # FixedRouter.stream_chat_completion: the first
@@ -3842,13 +3951,45 @@ async def execute_messages(
                         request_id=request_id,
                         routewise_dispatched=routewise_dispatcher is not None,
                     )
+                    # A stream cut off before the upstream reported its usage
+                    # bills the counts an adapter read so far, at least the
+                    # output it relayed, or else an estimate, which counts the
+                    # text a processor withheld; after reasoning the stream did
+                    # not show, at least what the upstream can have generated
+                    # (_hidden_reasoning_floor).
+                    output_floor = NO_FLOOR
+                    reported_usage = None
+                    if stream_cancelled and not stream_failed and upstream_dispatch.sent:
+                        reported_usage = upstream_dispatch.reported_usage
+                    if (
+                        stream_cancelled
+                        and upstream_dispatch.sent
+                        and not (stream_failed or usage_reported or reported_usage)
+                    ):
+                        try:
+                            output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
+                        except Exception:
+                            # Billed as before rather than not at all.
+                            logger.exception(f"[{request_id}] hidden-reasoning floor failed")
                     try:
                         if stream_failed or not upstream_dispatch.sent:
                             resolved_usage, usage_estimated = request_usage, False
                         else:
-                            resolved_usage, usage_estimated = _resolve_stream_usage(
-                                request_usage, final_acc, request_payload_for_log
+                            withheld_text = upstream_dispatch.withheld_output
+                            billed_usage, relayed_estimate_billed = _with_reported_usage(
+                                request_usage,
+                                reported_usage,
+                                final_acc,
+                                withheld_text=withheld_text,
                             )
+                            resolved_usage, usage_estimated = _resolve_stream_usage(
+                                billed_usage,
+                                final_acc,
+                                request_payload_for_log,
+                                output_floor=output_floor.tokens,
+                                withheld_text=withheld_text,
+                            )
+                            usage_estimated = usage_estimated or relayed_estimate_billed
                     except Exception:
                         logger.debug(
                             f"[{request_id}] stream usage resolution failed", exc_info=True
@@ -3863,6 +4004,17 @@ async def execute_messages(
                             if usage_estimated
                             else routed_metadata
                         )
+                        if (
+                            usage_estimated
+                            and output_floor.tokens
+                            and resolved_usage.get("output_tokens") == output_floor.tokens
+                        ):
+                            # The floor is what the output was billed at.
+                            log_metadata = {
+                                **log_metadata,
+                                "usage_output_floor": output_floor.tokens,
+                                "usage_output_floor_bound": output_floor.bound,
+                            }
                         if is_empty_completion:
                             log_metadata = {**log_metadata, "empty_completion": True}
                         _schedule_log_store_task(

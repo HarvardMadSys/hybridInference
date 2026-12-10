@@ -8,6 +8,7 @@ docs/developer/developer/processor-golden-tests.md.
 from __future__ import annotations
 
 import json
+import random
 from typing import Any
 
 import pytest
@@ -1003,6 +1004,60 @@ class TestThinkBlockProcessor:
         }
         result = proc.process_stream_chunk(chunk)
         assert result == []
+
+    #: Two closed blocks around the answer, and one the stream ends inside.
+    WITHHELD_REPLY = (
+        "<think>Paris in May</think>Sunny. <think>Rain later?</think>Bring a coat.<think>unclosed"
+    )
+
+    @pytest.mark.parametrize("seed", range(40))
+    def test_the_text_it_strips_is_withheld_however_the_stream_splits(self, seed: int):
+        """What a block held is handed over as it is dropped, tags and answer excluded.
+
+        The upstream generated it and bills it as output; the adapter counts it
+        (``take_withheld``). Every split: inside a tag, a block or the answer.
+        """
+        rng = random.Random(seed)
+        reply = self.WITHHELD_REPLY
+        cuts = sorted(rng.sample(range(1, len(reply)), rng.randint(1, 12)))
+        pieces = [reply[a:b] for a, b in zip([0, *cuts], [*cuts, len(reply)], strict=True)]
+        proc = ThinkBlockProcessor()
+        relayed: list[dict[str, Any]] = []
+        withheld = ""
+        for piece in pieces:
+            relayed.extend(proc.process_stream_chunk(_make_stream_chunk(piece, model="m")))
+            withheld += proc.take_withheld()
+        relayed.extend(proc.flush())
+        withheld += proc.take_withheld()
+
+        assert _concat_content(relayed) == "Sunny. Bring a coat."
+        assert withheld == "Paris in MayRain later?unclosed"
+
+    def test_withheld_text_is_handed_over_once(self):
+        proc = ThinkBlockProcessor()
+        proc.process_stream_chunk(_make_stream_chunk("<think>a long thought</think>Hi"))
+
+        assert proc.take_withheld() == "a long thought"
+        assert proc.take_withheld() == ""
+
+    def test_a_block_still_open_is_withheld_as_it_arrives(self):
+        """A stream cut off mid-block has already handed over all but the tail a tag may need."""
+        proc = ThinkBlockProcessor()
+        proc.process_stream_chunk(_make_stream_chunk("<think>" + "x" * 100))
+
+        assert proc.take_withheld() == "x" * (100 - len("</think>"))
+
+
+@pytest.mark.parametrize(
+    "processor", [DefaultProcessor, GLMProcessor, QwenCoderProcessor, ReasoningExtractProcessor]
+)
+def test_a_processor_that_relays_what_it_reads_withholds_nothing(processor):
+    """These move or reshape text (tags stripped, reasoning lifted), but relay all of it."""
+    proc = processor()
+    proc.process_stream_chunk(_make_stream_chunk("<think>a thought</think>Hi <mm:think>more"))
+    proc.flush()
+
+    assert proc.take_withheld() == ""
 
 
 # ---------------------------------------------------------------------------

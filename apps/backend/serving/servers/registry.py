@@ -395,6 +395,10 @@ _ROUTE_ONLY_FIELDS = {
         ": it states that one server was started with cache reporting on, which "
         "cannot be true of every route a model has"
     ),
+    "hides_reasoning": (
+        ": whether an upstream reasons unasked and streams none of it is a fact about "
+        "one endpoint, not about every route a model has"
+    ),
     EFFORT_MAP_FIELD: ": it states which values one server accepts",
 }
 # Built-in kinds served by an adapter of their own rather than
@@ -608,7 +612,7 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             validate_admission(route["admission"])
         except ValueError as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
-    for flag in ("include_usage_in_stream", "null_cache_details_means_miss"):
+    for flag in ("include_usage_in_stream", "null_cache_details_means_miss", "hides_reasoning"):
         # `bool("false")` is True: a quoted scalar would turn an explicit
         # opt-out into an opt-in with nothing in the log. null is refused too:
         # absent means "keep the kind default", which is not "explicitly off".
@@ -616,6 +620,13 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             raise RegistryConfigError(
                 f"{flag} must be a boolean, not {_json_type(route[flag])} ({where})"
             )
+    if route.get("hides_reasoning") and base_kind in _NATIVE_ADAPTER_KINDS:
+        # Those adapters read reasoning from the stream itself: a thinking
+        # block, or the usage a Gemini frame carries.
+        raise RegistryConfigError(
+            "hides_reasoning is read by the OpenAI-compatible adapter; this route's kind "
+            f"reports its reasoning itself ({where})"
+        )
     _check_admission_json_formats(model, route, where)
     if route.get("embeddings_path") is not None:
         _check_embeddings_path(route["embeddings_path"], where)
@@ -1606,6 +1617,15 @@ def register_from_models_document(
                 # normally does not.
                 if "include_usage_in_stream" in r:
                     adapter_cfg["include_usage_in_stream"] = r["include_usage_in_stream"]
+
+                # Whether this upstream reasons unasked and streams none of it
+                # (ModelConfig.hides_reasoning). Route-level only, like the flags
+                # above: the same model can have a route that shows its
+                # reasoning and one that hides it.
+                if "hides_reasoning" in r:
+                    adapter_cfg["hides_reasoning"] = r["hides_reasoning"]
+                else:
+                    adapter_cfg.pop("hides_reasoning", None)
 
                 # The route's strict public -> upstream reasoning-effort map
                 # (serving.adapters.reasoning_effort). Route-level ONLY: it is a

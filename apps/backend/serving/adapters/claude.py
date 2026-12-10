@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from serving.stream import done_sentinel, make_final_usage_chunk
 from serving.utils.logging import get_logger
+from serving.utils.tokens import dispatched_output_cap
 
 from .base import BaseAdapter
 from .claude_format import (
@@ -44,7 +45,7 @@ from .claude_format import (
     parse_response_content,
     parse_usage,
 )
-from .dispatch_watch import report_first_token
+from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _key_pool_provider_label, completion_timeout_s
 from .upstream_limiter import UpstreamSlot, acquire_upstream_slot, outcome_status, upstream_slot
 
@@ -268,6 +269,10 @@ class ClaudeAdapter(BaseAdapter):
 
         accumulator = ToolCallAccumulator()
         saw_output = False
+        # What thinking this stream leaves out may cost: the max_tokens sent.
+        output_cap = dispatched_output_cap(
+            payload, "max_tokens", route_limit=self.config.max_output_length
+        )
 
         logger.debug(f"Starting stream to: {endpoint}")
         logger.debug(f"Payload summary: {json.dumps(self._summarize_messages(converted_msgs))}")
@@ -445,6 +450,8 @@ class ClaudeAdapter(BaseAdapter):
                 # Normal streaming events — delegate to shared handler
                 result = handle_stream_event(chunk_data, accumulator)
 
+                if result.hidden_reasoning:
+                    report_hidden_reasoning(output_cap)
                 if result.input_tokens:
                     input_tokens = result.input_tokens
                 if result.output_tokens:

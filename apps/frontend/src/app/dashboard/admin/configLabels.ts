@@ -129,6 +129,7 @@ const LABELS: Readonly<Record<string, string>> = {
   REQUEST_TIMEOUT_SECONDS: 'Request timeout (seconds)',
   STREAM_REQUEST_TIMEOUT_SECONDS: 'Longest streaming response (seconds)',
   REQUEST_MAX_BODY_MB: 'Largest request body (MiB)',
+  HIDDEN_REASONING_TOKENS_PER_SECOND: 'Fastest hidden reasoning (tokens per second)',
 
   // --- batch inference ---
   BATCH_ENABLED: 'Batch inference',

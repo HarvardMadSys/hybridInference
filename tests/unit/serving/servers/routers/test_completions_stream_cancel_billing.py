@@ -18,7 +18,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.adapters.dispatch_watch import report_sent
+from serving.adapters.dispatch_watch import (
+    DECODE_TIME_BOUND,
+    HIDDEN_REASONING_RATE_SETTING,
+    OUTPUT_CAP_BOUND,
+    DispatchRecord,
+    report_hidden_reasoning,
+    report_sent,
+    report_usage,
+)
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
     acquire_upstream_slot,
@@ -73,16 +81,34 @@ def _usage_chunk(usage: dict[str, int]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-async def _sent_after_routing(chunks: list[str]) -> AsyncIterator[str]:
+async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[str]:
     """Yield *chunks*, reporting the request sent after the router's routing chunk.
 
     As the adapter does through the outbound limiter, which reports each request
-    it lets go (``dispatch_watch.report_sent``).
+    it lets go (``dispatch_watch.report_sent``). A callable in *chunks* is
+    called where it stands instead, as an adapter reports to the dispatch record
+    before the frame that follows.
     """
     for chunk in chunks:
+        if callable(chunk):
+            chunk()
+            continue
         yield chunk
         if '"_routing"' in chunk:
             report_sent()
+
+
+class _Clock:
+    """The dispatch record's monotonic clock, moved only by the test."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 class _Harness:
@@ -115,8 +141,12 @@ class _Harness:
             get_adapter_config_for_provider=lambda _p, _b: None,
             timeout_fired_probe=lambda: timed_out,
         )
+        # How long the upstream ran, for a floor on hidden reasoning: as long as
+        # the test says.
+        self.clock = _Clock()
+        self.session._dispatch = DispatchRecord(clock=self.clock)
 
-    async def run_then_cancel(self, chunks: list[str]) -> None:
+    async def run_then_cancel(self, chunks: list[Any]) -> None:
         """Feed *chunks*, then cancel the response task while the stream waits for more."""
         arrived = asyncio.Event()
 
@@ -231,6 +261,132 @@ async def test_disconnect_without_usage_bills_the_bounded_estimate():
     assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
     # Still no routing observation for client behavior.
     harness.logger.record_routing_observation.assert_not_called()
+
+
+ANSWER = "No program can decide, for every program"
+
+
+@pytest.mark.asyncio
+async def test_usage_reported_midway_bills_at_least_the_output_relayed():
+    """A count that misses the answer (Gemini's, before candidatesTokenCount) is raised to it."""
+    harness = _Harness()
+    reported = {"prompt_tokens": 1200, "completion_tokens": 0, "total_tokens": 1200}
+    await harness.run_then_cancel(
+        [_routing_chunk(), lambda: report_usage(reported), _delta_chunk({"content": ANSWER})]
+    )
+
+    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
+    row = harness.row()
+    assert row["metadata"]["usage_estimated"] is True
+    assert row["usage"]["prompt_tokens"] == 1200  # the upstream's own count
+    assert row["usage"]["completion_tokens"] == output > 0
+    assert row["usage"]["total_tokens"] == 1200 + output
+    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": output}, PRICING)
+    assert [cost for _, cost, _ in await harness.charged()] == [pytest.approx(expected)]
+
+
+@pytest.mark.asyncio
+async def test_a_reported_reasoning_count_covers_the_reasoning_text_relayed():
+    harness = _Harness()
+    reported = {
+        "prompt_tokens": 1200,
+        "completion_tokens": 0,
+        "reasoning_tokens": 500,
+        "total_tokens": 1700,
+    }
+    await harness.run_then_cancel(
+        [
+            _routing_chunk(),
+            lambda: report_usage(reported),
+            _delta_chunk({"reasoning_content": "Turing showed"}),
+            _delta_chunk({"content": ANSWER}),
+        ]
+    )
+
+    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
+    row = harness.row()
+    assert row["usage"]["completion_tokens"] == output
+    assert row["usage"]["reasoning_tokens"] == 500
+    expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": output + 500}, PRICING)
+    assert [cost for _, cost, _ in await harness.charged()] == [pytest.approx(expected)]
+
+
+@pytest.mark.asyncio
+async def test_usage_reported_midway_ahead_of_the_output_relayed_is_billed_as_reported():
+    harness = _Harness()
+    reported = {"prompt_tokens": 1200, "completion_tokens": 400, "total_tokens": 1600}
+    await harness.run_then_cancel(
+        [_routing_chunk(), lambda: report_usage(reported), _delta_chunk({"content": ANSWER})]
+    )
+
+    row = harness.row()
+    assert "usage_estimated" not in row["metadata"]
+    assert row["usage"]["completion_tokens"] == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds", "floor", "bound"),
+    [(3600.0, 3000, OUTPUT_CAP_BOUND), (0.5, 1000, DECODE_TIME_BOUND)],
+    ids=["ran-long-enough-for-the-cap", "stopped-early"],
+)
+async def test_hidden_reasoning_bills_the_floor_the_adapter_reported(
+    monkeypatch, seconds, floor, bound
+):
+    """The cap the adapter reported, or what the default rate allows in the time it ran.
+
+    Whatever the client wrote: the session reads no field of its body for the floor.
+    """
+    monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
+    harness = _Harness()
+    harness.session._params = {**harness.session._params, "max_completion_tokens": 1}
+    await harness.run_then_cancel(
+        [
+            _routing_chunk(),
+            lambda: report_hidden_reasoning(3000),
+            _delta_chunk({"content": ANSWER}),
+            lambda: harness.clock.advance(seconds),
+        ]
+    )
+
+    row = harness.row()
+    assert row["usage"]["completion_tokens"] == floor
+    assert row["metadata"]["usage_output_floor"] == floor
+    assert row["metadata"]["usage_output_floor_bound"] == bound
+    assert row["metadata"]["usage_estimated"] is True
+
+
+@pytest.mark.asyncio
+async def test_hidden_reasoning_below_the_output_relayed_bills_the_estimate(monkeypatch):
+    """Stopped at once: the floor the time allows is less than the answer it got."""
+    monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
+    harness = _Harness()
+    await harness.run_then_cancel(
+        [
+            _routing_chunk(),
+            lambda: report_hidden_reasoning(3000),
+            _delta_chunk({"content": ANSWER}),
+            lambda: harness.clock.advance(0.001),
+        ]
+    )
+
+    row = harness.row()
+    output = estimate_texts_tokens_bounded([ANSWER], max_chars=INLINE_ESTIMATE_MAX_CHARS)
+    assert output > 0.001 * 2000
+    assert row["usage"]["completion_tokens"] == output
+    assert row["metadata"]["usage_estimated"] is True
+    assert "usage_output_floor" not in row["metadata"]
+    assert "usage_output_floor_bound" not in row["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_hidden_reasoning_with_nothing_relayed_bills_no_floor():
+    harness = _Harness()
+    await harness.run_then_cancel([_routing_chunk(), lambda: report_hidden_reasoning(3000)])
+
+    row = harness.row()
+    assert row["usage"]["completion_tokens"] == 0
+    assert "usage_output_floor" not in row["metadata"]
 
 
 @pytest.mark.asyncio

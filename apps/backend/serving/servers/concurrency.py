@@ -280,6 +280,7 @@ from serving.shared_spend.ledger import AccountErased
 from serving.spend_ledger import Reservation, spend_check_of
 from serving.surfaces.context import InteractiveAdmission
 from serving.utils import context as req_ctx
+from serving.utils.tokens import output_allowance, token_limit
 
 from .auth import _quota_exceeded, verify_api_key
 from .deps import (
@@ -521,8 +522,10 @@ def request_cost_estimate(
         prices = [price for price in map(_prices, configs) if price is not None]
         if not prices:
             return quota.estimated_request_cost()
-        context_limit = max(_count(getattr(config, "context_length", 0)) for config in configs)
-        output_limit = max(_count(getattr(config, "max_output_length", 0)) for config in configs)
+        context_limit = max(token_limit(getattr(config, "context_length", 0)) for config in configs)
+        output_limit = max(
+            token_limit(getattr(config, "max_output_length", 0)) for config in configs
+        )
         prompt_tokens = len(body) // 4
         if context_limit:
             prompt_tokens = min(prompt_tokens, context_limit)
@@ -532,7 +535,7 @@ def request_cost_estimate(
             output_tokens = 0
         else:
             field = OUTPUT_LIMIT_FIELDS.get(surface) if surface is not None else None
-            output_tokens = _output_allowance(payload, output_limit, field)
+            output_tokens = output_allowance(payload, output_limit, field)
         return quota.estimate_request_cost(
             prompt_tokens=prompt_tokens,
             output_tokens=output_tokens,
@@ -584,24 +587,6 @@ def _prices(config: Any) -> tuple[float, float] | None:
         return float(pricing.get("prompt") or 0), float(pricing.get("completion") or 0)
     except Exception:
         return None
-
-
-def _count(value: Any) -> int:
-    """A configured token limit as a non-negative int (0: none)."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
-def _output_allowance(payload: Any, output_limit: int, field: str | None) -> int:
-    """The output tokens a request allows: its *field*, within *output_limit*.
-
-    *field* is the one its API forwards (:data:`OUTPUT_LIMIT_FIELDS`), None
-    for none it can trust. Without it, or with a value that is not a positive
-    integer, the request may write up to the model's output limit.
-    """
-    asked = _count(payload.get(field)) if field is not None and isinstance(payload, dict) else 0
-    if not asked:
-        return output_limit
-    return min(asked, output_limit) if output_limit else asked
 
 
 @contextmanager

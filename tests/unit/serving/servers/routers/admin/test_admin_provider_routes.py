@@ -717,6 +717,21 @@ def test_config_clone_strips_endpoint_usage_only_when_requested():
     assert "include_usage_in_stream" not in stripped
 
 
+def test_config_clone_keeps_reasoning_out_of_sight():
+    """A route an admin adds serves the same model, so a cut-off stream keeps its floor there."""
+    config = ModelConfig(
+        id="hidden-reasoner",
+        name="Hidden reasoner",
+        provider="openai",
+        base_url="https://api.openai.example/v1",
+        hides_reasoning=True,
+    )
+
+    for stripped in (False, True):
+        values = provider_routes._config_to_dict(config, strip_route_capabilities=stripped)
+        assert ModelConfig(**values).hides_reasoning is True
+
+
 @pytest.mark.asyncio
 async def test_openrouter_endpoint_price_clears_inherited_schedule(monkeypatch):
     endpoint_pricing = provider_routes.OpenRouterEndpointPricing(

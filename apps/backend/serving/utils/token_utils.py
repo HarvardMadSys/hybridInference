@@ -408,3 +408,29 @@ def normalize_usage(usage: dict[str, Any] | None) -> dict[str, Any] | None:
         normalized["cache_write_tokens"] = cache_write
 
     return normalized
+
+
+def with_completion_at_least(
+    usage: dict[str, Any], completion_tokens: int
+) -> tuple[dict[str, Any], bool]:
+    """Return *usage* with at least *completion_tokens* of completion, and whether that raised it.
+
+    For the usage an upstream reported part of the way through a stream that
+    was then cut off (``dispatch_watch.report_usage``). Its completion count
+    can trail the output the stream had already relayed, or be missing until
+    the end -- a Gemini frame may carry no ``candidatesTokenCount``, which the
+    adapter reports as 0 -- while the relayed output was certainly generated.
+    *completion_tokens* is an estimate of that output. A reported
+    ``total_tokens`` grows by as much as the completion, so it still tells
+    billing whether the completion count includes reasoning
+    (``storage.utils.billable_output_tokens``); a missing one stays missing.
+    *usage* is OpenAI-shaped and not changed.
+    """
+    reported = usage_count(usage.get("completion_tokens"), field="completion_tokens")
+    if completion_tokens <= reported:
+        return usage, False
+    raised = {**usage, "completion_tokens": completion_tokens}
+    total = optional_token_count(usage.get("total_tokens"))
+    if total is not None:
+        raised["total_tokens"] = total + completion_tokens - reported
+    return raised, True

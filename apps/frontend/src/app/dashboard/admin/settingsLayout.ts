@@ -273,6 +273,8 @@ export const ADVANCED_SETTINGS: Readonly<Record<string, readonly string[]>> = {
     'REQUEST_TIMEOUT_SECONDS',
     'STREAM_REQUEST_TIMEOUT_SECONDS',
     'REQUEST_MAX_BODY_MB',
+    // What a stream cut off before its usage is billed for reasoning it hid.
+    'HIDDEN_REASONING_TOKENS_PER_SECOND',
     // The reroute of tiny reasoning calls, which a runtime switch turns on.
     'SMALL_MAXTOK_REASONING_TARGET',
     'SMALL_MAXTOK_REASONING_THRESHOLD',
@@ -529,7 +531,7 @@ export const SETTINGS_TABS: readonly SettingsTabDefinition[] = [
       topicConfig('application', 'routing-policy'),
     ],
     advancedDescription:
-      'Timeouts and the largest request, endpoint health and the circuit breaker, outbound concurrency limits, prefill steering, the RouteWise parameters of each model, and the routing policy.',
+      'Timeouts and the largest request, the fastest hidden reasoning a cut-off stream is billed for, endpoint health and the circuit breaker, outbound concurrency limits, prefill steering, the RouteWise parameters of each model, and the routing policy.',
   },
   {
     key: 'batches',

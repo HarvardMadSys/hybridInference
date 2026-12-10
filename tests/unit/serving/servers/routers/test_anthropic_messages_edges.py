@@ -99,7 +99,9 @@ def test_text_thinking_and_tool_blocks_are_all_accumulated():
         "output_tokens": 30,
         "cache_read_input_tokens": 400,
     }
-    assert amod._accumulated_output_text(acc) == 'Need the weather.Checking.{"city": "Rome"}'
+    # A tool call counts its name as well as its arguments, as chat counts it.
+    assert amod._accumulated_output_text(acc) == 'Need the weather.Checking.weather{"city": "Rome"}'
+    assert amod._accumulated_output_text(acc, thinking=False) == 'Checking.weather{"city": "Rome"}'
 
 
 def test_a_tool_call_cut_off_mid_arguments_still_counts_as_output():
@@ -134,7 +136,9 @@ def test_a_tool_call_with_no_arguments_finalizes_to_an_empty_object():
     )
 
     assert acc["content"] == [{"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}]
-    assert amod._accumulated_output_text(acc) == ""
+    # The call is the answer: generated output, though it has no arguments.
+    assert amod._accumulated_output_text(acc) == "now"
+    assert amod._relayed_output(acc) is True
 
 
 @pytest.mark.parametrize(

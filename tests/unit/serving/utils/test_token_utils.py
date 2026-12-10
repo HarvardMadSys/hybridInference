@@ -4,12 +4,14 @@ import math
 
 import pytest
 
+from serving.storage.utils import billable_output_tokens
 from serving.utils.token_utils import (
     extract_cache_tokens,
     normalize_usage,
     optional_token_count,
     sanitize_usage,
     usage_count,
+    with_completion_at_least,
 )
 
 # ---------------------------------------------------------------------------
@@ -650,3 +652,87 @@ class TestOptionalTokenCount:
         # bool is an int subclass; True/False are not token counts.
         assert optional_token_count(True) is None
         assert optional_token_count(False) is None
+
+
+# ---------------------------------------------------------------------------
+# with_completion_at_least
+# ---------------------------------------------------------------------------
+
+
+class TestWithCompletionAtLeast:
+    """Usage reported midway through a cut-off stream, billed at least the output relayed."""
+
+    def test_a_missing_answer_count_is_raised_with_its_total(self):
+        reported = {"prompt_tokens": 900, "completion_tokens": 0, "total_tokens": 900}
+
+        usage, raised = with_completion_at_least(reported, 801)
+
+        assert raised is True
+        assert usage == {"prompt_tokens": 900, "completion_tokens": 801, "total_tokens": 1701}
+        assert reported["completion_tokens"] == 0  # not changed in place
+
+    def test_reasoning_reported_apart_stays_apart(self):
+        """Gemini's thoughts are not in its completion: the raised total still says so."""
+        reported = {
+            "prompt_tokens": 900,
+            "completion_tokens": 0,
+            "reasoning_tokens": 25_000,
+            "total_tokens": 25_900,
+        }
+
+        usage, raised = with_completion_at_least(reported, 801)
+
+        assert raised is True
+        assert usage["total_tokens"] == 26_701
+        billed = billable_output_tokens(
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
+            reasoning_tokens=usage["reasoning_tokens"],
+            total_tokens=usage["total_tokens"],
+        )
+        assert billed == 25_801
+
+    def test_reasoning_inside_the_completion_is_not_billed_twice(self):
+        """A total that says the completion includes reasoning keeps saying it."""
+        reported = {
+            "prompt_tokens": 900,
+            "completion_tokens": 10,
+            "reasoning_tokens": 8,
+            "total_tokens": 910,
+        }
+
+        usage, raised = with_completion_at_least(reported, 50)
+
+        assert raised is True
+        billed = billable_output_tokens(
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
+            reasoning_tokens=usage["reasoning_tokens"],
+            total_tokens=usage["total_tokens"],
+        )
+        assert billed == 50
+
+    @pytest.mark.parametrize(
+        "reported",
+        [
+            {"prompt_tokens": 900, "completion_tokens": 0},
+            {"prompt_tokens": 900, "completion_tokens": 0, "total_tokens": None},
+            {"prompt_tokens": 900},
+        ],
+        ids=["no-total", "null-total", "no-completion"],
+    )
+    def test_a_missing_total_stays_missing(self, reported):
+        usage, raised = with_completion_at_least(reported, 801)
+
+        assert raised is True
+        assert usage["completion_tokens"] == 801
+        assert usage.get("total_tokens") is None
+
+    @pytest.mark.parametrize("relayed", [0, 6, 9])
+    def test_a_count_at_or_ahead_of_the_relayed_output_is_kept(self, relayed):
+        reported = {"prompt_tokens": 900, "completion_tokens": 9, "total_tokens": 909}
+
+        usage, raised = with_completion_at_least(reported, relayed)
+
+        assert raised is False
+        assert usage is reported

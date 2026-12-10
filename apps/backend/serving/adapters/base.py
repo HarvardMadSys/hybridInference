@@ -264,6 +264,14 @@ class ModelConfig:
     # deployments). A route may set `include_usage_in_stream:` in models.yaml to
     # override the kind default in either direction; see the registry loader.
     include_usage_in_stream: bool = False
+    # The upstream reasons without being asked and streams none of it as text,
+    # so the OpenAI-compatible adapter treats every request as asking for
+    # reasoning unless the body turns it off (``openai_compat.asks_for_reasoning``):
+    # an answer with no reasoning text before it then reports hidden reasoning,
+    # and a stream cut off before its usage is billed a floor for it
+    # (``dispatch_watch.DispatchRecord.output_floor``). Route-level only, like
+    # ``include_usage_in_stream``: it states how one endpoint answers.
+    hides_reasoning: bool = False
     # When set, OpenRouterAdapter pins requests to this OpenRouter upstream
     # provider via `provider.order=[<slug>]` and `allow_fallbacks=false`.
     # Set automatically by parse_openrouter_kind() when the YAML uses

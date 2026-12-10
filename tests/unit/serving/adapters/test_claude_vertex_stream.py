@@ -342,6 +342,27 @@ class TestStreamEventResultDefaults:
         assert result.cache_write_tokens == 0
         assert result.finish_reason is None
         assert result.is_done is False
+        assert result.hidden_reasoning is False
+
+
+@pytest.mark.parametrize(
+    ("block", "hidden"),
+    [
+        ({"type": "thinking", "thinking": "", "signature": ""}, True),
+        ({"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}, True),
+        ({"type": "text", "text": ""}, False),
+        ({"type": "tool_use", "id": "t1", "name": "fn1"}, False),
+    ],
+    ids=["thinking", "redacted", "text", "tool-use"],
+)
+def test_a_reasoning_block_start_is_flagged_for_the_adapter(block, hidden):
+    """The adapter reports it with the max_tokens it sent; the shared handler reports nothing."""
+    result = handle_stream_event(
+        {"type": "content_block_start", "index": 0, "content_block": block}, ToolCallAccumulator()
+    )
+
+    assert result.hidden_reasoning is hidden
+    assert result.text_delta is None
 
 
 class TestToolCallAccumulator:

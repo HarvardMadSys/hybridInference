@@ -1913,6 +1913,10 @@ def _config_to_dict(config: Any, *, strip_route_capabilities: bool = False) -> d
     for name in _UNCLONEABLE_ENDPOINT_FACTS:
         values.pop(name, None)
     if strip_route_capabilities:
+        # Whether another endpoint takes stream_options is unknown. Whether the
+        # model reasons out of sight (``hides_reasoning``) is kept: a route the
+        # admin adds serves the same model, and without it a stream cut off
+        # there would be billed for its visible text alone.
         values.pop("include_usage_in_stream", None)
     return values
 

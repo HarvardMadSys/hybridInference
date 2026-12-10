@@ -34,6 +34,7 @@ from serving.stream import done_sentinel
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
+from serving.utils.tokens import dispatched_output_cap
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -53,7 +54,7 @@ from .claude_format import (
     parse_response_content,
     parse_usage,
 )
-from .dispatch_watch import report_first_token
+from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _key_pool_provider_label, completion_timeout_s
 from .upstream_limiter import UpstreamSlot, upstream_slot
 
@@ -132,6 +133,35 @@ def _is_generated_output(event: dict[str, Any]) -> bool:
     return isinstance(part, dict) and any(
         isinstance(part.get(key), str) and part.get(key) for key in keys
     )
+
+
+#: Content blocks of reasoning the stream bills as output but counts only in the
+#: ``message_delta`` that ends it: omitted or summarized ``thinking``, and
+#: ``redacted_thinking``.
+_REASONING_BLOCKS = ("thinking", "redacted_thinking")
+
+
+def _opens_reasoning(message: SSEMessage) -> bool:
+    """Return whether one passthrough event opens a ``thinking`` or ``redacted_thinking`` block.
+
+    Only a ``content_block_start`` can, so the deltas that make up nearly all of
+    a stream are passed over without being parsed.
+    """
+    if message.event not in (None, "content_block_start"):
+        return False
+    for payload in _data_lines(message):
+        if "content_block_start" not in payload:
+            continue
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "content_block_start":
+            continue
+        block = event.get("content_block")
+        if isinstance(block, dict) and block.get("type") in _REASONING_BLOCKS:
+            return True
+    return False
 
 
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
@@ -423,6 +453,10 @@ class AnthropicAdapter(BaseAdapter):
                 if params.get("tool_choice") is not None:
                     convert_tool_choice(params["tool_choice"], payload)
 
+        # What thinking this stream leaves out may cost: the max_tokens sent.
+        output_cap = dispatched_output_cap(
+            payload, "max_tokens", route_limit=self.config.max_output_length
+        )
         http = AsyncHTTPClient.shared()
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
@@ -474,6 +508,8 @@ class AnthropicAdapter(BaseAdapter):
 
                     result = handle_stream_event(evt, accum)
 
+                    if result.hidden_reasoning:
+                        report_hidden_reasoning(output_cap)
                     if result.input_tokens:
                         input_tokens = result.input_tokens
                     if result.output_tokens:
@@ -575,6 +611,13 @@ class AnthropicAdapter(BaseAdapter):
         per-event usage counts into ``usage_sink`` so the router can
         record them in DB logging once the stream completes.
 
+        The caller's ``max_tokens`` goes upstream as it is, not clamped to the
+        route's ``max_output_length``. A ``thinking`` or ``redacted_thinking``
+        block is reported to the dispatch record with that ``max_tokens``
+        (``dispatch_watch.report_hidden_reasoning``), before the client can have
+        it: its text is omitted or a summary, but all of it is billed as output,
+        counted only in the ``message_delta`` that ends the stream.
+
         Raises:
             ServerToolRefused: The request asks for a server-side tool
                 (:func:`refuse_server_tools`); nothing was sent.
@@ -585,6 +628,11 @@ class AnthropicAdapter(BaseAdapter):
         if isinstance(body.get("messages"), list):
             forward["messages"] = await self._inline_remote_anthropic_media(body["messages"])
         forward["stream"] = True
+        # The most output the upstream may generate: what the caller sent, which
+        # is what it honours; the route's limit only for a body without one.
+        output_cap = dispatched_output_cap(
+            forward, "max_tokens", route_limit=self.config.max_output_length
+        )
 
         http = AsyncHTTPClient.shared()
         session = await http._ensure_session()
@@ -617,16 +665,20 @@ class AnthropicAdapter(BaseAdapter):
                 )
             parser = SSEParser()
             saw_output = False
+            reasoning_reported = False
 
             def read(messages: list[SSEMessage]) -> None:
                 # A self-hosted engine behind this route frees its queue's place
                 # for the next request the moment it starts answering.
-                nonlocal saw_output
+                nonlocal saw_output, reasoning_reported
                 if not saw_output and any(_carries_output(message) for message in messages):
                     saw_output = True
                     report_first_token(slot)
                 for message in messages:
                     _count_usage(message, usage)
+                    if not reasoning_reported and _opens_reasoning(message):
+                        reasoning_reported = True
+                        report_hidden_reasoning(output_cap)
 
             async for chunk in resp.content.iter_any():
                 # Read before the bytes go on, not when the caller next pulls:

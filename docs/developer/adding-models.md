@@ -65,14 +65,14 @@ Most fields can also be set on a route, where the route's value wins. `id` and
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |
 | `output_modalities` | list[string] | `["text"]` | `text` |
 | `context_length` | int | 8192 | Context window |
-| `max_output_length` | int | 4096 | `max_tokens` is clamped to it |
+| `max_output_length` | int | 4096 | `max_tokens` is clamped to it, except on the native Anthropic `/v1/messages` passthrough, which forwards it unchanged. A stream cut off after reasoning it did not show is billed at least the `max_tokens` sent, or this limit for a request sent without one, unless the time the upstream ran bounds it lower ([Authentication and quota](architecture.md#2-authentication-and-quota)), so give a reasoning model its real limit |
 | `supports_tools` | bool | false | Function calling |
 | `supports_structured_output` | bool | false | JSON mode |
 | `supported_params` | list[string] | `temperature`, `top_p`, `max_tokens` | Parameters forwarded upstream |
 | `reasoning_efforts` | list[string] | | Values `reasoning_effort` accepts; read only when `supported_params` includes `reasoning_effort`. No default, because models differ. See [Reasoning effort in the model listings](#reasoning-effort-in-the-model-listings) |
 | `on_demand` | bool | false | Loaded on demand on shared GPUs. Shown in `/v1/models`; RouteWise's latency prober skips it |
-| `processor` | string | auto | Output processor for `OpenAICompatAdapter`: `default`, `glm`, `qwen_coder` or `think_block` |
-| `extra_body` | dict | | Fields merged into OpenAI-compatible request bodies; core fields and client parameters win |
+| `processor` | string | auto | Output processor for `OpenAICompatAdapter`: `default`, `glm`, `qwen_coder` or `think_block`. `think_block`, the default when the model name sent upstream contains `minimax`, removes `<think>` blocks from the answer; their text is still billed as output |
+| `extra_body` | dict | | Fields merged into OpenAI-compatible request bodies; core fields and client parameters win. A reasoning control here (`reasoning_effort`, `reasoning`, `thinking`) counts as asking the upstream to reason when a cut-off stream is billed ([Authentication and quota](architecture.md#2-authentication-and-quota)) |
 | `priority_scheduling` | bool | false | Normally set per route; see [Prioritizing decode on an sglang route](add-local-model.md#prioritizing-decode-on-an-sglang-route) |
 | `admission` | string | | Which admission process answers at this endpoint in the engine's place. `"nimbus"`: a Nimbus router in admission-only mode beside the engine; its 409 with a `nimbus` object in the body is read as a decline, a request that reached no engine, and not as an upstream error. Route-level only |
 | `route_metadata` | dict | | Free-form metadata for routing strategies |
@@ -298,7 +298,8 @@ A route takes the model fields above, plus:
 | `provider`, `provider_display_name` | string | Dashboard label and display name; they do not select an adapter. See [Naming a route in the dashboard](add-local-model.md#naming-a-route-in-the-dashboard) |
 | `provider_type` | string | RouteWise cost category: `on_demand`, `quota` or `concurrency` |
 | `deployment_type` | string | Admission class: `self_hosted` (an engine you run, also on a LAN) or `provider_api` (provider-key concurrency, even through a loopback proxy). When omitted in the model catalog, boot infers `self_hosted` for loopback and Docker-host addresses and `provider_api` otherwise. See [Outbound concurrency](routing.md#outbound-concurrency) |
-| `include_usage_in_stream` | bool | Ask an OpenAI-compatible upstream for a final usage chunk, so cached and tool-call tokens are measured, not estimated. On by default for `deepseek`, `zai`, `kimi`, `minimax`, `vllm` and `sglang`. Set `false` for an endpoint that rejects unknown fields. Route-only, and must be a real boolean. OpenRouter always asks for usage |
+| `include_usage_in_stream` | bool | Ask an OpenAI-compatible upstream for a final usage chunk, so cached, tool-call and reasoning tokens are measured, not estimated. On by default for `deepseek`, `zai`, `kimi`, `minimax`, `vllm` and `sglang`. Turn it on for a route to an upstream that hides its reasoning: without usage, a finished stream is billed for its visible text alone. Set `false` for an endpoint that rejects unknown fields. Route-only, and must be a real boolean. OpenRouter always asks for usage |
+| `hides_reasoning` | bool | The upstream reasons without being asked and streams none of its reasoning, as some hosted reasoning models do by default. Every request to the route then counts as asking for reasoning unless its body turns reasoning off, so a stream cut off after an answer with no reasoning text before it is billed a floor for the reasoning ([Authentication and quota](architecture.md#2-authentication-and-quota)). Default `false`. Route-only, must be a real boolean, and only on an OpenAI-compatible kind or `openrouter`: `anthropic`, `claude` and `gemini` read their reasoning from the stream. Admin keeps it when it copies the route's settings for a new route of the model |
 | `routewise_pool`, `quota_pool`, `concurrency_pool`, `quota_source`, `quota`, `concurrency` | | RouteWise pool and budget metadata |
 | `reasoning_effort_map` | dict | Route-only; see [Mapping reasoning-effort levels on a route](#mapping-reasoning-effort-levels-on-a-route) |
 
