@@ -88,14 +88,20 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `log_interval` | Seconds between log lines for flushes and for a repeating failure; 60 by default, 0 logs every flush |
 | `sglang` | The host's engines, SGLang and vLLM alike. `[]` means none; without the key the reporter scrapes a local SGLang on port 30000 |
 | `sglang[].url` | Where to scrape the engine: SGLang's `/v1/loads` (preferred) or `/metrics`, or vLLM's `/metrics` |
-| `sglang[].id` | The engine's id, unique across the fleet |
-| `sglang[].name` | Its tab on the page |
+| `sglang[].id` | The engine's id, unique across the fleet. The page shows it; without one the reporter uses the engine's `url` |
+| `sglang[].name` | Its tab on the page; without one, the id |
 | `sglang[].engine` | `sglang` or `vllm` |
 | `sglang[].endpoint` | Optional: an address for the database to keep with the engine. The page does not show it, and without it the reporter sends none |
 | `sglang[].gpu_indexes` | The GPUs it runs on; its tab shows only those |
 | `sglang[].api_key_env` | For a `/v1/loads` URL on an engine started with `--api-key`: the environment variable, such as `SGLANG_API_KEY`, that holds the key. Put the variable in `reporter.env`, not the key in the node configuration |
 | `sglang[].on_demand_url` | For an engine a proxy starts on demand: that proxy's model list, `GET /v1/models`. See "On-demand engines" below |
 | `sglang[].on_demand_model` | The engine's model id in that list, such as `BAAI/bge-m3` |
+
+An engine the reporter finds without the `sglang` key has no id of its own: a
+local SGLang, or one that `SGLANG_METRICS_URL` names, is called by its scrape
+URL, and one that `--sglang-url` names by `<node_id>:<host>:<port>`. Anyone can
+read those on a deployment that publishes OpenInfra, so list its engines in the
+node configuration, each with an `id` and a `name`.
 
 Try one snapshot before installing the service:
 
@@ -253,10 +259,11 @@ The reads need no authentication, return only what the page shows, and answer
 `404` unless the deployment publishes OpenInfra. Of each host, GPU and engine
 they list named fields, never the stored row, so whatever else a reporter
 sends, such as a host's `metadata`, a GPU's `uuid` and `processes` or an
-engine's `endpoint`, stays in the database. However many people ask, the
-gateway computes the dashboard at most once every 5 seconds and a history
-window at most once per point spacing (up to 30 seconds), and sends a matching
-`Cache-Control`.
+engine's `endpoint`, stays in the database. An engine's `id` and `name` are
+listed, so give each engine both (see the node configuration above). However
+many people ask, the gateway computes the dashboard at most once every 5
+seconds and a history window at most once per point spacing (up to 30
+seconds), and sends a matching `Cache-Control`.
 
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
