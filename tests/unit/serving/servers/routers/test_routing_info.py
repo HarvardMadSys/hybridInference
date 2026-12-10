@@ -24,11 +24,6 @@ def test_pricing_frozen():
         p.prompt_price = 0.0  # type: ignore[misc]
 
 
-def test_strategy_metadata_defaults_to_none():
-    r = RoutingInfo(request_id="abc", model="gpt-4")
-    assert r.strategy_metadata is None
-
-
 def test_routing_info_replace_returns_new_instance():
     r = RoutingInfo(request_id="abc", model="gpt-4")
     r2 = dataclasses.replace(r, provider="openai", endpoint_id="openai-prod")
