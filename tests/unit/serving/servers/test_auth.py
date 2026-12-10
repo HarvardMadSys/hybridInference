@@ -704,7 +704,7 @@ def _on_behalf_store(
     )
     mock_op_store.get_quota_context_for_user = AsyncMock(return_value=quota_rows)
     # The quota the account records, read when no live key answers for it:
-    # None for an account that never held a key.
+    # None for an account with no quota recorded and no key rows.
     mock_op_store.get_account_quota = AsyncMock(return_value=account_quota)
     mock_op_store.get_user_cost_today = AsyncMock(return_value=spent_today)
     mock_op_store.get_user_cost_period = AsyncMock(return_value=spent_month)
@@ -873,6 +873,36 @@ async def test_on_behalf_of_an_account_whose_keys_are_gone_it_keeps_its_recorded
     assert exc.value.status_code == 429
     assert (exc.value.detail["scope"], exc.value.detail["window"]) == ("account", window)
     assert exc.value.detail["quota_usd"] == (1.0 if window == "day" else 5.0)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_an_account_whose_keys_carried_no_daily_quota_keeps_their_default(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """Its revoked keys carried no daily quota: the store's $1000, as a key added now would.
+
+    Not its role's default ($100 here), which only an account with no daily
+    quota recorded and no key rows gets: $150 spent today is still within it.
+    """
+    seen = _role_default(monkeypatch, 100)
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[],
+        spent_today=150.0,
+        account_quota={
+            "quota_daily_cost_usd": None,
+            "quota_monthly_cost_usd": None,
+            "quota_daily_cost_amount": None,
+            "quota_monthly_cost_amount": None,
+            "has_key": True,
+        },
+    )
+
+    result = await _on_behalf(monkeypatch, store, mock_ls)
+
+    assert result["quota_daily_cost_usd"] == 1000.0
+    assert result["quota_remaining_cost_usd"] == 850.0
     assert seen == []
 
 

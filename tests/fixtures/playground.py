@@ -94,7 +94,7 @@ class _Store:
 
     The account holds a live key carrying ``daily_quota``, unless ``live_key`` is
     False: then no key answers for it, and the quota it records,
-    ``account_quota`` (None: it never held a key), holds it.
+    ``account_quota`` (None: it records no quota and holds no key rows), holds it.
     """
 
     def __init__(

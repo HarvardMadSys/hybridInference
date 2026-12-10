@@ -1317,14 +1317,16 @@ async def _account_quotas(
     one its next key would take
     (:meth:`~serving.storage.base.OperationalStore.get_account_quota`):
     losing its keys never lifts a limit an administrator set. A daily quota
-    the record leaves NULL is read as its keys read it, the store's default,
-    while the account holds key rows. Only an account with neither a daily
-    quota recorded nor a key -- one that never held a key -- gets what its
-    first key would: its role's default daily quota, not the far larger
-    default that a key row with no quota stands for. Either way its user
-    tags' quotas hold it (:func:`serving.user_tags.apply_tag_quotas`): the
-    lookup folds them in, and the recorded quota or the role default is held
-    to the ones *user*'s row carries.
+    the record leaves NULL is read as its keys read it, the store's default
+    (``_DEFAULT_DAILY_QUOTA_USD``, $1000 a day), while the account holds key
+    rows, revoked ones included: a key added now would carry NULL too. Only
+    an account with no daily quota recorded and no key rows -- none ever
+    created, or every one deleted outright -- gets what its first key would:
+    its role's default daily quota, not the far larger default that a key
+    row with no quota stands for. Either way its user tags' quotas hold it
+    (:func:`serving.user_tags.apply_tag_quotas`): the lookup folds them in,
+    and the recorded quota or the role default is held to the ones *user*'s
+    row carries.
 
     The last element is the organization the account is a member of, as the
     columns an identity carries it in (:data:`serving.organizations.ORGANIZATION_COLUMNS`),

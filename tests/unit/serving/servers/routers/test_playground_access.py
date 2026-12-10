@@ -403,6 +403,43 @@ async def test_a_user_who_never_held_a_key_gets_their_roles_default_quota() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_key", "status"), [(True, 200), (False, 429)], ids=["key-rows-left", "no-key-rows"]
+)
+async def test_a_null_daily_quota_is_the_keys_default_while_the_account_holds_key_rows(
+    monkeypatch, has_key: bool, status: int
+) -> None:
+    """Its revoked keys carried no daily quota: the store's $1000, as a key added now would.
+
+    $150 spent today is within that, and past the role's default ($100 here),
+    which only an account with no daily quota recorded and no key rows gets.
+    """
+    from serving.servers.routers import user_routes
+
+    async def role_default(role: str, runtime_settings: Any) -> float:
+        return 100.0
+
+    monkeypatch.setattr(user_routes, "get_default_daily_quota_for_role", role_default)
+    deployment = _Deployment()
+    store = _Store(
+        live_key=False,
+        spent_today=150.0,
+        account_quota={
+            "quota_daily_cost_usd": None,
+            "quota_monthly_cost_usd": None,
+            "has_key": has_key,
+        },
+    )
+    async with _client(deployment, INTERNAL, store=store) as client:
+        response = await _chat(client, "open-model")
+
+    assert response.status_code == status
+    assert deployment.calls == (1 if status == 200 else 0)
+    if status == 429:
+        assert response.json()["detail"]["quota_usd"] == 100.0
+
+
+@pytest.mark.asyncio
 async def test_the_playground_bills_the_session_user() -> None:
     """A chat turn's cost is recorded against the signed-in user, with no API key."""
     deployment = _Deployment()

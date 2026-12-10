@@ -4,8 +4,11 @@ Spending on an account's behalf (``X-On-Behalf-Of``) and in the console
 playground reads the account's quotas from one of its live keys and, when it
 holds none, from the quota the account records: the one its next key would
 take. Losing its keys -- revoked, suspended, deleted or expired -- must never
-lift a limit an administrator set. Only an account that never held a key gets
-its role's default daily quota.
+lift a limit an administrator set. A daily quota the record leaves NULL on an
+account that holds key rows, revoked ones included, is the store's $1000
+default, as on its keys and on a key added now. Only an account with no daily
+quota recorded and no key rows -- none ever created, or every one deleted
+outright -- gets its role's default daily quota.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import pytest
 
 from serving import accounting
 from serving.accounting import AccountingPolicy
-from serving.servers.auth import _account_quotas
+from serving.servers.auth import _account_quotas, _daily_quota_usd
 from serving.servers.routers import user_routes
 from serving.user_tags import TAG_QUOTA_DAILY_KEY, TAG_QUOTA_MONTHLY_KEY
 
@@ -88,12 +91,18 @@ async def test_an_account_that_never_held_a_key_gets_its_roles_default(role_defa
 
 
 async def test_a_null_daily_quota_its_keys_carry_stays_the_keys_default(role_default):
-    """As on the keys, and on a key added now: the gate reads NULL as the store's default."""
+    """As on the keys, and on a key added now: the gate reads NULL as the store's default.
+
+    That is $1000 a day, above the role's default ($100 here) that such an
+    account got before its record held it: its revoked keys carried no daily
+    quota, and a key it adds now carries none either.
+    """
     record = {**CUT, "quota_daily_cost_usd": None, "quota_daily_cost_amount": None}
 
     daily, monthly, daily_amount, *_ = await _account_quotas(_store(record), USER)
 
     assert (daily, daily_amount) == (None, None)
+    assert _daily_quota_usd({"quota_daily_cost_usd": daily}) == 1000.0
     assert monthly == Decimal("5.0000")
     assert role_default == []
 

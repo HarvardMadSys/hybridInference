@@ -8,7 +8,8 @@ console session). Both read the account's quota with
 revokes it, an administrator revokes, deletes or suspends it, it expires, or its
 project is archived -- must not lift a limit an administrator set: the account
 keeps the quota it records (``account_quotas``), the one its next key takes.
-Only an account that never held a key gets its role's default.
+Only an account with no daily quota recorded and no key rows, revoked ones
+included, gets its role's default.
 
 Over HTTP on the real store: the console, admin, inference, playground and
 docs chat routes on one app, the docs chat's self-calls sent back into it.

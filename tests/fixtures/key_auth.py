@@ -60,7 +60,7 @@ def _store(row: dict | None) -> MagicMock:
     store.get_user_cost_today = AsyncMock(return_value=0.0)
     store.get_key_spend = AsyncMock(return_value=(0.0, 0.0))
     store.update_key_last_used = AsyncMock()
-    # An account no live key answers for has recorded no quota: it never held a key.
+    # An account no live key answers for records no quota and holds no key rows.
     store.get_account_quota = AsyncMock(return_value=None)
     return store
 
