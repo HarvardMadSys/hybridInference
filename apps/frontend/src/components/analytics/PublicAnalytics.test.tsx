@@ -75,8 +75,11 @@ function fire(type: string): void {
  */
 const RESTORE = ['resume', 'visibilitychange', 'pageshow', 'pagereveal'];
 
-function restoreFromCache(): void {
-  for (const type of RESTORE) fire(type);
+/** The same in Safari and Firefox, which fire no `resume`. */
+const RESTORE_WITHOUT_RESUME = RESTORE.filter((type) => type !== 'resume');
+
+function restoreFromCache(events: readonly string[] = RESTORE): void {
+  for (const type of events) fire(type);
 }
 
 /** What Chrome fires at a page it prerendered when it activates it, in its order. */
@@ -457,6 +460,23 @@ describe('a document that runs the counter', () => {
     restoreFromCache();
 
     expect(seen).toEqual(recorded(RESTORE, 'no token, no password'));
+    expect(client.getAccessToken()).toBeNull();
+  });
+
+  // Safari and Firefox fire no resume: visibilitychange is the first event a
+  // page they restore hears, and a handler the counter added for it must find
+  // neither value either.
+  it('drops them before any handler can read them in a browser that fires no resume', async () => {
+    render(analytics());
+    await settle();
+    expect(counter()).not.toBeNull();
+    const seen = listenFor(RESTORE_WITHOUT_RESUME);
+    sessionStorage.setItem('access_token', token('user-a'));
+    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
+
+    restoreFromCache(RESTORE_WITHOUT_RESUME);
+
+    expect(seen).toEqual(recorded(RESTORE_WITHOUT_RESUME, 'no token, no password'));
     expect(client.getAccessToken()).toBeNull();
   });
 
