@@ -125,6 +125,12 @@ expires it. A setting written with `__Secure-` also renames the device cookie,
 from `__Secure-<name>_device` to `<name>_device`, so its browsers sign in once
 without the device entries they held.
 
+Changing `COOKIE_SECURE` or `COOKIE_DOMAIN` later, in
+**Admin → Settings → Sign-in & security**, also signs every browser out once.
+Either the cookie's name changes, as the table shows, or the cookie is set for
+the new domain beside the copy the browser already holds, and the gateway reads
+neither the old name nor a cookie sent twice.
+
 Where the name is not `__Host-`, the gateway never chooses between two copies of
 the session cookie. A request that carries it more than once is answered with a
 401 whose `error.type` is `session_cookie_repeated`, and every copy that reached

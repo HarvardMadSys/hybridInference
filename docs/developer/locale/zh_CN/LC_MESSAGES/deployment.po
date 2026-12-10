@@ -381,6 +381,19 @@ msgstr ""
 "设置中写了 `__Secure-` 时，设备 cookie 也会改名，从 `__Secure-<name>_device` 变为 `<name>_device`，"
 "因此这些浏览器会有一次在没有原先设备条目的情况下登录。"
 
+#: ../developer/deployment.md:128
+msgid ""
+"Changing `COOKIE_SECURE` or `COOKIE_DOMAIN` later, in **Admin → Settings → "
+"Sign-in & security**, also signs every browser out once. Either the "
+"cookie's name changes, as the table shows, or the cookie is set for the new "
+"domain beside the copy the browser already holds, and the gateway reads "
+"neither the old name nor a cookie sent twice."
+msgstr ""
+"之后在 **Admin → Settings → Sign-in & security** 中更改 `COOKIE_SECURE` 或 "
+"`COOKIE_DOMAIN`，同样会让所有浏览器各退出登录一次。要么 cookie 的名字按上表改变，"
+"要么 cookie 会为新的域设置，与浏览器已持有的副本并存；网关既不读取旧名字下的 cookie，"
+"也不读取发送了两次的 cookie。"
+
 #: ../developer/deployment.md:119
 msgid ""
 "Where the name is not `__Host-`, the gateway never chooses between two copies "

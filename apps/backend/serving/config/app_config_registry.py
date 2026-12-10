@@ -589,14 +589,19 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "cookie_secure",
         "security",
         "Mark the refresh-token cookie Secure (sent over HTTPS only). Turn it off only "
-        "for a plain-http local run.",
+        "for a plain-http local run. It also sets the prefix of the cookie's name: __Host- "
+        "(__Secure- with a cookie domain) while it is on, none while it is off. Changing it "
+        "renames the cookie, which signs every browser out once.",
         "bool",
         one_time=True,
     ),
     _setting(
         "cookie_domain",
         "security",
-        "Domain attribute of the refresh-token cookie. Empty for a host-only cookie.",
+        "Domain attribute of the refresh-token cookie. Empty for a host-only cookie. While "
+        "the cookie is Secure it also sets the prefix of the cookie's name: __Host- while "
+        "this is empty, __Secure- once it is set. Changing it renames or moves the cookie, "
+        "which signs every browser out once.",
         "str",
         one_time=True,
     ),
