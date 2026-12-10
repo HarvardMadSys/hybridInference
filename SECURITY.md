@@ -191,14 +191,15 @@ instance hold (the limits are constants in
   Qdrant may still be applying a write whose slot was given back;
 - vectors of at most 4096 dimensions, at most 4 named vectors a collection, and
   no multivectors, sparse vectors or copy of another collection (`init_from`).
-  Vectors, their HNSW graph and payloads are kept on disk, and the graph is
-  always built (an `m` of 0, which builds none, is dropped), with an `m`,
-  `payload_m` and `ef_construct` held to 64, 64 and 512: one that is not a
-  whole number is refused, and one left unset (`null`) is dropped. A
-  collection's vectors, each vector's options and each HNSW graph's options
-  must be an object, or the request is refused: Qdrant reads an array as the
-  same options by position, which would pass these bounds unread. A graph's
-  options left unset (`null`) are dropped;
+  Vectors, their HNSW graph and payloads are kept on disk, whatever the
+  request asks of `on_disk` or of `memory` (which Qdrant reads over it), and
+  the graph is always built (an `m` of 0, which builds none, is dropped),
+  with an `m`, `payload_m` and `ef_construct` held to 64, 64 and 512: one
+  that is not a whole number is refused, and one left unset (`null`) is
+  dropped. A collection's vectors, each vector's options and each HNSW
+  graph's options must be an object, or the request is refused: Qdrant reads
+  an array as the same options by position, which would pass these bounds
+  unread. A graph's options left unset (`null`) are dropped;
 - in each collection, Qdrant's own strict mode, which the account cannot
   change: at most 100,000 points, 512 MiB of vectors, 256 MiB of payload and
   256 points an upsert, and no exact search, `hnsw_ef` past 512 or more than
@@ -207,7 +208,11 @@ instance hold (the limits are constants in
   path inside it (a `key`, which can name every element of an array), and
   writes at most 4 MiB; a collection has at most 16 payload indexes, of the
   types indexers use (keyword, integer, float, datetime, uuid and bool, all but
-  bool on disk).
+  bool on disk), each with only the options the proxy knows for its type
+  (`is_tenant`, `is_principal`, `lookup`, `range` and `enable_hnsw`): any
+  other, such as a placement (`memory`), a prefix index (`prefix`), an entry
+  for each element of an array (`nested`) or one a later Qdrant adds, is
+  dropped.
 
 The proxy reads strict mode back from Qdrant. A Qdrant that does not apply every
 limit (a version from before them) creates no collection through the proxy and

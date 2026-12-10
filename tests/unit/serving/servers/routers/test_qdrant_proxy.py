@@ -1236,9 +1236,11 @@ class TestOnDisk:
     async def test_a_collection_asking_for_memory_is_created_on_disk(
         self, client: AsyncClient, mock_upstream
     ):
+        # Qdrant reads memory over on_disk: "cached" loads the vectors into RAM
+        # when it starts, "pinned" keeps the graph there.
         body = {
-            "vectors": {"size": 1024, "distance": "Cosine", "on_disk": False},
-            "hnsw_config": {"m": 16, "on_disk": False},
+            "vectors": {"size": 1024, "distance": "Cosine", "on_disk": False, "memory": "cached"},
+            "hnsw_config": {"m": 16, "on_disk": False, "memory": "pinned"},
             "on_disk_payload": False,
         }
 
@@ -1263,6 +1265,7 @@ class TestOnDisk:
                     "size": 384,
                     "distance": "Dot",
                     "on_disk": False,
+                    "memory": "cached",
                     "hnsw_config": {"m": 32, "on_disk": False},
                 },
             }
@@ -1291,8 +1294,14 @@ class TestOnDisk:
         self, client: AsyncClient, mock_upstream
     ):
         body = {
-            "vectors": {"": {"on_disk": False, "hnsw_config": {"on_disk": False}}},
-            "hnsw_config": {"on_disk": False, "m": 32},
+            "vectors": {
+                "": {
+                    "on_disk": False,
+                    "memory": "cached",
+                    "hnsw_config": {"on_disk": False, "memory": "pinned"},
+                }
+            },
+            "hnsw_config": {"on_disk": False, "m": 32, "memory": "pinned"},
             "on_disk_payload": False,
             "params": {"on_disk_payload": False},
         }
@@ -2652,7 +2661,48 @@ class TestPayloadIndexes:
                 {"type": "integer", "lookup": True, "range": False, "on_disk": True},
                 id="integer-params",
             ),
+            # Qdrant reads memory over on_disk: "pinned" keeps the index in RAM.
+            pytest.param(
+                {"type": "keyword", "on_disk": True, "memory": "pinned"},
+                {"type": "keyword", "on_disk": True},
+                id="keyword-in-memory",
+            ),
             pytest.param("bool", "bool", id="bool"),
+            pytest.param({"type": "bool", "memory": "cold"}, {"type": "bool"}, id="bool-placed"),
+            # One entry per element of an array, a prefix index, and options
+            # the proxy does not know are dropped; the rest of each type's kept.
+            pytest.param(
+                {
+                    "type": "keyword",
+                    "is_tenant": True,
+                    "enable_hnsw": False,
+                    "prefix": True,
+                    "nested": "offers",
+                    "something_new": {"size": 10**9},
+                },
+                {"type": "keyword", "is_tenant": True, "enable_hnsw": False, "on_disk": True},
+                id="keyword-unknown-options",
+            ),
+            pytest.param(
+                {"type": "integer", "is_principal": True, "nested": "offers", "prefix": True},
+                {"type": "integer", "is_principal": True, "on_disk": True},
+                id="integer-unknown-options",
+            ),
+            pytest.param(
+                {"type": "float", "is_principal": True, "is_tenant": True, "lookup": True},
+                {"type": "float", "is_principal": True, "on_disk": True},
+                id="float-options-of-other-types",
+            ),
+            pytest.param(
+                {"type": "uuid", "is_tenant": True, "nested": "ids"},
+                {"type": "uuid", "is_tenant": True, "on_disk": True},
+                id="uuid-unknown-options",
+            ),
+            pytest.param(
+                {"type": "bool", "on_disk": True, "enable_hnsw": False, "nested": "flags"},
+                {"type": "bool", "on_disk": True, "enable_hnsw": False},
+                id="bool-unknown-options",
+            ),
         ],
     )
     async def test_an_index_is_kept_on_disk(

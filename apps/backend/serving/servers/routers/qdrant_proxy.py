@@ -40,10 +40,11 @@ is bounded:
   quantization, strict mode -- are dropped, the HNSW graph is always built and
   held to what IDE indexers ask for (a size that is not a whole number is
   refused, and one left unset dropped), and vectors, the graph and payloads
-  are kept on disk. What the proxy holds to these bounds -- a collection's
-  vectors, each vector's options, an HNSW graph's -- must be an object (a
-  graph's may be null, and is dropped): Qdrant fills options from an array by
-  position, which would pass every bound unread;
+  are kept on disk, whatever the request asks of ``on_disk`` or of
+  ``memory`` (which Qdrant reads over it). What the proxy holds to these
+  bounds -- a collection's vectors, each vector's options, an HNSW graph's
+  -- must be an object (a graph's may be null, and is dropped): Qdrant fills
+  options from an array by position, which would pass every bound unread;
 - what a collection holds is bounded by Qdrant itself: every collection the
   proxy creates carries :data:`STRICT_MODE` (how many points, how many bytes of
   vectors and of payload, how many points an upsert carries, what a search may
@@ -55,8 +56,9 @@ is bounded:
 - a payload update names its points by id, sets their payload rather than
   a path inside it (``key``), and writes at most
   :data:`MAX_PAYLOAD_UPDATE_BYTES`; a collection has at most
-  :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types in
-  :data:`_PAYLOAD_INDEX_TYPES`, kept on disk;
+  :data:`MAX_PAYLOAD_INDEXES` payload indexes, of the types and with the
+  options :data:`_INDEX_OPTIONS` lists, kept on disk but a boolean one,
+  whatever placement (``memory``) the request asks for;
 - an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
   creates are serialized in the process, and a collection a create made is
   read back and followed by a count of the account's collections, so a create
@@ -384,6 +386,12 @@ _INDEX_PATH_RE = re.compile(r"^collections/[^/]+/index$")
 #: a tenant sends. ``on_disk_payload`` is set on every create.
 _TENANT_OPTIONS = frozenset({"vectors", "hnsw_config", "on_disk_payload", "sparse_vectors"})
 
+#: The options of one vector a tenant may set. The rest -- its own quantized
+#: copy in RAM, where Qdrant holds its data (``memory``, which Qdrant reads
+#: over ``on_disk``), and any option Qdrant adds later -- are dropped.
+#: ``on_disk`` is set on every create, and an update cannot unset it.
+_VECTOR_OPTIONS = frozenset({"size", "distance", "datatype", "on_disk", "hnsw_config"})
+
 #: The HNSW options a tenant may set, each a whole number up to the value IDE
 #: indexers ask for (Roo Code builds its index with ``m`` 64 and
 #: ``ef_construct`` 512); a larger graph costs the shared instance memory and
@@ -399,10 +407,22 @@ _HNSW_LIMITS = {"m": 64, "payload_m": 64, "ef_construct": 512}
 _HNSW_FLAGS = frozenset({"on_disk"})
 
 #: The payload index types a tenant may create (Roo Code creates keyword
-#: indexes). Each is kept on disk but a boolean one, two bitmaps; a full-text
-#: or geo index is refused.
-_ON_DISK_INDEX_TYPES = frozenset({"keyword", "integer", "float", "datetime", "uuid"})
-_PAYLOAD_INDEX_TYPES = _ON_DISK_INDEX_TYPES | {"bool"}
+#: indexes), each with the options a tenant may set for it; a full-text or geo
+#: index is refused. The other options -- where Qdrant holds the index
+#: (``memory``, which it reads over ``on_disk``), one entry per element of an
+#: array (``nested``), a prefix index (``prefix``), and any option Qdrant adds
+#: later -- are dropped. Each index is kept on disk but a boolean one, two
+#: bitmaps.
+_INDEX_OPTIONS: dict[str, frozenset[str]] = {
+    "keyword": frozenset({"type", "is_tenant", "on_disk", "enable_hnsw"}),
+    "integer": frozenset({"type", "lookup", "range", "is_principal", "on_disk", "enable_hnsw"}),
+    "float": frozenset({"type", "is_principal", "on_disk", "enable_hnsw"}),
+    "datetime": frozenset({"type", "is_principal", "on_disk", "enable_hnsw"}),
+    "uuid": frozenset({"type", "is_tenant", "on_disk", "enable_hnsw"}),
+    "bool": frozenset({"type", "on_disk", "enable_hnsw"}),
+}
+_PAYLOAD_INDEX_TYPES = frozenset(_INDEX_OPTIONS)
+_ON_DISK_INDEX_TYPES = _PAYLOAD_INDEX_TYPES - {"bool"}
 
 
 class _Refused(Exception):
@@ -452,9 +472,14 @@ def _bound_hnsw(options: dict[str, Any]) -> bool:
 
 
 def _sanitize_vector_params(params: dict[str, Any]) -> bool:
-    """Drop, in place, one vector's own quantization and bound its graph; whether either changed."""
-    dropped = params.pop("quantization_config", None) is not None
-    return _bound_hnsw(params) or dropped
+    """Drop, in place, a vector's options not in :data:`_VECTOR_OPTIONS`, and bound its graph.
+
+    Returns whether either changed what was asked.
+    """
+    dropped = [key for key in params if key not in _VECTOR_OPTIONS]
+    for key in dropped:
+        del params[key]
+    return _bound_hnsw(params) or bool(dropped)
 
 
 def _vector_entries(vectors: dict[str, Any], *, creating: bool) -> list[Any]:
@@ -595,7 +620,10 @@ def _bounded_payload_update(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:
-    """The payload index to create, of an allowed type and kept on disk, or refused."""
+    """The payload index to create, of an allowed type and kept on disk, or refused.
+
+    Only the options :data:`_INDEX_OPTIONS` lists for its type are kept.
+    """
     field, schema = data.get("field_name"), data.get("field_schema")
     kind = schema.get("type") if isinstance(schema, dict) else schema
     if not (isinstance(field, str) and field and isinstance(kind, str)) or (
@@ -606,6 +634,8 @@ def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:
             "A payload index takes a field_name and a field_schema of one of these types "
             f"through this proxy: {allowed}"
         )
+    if isinstance(schema, dict):
+        schema = {key: value for key, value in schema.items() if key in _INDEX_OPTIONS[kind]}
     if kind in _ON_DISK_INDEX_TYPES:
         schema = {**(schema if isinstance(schema, dict) else {"type": kind}), "on_disk": True}
     return {"field_name": field, "field_schema": schema}
