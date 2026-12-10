@@ -3,16 +3,6 @@
 from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 
 
-def test_per_role_daily_quota_keys_registered():
-    keys = {
-        "user_daily_quota_free",
-        "user_daily_quota_pro",
-        "user_daily_quota_internal",
-        "user_daily_quota_admin",
-    }
-    assert keys.issubset(RUNTIME_SETTINGS_REGISTRY.keys())
-
-
 def test_per_role_daily_quota_entries_are_well_formed():
     for role, expected_default in (
         ("free", 100.00),

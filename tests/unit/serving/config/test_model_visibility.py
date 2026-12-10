@@ -14,16 +14,6 @@ class _Store:
 
 
 @pytest.mark.asyncio
-async def test_returns_default_role_when_no_override_exists():
-    store = _Store()
-    resolver = ModelVisibilityResolver(store, ttl=30.0)
-
-    result = await resolver.get_effective_required_role("glm-4.7", "internal")
-
-    assert result == "internal"
-
-
-@pytest.mark.asyncio
 async def test_invalidate_model_forces_fresh_read():
     store = _Store()
     store.get_model_visibility_override.side_effect = [

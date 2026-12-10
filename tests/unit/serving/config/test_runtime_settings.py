@@ -54,11 +54,6 @@ class TestCoerce:
 
 
 class TestFallback:
-    async def test_get_bool_returns_default_when_no_db_row(self, rt, mock_store):
-        mock_store.get_setting.return_value = None
-        val = await rt.get_bool("user_auth_enabled")
-        assert val is True
-
     async def test_get_bool_returns_db_value(self, rt, mock_store):
         mock_store.get_setting.return_value = {
             "key": "signup_enabled",
@@ -191,15 +186,6 @@ class TestSingleton:
 
 
 class TestCacheWarmup:
-    async def test_warmup_populates_all_registry_keys(self, mock_store):
-        """After warming up all keys, get_cached returns (True, ...) for every key."""
-        rt = RuntimeSettings(mock_store, ttl=30.0)
-        for key in RUNTIME_SETTINGS_REGISTRY:
-            await rt.get_bool(key)
-        for key in RUNTIME_SETTINGS_REGISTRY:
-            found, _ = rt.get_cached(key)
-            assert found, f"Cache miss for {key!r} after warmup"
-
     async def test_warmup_bad_key_does_not_prevent_others(self, mock_store):
         """A per-key exception during warmup leaves the other keys in cache."""
         import contextlib

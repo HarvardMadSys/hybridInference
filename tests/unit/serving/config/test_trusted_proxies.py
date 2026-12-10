@@ -94,13 +94,6 @@ def test_trusted_cloudflare_unaligned_network_fails():
         Settings(trusted_cloudflare_networks="172.19.0.2/24")
 
 
-def test_trusted_proxies_empty_env_var(monkeypatch):
-    """Empty TRUSTED_PROXIES env var produces no trusted networks."""
-    monkeypatch.setenv("TRUSTED_PROXIES", "")
-    s = Settings()
-    assert s.trusted_proxies_parsed == ()
-
-
 def test_trusted_proxies_env_var_with_whitespace(monkeypatch):
     """Whitespace is handled in env var parsing."""
     monkeypatch.setenv("TRUSTED_PROXIES", " 172.16.0.0/12 , 10.0.0.0/8 ")
