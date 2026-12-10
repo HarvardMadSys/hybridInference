@@ -11,13 +11,16 @@ buffered and the streaming path.
 
 from __future__ import annotations
 
+import gc
 import json
+from typing import Any
 
 import pytest
 
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.upstream_limiter import UpstreamSaturated
+from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
@@ -424,7 +427,7 @@ def _nested(depth: int) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
-@pytest.mark.parametrize("depth", [600, 5_000])
+@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH, 600, 5_000])
 @pytest.mark.parametrize(
     "nest",
     [
@@ -456,6 +459,101 @@ async def test_a_body_nested_too_deeply_to_copy_is_a_400_not_a_500(
             "message": "Request body is nested too deeply",
         },
     }
+
+
+_DECODED = (
+    '{"model": "m", "max_tokens": 5, "stream": true, "stop_sequences": null,'
+    ' "metadata": {"user_id": "u"}, "temperature": 0.5,'
+    ' "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}'
+)
+
+
+def test_a_copy_of_a_body_is_equal_to_it_and_shares_no_object_or_array_with_it():
+    body = json.loads(_DECODED)
+
+    copied = amod._copy_of(body)
+
+    assert copied == body
+    copied["messages"][0]["content"][0]["text"] = "changed"
+    copied["messages"][0]["content"].append({"type": "text", "text": "more"})
+    copied["metadata"]["user_id"] = "v"
+    del copied["temperature"]
+    assert body == json.loads(_DECODED)
+
+
+def test_a_copy_shares_the_text_of_a_body():
+    """A snapshot costs a body's objects and arrays, not its text.
+
+    A held stream keeps its snapshot for as long as it runs: a copy of every
+    string would keep a body of one long text twice.
+    """
+    body = json.loads(_DECODED)
+    body["system"] = "x" * 100_000 + "\U0001f600"
+
+    copied = amod._copy_of(body)
+
+    assert copied["system"] is body["system"]
+    text = body["messages"][0]["content"][0]["text"]
+    assert copied["messages"][0]["content"][0]["text"] is text
+    assert copied["messages"][0]["content"][0] is not body["messages"][0]["content"][0]
+
+
+def test_a_value_json_does_not_decode_to_is_still_copied():
+    """What is neither an object nor an array is shared, whatever its type."""
+
+    class Tag(str):
+        pass
+
+    body = {"model": Tag("m"), "messages": [{"role": "user", "content": "hi"}]}
+
+    copied = amod._copy_of(body)
+
+    assert copied == body
+    assert type(copied["model"]) is Tag
+    assert copied["messages"] is not body["messages"]
+
+
+def test_a_body_nested_past_the_batch_depth_limit_is_not_copied():
+    """The online path refuses what a batch item may not hold, before the recursion limit."""
+    at_limit = {"pad": _nested(MAX_JSON_DEPTH - 1)}  # the body itself is the first level
+    past_it = {"pad": _nested(MAX_JSON_DEPTH)}
+
+    assert amod._copy_of(at_limit) == at_limit
+    assert amod._copy_of(past_it) is None
+
+
+def test_a_copy_sets_off_no_collection_and_leaves_the_collector_as_it_was():
+    """Its containers set off a collection every few hundred, which could free none of them."""
+    body = {"pad": [[0] for _ in range(50_000)]}
+    started: list[int] = []
+
+    def watch(phase: str, info: dict[str, Any]) -> None:
+        if phase == "start":
+            started.append(info["generation"])
+
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        gc.callbacks.append(watch)
+        try:
+            copied = amod._copy_of(body)
+        finally:
+            gc.callbacks.remove(watch)
+        assert gc.isenabled()
+        with pytest.raises(TypeError):
+            amod._copy_of([0])  # type: ignore[arg-type]
+        assert gc.isenabled()
+        gc.disable()
+        assert amod._copy_of(body) == body
+        assert not gc.isenabled()
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+    assert copied == body
+    assert started == []
 
 
 @pytest.mark.asyncio

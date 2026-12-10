@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
+import gc
 import json
 import time
 from dataclasses import dataclass, field, replace
@@ -88,6 +88,7 @@ from serving.auto_mode import (
     session_key,
     strip_foreign_thinking,
 )
+from serving.batch.admission import MAX_JSON_DEPTH
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
@@ -2563,17 +2564,58 @@ _NESTED_TOO_DEEPLY = "Request body is nested too deeply"
 
 
 def _copy_of(body: dict[str, Any]) -> dict[str, Any] | None:
-    """Return a deep copy of *body*, or None when it is nested too deeply to copy.
+    """Return a copy of *body*'s objects and arrays, or None when it is nested too deeply.
 
-    ``copy.deepcopy`` recurses for every level of nesting, and past about 500
-    levels it reaches the interpreter's recursion limit: a client's own
-    nesting raised ``RecursionError``, answered 500, which the 5xx-rate alert
-    counts against the gateway. The caller answers None with a 400.
+    Dispatch may rewrite a body's objects and arrays in place; its text and
+    numbers cannot change, so the copy shares them with *body*, as
+    ``copy.deepcopy`` did, and a body of long text costs it only its
+    containers. Each container is copied in C (``dict``, ``list``) by a walk
+    that keeps its own stacks, as
+    :func:`~serving.batch.admission.nests_too_deeply` does: unlike
+    ``copy.deepcopy``, it does not recurse, call itself for every string and
+    number, or keep a memo of everything it copied. A body nested more than
+    :data:`~serving.batch.admission.MAX_JSON_DEPTH` levels is not copied, as
+    the batch path refuses one at admission, and the caller answers None with
+    a 400.
+
+    The garbage collector is paused while the walk runs. The copy makes no
+    reference cycle, so a collection could free nothing it made, and the
+    collections its containers set off would cost several times the copy: at
+    the value bound, 0.4 s of CPU for a body of lists nested fifty deep
+    instead of 0.15 s, the young collections it leaves for later included.
     """
+    collecting = gc.isenabled()
+    gc.disable()
     try:
-        return copy.deepcopy(body)
-    except RecursionError:
-        return None
+        return _copied_containers(body)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _copied_containers(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The walk of :func:`_copy_of`, which pauses the collector for it."""
+    root = dict(body)
+    containers: list[Any] = [root]
+    depths = [1]
+    while containers:
+        container = containers.pop()
+        depth = depths.pop()
+        children = container.items() if isinstance(container, dict) else enumerate(container)
+        for place, child in children:
+            if isinstance(child, dict):
+                child = dict(child)
+            elif isinstance(child, list):
+                child = list(child)
+            else:
+                continue
+            if depth >= MAX_JSON_DEPTH:
+                return None
+            # A value replaced in place: the container keeps its size.
+            container[place] = child
+            containers.append(child)
+            depths.append(depth + 1)
+    return root
 
 
 # --- Protocol execution, shared with the batch worker (issue #1690) ----------
