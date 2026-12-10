@@ -23,6 +23,16 @@ let idle: (() => void)[];
 const windowListeners = vi.spyOn(window, 'addEventListener');
 // And what a test listens for itself.
 let testListeners: AbortController;
+// Every BroadcastChannel a document opens. Each test's are closed when it ends,
+// as the browser closes a document's own.
+const Channel = globalThis.BroadcastChannel;
+let channels: BroadcastChannel[];
+class RecordedChannel extends Channel {
+  constructor(name: string) {
+    super(name);
+    channels.push(this);
+  }
+}
 
 function analytics(signedOut = true) {
   return (
@@ -221,6 +231,8 @@ beforeEach(async () => {
   vi.stubGlobal('cancelIdleCallback', (handle: number) => {
     idle[handle - 1] = () => undefined;
   });
+  channels = [];
+  vi.stubGlobal('BroadcastChannel', RecordedChannel);
   testListeners = new AbortController();
 });
 
@@ -229,6 +241,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   for (const script of document.querySelectorAll('script')) script.remove();
   testListeners.abort();
+  for (const channel of channels) channel.close();
   (document.body as HTMLBodyElement).onstorage = null;
   for (const [type, listener, options] of windowListeners.mock.calls) {
     window.removeEventListener(type, listener, options);
@@ -562,6 +575,32 @@ describe('a document that runs the counter', () => {
       expect(seen).toEqual(storageChanges().flatMap(heard));
     },
   );
+
+  // Chrome evicts a page from its back-forward cache when a BroadcastChannel
+  // message reaches it there, and the OpenInfra page sends one on this channel
+  // when it keeps the history password for the tab: a counted page cached
+  // meanwhile is loaded afresh, not shown again with the password in the tab.
+  // The eviction is Chrome's own. What can be shown here is that the document
+  // holds the channel open from its first render, before the counter is
+  // added, and that such a message still reaches it once the counter is in.
+  it('holds open, from its first render, the channel a kept password is announced on', async () => {
+    render(analytics());
+    expect(counter()).toBeNull();
+    const held = channels.filter(({ name }) => name === 'hybridinference:tab-credentials');
+    expect(held).toHaveLength(1);
+    await settle();
+    expect(counter()).not.toBeNull();
+    const heard = new Promise<unknown>((resolve) => {
+      held[0].addEventListener('message', (event) => resolve(event.data), { once: true });
+    });
+
+    // The OpenInfra page, keeping the password in another document.
+    const openinfra = new Channel('hybridinference:tab-credentials');
+    openinfra.postMessage(null);
+    openinfra.close();
+
+    await expect(heard).resolves.toBeNull();
+  });
 
   // Every change of account remounts the pages, this component with them.
   it('is decided by the first page the document draws, not again on a remount', async () => {

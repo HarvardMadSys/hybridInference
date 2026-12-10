@@ -331,7 +331,12 @@ seconds), and sends a matching `Cache-Control`.
   `visibilitychange` and `pageshow`, once the password is gone. This is a
   backstop against handlers the counter adds, not against a counter that
   tampers with the page, which can undo all of it. By default Chrome restores
-  no page served `no-store`, as the console's are.
+  no page served `no-store`, as the console's are. And when this page keeps the
+  password, it posts a message that carries nothing on a BroadcastChannel that
+  every page running the counter holds open. Chrome evicts a page from its
+  back-forward cache when such a message reaches it there, so the tab loads
+  that page afresh when the visitor returns to it, and the load drops the
+  password before the counter can be added.
 
 Administrators can download the data with the **Export** button on the page, or
 with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file

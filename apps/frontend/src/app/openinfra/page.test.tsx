@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import type { HistoryGrain } from '@/lib/api/openinfra';
 import type { Catalog } from '@/lib/i18n/translate';
 import zhCN from '@/lib/i18n/messages/zh-CN.json';
 import OpenInfraPage, { generateMetadata } from './page';
+import { savePassword } from './GrainControl';
 import { OpenInfraContent } from './OpenInfraContent';
 import { dashboard, history } from './testFixtures';
 
@@ -421,6 +422,24 @@ describe('OpenInfraPage', () => {
     expect(picker).toHaveValue('5');
     // A history that large is refreshed every five minutes.
     expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
+  });
+
+  // Chrome evicts a page from its back-forward cache when a BroadcastChannel
+  // message reaches it there, and every page that runs the analytics counter
+  // holds this channel open (src/components/analytics/PublicAnalytics.tsx). So
+  // one the tab showed earlier is loaded afresh, not shown again with the
+  // password in the tab. The message carries nothing.
+  it('tells the pages that run the analytics counter when it keeps the password', async () => {
+    const counted = new BroadcastChannel('hybridinference:tab-credentials');
+    onTestFinished(() => counted.close());
+    const heard = new Promise<unknown>((resolve) => {
+      counted.addEventListener('message', (event) => resolve(event.data), { once: true });
+    });
+
+    savePassword('right');
+
+    expect(window.sessionStorage.getItem('openinfra.history_password')).toBe('right');
+    await expect(heard).resolves.toBeNull();
   });
 
   it('drops a granularity too fine for the range picked', async () => {

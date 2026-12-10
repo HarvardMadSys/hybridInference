@@ -8,6 +8,7 @@ import {
   keepDocumentSignedOut,
   reloadDocument,
 } from '@/lib/api/client';
+import { holdCredentialChannel } from '@/lib/auth/tabCredentials';
 
 /**
  * The public pages a visitor may be counted on: ones that hold no credential
@@ -85,9 +86,10 @@ const SHOWN_EVENTS = ['resume', 'visibilitychange', 'pageshow', 'prerenderingcha
  * page's. So this is a backstop against handlers the counter adds, not against
  * a counter that tampers with the page, which can undo all of it. By default
  * Chrome restores no page served `no-store`, as the console's are, and it
- * evicts a cached page that a message on the accounts channel reaches
- * (src/lib/auth/accountSync.ts): every sign-in sends one. Keeping the history
- * password sends none.
+ * evicts a cached page that a BroadcastChannel message reaches: every sign-in
+ * sends one on the accounts channel (src/lib/auth/accountSync.ts), and keeping
+ * the history password one on a channel this document holds open for the
+ * purpose (src/lib/auth/tabCredentials.ts).
  */
 function keepSignedOutWhenShown(): void {
   for (const type of SHOWN_EVENTS) {
@@ -114,6 +116,7 @@ function decideDocument(signedOut: boolean, pathname: string | null): boolean {
     if (eligible) {
       keepDocumentSignedOut();
       keepSignedOutWhenShown();
+      holdCredentialChannel();
     }
   }
   return analyticsDocument;
@@ -180,7 +183,10 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  *   `visibilitychange`, `pageshow` or `prerenderingchange` runs, and keeps from
  *   the counter's handlers on the window the `storage` events that carry them
  *   (keepSignedOutWhenShown). That is a backstop against handlers the counter
- *   adds, not against a counter that tampers with the page;
+ *   adds, not against a counter that tampers with the page. A later page in
+ *   the tab that keeps the password says so on a channel the document holds
+ *   open (holdCredentialChannel), and Chrome then evicts the document from its
+ *   cache rather than show it again;
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,

@@ -3,6 +3,7 @@
 import { useId, useState } from 'react';
 
 import { isDocumentKeptSignedOut, OPENINFRA_HISTORY_PASSWORD_KEY } from '@/lib/api/client';
+import { announceCredentialKept } from '@/lib/auth/tabCredentials';
 import { fill } from '@/lib/utils/interpolate';
 import type { InfraFormat } from './format';
 import { InfraDialog, smallButton } from './InfraDialog';
@@ -24,13 +25,16 @@ export function savedPassword(): string {
 
 /**
  * Keep `password` for this tab, or forget the one kept when it is ''. A
- * document that runs the analytics counter keeps none.
+ * document that runs the analytics counter keeps none. Keeping one tells the
+ * documents that run the counter, so Chrome evicts any it has cached rather
+ * than show it again with the password in the tab (tabCredentials.ts).
  */
 export function savePassword(password: string): void {
   try {
     if (!password) window.sessionStorage.removeItem(OPENINFRA_HISTORY_PASSWORD_KEY);
     else if (!isDocumentKeptSignedOut()) {
       window.sessionStorage.setItem(OPENINFRA_HISTORY_PASSWORD_KEY, password);
+      announceCredentialKept();
     }
   } catch {
     // Without storage the password lasts until the page is reloaded.
