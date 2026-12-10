@@ -1093,15 +1093,11 @@ one, so each browser tab still holding the old password fails once, and that
 failure counts against its address. Give your readers the new password when you
 set it.
 
-Each of these values must be at least 32 printable characters without spaces,
-such as the output of `openssl rand -hex 32`. A shorter one stored in the
-database does not apply, and a shorter one from the environment stops the
-gateway from starting. Earlier releases accepted a shorter
-`OPENINFRA_HISTORY_PASSWORD`. To replace a short one without stopping the
-gateway or the fine history, set the new value in
-**Admin → Settings → Integrations** while the earlier release still runs, then
-upgrade. The stored value wins over the environment, so a short value left in
-`.env` then only logs a warning; remove it from `.env` afterwards.
+Each token must be at least 32 printable characters without spaces, such as
+the output of `openssl rand -hex 32`. A shorter one stored in the database does
+not apply, and a shorter one from the environment stops the gateway from
+starting. The history password may be any length: it is there to keep the
+costly reads to people you told, not to protect data.
 
 ### Resetting the stack
 

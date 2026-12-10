@@ -379,8 +379,7 @@ async def test_a_retired_engine_is_not_found_by_its_alias(monkeypatch, tmp_path,
 # --- the password and the auth-failure blocklist -------------------------------
 
 FINE = "/public-openinfra/history?hours=24&grain=5"
-LONG_PASSWORD = "fine-history-password-for-the-tests-0123456789"
-WRONG_PASSWORD = "not-the-password-but-every-bit-as-long-0123456789"
+WRONG_PASSWORD = "not-the-history-password"
 READER = "11.0.0.31"
 THRESHOLD = 3
 
@@ -410,14 +409,14 @@ async def test_wrong_passwords_block_their_source_even_for_the_right_one(
     monkeypatch, tmp_path, builds, small_limits, caplog
 ):
     _publish(monkeypatch, tmp_path)
-    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=LONG_PASSWORD)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
     caplog.set_level(logging.WARNING)
     async with _reader(_db()) as client:
         for _ in range(THRESHOLD):
             wrong = await client.get(FINE, headers=_password(WRONG_PASSWORD))
             assert wrong.status_code == 401
             assert wrong.json()["detail"]["error"]["type"] == "openinfra_password_required"
-        refused = await client.get(FINE, headers=_password(LONG_PASSWORD))
+        refused = await client.get(FINE, headers=_password(PASSWORD))
 
     assert refused.status_code == 429
     assert refused.json()["detail"]["error"]["type"] == "rate_limited"
@@ -427,7 +426,7 @@ async def test_wrong_passwords_block_their_source_even_for_the_right_one(
     assert {record.setting for record in logged} == {config.HISTORY_PASSWORD}
     for record in logged:
         dumped = json.dumps(record.__dict__, default=str)
-        assert WRONG_PASSWORD not in dumped and LONG_PASSWORD not in dumped
+        assert WRONG_PASSWORD not in dumped and PASSWORD not in dumped
     assert builds == []
 
 
@@ -436,11 +435,11 @@ async def test_a_blocked_source_is_refused_the_password_and_still_reads_the_rest
     monkeypatch, tmp_path, builds, small_limits
 ):
     _publish(monkeypatch, tmp_path)
-    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=LONG_PASSWORD)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
     for _ in range(THRESHOLD):
         await record_auth_failure(READER)
     async with _reader(_db()) as client:
-        right = await client.get(FINE, headers=_password(LONG_PASSWORD))
+        right = await client.get(FINE, headers=_password(PASSWORD))
         coarse = await client.get("/public-openinfra/history?hours=24")
         free_grain = await client.get(
             "/public-openinfra/history?hours=0.5&grain=5", headers=_password(WRONG_PASSWORD)
@@ -462,12 +461,12 @@ async def test_a_missing_password_counts_nothing(monkeypatch, tmp_path, builds, 
     behind the same address, their API keys too.
     """
     _publish(monkeypatch, tmp_path)
-    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=LONG_PASSWORD)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
     async with _reader(_db()) as client:
         for _ in range(THRESHOLD + 1):
             assert (await client.get(FINE)).status_code == 401
             assert (await client.get(FINE, headers=_password(""))).status_code == 401
-        right = await client.get(FINE, headers=_password(LONG_PASSWORD))
+        right = await client.get(FINE, headers=_password(PASSWORD))
 
     assert await is_ip_blocked(READER) == (False, 0)
     assert right.status_code == 200
@@ -478,7 +477,7 @@ async def test_a_missing_password_counts_nothing(monkeypatch, tmp_path, builds, 
     ("query", "password", "refusal"),
     [
         ("hours=24&grain=5", None, "openinfra_fine_history_off"),
-        ("hours=24&grain=1", LONG_PASSWORD, "openinfra_admin_only"),
+        ("hours=24&grain=1", PASSWORD, "openinfra_admin_only"),
     ],
     ids=["no-password-set", "one-second-points"],
 )

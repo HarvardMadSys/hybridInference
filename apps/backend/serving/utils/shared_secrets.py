@@ -5,10 +5,12 @@
 and nothing locks an account out after wrong guesses at one. These rules stand
 in for that lockout:
 
-- :func:`validate_shared_secret` is their registry validator: at least
-  :data:`MIN_SHARED_SECRET_LENGTH` printable ASCII characters without spaces.
-  Blank still turns the feature off. A stored value that breaks it does not
-  apply, and one from the environment stops the gateway from starting.
+- :func:`validate_shared_secret` is the three tokens' registry validator: at
+  least :data:`MIN_SHARED_SECRET_LENGTH` printable ASCII characters without
+  spaces. Blank still turns the feature off. A stored value that breaks it does
+  not apply, and one from the environment stops the gateway from starting. The
+  history password may be any length: it is there to keep the costly reads to
+  the readers given it, not to protect data.
 - :func:`blocked_source` says whether the auth-failure blocklist
   (:mod:`serving.utils.auth_failure_blocklist`) holds the caller's source. A
   route asks before it compares, so a blocked guesser learns nothing even from
@@ -31,7 +33,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-#: Shortest value a shared secret may have: 32 random characters are out of
+#: Shortest value a shared token may have: 32 random characters are out of
 #: reach of online guessing whatever the throttle allows.
 MIN_SHARED_SECRET_LENGTH = 32
 

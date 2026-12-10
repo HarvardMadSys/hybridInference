@@ -120,13 +120,14 @@ API keys and sign administrator tokens, so protect database access and backups.
   gateway signs for each call from `API_KEY_SECRET`, and never with a role
   above that account's or as an administrator (see
   [Docs RAG Assistant](docs/developer/rag-chat.md#how-it-works)).
-- `ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN`, `OPENINFRA_INGEST_TOKEN` and
-  the OpenInfra fine-history password `OPENINFRA_HISTORY_PASSWORD` are shared
-  tokens with no account behind them. A set one must be at least 32 printable
-  characters without spaces: Admin refuses a shorter one, a shorter stored one
-  does not apply, and the gateway does not start on one from the environment.
-  A wrong guess at any of them counts against its source as a wrong API key
-  does, and a blocked source is refused before the token is compared.
+- `ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN`
+  are shared tokens with no account behind them. A set one must be at least 32
+  printable characters without spaces: Admin refuses a shorter one, a shorter
+  stored one does not apply, and the gateway does not start on one from the
+  environment. The OpenInfra fine-history password `OPENINFRA_HISTORY_PASSWORD`
+  is shared the same way and may be any length. A wrong guess at any of the
+  four counts against its source as a wrong API key does, and a blocked source
+  is refused before the value is compared.
 
 ### First administrator
 
