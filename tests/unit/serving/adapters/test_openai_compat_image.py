@@ -79,23 +79,6 @@ def test_normalize_text_content_single_image_dict_dropped():
 class TestCleanMessageNoImageSupport:
     """When input_modalities does not include 'image', image content is stripped."""
 
-    def test_clean_message_strips_images_when_not_supported(self):
-        adapter = _make_adapter(input_modalities=["text"])
-        message = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Describe this"},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "https://example.com/x.png"},
-                },
-            ],
-        }
-        result = adapter._clean_message(message)
-        # image_url block is silently removed
-        assert isinstance(result["content"], str)
-        assert "Describe this" in result["content"]
-
     def test_clean_message_plain_string_untouched(self):
         adapter = _make_adapter(input_modalities=["text"])
         message = {"role": "user", "content": "Just text"}

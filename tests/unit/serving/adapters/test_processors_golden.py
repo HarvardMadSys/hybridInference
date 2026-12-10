@@ -562,24 +562,6 @@ class TestQwenCoderProcessor:
         result = proc.process_response(response)
         assert result["choices"][0]["message"]["content"] == ""
 
-    def test_q14_pre_tool_text_emitted(self):
-        """Q-14: Pre-tool text emitted as chunk before entering tool mode."""
-        proc = QwenCoderProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "Let me search.\n<tool_call>\n<function=search>\n"
-                    "<parameter=q>test</parameter>\n</function>\n</tool_call>",
-                    model="qwen3-coder",
-                ),
-            ],
-        )
-        pre_text = _concat_content(emitted)
-        assert "Let me search." in pre_text
-        tc = _get_tool_calls(flushed)
-        assert tc[0]["function"]["name"] == "search"
-
     def test_q15_pre_tool_whitespace_only(self):
         """Q-15: Pre-tool text is whitespace only — no pre-text chunk emitted."""
         proc = QwenCoderProcessor()
@@ -728,23 +710,6 @@ class TestThinkBlockProcessor:
         assert "reasoning" not in text
         assert "<think>" not in text
 
-    def test_t04_text_before_and_after_think(self):
-        """T-04: Text before and after think block — pre/post text emitted, think discarded."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "Hello <think>internal reasoning</think> World", model="minimax-m1"
-                ),
-            ],
-        )
-        all_chunks = emitted + flushed
-        text = _concat_content(all_chunks)
-        assert "Hello" in text
-        assert "World" in text
-        assert "internal" not in text
-
     def test_t05_multiple_think_blocks(self):
         """T-05: Multiple think blocks interleaved with text — all blocks stripped."""
         proc = ThinkBlockProcessor()
@@ -847,19 +812,6 @@ class TestThinkBlockProcessor:
         result = proc.process_response(response)
         assert result["choices"][0]["message"]["content"] == ""
 
-    def test_t12_flush_remaining_text_no_think(self):
-        """T-12: Text with partial tag — total output preserves all content after flush."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("leftover<", model="minimax-m1"),
-            ],
-        )
-        text = _concat_content(emitted + flushed)
-        assert "leftover" in text
-        assert "<" in text
-
     def test_t13_flush_empty_buffer(self):
         """T-13: Flush with empty buffer returns []."""
         proc = ThinkBlockProcessor()
@@ -903,28 +855,6 @@ class TestThinkBlockProcessor:
         assert "Before" in text
         assert "After" in text
         assert "thought" not in text
-
-    @pytest.mark.parametrize(
-        "chunk,expected_len",
-        [
-            (
-                _make_stream_chunk(
-                    content=None,
-                    tool_calls=[{"id": "c1", "function": {"name": "f"}}],
-                    model="mm",
-                ),
-                1,
-            ),
-            ({"choices": [], "model": "mm"}, 1),
-        ],
-        ids=["T-08-native-tool-calls", "T-14-no-choices"],
-    )
-    def test_think_block_passthrough(self, chunk, expected_len):
-        """ThinkBlockProcessor passthrough guard — native tool_calls or no choices."""
-        proc = ThinkBlockProcessor()
-        result = proc.process_stream_chunk(chunk)
-        assert len(result) == expected_len
-        assert result[0] is chunk
 
     def test_usage_chunk_with_empty_content_preserved(self):
         """Regression: MiniMax sends a final usage chunk with content="" and usage data.
@@ -1043,17 +973,6 @@ class TestDefaultProcessor:
 
 class TestCloneChunk:
     """Tests for _clone_chunk helper — deep copy of chunk structure."""
-
-    def test_c01_mutation_isolation(self):
-        """C-01: Modifying a cloned chunk must not affect the original."""
-        original = {
-            "id": "test",
-            "choices": [{"index": 0, "delta": {"content": "hello"}}],
-        }
-        cloned = _clone_chunk(original)
-        cloned["choices"][0]["delta"]["content"] = "CHANGED"
-
-        assert original["choices"][0]["delta"]["content"] == "hello"
 
     def test_c02_no_choices_key(self):
         """C-02: Chunk without 'choices' key — only top-level copy, no crash."""

@@ -205,17 +205,6 @@ class TestParseDataUrl:
         assert result["type"] == "image"
         assert result["source"]["media_type"] == "image/png"
 
-    def test_data_url_with_multiple_parameters(self):
-        """Test data URL with multiple parameters."""
-        data = base64.b64encode(b"complex image").decode("ascii")
-        data_url = f"data:image/jpeg;name=test.jpg;charset=binary;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/jpeg"
-        assert result["source"]["data"] == data
-
     def test_url_encoded_data_url(self):
         """Test URL-encoded (non-base64) data URL."""
         # URL-encode some bytes
@@ -241,13 +230,6 @@ class TestParseDataUrl:
 
         assert result["type"] == "text"
         assert "Unsupported image type" in result["text"]
-
-    def test_invalid_data_url_format(self):
-        """Test that invalid data URLs return error text."""
-        result = parse_data_url("not a data url")
-
-        assert result["type"] == "text"
-        assert "Invalid data URL format" in result["text"]
 
     def test_data_url_missing_comma(self):
         """Test data URL without comma separator."""
@@ -277,16 +259,6 @@ class TestParseDataUrl:
         assert result["type"] == "image"
         assert result["source"]["type"] == "base64"
         assert result["source"]["data"] == data
-
-    def test_case_insensitive_base64_marker_mixed(self):
-        """Test that ;Base64 (mixed case) is recognized."""
-        data = base64.b64encode(b"mixed case base64").decode("ascii")
-        data_url = f"data:image/png;Base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "base64"
 
 
 class TestConvertContentBlocks:

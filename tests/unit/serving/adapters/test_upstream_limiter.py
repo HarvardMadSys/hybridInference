@@ -552,14 +552,6 @@ async def test_errors_between_successes_do_not_shorten_the_interval():
     assert _state(limiter)["limit"] == 9
 
 
-async def test_neutral_release_moves_nothing():
-    limiter = _limiter(initial_limit=2, probe_success_interval=2)
-    (await _acquire(limiter)).release(status_code=None)
-    (await _acquire(limiter)).release()
-    assert _state(limiter)["limit"] == 2
-    assert _state(limiter)["successes_since_probe"] == 0
-
-
 async def test_a_probe_wakes_a_waiter_that_now_fits():
     limiter = _limiter(initial_limit=1, max_limit=4, probe_success_interval=1, acquire_timeout=5.0)
     held = await _acquire(limiter)

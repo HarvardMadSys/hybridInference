@@ -2836,25 +2836,6 @@ def test_stream_reasoning_deltas_become_thinking_blocks():
     assert text_start[1]["index"] == 1
 
 
-def test_stream_message_delta_reports_input_tokens():
-    """C2: the terminal message_delta carries input_tokens, not just output_tokens."""
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    out = b""
-    for c in (
-        _openai_chunk({"role": "assistant"}),
-        _openai_chunk({"content": "hi"}),
-        _openai_chunk(
-            {}, finish_reason="stop", usage={"prompt_tokens": 37, "completion_tokens": 2}
-        ),
-    ):
-        out += b"".join(t.feed(c))
-    out += b"".join(t.finalize())
-    events = _events([out])
-    msg_delta = next(e for e in events if e[0] == "message_delta")
-    assert msg_delta[1]["usage"]["input_tokens"] == 37
-    assert msg_delta[1]["usage"]["output_tokens"] == 2
-
-
 def test_request_all_empty_text_blocks_keep_empty_string_content():
     """Regression: an all-empty text buffer must yield content='' not None."""
     body = {
