@@ -553,6 +553,32 @@ async def test_responses_batches_refuse_stateful_and_untranslatable_requests(bod
         await _admit_responses(body)
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        [0],
+        {"k": ["v"]},
+        {"k": "v" * 513},
+        {"k" * 65: "v"},
+        {f"k{i}": "v" for i in range(17)},
+    ],
+)
+async def test_responses_batches_refuse_metadata_the_api_does_not_define(metadata):
+    """Refused by item, as /v1/responses refuses it: the answer echoes it as sent."""
+    with pytest.raises(targets.ItemRejected) as refused:
+        await _admit_responses({"metadata": metadata})
+    assert refused.value.param == "metadata"
+    assert refused.value.message.startswith("Invalid 'metadata': expected an object of at most 16")
+
+
+async def test_responses_batches_take_metadata_the_api_defines():
+    metadata = {f"k{i}": "v" * 512 for i in range(15)} | {"k" * 64: "v"}
+    # Admitted as far as the model, which this test does not route.
+    with pytest.raises(targets.ItemRejected) as refused:
+        await _admit_responses({"metadata": metadata})
+    assert refused.value.param == "model"
+
+
 # -- webhooks ----------------------------------------------------------------------
 
 

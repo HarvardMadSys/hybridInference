@@ -9,13 +9,16 @@ route that legitimately takes a large body declares none, and reads it through
 authentication -- so nothing is read until the caller is known -- and answers
 an invalid body exactly as FastAPI would, with the 422 that names the fields.
 
-Every reader of an inference request's JSON body calls
-:func:`refuse_excess_json_values` before decoding it.
+Every reader of an inference request's JSON body decodes it through
+:func:`decode_json_body`, which counts its values first, and a handler that
+goes on to serve the request for long (a stream) takes it with
+:func:`take_json_body`, which leaves the request no copy of it.
 """
 
 from __future__ import annotations
 
 import email.message
+import functools
 import json
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -35,31 +38,89 @@ logger = get_logger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
-async def refuse_excess_json_values(request: Request) -> None:
-    """Refuse a body that holds more JSON values than a request needs, before it is decoded.
+#: Where :func:`decode_json_body` keeps how a body failed, to raise it again.
+#: Starlette keeps a decoded body for the next reader (``Request.json`` sets
+#: ``_json``) but not a failure, so each reader decoded such a body again.
+_FAILURE = "_json_body_failure"
+
+
+async def decode_json_body(request: Request) -> Any:
+    """Decode *request*'s JSON body once, its values counted first.
 
     The decoder builds every value a body holds, and the per-element limits
-    are counted only once it has, so this is where that cost is refused: 413,
-    in the request body limit's error shape, when
-    :func:`~serving.protocols.request_limits.body_values_problem` finds one. A
-    body already decoded (a dependency checked it first) is not counted again,
-    and one that cannot be read is left to the decode that follows, which
-    answers it as it always has.
+    are counted only once it has, so this is where that cost is refused: a
+    body of more values than a request needs
+    (:func:`~serving.protocols.request_limits.body_values_problem`) raises
+    ``HTTPException`` 413, in the request body limit's error shape, before
+    anything decodes it. A caller that answers a failed decode itself must let
+    that through.
+
+    The decoded value is kept on the request, where ``Request.json`` keeps it,
+    so the concurrency gate, an experiment's copy and the handler share one
+    decode. So is a refusal, and a body that is not valid JSON, which
+    Starlette does not keep: every later reader gets the same error, raised
+    afresh, without counting or decoding the body again. A
+    ``json.JSONDecodeError`` keeps its position; any other failure (bytes that
+    are not UTF-8, a number of more digits than ``int`` converts) is raised as
+    a ``ValueError``. A body that cannot be read raises as ``Request.body``
+    does, and is not kept: the client went away.
     """
     if hasattr(request, "_json"):
-        return
-    try:
+        return request._json
+    failure = getattr(request, _FAILURE, None)
+    if failure is None:
         raw = await request.body()
-    except Exception:
-        return
-    problem = body_values_problem(raw)
-    if problem is None:
-        return
-    logger.warning(
-        "request_body_too_many_values",
-        extra={"path": request.url.path, "method": request.method, "body_bytes": len(raw)},
-    )
-    raise HTTPException(status_code=413, detail=too_large_detail(problem))
+        problem = body_values_problem(raw)
+        if problem is not None:
+            logger.warning(
+                "request_body_too_many_values",
+                extra={"path": request.url.path, "method": request.method, "body_bytes": len(raw)},
+            )
+            failure = functools.partial(
+                HTTPException, status_code=413, detail=too_large_detail(problem)
+            )
+        else:
+            try:
+                return await request.json()
+            except json.JSONDecodeError as exc:
+                failure = functools.partial(_decode_error, exc.msg, exc.pos, exc.lineno, exc.colno)
+            except Exception as exc:
+                failure = functools.partial(
+                    ValueError, f"Request body is not valid JSON: {type(exc).__name__}"
+                )
+        setattr(request, _FAILURE, failure)
+    raise failure()
+
+
+def _decode_error(msg: str, pos: int, lineno: int, colno: int) -> json.JSONDecodeError:
+    """A ``json.JSONDecodeError`` at a kept position, without the document it was raised on."""
+    error = json.JSONDecodeError(msg, "", 0)
+    error.args = (f"{msg}: line {lineno} column {colno} (char {pos})",)
+    error.pos, error.lineno, error.colno = pos, lineno, colno
+    return error
+
+
+def release_json_body(request: Request) -> None:
+    """Leave *request* no copy of its body, once its handler holds what it reads of it.
+
+    For a handler that goes on to serve the request for long: a stream, which
+    can run for minutes. The request lives as long, and with it Starlette's
+    copies of the body, its bytes and its decoded value, whatever the handler
+    itself keeps or drops of it. Assigned rather than deleted, as
+    :func:`~serving.observability.rejection_log.release_cached_body` releases
+    a refused request's, so a later read finds an empty body instead of
+    reading a finished receive channel. Nothing reads the body after its
+    handler: the concurrency gate and an experiment's copy read it before.
+    """
+    request._body = b""
+    request._json = None
+
+
+async def take_json_body(request: Request) -> Any:
+    """Decode *request*'s JSON body (:func:`decode_json_body`) and release it (:func:`release_json_body`)."""
+    body = await decode_json_body(request)
+    release_json_body(request)
+    return body
 
 
 def _is_json(content_type: str | None) -> bool:
@@ -80,9 +141,9 @@ async def validated_json_body(request: Request, model: type[ModelT]) -> ModelT:
     The answers are FastAPI's own: 400 when the body cannot be read, and a
     ``RequestValidationError`` (422) for invalid JSON, a missing body or a
     schema mismatch, with each error's ``loc`` under ``body``. A JSON body is
-    decoded through ``Request.json``, which keeps the result, so a dependency
-    that already read it (the concurrency gate reads the model) is not
-    decoded again.
+    decoded through :func:`decode_json_body`, which keeps the result, so a
+    dependency that already read it (the concurrency gate reads the model) is
+    not decoded again.
     """
     try:
         raw = await request.body()
@@ -91,9 +152,10 @@ async def validated_json_body(request: Request, model: type[ModelT]) -> ModelT:
     payload: Any = None
     if raw:
         if _is_json(request.headers.get("content-type")):
-            await refuse_excess_json_values(request)
             try:
-                payload = await request.json()
+                payload = await decode_json_body(request)
+            except HTTPException:
+                raise
             except json.JSONDecodeError as exc:
                 raise RequestValidationError(
                     [

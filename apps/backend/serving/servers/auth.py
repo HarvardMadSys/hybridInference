@@ -50,7 +50,7 @@ from serving.servers.deps import (
     get_operational_store,
     refuse_suspended_organization,
 )
-from serving.servers.request_body import refuse_excess_json_values
+from serving.servers.request_body import decode_json_body
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
 from serving.storage.base import OperationalStore
 from serving.storage.pools import DatabaseBusyError
@@ -1157,15 +1157,15 @@ def _impersonation_service_key_hashes() -> frozenset[str]:
 async def _requested_model(request: Request) -> Any:
     """Return the model a request's JSON body names, or None when it cannot be read.
 
-    Decoded once here and kept by the request (``Request.json``): the route
-    reads the same object. Its values are counted first
-    (:func:`~serving.servers.request_body.refuse_excess_json_values`): a
-    body of more values than a request needs is refused here with the 413
-    the route would answer, since a body decoded here is not counted again.
+    Decoded once here, its values counted first, and kept by the request
+    (:func:`~serving.servers.request_body.decode_json_body`): the route reads
+    the same object. A body of more values than a request needs is refused
+    here with the 413 the route would answer.
     """
-    await refuse_excess_json_values(request)
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         return None
     return body.get("model") if isinstance(body, dict) else None

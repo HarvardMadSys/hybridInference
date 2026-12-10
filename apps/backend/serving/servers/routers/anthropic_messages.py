@@ -134,7 +134,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
-from serving.servers.request_body import refuse_excess_json_values
+from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.surface_http import client_origin, timeout_probe
@@ -2839,9 +2839,10 @@ async def anthropic_messages(
     An experiment may take its copy of the request once it is authenticated and
     admitted (``serving.experiments.edge``).
     """
-    await refuse_excess_json_values(request)
     try:
-        body: Any = await request.json()
+        body: Any = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         body = MALFORMED_BODY
     outcome = await execute_messages(
@@ -4493,9 +4494,10 @@ async def anthropic_count_tokens(
     the translation and the encode in the tokenizer pool, off the event loop,
     tokenizing at most :data:`COUNT_TOKENS_MAX_CHARS` characters.
     """
-    await refuse_excess_json_values(request)
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         return _anthropic_error(400, "Invalid JSON in request body")
     if not isinstance(body, dict):

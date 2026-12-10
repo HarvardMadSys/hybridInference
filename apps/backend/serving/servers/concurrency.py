@@ -289,7 +289,7 @@ from .deps import (
     get_router,
     get_user_concurrency_limiter,
 )
-from .request_body import refuse_excess_json_values
+from .request_body import decode_json_body
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
@@ -714,13 +714,16 @@ async def _request_model(
     body limit refused the body (it answers 413 itself and reports a
     disconnect), and either way there is nothing to hold a slot for. A body
     with more JSON values than a request needs is refused with 413 before it is
-    decoded (:func:`~serving.servers.request_body.refuse_excess_json_values`).
+    decoded (:func:`~serving.servers.request_body.decode_json_body`), and one
+    that is not valid JSON is admitted for the route to answer: its decode is
+    not repeated there.
     """
     if router is None or request.method != "POST":
         return None, None
-    await refuse_excess_json_values(request)
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except ClientDisconnect:
         raise HTTPException(status_code=400, detail="There was an error parsing the body") from None
     except Exception:

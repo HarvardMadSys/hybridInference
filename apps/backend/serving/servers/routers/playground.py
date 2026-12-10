@@ -50,7 +50,8 @@ from serving.servers.deps import (
 from serving.servers.request_body import (
     json_body_after,
     json_body_schema,
-    refuse_excess_json_values,
+    release_json_body,
+    take_json_body,
 )
 from serving.servers.routers.anthropic_messages import (
     MALFORMED_BODY,
@@ -622,6 +623,8 @@ async def playground_chat(
     are the public route's. This supplies the console session's identity and
     appends the playground's routing badge.
     """
+    # The validated model is all this reads of the body (serving.servers.request_body).
+    release_json_body(request)
     is_admin = _is_admin(caller)
     if body.provider and not is_admin:
         # A pin skips circuit admission and reaches routes no weighted draw
@@ -691,14 +694,15 @@ async def playground_responses(
     the playground exercises the real translation, routing, logging and billing
     with the caller's own identity instead of an API key.
     """
-    await refuse_excess_json_values(request)
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(400, "Invalid JSON in request body") from exc
     caller = _authenticated_caller(caller)
     publish_caller_role(caller)
-    result = await execute_responses(
+    executing = execute_responses(
         body,
         ExecutionContext(
             user_ctx=read_only(caller),
@@ -721,6 +725,9 @@ async def playground_responses(
             response_store=response_store,
         ),
     )
+    # As on /v1/responses: the call holds the body, and this frame does not.
+    del body
+    result = await executing
     return await render_responses_http(
         result, request, streams=_streams, headers=_RESPONSES_SSE_HEADERS
     )
@@ -744,9 +751,10 @@ async def playground_messages(
     Same execution as ``/v1/messages``, on the console session rather than an
     API key, so the real translation, routing, logging and billing apply.
     """
-    await refuse_excess_json_values(request)
     try:
-        body: Any = await request.json()
+        body: Any = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         body = MALFORMED_BODY
     caller = _authenticated_caller(caller)

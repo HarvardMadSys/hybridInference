@@ -399,7 +399,7 @@ Check your requests before you migrate: a program that sent good and bad request
 
 ## Embeddings and Responses in a batch
 
-`/v1/embeddings` and `/v1/responses` batch like chat completions, inline or from a file. A batched Responses request must be independent: omit `store` or set it to `false`, and leave out `previous_response_id`, `conversation`, `background` and `stream`. Hosted tools, file inputs and any other field the gateway would have to drop are refused.
+`/v1/embeddings` and `/v1/responses` batch like chat completions, inline or from a file. A batched Responses request must be independent: omit `store` or set it to `false`, and leave out `previous_response_id`, `conversation`, `background` and `stream`. Hosted tools, file inputs and any other field the gateway would have to drop are refused. `metadata` holds at most 16 pairs of strings, keys of at most 64 characters and values of at most 512, as on `/v1/responses` itself.
 
 ## Submitting safely twice
 

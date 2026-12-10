@@ -66,6 +66,7 @@ from serving.protocols.request_limits import (
     responses_limit_problem,
 )
 from serving.protocols.responses_translator import (
+    echo_problem,
     merge_leading_system_messages,
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -809,6 +810,10 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
             "parallel_tool_calls: false is not supported in batch Responses requests",
             param="parallel_tool_calls",
         )
+    # Refused as the request would be when it runs; a batch takes no
+    # truncation at all (_RESPONSES_KEYS), so only metadata can fail here.
+    if problem := echo_problem(body):
+        raise ItemRejected("invalid_request", problem, param="metadata")
     if "input" not in body:
         raise ItemRejected("invalid_request", "input: Field required", param="input")
     problem = _responses_input_problem(body.get("input"))

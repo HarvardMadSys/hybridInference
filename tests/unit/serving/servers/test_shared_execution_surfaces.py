@@ -663,8 +663,10 @@ async def test_compat_routes_reach_chat_with_their_runtime_settings_and_shapes(g
                 "tool_calls": None,
             }
         ]
-        # The legacy route's prompt arrives translated, as the chat body it became.
-        assert row["request_payload"] == {"model": MID, "messages": sent}
+        # The legacy route's prompt arrives translated, as the chat body it
+        # became, and is stored in the prompt column: the body keeps the rest.
+        assert [{key: message[key] for key in sent[0]} for message in row["prompt"]] == sent
+        assert row["request_payload"] == {"model": MID}
         assert {k: v for k, v in row["params"].items() if k != "request_id"} == {
             "stream": False,
             "max_tokens": 8000,

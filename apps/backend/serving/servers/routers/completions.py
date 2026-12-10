@@ -66,7 +66,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
-from serving.servers.request_body import refuse_excess_json_values
+from serving.servers.request_body import take_json_body
 from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.completions_stream import StreamSession, ToolCallAccumulator
 from serving.servers.routers.routing_info import (
@@ -86,6 +86,7 @@ from serving.servers.surface_http import (
 )
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
+from serving.storage.bounded_log import served_chat_body
 from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -1016,12 +1017,13 @@ async def chat_completions(
     An experiment takes its copy of the request before this runs, once it is
     admitted (``serving.experiments.edge``).
     """
-    await refuse_excess_json_values(request)
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(400, unreadable_body_detail(e)) from e
-    return await serve_chat_http(
+    serving = serve_chat_http(
         body,
         request,
         http_response,
@@ -1041,6 +1043,12 @@ async def chat_completions(
         ),
         runtime_settings=runtime_settings,
     )
+    # The body is the call's now, and the call lets it go once it has built
+    # what it serves the request from (execute_chat): this frame keeps none of
+    # it while the answer is awaited, which an upstream can take minutes to
+    # start.
+    del body
+    return await serving
 
 
 async def serve_chat_http(
@@ -1061,7 +1069,7 @@ async def serve_chat_http(
     own concurrency dependency: *concurrency_slot* is what it yielded, and
     *streams* what :func:`release_unstarted_chat_streams` yielded.
     """
-    outcome = await execute_chat(
+    executing = execute_chat(
         body,
         ExecutionContext(
             user_ctx=read_only(user_ctx),
@@ -1073,6 +1081,9 @@ async def serve_chat_http(
         services,
         ChatOptions.online(runtime_settings),
     )
+    # As in chat_completions: the call holds the body, and this frame does not.
+    del body
+    outcome = await executing
     if isinstance(outcome, ChatStream):
         streams.append(outcome)
     return await render_chat_http(outcome, request, http_response)
@@ -1571,6 +1582,14 @@ async def execute_chat(
         force_streaming = True
         effective_stream = True
         params["stream"] = True
+
+    # The request is served from here, for minutes if it streams, and the body
+    # is read only for its log row: what the row keeps of it is built now and
+    # the decoded body let go (serving.storage.bounded_log.served_chat_body).
+    # The row is marked as cut, as it would have been.
+    body, unlogged = served_chat_body(body, messages=messages, tools=params.get("tools"))
+    if unlogged:
+        metadata["payload_truncated"] = True
 
     # Thread the external request id into params so the router correlates its
     # routing metadata, prefix-cache stash, and observation under one id instead

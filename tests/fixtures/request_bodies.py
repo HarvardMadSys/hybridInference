@@ -32,7 +32,8 @@ def record_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The path of each request whose body is decoded (``Request.json``) from now on.
 
     Every reader of an inference request's body decodes it through
-    ``Request.json``, which keeps the result for the next reader.
+    ``decode_json_body``, which calls ``Request.json`` at most once a request
+    and keeps the result, or the failure, for the next reader.
     """
     decoded: list[str] = []
     original = Request.json

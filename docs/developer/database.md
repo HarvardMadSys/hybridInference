@@ -180,7 +180,9 @@ Turning it on stores full prompts and responses; weigh that against your users'
 expectations. Rows stay bounded: a conversation is stored up to 4 Mi characters,
 the rest of the body shares 64 Ki characters (smallest fields first), and a
 refused request (a 4xx other than 499) keeps at most 64 Ki characters of each
-part. `metadata.payload_truncated` marks a row that was cut.
+part. On the chat routes the conversation is the messages and tools, which they
+read; a field they do not read, such as `system` or `input`, is part of the
+rest. `metadata.payload_truncated` marks a row that was cut.
 
 ### Which session a request belongs to
 

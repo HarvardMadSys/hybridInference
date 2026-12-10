@@ -154,7 +154,31 @@ that holds more JSON values than any request needs is refused with `413` before
 it is decoded, as one over the size limit is (`body_values_problem` in
 `apps/backend/serving/protocols/request_limits.py`). The refusal says that the
 quotes, commas, colons and brackets of text count too, and to send structured
-text as a file or attachment where the API takes one.
+text as a file or attachment where the API takes one. The body is decoded once:
+the handler gets the value the gate decoded, or the error it kept, and then
+leaves the request no copy of the body
+(`apps/backend/serving/servers/request_body.py`).
+
+What the request keeps of the body while it is served, for minutes if it
+streams or its upstream is slow to start, depends on the route. The chat routes
+keep the validated request, which holds a message's content parts and the tools
+as they were sent, unknown keys included, and what their log row stores, built
+before they dispatch (`served_chat_body` in
+`apps/backend/serving/storage/bounded_log.py`). `/v1/responses` keeps besides
+what its answer echoes, and the conversation only when it stores the turn; it
+refuses with `400` a `metadata` or `truncation` that the Responses API does not
+allow. Its chat request joins the instructions and every system or developer
+item into one system message, and where that makes a new string, the echoed
+instructions and the stored conversation keep their places in it rather than
+copies of their own (`turn_messages` in
+`apps/backend/serving/protocols/responses_translator.py`).
+
+`/v1/messages` keeps the body it was sent, unknown fields included, since a
+native route forwards them, and a copy of its objects and arrays for the log
+row, which shares its text and numbers. A route that translates the request for
+an OpenAI-style upstream also holds the translated chat request, which joins a
+system prompt, or a message, sent as several text blocks into a new string: a
+second copy of that text while the request is served.
 
 The quota check reads the counter tables (`user_daily_cost`,
 `api_key_daily_cost`). The spend ledger (`apps/backend/serving/spend_ledger.py`)

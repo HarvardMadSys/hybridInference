@@ -212,6 +212,29 @@ async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
     assert resp.json()["error"]["message"] == message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/completion"])
+async def test_a_body_that_is_not_json_is_decoded_once_by_the_gate_and_the_route(
+    compat_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, path: str
+):
+    """The gate admits it for the route to answer, and the route decoded it again.
+
+    Every value before the byte at fault is built each time: nested lists up to
+    the end of a 16 MB body took 2 s per decode.
+    """
+    decoded = record_decodes(monkeypatch)
+
+    resp = await compat_client.post(
+        path,
+        content=b'{"model": "trk", "messages": [[[[',
+        headers={"content-type": "application/json"},
+    )
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.json()["error"]["message"].startswith("Request body is not valid JSON")
+    assert decoded == [path]
+
+
 _HI = [{"role": "user", "content": "hi"}]
 
 
