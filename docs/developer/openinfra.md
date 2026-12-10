@@ -60,7 +60,9 @@ within seconds:
 | `OPENINFRA_DELETE_UNARCHIVED` | off | Delete rows past the retention even without an archive directory |
 
 An engine that stops reporting stays on the page as offline until you retire
-its id.
+its id. Both engine settings take the names and ids the reporters send, as the
+export lists them, not the alias the page may show in their place (see the
+node configuration below).
 
 ### Pointing another deployment at this page
 
@@ -88,7 +90,7 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 | `log_interval` | Seconds between log lines for flushes and for a repeating failure; 60 by default, 0 logs every flush |
 | `sglang` | The host's engines, SGLang and vLLM alike. `[]` means none; without the key the reporter scrapes a local SGLang on port 30000 |
 | `sglang[].url` | Where to scrape the engine: SGLang's `/v1/loads` (preferred) or `/metrics`, or vLLM's `/metrics` |
-| `sglang[].id` | The engine's id, unique across the fleet. The page shows it; without one the reporter uses the engine's `url` |
+| `sglang[].id` | The engine's id, unique across the fleet. The page shows it, or an alias if it looks like an address; without one the reporter uses the engine's `url` |
 | `sglang[].name` | Its tab on the page; without one, the id |
 | `sglang[].engine` | `sglang` or `vllm` |
 | `sglang[].endpoint` | Optional: an address for the database to keep with the engine. The page does not show it, and without it the reporter sends none |
@@ -99,9 +101,14 @@ library, so the host's system Python runs it. It needs `nvidia-smi`. Copy
 
 An engine the reporter finds without the `sglang` key has no id of its own: a
 local SGLang, or one that `SGLANG_METRICS_URL` names, is called by its scrape
-URL, and one that `--sglang-url` names by `<node_id>:<host>:<port>`. Anyone can
-read those on a deployment that publishes OpenInfra, so list its engines in the
-node configuration, each with an `id` and a `name`.
+URL, and one that `--sglang-url` names by `<node_id>:<host>:<port>`. The page
+never shows an engine's id, name or model that looks like an address (a URL,
+user information, an IP address, or a port after a host): it shows the
+engine's alias in its place, `engine-` and 12 hex digits of a hash keyed by
+`API_KEY_SECRET`, the same in every process and after a restart. The database
+keeps what the reporter sent, so the engine's history goes on under the same
+alias. To show names of your choosing, list the host's engines in the node
+configuration, each with an `id` and a `name`.
 
 Try one snapshot before installing the service:
 
@@ -257,13 +264,13 @@ the configuration file: `--dashboard` (the gateway address), `--token`,
 
 The reads need no authentication, return only what the page shows, and answer
 `404` unless the deployment publishes OpenInfra. Of each host, GPU and engine
-they list named fields, never the stored row, so whatever else a reporter
-sends, such as a host's `metadata`, a GPU's `uuid` and `processes` or an
-engine's `endpoint`, stays in the database. An engine's `id` and `name` are
-listed, so give each engine both (see the node configuration above). However
-many people ask, the gateway computes the dashboard at most once every 5
-seconds and a history window at most once per point spacing (up to 30
-seconds), and sends a matching `Cache-Control`.
+they list named fields, never the stored row, so whatever else a reporter sends,
+such as a host's `metadata`, a GPU's `uuid` and `processes` or an engine's
+`endpoint`, stays in the database. An engine's `id`, `name` and model are
+listed, its alias in place of any that looks like an address (see the node
+configuration above). However many people ask, the gateway computes the
+dashboard at most once every 5 seconds and a history window at most once per
+point spacing (up to 30 seconds), and sends a matching `Cache-Control`.
 
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
@@ -277,8 +284,10 @@ seconds), and sends a matching `Cache-Control`.
   those, a shorter span than the hour.
 - `GET /public-openinfra/requests?engine=`: every request event the gateway
   keeps for one engine (its newest 200), newest first, for the page's **Show
-  every request kept**. An engine that has never reported, or a retired one,
-  answers `404`. Reused for 5 seconds, as the dashboard is.
+  every request kept**. `engine` is the id the dashboard lists: an engine shown
+  by its alias is read by the alias, never by the address it stands for. An
+  engine that has never reported, or a retired one, answers `404`. Reused for 5
+  seconds, as the dashboard is.
 - `GET /public-openinfra/history?hours=2&node=`: time series for every host, or
   for one, over the last `hours`, rounded up to one of 0.25, 0.5, 1, 2, 3, 6,
   12, 24, 48, 72 or 168. Each point is the mean of the per-second samples in
@@ -340,7 +349,8 @@ seconds), and sends a matching `Cache-Control`.
 
 Administrators can download the data with the **Export** button on the page, or
 with `GET /admin/openinfra/export?days=30&grain=60` (1 to 30 days): one JSON file
-with the identities, the served totals and the history. `grain` takes the
+with the identities, the served totals and the history, its engines under the
+ids and names the reporters sent rather than their aliases. `grain` takes the
 history's spacings in seconds; without it (or with `auto`) the points are an
 hour apart. The button starts from the granularity the charts are drawn at.
 An export has at most 86,400 points a series (400 past that) and needs no
@@ -350,10 +360,10 @@ the page is published.
 
 Administrators read the history at any of those spacings, one-second points
 included, with `GET /admin/openinfra/history?hours=24&grain=1&node=` as their
-session and without the password. The windows, `node` and the limit of 86,400
-points a series are the public read's. The page reads every granularity an
-administrator chooses there, and the API too answers whether or not the page is
-published.
+session and without the password. The windows, `node`, the limit of 86,400
+points a series and the engines' aliases are the public read's. The page reads
+every granularity an administrator chooses there, and the API too answers
+whether or not the page is published.
 
 ## Storage
 

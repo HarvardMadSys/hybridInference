@@ -325,8 +325,10 @@ export function getOpenInfraDashboard(): Promise<OpenInfraResult<OpenInfraDashbo
 }
 
 /**
- * Fetch every request event kept for the engine `engine` (its id). `unavailable`
- * when the deployment does not publish OpenInfra, or no such engine reported.
+ * Fetch every request event kept for the engine `engine`: the id the dashboard
+ * lists it under, which for an engine named by its address is its alias.
+ * `unavailable` when the deployment does not publish OpenInfra, or no such
+ * engine reported.
  */
 export function getOpenInfraRequests(engine: string): Promise<OpenInfraResult<OpenInfraRequests>> {
   const query = new URLSearchParams({ engine });

@@ -301,6 +301,81 @@ async def test_more_than_a_day_of_seconds_is_never_served(monkeypatch, tmp_path,
     assert builds == []
 
 
+# --- an engine's requests ------------------------------------------------------
+
+#: An engine the reporter named after its scrape URL, and one with an id of its own.
+ADDRESS = "http://10.0.0.5:30000"
+NAMED = "gpu-host-1-chat"
+
+
+class EngineConn(FakeConn):
+    """Answers the engine list the requests read checks an ``engine`` against."""
+
+    def __init__(self, engines: tuple[str, ...] = (ADDRESS, NAMED)) -> None:
+        super().__init__()
+        self.engines = engines
+        self.engine_reads = 0
+
+    async def fetch(self, sql, *args):
+        assert sql == "SELECT id FROM openinfra_engines"
+        self.engine_reads += 1
+        return [{"id": engine} for engine in self.engines]
+
+
+@pytest.fixture
+def request_builds(monkeypatch):
+    """The stored ids :func:`dashboard.build_requests` is asked for, with an alias key set."""
+    monkeypatch.setenv("API_KEY_SECRET", "unit-test-alias-secret")
+    get_settings.cache_clear()
+    asked: list[str] = []
+
+    async def fake_requests(conn, engine_id, **kwargs):
+        asked.append(engine_id)
+        return {"generated_at": 1, "engine": "listed", "kept": 2000, "requests": []}
+
+    monkeypatch.setattr(dashboard, "build_requests", fake_requests)
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_an_engine_named_by_an_address_is_asked_for_by_its_alias(
+    monkeypatch, tmp_path, request_builds
+):
+    _publish(monkeypatch, tmp_path)
+    alias = dashboard.engine_alias(ADDRESS)
+    conn = EngineConn()
+    async with AsyncClient(
+        transport=ASGITransport(app=_app(_db(conn))), base_url="http://test"
+    ) as client:
+        by_alias = await client.get("/public-openinfra/requests", params={"engine": alias})
+        by_id = await client.get("/public-openinfra/requests", params={"engine": NAMED})
+        by_address = await client.get("/public-openinfra/requests", params={"engine": ADDRESS})
+        made_up = await client.get(
+            "/public-openinfra/requests", params={"engine": "engine-000000000000"}
+        )
+    assert by_alias.status_code == by_id.status_code == 200
+    # The alias is resolved here: the requests are read by the stored id.
+    assert request_builds == [ADDRESS, NAMED]
+    # The address itself is no id the page knows, so it confirms nothing.
+    assert by_address.status_code == made_up.status_code == 404
+    assert by_address.json() == made_up.json()
+    assert conn.engine_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_retired_engine_is_not_found_by_its_alias(monkeypatch, tmp_path, request_builds):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_RETIRED_ENGINES=ADDRESS)
+    resp = await _call(
+        _db(EngineConn()),
+        "GET",
+        "/public-openinfra/requests",
+        params={"engine": dashboard.engine_alias(ADDRESS)},
+    )
+    assert resp.status_code == 404
+    assert request_builds == []
+
+
 # --- the password and the auth-failure blocklist -------------------------------
 
 FINE = "/public-openinfra/history?hours=24&grain=5"
