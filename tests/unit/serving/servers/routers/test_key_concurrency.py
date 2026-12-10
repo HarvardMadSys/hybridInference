@@ -42,38 +42,37 @@ async def _get(app: FastAPI, headers: dict[str, str] | None = None) -> dict:
     return response.json()
 
 
-@pytest.mark.asyncio
-async def test_reports_the_role_cap():
-    app = _app({"user_id": "u1", "role": "free", "authenticated": True}, limiter=object())
-
-    body = await _get(app)
-
-    assert body["concurrency"] == {"max_in_flight": 3}
+def _project(cap: int) -> dict:
+    return {"project_id": "proj-1", "project_max_concurrent_requests": cap}
 
 
 @pytest.mark.asyncio
-async def test_reports_an_account_override():
-    app = _app(
-        {"user_id": "u1", "role": "free", "authenticated": True, "max_concurrent_requests": 8},
-        limiter=object(),
-    )
+@pytest.mark.parametrize(
+    ("account", "cap", "max_in_flight"),
+    [
+        pytest.param({"role": "free"}, 3, 3, id="the-role-cap"),
+        pytest.param(
+            {"role": "free", "max_concurrent_requests": 8}, 3, 8, id="an-account-override"
+        ),
+        pytest.param({"role": "admin"}, 0, None, id="unlimited-is-reported-as-null"),
+        pytest.param({"role": "free", **_project(2)}, 3, 2, id="the-tighter-project-shared-cap"),
+        pytest.param(
+            {"role": "free", **_project(5)}, 3, 3, id="the-user-cap-when-the-project-cap-is-higher"
+        ),
+        pytest.param(
+            {"role": "admin", **_project(2)}, 0, 2, id="a-project-cap-bounds-an-unlimited-user"
+        ),
+        pytest.param(
+            {"role": "free", **_project(0)}, 3, 3, id="an-unlimited-project-cap-is-ignored"
+        ),
+    ],
+)
+async def test_reports_the_effective_cap(account, cap, max_in_flight):
+    app = _app({"user_id": "u1", "authenticated": True, **account}, limiter=object(), cap=cap)
 
     body = await _get(app)
 
-    assert body["concurrency"] == {"max_in_flight": 8}
-
-
-@pytest.mark.asyncio
-async def test_unlimited_is_reported_as_null():
-    app = _app(
-        {"user_id": "u1", "role": "admin", "authenticated": True},
-        limiter=object(),
-        cap=0,
-    )
-
-    body = await _get(app)
-
-    assert body["concurrency"] == {"max_in_flight": None}
+    assert body["concurrency"] == {"max_in_flight": max_in_flight}
 
 
 @pytest.mark.asyncio
@@ -121,76 +120,3 @@ async def test_on_behalf_of_drops_the_callers_project_cap(monkeypatch):
     body = await _get(app, headers={"X-On-Behalf-Of": "u2"})
 
     assert body["concurrency"] == {"max_in_flight": 5}
-
-
-@pytest.mark.asyncio
-async def test_reports_the_tighter_project_shared_cap():
-    app = _app(
-        {
-            "user_id": "u1",
-            "role": "free",
-            "authenticated": True,
-            "project_id": "proj-1",
-            "project_max_concurrent_requests": 2,
-        },
-        limiter=object(),
-    )
-
-    body = await _get(app)
-
-    assert body["concurrency"] == {"max_in_flight": 2}
-
-
-@pytest.mark.asyncio
-async def test_keeps_the_user_cap_when_the_project_cap_is_higher():
-    app = _app(
-        {
-            "user_id": "u1",
-            "role": "free",
-            "authenticated": True,
-            "project_id": "proj-1",
-            "project_max_concurrent_requests": 5,
-        },
-        limiter=object(),
-    )
-
-    body = await _get(app)
-
-    assert body["concurrency"] == {"max_in_flight": 3}
-
-
-@pytest.mark.asyncio
-async def test_project_cap_bounds_an_unlimited_user():
-    app = _app(
-        {
-            "user_id": "u1",
-            "role": "admin",
-            "authenticated": True,
-            "project_id": "proj-1",
-            "project_max_concurrent_requests": 2,
-        },
-        limiter=object(),
-        cap=0,
-    )
-
-    body = await _get(app)
-
-    assert body["concurrency"] == {"max_in_flight": 2}
-
-
-@pytest.mark.asyncio
-async def test_an_unlimited_project_cap_is_ignored():
-    app = _app(
-        {
-            "user_id": "u1",
-            "role": "free",
-            "authenticated": True,
-            "project_id": "proj-1",
-            "project_max_concurrent_requests": 0,
-        },
-        limiter=object(),
-    )
-
-    body = await _get(app)
-
-    assert body["concurrency"] == {"max_in_flight": 3}
