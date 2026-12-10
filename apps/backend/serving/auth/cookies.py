@@ -5,8 +5,9 @@ whose domain and path match a request. Others can add copies under the
 console's names: another host of the same site (a staging deployment, a
 documentation host) can set a cookie for the whole site (``Domain=<site>``),
 and an on-path attacker answering a plain-http request can set a host-only
-one. The browser then sends those with the console's own requests, and
-Starlette's ``request.cookies`` keeps whichever copy came last.
+one. The browser then sends those with the console's own requests, beside the
+console's own copy or in its place, and Starlette's ``request.cookies`` keeps
+whichever copy came last.
 
 Two defences, used together:
 
@@ -14,10 +15,19 @@ Two defences, used together:
   origin, marked ``Secure``, with ``Path=/`` and no ``Domain``: no other host
   and no plain-http answer can set one. ``__Secure-`` asks only for a secure
   origin and ``Secure``, so every host under the cookie's domain can still set
-  it. Browsers match both prefixes without regard to case.
+  it. Browsers match both prefixes without regard to case. The gateway gives
+  the session cookie and single sign-on's the strongest prefix the deployment
+  allows (:func:`gateway_cookie_scope`, :func:`session_cookie_name`), whatever
+  ``REFRESH_TOKEN_COOKIE_NAME`` says.
 * **Never choose between copies.** :func:`only_cookie` returns a cookie the
   request carries exactly once, and nothing when it carries more, and
   :func:`expire_every_copy` expires each copy the gateway can name.
+
+The second defence is what is left where the first cannot apply: a cookie
+shared through ``COOKIE_DOMAIN``, a deployment served over plain http, and the
+device cookie, which lives on ``/auth``. It notices a copy beside the browser's
+own, never one in its place: a browser that holds no copy of its own sends the
+other host's alone, and nothing tells it apart.
 
 Whatever a request carries, and whoever sends it, what its copies make the
 gateway do is bounded: at most :data:`MAX_COPIES` of them are acted on, and at
@@ -124,7 +134,7 @@ class CookieScope:
 
 
 def gateway_cookie_scope(path: str) -> CookieScope:
-    """The scope of a cookie the gateway sets for its own routes, such as single sign-on's.
+    """The scope of one of the gateway's own cookies: the session cookie, single sign-on's.
 
     ``__Host-`` wherever the deployment allows it, that is with Secure cookies
     (``COOKIE_SECURE``) and no ``COOKIE_DOMAIN``. That prefix needs ``Path=/``,
@@ -139,6 +149,37 @@ def gateway_cookie_scope(path: str) -> CookieScope:
     if settings.cookie_domain:
         return CookieScope(SECURE_PREFIX, path, settings.cookie_domain, True)
     return CookieScope(HOST_PREFIX, "/", None, True)
+
+
+def cookie_stem() -> str:
+    """``REFRESH_TOKEN_COOKIE_NAME`` without a prefix, the stem of each of the gateway's names."""
+    return unprefixed(get_settings().refresh_token_cookie_name)
+
+
+def session_cookie_name() -> str:
+    """The session cookie's name: :func:`cookie_stem` with the prefix the deployment allows.
+
+    ``__Host-refresh_token`` by default, behind HTTPS without ``COOKIE_DOMAIN``,
+    which no other host can set; ``__Secure-refresh_token`` with
+    ``COOKIE_DOMAIN``; ``refresh_token`` over plain http. The prefix is the
+    gateway's to choose, not the setting's: Compose passes ``refresh_token`` to
+    the console and the gateway alike, and that must not keep in force a name
+    any host can set.
+    """
+    return gateway_cookie_scope("/").prefix + cookie_stem()
+
+
+def legacy_session_cookie_names() -> list[str]:
+    """Names the session cookie may have had before the gateway chose its prefix.
+
+    ``REFRESH_TOKEN_COOKIE_NAME`` as written and its stem, without the name in
+    use now. A browser can still hold the cookie under one of them from an
+    earlier release. The gateway never reads it there: another host can set a
+    cookie of that name.
+    """
+    current = session_cookie_name()
+    written = get_settings().refresh_token_cookie_name
+    return [name for name in dict.fromkeys((written, cookie_stem())) if name != current]
 
 
 def _domains_above(host: str) -> list[str]:

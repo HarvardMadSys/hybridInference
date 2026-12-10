@@ -33,6 +33,13 @@ A request that carries neither header came from no browser page (a server, a
 script, ``curl``) and passes. The trusted origins are those of
 ``FRONTEND_URL``, ``BASE_URL`` and ``CORS_ALLOWED_ORIGINS``, read on each
 request; ``*`` trusts nothing here.
+
+What the guard cannot tell apart is a page of the console's own origin. The
+apps the console relays there (``/agents``, ``/pgadmin``) serve such pages, so
+a request one of them makes to ``/auth`` is ``same-origin`` and passes: a page
+they serve is trusted as the console's own. And the guard covers ``/auth``
+alone; those apps rely on their own protection against requests from other
+pages.
 """
 
 from __future__ import annotations

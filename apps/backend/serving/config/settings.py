@@ -172,10 +172,12 @@ class Settings(BaseSettings):
     cookie_secure: bool = True
     cookie_domain: str | None = None
     cookie_samesite: str = "lax"
-    # Host-only cookies are still shared by every port on the same hostname.
-    # A second local deployment can choose a distinct name without changing
-    # the production-compatible default. ``__Host-refresh_token`` keeps every
-    # other host of the site from setting the cookie (docs/developer/deployment.md).
+    # The session cookie's stem. The gateway adds the strongest prefix the
+    # deployment allows (serving.auth.cookies.session_cookie_name): __Host-
+    # behind HTTPS without COOKIE_DOMAIN, which no other host of the site can
+    # set, __Secure- with COOKIE_DOMAIN, none over plain http. Host-only
+    # cookies are still shared by every port on the same hostname, so a second
+    # local deployment chooses a stem of its own (docs/developer/deployment.md).
     refresh_token_cookie_name: str = "refresh_token"
 
     # Signup
@@ -549,9 +551,12 @@ class Settings(BaseSettings):
                 "trust_x_real_ip",
                 "trust_proxy_headers",
             )
-        # A browser keeps a cookie named with either prefix only when it is
-        # Secure, and a __Host- one only without a Domain; it matches the
-        # prefixes without regard to case (serving.auth.cookies).
+        # The gateway gives the session cookie its prefix itself
+        # (serving.auth.cookies.session_cookie_name). One written here asks
+        # for at least its protection, so one the deployment cannot give is
+        # refused rather than dropped: a browser keeps a cookie named with
+        # either prefix only when it is Secure, and a __Host- one only without
+        # a Domain. Browsers match the prefixes without regard to case.
         session_cookie = self.refresh_token_cookie_name.lower()
         if session_cookie.startswith(("__host-", "__secure-")) and not self.cookie_secure:
             broken["A __Host- or __Secure- REFRESH_TOKEN_COOKIE_NAME requires COOKIE_SECURE"] = (

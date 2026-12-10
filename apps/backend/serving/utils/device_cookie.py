@@ -41,8 +41,14 @@ next sign-in.
 Another host of the site can set a cookie under this one's name, which the
 browser then sends beside its own. Its entries do not verify, so it cannot
 make a browser recognized, but a copy read in place of the browser's own
-would hide the browser's entries. So the entries of every copy are read, and
-a sign-in expires the copies before it sets the cookie anew.
+would hide the browser's entries. So the entries of each copy are read
+(:func:`~serving.auth.cookies.copies_to_act_on`), and a sign-in expires the
+copies it can reach before it sets the cookie anew. What a sign-in cannot do
+is tell that host's entries from those of the browser's other accounts, which
+verify only against identifiers it does not have: it keeps both, newest first,
+so the other host's can take the places of the browser's own in the new
+cookie, and those accounts then sign in from the browser under the shared
+limits until each signs in again.
 """
 
 from __future__ import annotations

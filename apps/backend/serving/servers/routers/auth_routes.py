@@ -784,7 +784,7 @@ async def logout_all(
             )
             if session_row:
                 await op_store.revoke_session(session_row["id"])
-    delete_refresh_token_cookie(response)
+    clear_session_cookie(request, response)
     return LogoutResponse(message="Logged out of all accounts")
 
 

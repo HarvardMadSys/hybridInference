@@ -14,12 +14,15 @@ from serving.auth.cookies import (
     MAX_PATHS,
     SECURE_PREFIX,
     CookieScope,
+    cookie_stem,
     cookie_values,
     copies_to_act_on,
     expire_every_copy,
     gateway_cookie_scope,
+    legacy_session_cookie_names,
     only_cookie,
     prefix_of,
+    session_cookie_name,
     unprefixed,
 )
 from serving.config.settings import get_settings
@@ -244,3 +247,58 @@ def test_a_gateway_cookie_takes_the_strongest_prefix_the_settings_allow(
     monkeypatch.setattr(get_settings(), "cookie_domain", domain)
 
     assert gateway_cookie_scope("/auth/sso") == expected
+
+
+@pytest.mark.parametrize(
+    ("configured", "secure", "domain", "name", "legacy"),
+    [
+        # The default, behind HTTPS: a name no other host can set, whatever the
+        # setting says; the browser's cookie under the old one is never read.
+        ("refresh_token", True, None, "__Host-refresh_token", ["refresh_token"]),
+        (
+            "__Secure-refresh_token",
+            True,
+            None,
+            "__Host-refresh_token",
+            [
+                "__Secure-refresh_token",
+                "refresh_token",
+            ],
+        ),
+        ("__Host-refresh_token", True, None, "__Host-refresh_token", ["refresh_token"]),
+        (
+            "__host-campus_session",
+            True,
+            None,
+            "__Host-campus_session",
+            [
+                "__host-campus_session",
+                "campus_session",
+            ],
+        ),
+        # Shared with the hosts under COOKIE_DOMAIN, which can all set it.
+        ("refresh_token", True, "example.org", "__Secure-refresh_token", ["refresh_token"]),
+        (
+            "__Secure-refresh_token",
+            True,
+            "example.org",
+            "__Secure-refresh_token",
+            [
+                "refresh_token",
+            ],
+        ),
+        # Over plain HTTP a browser accepts no prefix: the name is the setting's.
+        ("refresh_token", False, None, "refresh_token", []),
+        ("hybridinference_example_refresh", False, None, "hybridinference_example_refresh", []),
+    ],
+)
+def test_the_session_cookie_takes_the_strongest_prefix_the_settings_allow(
+    monkeypatch, configured, secure, domain, name, legacy
+):
+    monkeypatch.setattr(get_settings(), "refresh_token_cookie_name", configured)
+    monkeypatch.setattr(get_settings(), "cookie_secure", secure)
+    monkeypatch.setattr(get_settings(), "cookie_domain", domain)
+
+    assert session_cookie_name() == name
+    assert cookie_stem() == unprefixed(configured)
+    assert legacy_session_cookie_names() == legacy

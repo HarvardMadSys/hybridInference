@@ -135,14 +135,18 @@ ports on another interface. The console forwards API routes, so exposing it
 exposes them too. Configure TLS and network access, and follow
 [Trusted Proxies and Client IPs](docs/developer/trusted-proxies-and-client-ips.md)
 before trusting forwarded client addresses for rate limiting and abuse blocking.
-Every other host of the site can set cookies the console's browsers then send:
-name the session cookie `__Host-refresh_token` and send HSTS with
-`includeSubDomains`, as
+Every other host of the site can set cookies the console's browsers then send.
+Behind HTTPS without `COOKIE_DOMAIN` the gateway names the session cookie
+`__Host-refresh_token`, which no other host can set. With `COOKIE_DOMAIN`, or
+over plain HTTP, another host can still sign a browser out, and sign a browser
+that holds no session in to an account of its choosing. Send HSTS with
+`includeSubDomains` either way, as
 [Cookies another host can set](docs/developer/deployment.md#cookies-another-host-can-set)
 describes. The gateway refuses a sign-in request that can change something
 when a page of another origin sent it, as
 [Sign-in requests from other pages](docs/developer/deployment.md#sign-in-requests-from-other-pages)
-describes.
+describes; the pages of the apps the console relays on its own origin
+(`/agents`, `/pgadmin`) are not of another origin.
 
 The API allows credentials from the browser origins in `CORS_ALLOWED_ORIGINS`:
 a page on one of them can read what a signed-in browser is sent, so list only

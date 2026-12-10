@@ -1,15 +1,55 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { scopeProxiedSetCookie, withoutConsoleSession } from './consoleSessionCookie';
+import {
+  consoleSessionCookieNames,
+  scopeProxiedSetCookie,
+  withoutConsoleSession,
+} from './consoleSessionCookie';
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+// The gateway gives the session cookie the strongest prefix its own cookie
+// settings allow (serving/auth/cookies.py), which the console cannot see.
+describe('consoleSessionCookieNames', () => {
+  it('lists the session cookie under every prefix the gateway may give it', () => {
+    expect(consoleSessionCookieNames()).toEqual(
+      new Set(['refresh_token', '__Host-refresh_token', '__Secure-refresh_token']),
+    );
+  });
+
+  it("lists the configured name as written, and its stem's every spelling", () => {
+    vi.stubEnv('REFRESH_TOKEN_COOKIE_NAME', '__secure-campus_session');
+
+    expect(consoleSessionCookieNames()).toEqual(
+      new Set([
+        '__secure-campus_session',
+        'campus_session',
+        '__Host-campus_session',
+        '__Secure-campus_session',
+        'refresh_token',
+        '__Host-refresh_token',
+        '__Secure-refresh_token',
+      ]),
+    );
+  });
 });
 
 describe('withoutConsoleSession', () => {
   it('drops the session cookie and keeps the rest', () => {
     expect(withoutConsoleSession('refresh_token=s; pga4_session=p')).toBe('pga4_session=p');
     expect(withoutConsoleSession('refresh_token=s')).toBeNull();
+  });
+
+  it('drops the session cookie under the prefix the gateway gave it', () => {
+    expect(withoutConsoleSession('__Host-refresh_token=s; pga4_session=p')).toBe('pga4_session=p');
+    expect(withoutConsoleSession('__Secure-refresh_token=s; agent=a')).toBe('agent=a');
+
+    vi.stubEnv('REFRESH_TOKEN_COOKIE_NAME', 'campus_session');
+    expect(withoutConsoleSession('__Host-campus_session=s; refresh_token=t; agent=a')).toBe(
+      'agent=a',
+    );
   });
 });
 
@@ -23,6 +63,9 @@ describe('scopeProxiedSetCookie', () => {
       'refresh_token_device=x; Path=/auth',
       'hi_locale=zh-CN; Path=/',
       'refresh_token=; Max-Age=0; Path=/',
+      '__Host-refresh_token=attacker; Path=/; Secure',
+      '__host-REFRESH_TOKEN=attacker; Path=/; Secure',
+      '__Secure-refresh_token=attacker; Path=/; Secure',
     ]) {
       expect(scopeProxiedSetCookie(cookie, '/pgadmin'), cookie).toBeNull();
     }

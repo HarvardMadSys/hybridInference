@@ -98,34 +98,61 @@ A browser sends the console every cookie set for the console's host and for
 each domain above it. Any other host of the same site, such as a staging
 deployment or a documentation host, can set a cookie for the whole site, and so
 can anyone who answers one of the browser's plain-HTTP requests. The browser
-then sends that cookie beside the console's own.
+then sends that cookie beside the console's own, or alone when it holds none of
+its own.
 
-The gateway never chooses between two copies of its session cookie. A request
-that carries it more than once is answered with a 401 whose `error.type` is
-`session_cookie_repeated`, and every copy that reached the request is expired,
-so the browser signs in again from a clean slate. A sign-in from such a browser
-starts a browser session of its own.
+The gateway names the session cookie after `REFRESH_TOKEN_COOKIE_NAME`
+(`refresh_token` unless you set it) with the strongest prefix the cookie
+settings allow:
 
-That still lets another host sign a browser out. To keep other hosts from
-setting the session cookie at all, give it the `__Host-` prefix in `.env`:
+| Settings | Session cookie | Who else can set it |
+|---|---|---|
+| `COOKIE_SECURE` on, `COOKIE_DOMAIN` empty (the default) | `__Host-refresh_token` | Nobody: a browser accepts a `__Host-` cookie only from its own host, over HTTPS, on `/` and without a `Domain` |
+| `COOKIE_SECURE` on, `COOKIE_DOMAIN` set | `__Secure-refresh_token`, for that domain | Every host of the site, over HTTPS |
+| `COOKIE_SECURE` off | `refresh_token` | Every host of the site, and anyone who answers a plain-HTTP request |
 
-```bash
-REFRESH_TOKEN_COOKIE_NAME=__Host-refresh_token
-```
+Compose passes the setting to the console too, which keeps the cookie, under
+each of these names, from the apps it relays. A prefix written in the setting
+asks for at least its protection: the gateway refuses to start with a `__Host-`
+name unless `COOKIE_SECURE` is on and `COOKIE_DOMAIN` is empty, and with a
+`__Secure-` name unless `COOKIE_SECURE` is on.
 
-A browser accepts a `__Host-` cookie only from the host it belongs to, over
-HTTPS, on `/` and without a `Domain`. Compose passes the name to the console
-too. The gateway refuses to start with a `__Host-` name unless `COOKIE_SECURE`
-is on and `COOKIE_DOMAIN` is empty, and with a `__Secure-` name unless
-`COOKIE_SECURE` is on. Renaming the cookie signs every browser out once. The
-default stays `refresh_token`, so an upgrade signs nobody out. The device
-cookie (see [The first admin account](#the-first-admin-account)) keeps its name
-without the prefix, because it lives on `/auth`, a path `__Host-` forbids.
+**Upgrading signs every browser out once where the name changes**, as it does
+for the default `refresh_token` behind HTTPS: earlier releases named the cookie
+exactly as the setting did. The gateway never reads the cookie under its old
+name, which another host can set; the browser's next sign-in, or signing out,
+expires it. A setting written with `__Secure-` also renames the device cookie,
+from `__Secure-<name>_device` to `<name>_device`, so its browsers sign in once
+without the device entries they held.
 
-Single sign-on's cookies take a prefix of their own, whatever the session
-cookie is called: `__Host-` behind HTTPS without `COOKIE_DOMAIN`, and
-`__Secure-` with it, which every host under that domain can set. See step 6 of
-[Connect a provider](sso.md#connect-a-provider).
+Where the name is not `__Host-`, the gateway never chooses between two copies of
+the session cookie. A request that carries it more than once is answered with a
+401 whose `error.type` is `session_cookie_repeated`, and every copy that reached
+the request is expired, so the browser signs in again from a clean slate; a
+sign-in from such a browser starts a browser session of its own. That still
+lets another host:
+
+- sign any browser out, by setting a second copy;
+- sign a browser that holds no session cookie in to an account of the other
+  host's choice, by setting the only copy: a browser that never signed in, one
+  that signed out, or one just answered with that 401. The console then shows
+  that account, and what the user does there, an API key created or a request
+  sent, happens in it.
+
+Nor can the gateway expire a copy set `Partitioned`, or one set without a name
+whose value starts with the cookie's name and `=`: a browser replaces neither
+with the cookie the gateway sets. Current browsers let no other host set either
+under a `__Host-` name.
+
+The device cookie (see [The first admin account](#the-first-admin-account))
+lives on `/auth`, a path `__Host-` forbids, so its name has no prefix and
+another host can set it as well. Its entries are signed: a copy cannot make a
+browser recognized, but its entries can take the place of the browser's own
+when the browser next signs in, and the browser's other accounts then sign in
+from it under the shared limits.
+
+Single sign-on's cookies take the same prefix as the session cookie; see step 6
+of [Connect a provider](sso.md#connect-a-provider).
 
 ### Sign-in requests from other pages
 
@@ -150,6 +177,11 @@ gateway logs the `Origin` it refused. The console relays both headers as the
 browser sent them, so its own pages pass. A console that calls the gateway on
 another host (`NEXT_PUBLIC_API_BASE`) passes when its address is `FRONTEND_URL`
 or is in `CORS_ALLOWED_ORIGINS`, which its requests need anyway.
+
+The pages of the apps the console relays on its own origin, `/agents` and
+`/pgadmin`, pass as well: their requests are `same-origin`, and the guard
+cannot tell them from the console's. The guard covers `/auth` alone; those apps
+rely on their own protection against requests from other pages.
 
 ### Splitting inference traffic at the entry
 

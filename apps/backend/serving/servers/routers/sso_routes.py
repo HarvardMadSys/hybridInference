@@ -38,12 +38,12 @@ from serving.audit import AuditActor, AuditTarget
 from serving.auth import oidc, sso_accounts
 from serving.auth.browser_sessions import prepare_sign_in
 from serving.auth.cookies import (
+    cookie_stem,
     cookie_values,
     copies_to_act_on,
     expire_every_copy,
     gateway_cookie_scope,
     only_cookie,
-    unprefixed,
 )
 from serving.auth.request_origin import require_console_origin
 from serving.config import sso as sso_config
@@ -99,14 +99,12 @@ _LOGIN_PAGE = "/login"
 
 
 def _cookie_name(suffix: str) -> str:
-    """A cookie of these routes: the session cookie's name, its prefix replaced by theirs.
+    """A cookie of these routes: the session cookie's stem and *suffix*, with their prefix.
 
     ``__Host-``, ``__Secure-`` or none, as :func:`gateway_cookie_scope` finds
-    the deployment allows; the session cookie's own prefix may need a path or
-    a domain these cookies do not have.
+    the deployment allows, the same prefix the session cookie gets.
     """
-    stem = unprefixed(get_settings().refresh_token_cookie_name)
-    return f"{gateway_cookie_scope(_COOKIE_PATH).prefix}{stem}_{suffix}"
+    return f"{gateway_cookie_scope(_COOKIE_PATH).prefix}{cookie_stem()}_{suffix}"
 
 
 def _flow_cookie(purpose: str) -> str:
