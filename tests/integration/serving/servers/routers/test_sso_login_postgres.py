@@ -194,6 +194,20 @@ async def test_a_first_sign_in_creates_the_account_and_signs_it_in(
     }
 
 
+async def test_a_name_the_database_cannot_store_does_not_stop_a_first_sign_in(
+    browser, idp, sso, store
+):
+    # The ID token is JSON: a "\ud800" escape in its name claim decodes to a
+    # lone surrogate, which PostgreSQL cannot store. The account was not
+    # created, and the callback failed with an unhandled error.
+    sso.configure(auto_create=True, require_approval=False)
+
+    response = await _sign_in(browser, idp, name="Al\ud800ice Ex\udfffample")
+
+    assert _location(response)[1]["sso"] == ["complete"]
+    assert (await store.get_user_by_email(EMAIL))["user_name"] == "Alice Example"
+
+
 async def test_a_second_sign_in_uses_the_link_not_the_email(browser, idp, sso, store):
     sso.configure(auto_create=True, require_approval=False)
     await _sign_in(browser, idp)

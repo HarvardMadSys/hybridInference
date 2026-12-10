@@ -126,7 +126,8 @@ let every member in at their first sign-in, set `"auto_create": true` and
 The account's display name is the provider's `name` claim. Characters that
 [no display name may hold](database.md#settings-and-first-run-setup) are
 cleaned out rather than refused, so the member still signs in: a tab, a line
-break or another separator becomes a space, the others are dropped, and the
+break or another separator becomes a space, the others are dropped, as is a
+lone surrogate (U+D800 to U+DFFF), which the database cannot store, and the
 name is cut to 50 characters. Only the claim's first 1,000 characters are
 read, and a name shorter than 2 characters once cleaned is not kept.
 

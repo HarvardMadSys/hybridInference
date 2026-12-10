@@ -38,12 +38,17 @@ DISPLAY_NAME_MAX_LENGTH = 50
 # (U+200C, U+200D) that real names and emoji sequences hold.
 _DISPLAY_NAME_REFUSED = r"\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069"
 _REFUSED_CHARACTER = re.compile(f"[{_DISPLAY_NAME_REFUSED}]")
-#: A run of refused characters and spaces (U+0020), matched whole, so a search
-#: never starts inside one and takes time linear in the name's length. Not
-#: `` *[...]+ *``: a search for that restarts at each space of a long run that
-#: no refused character follows and rescans the rest of the run, in time
-#: quadratic in its length.
-_REFUSED_OR_SPACE_RUN = re.compile(f"[ {_DISPLAY_NAME_REFUSED}]+")
+#: Lone surrogates (U+D800-U+DFFF): what a JSON ``\ud800`` escape decodes to,
+#: half of a UTF-16 pair. No UTF-8 text holds one, so PostgreSQL cannot store a
+#: name with one. A name a person chooses never gets that far: pydantic refuses
+#: it while checking the name's length (``string_unicode``, a 422).
+_LONE_SURROGATES = r"\ud800-\udfff"
+#: A run of refused characters, lone surrogates and spaces (U+0020), matched
+#: whole, so a search never starts inside one and takes time linear in the
+#: name's length. Not `` *[...]+ *``: a search for that restarts at each space
+#: of a long run that no refused character follows and rescans the rest of the
+#: run, in time quadratic in its length.
+_REFUSED_OR_SPACE_RUN = re.compile(f"[ {_DISPLAY_NAME_REFUSED}{_LONE_SURROGATES}]+")
 #: How many characters of a provider's name are read. A display name keeps
 #: ``DISPLAY_NAME_MAX_LENGTH``, far fewer; reading no further bounds the time
 #: a name of any length takes to clean.
@@ -79,9 +84,9 @@ UserName = Annotated[
 
 
 def _clean_run(run: re.Match[str]) -> str:
-    # Spaces alone are the name's own. A run with a refused character in it
-    # becomes one space when it holds whitespace, so the words it separated
-    # stay apart, and nothing otherwise.
+    # Spaces alone are the name's own. A run with a refused character or a
+    # lone surrogate in it becomes one space when it holds whitespace, so the
+    # words it separated stay apart, and nothing otherwise.
     text = run.group()
     if not text.strip(" "):
         return text
@@ -94,7 +99,8 @@ def display_name_from_provider(value: str | None) -> str | None:
     Cleaned, never refused, so a sign-in does not fail over the provider's
     data. Only the first ``_PROVIDER_NAME_READ_LENGTH`` characters are read:
     this runs on the event loop of a sign-in, in time linear in what it reads.
-    A run of the characters :func:`check_display_name` refuses, together with
+    A run of the characters :func:`check_display_name` refuses and of lone
+    surrogates (U+D800-U+DFFF, which no database can store), together with
     the spaces around it, becomes one space when it holds whitespace (a space,
     a tab, a line break or another separator) and is dropped otherwise; runs
     with only spaces between them count as one. The result is trimmed and cut

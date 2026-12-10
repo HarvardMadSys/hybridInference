@@ -385,6 +385,9 @@ async def test_a_first_sign_in_without_approval_signs_straight_in(store):
     [
         ("Mallory\nUser ID: 01TRUSTED\tadmin", "Mallory User ID: 01TRUSTED admin"),
         ("Al\x00ice\u202e Example", "Alice Example"),
+        # Lone surrogates, from JSON "\ud800" escapes in the claim: the
+        # database cannot store one, so the account would not be created.
+        ("Al\ud800ice Ex\udfffample", "Alice Example"),
         ("A" * 80, "A" * 50),
         ("\x01\u2028\x02", None),
     ],
