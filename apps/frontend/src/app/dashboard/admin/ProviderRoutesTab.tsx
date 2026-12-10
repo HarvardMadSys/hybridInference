@@ -3042,13 +3042,13 @@ export function ProviderRoutesTab() {
                 catalogRouter
                   ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
                   : [
-                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'Nimbus (catalog)' }] : []),
+                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'Nimbus' }] : []),
                       { value: 'routewise', label: STRATEGY_LABELS.routewise },
                       { value: 'fixed', label: STRATEGY_LABELS.fixed },
                     ]
               }
               size="lg"
-              className={`mt-1 ${catalogRouter || canSelectNimbus ? 'w-44' : 'w-32'} font-medium ${
+              className={`mt-1 ${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
                 strategyChanged ? '!border-amber-400' : ''
               }`}
             />

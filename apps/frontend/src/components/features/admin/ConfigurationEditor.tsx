@@ -67,6 +67,7 @@ import {
   type DraftVersions,
 } from '@/components/features/configuration/draftVersions';
 import { ADMIN_SETTINGS_PATH } from '@/components/features/configuration/paths';
+import { defaultRouterOf } from '@/components/features/configuration/routingPolicy';
 import {
   ManualRestartHint,
   RestartBackendButton,
@@ -76,6 +77,7 @@ import {
   applicableEntries,
   buildPatch,
   categoryOf as categoryOfGroup,
+  currentInput,
   errorForKey,
   groupEntries,
   isDirty,
@@ -1327,6 +1329,10 @@ export function ConfigCategorySection({
   const channelFirst = channel !== null && !channelOneTime;
   const oneTimeHeading =
     (everyday.length > 0 || channelFirst) && (oneTime.length > 0 || channelOneTime);
+  const routingPolicyEntry = editor.config?.entries.find((item) => item.key === 'ROUTING_POLICY');
+  const defaultRouter = routingPolicyEntry
+    ? defaultRouterOf(String(currentInput(routingPolicyEntry, drafts.ROUTING_POLICY)))
+    : undefined;
   const field = (entry: ConfigEntry) => {
     // A plain name, where the page gives one, with the variable's name beside it.
     const label = editor.labelOf?.(entry);
@@ -1345,6 +1351,7 @@ export function ConfigCategorySection({
         resetPending={Boolean(pendingResets[entry.key])}
         markSecretPending={Boolean(pendingSecrets[entry.key])}
         disabled={busy}
+        defaultRouter={entry.key === 'MODEL_CATALOG' ? defaultRouter : undefined}
       />
     );
   };

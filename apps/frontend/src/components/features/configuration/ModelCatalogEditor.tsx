@@ -24,6 +24,7 @@ import {
 } from './documentFields';
 import {
   ADAPTER_KINDS,
+  ADMISSIONS,
   DEPLOYMENT_TYPES,
   MODEL_TYPES,
   ROUTERS,
@@ -32,11 +33,14 @@ import {
   catalogText,
   catalogWithModels,
   duplicateModel,
+  effectiveRouter,
   listAt,
   modelProblems,
   namedInRefusal,
   newModel,
   newRoute,
+  nimbusCloudMaxInputTokens,
+  nimbusCloudTtft,
   otherRouteKeys,
   parseCatalog,
   parseList,
@@ -47,8 +51,12 @@ import {
   withAdvancedKeys,
   withExplicitRoutes,
   withKey,
+  withNimbusCloudMaxInputTokens,
+  withNimbusCloudTtftField,
+  withRouter,
 } from './modelCatalog';
 import { NOT_A_LOGIN_FIELD } from './notALoginField';
+import { POLICY_DEFAULTS } from './routingPolicy';
 
 type View = 'models' | 'json';
 
@@ -93,6 +101,7 @@ export function ModelCatalogEditor({
   describedBy,
   serverError,
   disabled = false,
+  defaultRouter = POLICY_DEFAULTS.default_router,
 }: {
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
@@ -103,6 +112,8 @@ export function ModelCatalogEditor({
   describedBy?: string;
   serverError?: string;
   disabled?: boolean;
+  /** Resolved gateway `default_router` from `ROUTING_POLICY`, used for models that omit `router`. */
+  defaultRouter?: string;
 }) {
   const text = String(currentInput(entry, draft));
   const catalog = useMemo(() => parseCatalog(text), [text]);
@@ -154,6 +165,7 @@ export function ModelCatalogEditor({
           describedBy={describedBy}
           serverError={serverError}
           disabled={disabled}
+          defaultRouter={defaultRouter}
         />
       ) : (
         json
@@ -170,6 +182,7 @@ function CatalogForm({
   describedBy,
   serverError,
   disabled,
+  defaultRouter,
 }: {
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
@@ -178,6 +191,7 @@ function CatalogForm({
   describedBy?: string;
   serverError?: string;
   disabled: boolean;
+  defaultRouter: string;
 }) {
   const listId = useId();
   const savedText = String(currentInput(entry, undefined));
@@ -222,13 +236,13 @@ function CatalogForm({
   const [search, setSearch] = useState('');
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
 
-  const problems = useMemo(() => modelProblems(models), [models]);
+  const problems = useMemo(() => modelProblems(models, defaultRouter), [models, defaultRouter]);
   const saved = useMemo(() => parseDocument(savedText), [savedText]);
 
   /** Report the catalog these models make, with every complaint the form has. */
   const commit = (next: JsonObject[], uids: string[], errors: Record<string, string>) => {
     const document = catalogWithModels(catalog, next);
-    const formProblems = Object.values(modelProblems(next)).flat();
+    const formProblems = Object.values(modelProblems(next, defaultRouter)).flat();
     const fieldProblems = Object.values(errors);
     const all = [...formProblems, ...fieldProblems];
     let nextDraft: ConfigDraft | undefined;
@@ -251,12 +265,22 @@ function CatalogForm({
     onChange(entry.key, nextDraft);
   };
 
-  const setModel = (index: number, model: JsonObject) =>
+  const setModel = (index: number, model: JsonObject, dropErrorPrefixes?: readonly string[]) => {
+    let errors = current.errors;
+    if (dropErrorPrefixes && dropErrorPrefixes.length > 0) {
+      const uid = current.uids[index];
+      errors = Object.fromEntries(
+        Object.entries(current.errors).filter(
+          ([key]) => !dropErrorPrefixes.some((prefix) => key.startsWith(`${uid}:${prefix}`)),
+        ),
+      );
+    }
     commit(
       models.map((item, i) => (i === index ? model : item)),
       current.uids,
-      current.errors,
+      errors,
     );
+  };
 
   const setFieldError = (key: string, error: string | null) => {
     const errors = { ...current.errors };
@@ -400,9 +424,10 @@ function CatalogForm({
                 .map(([, message]) => message)}
               refused={namedInRefusal(serverError, id)}
               kindsListId={`${listId}-kinds`}
+              defaultRouter={defaultRouter}
               confirmingRemove={confirmRemove === uid}
               onToggle={() => toggle(uid)}
-              onChange={(next) => setModel(index, next)}
+              onChange={(next, dropErrorPrefixes) => setModel(index, next, dropErrorPrefixes)}
               onFieldError={(field, error) => setFieldError(`${uid}:${field}`, error)}
               onMove={(by) => move(index, by)}
               onDuplicate={() => duplicate(index)}
@@ -437,6 +462,7 @@ function ModelCard({
   fieldErrors,
   refused,
   kindsListId,
+  defaultRouter,
   confirmingRemove,
   onToggle,
   onChange,
@@ -457,9 +483,10 @@ function ModelCard({
   fieldErrors: string[];
   refused: boolean;
   kindsListId: string;
+  defaultRouter: string;
   confirmingRemove: boolean;
   onToggle: () => void;
-  onChange: (model: JsonObject) => void;
+  onChange: (model: JsonObject, dropErrorPrefixes?: readonly string[]) => void;
   onFieldError: (field: string, error: string | null) => void;
   onMove: (by: -1 | 1) => void;
   onDuplicate: () => void;
@@ -473,7 +500,10 @@ function ModelCard({
   const provider = stringAt(model, 'provider');
   const routes = routesOf(model);
   const context = shortTokens(model.context_length);
-  const router = stringAt(model, 'router');
+  const explicitRouter = stringAt(model, 'router');
+  const router = effectiveRouter(model, defaultRouter);
+  const cloudTtft = nimbusCloudTtft(model);
+  const cloudMaxInputTokens = nimbusCloudMaxInputTokens(model);
   const issues = [...problems, ...fieldErrors];
   const flagged = issues.length > 0 || refused;
   const set = (key: string, value: JsonValue | undefined) => onChange(withKey(model, key, value));
@@ -688,16 +718,88 @@ function ModelCard({
 
           <section>
             <h4 className={SECTION_TITLE}>Routing</h4>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <SelectInput
                 id={fid('router')}
                 label="Router"
-                value={router}
+                value={explicitRouter}
                 options={ROUTERS}
-                defaultLabel="Gateway default"
-                hint="Its parameters (router_params) are under Advanced."
-                onChange={(value) => setText('router', value)}
+                defaultLabel={`Gateway default (${defaultRouter})`}
+                hint={
+                  router === 'nimbus'
+                    ? 'RouteWise sub-parameters (router_params.routewise) stay under Advanced.'
+                    : 'Extra router parameters (router_params), if any, are under Advanced.'
+                }
+                onChange={(value) => {
+                  const nextEffective = value || defaultRouter;
+                  onChange(
+                    withRouter(model, value, defaultRouter),
+                    nextEffective === 'nimbus' ? undefined : ['nimbus-'],
+                  );
+                }}
               />
+              {router === 'nimbus' ? (
+                <>
+                  <BufferedInput
+                    key={bufferKey('nimbus-cloud-ttft-fixed')}
+                    id={fid('nimbus-cloud-ttft-fixed')}
+                    label="Cloud TTFT fixed (ms)"
+                    numeric
+                    value={cloudTtft.fixed_ms}
+                    format={(value) => (value === undefined || value === null ? '' : String(value))}
+                    parse={(text) => parseNumberField(text, { integer: false, min: 0 })}
+                    placeholder="250"
+                    hint="Fixed cloud first-token time in ms."
+                    onValue={(value) =>
+                      onChange(withNimbusCloudTtftField(model, 'fixed_ms', value))
+                    }
+                    onError={(error) =>
+                      onFieldError(
+                        'nimbus-cloud-ttft-fixed',
+                        error && `Cloud TTFT fixed (ms): ${error}`,
+                      )
+                    }
+                  />
+                  <BufferedInput
+                    key={bufferKey('nimbus-cloud-ttft-per-token')}
+                    id={fid('nimbus-cloud-ttft-per-token')}
+                    label="Cloud TTFT per token (ms)"
+                    numeric
+                    value={cloudTtft.per_input_token_ms}
+                    format={(value) => (value === undefined || value === null ? '' : String(value))}
+                    parse={(text) => parseNumberField(text, { integer: false, min: 0 })}
+                    placeholder="0.04"
+                    hint="Added cloud first-token time per input token."
+                    onValue={(value) =>
+                      onChange(withNimbusCloudTtftField(model, 'per_input_token_ms', value))
+                    }
+                    onError={(error) =>
+                      onFieldError(
+                        'nimbus-cloud-ttft-per-token',
+                        error && `Cloud TTFT per token (ms): ${error}`,
+                      )
+                    }
+                  />
+                  <BufferedInput
+                    key={bufferKey('nimbus-cloud-max-input')}
+                    id={fid('nimbus-cloud-max-input')}
+                    label="Cloud max input tokens"
+                    numeric
+                    value={cloudMaxInputTokens}
+                    format={(value) => (value === undefined || value === null ? '' : String(value))}
+                    parse={(text) => parseNumberField(text, { integer: true, min: 1 })}
+                    placeholder="No limit"
+                    hint="Optional. Longer prompts never offload to cloud."
+                    onValue={(value) => onChange(withNimbusCloudMaxInputTokens(model, value))}
+                    onError={(error) =>
+                      onFieldError(
+                        'nimbus-cloud-max-input',
+                        error && `Cloud max input tokens: ${error}`,
+                      )
+                    }
+                  />
+                </>
+              ) : null}
             </div>
           </section>
 
@@ -868,6 +970,9 @@ function RoutesSection({
                 {share !== null && routes.length > 1 ? (
                   <span className={CHIP}>{share}% of traffic</span>
                 ) : null}
+                {route.admission === 'nimbus' ? (
+                  <span className={CHIP}>nimbus admission</span>
+                ) : null}
                 {route.optional === true ? <span className={CHIP}>optional</span> : null}
                 <button
                   type="button"
@@ -941,14 +1046,22 @@ function RoutesSection({
                   defaultLabel="Infer from host at boot"
                   onChange={(value) => set('deployment_type', value === '' ? undefined : value)}
                 />
-                <div className="flex items-end pb-1.5">
-                  <Checkbox
-                    id={`${rid}-optional`}
-                    label="Optional: skip if its key is unset"
-                    checked={route.optional === true}
-                    onChange={(on) => set('optional', on ? true : undefined)}
-                  />
-                </div>
+                <SelectInput
+                  id={`${rid}-admission`}
+                  label="Admission"
+                  value={stringAt(route, 'admission')}
+                  options={ADMISSIONS}
+                  defaultLabel="None"
+                  onChange={(value) => set('admission', value === '' ? undefined : value)}
+                />
+              </div>
+              <div className="mt-2.5">
+                <Checkbox
+                  id={`${rid}-optional`}
+                  label="Optional: skip if its key is unset"
+                  checked={route.optional === true}
+                  onChange={(on) => set('optional', on ? true : undefined)}
+                />
               </div>
               {others.length > 0 ? (
                 <p className={HINT}>
@@ -1205,7 +1318,7 @@ function SelectInput({
   label: string;
   value: string;
   options: readonly string[];
-  defaultLabel: string;
+  defaultLabel?: string;
   hint?: string;
   onChange: (value: string) => void;
 }) {
@@ -1220,7 +1333,7 @@ function SelectInput({
         id={id}
         value={value}
         options={[
-          { value: '', label: defaultLabel },
+          ...(defaultLabel !== undefined ? [{ value: '', label: defaultLabel }] : []),
           ...all.map((option) => ({ value: option, label: option })),
         ]}
         onValueChange={onChange}

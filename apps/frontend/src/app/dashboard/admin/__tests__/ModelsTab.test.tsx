@@ -400,4 +400,25 @@ describe('Admin → Routing → Models', () => {
     expect(confirm).toHaveBeenCalledTimes(1);
     confirm.mockRestore();
   });
+
+  it('shows the gateway default router from ROUTING_POLICY for catalog models that omit router', async () => {
+    const base = config();
+    vi.mocked(getConfig).mockResolvedValueOnce({
+      ...base,
+      entries: [
+        ...base.entries,
+        entry({
+          key: 'ROUTING_POLICY',
+          category: 'application',
+          type: 'text',
+          value: JSON.stringify({ default_router: 'routewise' }),
+          document: true,
+        }),
+      ],
+    });
+    await renderModels();
+
+    const catalog = within(screen.getByRole('group', { name: 'MODEL_CATALOG' }));
+    expect(catalog.getByLabelText('Router')).toHaveTextContent('Gateway default (routewise)');
+  });
 });

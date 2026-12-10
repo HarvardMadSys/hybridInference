@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import {
   EMPTY_FORM,
+  defaultRouterOf,
   flaggedBy,
   policyForm,
   policyFromForm,
   policySummary,
+  routerLabel,
   routerOptions,
 } from './routingPolicy';
 
@@ -125,6 +127,18 @@ describe('routerOptions', () => {
   it('offers the known routers, and a stored name that is none of them', () => {
     expect(routerOptions('')).toEqual(['fixed', 'routewise']);
     expect(routerOptions('greedy')).toEqual(['fixed', 'routewise', 'greedy']);
+    expect(routerOptions('nimbus')).toEqual(['fixed', 'routewise', 'nimbus']);
+    expect(routerLabel('nimbus')).toBe('Nimbus');
+  });
+});
+
+describe('defaultRouterOf', () => {
+  it('resolves the configured default router and falls back to fixed', () => {
+    expect(defaultRouterOf('')).toBe('fixed');
+    expect(defaultRouterOf('{}')).toBe('fixed');
+    expect(defaultRouterOf('{"default_router": "routewise"}')).toBe('routewise');
+    expect(defaultRouterOf('{"default_router": "  "}')).toBe('fixed');
+    expect(defaultRouterOf('not json')).toBe('fixed');
   });
 });
 

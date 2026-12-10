@@ -116,6 +116,7 @@ export function ConfigEntryField({
   resetPending = false,
   markSecretPending = false,
   disabled = false,
+  defaultRouter,
 }: {
   entry: ConfigEntry;
   label?: string;
@@ -145,6 +146,8 @@ export function ConfigEntryField({
   /** "Mark as secret" is staged: the save marks it. */
   markSecretPending?: boolean;
   disabled?: boolean;
+  /** Resolved gateway `default_router` from `ROUTING_POLICY` (used by `ModelCatalogEditor`). */
+  defaultRouter?: string;
 }) {
   const baseId = useId();
   const controlId = `${baseId}-control`;
@@ -272,24 +275,36 @@ export function ConfigEntryField({
     // So do the routing policy and the site configuration: one card, each
     // value under a readable name, and the site's features as switches.
     const Editor =
-      entry.key === 'MODEL_CATALOG'
-        ? ModelCatalogEditor
-        : entry.key === 'ROUTING_POLICY'
-          ? RoutingPolicyEditor
-          : entry.key === 'SITE_CONFIGURATION'
-            ? SiteConfigurationEditor
-            : DocumentEditor;
+      entry.key === 'ROUTING_POLICY'
+        ? RoutingPolicyEditor
+        : entry.key === 'SITE_CONFIGURATION'
+          ? SiteConfigurationEditor
+          : DocumentEditor;
     control = entry.document ? (
-      <Editor
-        entry={entry}
-        draft={draft}
-        onChange={onChange}
-        json={text}
-        labelId={labelId}
-        describedBy={describedBy}
-        serverError={serverError}
-        disabled={disabled}
-      />
+      entry.key === 'MODEL_CATALOG' ? (
+        <ModelCatalogEditor
+          entry={entry}
+          draft={draft}
+          onChange={onChange}
+          json={text}
+          labelId={labelId}
+          describedBy={describedBy}
+          serverError={serverError}
+          disabled={disabled}
+          defaultRouter={defaultRouter}
+        />
+      ) : (
+        <Editor
+          entry={entry}
+          draft={draft}
+          onChange={onChange}
+          json={text}
+          labelId={labelId}
+          describedBy={describedBy}
+          serverError={serverError}
+          disabled={disabled}
+        />
+      )
     ) : (
       text
     );
