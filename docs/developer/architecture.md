@@ -115,7 +115,12 @@ middlewares. From the outside in:
     `\ud800` escape), before the route has all of it. UTF-8 cannot encode one,
     so the route would fail wherever it next stored, hashed or repeated that
     text. An escaped pair, as JSON writes an emoji, is one character and
-    passes. Batch uploads check their own requests.
+    passes. The `400` has the shape of any HTTP error on its path, even on a
+    route that shapes its other errors itself, and it also replaces the `422`
+    (`string_unicode`) that a field with a length or pattern limit answered
+    before: a client that acts on a `422` should take this `400` as a refused
+    body too. The batch routes and the alert-history ingest check their own
+    bodies and answer in their own contracts.
 
 Never add a middleware that buffers response bodies: it breaks Server-Sent
 Events streaming.

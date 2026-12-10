@@ -14,20 +14,27 @@ than the route does. It joins the chunks the route was handed into one body,
 to judge it whole, only when one of them holds the start of a surrogate escape
 or a surrogate's bytes, or the body is not UTF-8. Before the route has the last
 of a body that holds a lone surrogate anywhere, a key included, it answers 400
-in the envelope every other HTTP error on its path uses. The route is then told
-the client went away, and whatever it answers is discarded, as
-:mod:`~serving.servers.middleware.body_limit` does past its limit. A pair
-written as two escapes, which is how JSON writes an emoji or any other
-character past U+FFFF, decodes to that one character and passes, like all
-other text.
+through the application's ``HTTPException`` handler, so in the shape an
+``HTTPException`` gets on that path: Anthropic's error on the Anthropic
+surfaces, the gateway's error everywhere else. That holds on a route that
+shapes its other errors itself, too, and a field with a length or pattern
+constraint, which pydantic answered with 422 ``string_unicode``, now gets this
+400 instead. The route is then told the client went away, and whatever it
+answers is discarded, as :mod:`~serving.servers.middleware.body_limit` does
+past its limit. A pair written as two escapes, which is how JSON writes an
+emoji or any other character past U+FFFF, decodes to that one character and
+passes, like all other text.
 
 A body is judged as ``json.loads`` decodes it: the routes that read a body
 themselves decode it that way whatever type the request declares, multipart
-included, so the type is not consulted. Only the batch upload routes are not
-judged: they check every request they carry themselves
-(``serving.batch.admission.has_invalid_unicode``) and report one at fault
-without refusing the rest. The Files upload, the gateway's one multipart route,
-is among them.
+included, so the type is not consulted. Only the routes in
+:data:`UNJUDGED_PATHS` are not judged: each checks the text of its body itself
+and answers in its own contract. The batch routes do it with
+``serving.batch.admission.has_invalid_unicode``: an input file upload reports
+each line at fault without refusing the rest, and a batch create refuses its
+whole body with a 400 of its own. The Files upload, the gateway's one
+multipart route, is among them. The alert-history ingest answers a 422 that
+names each event at fault, so that its source drops only those events.
 """
 
 from __future__ import annotations
@@ -79,6 +86,12 @@ _OVERLAP = 3
 #: The encodings ``json`` reads as UTF-8, a byte-order mark aside.
 _UTF8 = frozenset({"utf-8", "utf-8-sig"})
 
+#: The routes whose bodies are not judged here, because each checks the text
+#: of its body itself and answers in its own contract: the batch routes
+#: (:data:`~serving.servers.middleware.body_limit.EXEMPT_PATHS`), and the
+#: alert-history ingest, whose 422 names each event at fault.
+UNJUDGED_PATHS: frozenset[str] = frozenset({*EXEMPT_PATHS, "/internal/alert-history/events"})
+
 
 def holds_lone_surrogate(body: bytes) -> bool:
     r"""Whether *body*, decoded as ``json.loads`` decodes it, holds a lone surrogate.
@@ -113,8 +126,8 @@ def _may_hold_surrogate(data: bytes) -> bool:
 
 
 def _judged(scope: Scope) -> bool:
-    """Whether a request's body is judged: any but a batch upload's."""
-    return _route_path(scope) not in EXEMPT_PATHS
+    """Whether a request's body is judged: any but one of :data:`UNJUDGED_PATHS`."""
+    return _route_path(scope) not in UNJUDGED_PATHS
 
 
 async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:

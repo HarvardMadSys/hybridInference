@@ -28,6 +28,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.body_limit import EXEMPT_PATHS
 from serving.servers.middleware.body_unicode import (
     INVALID_UNICODE_DETAIL,
+    UNJUDGED_PATHS,
     RequestBodyUnicodeMiddleware,
     holds_lone_surrogate,
 )
@@ -268,9 +269,14 @@ async def test_a_body_is_judged_whatever_type_it_declares(content_type: bytes | 
     assert _status(sent) == 400
 
 
+def test_the_routes_that_check_their_own_bodies_are_the_batch_routes_and_the_history_ingest():
+    """Each answers a lone surrogate in its own contract; see their own tests."""
+    assert sorted(UNJUDGED_PATHS) == sorted({*EXEMPT_PATHS, "/internal/alert-history/events"})
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", sorted(EXEMPT_PATHS))
-async def test_the_batch_uploads_are_left_to_check_their_own_requests(path: str) -> None:
+@pytest.mark.parametrize("path", sorted(UNJUDGED_PATHS))
+async def test_the_routes_that_check_their_own_bodies_are_left_to_do_it(path: str) -> None:
     sent = await _send_through(_Reader(), [LONE], path=path)
 
     assert _status(sent) == 200

@@ -53,7 +53,8 @@ text.
 Nor can it store a lone surrogate (U+D800 to U+DFFF without the other half of
 its pair): UTF-8 cannot encode one, and `jsonb` refuses its escape. A request
 body that holds one, as a `\ud800` escape or as raw bytes, gets a 400 before
-its route has all of it; see
+its route has all of it, unless the route checks its body itself, as the batch
+routes and the alert-history ingest do; see
 [the middleware list](architecture.md#1-middleware). An escaped pair, the way
 JSON writes an emoji, is one character and is stored as before.
 

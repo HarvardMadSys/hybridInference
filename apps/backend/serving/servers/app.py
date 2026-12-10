@@ -139,10 +139,12 @@ def create_app() -> FastAPI:
     )
 
     # A request body that holds a lone surrogate, text no UTF-8 can encode, is
-    # refused with 400 before a route has all of it. Registered first, so it is
-    # the innermost middleware: it judges only a body the limit below let
-    # through. It reads no more of a body than the route does and never touches
-    # a response it did not write, so streams are unaffected.
+    # refused with 400 before a route has all of it, except on the routes that
+    # check their own bodies (the batch routes and the alert-history ingest).
+    # Registered first, so it is the innermost middleware: it judges only a
+    # body the limit below let through. It reads no more of a body than the
+    # route does and never touches a response it did not write, so streams are
+    # unaffected.
     app.add_middleware(RequestBodyUnicodeMiddleware)
 
     # Request body limit (REQUEST_MAX_BODY_MB): registered next, inside every
