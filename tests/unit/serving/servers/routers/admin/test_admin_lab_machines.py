@@ -37,8 +37,8 @@ from serving.config.lab_machines import (
     decode_document,
 )
 from serving.servers.deps import AppServices, verify_admin_access
-from serving.servers.registry import register_from_models_text
 from serving.servers.routers.admin import lab_machines, provider_routes, router as admin_router
+from tests.fixtures.model_catalog import register_models_text
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -656,7 +656,7 @@ class _RoutingStore(_SettingsStore):
 def _lab_router(proxy_base: str) -> FixedRouter:
     """A route table with lab-a's catalog route on the proxy at *proxy_base*."""
     router = FixedRouter()
-    register_from_models_text(router, LAB_CATALOG.format(model=LAB_MODEL, base=proxy_base))
+    register_models_text(router, LAB_CATALOG.format(model=LAB_MODEL, base=proxy_base))
     return router
 
 

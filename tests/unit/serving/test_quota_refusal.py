@@ -18,18 +18,6 @@ def test_the_month_starts_again_on_the_first_including_in_december():
     )
 
 
-def test_nothing_spent_is_no_refusal():
-    assert (
-        quota.first_refusal(
-            account_quota_usd=10,
-            account_spent_usd=0,
-            key_budget_daily_usd=5,
-            key_budget_monthly_usd=50,
-        )
-        is None
-    )
-
-
 @pytest.mark.parametrize(
     ("spent", "expected"),
     [

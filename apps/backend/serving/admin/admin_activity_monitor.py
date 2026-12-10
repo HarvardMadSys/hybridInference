@@ -630,8 +630,6 @@ async def _write(
     await insert_audit_row(
         conn,
         columns=audit_columns(
-            admin_ip=None,
-            target_user_id=None,
             actor=AuditActor.system(),
             target=AuditTarget("alert_type", alert_type),
         ),

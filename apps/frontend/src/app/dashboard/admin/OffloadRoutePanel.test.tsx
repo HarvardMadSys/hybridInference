@@ -52,6 +52,9 @@ function route(routeId: string, provider: string): ProviderRoute {
     source: 'yaml',
     updated_at: null,
     updated_by: null,
+    batch_allowed: false,
+    batch_allowed_default: false,
+    batch_allowed_choice: null,
   };
 }
 
@@ -67,6 +70,8 @@ const storedOffload: OffloadRoute = {
   inactive_reason: null,
   updated_at: null,
   updated_by: 'admin@example.com',
+  engine_queue_limit: null,
+  max_input_tokens: null,
 };
 
 const queue = { enabled: true, maxWaitSeconds: 30 };

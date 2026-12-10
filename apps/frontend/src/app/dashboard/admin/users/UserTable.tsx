@@ -455,9 +455,7 @@ export function UserTable(props: UserTableProps) {
         prev && prev.id === userId
           ? {
               ...prev,
-              sso_identities: (prev.sso_identities ?? []).filter(
-                (identity) => identity.id !== identityId,
-              ),
+              sso_identities: prev.sso_identities.filter((identity) => identity.id !== identityId),
             }
           : prev,
       );
@@ -973,6 +971,11 @@ export function UserTable(props: UserTableProps) {
                 usage_alltime_usd: Number(u.usage_alltime_usd),
                 usage_alltime_requests: u.usage_alltime_requests,
                 usage_alltime_tokens: u.usage_alltime_tokens,
+                usage_alltime_prompt_tokens: u.usage_alltime_prompt_tokens,
+                usage_alltime_completion_tokens: u.usage_alltime_completion_tokens,
+                usage_alltime_cache_read_tokens: u.usage_alltime_cache_read_tokens,
+                organization: u.organization,
+                tags: u.tags,
               };
               const isExpanded = expandedId === u.id;
               return (

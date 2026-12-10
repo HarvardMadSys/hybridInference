@@ -666,7 +666,7 @@ function SingleSignOn({
   const password = useRef('');
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
-  const identities = detail.sso_identities ?? [];
+  const identities = detail.sso_identities;
   if (identities.length === 0) return null;
   const account = detail.email || detail.login_name || detail.phone || detail.id;
 
@@ -1050,12 +1050,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
     ['Last login', relTime(detail.last_login_at)],
     ['API key', detail.has_key ? (detail.key_prefix ? `${detail.key_prefix}…` : 'yes') : 'none'],
     ['Email', detail.email ? (detail.email_verified ? 'verified' : 'unverified') : '—'],
-    // A gateway older than two-factor authentication says nothing about it.
-    ...(detail.two_factor_enabled === undefined
-      ? []
-      : ([['Two-factor', detail.two_factor_enabled ? 'on' : 'off']] satisfies Array<
-          [string, string]
-        >)),
+    ['Two-factor', detail.two_factor_enabled ? 'on' : 'off'],
   ];
 
   return (
@@ -1107,7 +1102,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             }
             sub={
               // The account's own quota; its user tags may hold it lower.
-              detail.tag_limits?.quota_daily_cost != null
+              detail.tag_limits.quota_daily_cost != null
                 ? `tags: ≤ ${money.format(Number(detail.tag_limits.quota_daily_cost), {
                     maximumFractionDigits: 2,
                   })}/d`
@@ -1177,8 +1172,8 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             />
           )}
 
-          {/* User tags: a gateway older than the feature reports none. */}
-          {detail.tag_memberships !== undefined && u.status !== 'deleted' && (
+          {/* User tags. */}
+          {u.status !== 'deleted' && (
             <UserTagsSection
               userId={u.id}
               memberships={detail.tag_memberships}

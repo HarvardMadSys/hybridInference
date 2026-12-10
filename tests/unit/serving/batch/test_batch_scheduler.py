@@ -679,15 +679,23 @@ async def test_a_daily_quota_renewing_before_the_recheck_pauses_until_it_renews(
     assert store.pause_reasons[OWNER] == "quota"
 
 
-async def test_a_spent_monthly_quota_pauses_the_owners_batches_and_checks_again_hourly(
-    worker, dispatch, auth
+@pytest.mark.parametrize(
+    "scope",
+    [
+        # Not until next month: an admin who raises the quota sees the batches resume.
+        pytest.param("account", id="monthly-quota"),
+        # Paused as the kind the console already explains.
+        pytest.param("organization", id="organization-limit"),
+    ],
+)
+async def test_a_spent_monthly_limit_pauses_the_owners_batches_and_checks_again_hourly(
+    worker, dispatch, auth, scope
 ):
-    """Not until next month: an admin who raises the quota sees the batches resume."""
     auth.outcome = StoredKeyQuotaExceeded(
         quota_usd=30.0,
         spent_usd=30.0,
         reset_at=datetime.now(UTC) + timedelta(days=20),
-        scope="account",
+        scope=scope,
         window="month",
     )
     store = FakeStore()
@@ -703,33 +711,6 @@ async def test_a_spent_monthly_quota_pauses_the_owners_batches_and_checks_again_
     # The whole account's batches, not one key's.
     assert store.pause_key_hashes[OWNER] is None
     assert before + timedelta(seconds=SLOW.budget_recheck_seconds) <= store.paused[OWNER]
-    assert store.paused[OWNER] <= datetime.now(UTC) + timedelta(seconds=SLOW.budget_recheck_seconds)
-    assert store.count("queued") == 2
-    assert dispatch.calls == []
-
-
-async def test_a_spent_organization_limit_pauses_the_owners_batches_like_its_monthly_quota(
-    worker, dispatch, auth
-):
-    """Every batch of the owner waits, and is checked again within the hour."""
-    auth.outcome = StoredKeyQuotaExceeded(
-        quota_usd=1000.0,
-        spent_usd=1000.0,
-        reset_at=datetime.now(UTC) + timedelta(days=20),
-        scope="organization",
-        window="month",
-    )
-    store = FakeStore()
-    store.add(2)
-    scheduler = worker(store)
-
-    scheduler.start()
-    await until(lambda: OWNER in store.paused)
-    await settle()
-
-    # The kind the console already explains, for the whole account, not one key.
-    assert store.pause_reasons[OWNER] == "monthly_quota"
-    assert store.pause_key_hashes[OWNER] is None
     assert store.paused[OWNER] <= datetime.now(UTC) + timedelta(seconds=SLOW.budget_recheck_seconds)
     assert store.count("queued") == 2
     assert dispatch.calls == []

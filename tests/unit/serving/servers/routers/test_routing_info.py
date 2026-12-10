@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,11 +23,6 @@ def test_pricing_frozen():
     p = Pricing(prompt_price=0.5, completion_price=1.5)
     with pytest.raises(dataclasses.FrozenInstanceError):
         p.prompt_price = 0.0  # type: ignore[misc]
-
-
-def test_strategy_metadata_defaults_to_none():
-    r = RoutingInfo(request_id="abc", model="gpt-4")
-    assert r.strategy_metadata is None
 
 
 def test_routing_info_replace_returns_new_instance():
@@ -255,92 +251,52 @@ def test_merge_adapter_routing_drops_stale_pricing_on_hedge_backup_endpoint_swit
     assert switched.extra["openrouter_provider"] == "Together"
 
 
-def test_status_code_from_exception_status_code_attr():
-    class _E(Exception):
-        status_code = 502
-
-    assert _status_code_from_exception(_E()) == 502
+def _exception(**attributes: object) -> Exception:
+    return type("_E", (Exception,), attributes)()
 
 
-def test_status_code_from_exception_response_status_code():
-    class _Resp:
-        status_code = 503
-
-    class _E(Exception):
-        response = _Resp()
-
-    assert _status_code_from_exception(_E()) == 503
-
-
-def test_status_code_from_exception_response_status():
-    class _Resp:
-        status = 504
-
-    class _E(Exception):
-        response = _Resp()
-
-    assert _status_code_from_exception(_E()) == 504
-
-
-def test_status_code_from_exception_status_attr():
-    class _E(Exception):
-        status = 429
-
-    assert _status_code_from_exception(_E()) == 429
-
-
-def test_status_code_from_exception_code_attr():
-    class _E(Exception):
-        code = 500
-
-    assert _status_code_from_exception(_E()) == 500
+@pytest.mark.parametrize(
+    ("exc", "status"),
+    [
+        pytest.param(_exception(status_code=502), 502, id="status-code-attr"),
+        pytest.param(
+            _exception(response=SimpleNamespace(status_code=503)), 503, id="response-status-code"
+        ),
+        pytest.param(_exception(response=SimpleNamespace(status=504)), 504, id="response-status"),
+        pytest.param(_exception(status=429), 429, id="status-attr"),
+        pytest.param(_exception(code=418), 418, id="code-attr"),
+        pytest.param(RuntimeError("boom"), 500, id="default"),
+        # A None or non-int status_code falls through to the other attributes.
+        pytest.param(
+            _exception(status_code=None, response=SimpleNamespace(status_code=502)),
+            502,
+            id="none-status-code-falls-through",
+        ),
+        pytest.param(
+            _exception(status_code="bad", status=408), 408, id="non-int-status-code-falls-through"
+        ),
+    ],
+)
+def test_status_code_from_exception(exc: Exception, status: int):
+    assert _status_code_from_exception(exc) == status
 
 
-def test_status_code_from_exception_default():
-    assert _status_code_from_exception(RuntimeError("boom")) == 500
-
-
-def test_status_code_from_exception_none_status_code_falls_through():
-    """If status_code is None, fall through to other attributes."""
-
-    class _Resp:
-        status_code = 502
-
-    class _E(Exception):
-        status_code = None
-        response = _Resp()
-
-    assert _status_code_from_exception(_E()) == 502
-
-
-def test_status_code_from_exception_non_int_status_code_falls_through():
-    """If status_code is non-int (e.g., string), fall through."""
-
-    class _E(Exception):
-        status_code = "bad"
-        status = 408
-
-    assert _status_code_from_exception(_E()) == 408
-
-
-def test_provider_for_error_prefers_exc_routing_provider():
-    """The real upstream provider on ``exc._routing`` wins over the sentinel.
-
-    Regression: real-upstream failures (e.g. a kimi 400) were logged with
-    ``provider="router"`` and hidden from the provider-performance aggregations,
-    which exclude ``provider IN ('', 'router')``.
-    """
-    assert _provider_for_error({"provider": "extension_alias"}) == "extension_alias"
-
-
-def test_provider_for_error_keeps_router_sentinel():
-    """A pre-routing failure explicitly tagged ``router`` stays ``router``."""
-    assert _provider_for_error({"provider": "router"}) == "router"
-
-
-def test_provider_for_error_ignores_empty_or_missing_provider():
-    assert _provider_for_error({"base_url": "https://x"}) == "router"
-    assert _provider_for_error({"provider": ""}) == "router"
+@pytest.mark.parametrize(
+    ("exc_routing", "provider"),
+    [
+        # The real upstream provider on ``exc._routing`` wins over the sentinel.
+        # Regression: real-upstream failures (e.g. a kimi 400) were logged with
+        # ``provider="router"`` and hidden from the provider-performance
+        # aggregations, which exclude ``provider IN ('', 'router')``.
+        pytest.param({"provider": "extension_alias"}, "extension_alias", id="routing-provider"),
+        # A pre-routing failure explicitly tagged ``router`` stays ``router``.
+        pytest.param({"provider": "router"}, "router", id="router-sentinel-kept"),
+        pytest.param({"base_url": "https://x"}, "router", id="missing-provider"),
+        pytest.param({"provider": ""}, "router", id="empty-provider"),
+    ],
+)
+def test_provider_for_error(exc_routing: dict, provider: str):
+    assert _provider_for_error(exc_routing) == provider
 
 
 def test_provider_for_error_falls_back_to_live_request_context():

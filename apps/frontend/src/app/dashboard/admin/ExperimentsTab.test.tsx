@@ -87,7 +87,7 @@ describe('ExperimentsTab', () => {
       provider_options: [],
       routes: [makeRoute(SOURCE_MODEL, CANDIDATE_ROUTE)],
     });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {

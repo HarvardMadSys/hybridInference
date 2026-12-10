@@ -2105,12 +2105,10 @@ def _next_utc_midnight() -> datetime:
 
 async def log_admin_action(
     db_logger,
-    admin_ip: str | None = None,
-    action: str | None = None,
-    target_user_id: str | None = None,
+    *,
+    action: str,
     details: dict[str, Any] | None = None,
     success: bool = True,
-    *,
     actor: AuditActor | None = None,
     target: AuditTarget | None = None,
     organization_id: str | None = None,
@@ -2121,17 +2119,13 @@ async def log_admin_action(
     are migrating to pass the store directly; during transition both are
     supported, and both write the same row (``serving.storage.audit_schema``).
 
-    New writers pass *actor* and *target* (see :mod:`serving.audit`) and no
-    *admin_ip* / *target_user_id*: the row's source address comes from the
-    actor, and ``target_user_id`` is set only for a user target. The
-    positional legacy form still works and writes a row whose actor is "not
-    recorded".
+    The row is attributed to *actor* and *target* (see :mod:`serving.audit`):
+    its source address comes from the actor, and ``target_user_id`` is set
+    only for a user target.
 
     Args:
         db_logger: OperationalStore or DatabaseLogger instance
-        admin_ip: Legacy: the value to store raw in ``admin_ip``
         action: Action type (e.g., 'create_key', 'revoke_key')
-        target_user_id: Legacy: the value to store raw in ``target_user_id``
         details: Additional context (will be stored as JSONB)
         success: Whether the action succeeded
         actor: Who acted
@@ -2145,18 +2139,13 @@ async def log_admin_action(
 
     # Use store method if available (new path)
     if hasattr(db_logger, "log_admin_action"):
-        # Named only for a row that has one, so a store written before
-        # organizations existed keeps receiving the call it knows.
-        scope = {"organization_id": organization_id} if organization_id is not None else {}
         await db_logger.log_admin_action(
-            admin_ip=admin_ip,
             action=action,
-            target_user_id=target_user_id,
             details=details,
             success=success,
             actor=actor,
             target=target,
-            **scope,
+            organization_id=organization_id,
         )
         return
 
@@ -2166,13 +2155,7 @@ async def log_admin_action(
 
     from serving.storage.audit_schema import insert_audit_row
 
-    columns = audit_columns(
-        admin_ip=admin_ip,
-        target_user_id=target_user_id,
-        actor=actor,
-        target=target,
-        organization_id=organization_id,
-    )
+    columns = audit_columns(actor=actor, target=target, organization_id=organization_id)
     async with db_logger.pool.acquire() as conn:
         await insert_audit_row(
             conn, columns=columns, action=action, details=details, success=success

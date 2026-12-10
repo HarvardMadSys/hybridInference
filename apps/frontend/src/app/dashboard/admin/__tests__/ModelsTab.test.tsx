@@ -40,14 +40,17 @@ vi.mock('@/lib/api/admin', async () => {
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     })),
     updateModelVisibility: vi.fn(async () => ({
       model_id: 'gpt-4o-mini',
       baseline_required_role: 'free',
       override_required_role: 'internal',
       effective_required_role: 'internal',
+      reserved_for: [],
     })),
     listModelConcurrency: vi.fn(async () => ({
       models: [{ model_id: 'gpt-4o-mini', exempt: false }],
@@ -97,6 +100,15 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -122,6 +134,7 @@ function config(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
         description: 'Model catalog as JSON.',
         one_time: true,
         restart_required: true,
+        apply_mode: 'restart',
         security_relevant: true,
         document: true,
       }),
@@ -146,6 +159,8 @@ function config(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
     pending_restart: [],
     restart_supported: true,
     source_version: v(1),
+    saved_version: null,
+    groups: [],
     ...overrides,
   };
 }
@@ -201,6 +216,7 @@ describe('Admin → Routing → Models', () => {
     expect(sectionTitles()).toEqual([
       'Model catalog',
       'Model Visibility',
+      'Reserved Models',
       'Model Concurrency Limit',
     ]);
     // The catalog, a card per model with its fields laid out as a form.
@@ -337,14 +353,18 @@ describe('Admin → Routing → Models', () => {
     );
   });
 
-  it('keeps the overrides when the backend has no configuration API', async () => {
-    vi.mocked(getConfig).mockRejectedValue(new APIError('HTTP_404', 'Not Found', 404));
+  it('keeps the overrides when the configuration cannot be read', async () => {
+    vi.mocked(getConfig).mockRejectedValue(
+      new APIError('HTTP_500', 'Configuration unavailable', 500),
+    );
     await renderModels();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'does not support database-backed configuration',
-    );
-    expect(sectionTitles()).toEqual(['Model Visibility', 'Model Concurrency Limit']);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Configuration unavailable');
+    expect(sectionTitles()).toEqual([
+      'Model Visibility',
+      'Reserved Models',
+      'Model Concurrency Limit',
+    ]);
   });
 
   it('asks before leaving with an unsaved change, in the catalog or an override', async () => {
@@ -379,24 +399,5 @@ describe('Admin → Routing → Models', () => {
     expect(fireEvent.click(routing)).toBe(false);
     expect(confirm).toHaveBeenCalledTimes(1);
     confirm.mockRestore();
-  });
-
-  it('points to Settings when the backend keeps the catalog with the other documents', async () => {
-    const old = config();
-    vi.mocked(getConfig).mockResolvedValue({
-      ...old,
-      categories: old.categories.filter((category) => category.id !== 'models'),
-      entries: old.entries.map((item) =>
-        item.key === 'MODEL_CATALOG' ? { ...item, category: 'application' } : item,
-      ),
-    });
-    await renderModels();
-
-    expect(await screen.findByText(/This backend lists the model catalog/)).toBeInTheDocument();
-    // The link lands on the documents, opening the Advanced they sit under.
-    expect(
-      screen.getByRole('link', { name: 'Settings → General → Advanced settings' }),
-    ).toHaveAttribute('href', '/dashboard/admin/settings?tab=general#config-application');
-    expect(screen.queryByRole('region', { name: 'Model catalog' })).not.toBeInTheDocument();
   });
 });

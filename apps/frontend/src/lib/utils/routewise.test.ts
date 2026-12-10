@@ -10,6 +10,7 @@ const baseRequest: AdminRecentRequestItem = {
   model_id: 'test-model',
   provider: 'openai',
   timestamp: '2026-05-13T00:00:00.000Z',
+  batch_job_id: null,
   routewise: {
     selected_provider_type: 'on_demand',
     selected_provider: 'anthropic',

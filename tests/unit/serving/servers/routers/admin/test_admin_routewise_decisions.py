@@ -435,18 +435,17 @@ async def test_decisions_bucket_with_only_unattributed_rows_still_appears():
 
 
 @pytest.mark.asyncio
-async def test_decisions_invalid_range_is_422():
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        pytest.param("?model_id=m&range=90d", id="invalid-range"),
+        pytest.param("", id="missing-model-id"),
+    ],
+)
+async def test_decisions_bad_query_is_422(query_string):
     logger, _calls = _make_db_logger()
     async with _build_client(logger) as client:
-        resp = await client.get("/admin/routewise/decisions?model_id=m&range=90d")
-    assert resp.status_code == 422, resp.text
-
-
-@pytest.mark.asyncio
-async def test_decisions_missing_model_id_is_422():
-    logger, _calls = _make_db_logger()
-    async with _build_client(logger) as client:
-        resp = await client.get("/admin/routewise/decisions")
+        resp = await client.get(f"/admin/routewise/decisions{query_string}")
     assert resp.status_code == 422, resp.text
 
 

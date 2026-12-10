@@ -178,34 +178,13 @@ def _fake_session_with_script(script: list):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch):
-    """First post() returns a CM whose __aenter__ raises (stale pooled
-    socket); retry on a fresh CM succeeds and the consumer gets a clean
-    stream with no duplicates."""
-    client = AsyncHTTPClient.shared()
-    body = [b'data: {"x":1}\n\n', b"data: [DONE]\n\n"]
-    ensure, cms = _fake_session_with_script(["disconnect", body])
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
-
-    lines: list[str] = []
-    async for line in client.stream_post("http://example/sse", json={}, mode="sse"):
-        lines.append(line)
-
-    assert len(cms) == 2
-    assert cms[0].entered is True  # __aexit__ is not called when __aenter__ raises
-    assert cms[1].entered is True and cms[1].exited is True
-    assert lines == ['data: {"x":1}', "data: [DONE]"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["reset", "broken_pipe"])
-async def test_stream_post_retries_once_on_stale_socket_reset(monkeypatch, failure):
-    """A stale pooled socket the upstream reset (ECONNRESET) or that we wrote
-    into after a half-close (EPIPE) surfaces as ClientOSError, not a clean
-    ServerDisconnectedError. It happens in the connect phase (before any
-    response byte), so it must retry once on a fresh connection — mirroring
-    the ServerDisconnectedError path — instead of surfacing a spurious 502."""
+@pytest.mark.parametrize("failure", ["disconnect", "reset", "broken_pipe"])
+async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure):
+    """A stale pooled socket fails in the connect phase, before any response
+    byte: as a ServerDisconnectedError, or as a ClientOSError when the upstream
+    reset it (ECONNRESET) or we wrote into it after a half-close (EPIPE). It
+    must retry once on a fresh connection instead of surfacing a spurious 502,
+    and the consumer gets a clean stream with no duplicates."""
     client = AsyncHTTPClient.shared()
     body = [b'data: {"x":1}\n\n', b"data: [DONE]\n\n"]
     ensure, cms = _fake_session_with_script([failure, body])
@@ -216,6 +195,7 @@ async def test_stream_post_retries_once_on_stale_socket_reset(monkeypatch, failu
         lines.append(line)
 
     assert len(cms) == 2  # first attempt failed, retry succeeded
+    assert cms[0].entered is True  # __aexit__ is not called when __aenter__ raises
     assert cms[1].entered is True and cms[1].exited is True
     assert lines == ['data: {"x":1}', "data: [DONE]"]
 
@@ -240,13 +220,20 @@ async def test_stream_post_does_not_retry_on_connect_error(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_stream_post_gives_up_after_two_consecutive_resets(monkeypatch):
-    """If both connect attempts hit a reset, the second error propagates."""
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        pytest.param("disconnect", aiohttp.ServerDisconnectedError, id="disconnects"),
+        pytest.param("reset", aiohttp.ClientOSError, id="resets"),
+    ],
+)
+async def test_stream_post_gives_up_after_two_consecutive_failures(monkeypatch, failure, error):
+    """If both connect attempts hit a stale socket, the second error propagates."""
     client = AsyncHTTPClient.shared()
-    ensure, cms = _fake_session_with_script(["reset", "reset"])
+    ensure, cms = _fake_session_with_script([failure, failure])
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
 
-    with pytest.raises(aiohttp.ClientOSError):
+    with pytest.raises(error):
         async for _ in client.stream_post("http://example/sse", json={}, mode="sse"):
             pass
 
@@ -302,21 +289,6 @@ async def test_stream_post_does_not_retry_after_aenter_succeeds(monkeypatch):
     assert len(cms) == 1  # exactly one connect attempt — no retry
     assert cms[0].entered is True and cms[0].exited is True
     assert received == []  # parser consumed the comment, nothing reached caller
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stream_post_gives_up_after_two_consecutive_disconnects(monkeypatch):
-    """If both connect attempts hit a stale socket, the second error propagates."""
-    client = AsyncHTTPClient.shared()
-    ensure, cms = _fake_session_with_script(["disconnect", "disconnect"])
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
-
-    with pytest.raises(aiohttp.ServerDisconnectedError):
-        async for _ in client.stream_post("http://example/sse", json={}, mode="sse"):
-            pass
-
-    assert len(cms) == 2
 
 
 @pytest.mark.unit

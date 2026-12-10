@@ -28,9 +28,7 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
   const { setup } = useSiteConfig();
   const pathname = usePathname();
   const router = useRouter();
-  // `?.`: a console must tolerate a configuration object built before the key
-  // existed (a test double, or a provider fed an older shape).
-  const redirecting = setup?.required === true && !isSetupPath(pathname);
+  const redirecting = setup.required && !isSetupPath(pathname);
 
   useEffect(() => {
     if (redirecting) router.replace(SETUP_PATH);

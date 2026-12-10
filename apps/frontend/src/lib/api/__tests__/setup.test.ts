@@ -55,15 +55,6 @@ describe('getSetupStatus', () => {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
   });
 
-  it('treats a gateway without the endpoint as nothing to set up', async () => {
-    fetchMock.mockResolvedValueOnce(json({ detail: 'Not Found' }, 404));
-
-    await expect(getSetupStatus()).resolves.toEqual({
-      setup_required: false,
-      database_enabled: false,
-    });
-  });
-
   it('surfaces any other failure', async () => {
     fetchMock.mockResolvedValueOnce(new Response('<html>bad gateway</html>', { status: 502 }));
 

@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.audit import AuditActor
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 _LOCK_SQL = "pg_advisory_xact_lock(hashtext('hybridinference:first-run-setup'))"
@@ -56,7 +57,7 @@ def _admin_kwargs(**overrides: Any) -> dict[str, Any]:
         "marker_key": "setup_completed_at",
         "marker_value": "2026-10-10T12:00:00+00:00",
         "code_key": "setup_code",
-        "admin_ip": "203.0.113.7",
+        "actor": AuditActor.bootstrap("203.0.113.7"),
     }
     kwargs.update(overrides)
     return kwargs

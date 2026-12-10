@@ -34,26 +34,24 @@ def test_serialize_for_audit_handles_decimal_and_datetime():
 
 @pytest.mark.asyncio
 async def test_log_admin_action_writes_entry(monkeypatch):
-    """The legacy positional form still delegates, with no actor recorded."""
+    """The store receives the action, its details and its attribution."""
     store = MagicMock()
     store.log_admin_action = AsyncMock()
 
     await log_admin_action(
         store,
-        admin_ip="10.0.0.1",
         action="create_key",
-        target_user_id="user123",
         details={"quota": 100},
+        target=AuditTarget.user("user123"),
     )
 
     store.log_admin_action.assert_awaited_once_with(
-        admin_ip="10.0.0.1",
         action="create_key",
-        target_user_id="user123",
         details={"quota": 100},
         success=True,
         actor=None,
-        target=None,
+        target=AuditTarget.user("user123"),
+        organization_id=None,
     )
 
 
@@ -70,11 +68,9 @@ async def test_log_admin_action_passes_actor_and_target(monkeypatch):
     kwargs = store.log_admin_action.await_args.kwargs
     assert kwargs["actor"] is actor
     assert kwargs["target"] == AuditTarget.model("m1")
-    assert kwargs["admin_ip"] is None
-    assert kwargs["target_user_id"] is None
 
 
 @pytest.mark.asyncio
 async def test_log_admin_action_no_store(monkeypatch):
     # Should not raise when passed None
-    await log_admin_action(None, admin_ip="0.0.0.0", action="noop")
+    await log_admin_action(None, action="noop")

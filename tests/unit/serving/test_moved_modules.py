@@ -1,30 +1,23 @@
 """The old import paths of serving's moved modules, and what stays at the top.
 
 ``docs/agents/plans/2026-11-29-serving-module-layout.md`` moves the modules at
-the top of ``serving`` into packages. Each old path stays an alias,
-``sys.modules[__name__] = <new module>``, so an import, a patch or a pickle
-through either path reaches the one module object. Because a missed reference
-keeps working, only these tests notice an alias deleted before the plan allows
-it, code growing back at an old path, the repository going back to an old
-name, or a new module at the top of ``serving``.
+the top of ``serving`` into packages, and leaves nothing at an old path: an
+import through it fails. A string patch target or a logger name that still
+says the old path fails silently instead, so these tests notice the repository
+going back to an old name, and a new module at the top of ``serving``.
 """
 
 from __future__ import annotations
 
 import ast
-import importlib
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
-from unittest import mock
-
-import pytest
 
 REPO = Path(__file__).resolve().parents[3]
 PLAN = "docs/agents/plans/2026-11-29-serving-module-layout.md"
 
-#: Old path -> new path. A row goes only with its alias file, once the plan's
-#: conditions for removing that alias hold.
+#: Old path -> new path of every moved module.
 MOVED = {
     # Phase 1: the formats of the inference protocols.
     "serving.openai_chat_serializer": "serving.protocols.openai_chat_serializer",
@@ -67,10 +60,8 @@ TOP_LEVEL = frozenset(
     }
 )
 
-PAIRS = sorted(MOVED.items())
 
-
-def _alias_file(old: str) -> str:
+def _old_file(old: str) -> str:
     return "apps/backend/" + old.replace(".", "/") + ".py"
 
 
@@ -81,45 +72,10 @@ def _tracked(*roots: str) -> list[str]:
     return [name for name in out.decode().split("\0") if name]
 
 
-@pytest.mark.parametrize(("old", "new"), PAIRS)
-def test_an_old_path_is_the_moved_module(old: str, new: str) -> None:
-    module = importlib.import_module(new)
-    assert module.__name__ == new
-    assert importlib.import_module(old) is module
-    # What ``from serving import <leaf>`` runs.
-    parent, _, leaf = old.rpartition(".")
-    assert getattr(__import__(parent, fromlist=[leaf]), leaf) is module
-
-
-@pytest.mark.parametrize(("old", "new"), PAIRS)
-def test_a_patch_through_an_old_path_reaches_the_moved_module(
-    old: str, new: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    module = importlib.import_module(new)
-    monkeypatch.setattr(f"{old}._old_path_probe", "monkeypatched", raising=False)
-    assert module._old_path_probe == "monkeypatched"
-    with mock.patch(f"{old}._old_path_probe", "mocked"):
-        assert module._old_path_probe == "mocked"
-
-
-@pytest.mark.parametrize(("old", "new"), PAIRS)
-def test_an_old_path_holds_only_its_alias(old: str, new: str) -> None:
-    tree = ast.parse((REPO / _alias_file(old)).read_text(encoding="utf-8"))
-    docstring = ast.get_docstring(tree) or ""
-    assert new in docstring
-    assert PLAN in docstring
-    parent, _, leaf = new.rpartition(".")
-    assert [ast.unparse(node) for node in tree.body[1:]] == [
-        "import sys",
-        f"from {parent} import {leaf}",
-        f"sys.modules[__name__] = {leaf}",
-    ]
-
-
 def _old_names() -> re.Pattern[str]:
     """An old path as dotted text (imports, patch targets, loggers) or as a file."""
     dotted = "|".join(re.escape(old) for old in MOVED)
-    files = "|".join(re.escape(_alias_file(old).removeprefix("apps/backend/")) for old in MOVED)
+    files = "|".join(re.escape(_old_file(old).removeprefix("apps/backend/")) for old in MOVED)
     return re.compile(rf"\b(?:{dotted})\b|{files}")
 
 
@@ -159,7 +115,6 @@ def _old_imports(name: str, text: str) -> list[int]:
 
 def test_nothing_in_the_repository_names_an_old_path() -> None:
     allowed = {PLAN, Path(__file__).resolve().relative_to(REPO).as_posix()}
-    allowed |= {_alias_file(old) for old in MOVED}
     pattern = _old_names()
     leaves = {old.rpartition(".")[2] for old in MOVED}
     findings = []
@@ -180,20 +135,19 @@ def test_nothing_in_the_repository_names_an_old_path() -> None:
         if name.endswith(".py"):
             findings += [f"{name}:{number}" for number in _old_imports(name, text)]
     assert not findings, (
-        "these name an old path; use the new one, as the table in this test says "
-        f"(the old path is only for code outside this repository): {findings}"
+        f"these name an old path; use the new one, as the table in this test says: {findings}"
     )
 
 
 def test_no_module_is_added_at_the_top_of_serving() -> None:
-    aliases = {old.rpartition(".")[2] for old in MOVED}
-    assert not aliases & TOP_LEVEL, "a moved module is still listed as staying at the top"
+    moved = {old.rpartition(".")[2] for old in MOVED}
+    assert not moved & TOP_LEVEL, "a moved module is still listed as staying at the top"
     top = {
         PurePosixPath(name).stem
         for name in _tracked("apps/backend/serving/*.py")
         if PurePosixPath(name).parent == PurePosixPath("apps/backend/serving")
     }
-    added = sorted(top - {"__init__"} - aliases - TOP_LEVEL)
+    added = sorted(top - {"__init__"} - TOP_LEVEL)
     assert not added, f"put these in a package of serving (see {PLAN}): {added}"
 
 

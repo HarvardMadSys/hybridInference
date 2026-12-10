@@ -30,10 +30,8 @@ async def test_upgrade_preserves_catalog_and_lifts_secrets():
             secret = rows[reference[2:-1]]
             assert secret["secret"] and secret["value"] == "private-key"
             assert "private-key" not in rows["MODEL_CATALOG"]["value"]
-            assert (
-                await conn.fetchval("SELECT body FROM route_catalog WHERE kind='models'")
-                == "models:\n  - id: existing\n    api_key: private-key\n"
-            )
+            # The file-era table is gone once the upgrade reaches 0042_drop_legacy_objects.
+            assert await conn.fetchval("SELECT to_regclass('route_catalog')") is None
 
 
 async def test_upgrade_does_not_overwrite_administrator_catalog():
@@ -125,30 +123,4 @@ async def test_routing_write_recreates_a_missing_source_history():
                     "SELECT revision FROM routing_config_revisions WHERE model_id='one'"
                 )
                 == 1
-            )
-
-
-async def test_catalog_saves_remain_readable_by_a_previous_image():
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
-        async with mig.connected(database) as conn:
-            await conn.execute(
-                "INSERT INTO app_config(key,value,secret,source) VALUES ('MODEL_CATALOG',$1,false,'admin')",
-                '{"models": [{"id": "new"}]}',
-            )
-            assert (
-                json.loads(
-                    await conn.fetchval("SELECT body FROM route_catalog WHERE kind='models'")
-                )["models"][0]["id"]
-                == "new"
-            )
-            # A reset is never mirrored: the legacy row is what a rollback runs on.
-            await conn.execute(
-                "UPDATE app_config SET source='reset',value='' WHERE key='MODEL_CATALOG'"
-            )
-            assert (
-                json.loads(
-                    await conn.fetchval("SELECT body FROM route_catalog WHERE kind='models'")
-                )["models"][0]["id"]
-                == "new"
             )

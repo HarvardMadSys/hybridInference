@@ -17,8 +17,8 @@ const API_BASE = config.apiBase;
 
 export interface AdminUser {
   currency?: 'USD' | 'CNY';
-  /** The organization the account is a member of, and its role there; absent from an older gateway. */
-  organization?: OrganizationRef | null;
+  /** The organization the account is a member of, and its role there. */
+  organization: OrganizationRef | null;
   id: string;
   /** `null` for an account that signs in with a login name instead. */
   email: string | null;
@@ -28,8 +28,8 @@ export interface AdminUser {
   role: string;
   status: string;
   email_verified: boolean;
-  /** A key-only account an administrator created; absent from an older gateway. */
-  is_service_account?: boolean;
+  /** A key-only account an administrator created. */
+  is_service_account: boolean;
   approval_note: string | null;
   reviewed_at: string | null;
   reviewed_by: string | null;
@@ -50,13 +50,13 @@ export interface AdminUser {
   usage_alltime_tokens: number | null;
   /**
    * All-time input, output and prompt-cache read token sums: null when the
-   * list was asked for without its usage totals, absent from an older gateway.
+   * list was asked for without its usage totals.
    */
-  usage_alltime_prompt_tokens?: number | null;
-  usage_alltime_completion_tokens?: number | null;
-  usage_alltime_cache_read_tokens?: number | null;
-  /** The user tags that apply to the account; absent from an older gateway. */
-  tags?: string[];
+  usage_alltime_prompt_tokens: number | null;
+  usage_alltime_completion_tokens: number | null;
+  usage_alltime_cache_read_tokens: number | null;
+  /** The user tags that apply to the account. */
+  tags: string[];
 }
 
 type UserSortBy =
@@ -89,10 +89,9 @@ interface ListUsersResponse {
   total: number;
   users: AdminUser[];
   status_counts: StatusCounts;
-  /** Absent from a gateway that predates the tier filter. */
-  role_counts?: UserRoleCounts;
-  /** Service accounts, unfiltered; absent from an older gateway. */
-  service_account_count?: number;
+  role_counts: UserRoleCounts;
+  /** Service accounts, unfiltered. */
+  service_account_count: number;
 }
 
 interface ApproveRejectResponse {
@@ -380,7 +379,7 @@ export async function listAdminOrganizations(): Promise<AdminOrganization[]> {
 export interface UserDetail {
   currency?: 'USD' | 'CNY';
   /** The organization the account is a member of, and its role there. */
-  organization?: OrganizationRef | null;
+  organization: OrganizationRef | null;
   id: string;
   email: string | null;
   login_name?: string | null;
@@ -391,8 +390,8 @@ export interface UserDetail {
   email_verified: boolean;
   created_at: string;
   last_login_at: string | null;
-  /** The account has an authenticator app. Absent from a gateway older than the feature. */
-  two_factor_enabled?: boolean;
+  /** The account has an authenticator app. */
+  two_factor_enabled: boolean;
   has_key: boolean;
   key_prefix: string | null;
   quota_daily?: number | null;
@@ -414,12 +413,12 @@ export interface UserDetail {
   avg_turns: number | null;
   avg_user_turns: number | null;
   ask_question_fraction: number | null;
-  /** The identities that can sign in to the account; absent from an older gateway. */
-  sso_identities?: UserSsoIdentity[];
-  /** The account's user-tag memberships, dismissed ones included; absent from an older gateway. */
-  tag_memberships?: UserTagMembership[];
+  /** The identities that can sign in to the account. */
+  sso_identities: UserSsoIdentity[];
+  /** The account's user-tag memberships, dismissed ones included. */
+  tag_memberships: UserTagMembership[];
   /** The limits the account's applied tags hold it to, combined (strictest wins). */
-  tag_limits?: UserTagLimits;
+  tag_limits: UserTagLimits;
 }
 
 /**
@@ -521,14 +520,13 @@ export interface UserUsageTotals {
   requests: number;
   tokens: number;
   /**
-   * All-time input, output and prompt-cache read token sums; absent from an
-   * older gateway, and null while the gateway is storing too many days again
-   * to read them. `cache_read_tokens` is the part of `prompt_tokens` read from
-   * a cache.
+   * All-time input, output and prompt-cache read token sums; null while the
+   * gateway is storing too many days again to read them. `cache_read_tokens`
+   * is the part of `prompt_tokens` read from a cache.
    */
-  prompt_tokens?: number | null;
-  completion_tokens?: number | null;
-  cache_read_tokens?: number | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  cache_read_tokens: number | null;
 }
 
 export async function getBulkUsageTotals(userIds: string[], signal?: AbortSignal) {
@@ -840,14 +838,14 @@ export interface AuditLogEntry {
   target_user_id: string | null;
   details: Record<string, unknown> | null;
   success: boolean;
-  // Absent from an older gateway, and null on entries recorded before it
-  // stored them: nothing about the actor, target or source is known then.
-  actor_type?: AuditActorType | null;
-  actor_id?: string | null;
+  // Null on entries recorded before the gateway stored them: nothing about
+  // the actor, target or source is known then.
+  actor_type: AuditActorType | null;
+  actor_id: string | null;
   /** The trusted request address, or null when unavailable. */
-  source_ip?: string | null;
-  target_type?: AuditTargetType | null;
-  target_id?: string | null;
+  source_ip: string | null;
+  target_type: AuditTargetType | null;
+  target_id: string | null;
 }
 
 export interface ListAuditLogResponse {
@@ -883,19 +881,18 @@ export async function listAuditActions(): Promise<string[]> {
 
 // A client disconnect (status 499 — the caller hung up mid-stream) is counted
 // in `client_disconnect_count` and never in `error_count`, so the two can be
-// read side by side. Optional because a response cached from before the split
-// omits it.
+// read side by side.
 export interface AdminRequestMetricsBucket {
   start_time: string;
   request_count: number;
   success_count: number;
   error_count: number;
-  client_disconnect_count?: number;
+  client_disconnect_count: number;
   avg_latency_ms?: number | null;
   // The batch worker's requests in the bucket, and how many failed, whatever
-  // `source` the counts above are of. Omitted by a gateway that predates them.
-  batch_request_count?: number;
-  batch_error_count?: number;
+  // `source` the counts above are of.
+  batch_request_count: number;
+  batch_error_count: number;
 }
 
 export interface AdminRequestMetricsWindow {
@@ -906,18 +903,17 @@ export interface AdminRequestMetricsWindow {
   total_requests: number;
   success_requests: number;
   error_requests: number;
-  client_disconnect_requests?: number;
+  client_disconnect_requests: number;
   avg_latency_ms?: number | null;
-  batch_requests?: number;
-  batch_error_requests?: number;
+  batch_requests: number;
+  batch_error_requests: number;
   buckets: AdminRequestMetricsBucket[];
 }
 
 interface AdminRequestMetricsResponse {
   generated_at: string;
-  // Whose requests the counts count. A gateway that predates the field counts
-  // every request, whatever was asked.
-  source?: RequestSource | 'all';
+  // Whose requests the counts count.
+  source: RequestSource | 'all';
   windows: AdminRequestMetricsWindow[];
 }
 
@@ -1098,8 +1094,8 @@ export interface AdminRecentRequestItem {
   num_user_turns?: number | null;
   num_tool_calls?: number | null;
   // The batch whose worker ran this request (`api_logs.batch_job_id`); null
-  // for a request a caller made directly. An older gateway omits it.
-  batch_job_id?: string | null;
+  // for a request a caller made directly.
+  batch_job_id: string | null;
 }
 
 // Per-request RouteWise decision blob. The backend passes the raw persisted
@@ -1146,20 +1142,19 @@ export interface AdminRecentRequestsResponse {
   requests: AdminRecentRequestItem[];
   // Every matching row when `total_exact`. Otherwise counting them took longer
   // than the backend allows, and this is the rows through this page: a lower
-  // bound. Optional, like `has_more`, because an older gateway omits both.
+  // bound.
   total: number;
-  total_exact?: boolean;
+  total_exact: boolean;
   // Whether a row exists past this page, whatever `total` says.
-  has_more?: boolean;
+  has_more: boolean;
   limit: number;
   offset: number;
 }
 
 // Which outcome class of requests to list. `errors` is every non-2xx/3xx or
 // errored row — client disconnects (status 499, the caller hung up mid-stream)
-// included, which is what the backend's older `errors_only` flag has always
-// meant. The other two split that set so a burst of disconnects can be read on
-// its own, or kept out of the way while triaging real failures.
+// included. The other two split that set so a burst of disconnects can be read
+// on its own, or kept out of the way while triaging real failures.
 // `model_queued` is an on-demand model's upstream answering that the model waits
 // for capacity (a 503 whose error starts `UpstreamModelQueued:`). Nothing ran and
 // the batch worker retries it with the attempt unspent, so it is in neither
@@ -1258,10 +1253,10 @@ export interface AdminRequestPerfGroup {
   decode_throughput_tps: AdminRequestPerfDistribution;
   // The shape of the same requests, in tokens per request. The input counts its
   // cached tokens; the cached part is defined only where the provider reported
-  // it. Absent from a gateway older than this panel.
-  prompt_tokens?: AdminRequestPerfDistribution;
-  cache_read_tokens?: AdminRequestPerfDistribution;
-  completion_tokens?: AdminRequestPerfDistribution;
+  // it.
+  prompt_tokens: AdminRequestPerfDistribution;
+  cache_read_tokens: AdminRequestPerfDistribution;
+  completion_tokens: AdminRequestPerfDistribution;
 }
 
 interface AdminRequestPerfBreakdownResponse {
@@ -2717,9 +2712,9 @@ export interface RuntimeSettingItem {
   /**
    * Changing it needs the signed-in administrator's confirmation: a recent
    * authenticator code, the account's password, or a fresh single sign-on.
-   * The admin token cannot give one. Absent from an older gateway.
+   * The admin token cannot give one.
    */
-  security_relevant?: boolean;
+  security_relevant: boolean;
   /**
    * A role quota on a ledger kept in another currency than USD: `value`,
    * `default_value`, `min` and `max` stay USD figures, and these give the same
@@ -2837,12 +2832,12 @@ export interface AlertTypeMute {
   /** Epoch seconds the mute was set, when known. */
   muted_at: number | null;
   /**
-   * The longest mute the type takes, in seconds; `null` (or absent, from an
-   * older gateway) for no limit, when a mute may also last until lifted.
+   * The longest mute the type takes, in seconds; `null` for no limit, when a
+   * mute may also last until lifted.
    */
-  max_mute_seconds?: number | null;
+  max_mute_seconds: number | null;
   /** Whether muting the type needs the administrator's confirmation. */
-  mute_needs_confirmation?: boolean;
+  mute_needs_confirmation: boolean;
 }
 
 interface ListAlertMutesResponse {
@@ -3083,9 +3078,9 @@ export interface AdminModelVisibilityItem {
   effective_required_role: Role;
   /**
    * The applications the model is reserved for: only their requests (a key the
-   * application created, with its secret) reach it. Absent on an older backend.
+   * application created, with its secret) reach it.
    */
-  reserved_for?: string[];
+  reserved_for: string[];
 }
 
 /** An application a model can be reserved for, named by its callback's host. */
@@ -3099,8 +3094,8 @@ export interface ReservationApplication {
 
 export interface ListAdminModelVisibilityResponse {
   models: AdminModelVisibilityItem[];
-  /** Absent on a backend without model reservations. */
-  applications?: ReservationApplication[];
+  /** Every application a reservation names or may name. */
+  applications: ReservationApplication[];
 }
 
 export interface RoleQuotaPreview {
@@ -3370,15 +3365,14 @@ export interface OffloadRoute {
   /**
    * How many streaming requests a local engine of the model may have been sent
    * without a first token before the gateway holds the rest in line; null sends
-   * every request straight to the engine. Absent from a gateway that predates it.
+   * every request straight to the engine.
    */
-  engine_queue_limit?: number | null;
+  engine_queue_limit: number | null;
   /**
    * The largest estimated prompt, in tokens, the offload route may be sent; a
    * longer request is served only by the model's other routes. Null is no limit.
-   * Absent from a gateway that predates it.
    */
-  max_input_tokens?: number | null;
+  max_input_tokens: number | null;
   endpoint_id: string | null;
   active: boolean;
   inactive_reason: string | null;
@@ -4210,11 +4204,10 @@ export interface ProviderRoute {
    * Whether batch work may use the route: the admin's choice
    * (`batch_allowed_choice`) or, without one, its locality
    * (`batch_allowed_default`: true for a server the gateway runs itself).
-   * Omitted by a gateway that predates batch route choices.
    */
-  batch_allowed?: boolean;
-  batch_allowed_default?: boolean;
-  batch_allowed_choice?: boolean | null;
+  batch_allowed: boolean;
+  batch_allowed_default: boolean;
+  batch_allowed_choice: boolean | null;
   updated_at: string | null;
   updated_by: string | null;
   /** What the route serves with now. */

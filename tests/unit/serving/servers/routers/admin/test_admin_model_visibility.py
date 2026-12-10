@@ -117,50 +117,26 @@ async def test_list_model_visibility_returns_baseline_and_effective_roles(admin_
 
 
 @pytest.mark.asyncio
-async def test_patch_model_visibility_sets_override(admin_client):
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        pytest.param("public-model", id="chat-model"),
+        pytest.param("public-embedding", id="embedding-model"),
+        pytest.param("provider/model", id="slash-model-id"),
+    ],
+)
+async def test_patch_model_visibility_sets_override(admin_client, model_id):
     client, op_store = admin_client
 
     response = await client.patch(
-        "/admin/models/public-model/visibility",
+        f"/admin/models/{model_id}/visibility",
         json={"required_role": "admin", "password": PASSWORD},
         headers={"Authorization": "Bearer test-admin"},
     )
 
     assert response.status_code == 200
     op_store.set_model_visibility_override.assert_awaited_once_with(
-        "public-model", "admin", "admin@example.com"
-    )
-
-
-@pytest.mark.asyncio
-async def test_patch_model_visibility_supports_embedding_models(admin_client):
-    client, op_store = admin_client
-
-    response = await client.patch(
-        "/admin/models/public-embedding/visibility",
-        json={"required_role": "admin", "password": PASSWORD},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    op_store.set_model_visibility_override.assert_awaited_once_with(
-        "public-embedding", "admin", "admin@example.com"
-    )
-
-
-@pytest.mark.asyncio
-async def test_patch_model_visibility_supports_slash_model_ids(admin_client):
-    client, op_store = admin_client
-
-    response = await client.patch(
-        "/admin/models/provider/model/visibility",
-        json={"required_role": "admin", "password": PASSWORD},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    op_store.set_model_visibility_override.assert_awaited_once_with(
-        "provider/model", "admin", "admin@example.com"
+        model_id, "admin", "admin@example.com"
     )
 
 

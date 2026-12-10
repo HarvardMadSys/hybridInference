@@ -797,6 +797,7 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
         (100.2, 1.0, 100.5),
         (100.5, 1.0, 101.5),  # its own slot has begun: the next one
         (100.9, 1.0, 101.5),
+        (102.8, 1.0, 103.5),  # a snapshot at 100.5 that took 2.3 s: 101.5 and 102.5 have gone
         (101.0, 5.0, 102.5),
         (103.0, 5.0, 107.5),
         (100.1, 0.5, 100.25),
@@ -804,11 +805,6 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
 )
 def test_snapshots_are_taken_mid_interval(now, interval, slot):
     assert reporter.next_slot(now, interval) == pytest.approx(slot)
-
-
-def test_a_slow_snapshot_skips_the_slots_it_overran():
-    # A snapshot taken at 100.5 that took 2.3 s: 101.5 and 102.5 have gone.
-    assert reporter.next_slot(102.8, 1.0) == pytest.approx(103.5)
 
 
 def test_the_flush_interval_must_be_positive(monkeypatch, capsys):

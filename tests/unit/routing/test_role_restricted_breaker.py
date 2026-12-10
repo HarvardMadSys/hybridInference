@@ -25,7 +25,18 @@ from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 
 
-def test_role_restricted_refusal_is_breaker_exempt(monkeypatch):
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param(KeyPoolRoleRestricted("no key for role=free"), id="role-restricted"),
+        # The #1238 narrowness was the bug: a pool usable by nobody is the tail
+        # of upstream failures already counted (429/401/5xx mute the keys), and
+        # charging its echo re-trips the breaker on every half-open probe while
+        # the mutes outlive the cooldown (issue #1440).
+        pytest.param(KeyPoolExhausted("all keys muted"), id="pool-exhausted-for-everyone"),
+    ],
+)
+def test_a_key_pool_refusal_is_breaker_exempt(monkeypatch, refusal):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
@@ -37,39 +48,7 @@ def test_role_restricted_refusal_is_breaker_exempt(monkeypatch):
     # More consecutive refusals than the threshold: a real failure class would
     # have opened the circuit well before the last one.
     for _ in range(5):
-        registry.record_failure(
-            endpoint_id,
-            reason="chat_exception",
-            exc=KeyPoolRoleRestricted("no key for role=free"),
-        )
-
-    status = registry.snapshot()[endpoint_id]
-    assert status["circuit_state"] == _CircuitState.CLOSED
-    assert status["availability"] == baseline
-
-
-def test_pool_exhausted_for_everyone_is_also_breaker_exempt(monkeypatch):
-    """The #1238 narrowness was the bug: a muted pool is not an endpoint fault.
-
-    The pool usable by nobody is the tail of upstream failures that were
-    already counted (429/401/5xx mutes the keys); the exhaustion echo adds no
-    endpoint evidence, and charging it re-trips the breaker on every half-open
-    probe while the mutes outlive the cooldown (issue #1440).
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry()
-    endpoint_id = "zai:api.example.com:8443"
-    registry.record_success(endpoint_id)
-    baseline = registry.snapshot()[endpoint_id]["availability"]
-
-    for _ in range(5):
-        registry.record_failure(
-            endpoint_id,
-            reason="chat_exception",
-            exc=KeyPoolExhausted("all keys muted"),
-        )
+        registry.record_failure(endpoint_id, reason="chat_exception", exc=refusal)
 
     status = registry.snapshot()[endpoint_id]
     assert status["circuit_state"] == _CircuitState.CLOSED

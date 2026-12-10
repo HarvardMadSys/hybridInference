@@ -113,70 +113,25 @@ def test_normalize_usage_openrouter_string_cost_is_parsed() -> None:
     assert info.upstream_cost_usd == 0.00342
 
 
-def test_normalize_usage_openrouter_non_numeric_cost_is_dropped(caplog) -> None:
-    """A non-numeric cost (e.g. dict, garbage string) is dropped with a warning."""
+@pytest.mark.parametrize(
+    ("cost", "warning"),
+    [
+        pytest.param("not-a-number", "non-numeric cost", id="non-numeric"),
+        # Defensive against bad upstream data.
+        pytest.param(-1.5, "negative cost", id="negative"),
+        pytest.param(float("nan"), "non-finite cost", id="nan"),
+        pytest.param(float("inf"), "non-finite cost", id="inf"),
+    ],
+)
+def test_normalize_usage_openrouter_unusable_cost_is_dropped(caplog, cost, warning) -> None:
     import logging
 
     with caplog.at_level(logging.WARNING):
         info = normalize_usage_openrouter(
-            {
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-                "total_tokens": 2,
-                "cost": "not-a-number",
-            }
+            {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "cost": cost}
         )
     assert info.upstream_cost_usd is None
-    assert any("non-numeric cost" in rec.message for rec in caplog.records)
-
-
-def test_normalize_usage_openrouter_negative_cost_is_dropped(caplog) -> None:
-    """A negative cost is dropped with a warning (defensive against bad upstream data)."""
-    import logging
-
-    with caplog.at_level(logging.WARNING):
-        info = normalize_usage_openrouter(
-            {
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-                "total_tokens": 2,
-                "cost": -1.5,
-            }
-        )
-    assert info.upstream_cost_usd is None
-    assert any("negative cost" in rec.message for rec in caplog.records)
-
-
-def test_normalize_usage_openrouter_rejects_nan_cost(caplog) -> None:
-    import logging
-
-    with caplog.at_level(logging.WARNING):
-        info = normalize_usage_openrouter(
-            {
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-                "total_tokens": 2,
-                "cost": float("nan"),
-            }
-        )
-    assert info.upstream_cost_usd is None
-    assert any("non-finite cost" in rec.message for rec in caplog.records)
-
-
-def test_normalize_usage_openrouter_rejects_inf_cost(caplog) -> None:
-    import logging
-
-    with caplog.at_level(logging.WARNING):
-        info = normalize_usage_openrouter(
-            {
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-                "total_tokens": 2,
-                "cost": float("inf"),
-            }
-        )
-    assert info.upstream_cost_usd is None
-    assert any("non-finite cost" in rec.message for rec in caplog.records)
+    assert any(warning in rec.message for rec in caplog.records)
 
 
 def _make_compat_cfg(**overrides: Any) -> ModelConfig:

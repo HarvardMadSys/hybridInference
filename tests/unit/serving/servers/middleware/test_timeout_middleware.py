@@ -88,67 +88,41 @@ async def test_timeout_scope_exposed_in_scope_state() -> None:
     assert captured[0].cancel_called is True
 
 
-def test_parse_timeout_env_uses_default_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("REQUEST_TIMEOUT_SECONDS", raising=False)
-    assert _parse_timeout_env() == _DEFAULT_TIMEOUT_S
+def _set_env(monkeypatch: pytest.MonkeyPatch, name: str, value: str | None) -> None:
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
 
 
-def test_parse_timeout_env_uses_default_when_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "  ")
-    assert _parse_timeout_env() == _DEFAULT_TIMEOUT_S
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(None, _DEFAULT_TIMEOUT_S, id="unset-uses-default"),
+        pytest.param("  ", _DEFAULT_TIMEOUT_S, id="empty-uses-default"),
+        pytest.param("not-a-number", _DEFAULT_TIMEOUT_S, id="non-numeric-uses-default"),
+        pytest.param("0", _DEFAULT_TIMEOUT_S, id="zero-uses-default"),
+        pytest.param("-5", _DEFAULT_TIMEOUT_S, id="negative-uses-default"),
+        pytest.param("30.5", 30.5, id="valid-value"),
+    ],
+)
+def test_parse_timeout_env(monkeypatch: pytest.MonkeyPatch, value, expected) -> None:
+    _set_env(monkeypatch, "REQUEST_TIMEOUT_SECONDS", value)
+    assert _parse_timeout_env() == expected
 
 
-def test_parse_timeout_env_uses_default_when_non_numeric(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "not-a-number")
-    assert _parse_timeout_env() == _DEFAULT_TIMEOUT_S
-
-
-def test_parse_timeout_env_uses_default_when_non_positive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "0")
-    assert _parse_timeout_env() == _DEFAULT_TIMEOUT_S
-    monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "-5")
-    assert _parse_timeout_env() == _DEFAULT_TIMEOUT_S
-
-
-def test_parse_timeout_env_parses_valid_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "30.5")
-    assert _parse_timeout_env() == 30.5
-
-
-def test_parse_stream_timeout_env_uses_default_when_unset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("STREAM_REQUEST_TIMEOUT_SECONDS", raising=False)
-    assert _parse_stream_timeout_env() == _DEFAULT_STREAM_TIMEOUT_S
-
-
-def test_parse_stream_timeout_env_uses_default_when_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("STREAM_REQUEST_TIMEOUT_SECONDS", "  ")
-    assert _parse_stream_timeout_env() == _DEFAULT_STREAM_TIMEOUT_S
-
-
-def test_parse_stream_timeout_env_uses_default_when_non_numeric(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("STREAM_REQUEST_TIMEOUT_SECONDS", "not-a-number")
-    assert _parse_stream_timeout_env() == _DEFAULT_STREAM_TIMEOUT_S
-
-
-def test_parse_stream_timeout_env_disables_cap_when_non_positive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("STREAM_REQUEST_TIMEOUT_SECONDS", "0")
-    assert _parse_stream_timeout_env() is None
-    monkeypatch.setenv("STREAM_REQUEST_TIMEOUT_SECONDS", "-5")
-    assert _parse_stream_timeout_env() is None
-
-
-def test_parse_stream_timeout_env_parses_valid_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("STREAM_REQUEST_TIMEOUT_SECONDS", "3600.5")
-    assert _parse_stream_timeout_env() == 3600.5
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(None, _DEFAULT_STREAM_TIMEOUT_S, id="unset-uses-default"),
+        pytest.param("  ", _DEFAULT_STREAM_TIMEOUT_S, id="empty-uses-default"),
+        pytest.param("not-a-number", _DEFAULT_STREAM_TIMEOUT_S, id="non-numeric-uses-default"),
+        # Non-positive values intentionally disable the stream cap.
+        pytest.param("0", None, id="zero-disables-cap"),
+        pytest.param("-5", None, id="negative-disables-cap"),
+        pytest.param("3600.5", 3600.5, id="valid-value"),
+    ],
+)
+def test_parse_stream_timeout_env(monkeypatch: pytest.MonkeyPatch, value, expected) -> None:
+    _set_env(monkeypatch, "STREAM_REQUEST_TIMEOUT_SECONDS", value)
+    assert _parse_stream_timeout_env() == expected

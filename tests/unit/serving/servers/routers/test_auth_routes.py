@@ -35,31 +35,27 @@ class _UsedTokenStore:
 
 
 @pytest.mark.asyncio
-async def test_verify_email_used_token_repairs_unverified_user() -> None:
-    """A used token should not trap its user in an unverified login state."""
-    store = _UsedTokenStore(email_verified=False)
+@pytest.mark.parametrize(
+    ("store_kwargs", "repaired"),
+    [
+        # A used token should not trap its user in an unverified login state.
+        pytest.param({"email_verified": False}, True, id="repairs-an-unverified-user"),
+        # For an already-verified user a used token stays read-only.
+        pytest.param(
+            {"email_verified": True, "expires_at": datetime.now(UTC) - timedelta(minutes=1)},
+            False,
+            id="skips-repair-for-a-verified-user",
+        ),
+    ],
+)
+async def test_verify_email_with_a_used_token(store_kwargs, repaired) -> None:
+    store = _UsedTokenStore(**store_kwargs)
 
     response = await verify_email("already-used-token", BackgroundTasks(), op_store=store)
 
     assert response.email_verified is True
     assert store.email_verified is True
-    assert store.marked_verified is True
-    assert store.marked_token_used is False
-
-
-@pytest.mark.asyncio
-async def test_verify_email_used_token_skips_repair_for_verified_user() -> None:
-    """A used token for an already-verified user should remain read-only."""
-    store = _UsedTokenStore(
-        email_verified=True,
-        expires_at=datetime.now(UTC) - timedelta(minutes=1),
-    )
-
-    response = await verify_email("already-used-token", BackgroundTasks(), op_store=store)
-
-    assert response.email_verified is True
-    assert store.email_verified is True
-    assert store.marked_verified is False
+    assert store.marked_verified is repaired
     assert store.marked_token_used is False
 
 

@@ -215,34 +215,23 @@ class TestAdminUsageInsightsAnalyze:
         assert "refactor" in content
 
     @pytest.mark.asyncio
-    async def test_analyze_scopes_to_user_email(self, admin_app, _patch_llm):
+    @pytest.mark.parametrize(
+        ("body", "scope"),
+        [
+            pytest.param({"user_email": "heavy@user.com"}, "heavy@user.com", id="user-email"),
+            pytest.param({"user_id": "user-999", "limit": 10}, "user-999", id="user-id"),
+        ],
+    )
+    async def test_analyze_scopes_to_one_user(self, admin_app, _patch_llm, body, scope):
         admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
         admin_app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
         transport = ASGITransport(app=admin_app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/admin/usage-insights/analyze",
-                json={"user_email": "heavy@user.com"},
-            )
+            resp = await client.post("/admin/usage-insights/analyze", json=body)
         admin_app.dependency_overrides.clear()
 
         assert resp.status_code == 200
-        assert resp.json()["scope"] == "heavy@user.com"
-
-    @pytest.mark.asyncio
-    async def test_analyze_scopes_to_user_id(self, admin_app, _patch_llm):
-        admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
-        admin_app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/admin/usage-insights/analyze",
-                json={"user_id": "user-999", "limit": 10},
-            )
-        admin_app.dependency_overrides.clear()
-
-        assert resp.status_code == 200
-        assert resp.json()["scope"] == "user-999"
+        assert resp.json()["scope"] == scope
 
     @pytest.mark.asyncio
     async def test_analyze_audit_row_names_actor_and_user_target(
@@ -459,11 +448,15 @@ class TestAdminUsageInsightsSettings:
         return _build
 
     @pytest.mark.asyncio
-    async def test_get_requires_admin(self, app_with_store):
+    @pytest.mark.parametrize(
+        ("method", "body"),
+        [pytest.param("GET", None, id="get"), pytest.param("PUT", {"model": "glm-5.1"}, id="put")],
+    )
+    async def test_settings_require_admin(self, app_with_store, method, body):
         app = app_with_store(_make_op_store())
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/usage-insights/settings")
+            resp = await client.request(method, "/admin/usage-insights/settings", json=body)
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
@@ -545,14 +538,6 @@ class TestAdminUsageInsightsSettings:
         assert resp.status_code == 200
         store.delete_setting.assert_called_once_with(usage_insights._SETTING_API_KEY)
 
-    @pytest.mark.asyncio
-    async def test_put_requires_admin(self, app_with_store):
-        app = app_with_store(_make_op_store())
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.put("/admin/usage-insights/settings", json={"model": "glm-5.1"})
-        assert resp.status_code == 401
-
 
 class TestFetchSamples:
     @pytest.mark.asyncio
@@ -598,24 +583,6 @@ class TestFetchSamples:
         anthropic_row = by_model["minimax-m3"]
         assert anthropic_row["system_opener"] == "Kilo Code agent"
         assert anthropic_row["user_messages"] == ["refactor"]
-
-    @pytest.mark.asyncio
-    async def test_still_extracts_turns_from_historical_payloads(self):
-        """Old rows keep their copy inside request_payload; the fallback reads it."""
-
-        async def _fetch(query, *params):
-            return _sample_rows()
-
-        conn = MagicMock()
-        conn.fetch = AsyncMock(side_effect=_fetch)
-        payload = usage_insights.UsageInsightsRequest(limit=10)
-
-        samples = await usage_insights._fetch_samples(conn, None, payload)
-
-        by_model = {s["model_id"]: s for s in samples}
-        assert by_model["glm-5.1"]["system_opener"] == "You are Claude Code."
-        assert by_model["glm-5.1"]["user_messages"] == ["Fix the bug in foo.py"]
-        assert by_model["minimax-m3"]["user_messages"] == ["refactor"]
 
     @pytest.mark.asyncio
     async def test_samples_rendered_newest_first(self):
@@ -730,10 +697,6 @@ class TestRenderSamples:
 
 
 class TestMessageText:
-    def test_content_blocks(self):
-        message = {"content": [{"type": "text", "text": "the verdict"}]}
-        assert usage_insights._message_text(message) == "the verdict"
-
     def test_non_string_block_text_does_not_raise(self):
         """The analysis model's reply is parsed with the same coercion as payloads."""
         message = {"content": [{"type": "text", "text": 7}, {"text": "and words"}]}

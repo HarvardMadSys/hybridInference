@@ -77,15 +77,6 @@ async def test_a_metadata_host_name_is_refused_before_any_lookup(monkeypatch):
     )
 
 
-async def test_a_name_resolving_to_aws_ipv6_metadata_is_refused(monkeypatch):
-    def fake_getaddrinfo(host, port, *args, **kwargs):
-        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", port or 443, 0, 0))]
-
-    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", fake_getaddrinfo)
-
-    assert await _refused("http://aws6.example/v1") == "base_url host is not allowed"
-
-
 async def test_a_name_with_any_metadata_address_is_refused(monkeypatch):
     """Every address it resolves to is checked, not just the first."""
     monkeypatch.setattr(
@@ -188,9 +179,15 @@ async def test_a_resolver_answer_that_is_not_an_address_is_refused(monkeypatch):
 
 @pytest.mark.parametrize(
     "address",
-    ["::169.254.169.254", "64:ff9b::169.254.169.254", "2002:a9fe:a9fe::", "64:ff9b::a9fe:17"],
+    [
+        "fd00:ec2::254",  # AWS's own IPv6 metadata address
+        "::169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "2002:a9fe:a9fe::",
+        "64:ff9b::a9fe:17",
+    ],
 )
-async def test_a_name_resolving_to_embedded_metadata_is_refused(monkeypatch, address):
+async def test_a_name_resolving_to_ipv6_metadata_is_refused(monkeypatch, address):
     def fake_getaddrinfo(host, port, *args, **kwargs):
         return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, port or 443, 0, 0))]
 

@@ -67,6 +67,7 @@ function member(over: Partial<OrganizationMember>): OrganizationMember {
     })),
     monthly_limit_usd: 130,
     monthly_limit_source: 'member',
+    protected: false,
     ...over,
   };
 }
@@ -77,6 +78,7 @@ const YU = member({
   email: 'yu.chen@example.edu',
   user_name: 'Yu Chen',
   role: 'admin',
+  protected: true,
   requests: 86,
   total_tokens: 493_000,
   cost_usd: 2.78,
@@ -136,7 +138,17 @@ function answer(list: MemberList | undefined, more: Record<string, unknown> = {}
 }
 
 function detail(of: OrganizationMember): MemberDetail {
-  return { member: of, days: [], models: [], requests: [] };
+  return {
+    member: of,
+    days: [],
+    models: [],
+    requests: [],
+    account: { has_key: true, two_factor_enabled: false, email_verified: true },
+    projects: [],
+    keys: [],
+    disabled_models: [],
+    platform_disabled_models: [],
+  };
 }
 
 /** The query the list was last asked with. */

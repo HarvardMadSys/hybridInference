@@ -1,8 +1,7 @@
 """Model registry and configuration loader.
 
-This module builds provider adapters from configuration and registers them on a
-``FixedRouter``. Runtime catalogs come from Admin/database documents; explicit
-legacy file and environment registration functions remain compatibility APIs.
+This module builds provider adapters from the ``MODEL_CATALOG`` document and
+registers them on a ``FixedRouter``.
 """
 
 from __future__ import annotations
@@ -16,8 +15,6 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
-
-import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -56,22 +53,21 @@ from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
-    from pathlib import Path
 
     from routing.routers import FixedRouter
 
 
 @dataclass
 class ModelRegistrationInfo:
-    """Per-model metadata returned from YAML registration.
+    """Per-model metadata returned from catalog registration.
 
     Attributes:
         model_id: Canonical model identifier.
         aliases: Alternate model_ids that share this model's route.
-        router: Strategy name from ``models.yaml`` ``router:`` field
+        router: Strategy name from the catalog entry's ``router`` field
             (e.g. ``"fixed"``, ``"routewise"``).  ``None`` means "use
-            ``default_router`` from routing.yaml".
-        router_params: Raw params dict from ``models.yaml`` ``router_params:``,
+            ``default_router`` from the routing policy".
+        router_params: Raw params dict from the entry's ``router_params``,
             passed to the strategy's Pydantic model by ``ModelRouterRegistry``.
             ``None`` means "use strategy defaults".
     """
@@ -84,7 +80,7 @@ class ModelRegistrationInfo:
 
 @dataclass
 class ModelLoadReport:
-    """What :func:`register_from_models_yaml` had to leave out, for callers to surface.
+    """What :func:`register_from_models_document` had to leave out, for callers to surface.
 
     Attributes:
         skipped_models: Models skipped because a setting their routes need is
@@ -1105,97 +1101,6 @@ def _register_key_adapters(providers: set[str], registrations: list[tuple[str, o
         dynamic_keys.register_known_provider(provider_key)
     for provider_key, adapter in registrations:
         dynamic_keys.register_adapter_for_provider(provider_key, adapter)
-
-
-def register_from_models_yaml(
-    router: FixedRouter,
-    path: Path,
-    embedding_adapters: dict[str, Any] | None = None,
-    *,
-    continue_on_missing_env: bool = False,
-    report: ModelLoadReport | None = None,
-) -> tuple[int, list[ModelRegistrationInfo]]:
-    """Register models and routes from a YAML configuration file.
-
-    Example schema::
-
-        models:
-            context_length: 131072
-            max_output_length: 8192
-            supports_tools: true
-            supports_structured_output: true
-            supported_params: [temperature, top_p, top_k, min_p, max_tokens, stop, seed]
-            aliases: ["test-model-instruct"]
-            route:
-              - kind: zai
-                weight: 1.0
-                base_url: ${LLAMA_BASE_URL}
-                api_key: ${LLAMA_API_KEY}
-              # Optional per-route relabelling: two endpoints of the same kind
-              # report as separate providers in api_logs and the dashboard.
-              - kind: vllm
-                weight: 1.0
-                provider: local-a
-                provider_display_name: "Local box A"
-                base_url: ${LOCAL_A_URL}
-
-    Args:
-        router: Executor to receive registered routes.
-        path: Path to the YAML configuration file.
-        embedding_adapters: Receives the embedding models' adapters.
-        continue_on_missing_env: Skip a model whose required setting is unset
-            instead of raising.
-        report: Receives the models skipped that way.
-
-    Returns:
-        Tuple of (count of registered route identifiers including aliases,
-        list of ModelRegistrationInfo for each model).
-    """
-    if not path.exists():
-        return 0, []
-    return register_from_models_text(
-        router,
-        path.read_text(),
-        embedding_adapters=embedding_adapters,
-        continue_on_missing_env=continue_on_missing_env,
-        report=report,
-        origin=str(path),
-    )
-
-
-def register_from_models_text(
-    router: FixedRouter,
-    text: str,
-    embedding_adapters: dict[str, Any] | None = None,
-    *,
-    continue_on_missing_env: bool = False,
-    report: ModelLoadReport | None = None,
-    origin: str = "the database route catalog",
-) -> tuple[int, list[ModelRegistrationInfo]]:
-    """Register models and routes from a YAML document.
-
-    Args:
-        router: Executor to receive registered routes.
-        text: YAML document. ``${VAR}`` references stay unresolved in the text
-            and resolve here, the same way the file loader resolves them.
-        embedding_adapters: Receives the embedding models' adapters.
-        continue_on_missing_env: Skip a model whose required setting is unset
-            instead of raising.
-        report: Receives the models skipped that way.
-        origin: Named in the skip logs. The file loader passes the path.
-
-    Returns:
-        Tuple of (count of registered route identifiers including aliases,
-        list of ModelRegistrationInfo for each model).
-    """
-    return register_from_models_document(
-        router,
-        yaml.safe_load(text) or {},
-        embedding_adapters=embedding_adapters,
-        continue_on_missing_env=continue_on_missing_env,
-        report=report,
-        origin=origin,
-    )
 
 
 def register_from_models_document(

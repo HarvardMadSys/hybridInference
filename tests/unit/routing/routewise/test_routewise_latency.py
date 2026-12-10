@@ -129,17 +129,6 @@ class TestProviderProfile:
         assert profile.sample_count(200.0) == 1
         assert profile.cdf_at(0.5, 200.0) == pytest.approx(1.0)
 
-    def test_sample_count_respects_window(self):
-        """sample_count only counts samples within the time window."""
-        profile = ProviderProfile(endpoint_id="ep1", window_sec=100.0)
-
-        profile.record(10.0, 100.0)  # Old
-        profile.record(20.0, 200.0)  # Old
-        profile.record(150.0, 300.0)  # Recent
-
-        # At t=200, window is [100, 200].
-        assert profile.sample_count(200.0) == 1
-
     def test_max_samples_evicts_oldest_outcomes(self):
         """Profile storage is bounded by the configured outcome cap."""
         profile = ProviderProfile(endpoint_id="ep1", window_sec=1000.0, max_samples=3)

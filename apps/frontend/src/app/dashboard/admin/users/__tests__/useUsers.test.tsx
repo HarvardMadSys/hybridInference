@@ -33,6 +33,8 @@ function render(state: FilterState) {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => (

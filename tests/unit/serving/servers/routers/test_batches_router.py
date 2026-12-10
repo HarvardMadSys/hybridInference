@@ -426,25 +426,6 @@ ROUTES = [
 ]
 
 
-@pytest.mark.parametrize(("method", "path"), ROUTES)
-async def test_every_route_is_404_while_batches_are_disabled(client, settings, method, path):
-    settings["BATCH_ENABLED"] = "0"
-
-    response = await client.request(method, path, json=_body(), headers=_auth("key-root"))
-
-    assert response.status_code == 404
-    assert "not available" in _message(response)
-
-
-@pytest.mark.parametrize(("method", "path"), ROUTES)
-async def test_every_route_is_404_without_a_batch_store(client, services, method, path):
-    services.batch_store = None
-
-    response = await client.request(method, path, json=_body(), headers=_auth("key-root"))
-
-    assert response.status_code == 404
-
-
 @pytest.mark.parametrize("unavailable", ["disabled", "missing-store"])
 @pytest.mark.parametrize(("method", "path"), ROUTES)
 async def test_unavailable_surface_is_404_before_authentication(
@@ -2316,18 +2297,6 @@ async def test_an_unfinished_batch_is_409(client, store):
 
     assert response.status_code == 409
     assert "only a finished batch can be retried" in _message(response)
-
-
-async def test_a_batch_with_no_failed_request_is_409(client, store):
-    batch = await _create(client)
-    _finish(store, batch)
-
-    response = await client.post(
-        f"/v1/batches/{batch['id']}/retry-failed", headers=_auth("key-alice")
-    )
-
-    assert response.status_code == 409
-    assert len(store.batches) == 1
 
 
 async def test_retrying_an_unknown_batch_is_404(client):

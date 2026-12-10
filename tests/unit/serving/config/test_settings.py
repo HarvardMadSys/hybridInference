@@ -82,7 +82,6 @@ def test_defaults_without_env_file(make_settings) -> None:
     assert settings.jwt_access_token_expire_minutes == 15
     assert settings.jwt_refresh_token_expire_days == 30
     assert settings.signup_enabled is True
-    assert settings.signup_default_daily_quota_usd == 100.00  # float, not Decimal
     # In production we default to secure cookies; override via env for local HTTP dev if needed.
     assert settings.cookie_secure is True
     assert settings.cookie_samesite == "lax"
@@ -129,13 +128,13 @@ def test_case_insensitive_and_type_conversion(make_settings) -> None:
         "jwt_secret_key": "test-secret-key",  # lowercase key
         "SIGNUP_ENABLED": "0",  # string bool
         "DB_PORT": "5433",  # string int
-        "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "50.00",  # string float
+        "FAILED_REQUEST_ALERT_RATE": "0.25",  # string float
     }
     settings = make_settings(env=env, env_file=None)
     assert settings.jwt_secret_key == "test-secret-key"
     assert settings.signup_enabled is False
     assert settings.db_port == 5433
-    assert settings.signup_default_daily_quota_usd == 50.00
+    assert settings.failed_request_alert_rate == 0.25
 
 
 def test_settings_extra_fields_ignored(make_settings) -> None:

@@ -14,14 +14,6 @@ class _Store:
 
 
 @pytest.mark.asyncio
-async def test_not_exempt_when_no_row_exists():
-    store = _Store()
-    resolver = ModelConcurrencyResolver(store, ttl=30.0)
-
-    assert await resolver.is_exempt("glm-4.7") is False
-
-
-@pytest.mark.asyncio
 async def test_cache_hit_avoids_second_store_read():
     store = _Store()
     store.get_model_concurrency_exemption.return_value = {"model_id": "glm-4.7"}

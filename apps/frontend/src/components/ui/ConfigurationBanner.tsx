@@ -28,8 +28,7 @@ export function ConfigurationBanner(): JSX.Element | null {
   const { setup, configuration } = useSiteConfig();
   const pathname = usePathname() ?? '/';
 
-  // `?.`: tolerate a configuration object built before these keys existed.
-  if (configuration?.incomplete !== true || setup?.required === true) return null;
+  if (!configuration.incomplete || setup.required) return null;
   if (isSetupPath(pathname) || publicRouteFor(pathname) !== null) return null;
   if (isUnder(pathname, ADMIN_SETTINGS_PATH)) return null;
   // Only now is the session needed, so a complete deployment renders the

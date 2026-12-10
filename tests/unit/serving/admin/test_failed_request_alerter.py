@@ -359,102 +359,38 @@ async def test_an_upstream_error_quoting_the_request_never_reaches_the_channel(m
     assert "Bad Request" not in body
 
 
+@pytest.mark.parametrize(
+    ("second_check", "delivered", "posts"),
+    [
+        # A second check inside the cooldown window must NOT post again.
+        pytest.param(timedelta(minutes=2), True, 1, id="inside-the-cooldown"),
+        # After the cooldown elapses, a second over-threshold check posts again.
+        pytest.param(timedelta(minutes=6), True, 2, id="after-the-cooldown"),
+        # A failed POST leaves last_alert_at unset, so the next tick retries.
+        pytest.param(timedelta(seconds=30), False, 2, id="after-a-failed-post"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_alerter_cooldown_suppresses_repeat():
-    """A second check inside the cooldown window must NOT post again."""
+async def test_alerter_cooldown_follows_a_delivered_alert(second_check, delivered, posts):
     pool = MagicMock()
     pool.fetchval = AsyncMock(return_value=30)
     pool.fetchrow = AsyncMock(return_value=None)
-
-    times = [
-        datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
-        datetime(2026, 1, 1, 12, 2, 0, tzinfo=UTC),  # +2 min, cooldown is 5
-    ]
-
-    def _clock():
-        return times.pop(0)
-
-    alerter = _make_alerter(pool, threshold=20, cooldown=5, now_fn=_clock)
+    first = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    times = [first, first + second_check]
+    alerter = _make_alerter(pool, threshold=20, cooldown=5, now_fn=lambda: times.pop(0))
 
     with patch(
         "serving.observability.alerts.alert_slack",
         new_callable=AsyncMock,
-        return_value=True,
-    ) as mock_alert:
-        await alerter.run_check()  # fires
-        await alerter.run_check()  # suppressed by cooldown
-
-    assert mock_alert.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_alerter_cooldown_expires_then_fires():
-    """After the cooldown elapses, a second over-threshold check posts again."""
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=30)
-    pool.fetchrow = AsyncMock(return_value=None)
-
-    times = [
-        datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
-        datetime(2026, 1, 1, 12, 6, 0, tzinfo=UTC),  # +6 min, cooldown is 5
-    ]
-
-    def _clock():
-        return times.pop(0)
-
-    alerter = _make_alerter(pool, threshold=20, cooldown=5, now_fn=_clock)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-        return_value=True,
+        return_value=delivered,
     ) as mock_alert:
         await alerter.run_check()
         await alerter.run_check()
 
-    assert mock_alert.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_alerter_failed_post_does_not_start_cooldown():
-    """If the Slack POST fails, last_alert_at must remain unset so the next tick retries."""
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=30)
-    pool.fetchrow = AsyncMock(return_value=None)
-
-    times = [
-        datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
-        datetime(2026, 1, 1, 12, 0, 30, tzinfo=UTC),  # +30s, well inside cooldown
-    ]
-
-    def _clock():
-        return times.pop(0)
-
-    alerter = _make_alerter(pool, threshold=20, cooldown=5, now_fn=_clock)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-        return_value=False,
-    ) as mock_alert:
-        await alerter.run_check()  # first POST fails
-        await alerter.run_check()  # should retry — cooldown not started
-
-    assert mock_alert.await_count == 2
+    assert mock_alert.await_count == posts
 
 
 # ── register_alerter_job ─────────────────────────────────────────────────
-
-
-def _settings_stub(webhook_url="", wecom_url="", slack_alerts_url=""):
-    return MagicMock(
-        slack_webhook_url=webhook_url,
-        slack_alerts_webhook_url=slack_alerts_url,
-        wecom_alerts_webhook_url=wecom_url,
-        failed_request_alert_threshold=20,
-        failed_request_alert_window_minutes=5,
-        failed_request_alert_cooldown_minutes=5,
-    )
 
 
 def _published(config):
@@ -511,8 +447,8 @@ async def test_one_job_is_registered_and_paused_without_the_detectors_webhook(we
     assert alerter.last_state == "paused"
 
 
-def test_register_adds_job_when_webhook_set():
-    """A configured webhook URL must register an APScheduler interval job."""
+def test_register_adds_the_job():
+    """Registration adds one APScheduler interval job, whatever the configuration."""
     from serving.admin import failed_request_alerter
 
     fake_scheduler = MagicMock()
@@ -523,9 +459,7 @@ def test_register_adds_job_when_webhook_set():
         "get_scheduler",
         return_value=fake_scheduler,
     ):
-        failed_request_alerter.register_alerter_job(
-            pool, _settings_stub(webhook_url="https://hooks.slack.test/xyz")
-        )
+        failed_request_alerter.register_alerter_job(pool)
 
     fake_scheduler.add_job.assert_called_once()
     _args, kwargs = fake_scheduler.add_job.call_args
@@ -542,9 +476,7 @@ def test_register_no_scheduler_is_safe():
 
     with patch.object(failed_request_alerter, "get_scheduler", return_value=None):
         # Must not raise.
-        failed_request_alerter.register_alerter_job(
-            pool, _settings_stub(webhook_url="https://hooks.slack.test/xyz")
-        )
+        failed_request_alerter.register_alerter_job(pool)
 
 
 @pytest.mark.asyncio
@@ -563,12 +495,6 @@ async def test_alerter_swallows_query_exception():
         await alerter.run_check()  # must not raise
 
     mock_alert.assert_not_awaited()
-
-
-# Smoke check: timedelta math is what we expect — fences the cooldown semantics.
-def test_cooldown_arithmetic_uses_timedelta():
-    base = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    assert (base + timedelta(minutes=5)) - base == timedelta(minutes=5)
 
 
 # ── Rate rule ────────────────────────────────────────────────────────────
@@ -617,22 +543,17 @@ async def test_rate_rule_fires_far_below_the_absolute_threshold():
     assert ctx["count"] == 24
 
 
+@pytest.mark.parametrize(
+    ("failures", "total"),
+    [
+        # 1 failure out of 3 requests is 33% and must not page.
+        pytest.param(1, 3, id="quiet-window"),
+        pytest.param(10, 10_000, id="healthy-window"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_rate_rule_ignores_a_quiet_window():
-    """1 failure out of 3 requests is 33% and must not page."""
-    pool = _rate_pool(failures=1, total=3)
-    alerter = _rate_alerter(pool)
-    with patch(
-        "serving.admin.failed_request_alerter.alert_on_transition",
-        new=AsyncMock(return_value=True),
-    ) as sink:
-        await alerter.run_check()
-    assert sink.await_args.kwargs["breached"] is False
-
-
-@pytest.mark.asyncio
-async def test_rate_rule_ignores_a_healthy_window():
-    pool = _rate_pool(failures=10, total=10_000)
+async def test_rate_rule_ignores_a_window(failures, total):
+    pool = _rate_pool(failures=failures, total=total)
     alerter = _rate_alerter(pool)
     with patch(
         "serving.admin.failed_request_alerter.alert_on_transition",

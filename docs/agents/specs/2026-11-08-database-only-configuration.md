@@ -21,9 +21,10 @@ to configure" state. It has no bundled provider and assumes no model.
 - An expand migration copies existing `route_catalog` documents into settings
   without overwriting administrator settings. Embedded credentials become
   separate secret settings that the documents reference.
-- The old rows stay so the previous release keeps working, and later saves of
-  model and routing documents are mirrored into them. The new gateway never
-  reads them.
+- The old rows stayed so the previous release kept working, and later saves
+  of model and routing documents were mirrored into them, until
+  `0042_drop_legacy_objects` dropped the table and the mirror. The new gateway
+  never read them.
 - Nothing imports external YAML overlays any more. `import-legacy`, which
   imported them once, was retired with the variables that named the files;
   the last release that read them was 20261107.1. A deployment upgrading from

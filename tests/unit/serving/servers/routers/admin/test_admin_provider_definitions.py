@@ -720,15 +720,28 @@ async def test_list_provider_definitions_excludes_openrouter_pinned_route_target
     assert "parasail" not in providers
 
 
+@pytest.mark.parametrize(
+    "provider",
+    [
+        pytest.param("chutes", id="built-in-name"),
+        # An extension's key-provider alias is code-managed too.
+        pytest.param("extension_alias", id="alias-name"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_list_provider_definitions_ignores_legacy_builtin_definition_row(monkeypatch):
+async def test_list_provider_definitions_ignores_a_definition_row_under_a_reserved_name(
+    monkeypatch, provider
+):
+    monkeypatch.setitem(
+        provider_definitions.dynamic_keys._KEY_PROVIDER_ALIASES, "extension_alias", "example"
+    )
     store = FakeProviderDefinitionStore(
         {
-            "chutes": ProviderDefinitionRow(
-                provider="chutes",
-                display_name="Legacy Chutes",
+            provider: ProviderDefinitionRow(
+                provider=provider,
+                display_name="Legacy provider",
                 adapter_kind="openai_compat",
-                default_base_url="https://legacy-chutes.test/v1",
+                default_base_url="https://legacy.example.test/v1",
                 status="active",
                 created_at=None,  # type: ignore[arg-type]
                 updated_at=None,  # type: ignore[arg-type]
@@ -929,17 +942,24 @@ models:
     assert specs["local-a"].adapter_kind == "vllm"
 
 
+@pytest.mark.parametrize(
+    ("configured", "shown"),
+    [
+        # A `provider_display_name:` on a route of a PROVIDER_TARGETS provider must
+        # reach the registry tab too, or it would disagree with the performance,
+        # token-usage, and availability views, which read the same config name.
+        pytest.param("Chutes (subscription)", "Chutes (subscription)", id="config-name"),
+        pytest.param("", "Chutes", id="built-in-label"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_display_name_applies_to_a_selectable_built_in_provider(monkeypatch):
-    """A `provider_display_name:` on a route of a PROVIDER_TARGETS provider must
-    reach the registry tab too, or it would disagree with the performance,
-    token-usage, and availability views, which read the same config name."""
+async def test_a_built_in_providers_display_name(configured, shown):
     spec = provider_definitions.ConfigProviderSpec(
         provider="chutes",
         adapter_kind="chutes",
         default_base_url="https://llm.chutes.ai/v1",
         model_ids=frozenset(["minimax-fast"]),
-        display_name="Chutes (subscription)",
+        display_name=configured,
     )
     op_store = _NoKeysStore()
 
@@ -952,29 +972,7 @@ async def test_display_name_applies_to_a_selectable_built_in_provider(monkeypatc
         models_by_provider={"chutes": {"minimax-fast"}},
     )
 
-    assert item.display_name == "Chutes (subscription)"
-
-
-@pytest.mark.asyncio
-async def test_built_in_label_is_used_when_config_names_nothing(monkeypatch):
-    spec = provider_definitions.ConfigProviderSpec(
-        provider="chutes",
-        adapter_kind="chutes",
-        default_base_url="https://llm.chutes.ai/v1",
-        model_ids=frozenset(["minimax-fast"]),
-    )
-    op_store = _NoKeysStore()
-
-    item = await provider_definitions._build_provider_item(
-        provider="chutes",
-        custom_row=None,
-        config_spec=spec,
-        source="built_in",
-        op_store=op_store,
-        models_by_provider={"chutes": {"minimax-fast"}},
-    )
-
-    assert item.display_name == "Chutes"
+    assert item.display_name == shown
 
 
 @pytest.mark.asyncio
@@ -1397,44 +1395,6 @@ async def test_create_provider_definition_rejects_key_provider_aliases(monkeypat
 
     assert excinfo.value.status_code == 409
     assert store.upserts == []
-
-
-@pytest.mark.asyncio
-async def test_list_provider_definitions_ignores_alias_named_definition_row(monkeypatch):
-    monkeypatch.setitem(
-        provider_definitions.dynamic_keys._KEY_PROVIDER_ALIASES, "extension_alias", "example"
-    )
-    store = FakeProviderDefinitionStore(
-        {
-            "extension_alias": ProviderDefinitionRow(
-                provider="extension_alias",
-                display_name="Legacy Extension",
-                adapter_kind="openai_compat",
-                default_base_url="https://api.example.test/v1",
-                status="active",
-                created_at=None,  # type: ignore[arg-type]
-                updated_at=None,  # type: ignore[arg-type]
-            )
-        }
-    )
-    registered_rows = []
-
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
-    monkeypatch.setattr(provider_definitions.dynamic_keys, "get_known_providers", set)
-    monkeypatch.setattr(
-        provider_definitions.provider_registry,
-        "register_provider_definition",
-        registered_rows.append,
-    )
-
-    response = await provider_definitions.list_provider_definitions(
-        _admin_id="admin",
-        op_store=store,
-        services=_empty_services(),
-    )
-
-    assert response.providers == []
-    assert registered_rows == []
 
 
 def test_configured_provider_specs_resolve_a_registered_default(tmp_path, monkeypatch):

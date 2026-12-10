@@ -197,33 +197,29 @@ async def test_streaming_clean_eof_without_terminal_signal_is_incomplete():
 
 
 @pytest.mark.asyncio
-async def test_streaming_terminal_finish_reason_without_done_remains_compatible():
-    """A finish_reason is sufficient proof of a complete upstream stream."""
-
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        # A finish_reason is sufficient proof of a complete upstream stream: some
+        # compatible upstreams omit [DONE] after the terminal chunk.
+        pytest.param(
+            [
+                _make_chunk(delta={"content": "complete"}),
+                _make_chunk(delta={}, finish_reason="stop"),
+            ],
+            id="terminal-finish-reason-without-done",
+        ),
+        # The upstream [DONE] sentinel remains a sufficient terminal signal.
+        pytest.param(
+            [_make_chunk(delta={"content": "complete"}), "data: [DONE]"],
+            id="done-without-finish-reason",
+        ),
+    ],
+)
+async def test_streaming_terminal_signal_remains_compatible(upstream):
     async def fake_stream_post(*args, **kwargs):
-        yield _make_chunk(delta={"content": "complete"})
-        yield _make_chunk(delta={}, finish_reason="stop")
-        # Some compatible upstreams omit [DONE] after the terminal chunk.
-
-    adapter = _make_adapter(processor="default")
-    adapter.http.stream_post = fake_stream_post
-
-    chunks = [
-        chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
-    ]
-
-    assert chunks[-1] == "data: [DONE]\n\n"
-    final = json.loads(chunks[-2][6:])
-    assert final["choices"][0]["finish_reason"] == "stop"
-
-
-@pytest.mark.asyncio
-async def test_streaming_done_without_finish_reason_remains_compatible():
-    """The upstream [DONE] sentinel remains a sufficient terminal signal."""
-
-    async def fake_stream_post(*args, **kwargs):
-        yield _make_chunk(delta={"content": "complete"})
-        yield "data: [DONE]"
+        for line in upstream:
+            yield line
 
     adapter = _make_adapter(processor="default")
     adapter.http.stream_post = fake_stream_post
@@ -908,41 +904,38 @@ async def test_extra_body_defaults_are_forwarded_to_streaming_requests():
 class TestGetProcessorAutoDetect:
     """GLM models should no longer auto-select GLMProcessor."""
 
-    def test_glm_model_returns_default_processor(self):
-        assert isinstance(get_processor("glm-4.7-flash"), DefaultProcessor)
-
-    def test_glm5_model_returns_default_processor(self):
-        assert isinstance(get_processor("glm-5"), DefaultProcessor)
-
-    def test_qwen_coder_still_auto_detected(self):
-        assert isinstance(get_processor("qwen3-coder-30b"), QwenCoderProcessor)
-
-    def test_minimax_still_auto_detected(self):
-        assert isinstance(get_processor("minimax-m2.7"), ThinkBlockProcessor)
-
-    def test_unknown_model_returns_default(self):
-        assert isinstance(get_processor("some-random-model"), DefaultProcessor)
+    @pytest.mark.parametrize(
+        ("model_id", "processor_cls"),
+        [
+            pytest.param("glm-4.7-flash", DefaultProcessor, id="glm-model-returns-default"),
+            pytest.param(
+                "qwen3-coder-30b", QwenCoderProcessor, id="qwen-coder-still-auto-detected"
+            ),
+            pytest.param("minimax-m2.7", ThinkBlockProcessor, id="minimax-still-auto-detected"),
+            pytest.param("some-random-model", DefaultProcessor, id="unknown-model-returns-default"),
+        ],
+    )
+    def test_auto_detects_processor(self, model_id, processor_cls):
+        assert isinstance(get_processor(model_id), processor_cls)
 
 
 class TestGetProcessorOverride:
     """Explicit override bypasses auto-detection."""
 
-    def test_override_default(self):
-        assert isinstance(get_processor("glm-4.7-flash", override="default"), DefaultProcessor)
-
-    def test_override_glm(self):
-        assert isinstance(get_processor("some-model", override="glm"), GLMProcessor)
-
-    def test_override_qwen_coder(self):
-        assert isinstance(get_processor(None, override="qwen_coder"), QwenCoderProcessor)
-
-    def test_override_think_block(self):
-        assert isinstance(get_processor(None, override="think_block"), ThinkBlockProcessor)
-
-    def test_override_reasoning_extract(self):
-        assert isinstance(
-            get_processor(None, override="reasoning_extract"), ReasoningExtractProcessor
-        )
+    @pytest.mark.parametrize(
+        ("model_id", "override", "processor_cls"),
+        [
+            pytest.param("glm-4.7-flash", "default", DefaultProcessor, id="default"),
+            pytest.param("some-model", "glm", GLMProcessor, id="glm"),
+            pytest.param(None, "qwen_coder", QwenCoderProcessor, id="qwen-coder"),
+            pytest.param(None, "think_block", ThinkBlockProcessor, id="think-block"),
+            pytest.param(
+                None, "reasoning_extract", ReasoningExtractProcessor, id="reasoning-extract"
+            ),
+        ],
+    )
+    def test_override_selects_processor(self, model_id, override, processor_cls):
+        assert isinstance(get_processor(model_id, override=override), processor_cls)
 
     def test_invalid_override_raises(self):
         with pytest.raises(ValueError, match="Unknown processor override"):
@@ -950,19 +943,26 @@ class TestGetProcessorOverride:
 
 
 @pytest.mark.asyncio
-async def test_streaming_tool_call_truncated_at_max_tokens_keeps_length_finish():
-    """C13: saw_tool_calls must not overwrite a 'length' finish_reason as 'tool_calls'."""
-
+@pytest.mark.parametrize(
+    ("arguments", "finish_reason", "expected"),
+    [
+        # C13: saw_tool_calls must not overwrite a 'length' finish_reason as 'tool_calls'.
+        pytest.param('{"a":', "length", "length", id="truncated-at-max-tokens-keeps-length"),
+        # C13: the known 'provider streams tool_calls but reports stop' quirk still normalizes.
+        pytest.param("{}", "stop", "tool_calls", id="stop-finish-normalized-to-tool-calls"),
+    ],
+)
+async def test_streaming_tool_call_finish_reason(arguments, finish_reason, expected):
     async def fake_stream_post(*args, **kwargs):
         yield _make_chunk(
             delta={
                 "role": "assistant",
                 "tool_calls": [
-                    {"index": 0, "id": "c1", "function": {"name": "write", "arguments": '{"a":'}}
+                    {"index": 0, "id": "c1", "function": {"name": "write", "arguments": arguments}}
                 ],
             }
         )
-        yield _make_chunk(delta={}, finish_reason="length")
+        yield _make_chunk(delta={}, finish_reason=finish_reason)
         yield "data: [DONE]"
 
     adapter = _make_adapter(processor="default")
@@ -973,34 +973,7 @@ async def test_streaming_tool_call_truncated_at_max_tokens_keeps_length_finish()
     ]
     payloads = [json.loads(chunk[6:]) for chunk in chunks if chunk.strip() != "data: [DONE]"]
     final = payloads[-1]
-    assert final["choices"][0]["finish_reason"] == "length"
-
-
-@pytest.mark.asyncio
-async def test_streaming_tool_call_with_stop_finish_normalized_to_tool_calls():
-    """C13: the known 'provider streams tool_calls but reports stop' quirk still normalizes."""
-
-    async def fake_stream_post(*args, **kwargs):
-        yield _make_chunk(
-            delta={
-                "role": "assistant",
-                "tool_calls": [
-                    {"index": 0, "id": "c1", "function": {"name": "write", "arguments": "{}"}}
-                ],
-            }
-        )
-        yield _make_chunk(delta={}, finish_reason="stop")
-        yield "data: [DONE]"
-
-    adapter = _make_adapter(processor="default")
-    adapter.http.stream_post = fake_stream_post
-
-    chunks = [
-        chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
-    ]
-    payloads = [json.loads(chunk[6:]) for chunk in chunks if chunk.strip() != "data: [DONE]"]
-    final = payloads[-1]
-    assert final["choices"][0]["finish_reason"] == "tool_calls"
+    assert final["choices"][0]["finish_reason"] == expected
 
 
 @pytest.mark.asyncio

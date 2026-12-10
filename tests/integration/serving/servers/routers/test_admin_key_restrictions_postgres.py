@@ -410,11 +410,13 @@ async def test_the_owner_cannot_lift_a_key_suspension_and_resuming_does(gateway:
         f"/user/api-keys/{account.first_key[:12]}", headers=headers
     )
     created = await gateway.client.post("/user/api-keys", headers=headers)
-    regenerated = await gateway.client.post("/user/api-keys/regenerate", headers=headers)
+    regenerated = await gateway.client.post(
+        f"/user/api-keys/{account.first_key[:12]}/regenerate", headers=headers
+    )
 
     assert revoked.status_code == 409
     assert (created.status_code, _message(created)) == (409, AccountKeysSuspendedError.MESSAGE)
-    # Its only key is not active, so there is none to regenerate.
+    # Its key is not active, so there is none to regenerate.
     assert regenerated.status_code == 404
 
     await _restrict(gateway, account.user_id, status="active")
@@ -507,13 +509,11 @@ async def test_a_key_made_beside_suspended_ones_is_not_given_a_new_secret(gatewa
     await _set(gateway, beside, "status", "active")
     before = await _keys(gateway, account.user_id)
 
-    for path in (f"/user/api-keys/{beside[:12]}/regenerate", "/user/api-keys/regenerate"):
-        response = await gateway.client.post(path, headers=account.headers)
-        assert (response.status_code, _message(response)) == (
-            409,
-            AccountKeysSuspendedError.MESSAGE,
-        ), path
+    response = await gateway.client.post(
+        f"/user/api-keys/{beside[:12]}/regenerate", headers=account.headers
+    )
 
+    assert (response.status_code, _message(response)) == (409, AccountKeysSuspendedError.MESSAGE)
     assert await _keys(gateway, account.user_id) == before
 
 
@@ -542,25 +542,22 @@ async def test_no_key_is_given_a_new_secret_once_the_key_expiry_has_passed(
 ):
     """The new secret would be expired from the start, also on a key without the expiry."""
     account = await _console_account(gateway)
-    paths = [f"/user/api-keys/{account.first_key[:12]}/regenerate", "/user/api-keys/regenerate"]
+    key = account.first_key
     if beside:
-        _, key = await account.issue()
-        assert key is not None
-        # Several active keys: the route without a prefix names none of them.
-        paths = [f"/user/api-keys/{key[:12]}/regenerate"]
+        _, issued = await account.issue()
+        assert issued is not None
+        key = issued
     await _restrict(gateway, account.user_id, expires_at=_passed().isoformat())
     if beside:
         await _set(gateway, key, "expires_at", None)
         assert await _serves(gateway, key)
     before = await _keys(gateway, account.user_id)
 
-    for path in paths:
-        response = await gateway.client.post(path, headers=account.headers)
-        assert (response.status_code, _message(response)) == (
-            409,
-            AccountKeysExpiredError.MESSAGE,
-        ), path
+    response = await gateway.client.post(
+        f"/user/api-keys/{key[:12]}/regenerate", headers=account.headers
+    )
 
+    assert (response.status_code, _message(response)) == (409, AccountKeysExpiredError.MESSAGE)
     assert await _keys(gateway, account.user_id) == before
 
 

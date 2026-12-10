@@ -485,8 +485,8 @@ export function formatRequestWindow(window: RequestWindow): string {
 
 /**
  * One lookback window's volume. The figures count the requests callers made
- * directly; each bar stacks the batch worker's on top, in violet. With
- * `onSelect`, a bar is a button that lists its requests below.
+ * directly; each bar stacks the batch worker's on top, in violet. A bar is a
+ * button that lists its requests below.
  */
 function RequestMetricsCard({
   metric,
@@ -497,17 +497,15 @@ function RequestMetricsCard({
   // The stretch the list is narrowed to: its bar, if this card has it, is marked.
   // Both ends count: an hour bar and a five-minute bar can start together.
   selected?: RequestWindow | null;
-  // Absent for a gateway that cannot narrow the list to a bar.
-  onSelect?: (window: RequestWindow, bucket: AdminRequestMetricsBucket) => void;
+  onSelect: (window: RequestWindow, bucket: AdminRequestMetricsBucket) => void;
 }) {
   const stackedCount = (bucket: AdminRequestMetricsBucket) =>
-    bucket.request_count + (bucket.batch_request_count ?? 0);
+    bucket.request_count + bucket.batch_request_count;
   const maxRequests = Math.max(...metric.buckets.map(stackedCount), 1);
   // Split out of `error_requests` by the backend, so the two are read side by
-  // side. Older payloads omit the field; treating that as 0 shows the card as it
-  // looked before the split rather than inventing a count.
-  const disconnects = metric.client_disconnect_requests ?? 0;
-  const batchRequests = metric.batch_requests ?? 0;
+  // side.
+  const disconnects = metric.client_disconnect_requests;
+  const batchRequests = metric.batch_requests;
 
   return (
     <RequestVolumeCard
@@ -533,10 +531,10 @@ function RequestMetricsCard({
     >
       <div className="mt-4 flex h-16 items-end gap-px overflow-hidden rounded-md bg-gray-50 px-1 py-1">
         {metric.buckets.map((bucket) => {
-          const batch = bucket.batch_request_count ?? 0;
+          const batch = bucket.batch_request_count;
           const stacked = bucket.request_count + batch;
           const height = stacked === 0 ? 2 : (stacked / maxRequests) * 100;
-          const bucketDisconnects = bucket.client_disconnect_count ?? 0;
+          const bucketDisconnects = bucket.client_disconnect_count;
           // Disconnects are excluded here on purpose: a bar goes red to flag a
           // window where the gateway is failing, and a run of callers hanging up
           // mid-stream is not that. Batch failures are left out too: the batch
@@ -547,7 +545,7 @@ function RequestMetricsCard({
           const summary = `${formatRequestWindow(window)}: ${bucket.request_count} requests, ${
             bucket.error_count
           } errors, ${bucketDisconnects} client disconnects${
-            batch > 0 ? `, ${batch} batch (${bucket.batch_error_count ?? 0} failed)` : ''
+            batch > 0 ? `, ${batch} batch (${bucket.batch_error_count} failed)` : ''
           }`;
           const segments = (
             <>
@@ -569,18 +567,6 @@ function RequestMetricsCard({
             </>
           );
           const barClass = 'flex min-w-0 flex-1 flex-col justify-end overflow-hidden rounded-t-sm';
-          if (!onSelect) {
-            return (
-              <div
-                key={bucket.start_time}
-                className={barClass}
-                style={{ height: `${height}%` }}
-                title={summary}
-              >
-                {segments}
-              </div>
-            );
-          }
           return (
             <button
               key={bucket.start_time}
@@ -694,9 +680,6 @@ export function RequestsTab({
   const [reqJumpPage, setReqJumpPage] = useState('');
   const [reqMetrics, setReqMetrics] = useState<AdminRequestMetricsWindow[]>([]);
   const [reqMetricsLoading, setReqMetricsLoading] = useState(false);
-  // Whose requests the volume cards count, as the gateway answered: an older
-  // gateway counts every request and cannot narrow the list to a bar.
-  const [reqMetricsSource, setReqMetricsSource] = useState<string>('interactive');
   const filtersRef = useRef<HTMLDivElement>(null);
   // Bumped by Refresh / Clear errors so the per-endpoint performance panel
   // reloads alongside the volume cards and the list. Filter changes reload it
@@ -757,9 +740,8 @@ export function RequestsTab({
         if (seq !== reqSeqRef.current) return;
         setReqEntries(d.requests);
         setReqTotal(d.total);
-        setReqTotalExact(d.total_exact ?? true);
-        // An older gateway sends no has_more; its total is always exact.
-        setReqHasMore(d.has_more ?? reqOffset + d.requests.length < d.total);
+        setReqTotalExact(d.total_exact);
+        setReqHasMore(d.has_more);
       } catch (e) {
         if (seq === reqSeqRef.current) toast.error(getErrorMessage(e));
       } finally {
@@ -803,7 +785,6 @@ export function RequestsTab({
       // The requests callers made, with the batch worker's beside them per bar.
       const d = await getRequestMetrics('interactive');
       setReqMetrics(d.windows);
-      setReqMetricsSource(d.source ?? 'all');
     } catch (e) {
       toast.error(getErrorMessage(e));
     } finally {
@@ -964,16 +945,9 @@ export function RequestsTab({
             <div>
               <h2 className="text-[15px] font-semibold text-gray-900">Request volume</h2>
               <p className="text-[12px] text-gray-500">
-                {reqMetricsSource === 'interactive' ? (
-                  <>
-                    Requests callers made directly, over short and long lookback windows. Each bar
-                    stacks the batch worker&apos;s requests on top, in{' '}
-                    <span className="text-violet-600">violet</span>; click a bar to list its
-                    requests.
-                  </>
-                ) : (
-                  'Traffic trends across short and long lookback windows, batch requests included.'
-                )}
+                Requests callers made directly, over short and long lookback windows. Each bar
+                stacks the batch worker&apos;s requests on top, in{' '}
+                <span className="text-violet-600">violet</span>; click a bar to list its requests.
               </p>
             </div>
             {refreshButton}
@@ -985,9 +959,7 @@ export function RequestsTab({
                   key={metric.key}
                   metric={metric}
                   selected={reqWindow}
-                  // An older gateway counts every request and ignores a
-                  // stretch: its bars stay plain.
-                  onSelect={reqMetricsSource === 'interactive' ? handleSelectWindow : undefined}
+                  onSelect={handleSelectWindow}
                 />
               ))}
             </div>

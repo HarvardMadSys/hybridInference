@@ -496,9 +496,9 @@ export function SettingsTab({
   };
 
   // A tab with nothing to show on this gateway is not listed: Other until a
-  // later backend brings something for it, a configuration tab while an older
-  // backend has no configuration to read. The tab the address names stays
-  // listed while the runtime settings it may hold are on their way.
+  // later backend brings something for it, a configuration tab while the
+  // configuration cannot be read. The tab the address names stays listed while
+  // the runtime settings it may hold are on their way.
   const tabs = SETTINGS_TABS.filter(
     (tab) => blocksOf(tab).some(hasContent) || (runtimeLoading && tab.key === activeTab),
   );

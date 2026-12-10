@@ -31,12 +31,9 @@ export type ConfigDrafts = Record<string, ConfigDraft>;
 
 const INTEGER_PATTERN = /^[+-]?\d+$/;
 
-/**
- * A setting that accepts no edit at all, as the backend reports it. A backend
- * that predates `locked` locks an immutable setting once it has a value.
- */
+/** A setting that accepts no edit at all, as the backend reports it. */
 export function isLocked(entry: ConfigEntry): boolean {
-  return entry.locked ?? (entry.immutable && entry.is_set);
+  return entry.locked;
 }
 
 /** What a non-secret editor shows before any edit. */
@@ -158,7 +155,7 @@ export function withoutKeys<T>(
  * `undefined` when it is none of them.
  */
 export function matchingChoice(entry: ConfigEntry, value: string): string | undefined {
-  const choices = entry.choices ?? [];
+  const choices = entry.choices;
   if (entry.case_sensitive) return choices.find((choice) => choice === value);
   const folded = value.toLowerCase();
   return choices.find((choice) => choice.toLowerCase() === folded);
@@ -408,10 +405,9 @@ export function hasStoredValue(entry: ConfigEntry): boolean {
  * Whether "Mark as secret" applies: a variable from a configuration file, a
  * numbered provider key or a custom one (a built-in setting's flag is fixed)
  * that is not secret yet, is not locked, and has a row in the database — a
- * value or a reset — for the flag to stay on. A backend that does not report
- * `origin` predates marking, so it is offered nothing.
+ * value or a reset — for the flag to stay on.
  */
 export function canMarkSecret(entry: ConfigEntry): boolean {
-  if (entry.origin === undefined || entry.origin === 'static') return false;
+  if (entry.origin === 'static') return false;
   return !entry.secret && !isLocked(entry) && entry.updated_at != null;
 }

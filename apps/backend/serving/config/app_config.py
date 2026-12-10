@@ -2349,9 +2349,8 @@ def entry(key: str) -> ConfigEntry | None:
 #: Categories every setting of which is security-relevant (:func:`security_relevant`).
 #: The two that hold the application documents are among them: the model catalog
 #: and the routing policy say where requests go, the single sign-on providers who
-#: may sign in. So is sign-up: who hears about new accounts, the quota a new
-#: account starts with, and the per-address limits and captcha that hold back
-#: mass registration.
+#: may sign in. So is sign-up: who hears about new accounts, and the per-address
+#: limits and captcha that hold back mass registration.
 SECURITY_CATEGORIES: frozenset[str] = frozenset(
     {"security", "network", "phone", "privacy", "models", "application", "signup"}
 )
@@ -2812,8 +2811,7 @@ async def restore_rows(
             await check_plan(transaction, plan.summary)
         for key in sorted(plan.to_delete):
             await transaction.delete(key)
-        # A row the restore keeps is not rewritten: rewriting the catalog would
-        # replace the previous release's copy of it (0014's mirror) as well.
+        # A row the restore keeps is not rewritten.
         written = [row for key, row in plan.target_rows.items() if key not in plan.untouched]
         if written:
             await transaction.write(written)

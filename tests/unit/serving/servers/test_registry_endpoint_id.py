@@ -6,65 +6,55 @@ import pytest
 
 from routing.routers import FixedRouter
 from routing.routewise.router import ProviderType, RouteWiseRouter
-from serving.servers.registry import _make_adapter, _make_provider_id, register_from_models_yaml
+from serving.servers.registry import _make_adapter, _make_provider_id
+from tests.fixtures.model_catalog import register_models_file
 
 # ---------------------------------------------------------------------------
-# Local endpoints — must include port to avoid collisions
+# Endpoint IDs — local endpoints must include port to avoid collisions
 # ---------------------------------------------------------------------------
 
 
-def test_localhost_includes_port() -> None:
-    assert _make_provider_id("m", "sglang", "http://localhost:8003") == "m:local-8003"
-
-
-def test_host_docker_internal_includes_port() -> None:
-    eid = _make_provider_id("glm-4.7-flash", "openai_compat", "http://host.docker.internal:8004/v1")
-    assert eid == "glm-4.7-flash:local-8004"
-
-
-def test_127_includes_port() -> None:
-    assert _make_provider_id("m", "vllm", "http://127.0.0.1:5000") == "m:local-5000"
+@pytest.mark.parametrize(
+    ("kind", "base_url", "expected"),
+    [
+        pytest.param(
+            "sglang", "http://localhost:8003", "m:local-8003", id="localhost-includes-port"
+        ),
+        pytest.param(
+            "openai_compat",
+            "http://host.docker.internal:8004/v1",
+            "m:local-8004",
+            id="host-docker-internal-includes-port",
+        ),
+        pytest.param("vllm", "http://127.0.0.1:5000", "m:local-5000", id="127-includes-port"),
+        pytest.param("sglang", "http://localhost", "m:local", id="local-without-port"),
+        # Remote endpoints: unchanged behavior.
+        pytest.param("zai", "https://api.z.ai/v4/", "m:zai-api", id="zai-api"),
+        pytest.param("chutes", "https://llm.chutes.ai", "m:chutes-api", id="chutes-api"),
+        pytest.param(
+            "openai_compat",
+            "https://api.minimax.io",
+            "m:minimax-api",
+            id="minimax-extracted-from-hostname",
+        ),
+        pytest.param(
+            "minimax",
+            "https://api.minimax.io",
+            "m:minimax-api",
+            id="minimax-kind-uses-kind-api-format",
+        ),
+        # urlparse doesn't raise on malformed URLs; hostname becomes None → "unknown"
+        pytest.param("sglang", "not-a-url", "m:unknown-api", id="fallback-on-bad-url"),
+    ],
+)
+def test_make_provider_id(kind: str, base_url: str, expected: str) -> None:
+    assert _make_provider_id("m", kind, base_url) == expected
 
 
 def test_different_ports_produce_different_ids() -> None:
     a = _make_provider_id("m", "sglang", "http://host.docker.internal:8004")
     b = _make_provider_id("m", "sglang", "http://host.docker.internal:8007")
     assert a != b
-
-
-def test_local_without_port_fallback() -> None:
-    assert _make_provider_id("m", "sglang", "http://localhost") == "m:local"
-
-
-# ---------------------------------------------------------------------------
-# Remote endpoints — unchanged behavior
-# ---------------------------------------------------------------------------
-
-
-def test_zai_api() -> None:
-
-    assert _make_provider_id("glm-4.6", "zai", "https://api.z.ai/v4/") == "glm-4.6:zai-api"
-
-
-def test_chutes_api() -> None:
-    eid = _make_provider_id("qwen3-coder", "chutes", "https://llm.chutes.ai")
-    assert eid == "qwen3-coder:chutes-api"
-
-
-def test_minimax_extracted_from_hostname() -> None:
-    eid = _make_provider_id("minimax-m2.7", "openai_compat", "https://api.minimax.io")
-    assert eid == "minimax-m2.7:minimax-api"
-
-
-def test_minimax_kind_uses_kind_api_format() -> None:
-    eid = _make_provider_id("minimax-m2.7", "minimax", "https://api.minimax.io")
-    assert eid == "minimax-m2.7:minimax-api"
-
-
-def test_fallback_on_bad_url() -> None:
-    # urlparse doesn't raise on malformed URLs; hostname becomes None → "unknown"
-    eid = _make_provider_id("m", "sglang", "not-a-url")
-    assert eid == "m:unknown-api"
 
 
 def test_sglang_routes_request_stream_usage() -> None:
@@ -119,7 +109,7 @@ def test_tool_capable_kinds_request_stream_usage(kind: str) -> None:
     assert adapter.config.include_usage_in_stream is True
 
 
-def test_register_from_models_yaml_merges_route_entry_route_metadata(tmp_path) -> None:
+def test_register_merges_route_entry_route_metadata(tmp_path) -> None:
     path = tmp_path / "models.yaml"
     path.write_text(
         """
@@ -148,7 +138,7 @@ models:
     )
     fixed = FixedRouter()
 
-    register_from_models_yaml(fixed, path)
+    register_models_file(fixed, path)
 
     adapter = fixed.routes["glm-4.7"].adapters[0][0]
     assert adapter.config.route_metadata == {

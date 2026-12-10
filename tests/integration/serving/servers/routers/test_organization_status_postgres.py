@@ -430,7 +430,7 @@ async def test_a_session_of_a_member_is_refused_can_sign_out_and_works_again_aft
 
     await _suspend(state)
 
-    for path in ("/user/me", "/user/usage", "/user/api-keys"):
+    for path in ("/user/me", "/user/usage", "/user/api-keys/all"):
         refused = await bob.get(path, headers=bob_headers)
         assert refused.status_code == 403, path
         assert refused.json()["detail"] == REFUSAL["message"]

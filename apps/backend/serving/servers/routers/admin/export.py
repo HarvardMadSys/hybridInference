@@ -159,7 +159,6 @@ class ExportFilters:
     user_id: str | None = None
     session_id: str | None = None
     model_id: str | None = None
-    errors_only: bool = False
     outcome: str | None = None
     request_type: str | None = None
     source: str | None = None
@@ -181,9 +180,7 @@ class ExportFilters:
         values["start_time"] = datetime.fromisoformat(claims["start_time"])
         values["end_time"] = datetime.fromisoformat(claims["end_time"])
         # Only a JSON true is true: a string "false", should a claim ever be
-        # written as one, must not turn content on. A link issued before
-        # research_consent existed has no such claim, and takes every account.
-        values["errors_only"] = values["errors_only"] is True
+        # written as one, must not turn content on.
         values["include_content"] = values["include_content"] is True
         values["research_consent"] = values["research_consent"] is True
         return cls(**values)
@@ -195,7 +192,6 @@ def export_filters(
     user_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
-    errors_only: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -211,11 +207,9 @@ def export_filters(
     - user_id: Filter by user ID, name, or email (substring match)
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID (substring match)
-    - errors_only: If true, only include requests with errors. Equivalent to
-      ``outcome=errors``; kept for existing callers
     - outcome: Outcome class to export, as on ``/admin/recent-requests``
       (``"all"``, ``"errors"``, ``"errors_excluding_disconnects"``,
-      ``"client_disconnect"`` or ``"model_queued"``). Wins over ``errors_only``
+      ``"client_disconnect"`` or ``"model_queued"``)
     - request_type: ``"embedding"`` to export only embedding requests,
       ``"chat"`` to exclude them; any other value (or omission) applies no filter
     - source: ``"interactive"``, ``"batch"`` or ``"all"``, as on
@@ -240,7 +234,6 @@ def export_filters(
         user_id=user_id,
         session_id=session_id,
         model_id=model_id,
-        errors_only=errors_only,
         outcome=outcome,
         request_type=request_type,
         source=source,
@@ -291,7 +284,7 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
     # Same outcome vocabulary as the list view, so exporting the rows an admin
     # has narrowed to "client disconnects" yields those rows and not the whole
     # error stream. Constant predicate — no bind param to renumber.
-    outcome_sql = resolve_request_outcome_filter(filters.outcome, errors_only=filters.errors_only)
+    outcome_sql = resolve_request_outcome_filter(filters.outcome)
     if outcome_sql:
         where_clauses.append(outcome_sql)
 
@@ -378,7 +371,6 @@ async def _export_response(
             # record exactly what was accessed.
             "session_id": filters.session_id,
             "model_id": filters.model_id,
-            "errors_only": filters.errors_only,
             "outcome": filters.outcome,
             "request_type": filters.request_type,
             "source": filters.source,

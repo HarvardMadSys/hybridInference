@@ -55,11 +55,10 @@ const PARTS: readonly {
 /**
  * A summary row's requests by outcome, as each batch counts them: the
  * gateway's `failed` includes the expired requests, so they are taken out of it
- * here and shown on their own. A gateway older than the `expired` field leaves
- * them in `failed`.
+ * here and shown on their own.
  */
 export function summaryOutcomeCounts(usage: AdminBatchSummary['totals']): OutcomeCounts {
-  const expired = usage.expired ?? 0;
+  const expired = usage.expired;
   return {
     succeeded: usage.completed,
     failed: Math.max(usage.failed - expired, 0),

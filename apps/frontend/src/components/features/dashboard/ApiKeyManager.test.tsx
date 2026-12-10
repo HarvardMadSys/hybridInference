@@ -102,8 +102,6 @@ const MASKED = 'hyi-testkey01********************';
 
 function makeItem(overrides: Partial<ApiKeyListItem> = {}): ApiKeyListItem {
   return {
-    // The listing never carries the full key; the reveal route shows it.
-    api_key: null,
     revealable: true,
     key_prefix: 'hyi-testkey01',
     key_masked: MASKED,
@@ -192,7 +190,7 @@ describe('ApiKeyManager reveal + copy', () => {
   });
 
   it('says so when the clipboard refuses the key', async () => {
-    mockList(makeItem({ api_key: FULL_KEY }));
+    mockList(makeItem());
     writeText.mockRejectedValueOnce(new Error('denied'));
     render(<ApiKeyManager />);
 
@@ -200,16 +198,6 @@ describe('ApiKeyManager reveal + copy', () => {
 
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(toast.success).not.toHaveBeenCalled();
-  });
-
-  it('still shows a full key that an older gateway listed', () => {
-    mockList(makeItem({ api_key: FULL_KEY, revealable: undefined }));
-    render(<ApiKeyManager />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Show key' }));
-
-    expect(screen.getByText(FULL_KEY)).toBeInTheDocument();
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('does not render reveal/copy controls for a legacy key without a saved value', () => {
@@ -384,7 +372,6 @@ describe('ApiKeyManager with several keys', () => {
         key_prefix: 'hyi-dddddddd',
         key_masked: 'hyi-dead****',
         status: 'revoked',
-        api_key: null,
       }),
     ]);
     render(<ApiKeyManager />);

@@ -74,15 +74,28 @@ class TestExceptionHandlers:
             assert "timestamp" in data
 
     @pytest.mark.asyncio
-    async def test_invalid_credentials_handler(self, app_with_handlers):
-        """Test InvalidCredentialsError returns 401 with correct format."""
+    @pytest.mark.parametrize(
+        ("path", "status", "error_code"),
+        [
+            pytest.param(
+                "/test/invalid-credentials", 401, "INVALID_CREDENTIALS", id="invalid-credentials"
+            ),
+            pytest.param("/test/duplicate-key", 409, "DUPLICATE_API_KEY", id="duplicate-api-key"),
+            pytest.param(
+                "/test/email-not-verified", 403, "EMAIL_NOT_VERIFIED", id="email-not-verified"
+            ),
+        ],
+    )
+    async def test_handler_returns_its_status_and_error_code(
+        self, app_with_handlers, path, status, error_code
+    ):
         transport = ASGITransport(app=app_with_handlers)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/test/invalid-credentials")
+            response = await client.get(path)
 
-            assert response.status_code == 401
+            assert response.status_code == status
             data = response.json()
-            assert data["error_code"] == "INVALID_CREDENTIALS"
+            assert data["error_code"] == error_code
             assert "timestamp" in data
 
     @pytest.mark.asyncio
@@ -104,18 +117,6 @@ class TestExceptionHandlers:
             assert response.json()["message"] == "You already have an active API key"
 
     @pytest.mark.asyncio
-    async def test_duplicate_api_key_handler(self, app_with_handlers):
-        """Test DuplicateAPIKeyError returns 409 with correct format."""
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/test/duplicate-key")
-
-            assert response.status_code == 409
-            data = response.json()
-            assert data["error_code"] == "DUPLICATE_API_KEY"
-            assert "timestamp" in data
-
-    @pytest.mark.asyncio
     async def test_quota_exceeded_handler(self, app_with_handlers):
         """Test QuotaExceededError returns 429 with quota details."""
         transport = ASGITransport(app=app_with_handlers)
@@ -130,18 +131,6 @@ class TestExceptionHandlers:
             assert data["quota"] == 100.0
             assert data["spent"] == 105.5
             assert data["message"] == "Quota exceeded: $105.50 / $100.00"
-            assert "timestamp" in data
-
-    @pytest.mark.asyncio
-    async def test_email_not_verified_handler(self, app_with_handlers):
-        """Test EmailNotVerifiedError returns 403 with correct format."""
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/test/email-not-verified")
-
-            assert response.status_code == 403
-            data = response.json()
-            assert data["error_code"] == "EMAIL_NOT_VERIFIED"
             assert "timestamp" in data
 
     @pytest.mark.asyncio

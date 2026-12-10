@@ -2,15 +2,14 @@
 
 A caller that hangs up mid-stream is logged by
 ``completions_stream._finalize_cancelled`` as status 499 with a non-null
-``error``, so the historical "errors only" predicate swept it up alongside real
-failures — an hour of abandoned streams read as an hour of outage. These tests
-pin the split:
+``error``, so an errors predicate sweeps it up alongside real failures — an
+hour of abandoned streams read as an hour of outage. These tests pin the split:
 
 - ``/admin/request-metrics`` counts them in ``client_disconnect_count`` and
   keeps them out of ``error_count``, so the two can be read side by side.
 - ``/admin/recent-requests`` and the JSONL export accept an ``outcome`` filter
-  that can isolate the disconnects or hold them out of the error list, while the
-  older ``errors_only`` boolean keeps its exact meaning.
+  that can isolate the disconnects or hold them out of the error list, while
+  ``outcome=errors`` keeps them in.
 
 The status alone is not the test. Both failure handlers log whatever status the
 upstream exception carried, so a provider that answers 499 is an ordinary
@@ -244,9 +243,7 @@ async def test_list_outcome_filter_reaches_both_queries(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query", ["outcome=errors", "outcome=errors_excluding_disconnects", "errors_only=true"]
-)
+@pytest.mark.parametrize("query", ["outcome=errors", "outcome=errors_excluding_disconnects"])
 async def test_error_outcomes_leave_model_queued_rows_out(admin_client_capture, query: str):
     """A "model queued" 503 is a wait for capacity, not an error.
 
@@ -271,30 +268,17 @@ async def test_list_outcome_all_applies_no_predicate(admin_client_capture):
 
 
 @pytest.mark.asyncio
-async def test_list_errors_only_still_includes_disconnects(admin_client_capture):
-    """``errors_only`` keeps its meaning — ``outcome=errors``, disconnects included.
+async def test_list_errors_includes_disconnects(admin_client_capture):
+    """``outcome=errors`` lists the disconnects with the failures.
 
-    Bookmarked admin URLs and any external caller still get the rows
-    ``outcome=errors`` lists; narrowing that predicate to leave the disconnects
-    out would silently change what an unchanged request returns. ("Model
-    queued" answers are left out of both, as a wait and not an error.)
+    ("Model queued" answers are left out, as a wait and not an error.)
     """
     client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?errors_only=true")
+    resp = await client.get("/admin/recent-requests?outcome=errors")
     assert resp.status_code == 200, resp.text
     select_query, _ = calls["fetch"][0]
     assert "l.error IS NOT NULL" in select_query
     assert "terminal_state" not in select_query.split("WHERE", 1)[1]
-
-
-@pytest.mark.asyncio
-async def test_list_outcome_wins_over_errors_only(admin_client_capture):
-    client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?errors_only=true&outcome=client_disconnect")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "l.status_code = 499" in select_query
-    assert "l.error IS NOT NULL" not in select_query.split("WHERE", 1)[1]
 
 
 @pytest.mark.asyncio

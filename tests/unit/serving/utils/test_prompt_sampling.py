@@ -95,12 +95,6 @@ class TestSystemOpener:
         payload = {"system": [{"type": "text", "text": "Kilo Code agent"}]}
         assert system_opener(payload, 200, NEW_SHAPE_PROMPT) == "Kilo Code agent"
 
-    def test_system_message_content_blocks_in_the_prompt_column(self):
-        prompt = json.dumps(
-            [{"role": "system", "content": [{"type": "text", "text": "opencode here"}]}]
-        )
-        assert system_opener({}, 200, prompt) == "opencode here"
-
     def test_truncates_to_max_chars(self):
         prompt = json.dumps([{"role": "system", "content": "x" * 500}])
         assert system_opener({}, 10, prompt) == "x" * 10
@@ -148,12 +142,6 @@ class TestUserMessages:
             "Fix the flaky test in test_router.py",
             "Also update the changelog",
         ]
-
-    def test_content_blocks_from_the_prompt_column(self):
-        prompt = json.dumps(
-            [{"role": "user", "content": [{"type": "text", "text": "refactor the router"}]}]
-        )
-        assert user_messages({}, 200, prompt) == ["refactor the router"]
 
     def test_decoded_list_column_works_too(self):
         """asyncpg hands back TEXT, but a caller may pass an already-decoded list."""

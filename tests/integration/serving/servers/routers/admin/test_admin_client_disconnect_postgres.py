@@ -203,20 +203,15 @@ async def test_upstream_499_survives_in_errors_excluding_disconnects(client: Asy
 
 
 @pytest.mark.asyncio
-async def test_errors_still_covers_every_failure_including_disconnects(client: AsyncClient):
-    """``outcome=errors`` keeps the meaning ``errors_only`` always had."""
-    every_failure = {
+async def test_errors_covers_every_failure_including_disconnects(client: AsyncClient):
+    """``outcome=errors`` lists every failure, client disconnects included."""
+    assert await _ids(client, "errors") == {
         _GATEWAY_DISCONNECT,
         _UPSTREAM_499,
         _NULL_STATUS,
         _SERVER_ERROR,
         _OTHER_503,
     }
-    assert await _ids(client, "errors") == every_failure
-    # The legacy flag is the same predicate, so it selects the same rows.
-    resp = await client.get("/admin/recent-requests?errors_only=true&days=1")
-    assert resp.status_code == 200, resp.text
-    assert {row["request_id"] for row in resp.json()["requests"]} == every_failure
 
 
 @pytest.mark.asyncio

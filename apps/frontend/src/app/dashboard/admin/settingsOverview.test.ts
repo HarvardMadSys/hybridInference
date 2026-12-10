@@ -28,12 +28,29 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
 
 function flag(key: string, value: boolean): RuntimeSettingItem {
-  return { key, value, value_type: 'bool', default_value: value, description: key };
+  return {
+    key,
+    value,
+    value_type: 'bool',
+    default_value: value,
+    description: key,
+    security_relevant: false,
+  };
 }
 
 const webhook = (key: string, set: boolean) =>

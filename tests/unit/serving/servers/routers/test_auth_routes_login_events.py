@@ -101,82 +101,40 @@ async def test_login_records_invalid_password(app, fake_op_store, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_login_records_email_unverified(app, fake_op_store, monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "email_verified", "require_verification", "failure_reason"),
+    [
+        pytest.param("active", False, True, "email_unverified", id="email-unverified"),
+        pytest.param(
+            "pending_approval", True, False, "account_pending_approval", id="pending-approval"
+        ),
+        pytest.param("rejected", True, False, "account_rejected", id="rejected"),
+    ],
+)
+async def test_login_records_a_refused_account(
+    app, fake_op_store, monkeypatch, status, email_verified, require_verification, failure_reason
+):
     fake_op_store.get_user_by_email.return_value = {
         "id": "u1",
         "email": "a@b.com",
         "user_name": "A",
         "password_hash": "$2b$12$NOTUSED",
         "role": "free",
-        "status": "active",
-        "email_verified": False,
-        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
-        "last_login_at": None,
-    }
-    monkeypatch.setattr(
-        "serving.utils.password.verify_password",
-        lambda a, b: True,
-    )
-    # Force the runtime-settings check to require verification.
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        True,
-        raising=False,
-    )
-    resp = await _post_login(app, email="a@b.com")
-    assert resp.status_code == 403
-    kw = fake_op_store.record_login_event.await_args.kwargs
-    assert kw["failure_reason"] == "email_unverified"
-
-
-@pytest.mark.asyncio
-async def test_login_records_pending_approval(app, fake_op_store, monkeypatch):
-    fake_op_store.get_user_by_email.return_value = {
-        "id": "u1",
-        "email": "a@b.com",
-        "user_name": "A",
-        "password_hash": "$2b$12$NOTUSED",
-        "role": "free",
-        "status": "pending_approval",
-        "email_verified": True,
+        "status": status,
+        "email_verified": email_verified,
         "created_at": datetime(2025, 1, 1, tzinfo=UTC),
         "last_login_at": None,
     }
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
     monkeypatch.setattr(
         "serving.config.settings.settings.signup_require_email_verification",
-        False,
+        require_verification,
         raising=False,
     )
     resp = await _post_login(app, email="a@b.com")
     assert resp.status_code == 403
     kw = fake_op_store.record_login_event.await_args.kwargs
-    assert kw["failure_reason"] == "account_pending_approval"
-
-
-@pytest.mark.asyncio
-async def test_login_records_rejected(app, fake_op_store, monkeypatch):
-    fake_op_store.get_user_by_email.return_value = {
-        "id": "u1",
-        "email": "a@b.com",
-        "user_name": "A",
-        "password_hash": "$2b$12$NOTUSED",
-        "role": "free",
-        "status": "rejected",
-        "email_verified": True,
-        "created_at": datetime(2025, 1, 1, tzinfo=UTC),
-        "last_login_at": None,
-    }
-    monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
-    resp = await _post_login(app, email="a@b.com")
-    assert resp.status_code == 403
-    kw = fake_op_store.record_login_event.await_args.kwargs
-    assert kw["failure_reason"] == "account_rejected"
+    assert kw["failure_reason"] == failure_reason
 
 
 @pytest.mark.asyncio

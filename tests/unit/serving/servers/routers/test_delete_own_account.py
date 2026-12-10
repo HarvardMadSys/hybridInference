@@ -80,8 +80,6 @@ class Store:
         self.record_phone_login_event = AsyncMock()
         # No single sign-on identity either: nothing to confirm through.
         self.list_user_identities = AsyncMock(return_value=[])
-        # No pre-browser-session cookies here: a retired value names nothing.
-        self.get_session_by_token_hash = AsyncMock(return_value=None)
         self.browser_sessions = browser_sessions.install(self)
         self.delete_user = AsyncMock(side_effect=self._delete_user)
 

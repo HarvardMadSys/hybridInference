@@ -1413,14 +1413,12 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
         "SMS_AUTH_ENABLED",
         "SMS_OTP_MAX_ATTEMPTS",
         "ERASURE_FENCE_PROTOCOL_READY",
-        # The sign-up limits hold back mass registration, and the quota is what
-        # each new account may spend.
+        # The sign-up limits hold back mass registration.
         "SIGNUP_RATE_LIMIT_PER_HOUR",
         "SIGNUP_RATE_LIMIT_PER_DAY",
         "SIGNUP_REQUIRE_RESOLVED_CLIENT_IP",
         "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR",
         "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY",
-        "SIGNUP_DEFAULT_DAILY_QUOTA_USD",
     ],
 )
 async def test_settings_that_send_mail_silence_alerts_or_widen_access_are_security_relevant(

@@ -234,59 +234,41 @@ def _vertex_message_response(
 class TestHandleStreamEventCacheTokens:
     """Test that handle_stream_event extracts cache tokens from message_start."""
 
-    def test_message_start_with_cache_tokens(self):
-        event = {
-            "type": "message_start",
-            "message": {
-                "id": "msg_1",
-                "usage": {
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            pytest.param(
+                {
                     "input_tokens": 500,
                     "cache_read_input_tokens": 300,
                     "cache_creation_input_tokens": 100,
                 },
-            },
-        }
-        acc = ToolCallAccumulator()
-        result = handle_stream_event(event, acc)
-
-        assert result.input_tokens == 500
-        assert result.cache_read_tokens == 300
-        assert result.cache_write_tokens == 100
-
-    def test_message_start_without_cache_tokens(self):
-        event = {
-            "type": "message_start",
-            "message": {
-                "id": "msg_1",
-                "usage": {"input_tokens": 200},
-            },
-        }
-        acc = ToolCallAccumulator()
-        result = handle_stream_event(event, acc)
-
-        assert result.input_tokens == 200
-        assert result.cache_read_tokens == 0
-        assert result.cache_write_tokens == 0
-
-    def test_message_start_with_null_cache_tokens(self):
-        """Handle None/null values in cache fields (some API versions)."""
-        event = {
-            "type": "message_start",
-            "message": {
-                "id": "msg_1",
-                "usage": {
+                (500, 300, 100),
+                id="with-cache-tokens",
+            ),
+            pytest.param({"input_tokens": 200}, (200, 0, 0), id="without-cache-tokens"),
+            # Some API versions send null cache fields.
+            pytest.param(
+                {
                     "input_tokens": 100,
                     "cache_read_input_tokens": None,
                     "cache_creation_input_tokens": None,
                 },
-            },
-        }
+                (100, 0, 0),
+                id="null-cache-tokens",
+            ),
+        ],
+    )
+    def test_message_start_usage(self, usage, expected):
+        event = {"type": "message_start", "message": {"id": "msg_1", "usage": usage}}
         acc = ToolCallAccumulator()
         result = handle_stream_event(event, acc)
 
-        assert result.input_tokens == 100
-        assert result.cache_read_tokens == 0
-        assert result.cache_write_tokens == 0
+        assert (
+            result.input_tokens,
+            result.cache_read_tokens,
+            result.cache_write_tokens,
+        ) == expected
 
     def test_text_delta_no_cache_fields(self):
         """Non-message_start events should have default 0 cache tokens."""

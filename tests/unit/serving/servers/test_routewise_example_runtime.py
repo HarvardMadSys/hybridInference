@@ -25,7 +25,7 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.admin import provider_quotas
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _EXAMPLE = _REPO_ROOT / "config" / "examples" / "models.routewise.json"
@@ -198,7 +198,7 @@ class TestRouteWiseExampleQuotaSourceChain:
         source = QuotaSource.from_raw(route["quota_source"])
         daily_cap = int(route["quota"]["limit"])
         fixed = FixedRouter()
-        register_from_models_yaml(fixed, _example_with_reference_routes_enabled(tmp_path))
+        register_models_file(fixed, _example_with_reference_routes_enabled(tmp_path))
         adapters = fixed.routes["routewise-demo"].adapters
         providers = {a.config.provider for a, _w in adapters}
         assert source.provider in providers, (

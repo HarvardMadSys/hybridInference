@@ -38,10 +38,10 @@ from serving.http import AsyncHTTPClient
 from serving.servers.auth import optional_verify_api_key, verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
-from serving.servers.registry import register_from_models_text
 from serving.servers.routers import anthropic_messages, completions, models, responses
 from tests.fixtures.auto_mode_gateway import _SettingsStore
 from tests.fixtures.completions import VisibilityResolver
+from tests.fixtures.model_catalog import register_models_text
 
 if TYPE_CHECKING:
     from serving.adapters.openai_compat import OpenAICompatAdapter
@@ -190,7 +190,7 @@ class _Gateway:
         self.healthy = _Upstream()
         self.legacy = _Upstream()
         self.router = FixedRouter()
-        register_from_models_text(
+        register_models_text(
             self.router,
             _models_document(self.primary.url, self.down.url, self.healthy.url, self.legacy.url),
         )
@@ -341,7 +341,7 @@ def test_an_unmapped_route_keeps_its_legacy_contract():
 
 def _load(document: str) -> FixedRouter:
     router = FixedRouter()
-    register_from_models_text(router, document)
+    register_models_text(router, document)
     return router
 
 
@@ -559,7 +559,7 @@ async def test_presets_publish_one_public_domain_and_translate_for_each_upstream
             label=f"Verified {kind}",
             effort_map=mapping,
         )
-    register_from_models_text(
+    register_models_text(
         gateway.router,
         f"""
 models:

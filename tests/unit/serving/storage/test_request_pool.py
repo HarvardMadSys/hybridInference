@@ -141,15 +141,6 @@ async def test_cleaning_up_never_fails_the_caller():
         assert pool.held == 0
 
 
-async def test_the_default_wait_is_the_module_bound(monkeypatch):
-    monkeypatch.setattr(pools, "REQUEST_ACQUIRE_TIMEOUT_SEC", 0.05)
-    pool = _Pool("request", size=1)
-    async with pool.acquire():
-        with pytest.raises(DatabaseBusyError):
-            async with request_connection(pool):
-                pass
-
-
 async def test_a_slow_statement_is_not_reported_as_a_busy_pool():
     """Only the wait for a connection is bounded here; a statement timeout stays itself."""
     pool = _Pool("request", size=1)

@@ -1,6 +1,7 @@
 """Tests for AlertEngine and individual rule classes."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -144,11 +145,11 @@ async def test_failed_request_rate_fires_on_threshold(monkeypatch):
             await engine.stop()
 
 
-async def test_failed_request_rate_ignores_gateway_401(monkeypatch):
+@contextlib.asynccontextmanager
+async def _running_failed_request_rate_engine(monkeypatch):
+    """Run an engine with only the failed-request-rate rule on; yield the handler and sink."""
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
+    alerts_module.reset_dedupe_state()
 
     cfg = AlertConfig()
     cfg.rules.failed_request_rate.window_sec = 60
@@ -173,166 +174,69 @@ async def test_failed_request_rate_ignores_gateway_401(monkeypatch):
     ) as mock_alert:
         await engine.start()
         try:
-            # 19 OK + 3 401s = 13.6% would fire on the old >=400 predicate.
-            # A gateway-issued auth challenge (SPA token refresh, admin probe)
-            # carries no upstream attribution, so it stays ignored.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/messages"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(401, provider=None, path="/admin/recent-requests")
-                )
-            for _ in range(20):
-                await asyncio.sleep(0.01)
-            assert mock_alert.await_count == 0
+            yield handler, mock_alert
         finally:
             await engine.stop()
 
 
-async def test_failed_request_rate_ignores_model_not_found_404(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 19 OK + 3 gateway model-not-found 404s = 13.6% would fire on the
-            # old >=400 predicate; tagged model-not-found 404s are ignored
-            # (user asked for an unknown model), so no alert.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(
-                        404,
-                        path="/v1/chat/completions",
-                        client_error_kind="model_not_found",
-                    )
-                )
-            for _ in range(20):
-                await asyncio.sleep(0.01)
-            assert mock_alert.await_count == 0
-        finally:
-            await engine.stop()
+@pytest.mark.parametrize(
+    "failure",
+    [
+        # A gateway-issued auth challenge (SPA token refresh, admin probe)
+        # carries no upstream attribution.
+        pytest.param(
+            {"status_code": 401, "provider": None, "path": "/admin/recent-requests"},
+            id="gateway-401",
+        ),
+        # The user asked for an unknown model.
+        pytest.param(
+            {
+                "status_code": 404,
+                "path": "/v1/chat/completions",
+                "client_error_kind": "model_not_found",
+            },
+            id="model-not-found-404",
+        ),
+    ],
+)
+async def test_failed_request_rate_ignores_gateway_issued_client_errors(monkeypatch, failure):
+    async with _running_failed_request_rate_engine(monkeypatch) as (handler, mock_alert):
+        # 19 OK + 3 of these = 13.6% would fire on the old >=400 predicate.
+        for _ in range(19):
+            handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
+        for _ in range(3):
+            handler.queue.put_nowait(_fake_record(**failure))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert mock_alert.await_count == 0
 
 
-async def test_failed_request_rate_counts_upstream_404(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # Untagged 404s are upstream provider 404s (bad provider model id /
-            # endpoint) — a genuine provider/config regression that must alert.
-            # 19 OK + 3 untagged 404s = 13.6% > 5% threshold.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(404, provider="openai", path="/v1/chat/completions")
-                )
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            ctx = mock_alert.await_args.args[2]
-            assert "404" in ctx["top_status_codes"]
-        finally:
-            await engine.stop()
-
-
-async def test_failed_request_rate_counts_upstream_401(monkeypatch):
-    """A provider-attributed 401 is a credential outage, not token-refresh churn.
-
-    Regression for the hour-long outage where a local inference proxy rejected
-    the gateway's configured key on 100% of requests: 401 was blanket-excluded
-    here, so the failure-rate rule never saw the only signal that reached it.
-    """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 19 OK + 3 provider-attributed 401s = 13.6% > 5% threshold.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(401, provider="diffusiongemma", path="/v1/chat/completions")
-                )
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            ctx = mock_alert.await_args.args[2]
-            assert "401" in ctx["top_status_codes"]
-            assert "diffusiongemma" in ctx["top_providers"]
-        finally:
-            await engine.stop()
+@pytest.mark.parametrize(
+    ("status", "provider"),
+    [
+        # An upstream provider 404 (bad provider model id or endpoint) is a
+        # genuine provider/config regression.
+        pytest.param(404, "openai", id="upstream-404"),
+        # A provider-attributed 401 is a credential outage, not token-refresh
+        # churn: a local inference proxy once rejected the gateway's key on
+        # every request for an hour while 401 was blanket-excluded here.
+        pytest.param(401, "diffusiongemma", id="upstream-401"),
+    ],
+)
+async def test_failed_request_rate_counts_upstream_client_errors(monkeypatch, status, provider):
+    async with _running_failed_request_rate_engine(monkeypatch) as (handler, mock_alert):
+        # 19 OK + 3 upstream failures = 13.6% > 5% threshold.
+        for _ in range(19):
+            handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
+        for _ in range(3):
+            handler.queue.put_nowait(
+                _fake_record(status, provider=provider, path="/v1/chat/completions")
+            )
+        await _drain_until(handler, mock_alert)
+        assert mock_alert.await_count >= 1
+        ctx = mock_alert.await_args.args[2]
+        assert str(status) in ctx["top_status_codes"]
+        assert provider in ctx["top_providers"]
 
 
 async def test_fivexx_rate_fires_on_threshold(monkeypatch):
@@ -1428,6 +1332,8 @@ async def test_pending_prefix_cache_leak_rule_fires_above_threshold() -> None:
     ) as mock_alert:
         for i in range(20):
             await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
+        # At exactly threshold_count events the rule stays silent (strict >).
+        assert mock_alert.await_count == 0
         await rule.on_record(_make_eviction_record(request_id="cap", reason="size_cap"))
 
     assert mock_alert.await_count >= 1
@@ -1458,29 +1364,6 @@ def test_pending_prefix_cache_eviction_fields_survive_log_formatters() -> None:
     assert 'reason="size_cap"' in plain
     assert "pending_count=42" in plain
     assert "capacity=10000" in plain
-
-
-async def test_pending_prefix_cache_leak_rule_does_not_fire_at_threshold() -> None:
-    """At exactly threshold_count events the rule stays silent (strict >)."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=20,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(20):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-
-    assert mock_alert.await_count == 0
 
 
 async def test_pending_prefix_cache_leak_rule_ignores_retired_event() -> None:
@@ -1598,43 +1481,28 @@ async def test_failure_rate_rule_fires_per_task_name() -> None:
     assert "cost_increment" not in triggered_names
 
 
-async def test_failure_rate_rule_skips_when_disabled() -> None:
-    """A disabled rule never fires."""
+@pytest.mark.parametrize(
+    ("enabled", "min_samples", "failures"),
+    [
+        pytest.param(False, 1, 10, id="disabled"),
+        pytest.param(True, 50, 49, id="below-min-samples"),
+    ],
+)
+async def test_failure_rate_rule_stays_silent(enabled, min_samples, failures) -> None:
     from serving.observability.alert_config import TrackedTaskFailureRateConfig
     from serving.observability.alert_rules import TrackedTaskFailureRateRule
 
     cfg = TrackedTaskFailureRateConfig(
-        enabled=False,
+        enabled=enabled,
         window_sec=300,
         threshold_pct=5.0,
-        min_samples=1,
+        min_samples=min_samples,
         cooldown_sec=0,
     )
     rule = TrackedTaskFailureRateRule(cfg)
 
     with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
-        for _ in range(10):
-            await rule.on_record(_make_tracked_record("anything", success=False))
-    assert mock_alert.await_count == 0
-
-
-async def test_failure_rate_rule_skips_below_min_samples() -> None:
-    """Below min_samples completions, the rule never fires."""
-    from serving.observability.alert_config import TrackedTaskFailureRateConfig
-    from serving.observability.alert_rules import TrackedTaskFailureRateRule
-
-    cfg = TrackedTaskFailureRateConfig(
-        enabled=True,
-        window_sec=300,
-        threshold_pct=5.0,
-        min_samples=50,
-        cooldown_sec=0,
-    )
-    rule = TrackedTaskFailureRateRule(cfg)
-
-    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
-        # 49 failures (below min_samples=50): no alert.
-        for _ in range(49):
+        for _ in range(failures):
             await rule.on_record(_make_tracked_record("request_log", success=False))
     assert mock_alert.await_count == 0
 
@@ -2182,20 +2050,6 @@ def test_client_error_burst_config_parses() -> None:
     assert cfg.cooldown_sec == 3600
 
 
-async def test_client_error_burst_stays_silent_at_threshold() -> None:
-    """Exactly ``threshold_count`` in-window is tolerated (strict ``>``)."""
-    rule = _client_error_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(12):
-            await rule.on_record(_make_client_error_record())
-
-    assert mock_alert.await_count == 0
-
-
 async def test_client_error_burst_fires_past_threshold_naming_the_endpoint() -> None:
     """The card carries what an operator acts on: endpoint, status, count."""
     rule = _client_error_rule()
@@ -2206,6 +2060,8 @@ async def test_client_error_burst_fires_past_threshold_naming_the_endpoint() -> 
     ) as mock_alert:
         for _ in range(12):
             await rule.on_record(_make_client_error_record())
+        # Exactly ``threshold_count`` in-window is tolerated (strict ``>``).
+        assert mock_alert.await_count == 0
         await rule.on_record(_make_client_error_record(status=422))
 
     assert mock_alert.await_count >= 1
@@ -2363,15 +2219,6 @@ async def test_key_pool_exhaustion_burst_does_not_add_endpoints_together(
     )
 
 
-async def test_key_pool_exhaustion_burst_stays_silent_at_threshold(key_pool_delivery) -> None:
-    posted, _clock = key_pool_delivery
-    rule = _key_pool_rule()
-
-    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 12)
-
-    assert posted == []
-
-
 async def test_key_pool_exhaustion_burst_cooldown_is_per_endpoint(key_pool_delivery) -> None:
     """A sustained burst on one endpoint repeats once per cooldown, not per refusal."""
     posted, clock = key_pool_delivery
@@ -2512,20 +2359,6 @@ def test_stream_failure_rate_config_parses() -> None:
     assert not hasattr(cfg, "min_samples")
 
 
-async def test_stream_failure_rate_stays_silent_at_threshold() -> None:
-    """Exactly ``threshold_count`` in-window is tolerated (strict ``>``)."""
-    rule = _stream_failure_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(8):
-            await rule.on_record(_make_stream_failed_record())
-
-    assert mock_alert.await_count == 0
-
-
 async def test_stream_failure_rate_fires_past_threshold_naming_the_model() -> None:
     """The card carries the model, the count, and the exception classes."""
     rule = _stream_failure_rule()
@@ -2560,7 +2393,8 @@ async def test_stream_failure_rate_is_scoped_per_model() -> None:
             await rule.on_record(_make_stream_failed_record(model="model-a"))
         for _ in range(8):
             await rule.on_record(_make_stream_failed_record(model="model-b"))
-        # 16 failures deployment-wide, neither model past its own threshold.
+        # 16 failures deployment-wide, neither model past its own threshold:
+        # exactly ``threshold_count`` in-window is tolerated (strict ``>``).
         assert mock_alert.await_count == 0
 
         await rule.on_record(_make_stream_failed_record(model="model-a"))

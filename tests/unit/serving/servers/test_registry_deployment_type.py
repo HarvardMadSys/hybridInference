@@ -7,7 +7,7 @@ import yaml
 
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 
 def _model() -> dict:
@@ -32,7 +32,7 @@ def _load_adapters(tmp_path, model: dict, **kwargs) -> list:
     path = tmp_path / "models.yaml"
     path.write_text(yaml.safe_dump({"models": [model]}))
     router = FixedRouter()
-    register_from_models_yaml(router, path, **kwargs)
+    register_models_file(router, path, **kwargs)
     return [adapter for adapter, _ in router.routes[model["id"]].adapters]
 
 
@@ -107,7 +107,7 @@ def test_remote_nimbus_route_without_deployment_type_still_fails_nimbus_validati
     path = tmp_path / "models.yaml"
     path.write_text(yaml.safe_dump({"models": [model]}))
     fixed = FixedRouter()
-    register_from_models_yaml(fixed, path)
+    register_models_file(fixed, path)
     nimbus = NimbusRouter(
         params=NimbusParams(cloud_ttft=CloudTtft(fixed_ms=100, per_input_token_ms=0.01))
     )

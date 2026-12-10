@@ -34,7 +34,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from serving.admin import user_portrait_summaries as summaries, user_portraits as portraits
-from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
+from serving.audit import AuditActor, AuditTarget
 from serving.schemas_admin import (
     UserLabels,
     UserLabelsResponse,
@@ -292,7 +292,7 @@ async def write_user_portrait_month(
     await log_admin_action(
         db_logger,
         action="user_portraits_month_summary",
-        target_user_id=user_id,
+        target=AuditTarget.user(user_id),
         details={
             "period_start": request.period_start.isoformat(),
             "period_end": request.period_end.isoformat(),

@@ -22,7 +22,7 @@ export interface AlertWebhookEntries {
   wecom: ConfigEntry;
 }
 
-/** Older backends keep their generic configuration fields. */
+/** The alert webhooks among `entries`; null unless all three are there (another category). */
 export function alertWebhookEntries(entries: readonly ConfigEntry[]): AlertWebhookEntries | null {
   const [slack, legacySlack, wecom] = ALERT_WEBHOOK_KEYS.map((key) =>
     entries.find((entry) => entry.key === key && entry.secret),
@@ -106,9 +106,6 @@ const SERVER_OWNED_TEST_REASONS = new Set([
 
 export function alertTestFailureMessage(error: unknown): string {
   const status = error instanceof APIError ? error.statusCode : undefined;
-  if (status === 404) {
-    return 'This backend does not support test notifications. Upgrade it and try again.';
-  }
   if (status === 429) {
     return 'Test notifications are temporarily limited. Wait a few seconds and try again.';
   }

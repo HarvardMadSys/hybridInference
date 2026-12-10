@@ -58,6 +58,8 @@ function confirmedSso() {
   };
   return settle;
 }
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   // The projects panel loads on its own; these tests are about the rest.
@@ -105,6 +107,12 @@ const baseUser: UserRow = {
   usage_alltime_usd: '0',
   usage_alltime_requests: 0,
   usage_alltime_tokens: 0,
+  is_service_account: false,
+  usage_alltime_prompt_tokens: 0,
+  usage_alltime_completion_tokens: 0,
+  usage_alltime_cache_read_tokens: 0,
+  organization: null,
+  tags: [],
 };
 
 function tableProps(
@@ -205,6 +213,17 @@ describe('UserTable disabled models editing', () => {
         avg_turns: null,
         avg_user_turns: null,
         ask_question_fraction: null,
+        organization: null,
+        two_factor_enabled: false,
+        sso_identities: [],
+        tag_memberships: [],
+        tag_limits: {
+          quota_daily_cost: null,
+          quota_monthly_cost: null,
+          max_concurrent_requests: null,
+          allowed_models: null,
+          currency: 'USD',
+        },
       })
       .mockResolvedValueOnce({
         id: 'user-1',
@@ -232,6 +251,17 @@ describe('UserTable disabled models editing', () => {
         avg_turns: null,
         avg_user_turns: null,
         ask_question_fraction: null,
+        organization: null,
+        two_factor_enabled: false,
+        sso_identities: [],
+        tag_memberships: [],
+        tag_limits: {
+          quota_daily_cost: null,
+          quota_monthly_cost: null,
+          max_concurrent_requests: null,
+          allowed_models: null,
+          currency: 'USD',
+        },
       });
     vi.mocked(listModelVisibility).mockResolvedValue({
       models: [
@@ -240,14 +270,17 @@ describe('UserTable disabled models editing', () => {
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
         {
           model_id: 'gpt-4o-mini',
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     });
     vi.mocked(apiUpdateUser).mockResolvedValue({
       user_id: 'user-1',
@@ -319,6 +352,17 @@ describe('UserTable disabled models editing', () => {
       avg_turns: null,
       avg_user_turns: null,
       ask_question_fraction: null,
+      organization: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     });
     vi.mocked(listModelVisibility).mockResolvedValue({
       models: [
@@ -327,14 +371,17 @@ describe('UserTable disabled models editing', () => {
           baseline_required_role: 'internal',
           override_required_role: null,
           effective_required_role: 'internal',
+          reserved_for: [],
         },
         {
           model_id: 'gpt-4o-mini',
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     });
 
     const onUpdate = vi.fn(async () => undefined);
@@ -410,8 +457,19 @@ describe('UserTable disabled models editing', () => {
       avg_turns: null,
       avg_user_turns: null,
       ask_question_fraction: null,
+      organization: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
 
     renderTable(pendingUser);
 
@@ -449,6 +507,17 @@ function detailFixture(overrides: Partial<UserDetail> = {}): UserDetail {
     avg_turns: null,
     avg_user_turns: null,
     ask_question_fraction: null,
+    organization: null,
+    two_factor_enabled: false,
+    sso_identities: [],
+    tag_memberships: [],
+    tag_limits: {
+      quota_daily_cost: null,
+      quota_monthly_cost: null,
+      max_concurrent_requests: null,
+      allowed_models: null,
+      currency: 'USD',
+    },
     ...overrides,
   };
 }
@@ -529,7 +598,7 @@ describe('UserTable phone-only identity', () => {
       vi.mocked(getUserDetail).mockResolvedValueOnce(
         detailFixture({ email: null, phone, status: 'deleted' }),
       );
-      vi.mocked(listModelVisibility).mockResolvedValueOnce({ models: [] });
+      vi.mocked(listModelVisibility).mockResolvedValueOnce({ models: [], applications: [] });
       renderTable({ ...baseUser, email: null, phone, status: 'deleted' }, { onHardDelete });
       fireEvent.click(screen.getByText(identifier));
       fireEvent.click(await screen.findByRole('button', { name: 'Permanently Delete' }));
@@ -551,7 +620,7 @@ describe('UserTable phone-only identity', () => {
 describe('UserTable admin note', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(apiUpdateUser).mockResolvedValue({
       user_id: 'user-1',
       updated_fields: ['admin_note'],
@@ -824,7 +893,7 @@ describe('UserTable input, output and cache hit columns', () => {
 describe('UserDetailPanel activity stats gating', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -868,7 +937,7 @@ describe('UserDetailPanel activity stats gating', () => {
 describe('UserDetailPanel two-factor authentication', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -918,7 +987,7 @@ describe('UserDetailPanel two-factor authentication', () => {
 describe('UserDetailPanel mobile number', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -984,7 +1053,7 @@ describe('UserDetailPanel service account key', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1047,7 +1116,7 @@ describe('UserDetailPanel service account key', () => {
 describe('removing an authenticator, confirmed through single sign-on', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ two_factor_enabled: true }));
   });
   afterEach(() => {
@@ -1098,7 +1167,7 @@ describe('UserTable for an account without an email', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(
       detailFixture({
         id: 'admin-1',
@@ -1149,7 +1218,7 @@ describe('UserTable actions on an administrator', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1276,7 +1345,7 @@ describe('UserTable actions on an administrator', () => {
 describe('UserTable giving an account its role back', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1443,7 +1512,7 @@ describe('UserTable column visibility', () => {
 describe('UserTable account settings: in place, written by Save', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(
       detailFixture({ role: 'free', quota_daily_usd: 100, max_concurrent_requests: null }),
     );
@@ -1735,7 +1804,7 @@ describe('UserTable account settings in a CNY runtime', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(cnyDetail());
   });
 
@@ -1847,7 +1916,7 @@ describe('UserTable account settings in a CNY runtime', () => {
 describe('UserTable suspension message', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -1929,7 +1998,7 @@ describe('UserTable suspension message', () => {
 describe('UserTable opening the account a link names', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
   });
 
@@ -2084,7 +2153,7 @@ describe('UserTable opening the account a link names', () => {
 describe('UserTable account actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   });
 
   afterEach(() => {
@@ -2329,7 +2398,7 @@ describe('UserTable reverted drafts', () => {
     vi.clearAllMocks();
   });
   it('follows a refreshed quota after the edit was reverted by hand', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail)
       .mockResolvedValueOnce(detailFixture())
       .mockResolvedValueOnce(detailFixture({ quota_daily_usd: 250, admin_note: 'saved note' }));
@@ -2357,7 +2426,7 @@ describe('UserTable reverted text drafts', () => {
   ])(
     'refreshes %s after its trimmed draft is reverted',
     async (label, target, otherLabel, otherTarget) => {
-      vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+      vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
       vi.mocked(getUserDetail)
         .mockResolvedValueOnce(
           detailFixture({ status: 'suspended', admin_note: 'old', suspension_message: 'old' }),
@@ -2390,7 +2459,7 @@ describe('UserTable independent account drafts', () => {
     vi.clearAllMocks();
   });
   it('keeps other unsaved fields when a quota edit is reverted', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
     vi.mocked(getUserDetail).mockResolvedValue(detailFixture());
     const onUpdate = vi.fn(async () => undefined);
     renderTable(baseUser, { onUpdate });

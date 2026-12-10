@@ -19,8 +19,8 @@ from routing.routers import FixedRouter
 from serving.servers.registry import (
     RegistryConfigError,
     check_model_entry,
-    register_from_models_yaml,
 )
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -98,7 +98,7 @@ def test_a_registered_lab_route_carries_its_machine_and_takes_no_interactive_tra
     path = tmp_path / "models.yaml"
     path.write_text(textwrap.dedent(_CATALOG))
     router = FixedRouter()
-    register_from_models_yaml(router, path)
+    register_models_file(router, path)
 
     cloud, lab = (adapter for adapter, _weight in router.routes["m"].adapters)
     assert lab_machine_for_adapter(cloud) is None
@@ -165,5 +165,5 @@ def test_a_lab_route_that_shares_an_endpoint_id_is_refused(
     router = FixedRouter()
 
     with pytest.raises(RegistryConfigError, match="shares the endpoint id"):
-        register_from_models_yaml(router, path)
+        register_models_file(router, path)
     assert "m" not in router.routes

@@ -250,54 +250,43 @@ class TestDecodeThroughputHelper:
 
         return _decode_throughput_tps(**kwargs)
 
-    def test_streaming_happy_path(self):
-        # 100 completion tokens, ttft=200ms, latency=3200ms -> decode 3000ms
-        # throughput = (100 - 1) / 3.0 = 33.0
-        result = self._call(stream=True, latency_ms=3200, ttft_ms=200, completion_tokens=100)
-        assert result == pytest.approx(33.0)
+    @pytest.mark.parametrize(
+        ("stream", "latency_ms", "ttft_ms", "completion_tokens"),
+        [
+            pytest.param(False, 1200, 200, 100, id="non-streaming"),
+            pytest.param(None, 1200, 200, 100, id="stream-unknown"),
+            pytest.param(True, 1200, None, 100, id="missing-ttft"),
+            pytest.param(True, 1200, 0, 100, id="zero-ttft"),
+            pytest.param(True, 200, 200, 100, id="latency-not-above-ttft"),
+            pytest.param(True, None, 200, 100, id="missing-latency"),
+            pytest.param(True, 1200, 200, 1, id="single-token"),
+            pytest.param(True, 1200, 200, None, id="missing-tokens"),
+            # decode window = 2199 - 200 = 1999 ms (< 2000 ms threshold)
+            pytest.param(True, 2199, 200, 100, id="decode-window-below-min"),
+            # 7 completion tokens with a comfortable 3000 ms decode window
+            pytest.param(True, 3200, 200, 7, id="completion-tokens-below-min"),
+        ],
+    )
+    def test_undefined_throughput_is_none(self, stream, latency_ms, ttft_ms, completion_tokens):
+        result = self._call(
+            stream=stream,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            completion_tokens=completion_tokens,
+        )
+        assert result is None
 
-    def test_non_streaming_returns_none(self):
-        assert self._call(stream=False, latency_ms=1200, ttft_ms=200, completion_tokens=100) is None
-
-    def test_stream_none_returns_none(self):
-        assert self._call(stream=None, latency_ms=1200, ttft_ms=200, completion_tokens=100) is None
-
-    def test_missing_ttft_returns_none(self):
-        assert self._call(stream=True, latency_ms=1200, ttft_ms=None, completion_tokens=100) is None
-
-    def test_zero_ttft_returns_none(self):
-        assert self._call(stream=True, latency_ms=1200, ttft_ms=0, completion_tokens=100) is None
-
-    def test_latency_le_ttft_returns_none(self):
-        assert self._call(stream=True, latency_ms=200, ttft_ms=200, completion_tokens=100) is None
-
-    def test_missing_latency_returns_none(self):
-        assert self._call(stream=True, latency_ms=None, ttft_ms=200, completion_tokens=100) is None
-
-    def test_single_token_returns_none(self):
-        assert self._call(stream=True, latency_ms=1200, ttft_ms=200, completion_tokens=1) is None
-
-    def test_zero_tokens_returns_none(self):
-        assert self._call(stream=True, latency_ms=1200, ttft_ms=200, completion_tokens=0) is None
-
-    def test_missing_tokens_returns_none(self):
-        assert self._call(stream=True, latency_ms=1200, ttft_ms=200, completion_tokens=None) is None
-
-    def test_decode_window_just_below_min_returns_none(self):
-        # decode window = 2199 - 200 = 1999 ms (< 2000 ms threshold)
-        assert self._call(stream=True, latency_ms=2199, ttft_ms=200, completion_tokens=100) is None
-
-    def test_decode_window_at_min_returns_finite(self):
-        # decode window = 2200 - 200 = 2000 ms exactly; 99 tokens / 2.0s = 49.5 tok/s
-        result = self._call(stream=True, latency_ms=2200, ttft_ms=200, completion_tokens=100)
-        assert result == pytest.approx(49.5)
-
-    def test_completion_tokens_just_below_min_returns_none(self):
-        # 7 completion tokens with comfortable 3000ms decode window
-        assert self._call(stream=True, latency_ms=3200, ttft_ms=200, completion_tokens=7) is None
-
-    def test_completion_tokens_at_min_returns_finite(self):
-        # 8 completion tokens with comfortable 3000ms decode window
-        # throughput = (8 - 1) / 3.0 = 7/3
-        result = self._call(stream=True, latency_ms=3200, ttft_ms=200, completion_tokens=8)
-        assert result == pytest.approx(7 / 3)
+    @pytest.mark.parametrize(
+        ("latency_ms", "completion_tokens", "expected"),
+        [
+            # decode window = 2200 - 200 = 2000 ms exactly; 99 tokens / 2.0 s = 49.5 tok/s
+            pytest.param(2200, 100, 49.5, id="decode-window-at-min"),
+            # 8 completion tokens over a 3000 ms decode window: (8 - 1) / 3.0
+            pytest.param(3200, 8, 7 / 3, id="completion-tokens-at-min"),
+        ],
+    )
+    def test_throughput_at_the_floors(self, latency_ms, completion_tokens, expected):
+        result = self._call(
+            stream=True, latency_ms=latency_ms, ttft_ms=200, completion_tokens=completion_tokens
+        )
+        assert result == pytest.approx(expected)

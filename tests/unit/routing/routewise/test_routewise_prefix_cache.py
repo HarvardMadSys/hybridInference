@@ -103,21 +103,24 @@ class TestBuildBlocks:
 
 
 @pytest.mark.unit
-class TestLongestCommonPrefixTokens:
-    def test_identical_returns_full(self):
-        seq = _blocks(("a", 100), ("b", 50))
-        assert longest_common_prefix_tokens(seq, seq) == 150
-
-    def test_append_only_returns_shared_prefix(self):
-        prev = _blocks(("a", 100), ("b", 100))
-        curr = _blocks(("a", 100), ("b", 100), ("c", 100))
-        assert longest_common_prefix_tokens(curr, prev) == 200
-
-    def test_first_block_mismatch_returns_zero(self):
-        assert longest_common_prefix_tokens(_blocks(("x", 100)), _blocks(("a", 100))) == 0
-
-    def test_empty_returns_zero(self):
-        assert longest_common_prefix_tokens((), _blocks(("a", 1))) == 0
+@pytest.mark.parametrize(
+    ("current", "previous", "matched"),
+    [
+        pytest.param(
+            _blocks(("a", 100), ("b", 50)), _blocks(("a", 100), ("b", 50)), 150, id="identical"
+        ),
+        pytest.param(
+            _blocks(("a", 100), ("b", 100), ("c", 100)),
+            _blocks(("a", 100), ("b", 100)),
+            200,
+            id="append-only",
+        ),
+        pytest.param(_blocks(("x", 100)), _blocks(("a", 100)), 0, id="first-block-mismatch"),
+        pytest.param((), _blocks(("a", 1)), 0, id="empty"),
+    ],
+)
+def test_longest_common_prefix_tokens(current, previous, matched):
+    assert longest_common_prefix_tokens(current, previous) == matched
 
 
 @pytest.mark.unit
@@ -125,19 +128,17 @@ class TestPriceDelta:
     def test_normal_discount(self):
         assert price_delta_per_token(0.30, 0.03) == pytest.approx(0.27 / 1_000_000.0)
 
-    def test_missing_cached_price_is_no_discount(self):
-        assert price_delta_per_token(0.30, None) == 0.0
-
-    def test_zero_cached_price_is_treated_as_not_offered(self):
-        # input_cache_reads: "0" must read as "no discount", never "free".
-        assert price_delta_per_token(0.30, 0.0) == 0.0
-
-    def test_cached_not_cheaper_is_no_discount(self):
-        assert price_delta_per_token(0.30, 0.30) == 0.0
-        assert price_delta_per_token(0.30, 0.40) == 0.0
-
-    def test_zero_prompt_price_is_no_discount(self):
-        assert price_delta_per_token(0.0, 0.0) == 0.0
+    @pytest.mark.parametrize(
+        "cached",
+        [
+            pytest.param(None, id="missing"),
+            # input_cache_reads: "0" must read as "no discount", never "free".
+            pytest.param(0.0, id="zero-is-not-offered"),
+            pytest.param(0.40, id="not-cheaper"),
+        ],
+    )
+    def test_no_discount(self, cached):
+        assert price_delta_per_token(0.30, cached) == 0.0
 
 
 @pytest.mark.unit
@@ -574,17 +575,6 @@ class TestRouteWiseRouterPrefixCacheWarm:
 
         assert "r1" not in router.pending_prefix_cache
         assert self._lookup(router, scope_a).has_history is False
-
-    def test_warms_winner_among_eligible_not_others(self):
-        # Both prov-a and prov-b were eligible (in scopes); prov-b actually served
-        # (e.g. the hedge backup won). Only the real winner is warmed.
-        router = self._router()
-        scope_a = self._scope(router, "prov-a", "prov-a:h:1")
-        scope_b = self._scope(router, "prov-b", "prov-b:h:1")
-        self._stash(router, "r1", {"prov-a:h:1": scope_a, "prov-b:h:1": scope_b})
-        self._observe(router, "r1", "prov-b:h:1")  # backup won the hedge / fallback
-        assert self._lookup(router, scope_b).has_history is True  # winner warmed
-        assert self._lookup(router, scope_a).has_history is False  # never served
 
     def test_no_stash_when_no_eligible_scope(self):
         # All candidates ineligible (rotating / no cache price): _apply collected

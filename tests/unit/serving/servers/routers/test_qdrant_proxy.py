@@ -261,17 +261,20 @@ class TestScopeUnscope:
 class TestRewritePath:
     """Tests for URL path rewriting."""
 
-    def test_scopes_collection(self):
-        result = _rewrite_path("collections/x", TEST_USER_ID)
-        assert result == f"collections/{_scoped('x')}"
-
-    def test_preserves_subresource(self):
-        result = _rewrite_path("collections/x/points/search", TEST_USER_ID)
-        assert result == f"collections/{_scoped('x')}/points/search"
-
-    def test_list_unchanged(self):
-        result = _rewrite_path("collections", TEST_USER_ID)
-        assert result == "collections"
+    @pytest.mark.parametrize(
+        ("path", "rewritten"),
+        [
+            pytest.param("collections/x", f"collections/{_scoped('x')}", id="scopes-collection"),
+            pytest.param(
+                "collections/x/points/search",
+                f"collections/{_scoped('x')}/points/search",
+                id="preserves-subresource",
+            ),
+            pytest.param("collections", "collections", id="list-unchanged"),
+        ],
+    )
+    def test_rewrite_path(self, path: str, rewritten: str):
+        assert _rewrite_path(path, TEST_USER_ID) == rewritten
 
 
 class TestFilterCollectionsResponse:
@@ -500,18 +503,18 @@ class TestProxyForwarding:
         assert req_ctx.get().get(req_ctx.PROVIDER) is None
 
     @pytest.mark.asyncio
-    async def test_client_error_returns_502(self, client: AsyncClient, mock_upstream):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(aiohttp.ClientError("connection refused"), id="client-error"),
+            pytest.param(TimeoutError("timed out"), id="timeout"),
+        ],
+    )
+    async def test_an_unreachable_upstream_returns_502(
+        self, client: AsyncClient, mock_upstream, error: Exception
+    ):
         async def _raise(*a, **kw):
-            raise aiohttp.ClientError("connection refused")
-
-        mock_upstream.request = _raise
-        resp = await client.get("/v1/qdrant/collections/x")
-        assert resp.status_code == 502
-
-    @pytest.mark.asyncio
-    async def test_timeout_returns_502(self, client: AsyncClient, mock_upstream):
-        async def _raise(*a, **kw):
-            raise TimeoutError("timed out")
+            raise error
 
         mock_upstream.request = _raise
         resp = await client.get("/v1/qdrant/collections/x")

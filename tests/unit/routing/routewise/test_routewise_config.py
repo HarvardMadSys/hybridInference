@@ -21,7 +21,7 @@ from routing.routewise.quota import ProviderQuotaSnapshotStore
 from routing.routewise.router import RouteWiseRouter
 from routing.strategies.routewise import RouteWiseParams
 from serving.admin import provider_quotas
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -95,7 +95,7 @@ class TestRouteWiseExampleRegistry:
     def test_example_registers_and_builds_routewise_candidates(self, monkeypatch):
         """Load it the way the gateway does, then build what RouteWise routes on."""
         router = FixedRouter()
-        count, _infos = register_from_models_yaml(router, _EXAMPLE)
+        count, _infos = register_models_file(router, _EXAMPLE)
         assert count >= 1, "the example model was skipped at registration"
 
         adapters = router.routes["routewise-demo"].adapters
@@ -149,7 +149,7 @@ class TestRouteWiseExampleRegistry:
 def _router_for_alpha(alpha: float) -> tuple[RouteWiseRouter, str, str]:
     """Build the shipped example's RouteWise router at a given cost budget."""
     fixed = FixedRouter()
-    register_from_models_yaml(fixed, _EXAMPLE)
+    register_models_file(fixed, _EXAMPLE)
     router = RouteWiseRouter(
         route_table=fixed,
         config=RouteWiseConfig(budget_alpha=alpha),

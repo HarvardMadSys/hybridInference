@@ -232,6 +232,9 @@ const route = {
   capabilities: ROUTE_CAPABILITIES,
   capabilities_baseline: ROUTE_CAPABILITIES,
   capabilities_overridden: false,
+  batch_allowed: false,
+  batch_allowed_default: false,
+  batch_allowed_choice: null,
 };
 
 const quotaRoute = {
@@ -328,6 +331,8 @@ describe('ProviderRoutesTab', () => {
       inactive_reason: null,
       updated_at: null,
       updated_by: 'admin@example.com',
+      engine_queue_limit: null,
+      max_input_tokens: null,
     };
     vi.mocked(listOffloadRoutes).mockResolvedValue({
       queue_enabled: true,
@@ -747,6 +752,8 @@ describe('ProviderRoutesTab', () => {
           inactive_reason: 'The offload route is no longer one of the model’s routes.',
           updated_at: null,
           updated_by: 'admin@example.com',
+          engine_queue_limit: null,
+          max_input_tokens: null,
         },
       ],
     });
@@ -925,6 +932,8 @@ describe('ProviderRoutesTab', () => {
         inactive_reason: null,
         updated_at: null,
         updated_by: 'admin@example.com',
+        engine_queue_limit: null,
+        max_input_tokens: null,
       },
     });
     await waitFor(() => expect(selector).toBeEnabled());
@@ -5901,14 +5910,5 @@ describe('ProviderRoutesTab batch work', () => {
 
     expect(screen.queryByRole('dialog')).toBeNull();
     await waitFor(() => expect(updateProviderRouteBatch).toHaveBeenCalledTimes(1));
-  });
-
-  it('shows no batch control against a gateway that predates them', async () => {
-    showRoutes([route]);
-    render(<ProviderRoutesTab />);
-
-    await screen.findByRole('button', { name: 'Edit' });
-    expect(screen.queryByRole('button', { name: /batch work on/ })).toBeNull();
-    expect(screen.queryByTestId(`batch-badge-${route.route_id}`)).toBeNull();
   });
 });

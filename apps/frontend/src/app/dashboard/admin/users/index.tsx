@@ -201,9 +201,8 @@ export default function UsersTab() {
     setMissingOpenUser((missing) => (missing && missing.filters !== filters ? null : missing));
   }, [filters]);
   const missingOpenUserId = missingOpenUser?.filters === filters ? missingOpenUser.id : null;
-  // The list leaves out every all-time total its sort does not need; they are
-  // read for the page in bulk. A token sum is asked for only when the list left
-  // it out (null): an older gateway has none at all (undefined).
+  // The list leaves out (null) every all-time total its sort does not need;
+  // they are read for the page in bulk.
   const usageTotalsQuery = useBulkUsageTotals(
     users
       .filter(

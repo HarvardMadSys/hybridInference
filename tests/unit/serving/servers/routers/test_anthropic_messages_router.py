@@ -6,6 +6,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 from fastapi import HTTPException
 
@@ -24,7 +25,15 @@ def _auth():
 
 
 @pytest.mark.asyncio
-async def test_v1_messages_native_identity_passthrough(anthropic_test_client, monkeypatch):
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/v1/messages", id="v1-messages"),
+        # The alias reaches the same handler.
+        pytest.param("/anthropic/v1/messages", id="anthropic-v1-messages-alias"),
+    ],
+)
+async def test_v1_messages_native_identity_passthrough(anthropic_test_client, monkeypatch, path):
     upstream_resp = {
         "id": "msg_native",
         "type": "message",
@@ -47,38 +56,9 @@ async def test_v1_messages_native_identity_passthrough(anthropic_test_client, mo
         "max_tokens": 50,
         "messages": [{"role": "user", "content": "hi"}],
     }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+    r = await anthropic_test_client.post(path, json=body, headers=_auth())
     assert r.status_code == 200
     assert r.json() == upstream_resp
-
-
-@pytest.mark.asyncio
-async def test_anthropic_v1_messages_alias_reaches_same_handler(anthropic_test_client, monkeypatch):
-    upstream_resp = {
-        "id": "msg_alias",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-opus-4-7",
-        "content": [{"type": "text", "text": "via alias"}],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 1, "output_tokens": 1},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return upstream_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/anthropic/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    assert r.json()["content"][0]["text"] == "via alias"
 
 
 @pytest.mark.asyncio
@@ -596,26 +576,54 @@ async def test_sanitize_openai_backend_drops_top_k_container_extra_metadata(
     assert "session_id" not in warning_text
 
 
+_TTFT_MESSAGE_START = (
+    b"event: message_start\n"
+    b'data: {"type":"message_start","message":{"id":"msg_t","model":"claude-opus-4-7",'
+    b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param(
+            [
+                _TTFT_MESSAGE_START
+                + (
+                    b"event: content_block_start\n"
+                    b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                    b"event: content_block_delta\n"
+                    b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+                    b"event: message_stop\n"
+                    b'data: {"type":"message_stop"}\n\n'
+                )
+            ],
+            id="one-chunk",
+        ),
+        # Detection must survive `content_block_delta` split across two raw chunks.
+        pytest.param(
+            [
+                _TTFT_MESSAGE_START + b"event: content_block_d",
+                (
+                    b"elta\n"
+                    b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+                    b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                ),
+            ],
+            id="split-event-name",
+        ),
+    ],
+)
 async def test_streaming_records_ttft_ms_on_first_content_block_delta(
-    anthropic_test_client, monkeypatch
+    anthropic_test_client, monkeypatch, chunks
 ):
     """Streaming /v1/messages must capture ttft_ms on the first content_block_delta."""
-    upstream_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_t","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
-        b"event: message_stop\n"
-        b'data: {"type":"message_stop"}\n\n'
-    )
 
     class _FakeContent:
         async def iter_any(self):
-            yield upstream_sse
+            for chunk in chunks:
+                yield chunk
 
     class _FakeResp:
         status = 200
@@ -727,72 +735,6 @@ async def test_streaming_ttft_ms_none_when_no_content_delta(anthropic_test_clien
             pass
 
     assert captured.get("ttft_ms") is None
-
-
-@pytest.mark.asyncio
-async def test_streaming_ttft_ms_handles_split_event_name(anthropic_test_client, monkeypatch):
-    """ttft_ms detection must survive `content_block_delta` split across two raw chunks."""
-    chunk_a = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_x","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
-        b"event: content_block_d"
-    )
-    chunk_b = (
-        b"elta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
-        b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield chunk_a
-            yield chunk_b
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    assert isinstance(captured.get("ttft_ms"), int)
 
 
 # ---------------------------------------------------------------------------
@@ -1278,19 +1220,32 @@ async def test_schedule_log_store_merges_operator_error_into_metadata():
 
 
 @pytest.mark.asyncio
-async def test_non_streaming_client_response_error_429_logs_real_status(
-    anthropic_test_client, monkeypatch
+@pytest.mark.parametrize(
+    ("error", "status", "error_type"),
+    [
+        pytest.param(
+            aiohttp.ClientResponseError(
+                request_info=None,
+                history=None,
+                status=429,
+                message="rate limit exceeded",
+            ),
+            429,
+            "rate_limit_error",
+            id="client-response-error-429-logs-real-status",
+        ),
+        pytest.param(
+            ConnectionError("network gone"), 502, "api_error", id="generic-exception-logs-502"
+        ),
+    ],
+)
+async def test_non_streaming_upstream_error_logs_the_status_returned(
+    anthropic_test_client, monkeypatch, error, status, error_type
 ):
-    """Non-streaming adapter.messages() raising ClientResponseError(429) must log status_code=429."""
-    import aiohttp
+    """Non-streaming adapter.messages() raising must log the status the client gets."""
 
     async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        raise aiohttp.ClientResponseError(
-            request_info=None,
-            history=None,
-            status=429,
-            message="rate limit exceeded",
-        )
+        raise error
 
     from serving.http import AsyncHTTPClient
 
@@ -1311,44 +1266,10 @@ async def test_non_streaming_client_response_error_429_logs_real_status(
         "messages": [{"role": "user", "content": "hi"}],
     }
     r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 429
-    assert r.json()["error"]["type"] == "rate_limit_error"
+    assert r.status_code == status
+    assert r.json()["error"]["type"] == error_type
 
-    assert captured.get("status_code") == 429
-    assert captured.get("error") is not None
-    assert len(captured["error"]) > 0
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_generic_exception_logs_502(anthropic_test_client, monkeypatch):
-    """Non-streaming adapter.messages() raising a generic Exception must log status_code=502."""
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        raise ConnectionError("network gone")
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 502
-    assert r.json()["error"]["type"] == "api_error"
-
-    assert captured.get("status_code") == 502
+    assert captured.get("status_code") == status
     assert captured.get("error") is not None
     assert len(captured["error"]) > 0
 
@@ -2352,15 +2273,23 @@ async def test_translated_stream_null_tool_index_is_an_error_not_a_200(
 # ---------------------------------------------------------------------------
 
 
-def test_map_upstream_status_remaps_auth_and_preserves_ratelimit():
-    """C4/C6: upstream 401/403 -> 502 api_error; 429/503 keep their Anthropic type."""
+@pytest.mark.parametrize(
+    ("upstream_status", "mapped"),
+    [
+        # C4/C6: upstream 401/403 -> 502 api_error; 429/503 keep their Anthropic type.
+        pytest.param(401, (502, "api_error"), id="401-remapped"),
+        pytest.param(403, (502, "api_error"), id="403-remapped"),
+        # 402 (upstream out of credit) must not surface as the client's payment failure.
+        pytest.param(402, (502, "api_error"), id="402-billing-remapped"),
+        pytest.param(429, (429, "rate_limit_error"), id="429-preserved"),
+        pytest.param(503, (503, "overloaded_error"), id="503-preserved"),
+        pytest.param(500, (500, "api_error"), id="500-preserved"),
+    ],
+)
+def test_map_upstream_status(upstream_status: int, mapped: tuple[int, str]):
     from serving.servers.routers.anthropic_messages import _map_upstream_status
 
-    assert _map_upstream_status(401) == (502, "api_error")
-    assert _map_upstream_status(403) == (502, "api_error")
-    assert _map_upstream_status(429) == (429, "rate_limit_error")
-    assert _map_upstream_status(503) == (503, "overloaded_error")
-    assert _map_upstream_status(500) == (500, "api_error")
+    assert _map_upstream_status(upstream_status) == mapped
 
 
 def _client_response_error(status: int, message: str = "err"):
@@ -2580,13 +2509,6 @@ async def test_user_balance_invalid_key_returns_anthropic_format_401(anthropic_t
     body = r.json()
     assert body["type"] == "error"
     assert body["error"]["type"] == "authentication_error"
-
-
-def test_map_upstream_status_remaps_402_billing():
-    """402 (upstream out of credit) must not surface as the client's payment failure."""
-    from serving.servers.routers.anthropic_messages import _map_upstream_status
-
-    assert _map_upstream_status(402) == (502, "api_error")
 
 
 @pytest.mark.asyncio

@@ -16,11 +16,10 @@ model id for a few. Rows written from now on say both things explicitly:
   exactly "rows about this user". A row about an account's API key targets
   that account: it is the affected user, and its erasure must take the row.
 
-Rows written before this, and rows a caller still writes through the legacy
-signature, leave the new columns NULL: actor "not recorded", ``source_ip``
-NULL beside a raw ``admin_ip`` that may be an address, an email or a login
-name, and an untyped ``target_user_id`` shown as stored. Nothing guesses a
-legacy row's actor, source or target from the shape of those values.
+Rows written before this leave the new columns NULL: actor "not recorded",
+``source_ip`` NULL beside a raw ``admin_ip`` that may be an address, an email
+or a login name, and an untyped ``target_user_id`` shown as stored. Nothing
+guesses such a row's actor, source or target from the shape of those values.
 
 Both objects are frozen and built per request; nothing here is process state.
 """
@@ -206,8 +205,6 @@ class AuditColumns:
 
 def audit_columns(
     *,
-    admin_ip: str | None,
-    target_user_id: str | None,
     actor: AuditActor | None,
     target: AuditTarget | None,
     organization_id: str | None = None,
@@ -215,35 +212,19 @@ def audit_columns(
     """Resolve what a writer passed into the columns its row stores.
 
     With an *actor*, ``source_ip`` is its trusted address (NULL without one)
-    and ``admin_ip`` mirrors it, ``"unknown"`` for none; passing *admin_ip*
-    as well is refused, since the address comes from the actor alone.
-    Without one (a legacy caller) *admin_ip* is stored raw as given, and the
+    and ``admin_ip`` mirrors it, ``"unknown"`` for none. Without one, the
     actor columns and ``source_ip`` stay NULL: "not recorded".
 
     With a *target*, ``target_user_id`` is its id when it is a user and NULL
-    otherwise; passing *target_user_id* as well is refused. Without one, a
-    legacy *target_user_id* is stored raw and left untyped: legacy writers
-    put provider names there too, so its type is not assumed.
+    otherwise.
 
     *organization_id* is the organization the row belongs to: the one an
     organization administrator may read it in. None for a row of none.
-
-    Raises:
-        ValueError: A legacy argument was passed beside the actor or target.
     """
-    if actor is not None and admin_ip is not None:
-        raise ValueError("pass the actor or a legacy admin_ip, not both")
-    if target is not None and target_user_id is not None:
-        raise ValueError("pass the target or a legacy target_user_id, not both")
-    if actor is not None:
-        source_ip = actor.source_ip
-        admin_column = source_ip or UNKNOWN_SOURCE
-    else:
-        source_ip = None
-        admin_column = admin_ip or UNKNOWN_SOURCE
+    source_ip = actor.source_ip if actor is not None else None
     return AuditColumns(
-        admin_ip=admin_column,
-        target_user_id=target.user_id if target is not None else target_user_id,
+        admin_ip=source_ip or UNKNOWN_SOURCE,
+        target_user_id=target.user_id if target is not None else None,
         actor_type=actor.type if actor is not None else None,
         actor_id=actor.id if actor is not None else None,
         source_ip=source_ip,

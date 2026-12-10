@@ -34,6 +34,8 @@ function config(revision: number): ConfigResponse {
     pending_restart: [],
     restart_supported: false,
     source_version: { epoch: 'e1', revision },
+    saved_version: null,
+    groups: [],
   };
 }
 
@@ -82,7 +84,7 @@ describe('conditional configuration writes', () => {
       { expectedVersion: { epoch: 'e1', revision: 41 } },
     );
     expect(ifMatchOf(1)).toBe('"e1:41"');
-    // Without a version (an older backend), nothing is conditional.
+    // Without a version, nothing is conditional.
     fetchMock.mockResolvedValueOnce(json(config(52)));
     await patchConfig({ values: { SITE_NAME: 'y' } });
     expect(ifMatchOf(2)).toBeNull();

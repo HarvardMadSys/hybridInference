@@ -30,21 +30,21 @@ interface User {
    */
   sso_reauth_provider?: SsoProviderRef | null;
   /**
-   * The organization the account is a member of, with its role there; absent
-   * or `null` for an account in none, and from a gateway older than organizations.
+   * The organization the account is a member of, with its role there; `null`
+   * for an account in none, and while the deployment has organizations off.
    */
-  organization?: OrganizationRef | null;
+  organization: OrganizationRef | null;
   /**
    * The account signs in through single sign-on only: a member of an
    * organization that is not a platform administrator. It has no password and
-   * the gateway refuses to set one. Absent from an older gateway.
+   * the gateway refuses to set one.
    */
-  sso_only?: boolean;
+  sso_only: boolean;
   /**
    * The deployment asks for research consent and the account has not given
-   * it, so the console asks before its pages. Absent from an older gateway.
+   * it, so the console asks before its pages.
    */
-  research_consent_required?: boolean;
+  research_consent_required: boolean;
 }
 
 interface ApiKeyResponse {
@@ -57,12 +57,8 @@ interface ApiKeyResponse {
   created_at: string;
 }
 
+/** One key of the listing, which never carries a full key: `revealApiKey` shows a saved one. */
 export interface ApiKeyListItem {
-  /**
-   * The listing never carries a full key any more (older gateways did); a
-   * saved key is shown through `revealApiKey`.
-   */
-  api_key?: string | null;
   key_prefix: string;
   key_masked: string;
   /** Whether the key's full value is saved, so that its owner can reveal it. */
@@ -167,16 +163,16 @@ interface UsageStats {
     prompt_tokens: number;
     completion_tokens: number;
     /** Input tokens served from the prompt cache; part of `prompt_tokens`. */
-    cache_read_tokens?: number;
+    cache_read_tokens: number;
     /** Input tokens written to the prompt cache; part of `prompt_tokens`. */
-    cache_write_tokens?: number;
+    cache_write_tokens: number;
     /**
      * Reasoning tokens; some providers already count them in `completion_tokens`.
      * Summed over the requests whose upstream reported a count; null when none did.
      */
-    reasoning_tokens?: number | null;
+    reasoning_tokens: number | null;
     /** How many of `requests` reported a reasoning count; fewer means a partial sum. */
-    reasoning_tokens_known_requests?: number;
+    reasoning_tokens_known_requests: number;
     cost?: number;
     cost_usd: number;
   };

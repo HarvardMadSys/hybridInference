@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
+from serving.auth.browser_sessions import hash_refresh_token
+from serving.utils.jwt import generate_ulid
 from tests.fixtures.auth_factories import create_test_user
 from tests.fixtures.postgres import (
     ALLOWED_TEST_DB_PATTERN,
@@ -23,6 +27,7 @@ __all__ = [
     "cleanup_auth_tables",
     "login_and_get_auth_headers",
     "seed_test_user",
+    "sign_in_on_new_browser",
 ]
 
 
@@ -39,7 +44,6 @@ def build_auth_test_env_defaults(overrides: Mapping[str, str] | None = None) -> 
         "COOKIE_SECURE": "false",
         "COOKIE_SAMESITE": "lax",
         "SIGNUP_ENABLED": "1",
-        "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "100.00",
         "SIGNUP_REQUIRE_EMAIL_VERIFICATION": "0",
         "SMTP_HOST": "",
         "SMTP_USER": "",
@@ -82,6 +86,34 @@ async def seed_test_user(operational_store, **overrides: Any) -> dict[str, Any]:
         status=user_data["status"],
     )
     return user_data
+
+
+async def sign_in_on_new_browser(
+    operational_store, user_id: str, *, expires_in: timedelta = timedelta(days=1)
+) -> tuple[str, str]:
+    """Sign *user_id* in on a browser of its own; return the browser's cookie and the sid.
+
+    *expires_in* is the account's own session's; the browser's lasts a day.
+    """
+    cookie, session_id, sid = f"test-browser-{uuid4()}", str(uuid4()), str(uuid4())
+    await operational_store.create_session(
+        session_id=session_id,
+        user_id=user_id,
+        refresh_token_hash=hash_refresh_token(f"unused-{uuid4()}"),
+        jti=str(uuid4()),
+        sid=sid,
+        expires_at=datetime.now(UTC) + expires_in,
+    )
+    browser_session_id = generate_ulid()
+    await operational_store.create_browser_session(
+        browser_session_id=browser_session_id,
+        secret_hash=hash_refresh_token(cookie),
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+    )
+    assert await operational_store.attach_browser_session_account(
+        browser_session_id, user_id=user_id, auth_session_id=session_id
+    )
+    return cookie, sid
 
 
 async def login_and_get_auth_headers(

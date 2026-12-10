@@ -700,15 +700,6 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "list",
     ),
     _setting(
-        "signup_default_daily_quota_usd",
-        "signup",
-        "Deprecated: daily USD quota for new users, used only when no per-role quota "
-        "runtime setting applies.",
-        "float",
-        minimum=0,
-        one_time=True,
-    ),
-    _setting(
         "signup_rate_limit_per_hour",
         "signup",
         "Signups allowed per client address in an hour.",
@@ -2061,6 +2052,8 @@ RETIRED_SETTINGS: Mapping[str, str] = {
     "DISTRIBUTION_CONFIG_PATH": "application documents are configured in Admin Settings",
     "DISTRIBUTION_CONFIG_MODE": "application documents are configured in Admin Settings",
     "BATCH_EXPANSION_ENABLED": "every batch kind is available whenever BATCH_ENABLED is on",
+    "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "a new key takes its role's daily quota, "
+    "user_daily_quota_<role> in Admin > Settings",
 }
 
 #: ``Settings`` fields deliberately left out of the registry, and why.
