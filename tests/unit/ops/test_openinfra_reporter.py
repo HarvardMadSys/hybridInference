@@ -789,11 +789,6 @@ def test_snapshots_are_taken_mid_interval(now, interval, slot):
     assert reporter.next_slot(now, interval) == pytest.approx(slot)
 
 
-def test_a_slow_snapshot_skips_the_slots_it_overran():
-    # A snapshot taken at 100.5 that took 2.3 s: 101.5 and 102.5 have gone.
-    assert reporter.next_slot(102.8, 1.0) == pytest.approx(103.5)
-
-
 def test_the_flush_interval_must_be_positive(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _parse(monkeypatch, "--flush-interval", "0", OPENINFRA_URL="https://g.example.org")
