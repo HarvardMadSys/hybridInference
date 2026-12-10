@@ -250,7 +250,7 @@ choices apply to any authenticated proxy written as a route handler:
 - **Keep the app's cookies to the app.** pgAdmin shares the console's origin.
   `scopeProxiedSetCookie()` drops a cookie named like the console's and
   confines the rest to `/pgadmin`, without a `Domain`.
-- **Fill in the app's headers, and keep them to its paths.** What pgAdmin serves
+- **Guard the app's headers, and keep them to its paths.** What pgAdmin serves
   runs with the console session's authority. `guardProxiedAppHeaders()` always
   sets `X-Content-Type-Options: nosniff`, in place of any value the app sent,
   since any other leaves MIME sniffing on, and adds
