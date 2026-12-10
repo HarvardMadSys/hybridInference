@@ -39,7 +39,6 @@ def build_auth_test_env_defaults(overrides: Mapping[str, str] | None = None) -> 
         "COOKIE_SECURE": "false",
         "COOKIE_SAMESITE": "lax",
         "SIGNUP_ENABLED": "1",
-        "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "100.00",
         "SIGNUP_REQUIRE_EMAIL_VERIFICATION": "0",
         "SMTP_HOST": "",
         "SMTP_USER": "",

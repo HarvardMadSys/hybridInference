@@ -346,23 +346,19 @@ async def get_default_daily_quota_for_role(
 ) -> Decimal:
     """Return the default daily USD quota seeded onto a new API key.
 
-    Reads the ``user_daily_quota_<role>`` runtime setting if present.
-    Falls back to the ``SIGNUP_DEFAULT_DAILY_QUOTA_USD`` setting (default
-    100.00) if the role is unknown or runtime settings are unavailable (e.g.
-    early bootstrap).
+    It is the ``user_daily_quota_<role>`` runtime setting; a role without one
+    takes the free tier's. Without runtime settings (early in boot) the
+    setting's registered default applies.
     """
     from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 
     key = f"user_daily_quota_{role}"
-    if runtime_settings is not None:
-        if key in RUNTIME_SETTINGS_REGISTRY:
-            val = await runtime_settings.get_float(key)
-            return Decimal(str(val))
-        logger.warning(
-            "No quota runtime setting for role %r — falling back to SIGNUP_DEFAULT_DAILY_QUOTA_USD",
-            role,
-        )
-    return Decimal(str(get_settings().signup_default_daily_quota_usd))
+    if key not in RUNTIME_SETTINGS_REGISTRY:
+        logger.warning("No quota runtime setting for role %r; using the free tier's", role)
+        key = "user_daily_quota_free"
+    if runtime_settings is None:
+        return Decimal(str(RUNTIME_SETTINGS_REGISTRY[key]["default"]))
+    return Decimal(str(await runtime_settings.get_float(key)))
 
 
 def mask_key_prefix(key_prefix: str) -> str:

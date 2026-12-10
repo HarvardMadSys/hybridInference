@@ -63,7 +63,6 @@ const LABELS: Readonly<Record<string, string>> = {
 
   // --- sign-up ---
   SIGNUP_NOTIFY_EMAILS: 'New-account notification emails',
-  SIGNUP_DEFAULT_DAILY_QUOTA_USD: 'Default daily quota (deprecated)',
   SIGNUP_RATE_LIMIT_PER_HOUR: 'Sign-ups per address (hour)',
   SIGNUP_RATE_LIMIT_PER_DAY: 'Sign-ups per address (day)',
   SIGNUP_REQUIRE_RESOLVED_CLIENT_IP: 'Refuse sign-ups from an unknown address',
